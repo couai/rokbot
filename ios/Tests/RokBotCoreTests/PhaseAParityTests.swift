@@ -90,8 +90,12 @@ struct PhaseAParityTests {
 
         // 2+ chars waits 350ms debounce then populates
         vm.composerText = "hel"
-        try? await Task.sleep(nanoseconds: 450_000_000)
-        #expect(vm.ghostCompletion == "lo world")
+        let clock = ContinuousClock()
+        let completionDeadline = clock.now + .seconds(5)
+        while vm.ghostCompletion == nil && clock.now < completionDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(vm.ghostCompletion == "lo world")
 
         // Forward typing slices immediately without another network call
         let reqCountBefore = transport.recordedRequests.count

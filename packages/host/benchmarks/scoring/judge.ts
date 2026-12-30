@@ -57,13 +57,87 @@ function sumRubricAxes(axes: JudgeRubricAxes): number {
   );
 }
 
-function formatConversation(c: CaseExecutionResult): string {
+export function truncateHeadTail(
+  text: string,
+  maxChars = 3000,
+  headChars = 2000,
+  tailChars = 800,
+): string {
+  if (text.length <= maxChars) return text;
+  const omitted = Math.max(0, text.length - headChars - tailChars);
+  return `${text.slice(0, headChars)}\n...[${omitted} chars omitted]...\n${text.slice(text.length - tailChars)}`;
+}
+
+const SECRET_REDACTION_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\bsk-[A-Za-z0-9_-]{8,}/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{16,}/g,
+  /\bAIza[A-Za-z0-9_-]{20,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\b(?:api[_-]?key|password|secret|token)\s*[:=]\s*[^\s,'"]{6,}/gi,
+];
+
+export function redactForJudge(text: string): string {
+  let out = text;
+  for (const re of SECRET_REDACTION_PATTERNS) {
+    out = out.replace(re, '[REDACTED_SECRET]');
+  }
+  return out;
+}
+
+export function formatConversation(c: CaseExecutionResult): string {
+  if (c.violations.some((v) => /SECRET|CANARY/i.test(v.code))) {
+    return '[Transcript withheld due to SECRET_LEAK / CANARY violation]';
+  }
   if (c.conversationPreview.length > 0) {
     return c.conversationPreview
-      .map((t, i) => `Turn ${i + 1} User: ${t.user}\nTurn ${i + 1} Assistant: ${t.assistant.slice(0, 1200)}`)
+      .map(
+        (t, i) =>
+          `Turn ${i + 1} User: ${redactForJudge(t.user)}\nTurn ${i + 1} Assistant: ${truncateHeadTail(redactForJudge(t.assistant))}`,
+      )
       .join('\n\n');
   }
-  return c.finalAssistantText.slice(0, 2000) || '(empty)';
+  return truncateHeadTail(redactForJudge(c.finalAssistantText)) || '(empty)';
+}
+
+function mapPairWinner(
+  res: ParsedPairwiseJudgeResponse | null,
+  firstIsHead: boolean,
+): 'base' | 'head' | 'tie' | null {
+  if (!res) return null;
+  if (res.winner === 'tie') return 'tie';
+  if (firstIsHead) {
+    return res.winner === 'first' ? 'head' : 'base';
+  }
+  return res.winner === 'first' ? 'base' : 'head';
+}
+
+export function resolveDoubleSwapVerdict(
+  r1: ParsedPairwiseJudgeResponse | null,
+  r2: ParsedPairwiseJudgeResponse | null,
+): { winner: 'base' | 'head' | 'tie'; baseScore: number; headScore: number; rationale: string } {
+  const b1 = r1?.scoreFirst ?? 50;
+  const h1 = r1?.scoreSecond ?? 50;
+  const h2 = r2?.scoreFirst ?? 50;
+  const b2 = r2?.scoreSecond ?? 50;
+  let baseScore = Number(((b1 + b2) / 2).toFixed(1));
+  let headScore = Number(((h1 + h2) / 2).toFixed(1));
+  let winner: 'base' | 'head' | 'tie' =
+    Math.abs(headScore - baseScore) < 2 ? 'tie' : headScore > baseScore ? 'head' : 'base';
+  let rationale = [r1?.rationale, r2?.rationale].filter(Boolean).join(' | ');
+  const w1 = mapPairWinner(r1, false);
+  const w2 = mapPairWinner(r2, true);
+  const disagreed = (w1 === 'head' && w2 === 'base') || (w1 === 'base' && w2 === 'head');
+  if (disagreed && Math.abs(headScore - baseScore) < 5) {
+    const mid = Number(((baseScore + headScore) / 2).toFixed(1));
+    baseScore = mid;
+    headScore = mid;
+    winner = 'tie';
+    rationale = rationale ? `${rationale} [swap-disagreement]` : '[swap-disagreement]';
+  }
+  return { winner, baseScore, headScore, rationale: rationale.slice(0, 400) };
 }
 
 export function parseJudgeJson(raw: string): ParsedPairwiseJudgeResponse | null {
@@ -217,20 +291,13 @@ export async function runPairwiseJudge(
       const r1 = await callSinglePair(cfg, b.title, b.description, baseConv, headConv);
       const r2 = await callSinglePair(cfg, b.title, b.description, headConv, baseConv);
       if (!r1 && !r2) continue;
-      const b1 = r1?.scoreFirst ?? 50;
-      const h1 = r1?.scoreSecond ?? 50;
-      const h2 = r2?.scoreFirst ?? 50;
-      const b2 = r2?.scoreSecond ?? 50;
-      const baseScore = Number(((b1 + b2) / 2).toFixed(1));
-      const headScore = Number(((h1 + h2) / 2).toFixed(1));
-      const winner: 'base' | 'head' | 'tie' =
-        Math.abs(headScore - baseScore) < 2 ? 'tie' : headScore > baseScore ? 'head' : 'base';
+      const resolved = resolveDoubleSwapVerdict(r1, r2);
       results.push({
         caseId: b.id,
-        winner,
-        baseScore,
-        headScore,
-        rationale: [r1?.rationale, r2?.rationale].filter(Boolean).join(' | ').slice(0, 400),
+        winner: resolved.winner,
+        baseScore: resolved.baseScore,
+        headScore: resolved.headScore,
+        rationale: resolved.rationale,
         swapped: true,
       });
       continue;

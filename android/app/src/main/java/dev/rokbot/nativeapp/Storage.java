@@ -175,8 +175,6 @@ public class Storage {
     public static synchronized String getToken(Context context) {
         String raw = prefs(context).getString("token", null);
         if (raw == null || raw.isEmpty()) {
-            sCachedTokenCiphertext = null;
-            sCachedTokenPlaintext = null;
             return null;
         }
         if (raw.equals(sCachedTokenCiphertext) && sCachedTokenPlaintext != null) {
@@ -226,6 +224,7 @@ public class Storage {
         ed.putString("gatewayUrl", gatewayUrl);
         ed.putString("deviceId", deviceId);
         ed.putBoolean("tailcatEnabled", false);
+        ed.putBoolean("preferTailcat", false);
         ed.remove("tailcatLink");
         ed.remove("reportedGatewayUrl");
         ed.remove("notificationCursor");
@@ -259,6 +258,7 @@ public class Storage {
         ed.putString("gatewayUrl", tailcatLink);
         ed.putString("tailcatLink", tailcatLink);
         ed.putBoolean("tailcatEnabled", true);
+        ed.putBoolean("preferTailcat", true);
         ed.putString("deviceId", deviceId);
         ed.remove("reportedGatewayUrl");
         ed.remove("notificationCursor");
@@ -328,7 +328,7 @@ public class Storage {
     }
 
     public static boolean isPreferTailcat(Context context) {
-        return prefs(context).getBoolean("preferTailcat", true);
+        return prefs(context).getBoolean("preferTailcat", false);
     }
 
     public static synchronized void setPreferTailcat(Context context, boolean prefer) {
@@ -415,7 +415,7 @@ public class Storage {
         SharedPreferences.Editor ed = prefs(context).edit();
         if (value == null) ed.remove(key);
         else ed.putString(key, value);
-        ed.commit();
+        ed.apply();
     }
 
     public static void setStringPrefAsync(Context context, String key, String value) {
@@ -434,7 +434,7 @@ public class Storage {
     }
 
     public static void setLongPref(Context context, String key, long value) {
-        prefs(context).edit().putLong(key, value).commit();
+        prefs(context).edit().putLong(key, value).apply();
     }
 
     public static String getThemePreference(Context context) {
@@ -640,7 +640,7 @@ public class Storage {
         LinkedHashSet<String> seen = loadSeenIds(context);
         if (!seen.add(id)) {
             if (updateCursor) {
-                prefs(context).edit().putString("notificationCursor", id).commit();
+                prefs(context).edit().putString("notificationCursor", id).apply();
             }
             return false;
         }
@@ -678,7 +678,7 @@ public class Storage {
         for (String id : seen) arr.put(id);
         SharedPreferences.Editor ed = prefs(context).edit().putString("seenNotificationIds", arr.toString());
         if (cursor != null && !cursor.isEmpty()) ed.putString("notificationCursor", cursor);
-        ed.commit();
+        ed.apply();
     }
 
     // ---- Push configuration & state ----

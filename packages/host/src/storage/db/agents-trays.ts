@@ -1,5 +1,6 @@
 import type { AgentSummary } from '@rokbot/protocol';
 import type { UserRole, AgentRecord } from '../db-types.js';
+import type { HarmonyRunOutcome } from '../harmony-runs.js';
 import * as agentsTrays from '../repos/agents-trays.js';
 import type { RepositoryContext } from './repository-context.js';
 
@@ -36,8 +37,8 @@ export const agentsTraysMethods = {
     agentsTrays.insertAgent(this, rec, memberIds);
   },
 
-  updateAgentFields(id: string, patch: Partial<AgentRecord>): AgentRecord | null {
-    return agentsTrays.updateAgentFields(this, id, patch);
+  updateAgentFields(id: string, patch: Partial<AgentRecord>, runOutcome?: HarmonyRunOutcome): AgentRecord | null {
+    return agentsTrays.updateAgentFields(this, id, patch, runOutcome);
   },
 
   setActiveAgent(id: string): void {

@@ -90,7 +90,7 @@ export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<b
     }
   }
 
-  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/memory(?:\/extract|\/settings)?|\/tool-permissions|\/voice-nudge|\/proactive-call|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
+  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/review-model|\/memory(?:\/extract|\/settings)?|\/tool-permissions|\/voice-nudge|\/proactive-call|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
   if (agentSubMatch) {
     const agentId = decodeURIComponent(agentSubMatch[1]!);
     const sub = agentSubMatch[2] ?? '';
@@ -293,6 +293,79 @@ export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<b
         route: mutated.result,
         revision,
       });
+      return true;
+    }
+
+    if (sub === '/review-model' && method === 'POST') {
+      const rec = deps.db.getAgentRecord(agentId);
+      if (!rec) throw notFound(`agent not found: ${agentId}`);
+      if (rec.ownerUserId !== auth.user.id && auth.user.role !== 'admin') {
+        throw forbidden('cannot configure review model for another user bot');
+      }
+      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      if (!('profileId' in body)) {
+        throw badRequest('profileId is required (string or null)');
+      }
+      const profileId =
+        body.profileId === null
+          ? null
+          : typeof body.profileId === 'string'
+            ? body.profileId.trim()
+            : undefined;
+      if (profileId === undefined || profileId === '') {
+        throw badRequest('profileId must be a non-empty string or null');
+      }
+      let effort: EffortLevel = 'default';
+      if (body.effort !== undefined) {
+        const parsedEffort = EffortLevelSchema.safeParse(body.effort);
+        if (!parsedEffort.success) {
+          throw badRequest(`invalid effort level: ${String(body.effort)}`);
+        }
+        effort = parsedEffort.data;
+      }
+      const mutated = deps.db.mutateModelConfig<ScenarioRoute | null>((cfg) => {
+        if (profileId !== null && !cfg.profiles.some((p) => p.id === profileId)) {
+          throw badRequest(`unknown profileId: ${profileId}`);
+        }
+        if (auth.user.role !== 'admin') {
+          const quota = deps.db.getUserQuota(auth.user.id);
+          if (!quota.enabled) {
+            throw forbidden('account model usage is disabled by administrator');
+          }
+          if (profileId !== null) {
+            const prof = cfg.profiles.find((p) => p.id === profileId);
+            if (prof) {
+              if (quota.allowedProfileIds && quota.allowedProfileIds.length > 0 && !quota.allowedProfileIds.includes(profileId)) {
+                throw forbidden(`model profile "${profileId}" is not permitted for this account`);
+              }
+              if (quota.allowedProviderIds && quota.allowedProviderIds.length > 0 && !quota.allowedProviderIds.includes(prof.providerId)) {
+                throw forbidden(`model provider "${prof.providerId}" is not permitted for this account`);
+              }
+            }
+          }
+        }
+        cfg.botReviewRoutes = cfg.botReviewRoutes ?? {};
+        if (profileId === null) {
+          delete cfg.botReviewRoutes[agentId];
+          return { config: cfg, result: null };
+        }
+        const prevRoute = cfg.botReviewRoutes[agentId];
+        const nextRoute: ScenarioRoute = {
+          profileId,
+          effort: body.effort !== undefined ? effort : prevRoute?.effort ?? 'default',
+        };
+        cfg.botReviewRoutes[agentId] = nextRoute;
+        return { config: cfg, result: nextRoute };
+      });
+      const revision = String(mutated.revision);
+      deps.hotReloadConfig?.('models', agentId);
+      deps.bus.publish('model-config', {
+        revision,
+        updatedAt: mutated.updatedAt,
+        changedAgentId: agentId,
+        scope: 'models',
+      });
+      sendJson(res, 200, { ok: true, agentId, route: mutated.result, revision });
       return true;
     }
 

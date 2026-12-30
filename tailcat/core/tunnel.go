@@ -294,7 +294,17 @@ func (t *Tunnel) serve(config Config) error {
 	t.state.State = "ready"
 	t.state.Listening = true
 	go t.accept(t.listener, func(ctx context.Context) (net.Conn, error) {
-		return (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", config.Target)
+		dialer := &net.Dialer{Timeout: 15 * time.Second}
+		u, dialErr := dialer.DialContext(ctx, "tcp", config.Target)
+		if dialErr != nil && ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return nil, dialErr
+			case <-time.After(150 * time.Millisecond):
+			}
+			return dialer.DialContext(ctx, "tcp", config.Target)
+		}
+		return u, dialErr
 	})
 	return nil
 }
@@ -337,11 +347,14 @@ func (t *Tunnel) accept(listener net.Listener, dial func(context.Context) (net.C
 			u, err := dial(ctx)
 			cancel()
 			if err != nil {
+				discard("dial failed: %v", err)
 				t.mu.Lock()
 				t.state.Error = "Destination connection failed"
 				t.mu.Unlock()
 				return
 			}
+			setNoDelayIfTCP(c)
+			setNoDelayIfTCP(u)
 			t.mu.Lock()
 			t.state.Forwarded++
 			t.state.Error = ""
@@ -352,13 +365,13 @@ func (t *Tunnel) accept(listener net.Listener, dial func(context.Context) (net.C
 			defer t.untrack(u)
 			done := make(chan struct{})
 			go func() {
-				io.Copy(u, c)
+				copyBuffered(u, c)
 				if h, ok := u.(interface{ CloseWrite() error }); ok {
 					h.CloseWrite()
 				}
 				close(done)
 			}()
-			io.Copy(c, u)
+			copyBuffered(c, u)
 			c.Close()
 			u.Close()
 			<-done
@@ -366,33 +379,92 @@ func (t *Tunnel) accept(listener net.Listener, dial func(context.Context) (net.C
 	}
 }
 
+const tunnelCopyBufBytes = 256 * 1024
+
+var tunnelCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, tunnelCopyBufBytes)
+		return &b
+	},
+}
+
+func copyBuffered(dst io.Writer, src io.Reader) (int64, error) {
+	if wt, ok := src.(io.WriterTo); ok {
+		return wt.WriteTo(dst)
+	}
+	if rf, ok := dst.(io.ReaderFrom); ok {
+		return rf.ReadFrom(src)
+	}
+	bp := tunnelCopyPool.Get().(*[]byte)
+	defer tunnelCopyPool.Put(bp)
+	return io.CopyBuffer(dst, src, *bp)
+}
+
+func setNoDelayIfTCP(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+}
+
+func monitorPollInterval(state, path string, nonDirectCycles int) time.Duration {
+	if state == "ready" && path != "direct" {
+		switch {
+		case nonDirectCycles >= 1 && nonDirectCycles <= 2:
+			return 2 * time.Second
+		case nonDirectCycles >= 3 && nonDirectCycles <= 4:
+			return 4 * time.Second
+		}
+	}
+	return 10 * time.Second
+}
+
 func (t *Tunnel) monitor() {
+	consecutiveFailures := 0
+	nonDirectCycles := 0
 	for {
 		ctx, cancel := context.WithTimeout(t.ctx, 12*time.Second)
 		_, err := t.client.Ping(ctx)
 		state, path := "connecting", "unknown"
 		if err == nil {
+			consecutiveFailures = 0
 			state = "ready"
 			ping, e := t.client.DiscoPing(ctx)
-			if e == nil && ping != nil {
-				if ping.Endpoint != "" {
-					path = "direct"
-				} else if ping.DERPRegionID != 0 {
+			if e == nil && ping != nil && ping.Endpoint != "" {
+				path = "direct"
+				nonDirectCycles = 0
+			} else {
+				if e == nil && ping != nil && ping.DERPRegionID != 0 {
 					path = "relay"
 				}
+				if nonDirectCycles < 100 {
+					nonDirectCycles++
+				}
 			}
+		} else {
+			consecutiveFailures++
+			discard("monitor ping failed (%d): %v", consecutiveFailures, err)
 		}
 		cancel()
+		var effectiveState, effectivePath string
 		t.mu.Lock()
 		if !t.closed {
-			t.state.State = state
-			t.state.Path = path
+			if err != nil && t.state.State == "ready" && consecutiveFailures < 2 {
+				// Keep "ready" across a single transient relay ping drop.
+				if t.state.Path != "direct" && nonDirectCycles < 100 {
+					nonDirectCycles++
+				}
+			} else {
+				t.state.State = state
+				t.state.Path = path
+			}
+			effectiveState = t.state.State
+			effectivePath = t.state.Path
 		}
 		t.mu.Unlock()
 		select {
 		case <-t.ctx.Done():
 			return
-		case <-time.After(10 * time.Second):
+		case <-time.After(monitorPollInterval(effectiveState, effectivePath, nonDirectCycles)):
 		}
 	}
 }

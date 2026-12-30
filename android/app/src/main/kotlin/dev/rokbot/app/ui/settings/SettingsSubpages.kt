@@ -1927,7 +1927,7 @@ fun InputSuggestionsSubpage(
                 )
                 InsetDivider()
                 val styleEnabled = writesEnabled && settings.enabled
-                val currentStyle = if (settings.displayStyle == "strip") "strip" else "popover"
+                val currentStyle = if (settings.displayStyle == "popover") "popover" else "strip"
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1944,8 +1944,8 @@ fun InputSuggestionsSubpage(
                         )
                         Text(
                             text = tr(
-                                "选择向上轻量弹框（完整显示）或横滑胶囊浮条",
-                                "Choose upward popover list or horizontal pill strip"
+                                "默认横滑胶囊条（不遮挡对话），也可切换为向上轻量弹框",
+                                "Default horizontal scrollable pill strip (non-blocking), or switch to an upward popover list"
                             ),
                             color = colors.textSecondary,
                             fontSize = 12.5.sp,
@@ -1962,8 +1962,8 @@ fun InputSuggestionsSubpage(
                         horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         listOf(
-                            "popover" to tr("向上弹框", "Upward popover"),
-                            "strip" to tr("横滑浮条", "Horizontal strip")
+                            "strip" to tr("横滑浮条", "Horizontal strip"),
+                            "popover" to tr("向上弹框", "Upward popover")
                         ).forEach { (styleId, label) ->
                             val selected = currentStyle == styleId
                             Box(

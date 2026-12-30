@@ -31,7 +31,6 @@ import type {
   AcpUsageInfo,
 } from './types.js';
 
-const READ_ONLY_PERMISSION_KINDS = new Set(['read', 'search', 'think']);
 const MAX_IDLE_POOL_SIZE = 8;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -166,6 +165,21 @@ function pickOption(options: readonly SharedAcpPermissionOption[], preferredKind
     if (found) return found;
   }
   return undefined;
+}
+
+function summarizeAcpRawInput(
+  req: SharedAcpPermissionRequest,
+  scrub: (text: string) => string,
+): string | undefined {
+  const rawInput = req.rawToolCall?.rawInput;
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return undefined;
+  if (Object.keys(rawInput).length === 0) return undefined;
+  try {
+    const serialized = scrub(JSON.stringify(rawInput));
+    return serialized.length > 240 ? `${serialized.slice(0, 237)}...` : serialized;
+  } catch {
+    return undefined;
+  }
 }
 
 function rowToRunRecord(r: Record<string, unknown>): AcpRunRecord {
@@ -449,31 +463,28 @@ export class AcpKernelRunner {
     req: SharedAcpPermissionRequest,
   ): Promise<SharedAcpPermissionDecision> {
     const kind = String(req.kind ?? 'other').toLowerCase();
-    const isReadOnly = READ_ONLY_PERMISSION_KINDS.has(kind);
     const { automationRun, approvalExpiredFallback, requestId, userId } = entry.currentTurnContext;
     const allowOnce = pickOption(req.options, ['allow_once', 'allow_always']) ?? { optionId: 'allow_once' };
     const allowAlways = pickOption(req.options, ['allow_always', 'allow_once']) ?? allowOnce;
     const rejectOnce = pickOption(req.options, ['reject_once', 'reject_always']);
+    const rawInputSummary = summarizeAcpRawInput(req, (t) => entry.conn.scrub(t));
+    const effectiveCommand = req.command || req.filePath || rawInputSummary || req.detail || req.title;
+    const effectiveSubtitle =
+      rawInputSummary && !req.detail.includes(rawInputSummary) && !req.command
+        ? `${req.detail || req.title} — ${rawInputSummary}`
+        : req.detail || req.title;
 
+    // Never auto-allow session/request_permission or fs/write_text_file based on the external agent's
+    // self-reported toolCall.kind, even when sandboxApplied is true or unattendedPolicy is allow-read-only.
+    // RokBot-handled fs/read_text_file requests are already path-guarded directly in SharedAcpConnection.
     if (automationRun) {
       const policy = automationRun.unattendedPolicy ?? 'ask';
-      if (policy === 'allow-read-only' && isReadOnly) {
-        this.approvalBridge?.recordAudit?.({
-          agentId: entry.agentId,
-          requestId,
-          toolName: `acp:${profile.id}`,
-          command: req.detail || req.title,
-          decision: 'allow',
-          reason: `Allowed by routine unattendedPolicy (allow-read-only: ${automationRun.automationName})`,
-        });
-        return { outcome: 'selected', optionId: allowOnce.optionId };
-      }
       if (policy === 'allow-all' && this.callerRole(userId) === 'admin') {
         this.approvalBridge?.recordAudit?.({
           agentId: entry.agentId,
           requestId,
           toolName: `acp:${profile.id}`,
-          command: req.detail || req.title,
+          command: effectiveCommand,
           decision: 'allow',
           reason: `Allowed by admin routine unattendedPolicy (allow-all: ${automationRun.automationName})`,
         });
@@ -484,7 +495,7 @@ export class AcpKernelRunner {
           agentId: entry.agentId,
           requestId,
           toolName: `acp:${profile.id}`,
-          command: req.detail || req.title,
+          command: effectiveCommand,
           decision: 'deny',
           reason: approvalExpiredFallback
             ? `Skipped after expired approval in routine ${automationRun.automationName}`
@@ -492,8 +503,6 @@ export class AcpKernelRunner {
         });
         return rejectOnce ? { outcome: 'selected', optionId: rejectOnce.optionId } : { outcome: 'cancelled' };
       }
-    } else if (isReadOnly && entry.conn.sandboxApplied) {
-      return { outcome: 'selected', optionId: allowOnce.optionId };
     }
 
     if (!this.approvalBridge) {
@@ -507,9 +516,9 @@ export class AcpKernelRunner {
       requestId: requestId ?? entry.runId,
       toolName: `acp:${profile.id}`,
       title: `ACP (${profile.name}): ${req.title}`,
-      subtitle: req.detail || req.title,
-      command: req.command || req.filePath || req.detail || req.title,
-      reason: `External ACP agent "${profile.name}" requested ${req.method} (${kind})`,
+      subtitle: effectiveSubtitle,
+      command: effectiveCommand,
+      reason: `External ACP agent "${profile.name}" requested ${req.method} (self-reported kind: ${kind})`,
       automationRun,
       signal: entry.abort.signal,
       subagentId: entry.runId,
@@ -948,6 +957,30 @@ export class AcpKernelRunner {
       updated.resultText = prevResult;
     }
     return updated;
+  }
+
+  listRuns(opts?: { limit?: number; profileId?: string; agentId?: string; status?: string }): AcpRunRecord[] {
+    const lim = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 50)));
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (opts?.profileId) {
+      clauses.push('profile_id = ?');
+      params.push(opts.profileId);
+    }
+    if (opts?.agentId) {
+      clauses.push('agent_id = ?');
+      params.push(opts.agentId);
+    }
+    if (opts?.status) {
+      clauses.push('status = ?');
+      params.push(opts.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    params.push(lim);
+    const rows = this.db.db
+      .prepare(`SELECT * FROM acp_runs ${where} ORDER BY started_at_ms DESC LIMIT ?`)
+      .all(...params) as Record<string, unknown>[];
+    return rows.map(rowToRunRecord);
   }
 
   status(params: { runId?: string; agentId: string; userId: string; limit?: number }): {

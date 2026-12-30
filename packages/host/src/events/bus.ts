@@ -154,6 +154,16 @@ export class EventBus {
     return false;
   }
 
+  isDeviceForeground(deviceId: string): boolean {
+    return [...this.notifSubscribers].some((sub) => sub.deviceId === deviceId && sub.foreground);
+  }
+
+  setDeviceForeground(deviceId: string, foreground: boolean): void {
+    for (const sub of this.notifSubscribers) {
+      if (sub.deviceId === deviceId) sub.foreground = foreground;
+    }
+  }
+
   getOnlineDeviceIds(): Set<string> {
     const ids = new Set<string>();
     for (const sub of this.subscribers) {

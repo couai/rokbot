@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS automations (
   last_status TEXT,
   webhook_id TEXT,
   unattended_policy TEXT NOT NULL DEFAULT 'ask',
+  extra_allowed_tools_json TEXT NOT NULL DEFAULT '[]',
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
@@ -24,6 +25,8 @@ CREATE TABLE IF NOT EXISTS skills (
   content TEXT NOT NULL DEFAULT '',
   published_by_user_id TEXT,
   published INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  eval_json TEXT,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );

@@ -27,6 +27,7 @@ export async function runSidecarQuickReply(
   signal?: AbortSignal,
   liveStatusContext?: string,
   replyTo?: string,
+  interjectionTargetId?: string,
 ): Promise<boolean> {
   if (deps.isDemoLlmMode() || !deps.db.db.open) return false;
   try {
@@ -53,7 +54,7 @@ export async function runSidecarQuickReply(
         const full = [content, replyNote].filter(Boolean).join('\n\n');
         if (full) visible.push({ role: 'user', content: full });
       } else if (e.kind === 'send-message') {
-        if (typeof e.id === 'string' && e.id.startsWith('status-')) continue;
+        if (typeof e.id === 'string' && (e.id.startsWith('status-') || e.id.startsWith('kickoff-'))) continue;
         const msg = (e as { message?: { type?: string; content?: string } }).message;
         if (msg?.type === 'text' && msg.content?.trim()) {
           visible.push({ role: 'assistant', content: msg.content.trim() });
@@ -160,6 +161,7 @@ export async function runSidecarQuickReply(
       kind: 'send-message',
       id: `side-${uuid().slice(0, 12)}`,
       streaming: false,
+      ...(interjectionTargetId ? { interjectionTargetId } : {}),
       message: { type: 'text', content: cleaned },
       timestampMs: Date.now(),
     });

@@ -4,6 +4,7 @@ import { CUA_EFFICIENCY_CASES } from './cua-efficiency.js';
 import { EXPANDED_BATCH1_CASES } from './expanded-scenarios-b1.js';
 import { EXPANDED_BATCH2_CASES } from './expanded-scenarios-b2.js';
 import { INTERJECTION_DUAL_BRAIN_CASES } from './interjection-dual-brain.js';
+import { MEMORY_RETRIEVAL_EVAL_CASES } from './memory-retrieval-eval.js';
 import { PRODUCT_POLISH_CASES } from './product-polish.js';
 import { RELIABILITY_CASES } from './reliability.js';
 import { RESPONSIVENESS_CASES } from './responsiveness.js';
@@ -15,6 +16,7 @@ export const ALL_BENCH_CASES: readonly BenchCaseSpec[] = [
   ...INTERJECTION_DUAL_BRAIN_CASES,
   ...PRODUCT_POLISH_CASES,
   ...RELIABILITY_CASES,
+  ...MEMORY_RETRIEVAL_EVAL_CASES,
   ...ARCHITECTURE_STRESS_CASES,
   ...CUA_EFFICIENCY_CASES,
   ...EXPANDED_BATCH1_CASES,

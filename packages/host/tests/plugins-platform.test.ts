@@ -459,6 +459,8 @@ describe('Host Unified Plugin Platform + UI Extension Engine', () => {
       'markdown-exporter',
       'webhook-automator',
       'agy-remote',
+      'agent-notes',
+      'rokbot-schedule',
     ]);
 
     for (const manifest of BUILTIN_PLUGIN_CATALOG) {
@@ -479,7 +481,10 @@ describe('Host Unified Plugin Platform + UI Extension Engine', () => {
       tools: { name: string }[];
     };
 
-    expect(rt.slots['chat.composer.actions'].map((s) => s.pluginId)).toEqual(['webhook-automator']);
+    expect(rt.slots['chat.composer.actions'].map((s) => s.pluginId)).toEqual([
+      'agent-notes',
+      'webhook-automator',
+    ]);
     expect(rt.slots['chat.header.actions'].map((s) => s.pluginId)).toEqual(['markdown-exporter']);
     expect(rt.tools.some((t) => t.name === 'plugin_fire_webhook')).toBe(true);
     expect(rt.tools.some((t) => t.name === 'plugin_translate_text')).toBe(false);

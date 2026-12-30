@@ -642,6 +642,7 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
       '<div class="field-group" style="margin:0;flex:1"><label class="field-label">' + esc(t('上下文窗口 (支持 128k / 1m)', 'Context Window')) + '</label><input class="input mono" id="qtCtx" value="' + esc(curCtx ? String(curCtx) : '') + '" placeholder="1048576" /></div>' +
       '<div class="field-group" style="margin:0;flex:1"><label class="field-label">' + esc(t('自动压缩阈值', 'Compaction Threshold')) + '</label><input class="input mono" id="qtSum" value="' + esc(curSum ? String(curSum) : '') + '" placeholder="400000" /></div>' +
       '</div>' +
+      contextModeHintHtml(prof) +
       '<div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:6px">' + esc(t('价格配置 ($ / 1M Tokens)', 'Pricing ($ / 1M Tokens)')) + '</div>' +
       '<div class="row" style="gap:8px;margin-bottom:12px">' +
       '<div class="field-group" style="margin:0;flex:1"><label class="field-label">' + esc(t('输入', 'Input')) + '</label><input class="input mono" id="qtPriceIn" type="number" step="any" min="0" value="' + esc(curPrice.input != null ? String(curPrice.input) : '') + '" /></div>' +
@@ -680,7 +681,7 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
         e.preventDefault();
         var ctxVal = parseTokenShorthand(document.getElementById('qtCtx').value);
         var sumVal = parseTokenShorthand(document.getElementById('qtSum').value);
-        var patch = { contextMode: 'manual' };
+        var patch = {};
         if (ctxVal > 0) patch.contextWindowTokens = ctxVal;
         if (sumVal > 0) patch.summaryThresholdTokens = sumVal;
         var pin = document.getElementById('qtPriceIn').value.trim();
@@ -726,7 +727,8 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
       '<div class="field-group"><label class="field-label">' + esc(t('档案显示名称', 'Profile Name')) + '</label><input class="input" id="prfName" value="' + esc(existing ? existing.name : '') + '" placeholder="GPT-4o / Claude Sonnet" required /></div>' +
       '<div class="field-group"><label class="field-label">Model ID</label><input class="input mono" id="prfModel" value="' + esc(existing ? existing.model : '') + '" placeholder="gpt-4o" required /></div>' +
       '<div class="field-group"><div class="row" style="justify-content:space-between;margin-bottom:6px;flex-wrap:wrap;gap:4px"><label class="field-label" style="margin:0">' + esc(t('上下文窗口 (Tokens)', 'Context Window')) + '</label><div class="row" style="gap:4px;flex-wrap:wrap">' + ctxChips + '</div></div>' +
-      '<div class="row" style="gap:8px"><input class="input mono" id="prfCtx" style="flex:1" value="' + esc(String(curCtx)) + '" placeholder="128000 / 1m" /><input class="input mono" id="prfSum" style="flex:1" value="' + esc(String(curSum)) + '" placeholder="96000 / 400k" title="' + esc(t('自动摘要阈值', 'Summary threshold')) + '" /></div></div>' +
+      '<div class="row" style="gap:8px"><input class="input mono" id="prfCtx" style="flex:1" value="' + esc(String(curCtx)) + '" placeholder="128000 / 1m" /><input class="input mono" id="prfSum" style="flex:1" value="' + esc(String(curSum)) + '" placeholder="96000 / 400k" title="' + esc(t('自动摘要阈值', 'Summary threshold')) + '" /></div>' +
+      contextModeHintHtml(existing) + '</div>' +
       '<div class="field-group"><div class="row" style="justify-content:space-between;margin-bottom:6px"><label class="field-label" style="margin:0">' + esc(t('价格 ($ / 1M Tokens，留空自动使用参考价)', 'Pricing ($ / 1M Tokens)')) + '</label>' +
       '<span class="badge" id="prfPriceSrcBadge">' + esc(curPrice ? priceSourceLabel(curPrice.source) : t('自动参考价', 'Auto ref')) + '</span></div>' +
       '<div class="row" style="gap:6px">' +
@@ -788,9 +790,9 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
           model: document.getElementById('prfModel').value.trim(),
           efforts: profEffPr,
           contextWindowTokens: ctxVal,
-          summaryThresholdTokens: sumVal,
-          contextMode: 'manual'
+          summaryThresholdTokens: sumVal
         };
+        if (!existing) nextItem.contextMode = 'auto';
         var pInRaw = document.getElementById('prfPriceIn').value.trim();
         var pOutRaw = document.getElementById('prfPriceOut').value.trim();
         if (prfPriceDirty && pInRaw !== '' && pOutRaw !== '') {

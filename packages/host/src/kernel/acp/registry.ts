@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { probeCliExecutable } from '../../plugins/coding-workbench/codex-bridge.js';
 import type { HostDatabase } from '../../storage/db.js';
 import { AcpAgentConnection } from './client.js';
 import {
@@ -159,6 +160,7 @@ export function hasEnabledAcpAgentsForCaller(
 export interface AcpProbeResult {
   ok: boolean;
   profileId: string;
+  executable?: string;
   latencyMs: number;
   protocolVersion?: number;
   agentInfo?: AcpInitializeResult['agentInfo'];
@@ -241,30 +243,41 @@ export class AcpAgentRegistry {
     return true;
   }
 
-  async probeAgent(
-    id: string,
+  private async runProbe(
+    spec: {
+      profileId: string;
+      command: string;
+      args: string[];
+      env?: Record<string, string>;
+      sandbox: AcpSandboxMode;
+      allowedCwds?: string[];
+      extraReadPaths?: string[];
+      extraWritePaths?: string[];
+    },
     opts?: { cwd?: string; userId?: string; agentId?: string; timeoutMs?: number },
   ): Promise<AcpProbeResult> {
-    const profile = this.getProfile(id);
-    if (!profile) {
+    const started = Date.now();
+    const exeCheck = await probeCliExecutable(spec.command);
+    if (!exeCheck.available) {
       return {
         ok: false,
-        profileId: id,
-        latencyMs: 0,
-        error: `ACP agent profile not found: ${id}`,
+        profileId: spec.profileId,
+        executable: spec.command,
+        latencyMs: Date.now() - started,
+        error: `executable not found: ${spec.command}`,
       };
     }
-    const started = Date.now();
-    const cwd = opts?.cwd ?? profile.allowedCwds?.[0] ?? os.tmpdir();
+    const resolvedExe = exeCheck.path ?? spec.command;
+    const cwd = opts?.cwd ?? spec.allowedCwds?.[0] ?? os.tmpdir();
     const conn = new AcpAgentConnection({
-      executable: profile.command,
-      args: profile.args,
+      executable: resolvedExe,
+      args: spec.args,
       cwd,
-      allowedCwds: profile.allowedCwds,
-      extraReadPaths: profile.extraReadPaths,
-      extraWritePaths: profile.extraWritePaths,
-      sandbox: profile.sandbox,
-      profileEnv: profile.env,
+      allowedCwds: spec.allowedCwds,
+      extraReadPaths: spec.extraReadPaths,
+      extraWritePaths: spec.extraWritePaths,
+      sandbox: spec.sandbox,
+      profileEnv: spec.env,
       db: this.db,
       userId: opts?.userId,
       agentId: opts?.agentId,
@@ -281,24 +294,101 @@ export class AcpAgentRegistry {
       ]);
       return {
         ok: true,
-        profileId: profile.id,
+        profileId: spec.profileId,
+        executable: resolvedExe,
         latencyMs: Date.now() - started,
         protocolVersion: init.protocolVersion,
         agentInfo: init.agentInfo,
         agentCapabilities: init.agentCapabilities,
         authMethods: init.authMethods,
-        ...(conn.stderrTail ? { stderrTail: conn.stderrTail } : {}),
+        ...(conn.stderrTail ? { stderrTail: conn.scrub(conn.stderrTail) } : {}),
       };
     } catch (err) {
+      const rawErr = err instanceof Error ? err.message : String(err);
       return {
         ok: false,
-        profileId: profile.id,
+        profileId: spec.profileId,
+        executable: resolvedExe,
         latencyMs: Date.now() - started,
-        ...(conn.stderrTail ? { stderrTail: conn.stderrTail } : {}),
-        error: err instanceof Error ? err.message : String(err),
+        ...(conn.stderrTail ? { stderrTail: conn.scrub(conn.stderrTail) } : {}),
+        error: conn.scrub(rawErr),
       };
     } finally {
       conn.close();
     }
+  }
+
+  async probeSpec(
+    input: {
+      command: string;
+      args?: string[] | string;
+      env?: Record<string, string>;
+      sandbox?: AcpSandboxMode;
+      allowedCwds?: string[];
+      extraReadPaths?: string[];
+      extraWritePaths?: string[];
+    },
+    opts?: { cwd?: string; userId?: string; agentId?: string; timeoutMs?: number },
+  ): Promise<AcpProbeResult> {
+    const command = typeof input.command === 'string' ? input.command.trim() : '';
+    if (!command) {
+      return { ok: false, profileId: 'adhoc', latencyMs: 0, error: 'command is required' };
+    }
+    const sandbox: AcpSandboxMode =
+      input.sandbox === 'read-only' || input.sandbox === 'none' ? input.sandbox : 'workspace-write';
+    const args = Array.isArray(input.args)
+      ? input.args.filter((x): x is string => typeof x === 'string')
+      : typeof input.args === 'string' && input.args.trim()
+        ? input.args.trim().split(/\s+/)
+        : [];
+    const env =
+      input.env && typeof input.env === 'object' && !Array.isArray(input.env)
+        ? Object.fromEntries(
+            Object.entries(input.env)
+              .filter(([k, v]) => Boolean(k.trim()) && typeof v === 'string')
+              .map(([k, v]) => [k.trim(), v]),
+          )
+        : undefined;
+    return this.runProbe(
+      {
+        profileId: 'adhoc',
+        command,
+        args,
+        env,
+        sandbox,
+        allowedCwds: Array.isArray(input.allowedCwds) ? input.allowedCwds : undefined,
+        extraReadPaths: Array.isArray(input.extraReadPaths) ? input.extraReadPaths : undefined,
+        extraWritePaths: Array.isArray(input.extraWritePaths) ? input.extraWritePaths : undefined,
+      },
+      opts,
+    );
+  }
+
+  async probeAgent(
+    id: string,
+    opts?: { cwd?: string; userId?: string; agentId?: string; timeoutMs?: number },
+  ): Promise<AcpProbeResult> {
+    const profile = this.getProfile(id);
+    if (!profile) {
+      return {
+        ok: false,
+        profileId: id,
+        latencyMs: 0,
+        error: `ACP agent profile not found: ${id}`,
+      };
+    }
+    return this.runProbe(
+      {
+        profileId: profile.id,
+        command: profile.command,
+        args: profile.args,
+        env: profile.env,
+        sandbox: profile.sandbox,
+        allowedCwds: profile.allowedCwds,
+        extraReadPaths: profile.extraReadPaths,
+        extraWritePaths: profile.extraWritePaths,
+      },
+      opts,
+    );
   }
 }

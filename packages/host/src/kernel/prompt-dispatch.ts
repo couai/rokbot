@@ -36,7 +36,7 @@ interface PromptDispatchDeps {
   isDemoLlmMode: () => boolean;
   onUserTurnAdmitted?: (agentId: string) => void;
   runSidecarQuickReply: (agent: AgentRecord, userId: string, prompt: string, signal?: AbortSignal,
-    liveStatusContext?: string, replyTo?: string) => Promise<boolean>;
+    liveStatusContext?: string, replyTo?: string, interjectionTargetId?: string) => Promise<boolean>;
 }
 
 /** Commit once, then notify subscribers and route the admitted work to exactly one owner. */
@@ -50,6 +50,9 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
   const finishAdmitted = () => deps.pendingWorkLedger.endTurn(pendingWorkKey);
   const generation = deps.turns.current(input.agentId);
   const admittedWhileActive = generation && !generation.signal.aborted;
+  const lastAdmittedSeq = appended.reduce((max, entry) => (
+    typeof entry.seq === 'number' && entry.seq > max ? entry.seq : max
+  ), 0);
   const enqueueAdmitted = (regeneratedFromEntryId?: string) => {
     if (!deps.db.db.open || deps.pendingWorkLedger.shuttingDown) return;
     // A sidecar may finish classifying after a stop, fresh start or rollback.
@@ -57,6 +60,7 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
     if (admittedWhileActive && generation.steeringDiscarded) return finishAdmitted();
     void deps.executeTurn(input.agentId, input.userId, promptText, regeneratedFromEntryId, {
       pendingWorkKey,
+      ...(lastAdmittedSeq > 0 ? { targetUserSeq: lastAdmittedSeq } : {}),
       ...(input.role ? { role: input.role } : {}),
       ...(input.automationRun ? { automationRun: input.automationRun } : {}),
     });
@@ -264,7 +268,15 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
           const sidePromise = (async () => {
             let ok = false;
             try {
-              ok = await deps.runSidecarQuickReply(agent, input.userId, promptText, generation?.signal, undefined, input.replyTo);
+              ok = await deps.runSidecarQuickReply(
+                agent,
+                input.userId,
+                promptText,
+                generation?.signal,
+                undefined,
+                input.replyTo,
+                createdUserEntry?.id,
+              );
             } catch {
               ok = false;
             }
@@ -353,6 +365,7 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
                 generation?.signal,
                 undefined,
                 input.replyTo,
+                createdUserEntry?.id,
               );
               if (ok) return finishAdmitted();
             }

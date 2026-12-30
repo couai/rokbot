@@ -354,6 +354,26 @@ describe('Frontdesk triage, optional JEV routing, and 4-way interjection', () =>
     expect(histRes).toEqual({ intent: 'SCREEN_HISTORY_QA', source: 'decision', latencyMs: 12 });
     expect(isVisualDetailQuestion('刚才那个人穿什么颜色衣服？')).toBe(true);
     expect(isVisualDetailQuestion('Summarize the plot so far')).toBe(false);
+
+    // P2 #2: simple voice greetings/acknowledgements return NO_SCREEN even when vision is active
+    for (const phrase of ['你好', '收到', '好的', 'ok', 'got it']) {
+      expect(
+        await classifyVoiceScreenIntent({
+          userText: phrase,
+          screenVisionActive: true,
+          hasBufferedFrame: true,
+        }),
+      ).toEqual({ intent: 'NO_SCREEN', source: 'heuristic' });
+    }
+    expect(
+      (
+        await classifyVoiceScreenIntent({
+          userText: '好的，帮我看一下这个报错',
+          screenVisionActive: true,
+          hasBufferedFrame: true,
+        })
+      ).intent,
+    ).toBe('FRESH_SCREEN_QA');
   });
 
   it('uses Vision Side-Branch when voice model is text-only and cancels running workers on CancelMainThreadTask', async () => {

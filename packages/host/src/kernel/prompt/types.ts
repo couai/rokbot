@@ -65,6 +65,8 @@ export interface AssemblePromptParams extends ExecutionPromptEnv {
   modelSupportsVision?: boolean;
   syncedAttachments?: Array<{ name: string; hostPath: string; boxPath: string }>;
   extraRuntimeSections?: Array<{ key: string; content: string }>;
+  /** Optional skill catalog override for read-only ablation evaluation replay. */
+  skillOverride?: ReadonlyArray<{ id: string; name: string; description: string }>;
 }
 
 export interface RuntimeContextSection {

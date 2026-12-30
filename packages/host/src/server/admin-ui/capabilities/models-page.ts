@@ -84,7 +84,7 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
               var nextSum = pr.summaryThresholdTokens && pr.summaryThresholdTokens < overrideCtx
                 ? pr.summaryThresholdTokens
                 : Math.round(overrideCtx * 0.75);
-              return Object.assign({}, pr, { contextWindowTokens: overrideCtx, summaryThresholdTokens: nextSum, contextMode: 'manual' });
+              return Object.assign({}, pr, { contextWindowTokens: overrideCtx, summaryThresholdTokens: nextSum });
             });
           }
         }
@@ -415,6 +415,7 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
             '<div class="field-group hero-quick-field" style="margin:0;width:160px"><label class="field-label">' + esc(t('自动压缩阈值', 'Compaction Threshold')) + '</label><input class="input mono" id="heroSumInput" style="height:32px;font-size:12.5px" placeholder="400k / 75%" value="' + esc(curSumShort) + '" /></div>' +
             '<button type="button" class="btn btn-sm" id="heroSaveCtxBtn" style="height:32px">' + esc(t('保存生效', 'Save & Apply')) + '</button>' +
             '</div>' +
+            contextModeHintHtml(defProfile) +
             '<div style="font-size:11px;color:var(--text-muted)">' + esc(t('支持简写（如 128k、200k、1m）或精确 token 数；仅修改当前主模型，不会被备用模型压低。', 'Supports shorthand (128k, 200k, 1m) or exact tokens; updates only this model without being clamped by fallbacks.')) + '</div>' +
             '</div>'
           : '<div style="display:flex;flex-direction:column;gap:8px">' +

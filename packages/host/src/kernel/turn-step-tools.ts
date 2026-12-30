@@ -1,7 +1,9 @@
+import type { PromptRole } from './prompt/types.js';
 import type { AutomationRunContext } from './scheduler/types.js';
 import { StreamingToolPrefetcher } from './engine/tool-framework.js';
 import { pathAccessApprovalReview } from './path-access-approval.js';
 import type { ToolCall, ToolSpec } from './providers/types.js';
+import { isToolDeniedByRolePolicy } from './tools/role-policy.js';
 import type { ToolExecutionResult, ToolRunner } from './tools.js';
 import type { ToolInteraction } from './turn-tool-pause.js';
 
@@ -11,6 +13,7 @@ interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | '
   offeredTools: ToolSpec[];
   modelSupportsVision: boolean;
   proactiveTurn?: boolean;
+  role?: PromptRole;
   automationRun?: AutomationRunContext;
   approvalExpiredFallback?: boolean;
   offeredToolNames: ReadonlySet<string>;
@@ -24,6 +27,7 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
   const isReadOnly = (tc: ToolCall) => tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId });
   const checkAutoReview = (tc: ToolCall) => tools.checkAutoReview(speaker.id, userId, tc.name, tc.arguments, requestId);
   const prefetcher = new StreamingToolPrefetcher<ToolExecutionResult>({ maxConcurrency: 8, isReadOnly });
+  let activeModel: { providerId: string; model: string; profileId?: string } | undefined;
 
   function executeApproved(tc: ToolCall, signal: AbortSignal) {
     return tools.execute(speaker.id, userId, tc.name, tc.arguments, {
@@ -37,6 +41,7 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
       proactiveTurn: context.proactiveTurn,
       automationRun: context.automationRun,
       approvalExpiredFallback: context.approvalExpiredFallback,
+      ...(activeModel ? { activeModel } : {}),
       signal,
     });
   }
@@ -45,8 +50,12 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
     isReadOnly,
     checkAutoReview,
     executeApproved,
+    setActiveModel(model?: { providerId: string; model: string; profileId?: string }) {
+      activeModel = model;
+    },
     prefetch(tc: ToolCall) {
       if (!offeredToolNames.has(tc.name) || !isReadOnly(tc)) return;
+      if (isToolDeniedByRolePolicy(tc.name, context.role, context.automationRun)) return;
       const review = checkAutoReview(tc);
       const allowed = !review.required && !review.blocked && !stepSignal.aborted &&
         !pathAccessApprovalReview(tools, speaker.id, userId, tc.name, tc.arguments);

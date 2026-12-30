@@ -91,6 +91,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -428,13 +429,6 @@ fun HomeScreen(
                 scrollPositionHolder.index = listState.firstVisibleItemIndex
                 scrollPositionHolder.offset = listState.firstVisibleItemScrollOffset
             }
-        }
-    }
-    var itemAnimationsEnabled by remember { mutableStateOf(false) }
-    LaunchedEffect(isBackSwipePreview) {
-        if (!isBackSwipePreview) {
-            delay(360L)
-            itemAnimationsEnabled = true
         }
     }
     val liveGateway by repository.api.liveGatewayUrl.collectAsState()
@@ -1054,9 +1048,7 @@ fun HomeScreen(
                                                         isSwipeOpen = openSwipeAgentId == agent.id,
                                                         rowActions = rowActions,
                                                         isListScrolling = isListScrollingProvider,
-                                                        modifier = if (itemAnimationsEnabled && !reducedMotion) {
-                                                            Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
-                                                        } else Modifier
+                                                        modifier = Modifier
                                                     )
                                                 }
                                             }
@@ -1152,9 +1144,7 @@ fun HomeScreen(
                                                             isSwipeOpen = openSwipeAgentId == agent.id,
                                                             rowActions = rowActions,
                                                             isListScrolling = isListScrollingProvider,
-                                                            modifier = if (itemAnimationsEnabled && !reducedMotion) {
-                                                                Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
-                                                            } else Modifier
+                                                            modifier = Modifier
                                                         )
                                                     }
                                                 }
@@ -1187,9 +1177,7 @@ fun HomeScreen(
                                                 isSwipeOpen = openSwipeAgentId == agent.id,
                                                 rowActions = rowActions,
                                                 isListScrolling = isListScrollingProvider,
-                                                modifier = if (itemAnimationsEnabled && !reducedMotion) {
-                                                    Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
-                                                } else Modifier
+                                                modifier = Modifier
                                             )
                                         }
                                     }
@@ -2998,6 +2986,8 @@ private fun HiddenChatsSectionRow(
     }
 }
 
+private val PinnedTileClipShape = RoundedCornerShape(18.dp)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PinnedStrip(
@@ -3015,16 +3005,24 @@ private fun PinnedStrip(
     val reducedMotion = LocalReducedMotion.current
     val tileHeightDp = 136.dp
     val rowGapDp = 8.dp
+    val config = LocalConfiguration.current
+    val initialWidthPx = with(density) { (config.screenWidthDp.dp - 24.dp).coerceAtLeast(1.dp).toPx() }
+    var containerWidthPx by remember(initialWidthPx) { mutableFloatStateOf(initialWidthPx) }
 
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 12.dp)
+            .onSizeChanged { sz ->
+                if (sz.width > 0 && containerWidthPx != sz.width.toFloat()) {
+                    containerWidthPx = sz.width.toFloat()
+                }
+            }
     ) {
         val totalRows = ((pinnedAgents.size + 2) / 3).coerceAtLeast(1)
         val totalHeightDp = tileHeightDp * totalRows + rowGapDp * (totalRows - 1).coerceAtLeast(0)
-        val containerWidthPx = with(density) { maxWidth.toPx() }
-        val slotWidthDp = maxWidth / 3f
+        val maxWidthDp = with(density) { containerWidthPx.toDp() }
+        val slotWidthDp = maxWidthDp / 3f
         val slotWidthPx = containerWidthPx / 3f
         val rowHeightPx = with(density) { tileHeightDp.toPx() }
         val rowGapPx = with(density) { rowGapDp.toPx() }
@@ -3074,7 +3072,7 @@ private fun PinnedStrip(
                             .height(tileHeightDp)
                             .onPlaced { coordsRef[0] = it }
                             .rokBotPressScale(pressedScale = 0.96f, interactionSource = tileInteraction)
-                            .clip(SquircleShape(18.dp))
+                            .clip(PinnedTileClipShape)
                             .combinedClickable(
                                 interactionSource = tileInteraction,
                                 indication = null,
@@ -3096,7 +3094,7 @@ private fun PinnedStrip(
                         ) {
                             AgentAvatar(
                                 agent = agent,
-                                allAgents = allAgents,
+                                allAgents = if (agent.isGroup) allAgents else emptyList(),
                                 gatewayUrl = gatewayUrl,
                                 size = 96.dp,
                                 showRunningDot = false,
@@ -3316,14 +3314,6 @@ private fun HomeAgentRow(
     isListScrolling: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
-    val onSwipeOpenChange: (Boolean) -> Unit = remember(rowActions, agent.id) { { open -> rowActions.onSwipeOpenChange(agent.id, open) } }
-    val onClick: () -> Unit = remember(rowActions, agent.id) { { rowActions.onClickAgent(agent.id) } }
-    val onLongPressWithBounds: (Rect) -> Unit = remember(rowActions, agent) { { bounds -> rowActions.onLongPressAgent(agent, bounds) } }
-    val onToggleRead: () -> Unit = remember(rowActions, agent, groupKey) { { rowActions.onToggleRead(agent, groupKey) } }
-    val onTogglePin: () -> Unit = remember(rowActions, agent) { { rowActions.onTogglePin(agent) } }
-    val onHide: () -> Unit = remember(rowActions, agent) { { rowActions.onHide(agent) } }
-    @Suppress("UNUSED_VARIABLE") val onDelete: () -> Unit = remember(rowActions, agent) { { rowActions.onDelete(agent) } }
-    val onPrewarm: () -> Unit = remember(rowActions, agent.id) { { rowActions.onPrewarm(agent.id) } }
     val colors = RokBotPalette
     val isZh = LocalIsChinese.current
     val rowHeightDp = 80.dp
@@ -3331,8 +3321,8 @@ private fun HomeAgentRow(
     val density = LocalDensity.current
     val hostView = LocalView.current
     val scope = rememberCoroutineScope()
-    val coordsRef = remember(agent.id) { arrayOfNulls<LayoutCoordinates>(1) }
-    val rowInteraction = remember(agent.id) { MutableInteractionSource() }
+    val coordsRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val rowInteraction = remember { MutableInteractionSource() }
     val isUnread = groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0
     val showUnreadDot = TranscriptNormalizer.shouldShowUnreadDot(agent, groupKey)
 
@@ -3340,12 +3330,56 @@ private fun HomeAgentRow(
     val trailingSnapPx = with(density) { 148.dp.toPx() }
     val fullSwipeThresholdPx = with(density) { 176.dp.toPx() }
     val disarmHysteresisPx = with(density) { 14.dp.toPx() }
-    val offsetX = remember(agent.id) { Animatable(0f) }
-    var leadingArmed by remember(agent.id) { mutableStateOf(false) }
+    val offsetX = remember { Animatable(0f) }
+    var leadingArmed by remember { mutableStateOf(false) }
 
+    val latestAgent by rememberUpdatedState(agent)
+    val latestGroupKey by rememberUpdatedState(groupKey)
+    val latestReducedMotion by rememberUpdatedState(reducedMotion)
+    val latestIsListScrolling by rememberUpdatedState(isListScrolling)
+    val latestRowActions by rememberUpdatedState(rowActions)
+    val latestLeadingSnapPx by rememberUpdatedState(leadingSnapPx)
+    val latestTrailingSnapPx by rememberUpdatedState(trailingSnapPx)
+    val latestFullSwipeThresholdPx by rememberUpdatedState(fullSwipeThresholdPx)
+    val latestDisarmHysteresisPx by rememberUpdatedState(disarmHysteresisPx)
+
+    val onSwipeOpenChange: (Boolean) -> Unit = remember {
+        { open -> latestRowActions.onSwipeOpenChange(latestAgent.id, open) }
+    }
+    val onClick: () -> Unit = remember {
+        { latestRowActions.onClickAgent(latestAgent.id) }
+    }
+    val onLongPressWithBounds: (Rect) -> Unit = remember {
+        { bounds -> latestRowActions.onLongPressAgent(latestAgent, bounds) }
+    }
+    val onToggleRead: () -> Unit = remember {
+        { latestRowActions.onToggleRead(latestAgent, latestGroupKey) }
+    }
+    val onTogglePin: () -> Unit = remember {
+        { latestRowActions.onTogglePin(latestAgent) }
+    }
+    val onHide: () -> Unit = remember {
+        { latestRowActions.onHide(latestAgent) }
+    }
+    val onPrewarm: () -> Unit = remember {
+        { latestRowActions.onPrewarm(latestAgent.id) }
+    }
+
+    val showLeadingSwipe by remember { derivedStateOf { offsetX.value > 0.5f } }
+    val showTrailingSwipe by remember { derivedStateOf { offsetX.value < -0.5f } }
+    val boundAgentIdRef = remember { arrayOf(agent.id) }
+    SideEffect {
+        if (boundAgentIdRef[0] != agent.id) {
+            boundAgentIdRef[0] = agent.id
+            if (offsetX.value != 0f) {
+                scope.launch { offsetX.snapTo(0f) }
+            }
+            if (leadingArmed) leadingArmed = false
+        }
+    }
     LaunchedEffect(isSwipeOpen) {
         if (!isSwipeOpen && kotlin.math.abs(offsetX.value) > 0.5f) {
-            if (reducedMotion) offsetX.snapTo(0f) else offsetX.animateTo(0f, HomeSwipeSpring)
+            if (latestReducedMotion) offsetX.snapTo(0f) else offsetX.animateTo(0f, HomeSwipeSpring)
             leadingArmed = false
         }
     }
@@ -3355,8 +3389,8 @@ private fun HomeAgentRow(
         modifier = modifier
             .fillMaxWidth()
             .height(rowHeightDp)
-            .clip(RectangleShape)
-            .pointerInput(agent.id, reducedMotion) {
+            .then(if (showLeadingSwipe || showTrailingSwipe) Modifier.clip(RectangleShape) else Modifier)
+            .pointerInput(Unit) {
                 val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -3367,6 +3401,11 @@ private fun HomeAgentRow(
                     var yieldedToVertical = false
                     val velocityTracker = VelocityTracker()
                     velocityTracker.addPosition(down.uptimeMillis, down.position)
+                    val lSnap = latestLeadingSnapPx
+                    val tSnap = latestTrailingSnapPx
+                    val fullThresh = latestFullSwipeThresholdPx
+                    val disarmHyst = latestDisarmHysteresisPx
+                    val rMotion = latestReducedMotion
 
                     while (true) {
                         val event = awaitPointerEvent()
@@ -3392,14 +3431,14 @@ private fun HomeAgentRow(
                         if (horizontalLocked) {
                             change.consume()
                             val target = (startOffset + totalDx).coerceIn(
-                                -trailingSnapPx * 1.12f,
-                                fullSwipeThresholdPx * 1.12f
+                                -tSnap * 1.12f,
+                                fullThresh * 1.12f
                             )
                             val wasArmed = leadingArmed
                             val nowArmed = if (wasArmed) {
-                                target >= (fullSwipeThresholdPx - disarmHysteresisPx)
+                                target >= (fullThresh - disarmHyst)
                             } else {
-                                target >= fullSwipeThresholdPx
+                                target >= fullThresh
                             }
                             if (nowArmed != wasArmed) {
                                 leadingArmed = nowArmed
@@ -3417,9 +3456,9 @@ private fun HomeAgentRow(
                                 dragPx = cur,
                                 velocityXPxPerSec = vx,
                                 leadingArmed = leadingArmed,
-                                snapThresholdPx = leadingSnapPx,
-                                fullSwipeThresholdPx = fullSwipeThresholdPx,
-                                disarmHysteresisPx = disarmHysteresisPx
+                                snapThresholdPx = lSnap,
+                                fullSwipeThresholdPx = fullThresh,
+                                disarmHysteresisPx = disarmHyst
                             )) {
                                 LeadingSwipeOutcome.FULL_COMMIT -> {
                                     RokBotHaptics.confirm(hostView)
@@ -3427,39 +3466,37 @@ private fun HomeAgentRow(
                                     onToggleRead()
                                     onSwipeOpenChange(false)
                                     scope.launch {
-                                        if (reducedMotion) offsetX.snapTo(0f) else offsetX.animateTo(0f, HomeSwipeSpring)
+                                        if (rMotion) offsetX.snapTo(0f) else offsetX.animateTo(0f, HomeSwipeSpring)
                                     }
                                 }
                                 LeadingSwipeOutcome.SNAP_OPEN -> {
                                     leadingArmed = false
                                     onSwipeOpenChange(true)
                                     scope.launch {
-                                        if (reducedMotion) offsetX.snapTo(leadingSnapPx) else offsetX.animateTo(leadingSnapPx, HomeSwipeSpring)
+                                        if (rMotion) offsetX.snapTo(lSnap) else offsetX.animateTo(lSnap, HomeSwipeSpring)
                                     }
                                 }
                                 LeadingSwipeOutcome.CLOSE -> {
                                     leadingArmed = false
                                     onSwipeOpenChange(false)
                                     scope.launch {
-                                        if (reducedMotion) offsetX.snapTo(0f) else offsetX.animateTo(0f, HomeSwipeSpring)
+                                        if (rMotion) offsetX.snapTo(0f) else offsetX.animateTo(0f, HomeSwipeSpring)
                                     }
                                 }
                             }
                         } else {
                             leadingArmed = false
-                            val openTrailing = cur <= -trailingSnapPx * 0.45f || vx <= -550f
+                            val openTrailing = cur <= -tSnap * 0.45f || vx <= -550f
                             onSwipeOpenChange(openTrailing)
-                            val target = if (openTrailing) -trailingSnapPx else 0f
+                            val target = if (openTrailing) -tSnap else 0f
                             scope.launch {
-                                if (reducedMotion) offsetX.snapTo(target) else offsetX.animateTo(target, HomeSwipeSpring)
+                                if (rMotion) offsetX.snapTo(target) else offsetX.animateTo(target, HomeSwipeSpring)
                             }
                         }
                     }
                 }
             }
     ) {
-        val showLeadingSwipe by remember(offsetX) { derivedStateOf { offsetX.value > 0.5f } }
-        val showTrailingSwipe by remember(offsetX) { derivedStateOf { offsetX.value < -0.5f } }
         if (showLeadingSwipe) {
             Box(
                 modifier = Modifier
@@ -3603,11 +3640,11 @@ private fun HomeAgentRow(
         }
 
         // Foreground row content: 80.dp height, 48.dp avatar, 10.dp unread red dot, marginH=12, padStart=8, padEnd=10, gap=14
-        LaunchedEffect(rowInteraction, agent.id) {
+        LaunchedEffect(rowInteraction) {
             rowInteraction.interactions.collect { interaction ->
                 if (interaction is PressInteraction.Press) {
                     delay(150L)
-                    if (!isListScrolling()) {
+                    if (!latestIsListScrolling()) {
                         onPrewarm()
                     }
                 }
@@ -3749,9 +3786,17 @@ private fun HomeAgentRow(
                             TranscriptNormalizer.parseRichPreview(agent, groupKey, allAgents, isZh)
                         }
                         val baseColor = if (groupKey == HomeGroupKey.PENDING) colors.warning else colors.textSecondary
-                        val richPreview = remember(parsedPreview.body, baseColor, colors.textPrimary, colors.bgSurface2) {
-                            buildRichPreviewAnnotatedString(
-                                raw = parsedPreview.body,
+                        val previewBody = parsedPreview.body
+                        val hasInlineStyleMarkers = remember(previewBody) {
+                            previewBody.contains("**") ||
+                                previewBody.contains('`') ||
+                                previewBody.contains("~~") ||
+                                previewBody.contains("__")
+                        }
+                        val richPreview = remember(previewBody, hasInlineStyleMarkers, baseColor, colors.textPrimary, colors.bgSurface2) {
+                            if (!hasInlineStyleMarkers) null
+                            else buildRichPreviewAnnotatedString(
+                                raw = previewBody,
                                 baseColor = baseColor,
                                 strongColor = colors.textPrimary,
                                 codeBg = colors.bgSurface2,
@@ -3825,15 +3870,26 @@ private fun HomeAgentRow(
                                     )
                                 }
                             }
-                            if (parsedPreview.body.isNotEmpty()) {
-                                Text(
-                                    text = richPreview,
-                                    color = baseColor,
-                                    fontSize = RokBotType.listPreviewSize,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
+                            if (previewBody.isNotEmpty()) {
+                                if (richPreview != null) {
+                                    Text(
+                                        text = richPreview,
+                                        color = baseColor,
+                                        fontSize = RokBotType.listPreviewSize,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                } else {
+                                    Text(
+                                        text = previewBody,
+                                        color = baseColor,
+                                        fontSize = RokBotType.listPreviewSize,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
                             }
                         }
                     }

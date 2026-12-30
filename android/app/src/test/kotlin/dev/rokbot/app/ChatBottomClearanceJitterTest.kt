@@ -2,6 +2,7 @@ package dev.rokbot.app
 
 import dev.rokbot.app.ui.chat.ChatTranscriptLayoutRules
 import dev.rokbot.app.ui.chat.FloatingSuggestionSwipeAction
+import dev.rokbot.app.ui.chat.evaluateFloatingSuggestionChipSwipeRemove
 import dev.rokbot.app.ui.chat.evaluateFloatingSuggestionSwipeDismiss
 import dev.rokbot.app.ui.chat.evaluateSuggestionRowSwipeRemove
 import org.junit.Assert.assertEquals
@@ -175,6 +176,51 @@ class ChatBottomClearanceJitterTest {
             totalDyPx = 4f,
             touchSlopPx = slop,
             removeThresholdPx = threshold,
+            released = true
+        )
+        assertEquals(FloatingSuggestionSwipeAction.DISMISS, remove.action)
+        assertEquals(0f, remove.alpha)
+    }
+
+    @Test
+    fun `floating suggestion strip chip upward swipe removes chip while yielding to horizontal scroll`() {
+        val slop = 12f
+        val threshold = 48f
+
+        val horiz = evaluateFloatingSuggestionChipSwipeRemove(
+            totalDxPx = 42f,
+            totalDyPx = -20f,
+            touchSlopPx = slop,
+            dismissThresholdPx = threshold,
+            released = true
+        )
+        assertEquals(FloatingSuggestionSwipeAction.NONE, horiz.action)
+
+        val downward = evaluateFloatingSuggestionChipSwipeRemove(
+            totalDxPx = 2f,
+            totalDyPx = 60f,
+            touchSlopPx = slop,
+            dismissThresholdPx = threshold,
+            released = true
+        )
+        assertEquals(FloatingSuggestionSwipeAction.NONE, downward.action)
+
+        val dragging = evaluateFloatingSuggestionChipSwipeRemove(
+            totalDxPx = 2f,
+            totalDyPx = -36f,
+            touchSlopPx = slop,
+            dismissThresholdPx = threshold,
+            released = false
+        )
+        assertEquals(FloatingSuggestionSwipeAction.DRAGGING, dragging.action)
+        assertTrue(dragging.translationYPx < 0f)
+        assertTrue(dragging.alpha in 0.25f..0.99f)
+
+        val remove = evaluateFloatingSuggestionChipSwipeRemove(
+            totalDxPx = 3f,
+            totalDyPx = -76f,
+            touchSlopPx = slop,
+            dismissThresholdPx = threshold,
             released = true
         )
         assertEquals(FloatingSuggestionSwipeAction.DISMISS, remove.action)

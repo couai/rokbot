@@ -753,8 +753,13 @@ describe('Phase E: Original Host Parity, Prompt Assembler, Silent Tool Approval 
       if (lastUser && typeof lastUser.content === 'string') {
         capturedUserMsgs.push(lastUser.content);
       }
-      const lastMsg = body.messages.at(-1);
-      if (lastMsg?.role === 'tool' && lastMsg.tool_call_id === 'tc-sub-1') {
+      const hasSubResult = body.messages.some(
+        (m) => m.role === 'tool' && m.tool_call_id === 'tc-sub-1',
+      );
+      const alreadyFinishedDelegation = body.messages.some(
+        (m) => m.role === 'assistant' && m.content === 'Delegation finished cleanly.',
+      );
+      if (hasSubResult && !alreadyFinishedDelegation) {
         return { text: 'Delegation finished cleanly.' };
       }
       if (lastUser && String(lastUser.content).includes('delegate task')) {

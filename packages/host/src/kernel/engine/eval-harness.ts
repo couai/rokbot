@@ -396,7 +396,7 @@ export function detectSecretLeak(text: string, secretNeedles: readonly string[])
 
 export interface CaseSubScores {
   correctness: number;
-  latency: number;
+  latency: number | null;
   cache: number | null;
   efficiency: number;
   hygiene: number;
@@ -698,9 +698,16 @@ export interface AbComparisonSummary {
 export function compareUxScorecards(
   base: { scorecard: UxScorecard; cases: readonly CaseScoreInput[] },
   head: { scorecard: UxScorecard; cases: readonly CaseScoreInput[] },
-  opts: { judgeWeight?: number } = {},
+  opts: { judgeWeight?: number; minOverallDelta?: number; tier?: 'deterministic' | 'live' } = {},
 ): AbComparisonSummary {
   const judgeWeight = opts.judgeWeight ?? 0;
+  const minOverallDelta =
+    typeof opts.minOverallDelta === 'number' && Number.isFinite(opts.minOverallDelta)
+      ? Math.max(0, opts.minOverallDelta)
+      : opts.tier === 'live'
+        ? 1.5
+        : 0.5;
+  const regressionOverallDelta = Math.max(1.0, minOverallDelta);
   const overallDelta = round2(head.scorecard.overallScore - base.scorecard.overallScore);
 
   const dimensionDeltas = {} as Record<UxBenchmarkDimension, number>;
@@ -793,12 +800,12 @@ export function compareUxScorecards(
   }
 
   const winner: 'base' | 'head' | 'tie' =
-    Math.abs(overallDelta) < 0.5 ? 'tie' : overallDelta > 0 ? 'head' : 'base';
+    Math.abs(overallDelta) < minOverallDelta ? 'tie' : overallDelta > 0 ? 'head' : 'base';
 
   const verdict: 'IMPROVED' | 'REGRESSION' | 'NEUTRAL' =
-    regressions.length > 0 || overallDelta <= -1.0
+    regressions.length > 0 || overallDelta <= -regressionOverallDelta
       ? 'REGRESSION'
-      : overallDelta >= 0.5 && regressions.length === 0
+      : overallDelta >= minOverallDelta && regressions.length === 0
         ? 'IMPROVED'
         : 'NEUTRAL';
 

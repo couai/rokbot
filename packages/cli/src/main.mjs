@@ -8,6 +8,7 @@ import {
   dockerComposeUp,
   downloadHostBundle,
   findNativeHostEntry,
+  isManagedNativeHostEntry,
   logFile,
   probeHealthOnce,
   runNativeHostSubcommand,
@@ -278,18 +279,33 @@ async function cmdInit(argv) {
       tailcatExternalDir: values['tailcat-public'] || '',
     });
     writePrivateFile(envFilePath(ctx.home), envContent);
-    let hostEntry = findNativeHostEntry(ctx.home, ctx.state)?.entry || null;
+    const foundHost = findNativeHostEntry(ctx.home, ctx.state);
+    let hostEntry = foundHost?.entry || null;
+    let hostEntrySource = foundHost?.source || null;
     if (values['download-host'] || !hostEntry) {
       if (values['download-host']) {
         const dl = await downloadHostBundle(ctx.home, { onProgress: (m) => out(`[init] ${m}`) });
         hostEntry = dl.entry;
+        hostEntrySource = 'instance';
         out(`[init] 已下载 Host v${dl.version} (${fmtBytes(dl.size)})`);
       }
     }
-    writeState(ctx.home, { mode: 'native', port, listen, publicUrl, boxMode, ...(hostEntry ? { hostEntry } : {}) });
+    const persistHostEntry =
+      hostEntry && !isManagedNativeHostEntry(ctx.home, { entry: hostEntry, source: hostEntrySource })
+        ? hostEntry
+        : null;
+    const nextState = {
+      mode: 'native',
+      port,
+      listen,
+      publicUrl,
+      boxMode,
+      ...(persistHostEntry ? { hostEntry: persistHostEntry } : {}),
+    };
+    writeState(ctx.home, nextState);
     out(`[init] 已初始化 native 实例：${ctx.home}`);
     if (values.start) {
-      const r = await startNativeHost(ctx.home, { mode: 'native', port, hostEntry }, { onProgress: (m) => out(`[init] ${m}`) });
+      const r = await startNativeHost(ctx.home, nextState, { onProgress: (m) => out(`[init] ${m}`) });
       out(`[up] Host 运行中：${r.origin}/admin/ (PID ${r.pid})`);
     }
     return 0;

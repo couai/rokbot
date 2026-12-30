@@ -55,6 +55,7 @@ import {
 } from '@rokbot/protocol';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, formatBytes, formatListTime } from '@/lib/i18n';
+import { isAdminAccount } from '@/lib/permissions';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
@@ -198,6 +199,7 @@ const ROUTINE_WEEKDAY_EN: Record<number, string> = {
 export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const lang = useSessionStore((s) => s.lang);
   const activeAccount = useSessionStore((s) => s.activeAccount);
+  const isAdmin = isAdminAccount(activeAccount);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [routines, setRoutines] = useState<RoutineItem[]>(
@@ -220,6 +222,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     }
   });
   const [eventName, setEventName] = useState('file.changed');
+  const [unattendedPolicy, setUnattendedPolicy] = useState<'ask' | 'allow-read-only' | 'allow-all' | 'skip'>('ask');
   const [prompt, setPrompt] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -599,6 +602,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     setVisualCron(parseCronToVisual('0 9 * * *'));
     setCronError(null);
     setEventName('file.changed');
+    setUnattendedPolicy('ask');
     setPrompt('');
   };
 
@@ -618,6 +622,9 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     if (typeof eventVal === 'string' && eventVal.trim()) {
       setEventName(eventVal.trim());
     }
+    setUnattendedPolicy(
+      (routine.unattendedPolicy as 'ask' | 'allow-read-only' | 'allow-all' | 'skip' | undefined) ?? 'ask',
+    );
     setPrompt(routine.prompt);
   };
 
@@ -637,6 +644,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         triggerType: triggerType as 'cron' | 'webhook' | 'event' | 'manual',
         ...(triggerType === 'cron' ? { cron: normalizedCron, timeZone } : { cron: '' }),
         ...(triggerType === 'event' ? { eventTrigger: { event: eventName } } : {}),
+        unattendedPolicy,
         prompt: prompt.trim(),
         schedule:
           triggerType === 'webhook'
@@ -1010,6 +1018,38 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         />
       )}
 
+      <div className="space-y-1">
+        <span className="text-[10.5px] font-medium text-[var(--rok-text-muted)]">
+          {bi('无人值守审批策略', 'Unattended Approval Policy', lang)}
+        </span>
+        <RokBotSelect
+          size="sm"
+          testId="routine-unattended-policy-select"
+          value={unattendedPolicy}
+          options={[
+            { value: 'ask', label: bi('ask — 弹出审批卡', 'ask — Prompt for approval', lang) },
+            { value: 'allow-read-only', label: bi('allow-read-only — 仅放行只读', 'allow-read-only — Auto-allow read-only', lang) },
+            { value: 'skip', label: bi('skip — 自动跳过', 'skip — Skip gated actions', lang) },
+            ...(isAdmin || unattendedPolicy === 'allow-all'
+              ? [{ value: 'allow-all', label: bi('allow-all — 全部放行（仅管理员）', 'allow-all — Allow all (admin only)', lang) }]
+              : []),
+          ]}
+          onChange={(val) =>
+            setUnattendedPolicy(val as 'ask' | 'allow-read-only' | 'allow-all' | 'skip')
+          }
+          className="w-full h-9 bg-[var(--rok-bg-card)]"
+        />
+        <p className="text-[11px] text-[var(--rok-text-muted)] m-0">
+          {unattendedPolicy === 'allow-read-only'
+            ? bi('自动放行只读工具与安全只读命令，写入或高风险操作仍需审批。', 'Auto-allows verified read-only tools/commands; mutating actions still require approval.', lang)
+            : unattendedPolicy === 'skip'
+              ? bi('遇到需要审批的操作时直接跳过，不阻塞任务执行。', 'Skips any approval-gated action immediately without blocking.', lang)
+              : unattendedPolicy === 'allow-all'
+                ? bi('自动放行全部审批（仅管理员可配置，仍受全局拦截规则约束）。', 'Auto-allows all gated actions (admin-only; global block rules still apply).', lang)
+                : bi('遇到需审批操作时弹出审批卡等待人工确认。', 'Prompts with an approval card for gated actions.', lang)}
+        </p>
+      </div>
+
       <textarea
         rows={3}
         required
@@ -1068,15 +1108,23 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
             <ChevronLeft className="w-4 h-4 shrink-0" />
             <span className="truncate">{selectedRoutine.name}</span>
           </button>
-          <span
-            className={`shrink-0 px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-              selectedRoutine.enabled
-                ? 'bg-[var(--rok-success)]/12 text-[var(--rok-success)]'
-                : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]'
-            }`}
-          >
-            {selectedRoutine.enabled ? bi('运行中', 'Active', lang) : bi('已暂停', 'Paused', lang)}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span
+              data-testid="routine-detail-policy-badge"
+              className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]"
+            >
+              {selectedRoutine.unattendedPolicy ?? 'ask'}
+            </span>
+            <span
+              className={`shrink-0 px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                selectedRoutine.enabled
+                  ? 'bg-[var(--rok-success)]/12 text-[var(--rok-success)]'
+                  : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]'
+              }`}
+            >
+              {selectedRoutine.enabled ? bi('运行中', 'Active', lang) : bi('已暂停', 'Paused', lang)}
+            </span>
+          </div>
         </div>
 
         {/* 指令 */}
@@ -3141,6 +3189,7 @@ export const ComputerSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
 export const CanvasSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const lang = useSessionStore((s) => s.lang);
   const activeAccount = useSessionStore((s) => s.activeAccount);
+  const isAdmin = isAdminAccount(activeAccount);
   const pushToast = useUiStore((s) => s.pushToast);
   const taskProgressRevision = useUiStore((s) => s.taskProgressRevision);
   const [canvases, setCanvases] = useState<CanvasMetadata[]>([]);

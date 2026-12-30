@@ -7,6 +7,8 @@ import { evaluateBotActivity } from '@/components/chat/BotActivityRow';
 import { UpdatesAboutSettingsPanel } from '@/components/settings/SettingsPanelsB';
 import { UsageSettingsPanel } from '@/components/settings/SettingsPanelsA';
 import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
+import { isEntryRenderable, useChatStore } from '@/stores/chat-store';
 import { api } from '@/transport';
 
 describe('R77: platform-scoped changelog, streamingReplies default OFF, and admin remote updates', () => {
@@ -558,5 +560,17 @@ describe('R77: platform-scoped changelog, streamingReplies default OFF, and admi
       }),
     );
     expect(screen.getByTestId('changelog-entry-9.9.9').textContent).toContain('English remote highlight');
+  });
+
+  it('defaults uiStore.streamingReplies to false and ignores transient tool-progress/reasoning entries', () => {
+    expect(useUiStore.getState().streamingReplies).toBe(false);
+    expect(isEntryRenderable({ kind: 'tool-progress', id: 'p1', timestampMs: 1 } as any)).toBe(false);
+    expect(isEntryRenderable({ kind: 'reasoning', id: 'r1', timestampMs: 1 } as any)).toBe(false);
+    useChatStore.setState({ entriesByAgent: { main: [] } });
+    useChatStore.getState().applyTranscriptSnapshot('main', [
+      { kind: 'tool-progress', id: 'p1', timestampMs: 1 } as any,
+      { kind: 'reasoning', id: 'r1', timestampMs: 2 } as any,
+    ]);
+    expect(useChatStore.getState().entriesByAgent.main).toEqual([]);
   });
 });

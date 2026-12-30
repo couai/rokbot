@@ -61,7 +61,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -2242,17 +2244,30 @@ fun SandRichInlineText(
         }
     }
 
-    Text(
-        text = annotated,
-        style = style,
-        inlineContent = inlineContent,
-        onTextLayout = if (built.hasTapLinks || built.hasLinkMeta) {
-            { res -> textLayoutHolder[0] = res }
-        } else {
-            NOOP_TEXT_LAYOUT_CALLBACK
-        },
-        modifier = modifier.then(linkGestureModifier)
-    )
+    if (inlineContent.isEmpty() &&
+        annotated.spanStyles.isEmpty() &&
+        annotated.paragraphStyles.isEmpty() &&
+        !built.hasTapLinks &&
+        !built.hasLinkMeta
+    ) {
+        Text(
+            text = annotated.text,
+            style = style,
+            modifier = modifier
+        )
+    } else {
+        Text(
+            text = annotated,
+            style = style,
+            inlineContent = inlineContent,
+            onTextLayout = if (built.hasTapLinks || built.hasLinkMeta) {
+                { res -> textLayoutHolder[0] = res }
+            } else {
+                NOOP_TEXT_LAYOUT_CALLBACK
+            },
+            modifier = modifier.then(linkGestureModifier)
+        )
+    }
 
     val activeSheetLink = longPressedLink
     if (activeSheetLink != null) {
@@ -4996,20 +5011,22 @@ private fun BlockquoteCard(
     val joined = remember(lines) { lines.joinToString("\n") }
     val innerBlocks = remember(joined) { RokBotMarkdownParser.parseBlocks(joined) }
     val quoteInk = textColor.copy(alpha = 0.86f)
-    Row(
+    val barColor = sand.textTertiary
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min)
             .padding(vertical = 2.dp)
+            .drawBehind {
+                val barW = 2.dp.toPx()
+                drawRoundRect(
+                    color = barColor,
+                    topLeft = Offset.Zero,
+                    size = Size(barW, size.height),
+                    cornerRadius = CornerRadius(barW, barW)
+                )
+            }
+            .padding(start = 12.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .width(2.dp)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(2.dp))
-                .background(sand.textTertiary)
-        )
-        Spacer(Modifier.width(10.dp))
         RokBotMarkdownBlocks(
             blocks = innerBlocks,
             textColor = quoteInk,
@@ -5017,7 +5034,7 @@ private fun BlockquoteCard(
             allAgents = allAgents,
             gatewayUrl = gatewayUrl,
             onClickBotChip = onClickBotChip,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.fillMaxWidth()
         )
     }
 }

@@ -2731,6 +2731,7 @@ describe('MBP Host-mode real scenarios & edge fixes', () => {
       '<0020> "',
       '<0021> Tj',
       '<4E2D> Tj',
+      '/F2 12 Tf',
       '[(Hello) -250 (World)] TJ',
       'ET',
     ].join('\n');
@@ -2848,10 +2849,44 @@ describe('MBP Host-mode real scenarios & edge fixes', () => {
 
     if (process.platform === 'darwin') {
       const { execFileSync } = await import('node:child_process');
-      const pngTiny = Buffer.from(
-        '89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc0000001849444154789c63f8cfc0c0c0f09f818181e13f03030300a7cc03e5a8b784320000000049454e44ae426082',
-        'hex',
-      );
+      const zlib = await import('node:zlib');
+      const crc32 = (buf: Buffer) => {
+        let c = 0xffffffff;
+        for (let i = 0; i < buf.length; i++) {
+          c ^= buf[i]!;
+          for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+        }
+        return (c ^ 0xffffffff) >>> 0;
+      };
+      const pngChunk = (type: string, data: Buffer) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const typeBuf = Buffer.from(type, 'ascii');
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+        return Buffer.concat([len, typeBuf, data, crcBuf]);
+      };
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(8, 0);
+      ihdr.writeUInt32BE(8, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const rawRows = Buffer.alloc((1 + 8 * 3) * 8);
+      for (let y = 0; y < 8; y++) {
+        const off = y * (1 + 8 * 3);
+        rawRows[off] = 0;
+        for (let x = 0; x < 8; x++) {
+          rawRows[off + 1 + x * 3] = 220;
+          rawRows[off + 1 + x * 3 + 1] = 40;
+          rawRows[off + 1 + x * 3 + 2] = 60;
+        }
+      }
+      const pngTiny = Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        pngChunk('IHDR', ihdr),
+        pngChunk('IDAT', zlib.deflateSync(rawRows)),
+        pngChunk('IEND', Buffer.alloc(0)),
+      ]);
       const tmpPng = path.join(server.db.dataDir, 'seed.png');
       const tmpHeic = path.join(server.db.dataDir, 'seed.heic');
       fs.writeFileSync(tmpPng, pngTiny);
@@ -3179,6 +3214,89 @@ describe('MBP Host-mode real scenarios & edge fixes', () => {
       ]);
     } finally {
       server.kernel.tools.setHooks(origHooks);
+    }
+  });
+
+  it('enforces P2 #12, #14, #15, #16, #17 across image conversion size caps, PPTX root notes, PDF CMap literals, bare URLs, and empty TTS', async () => {
+    const { extractDocumentText, extractPptxText } = await import('../src/util/doc-extract.js');
+    const { buildZipBuffer } = await import('../src/util/zip.js');
+    const { stripMarkdownForSpeech, extractSpeechRoutingText } = await import('../src/server/voice-synthesis.js');
+    const { server, userId } = createTempHost();
+    await server.start(false);
+    const { token } = server.auth.login({ username: 'admin', password: 'password123', deviceName: 'r7-p2', platform: 'desktop' }, server.url);
+
+    // P2 #12: 20 MiB cap enforced against decoded JPEG payload after readImageDataUrl() in both resolveUserAttachments and readImageForVisionFeedback
+    const tinyAtt = server.attachments.uploadSingle('main', userId, 'small.heic', Buffer.from('tiny-heic').toString('base64'));
+    const oversizedB64 = Buffer.alloc(20 * 1024 * 1024 + 1024, 0x41).toString('base64');
+    const readImgSpy = vi.spyOn(server.attachments, 'readImageDataUrl').mockReturnValue({
+      dataUrl: `data:image/jpeg;base64,${oversizedB64}`,
+    } as any);
+    const turnAtt = new TurnAttachments({ db: server.db, boxManager: server.boxManager, attachments: server.attachments });
+    const directMsg = turnAtt.buildUserChatMessage('main', 'check size cap', [{ path: tinyAtt.path, name: 'small.heic' }]);
+    expect((directMsg as { images?: unknown[] }).images).toBeUndefined();
+    expect(directMsg.content).toContain('[Attached media/file: name="small.heic"');
+    const deferredFrames = turnAtt.collectVisionFrames({
+      output: {},
+      imageAttachment: { path: tinyAtt.path, mimeType: 'image/heic', sizeBytes: 9 },
+    });
+    expect(deferredFrames).toEqual([]);
+    readImgSpy.mockRestore();
+
+    // P2 #14: PPTX package-root-relative notes target `/ppt/notesSlides/notesSlide1.xml`
+    const pptxRootRel = buildZipBuffer([
+      { name: 'ppt/slides/slide1.xml', data: Buffer.from('<p:sld><a:p><a:r><a:t>SlideOne</a:t></a:r></a:p></p:sld>', 'utf8') },
+      { name: 'ppt/slides/_rels/slide1.xml.rels', data: Buffer.from('<Relationships><Relationship Target="/ppt/notesSlides/notesSlide1.xml"/></Relationships>', 'utf8') },
+      { name: 'ppt/notesSlides/notesSlide1.xml', data: Buffer.from('<p:notes><a:p><a:r><a:t>RootRelNote</a:t></a:r></a:p></p:notes>', 'utf8') },
+    ]);
+    const pptxRootText = extractPptxText(pptxRootRel);
+    expect(pptxRootText).toContain('SlideOne');
+    expect(pptxRootText).toContain('[Notes]\nRootRelNote');
+
+    // P2 #15: PDF literal strings under active CMap decode raw bytes (incl. C1 0x80 and FEFF) via CMap across Tj, ', ", and [...] TJ
+    const litCmap = [
+      'begincodespacerange\n<00> <FF>\nendcodespacerange',
+      'beginbfchar\n<01> <0041>\n<80> <0042>\n<FE> <0043>\n<FF> <0044>\n<05> <0045>\nendbfchar',
+    ].join('\n');
+    const litStream = [
+      'BT /F1 12 Tf',
+      '(\\001\\200) Tj',
+      '(\\376\\377) \'',
+      '0 0 (\\005) "',
+      '[(\\001) -250 (\\200)] TJ',
+      'ET',
+    ].join('\n');
+    const litCmapPdf = Buffer.from(
+      [
+        '%PDF-1.4',
+        '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+        '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+        '3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type0 /ToUnicode 5 0 R >> >> >> /Contents 4 0 R >> endobj',
+        `4 0 obj << /Length ${litStream.length} >> stream\n${litStream}\nendstream endobj`,
+        `5 0 obj << /Length ${litCmap.length} >> stream\n${litCmap}\nendstream endobj`,
+        '%%EOF',
+      ].join('\n'),
+      'latin1',
+    );
+    const litRes = extractDocumentText(litCmapPdf, 'lit-cmap.pdf');
+    expect(litRes?.text).toContain('AB');
+    expect(litRes?.text).toContain('CD');
+    expect(litRes?.text).toContain('E');
+    expect(litRes?.text).toContain('A B');
+
+    // P2 #16: short bare URL (`http://x`) and chained em-dash bare URLs (`https://one.com—https://two.com`) strip all bare URLs cleanly
+    expect(stripMarkdownForSpeech('Check http://x now')).toBe('Check now');
+    expect(stripMarkdownForSpeech('Read https://one.com—https://two.com now')).toBe('Read — now');
+    expect(extractSpeechRoutingText('Read https://one.com—https://two.com now')).toBe('Read — now');
+
+    // P2 #17: `/local/audio/speech` returns 400 on empty or whitespace-only text before calling synthesis
+    for (const badText of ['', '   \n\t  ']) {
+      const emptySpeechRes = await fetch(`${server.url}/local/audio/speech`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: badText }),
+      });
+      expect(emptySpeechRes.status).toBe(400);
+      expect(await emptySpeechRes.json()).toEqual({ ok: false, error: 'TTS text is empty' });
     }
   });
 });

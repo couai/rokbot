@@ -329,11 +329,14 @@ export class TurnAttachments {
         try {
           const { dataUrl } = this.deps.attachments.readImageDataUrl(resolvedAbsPath, false);
           const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
-          if (match) {
-            let mimeType = match[1]!.toLowerCase();
+          if (match && match[1] && match[2]) {
+            let mimeType = match[1].toLowerCase();
             if (mimeType === 'image/jpg') mimeType = 'image/jpeg';
-            if (MULTIMODAL_IMAGE_MIMES.has(mimeType)) {
-              images.push({ mimeType, base64: match[2]! });
+            if (
+              MULTIMODAL_IMAGE_MIMES.has(mimeType) &&
+              Buffer.byteLength(match[2], 'base64') <= MAX_PROMPT_IMAGE_BYTES
+            ) {
+              images.push({ mimeType, base64: match[2] });
               notes.push(`[Attached image: "${resolvedName}" (${mimeType}, path: "${promptPath}")]`);
               continue;
             }
@@ -674,6 +677,7 @@ export class TurnAttachments {
       let resolvedMime = match[1].toLowerCase();
       if (resolvedMime === 'image/jpg') resolvedMime = 'image/jpeg';
       if (!MULTIMODAL_IMAGE_MIMES.has(resolvedMime)) return null;
+      if (Buffer.byteLength(match[2], 'base64') > MAX_PROMPT_IMAGE_BYTES) return null;
       return { mimeType: resolvedMime, base64: match[2] };
     } catch {
       return null;

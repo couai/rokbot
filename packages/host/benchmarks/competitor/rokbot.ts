@@ -6,6 +6,7 @@ import path from 'node:path';
 import { SseStreamClient } from '@rokbot/protocol';
 import { containsSensitiveCredential } from '../../src/kernel/engine/memory-guard.js';
 import { buildAnthropicMessagesUrl } from '../../src/kernel/providers/anthropic.js';
+import { canonicalJsonStringify } from '../../src/kernel/providers/canonical-json.js';
 import { extractReportedUsageCostUsd } from '../../src/kernel/providers/openai-chat.js';
 import { parseSse, safeJson } from '../../src/kernel/providers/sse-lines.js';
 import { ThinkTagSplitter } from '../../src/kernel/providers/think-tag-filter.js';
@@ -97,26 +98,33 @@ export async function observeProvider(
     if (event.type === 'message_stop' && !event.usage) return;
     const modelEvent = apiFormat === 'anthropic'
       ? event.type === 'message_start' || event.type === 'content_block_start' || event.type === 'content_block_delta'
-      : Array.isArray(event.choices) && event.choices.length > 0;
+      : apiFormat === 'openai-responses'
+        ? typeof event.type === 'string' && event.type.startsWith('response.')
+        : Array.isArray(event.choices) && event.choices.length > 0;
     if (turn.firstVisibleTextMs == null && modelEvent) {
       const ms = Math.max(0, Date.now() - turn.startedAtMs);
       turn.firstEventMs ??= ms;
       if (hasVisibleSseDelta(event, splitter)) turn.firstVisibleTextMs = ms;
     }
     const message = event.message as Record<string, unknown> | undefined;
-    const usage = (event.usage ?? message?.usage) as Record<string, unknown> | undefined;
+    const responseObj = event.response as Record<string, unknown> | undefined;
+    const usage = (event.usage ?? message?.usage ?? responseObj?.usage) as Record<string, unknown> | undefined;
     if (!usage) continue;
     // Anthropic splits input and output across message_start and message_delta.
     // Repeated counters are cumulative within a request, never additive.
-    const details = usage.prompt_tokens_details as Record<string, unknown> | undefined;
+    const details = (usage.prompt_tokens_details ?? usage.input_tokens_details) as Record<string, unknown> | undefined;
     wire.providerCachedTokens = count(usage.cache_read_input_tokens ??
       usage.prompt_cache_hit_tokens ?? details?.cached_tokens) ?? wire.providerCachedTokens;
     wire.providerWriteTokens = count(usage.cache_creation_input_tokens ??
       details?.cache_creation_tokens ?? details?.cache_write_tokens) ?? wire.providerWriteTokens;
-    rawInput = count(apiFormat === 'anthropic' ? usage.input_tokens : usage.prompt_tokens) ?? rawInput;
+    rawInput = count(apiFormat === 'anthropic'
+      ? usage.input_tokens
+      : apiFormat === 'openai-responses'
+        ? (usage.input_tokens ?? usage.prompt_tokens)
+        : usage.prompt_tokens) ?? rawInput;
     if (rawInput != null) {
       // Match Host normalization for compatible relays reporting uncached-only
-      // prompt_tokens alongside a larger cache read count.
+      // prompt_tokens / input_tokens alongside a larger cache read count.
       const read = wire.providerCachedTokens ?? 0;
       wire.providerPromptTokens = apiFormat === 'anthropic' || read > rawInput
         ? rawInput + read + (wire.providerWriteTokens ?? 0) : rawInput;
@@ -124,7 +132,7 @@ export async function observeProvider(
     wire.providerOutputTokens = count(usage.completion_tokens ?? usage.output_tokens) ?? wire.providerOutputTokens;
     wire.providerReasoningTokens = reasoningCount(usage) ?? wire.providerReasoningTokens;
     wire.providerCostUsd = extractReportedUsageCostUsd(usage) ?? wire.providerCostUsd;
-    if (event.type === 'message_stop') return;
+    if (event.type === 'message_stop' || event.type === 'response.completed' || event.type === 'response.incomplete') return;
   }
 }
 
@@ -145,7 +153,10 @@ export function parseRokbotTurn({
   const transcript: string[] = [];
   const messages = new Map<string, string>();
   const calls = new Set<string>();
+  const toolSignatures = new Set<string>();
+  let toolDuplicates = 0;
   let firstProgressMs: number | null = null;
+  let firstProtocolEventMs: number | null = null;
   let firstToolMs: number | null = null;
   let ttftMs: number | null = null;
   let end: TranscriptEntryLike | undefined;
@@ -157,23 +168,42 @@ export function parseRokbotTurn({
     const ms = Math.max(0, atMs - startedAtMs);
     if (e.kind === 'turn-ended') end = e;
     if (e.kind === 'tool-call') {
-      calls.add(e.toolCallId ?? e.toolCall?.id ?? id);
+      const callId = e.toolCallId ?? e.toolCall?.id ?? id;
+      if (!calls.has(callId)) {
+        calls.add(callId);
+        const raw = e as Record<string, unknown>;
+        const toolName = e.toolCall?.name ?? raw.name ?? raw.toolName;
+        const toolArgs = e.toolCall?.args ?? (e.toolCall as Record<string, unknown> | undefined)?.arguments ?? raw.input ?? raw.args ?? raw.arguments;
+        if (toolName != null && toolArgs != null) {
+          const sig = canonicalJsonStringify([toolName, toolArgs]);
+          if (toolSignatures.has(sig)) toolDuplicates++;
+          toolSignatures.add(sig);
+        }
+      }
       firstToolMs ??= ms;
     }
-    if (['tool-call', 'tool-progress', 'tool-result', 'worker-progress', 'reasoning'].includes(e.kind ?? '')) {
+    if (e.kind === 'tool-progress') {
+      firstProtocolEventMs ??= ms;
+    }
+    if (['tool-call', 'tool-result', 'worker-progress', 'reasoning'].includes(e.kind ?? '')) {
       firstProgressMs ??= ms;
+      firstProtocolEventMs ??= ms;
     }
     if (e.kind === 'send-message' || (e.kind === 'message' && e.role === 'assistant')) {
+      const isSyntheticFallback =
+        e.kind === 'send-message' && (e as { syntheticFallback?: boolean }).syntheticFallback === true;
       const content = e.message?.content ?? e.content;
-      if (typeof content === 'string' && content.trim()) {
+      if (!isSyntheticFallback && typeof content === 'string' && content.trim()) {
         messages.set(id, content.trim());
         firstProgressMs ??= ms;
+        firstProtocolEventMs ??= ms;
         ttftMs ??= ms;
       }
     }
   }
   const bubbles = [...messages.values()];
   const normalized = bubbles.map((s) => s.replace(/\s+/g, ' ').toLowerCase());
+  const messageDuplicates = normalized.length - new Set(normalized).size;
   const usage = end?.usage as Record<string, unknown> | undefined;
   const measured = count(usage?.input) || count(usage?.output);
   const ok = end?.status === 'completed' || end?.status === 'ok';
@@ -184,6 +214,7 @@ export function parseRokbotTurn({
   const connectStartMs = provider?.connectStartMs ?? null;
   const headersReceivedMs = provider?.headersReceivedMs ?? null;
   const firstEventMs = provider?.firstEventMs ?? firstProgressMs;
+  const resolvedProtocolEventMs = provider?.firstEventMs ?? firstProtocolEventMs;
   const firstVisibleTextMs = provider?.firstVisibleTextMs ?? ttftMs;
   const phase = timedOut ? 'timeout' : ok ? 'done' : firstVisibleTextMs != null ? 'first_text'
     : firstEventMs != null ? 'stream' : headersReceivedMs != null ? 'headers' : 'connect';
@@ -214,11 +245,14 @@ export function parseRokbotTurn({
       end ? 'HOST_TURN_ERROR' : 'INCOMPLETE_STREAM',
     text: bubbles.at(-1) ?? '', transcript: transcript.join('\n'), sessionId: agentId,
     model: first?.model,
-    apiFormat: apiFormat ?? (first ? first.path?.endsWith('/messages') ? 'anthropic' : 'openai' : null),
+    apiFormat: apiFormat ?? (first ? first.path?.endsWith('/messages') ? 'anthropic'
+      : first.path?.endsWith('/responses') ? 'openai-responses' : 'openai' : null),
     elapsedMs: Math.max(0, endedAtMs - startedAtMs), firstProgressMs, ttftMs,
-    phase, connectStartMs, headersReceivedMs, cliInitMs: null, firstEventMs, firstToolMs, firstVisibleTextMs,
+    phase, connectStartMs, headersReceivedMs, cliInitMs: null, firstEventMs,
+    firstProtocolEventMs: resolvedProtocolEventMs, postInitFirstMs: firstEventMs,
+    firstToolMs, firstVisibleTextMs,
     toolCalls: calls.size, steps: wire?.length ?? null,
-    duplicates: normalized.length - new Set(normalized).size,
+    duplicates: toolDuplicates, toolDuplicates, messageDuplicates,
     inputTokens: sum('providerPromptTokens') ?? (measured ? count(usage?.input) : null),
     outputTokens: sum('providerOutputTokens') ?? (measured ? count(usage?.output) : null),
     reasoningTokens,
@@ -238,7 +272,7 @@ function setScript(mock: MockLlmServerHandle, { workspace, turn, solution }: Tur
   const deep = workspace.id === 'deep-multi-turn-kv-4turn';
   const reads = Object.keys(workspace.before)
     .filter(file => !search || file.endsWith('.mjs'))
-    .filter((file) => !file.startsWith('.') && fs.statSync(path.join(workspace.dir, file)).isFile())
+    .filter((file) => !file.startsWith('.') && !file.includes('/.git/') && fs.statSync(path.join(workspace.dir, file)).isFile())
     .map((file, i) => file.endsWith('.log') ? {
       name: 'box_grep', id: `r${turn}_${i}`,
       arguments: { path: path.join(workspace.dir, file), pattern: 'FATAL' },
@@ -377,6 +411,17 @@ export const BENCH_ALLOWED_FILE_TOOLS = {
   search_transcripts: 'deny',
 } as const;
 
+export const BENCH_READ_ONLY_FILE_TOOLS = {
+  box_grep: 'allow', box_glob: 'allow', box_list_files: 'allow',
+  box_read_files: 'allow', box_read_file: 'allow',
+  box_apply_edits: 'deny', box_write_file: 'deny', box_apply_patch: 'deny',
+  box_edit_file: 'deny', box_mkdir: 'deny', box_exec: 'deny', await_shell: 'deny',
+  // Explicitly deny cross-bot / history-lookup builtins on shared single-host runs.
+  message_agent: 'deny', ListAgents: 'deny', CreateGroupChat: 'deny', ListGroupBots: 'deny',
+  ReadGroupChat: 'deny', PostToGroupChat: 'deny', ManageGroupMembers: 'deny',
+  search_transcripts: 'deny',
+} as const;
+
 export async function createRokbotRunner(
   workspace: Workspace, options: RunnerOptions,
   getProviderKey: (name: string) => string | undefined = name => process.env[name],
@@ -416,7 +461,9 @@ export async function createRokbotRunner(
       signal.throwIfAborted();
       if (options.mock) mock = await startMockLlmServer({ reasoningTokens: 0 });
       const provider = mock?.url ?? checkedBase(options.providerBaseUrl!);
-      const endpoint = apiFormat === 'anthropic' ? buildAnthropicMessagesUrl(provider) : provider + '/chat/completions';
+      const endpoint = apiFormat === 'anthropic' ? buildAnthropicMessagesUrl(provider)
+        : apiFormat === 'openai-responses' ? provider + '/responses'
+          : provider + '/chat/completions';
       const key = mock ? undefined : options.providerKeyEnv && getProviderKey(options.providerKeyEnv);
       // Reject malformed header values here: a Headers error can echo the raw value.
       if (!mock && (!options.model || !key || /[^\x20-\x7e]/.test(key))) throw new Error('MISSING_PROVIDER_CONFIG');
@@ -435,7 +482,7 @@ export async function createRokbotRunner(
           if (key) {
             if (apiFormat === 'anthropic') headers.set('x-api-key', key);
             // Anthropic on OpenRouter also supplies a placeholder bearer header.
-            if (apiFormat === 'openai' || headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
+            if (apiFormat !== 'anthropic' || headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
           }
           // Bind the response to its own request before awaiting any I/O.
           // Concurrent loopback requests can otherwise observe the same index.
@@ -464,7 +511,8 @@ export async function createRokbotRunner(
       });
       workerScope = observeWorkerRequests(server.kernel.subagents);
       const password = randomUUID();
-      server.auth.setupFirstRun({ username: 'admin', password });
+      const admin = server.auth.setupFirstRun({ username: 'admin', password });
+      server.db.setHostSettings(admin.id, 'admin', { streamingReplies: Boolean(options.streamingReplies) });
       server.db.saveMemoryConfig({ enabled: false });
       server.router.updateConfig({
         version: 1,
@@ -500,7 +548,8 @@ export async function createRokbotRunner(
       await request('/api/setBotModelRoute', { agentId, profileId: profile.id }, signal);
     }
     await request('/api/agents.toolPermissions.set', {
-      agentId, defaultLevel: 'deny', tools: BENCH_ALLOWED_FILE_TOOLS,
+      agentId, defaultLevel: 'deny',
+      tools: options.readOnly ? BENCH_READ_ONLY_FILE_TOOLS : BENCH_ALLOWED_FILE_TOOLS,
     }, signal);
   }
 
@@ -670,7 +719,9 @@ export async function createSharedRokbotHost(
   const apiFormat = options.apiFormat ?? 'openai';
   if (!options.providerBaseUrl) throw new Error('MISSING_PROVIDER_CONFIG');
   const provider = checkedBase(options.providerBaseUrl);
-  const endpoint = apiFormat === 'anthropic' ? buildAnthropicMessagesUrl(provider) : provider + '/chat/completions';
+  const endpoint = apiFormat === 'anthropic' ? buildAnthropicMessagesUrl(provider)
+    : apiFormat === 'openai-responses' ? provider + '/responses'
+      : provider + '/chat/completions';
   const key = options.providerKeyEnv && getProviderKey(options.providerKeyEnv);
   if (!options.model || !key || /[^\x20-\x7e]/.test(key)) throw new Error('MISSING_PROVIDER_CONFIG');
   const model = options.model;
@@ -705,7 +756,7 @@ export async function createSharedRokbotHost(
         if (url !== endpoint) throw new Error('UNEXPECTED_REQUEST');
         const headers = new Headers(init.headers);
         if (apiFormat === 'anthropic') headers.set('x-api-key', key);
-        if (apiFormat === 'openai' || headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
+        if (apiFormat !== 'anthropic' || headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
         const aid = agentScope.getStore();
         const tracker = aid ? trackers.get(aid) : undefined;
         const turn = aid ? activeTurns.get(aid) : undefined;
@@ -738,7 +789,8 @@ export async function createSharedRokbotHost(
     workerScope = observeWorkerRequests(server.kernel.subagents);
 
     const password = randomUUID();
-    server.auth.setupFirstRun({ username: 'admin', password });
+    const admin = server.auth.setupFirstRun({ username: 'admin', password });
+    server.db.setHostSettings(admin.id, 'admin', { streamingReplies: Boolean(options.streamingReplies) });
     server.db.saveMemoryConfig({ enabled: false });
     server.router.updateConfig({
       version: 1,
@@ -797,6 +849,11 @@ export async function createSharedRokbotHost(
         const box = await request<{ mode: string; workspaceRoot?: string }>(
           '/api/getForeverBoxStatus', { id: agentId }, setupSignal);
         if (box.mode !== 'host' || !box.workspaceRoot) throw new Error('UNBOUND_WORKSPACE');
+        if (taskOpts.readOnly) {
+          await request('/api/agents.toolPermissions.set', {
+            agentId, defaultLevel: 'deny', tools: BENCH_READ_ONLY_FILE_TOOLS,
+          }, setupSignal);
+        }
         restore = bindWorkspace(workspace, agentId, box.workspaceRoot);
       } catch (err) {
         if (agentId) {

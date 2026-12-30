@@ -1,3 +1,4 @@
+import { hasVisibleText } from '../util/silent-reply.js';
 import { SingleMessageLoopDetector, type TurnSteerController, type TurnSteerHandle } from './engine/index.js';
 import { ThinkTagSplitter, type ThinkSplitEvent } from './providers/think-tag-filter.js';
 import type { ChatMessage, ReasoningOrigin, StreamEvent, ThinkingBlock, ToolCall } from './providers/types.js';
@@ -96,6 +97,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
   steerHandle: TurnSteerHandle | null;
   pendingDraft?: ReplyDraft;
   dedupeContinuationPrefix?: string;
+  onFirstSignal?: (kind: 'reasoning' | 'tool-progress', toolName?: string) => void;
 }) {
   const { stepSignal, stepAbort, stepTools, steerHandle } = options;
   const convId = options.conversation.id;
@@ -108,9 +110,16 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
   let stopReason: string | undefined;
   let loopDetected = false;
   let visible = false;
+  let firstSignalEmitted = false;
   let preempted = false;
   let sawSendToUserStart = false;
   const reply = createReplyBuffer(deps, options, stepSignal, markVisible, options.pendingDraft);
+
+  function emitFirstSignal(kind: 'reasoning' | 'tool-progress', toolName?: string) {
+    if (firstSignalEmitted || visible || stepSignal.aborted || preempted) return;
+    firstSignalEmitted = true;
+    options.onFirstSignal?.(kind, toolName);
+  }
 
   function markVisible() {
     if (visible) return;
@@ -155,6 +164,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     const { draft } = reply;
     if (part.type === 'discard-prefix-as-reasoning') {
       // A closing tag can arrive after a prefilled thought was already streamed.
+      emitFirstSignal('reasoning');
       reply.cancelTimer();
       continuationFilter.reset();
       if (draft.text.length) {
@@ -164,6 +174,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       reply.remove();
     } else if (part.type === 'reasoning') {
       reply.noteToken();
+      emitFirstSignal('reasoning');
       if (reasoningDetector.push(part.delta)) return abortLoop('reasoning');
       reasoning += part.delta;
     } else {
@@ -189,6 +200,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       case 'done':
         acceptParts(splitter.finish());
         if (!loopDetected) stopReason = event.stopReason;
+        if (toolCalls.length > 0) markVisible();
         break;
       case 'reasoning-signature':
         thinkingBlocks.push({
@@ -209,7 +221,8 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
         acceptParts(splitter.finish());
         continuationFilter.flush();
         if (loopDetected) break;
-        markVisible();
+        if (event.call.name !== 'SendToUser') emitFirstSignal('tool-progress', event.call.name);
+        if (event.call.name !== 'SendToUser' && !sawSendToUserStart) reply.flushPreTool();
         reply.clearComposing();
         toolCalls.push(event.call);
         stepTools.prefetch(event.call);
@@ -236,7 +249,23 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       acceptParts(splitter.finish());
       continuationFilter.flush();
       if (loopDetected || sawSendToUserStart) return;
+      emitFirstSignal('tool-progress', name);
       reply.flushPreTool();
+    },
+    resetSpeculativeTools() {
+      stepTools.discardAll();
+      toolCalls.length = 0;
+      stopReason = undefined;
+      sawSendToUserStart = false;
+      visible = hasVisibleText(reply.draft.text);
+      if (!visible && steerHandle) {
+        deps.turnSteer.setIdleSamplePreempter(convId, steerHandle, () => {
+          if (visible || stepSignal.aborted) return false;
+          preempted = true;
+          stepAbort.abort(new DOMException('Steer preempted idle sample', 'AbortError'));
+          return true;
+        });
+      }
     },
     flushContinuationBuffer: () => continuationFilter.flush(),
     assistantMessage(candidate: StepCandidate): ChatMessage {

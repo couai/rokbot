@@ -56,7 +56,7 @@ export async function handleShareRoutes(
     ];
 
     const skills = db.db
-      .prepare('SELECT id, name, description, content FROM skills WHERE agent_id = ?')
+      .prepare("SELECT id, name, description, content FROM skills WHERE agent_id = ? AND status = 'active'")
       .all(agentId) as Array<{ id: string; name: string; description: string; content: string }>;
     for (const sk of skills) {
       const safeSlug = sk.name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 48) || sk.id;

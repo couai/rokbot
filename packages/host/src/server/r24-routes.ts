@@ -15,7 +15,7 @@ export function exportAgentTemplatePayload(db: HostDatabase, agentId: string, me
   const ag = db.getAgentRecord(agentId);
   if (!ag) return null;
   const skillRows = db.db
-    .prepare('SELECT name, description, content FROM skills WHERE agent_id = ? ORDER BY created_at_ms ASC')
+    .prepare("SELECT name, description, content FROM skills WHERE agent_id = ? AND status = 'active' ORDER BY created_at_ms ASC")
     .all(agentId) as Record<string, unknown>[];
   const autoRows = db.db
     .prepare('SELECT name, prompt, trigger_type, cron, time_zone, schedule_meta_json, event_trigger_json FROM automations WHERE agent_id = ? ORDER BY created_at_ms ASC')

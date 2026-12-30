@@ -1,3 +1,4 @@
+import { harmonyRunSnapshot } from '../harmony-runs.js';
 import { formatSemanticToolStep, summarizeTaskIntent } from '../../kernel/engine/turn-steer.js';
 import { badRequest } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
@@ -6,7 +7,7 @@ import { normalizeTaskStatus, formatTaskShortTitle, safeJsonParse, pickLeadOpenT
 import type { BoundOperation, SqliteStore, JsonScopes, ProgressHooks, AgentRecords } from './context.js';
 import type { getAgentGoal, getAgentPlan, getAgentWorkingState } from './orchestration.js';
 
-interface TaskStore extends SqliteStore, AgentRecords, ProgressHooks, Pick<JsonScopes, 'setJsonScope'> {
+interface TaskStore extends SqliteStore, AgentRecords, ProgressHooks, JsonScopes {
   listAgentRecordsForUser(userId: string, role: UserRole): AgentRecord[];
   getAgentGoal: BoundOperation<typeof getAgentGoal>;
   getAgentPlan: BoundOperation<typeof getAgentPlan>;
@@ -442,6 +443,7 @@ export function getAgentProgressSnapshot(self: TaskStore, agentId: string) {
     tasks,
     workers,
     backgroundJobs,
+    ...harmonyRunSnapshot(self, agent.ownerUserId, agentId, tasks),
     plan,
     goal,
     workingState,
@@ -451,7 +453,7 @@ export function getAgentProgressSnapshot(self: TaskStore, agentId: string) {
   };
 }
 
-export function getTasksOverview(self: TaskStore, userId: string, role: UserRole) {
+export function getTasksOverview(self: TaskStore, userId: string, role: UserRole, includeRuns = false) {
   const agents = self.listAgentRecordsForUser(userId, role);
   const items: Record<string, unknown>[] = [];
   for (const ag of agents) {
@@ -477,6 +479,7 @@ export function getTasksOverview(self: TaskStore, userId: string, role: UserRole
         openTaskCount,
         blockedTaskCount,
         runningWorkerCount,
+        ...(includeRuns ? { run: harmonyRunSnapshot(self, ag.ownerUserId, ag.id, tasks).run } : {}),
         activeProgress: activeProgress ?? null,
       });
     }

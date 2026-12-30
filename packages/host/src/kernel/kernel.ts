@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { ScenarioKey, TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { BoxManager } from '../box/client.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
@@ -20,6 +20,7 @@ import { formatReplyToContext } from './reply-context.js';
 import { ApprovalExpirySweeper } from './approval-expiry.js';
 import type { AutoReviewCacheEntry } from './auto-review.js';
 import type { TeachSynthesisInput } from './teach.js';
+import { evaluateSkillAblation, type SkillEvalReplayFn, type SkillEvalResult } from './skill-eval.js';
 import { AutoCompactionController } from './compaction.js';
 import type { SentPrefixState } from './context-planner.js';
 import {
@@ -304,7 +305,8 @@ export class AgentKernel {
     });
     this.groupOrchestrator = new GroupOrchestrator(db);
     this.agentMessages = new AgentMessages({
-      db, bus, turns: this.turns,
+      db, bus, turns: this.turns, router, connectors,
+      lastObservedContext: this.observations.lastObservedContext,
       runHiddenTurn: (...args) => this.runHiddenTurn(...args),
       runFollowUpTurn: (...args) => this.runFollowUpTurn(...args),
       executeSubagentLoop: (...args) => this.executeSubagentLoop(...args),
@@ -706,6 +708,7 @@ export class AgentKernel {
       preserveUnread?: boolean;
       groupSpeakerIds?: string[];
       role?: PromptRole;
+      scenario?: ScenarioKey;
       automationRun?: AutomationRunContext;
       approvalExpiredFallback?: boolean;
     } = {},
@@ -996,6 +999,31 @@ export class AgentKernel {
     }, convId, userId, expectedVersion);
   }
 
+  evaluateDraftSkill(
+    skillId: string,
+    agentId: string,
+    userId?: string,
+    opts?: { maxCases?: number; replayFn?: SkillEvalReplayFn },
+  ): Promise<SkillEvalResult> {
+    return evaluateSkillAblation(
+      {
+        db: this.db,
+        bus: this.bus,
+        prompts: this.prompts,
+        router: this.router,
+        tools: this.tools,
+        connectors: this.connectors,
+      },
+      {
+        skillId,
+        agentId,
+        userId,
+        maxCases: opts?.maxCases,
+        replayFn: opts?.replayFn,
+      },
+    );
+  }
+
   rollbackFilesForRequests(
     agentId: string,
     userId: string,
@@ -1030,12 +1058,13 @@ export class AgentKernel {
     signal?: AbortSignal,
     liveStatusContext?: string,
     replyTo?: string,
+    interjectionTargetId?: string,
   ): Promise<boolean> {
     return runSidecarQuickReply({
       db: this.db, bus: this.bus, router: this.router,
       isDemoLlmMode: () => this.isDemoLlmMode(),
       appendReplyToPrompt: (...args) => this.appendReplyToPrompt(...args),
-    }, agent, userId, promptText, signal, liveStatusContext, replyTo);
+    }, agent, userId, promptText, signal, liveStatusContext, replyTo, interjectionTargetId);
   }
 
   cancelActiveTool(agentId: string): { ok: boolean; cancelled: boolean } {

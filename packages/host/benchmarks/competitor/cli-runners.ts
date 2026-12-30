@@ -86,25 +86,35 @@ const codexTools = new Set([
 /** Process one invocation, never echoing raw stderr, model text, commands or session IDs in diagnostics. */
 export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnResult {
   const result: TurnResult = {
-    apiFormat: cli === 'claude' ? 'anthropic' : 'openai',
+    apiFormat: cli === 'claude' ? 'anthropic' : cli === 'codex' ? 'openai-responses' : 'openai',
     status: 'PASS', text: '', transcript: stdout + '\n' + (capture.stderr ?? ''),
     elapsedMs: capture.elapsedMs ?? 0, firstProgressMs: null, toolCalls: 0,
     // The process boundary hides the CLI's actual network connection and headers.
     phase: 'connect', connectStartMs: null, headersReceivedMs: null, cliInitMs: null,
-    firstEventMs: null, firstToolMs: null, firstVisibleTextMs: null,
-    duplicates: 0, steps: cli === 'omp' || cli === 'opencode' ? 0 : null, costUsd: null,
+    firstEventMs: null, firstProtocolEventMs: null, postInitFirstMs: null, firstToolMs: null, firstVisibleTextMs: null,
+    duplicates: 0, toolDuplicates: 0, steps: cli === 'omp' || cli === 'opencode' ? 0 : null, costUsd: null,
     inputTokens: null, cachedTokens: null, cacheWriteTokens: null, outputTokens: null, reasoningTokens: null,
     step0InputTokens: null, step0CachedTokens: null, step0CacheWriteTokens: null, step0CacheHitPct: null,
     followupInputTokens: null, followupCachedTokens: null, followupCacheHitPct: null,
   };
   const seenIds = new Set<string>();
   const signatures = new Set<string>();
-  const assistantUsage = new Map<string, Json>();
+  const assistantUsage = new Map<string, Json | null>();
+  let activeClaudeMessageKey: string | null = null;
+  let pendingClaudeStreamKey: string | null = null;
+  let claudeStreamIndex = 0;
   let progressed = false;
   let partialTool = false;
   let completed = false;
   let terminalUsage: Json | undefined;
   let errors = capture.stderr ?? '';
+  function mergeUsagePatch(prev: Json | null | undefined, patch: Json): Json {
+    const merged: Json = prev ? { ...prev } : {};
+    for (const [key, value] of Object.entries(patch)) {
+      if (value !== undefined && value !== null) merged[key] = value;
+    }
+    return merged;
+  }
   function tool(id: unknown, name: unknown, args: unknown, ms: number | null) {
     result.firstToolMs ??= ms;
     // The same call can appear in item.started, item.updated and item.completed.
@@ -150,8 +160,11 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
       if (event.type !== 'item.started' && event.type !== 'item.updated' && event.type !== 'item.completed') continue;
       const item = record(event.item);
       if (typeof item.type !== 'string') continue;
-      modelEvent(item.type === 'agent_message' ? item.text : undefined);
-      progress();
+      if (item.type === 'error') errors += '\n' + line;
+      if (item.type === 'reasoning' || item.type === 'agent_message' || codexTools.has(item.type)) {
+        modelEvent(item.type === 'agent_message' ? item.text : undefined);
+        progress();
+      }
       if (item.type === 'agent_message' && typeof item.text === 'string') result.text = item.text;
       if (codexTools.has(item.type)) {
         tool(item.id, item.tool ?? item.type, item.command ?? item.arguments ?? item.changes ?? item.query, ms);
@@ -162,9 +175,36 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
         result.model = modelId(event.model);
       }
       if (event.type === 'stream_event') {
-        // Partial messages carry timing only. Count tools and usage once, on the full message.
+        // Partial messages carry timing and step usage deltas; count tools once on the full message.
         const stream = record(event.event);
-        if (stream.type === 'message_start') modelEvent();
+        if (stream.type === 'message_start') {
+          modelEvent();
+          pendingClaudeStreamKey = null;
+          const msg = record(stream.message);
+          const msgId = typeof msg.id === 'string' && msg.id ? msg.id : null;
+          const msgUsage = stream.message && typeof stream.message === 'object' &&
+            msg.usage && typeof msg.usage === 'object' && !Array.isArray(msg.usage)
+            ? record(msg.usage) : null;
+          if (msgId || msgUsage) {
+            const key = msgId ?? ('stream:' + (++claudeStreamIndex));
+            activeClaudeMessageKey = key;
+            if (msgUsage) {
+              assistantUsage.set(key, mergeUsagePatch(assistantUsage.get(key), msgUsage));
+            } else if (!assistantUsage.has(key)) {
+              assistantUsage.set(key, null);
+            }
+          } else {
+            activeClaudeMessageKey = null;
+          }
+        }
+        if (stream.type === 'message_delta' && stream.usage && typeof stream.usage === 'object' && !Array.isArray(stream.usage)) {
+          if (!activeClaudeMessageKey) activeClaudeMessageKey = 'stream:' + (++claudeStreamIndex);
+          assistantUsage.set(activeClaudeMessageKey, mergeUsagePatch(assistantUsage.get(activeClaudeMessageKey), record(stream.usage)));
+        }
+        if (stream.type === 'message_stop') {
+          pendingClaudeStreamKey = activeClaudeMessageKey;
+          activeClaudeMessageKey = null;
+        }
         if (stream.type === 'content_block_start' || stream.type === 'content_block_delta') {
           const block = record(stream.content_block ?? stream.delta);
           if (block.type === 'tool_use' || block.type === 'input_json_delta') {
@@ -179,7 +219,21 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
         if (event.error) { errors += '\n' + line; continue; }
         const message = record(event.message);
         modelEvent();
-        if (message.usage) assistantUsage.set(String(message.id ?? index), record(message.usage));
+        const hasId = typeof message.id === 'string' && message.id.length > 0;
+        const streamKey = activeClaudeMessageKey ?? pendingClaudeStreamKey;
+        pendingClaudeStreamKey = null;
+        const key = hasId ? String(message.id) : (streamKey ?? String(index));
+        if (hasId && streamKey?.startsWith('stream:') && !assistantUsage.has(key)) {
+          const existing = assistantUsage.get(streamKey) ?? null;
+          assistantUsage.delete(streamKey);
+          assistantUsage.set(key, existing);
+          if (activeClaudeMessageKey === streamKey) activeClaudeMessageKey = key;
+        }
+        const msgUsage = message.usage && typeof message.usage === 'object' && !Array.isArray(message.usage)
+          ? record(message.usage) : null;
+        if (!assistantUsage.has(key) || assistantUsage.get(key) === null) {
+          assistantUsage.set(key, msgUsage ? mergeUsagePatch(null, msgUsage) : null);
+        }
         for (const raw of Array.isArray(message.content) ? message.content : []) {
           const block = record(raw);
           progress();
@@ -261,23 +315,23 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
   // counters. Fill gaps only from complete, deduplicated message snapshots.
   if (terminalUsage && (cli === 'claude' || cli === 'codex')) Object.assign(result, usage(cli, terminalUsage));
   if (assistantUsage.size) {
-    const snapshots = Array.from(assistantUsage.values(), u => usage('claude', u));
-    const first = snapshots[0]!;
-    result.step0InputTokens = first.inputTokens;
-    result.step0CachedTokens = first.cachedTokens;
-    result.step0CacheWriteTokens = first.cacheWriteTokens;
-    result.step0CacheHitPct = hitRate(first.inputTokens, first.cachedTokens);
+    const snapshots = Array.from(assistantUsage.values(), u => u ? usage('claude', u) : null);
+    const first = snapshots[0] ?? null;
+    result.step0InputTokens = first?.inputTokens ?? null;
+    result.step0CachedTokens = first?.cachedTokens ?? null;
+    result.step0CacheWriteTokens = first?.cacheWriteTokens ?? null;
+    result.step0CacheHitPct = hitRate(result.step0InputTokens, result.step0CachedTokens);
     if (snapshots.length > 1) {
       const rest = snapshots.slice(1);
-      result.followupInputTokens = rest.every(u => u.inputTokens !== null)
-        ? rest.reduce((n, u) => n + u.inputTokens!, 0) : null;
-      result.followupCachedTokens = rest.every(u => u.cachedTokens !== null)
-        ? rest.reduce((n, u) => n + u.cachedTokens!, 0) : null;
+      result.followupInputTokens = rest.every(u => u !== null && u.inputTokens !== null)
+        ? rest.reduce((n, u) => n + u!.inputTokens!, 0) : null;
+      result.followupCachedTokens = rest.every(u => u !== null && u.cachedTokens !== null)
+        ? rest.reduce((n, u) => n + u!.cachedTokens!, 0) : null;
       result.followupCacheHitPct = hitRate(result.followupInputTokens, result.followupCachedTokens);
     }
     for (const key of ['inputTokens', 'cachedTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens'] as const) {
-      if (result[key] == null && snapshots.every(u => u[key] !== null)) {
-        result[key] = snapshots.reduce((n, u) => n + u[key]!, 0);
+      if (result[key] == null && snapshots.every(u => u !== null && u[key] !== null)) {
+        result[key] = snapshots.reduce((n, u) => n + u![key]!, 0);
       }
     }
   }
@@ -300,6 +354,9 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
       : errors.trim() ? 'CLI_ERROR' : completed ? 'CLI_EXIT' : 'INCOMPLETE_STREAM';
   } else result.phase = 'done';
   result.ttftMs = result.firstVisibleTextMs;
+  result.postInitFirstMs = result.firstEventMs != null && result.cliInitMs != null
+    ? Math.max(0, result.firstEventMs - result.cliInitMs) : null;
+  result.toolDuplicates = result.duplicates;
   return result;
 }
 
@@ -344,8 +401,10 @@ function mockEvents(cli: Cli, input: TurnInput): object[] {
   }
   return [
     { type: 'system', subtype: 'init', session_id: id, model: 'mock-claude' },
-    { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Glob', id: 'tool_1', input: { pattern: '*' } }] } },
-    { type: 'assistant', message: { content: [{ type: 'text', text }] } },
+    { type: 'assistant', message: { id: 'msg_0', content: [{ type: 'tool_use', name: 'Glob', id: 'tool_1', input: { pattern: '*' } }],
+      usage: { input_tokens: 80, cache_read_input_tokens: cached, cache_creation_input_tokens: 1024 - cached, output_tokens: 10, reasoning_tokens: 0 } } },
+    { type: 'assistant', message: { id: 'msg_1', content: [{ type: 'text', text }],
+      usage: { input_tokens: 16, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 65, reasoning_tokens: 0 } } },
     { type: 'result', subtype: 'success', result: text, num_turns: 2,
       usage: { input_tokens: 96, cache_read_input_tokens: cached, cache_creation_input_tokens: 1024 - cached,
         output_tokens: 75, reasoning_tokens: 0 } },
@@ -369,18 +428,20 @@ function normalizeBaseUrl(raw: string, cli: Cli): string {
 }
 
 export function cliArgs(cli: Cli, input: TurnInput): string[] {
-  const { options: { model, effort, baseUrl, keyEnv, isolateConfig }, sessionId, prompt, workspace } = input;
+  const { options: { model, effort, baseUrl, keyEnv, isolateConfig, readOnly }, sessionId, prompt, workspace } = input;
   const persist = workspace.prompts.length > 1;
   if (cli === 'omp' || cli === 'opencode') {
     const args = cli === 'omp'
       ? ['-p', '--mode', 'json', '--no-extensions', '--no-skills', '--no-rules', '--no-context-files', '--no-title',
         '--model', 'bench/' + model, '--cwd', workspace.dir]
-      : ['run', '--pure', '--format', 'json', '--auto', '--dir', workspace.dir, '--model', 'bench/' + model];
+      : readOnly
+        ? ['run', '--pure', '--format', 'json', '--dir', workspace.dir, '--model', 'bench/' + model]
+        : ['run', '--pure', '--format', 'json', '--auto', '--dir', workspace.dir, '--model', 'bench/' + model];
     if (sessionId) args.push(cli === 'omp' ? '--resume' : '--session', sessionId);
     return [...args, prompt];
   }
   if (cli === 'codex') {
-    const args = ['exec', '--sandbox', 'workspace-write'];
+    const args = ['exec', '--sandbox', readOnly ? 'read-only' : 'workspace-write'];
     if (sessionId) args.push('resume');
     args.push('--skip-git-repo-check', '--json');
     if (!persist) args.push('--ephemeral');
@@ -398,8 +459,9 @@ export function cliArgs(cli: Cli, input: TurnInput): string[] {
     return [...args, prompt];
   }
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--safe-mode', '--strict-mcp-config',
-    '--tools', 'Read,Write,Edit,Glob,Grep,Bash', '--permission-mode', 'acceptEdits',
-    '--allowedTools', 'Bash(node --test)', '--permission-prompts', 'none'];
+    '--tools', readOnly ? 'Read,Glob,Grep' : 'Read,Write,Edit,Glob,Grep,Bash'];
+  if (!readOnly) args.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(node --test)');
+  args.push('--permission-prompts', 'none');
   if (isolateConfig || (baseUrl && keyEnv)) args.push('--setting-sources', '');
   if (!persist) args.push('--no-session-persistence');
   if (model) args.push('--model', model);

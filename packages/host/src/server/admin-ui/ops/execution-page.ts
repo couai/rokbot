@@ -155,7 +155,9 @@ export const ADMIN_UI_OPS_EXECUTION_PAGE_JS = `
       api('/diagnostics').catch(function () { return null; }),
       api('/computers').catch(function () { return localApi('/computers').catch(function () { return { computers: [] }; }); }),
       api('/vnc/viewer').catch(function () { return { viewers: [] }; }),
-      api('/acp/agents').catch(function () { return { agents: [], presets: [] }; })
+      api('/acp/agents').catch(function () { return { agents: [], presets: [] }; }),
+      api('/acp/runs?limit=50').catch(function () { return { runs: [] }; }),
+      api('/secrets').catch(function () { return { secrets: [] }; })
     ]);
     state.boxConfig = res[0] || null;
     if (res[1]) {
@@ -169,6 +171,8 @@ export const ADMIN_UI_OPS_EXECUTION_PAGE_JS = `
     state.vncViewers = (res[6] && (res[6].viewers || res[6].sessions)) || [];
     state.acpAgents = (res[7] && res[7].agents) || [];
     state.acpPresets = (res[7] && res[7].presets) || [];
+    state.acpRuns = (res[8] && res[8].runs) || [];
+    state.vaultSecrets = (res[9] && res[9].secrets) || [];
     if (!state.execBoxDraft) {
       state.execBoxDraft = opsBuildBoxDraft(state.boxConfig, state.diagnostics);
     }
@@ -610,28 +614,40 @@ export const ADMIN_UI_OPS_EXECUTION_PAGE_JS = `
       '<div style="font-size:12.5px;color:var(--text-secondary)">' + t('配置可供 Bot 通过内核 acp_* 工具直接调用的外部 Coding Agent（启用后工具自动可见）', 'Configure external ACP coding agents exposed to Bots via kernel acp_* tools') + '</div></div>' +
       '<div class="row" style="gap:6px;flex-wrap:wrap">' +
       ((state.acpPresets || []).map(function (p) {
-        return '<button type="button" class="btn btn-secondary btn-xs" data-acp-preset="' + esc(p.id) + '">+ ' + esc(p.name) + '</button>';
+        var avail = p.available === true;
+        var titleAttr = avail
+          ? (p.executablePath || p.command)
+          : (t('未检测到 ', 'Not found: ') + p.command + (p.installHint ? (' · ' + p.installHint) : ''));
+        var styleAttr = avail ? '' : 'opacity:0.65;';
+        var dot = avail ? '● ' : '○ ';
+        return '<button type="button" class="btn btn-secondary btn-xs" style="' + styleAttr + '" title="' + esc(titleAttr) + '" data-acp-preset="' + esc(p.id) + '">' + dot + '+ ' + esc(p.name) + '</button>';
       }).join('')) +
       '</div>' +
       '</div>' +
-      '<div class="table-wrap" style="margin-bottom:14px"><table><thead><tr><th>ID</th><th>' + t('名称', 'Name') + '</th><th>' + t('命令', 'Command') + '</th><th>' + t('沙箱', 'Sandbox') + '</th><th>' + t('状态', 'Status') + '</th><th></th></tr></thead><tbody>' +
+      '<div id="acpPresetHint" style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px;min-height:14px"></div>' +
+      '<div class="table-wrap" style="margin-bottom:14px"><table><thead><tr><th>ID</th><th>' + t('名称', 'Name') + '</th><th>' + t('命令', 'Command') + '</th><th>' + t('沙箱', 'Sandbox') + '</th><th>' + t('范围', 'Scope') + '</th><th>' + t('状态', 'Status') + '</th><th></th></tr></thead><tbody>' +
       ((state.acpAgents || []).length > 0
         ? (state.acpAgents || []).map(function (ag) {
+            var envCount = ag.env ? Object.keys(ag.env).length : 0;
             return '<tr>' +
               '<td class="mono">' + esc(ag.id) + '</td>' +
-              '<td>' + esc(ag.name) + '</td>' +
-              '<td class="mono" style="font-size:12px">' + esc(ag.command + ((ag.args && ag.args.length) ? (' ' + ag.args.join(' ')) : '')) + '</td>' +
+              '<td>' + esc(ag.name) + (ag.description ? '<div style="font-size:11px;color:var(--text-muted)">' + esc(ag.description) + '</div>' : '') + '</td>' +
+              '<td class="mono" style="font-size:12px">' + esc(ag.command + ((ag.args && ag.args.length) ? (' ' + ag.args.join(' ')) : '')) + (envCount > 0 ? ' <span class="badge">env:' + envCount + '</span>' : '') + '</td>' +
               '<td><span class="badge">' + esc(ag.sandbox || 'workspace-write') + '</span></td>' +
+              '<td><span class="badge">' + esc(ag.accessScope || 'admin') + '</span></td>' +
               '<td>' + (ag.enabled ? '<span class="badge badge-success">' + t('已启用', 'Enabled') + '</span>' : '<span class="badge">' + t('已禁用', 'Disabled') + '</span>') + '</td>' +
               '<td style="text-align:right;white-space:nowrap">' +
+              '<button type="button" class="btn btn-secondary btn-xs" data-acp-edit="' + esc(ag.id) + '">' + t('编辑', 'Edit') + '</button> ' +
               '<button type="button" class="btn btn-secondary btn-xs" data-acp-probe="' + esc(ag.id) + '">' + t('探测', 'Probe') + '</button> ' +
               '<button type="button" class="btn btn-secondary btn-xs" data-acp-toggle="' + esc(ag.id) + '">' + (ag.enabled ? t('禁用', 'Disable') : t('启用', 'Enable')) + '</button> ' +
               '<button type="button" class="btn btn-secondary btn-xs" style="color:var(--danger)" data-acp-del="' + esc(ag.id) + '">' + t('删除', 'Delete') + '</button>' +
               '</td></tr>';
           }).join('')
-        : '<tr><td colspan="6" style="color:var(--text-muted)">' + t('尚未配置外部 ACP Agent；点击上方预设或使用下方表单添加', 'No external ACP agents configured yet') + '</td></tr>') +
+        : '<tr><td colspan="7" style="color:var(--text-muted)">' + t('尚未配置外部 ACP Agent；点击上方预设或使用下方表单添加', 'No external ACP agents configured yet') + '</td></tr>') +
       '</tbody></table></div>' +
       '<form id="acpAgentForm" style="border-top:1px solid var(--border-subtle);padding-top:12px">' +
+      '<input type="hidden" id="acpFormPresetId" value="" />' +
+      '<input type="hidden" id="acpFormEnabled" value="true" />' +
       '<div class="grid-3">' +
       '<div class="field-group"><label class="field-label">ID</label><input class="input mono" id="acpFormId" placeholder="claude-code" required /></div>' +
       '<div class="field-group"><label class="field-label">' + t('显示名称', 'Display Name') + '</label><input class="input" id="acpFormName" placeholder="Claude Code (ACP)" required /></div>' +
@@ -642,15 +658,78 @@ export const ADMIN_UI_OPS_EXECUTION_PAGE_JS = `
       '<div class="field-group"><label class="field-label">' + t('参数（空格分隔）', 'Args (space-separated)') + '</label><input class="input mono" id="acpFormArgs" placeholder="--experimental-acp" /></div>' +
       '<div class="field-group"><label class="field-label">' + t('访问范围', 'Access Scope') + '</label><select class="select" id="acpFormAccessScope"><option value="admin">' + t('仅管理员 (默认)', 'Admin only (default)') + '</option><option value="all">' + t('所有成员', 'All users') + '</option></select></div>' +
       '</div>' +
-      '<div class="grid-2">' +
-      '<div class="field-group"><label class="field-label">' + t('额外只读目录（逗号分隔，如 ~/.claude）', 'Extra Read Paths (comma-separated)') + '</label><input class="input mono" id="acpFormExtraRead" placeholder="~/.claude" /></div>' +
-      '<div class="field-group"><label class="field-label">' + t('连接池空闲 TTL (ms，0 关闭)', 'Idle Pool TTL (ms, 0 disables)') + '</label><input class="input mono" id="acpFormIdleTtl" type="number" min="0" placeholder="300000" /></div>' +
+      '<div class="grid-3">' +
+      '<div class="field-group"><label class="field-label">' + t('默认模式 (defaultMode)', 'Default Mode') + '</label><input class="input mono" id="acpFormDefaultMode" placeholder="default" /></div>' +
+      '<div class="field-group"><label class="field-label">' + t('默认模型 (defaultModel)', 'Default Model') + '</label><input class="input mono" id="acpFormDefaultModel" placeholder="" /></div>' +
+      '<div class="field-group"><label class="field-label">' + t('描述 (description)', 'Description') + '</label><input class="input" id="acpFormDescription" placeholder="" /></div>' +
       '</div>' +
-      '<div class="row" style="justify-content:space-between;align-items:center">' +
+      '<div class="grid-2">' +
+      '<div class="field-group"><label class="field-label">' + t('允许工作区目录（逗号或换行分隔，allowedCwds）', 'Allowed Workspace Paths (comma/newline)') + '</label><textarea class="textarea mono" id="acpFormAllowedCwds" rows="2" placeholder="/Users/me/workspace"></textarea></div>' +
+      '<div class="field-group"><label class="field-label">' + t('额外只读目录（逗号或换行分隔）', 'Extra Read Paths (comma/newline)') + '</label><textarea class="textarea mono" id="acpFormExtraRead" rows="2" placeholder="~/.claude"></textarea></div>' +
+      '</div>' +
+      '<div class="grid-2">' +
+      '<div class="field-group"><label class="field-label">' + t('额外可写目录（逗号或换行分隔，extraWritePaths）', 'Extra Write Paths (comma/newline)') + '</label><textarea class="textarea mono" id="acpFormExtraWrite" rows="2" placeholder="~/.cache"></textarea></div>' +
+      '<div class="grid-2">' +
+      '<div class="field-group"><label class="field-label">' + t('连接池空闲 TTL (ms，0 关闭)', 'Idle Pool TTL (ms)') + '</label><input class="input mono" id="acpFormIdleTtl" type="number" min="0" placeholder="300000" /></div>' +
+      '<div class="field-group"><label class="field-label">' + t('单次超时 (ms)', 'Run Timeout (ms)') + '</label><input class="input mono" id="acpFormTimeoutMs" type="number" min="5000" max="3600000" placeholder="1800000" /></div>' +
+      '</div>' +
+      '</div>' +
+      '<div class="field-group">' +
+      '<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px">' +
+      '<label class="field-label" style="margin:0">' + t('环境变量 (env，支持 {{vault:名称}} 引用)', 'Environment Variables (supports {{vault:name}})') + '</label>' +
+      '<button type="button" class="btn btn-secondary btn-xs" id="acpAddEnvRowBtn">+ ' + t('添加变量', 'Add Env') + '</button>' +
+      '</div>' +
+      '<div id="acpEnvRows" style="display:flex;flex-direction:column;gap:6px"></div>' +
+      '</div>' +
+      '<div class="grid-2" style="align-items:start">' +
+      '<div class="field-group">' +
+      '<label class="field-label">' + t('允许调用的 Bot（不勾选 = 全部允许）', 'Allowed Bots (none selected = all allowed)') + '</label>' +
+      '<div id="acpAllowedAgentsWrap" style="display:flex;flex-wrap:wrap;gap:8px;padding:6px 8px;border:1px solid var(--border-subtle);border-radius:8px">' +
+      ((state.agents || []).length > 0
+        ? (state.agents || []).map(function (b) {
+            return '<button type="button" class="pill-btn" data-acp-allowed-agent="' + esc(b.id) + '" data-selected="0">' + esc(b.name || b.id) + ' <span class="mono" style="opacity:0.75">(' + esc(b.id) + ')</span></button>';
+          }).join('')
+        : '<span style="font-size:12px;color:var(--text-muted)">' + t('无 Bot', 'No bots') + '</span>') +
+      '</div>' +
+      '</div>' +
+      '<div class="field-group">' +
+      switchRowHtml('acpFormInjectMcp', true, t('自动注入 RokBot MCP（injectRokbotMcp）', 'Inject RokBot MCP bridge'), t('默认开启，使外部 Agent 可回调 RokBot MCP 工具', 'Enabled by default so external agents can call RokBot MCP tools')) +
+      '</div>' +
+      '</div>' +
+      '<div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px">' +
       '<span id="acpProbeStatus" style="font-size:12px;color:var(--text-secondary)"></span>' +
+      '<div class="row" style="gap:6px">' +
+      '<button type="button" class="btn btn-secondary btn-sm" id="acpFormResetBtn">' + t('清空表单', 'Reset') + '</button>' +
+      '<button type="button" class="btn btn-secondary btn-sm" id="acpTestConnBtn">' + t('测试连接', 'Test Connection') + '</button>' +
       '<button type="submit" class="btn btn-sm">' + t('保存 ACP Agent', 'Save ACP Agent') + '</button>' +
       '</div>' +
+      '</div>' +
       '</form>' +
+      '<div style="border-top:1px solid var(--border-subtle);margin-top:16px;padding-top:12px">' +
+      '<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">' +
+      '<strong style="font-size:13.5px">' + t('ACP 运行记录', 'ACP Runs') + ' <span class="badge">' + (state.acpRuns || []).length + '</span></strong>' +
+      '<button type="button" class="btn btn-secondary btn-xs" id="acpRunsRefreshBtn">' + t('刷新', 'Refresh') + '</button>' +
+      '</div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Bot</th><th>Session</th><th>' + t('状态', 'Status') + '</th><th>Stop</th><th>' + t('用量', 'Usage') + '</th><th>' + t('时间', 'Started') + '</th><th>' + t('错误', 'Error') + '</th></tr></thead><tbody>' +
+      ((state.acpRuns || []).length > 0
+        ? (state.acpRuns || []).map(function (r) {
+            var dur = (r.endedAtMs && r.startedAtMs) ? (Math.max(0, Math.round((r.endedAtMs - r.startedAtMs) / 1000)) + 's') : '-';
+            var usageTxt = r.usage ? ((r.usage.totalTokens || ((r.usage.inputTokens || 0) + (r.usage.outputTokens || 0))) + ' tok') : '-';
+            var stCls = r.status === 'completed' ? ' badge-success' : (r.status === 'failed' ? ' badge-danger' : ' badge-info');
+            return '<tr>' +
+              '<td class="mono">' + esc(r.profileId || '-') + '</td>' +
+              '<td class="mono">' + esc(r.agentId || '-') + '</td>' +
+              '<td class="mono" style="font-size:11px">' + esc(r.sessionId ? String(r.sessionId).slice(0, 10) : '-') + '</td>' +
+              '<td><span class="badge' + stCls + '">' + esc(r.status || '-') + '</span></td>' +
+              '<td style="font-size:11.5px">' + esc(r.stopReason || '-') + '</td>' +
+              '<td class="mono" style="font-size:11.5px">' + esc(usageTxt) + '</td>' +
+              '<td style="font-size:11.5px">' + esc(r.startedAtMs ? fmtTime(r.startedAtMs) : '-') + ' <span style="color:var(--text-muted)">(' + esc(dur) + ')</span></td>' +
+              '<td style="font-size:11.5px;color:var(--danger);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(r.error || '') + '">' + esc(r.error || '-') + '</td>' +
+              '</tr>';
+          }).join('')
+        : '<tr><td colspan="8" style="color:var(--text-muted)">' + t('暂无 ACP 运行记录', 'No ACP runs yet') + '</td></tr>') +
+      '</tbody></table></div>' +
+      '</div>' +
       '</div>' +
       '</section>'
     );

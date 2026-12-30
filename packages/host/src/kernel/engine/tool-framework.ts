@@ -10,7 +10,9 @@
  *   and zero dropped sibling calls when an approval/card pauses the batch.
  */
 
-import type { ToolCall } from '../providers/types.js';
+import { COMPUTER_DRIVER_TOOL_SPEC, NATIVE_COMPUTER_TOOLS } from '../computer-tools.js';
+import type { ToolCall, ToolSpec } from '../providers/types.js';
+import { KERNEL_TOOL_SPECS } from '../tools/specs.js';
 
 export type ToolErrorClassification =
   | 'none'
@@ -76,56 +78,24 @@ export function classifyToolError(err: unknown): ToolErrorClassification {
 }
 
 /**
+ * All built-in tool specs (kernel + native computer tools).
+ * Single source of truth for `READ_ONLY_CONCURRENT_TOOLS`.
+ */
+export const ALL_BUILTIN_TOOL_SPECS: readonly ToolSpec[] = [
+  ...KERNEL_TOOL_SPECS,
+  ...NATIVE_COMPUTER_TOOLS,
+  COMPUTER_DRIVER_TOOL_SPEC,
+];
+
+/**
  * Read-only tools safe to execute concurrently within a contiguous batch.
+ * Derived directly from `readOnlyHint: true` on `ALL_BUILTIN_TOOL_SPECS` — never hand-maintained.
  * Any tool NOT in this set acts as a sequential barrier so mutating, approval-gated,
  * interactive, and MCP write operations keep strict sequential ordering.
  */
-export const READ_ONLY_CONCURRENT_TOOLS: ReadonlySet<string> = new Set([
-  'box_list_files',
-  'box_read_file',
-  'box_read_files',
-  'box_screenshot',
-  'box_glob',
-  'box_grep',
-  'box_browser_snapshot',
-  'library_list',
-  'ListAttachments',
-  'RecallMemory',
-  'ListTrackedTasks',
-  'ListRoutines',
-  'InspectRoutineSchedule',
-  'WebSearch',
-  'WebFetch',
-  'demo_calculator',
-  'ListAgents',
-  'ListGroupBots',
-  'ReadGroupChat',
-  'ListNotes',
-  'ReadNote',
-  'SearchNotes',
-  'notes_list',
-  'HostSystemInfo',
-  'ListPlugins',
-  'list_subagents',
-  'CheckWorkerStatus',
-  'vault_list_secrets',
-  'vault_get_secret_meta',
-  'canvas_read',
-  'canvas_list',
-  'doc_extract_text',
-  'search_transcripts',
-  'oasis_browse',
-  'computer_observe',
-  'computer_displays',
-  'computer_permissions',
-  'ReadSpilledOutput',
-  'ToolSearch',
-  'load_skill',
-  'ListBackgroundJobs',
-  'ReadBackgroundJob',
-  'acp_list_agents',
-  'acp_status',
-]);
+export const READ_ONLY_CONCURRENT_TOOLS: ReadonlySet<string> = new Set(
+  ALL_BUILTIN_TOOL_SPECS.filter((t) => t.readOnlyHint === true).map((t) => t.name),
+);
 
 interface TrackedToolCall {
   toolCallId: string;

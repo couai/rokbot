@@ -153,7 +153,7 @@ export const ADMIN_UI_CAP_MODELS_EVENTS_ROUTING_JS = `
         try {
           var pRes = await api('/model/profiles/' + encodeURIComponent(activeDefProf.id), {
             method: 'PATCH',
-            body: JSON.stringify({ contextWindowTokens: ctxTok, summaryThresholdTokens: sumTok, contextMode: 'manual' })
+            body: JSON.stringify({ contextWindowTokens: ctxTok, summaryThresholdTokens: sumTok })
           });
           if (pRes.config) state.modelResp = Object.assign({}, state.modelResp, pRes);
           if (pRes.syncedCatalogs) state.syncedCatalogs = pRes.syncedCatalogs;

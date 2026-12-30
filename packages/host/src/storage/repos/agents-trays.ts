@@ -5,6 +5,7 @@ import { newToken } from '../../util/ids.js';
 import { stripThinkTagBlocks } from '../../kernel/providers/think-tag-filter.js';
 import { hasVisibleText, stripInvisibleChars } from '../../util/silent-reply.js';
 import { uuid } from '../../util/ids.js';
+import { harmonyRunScope, recordHarmonyRunState, type HarmonyRunOutcome } from '../harmony-runs.js';
 import type { UserRole, AgentRecord } from '../db-types.js';
 import { normalizeAvatarStyle, formatTaskShortTitle, isChatEntry, extensionToKind, safeJsonParse, LEGACY_TASK_COUNTER_RE, pickLeadOpenTask } from '../db-helpers.js';
 import type { BoundOperation, SqliteStore, JsonScopes, ProgressHooks } from './context.js';
@@ -140,7 +141,12 @@ export function insertAgent(self: AgentStore, rec: AgentRecord, memberIds: strin
   tx();
 }
 
-export function updateAgentFields(self: AgentStore, id: string, patch: Partial<AgentRecord>): AgentRecord | null {
+export function updateAgentFields(
+  self: AgentStore,
+  id: string,
+  patch: Partial<AgentRecord>,
+  runOutcome?: HarmonyRunOutcome,
+): AgentRecord | null {
   const cur = self.getAgentRecord(id);
   if (!cur) return null;
   const next: AgentRecord = {
@@ -187,6 +193,9 @@ export function updateAgentFields(self: AgentStore, id: string, patch: Partial<A
       next.updatedAtMs,
       id,
     );
+  if (cur.isRunning !== next.isRunning) {
+    recordHarmonyRunState(self, next.ownerUserId, id, next.isRunning, runOutcome);
+  }
   return self.getAgentRecord(id);
 }
 
@@ -206,9 +215,11 @@ export function deleteAgents(self: AgentStore, ids: string[]): string[] {
   const deleted: string[] = [];
   const tx = self.db.transaction(() => {
     const del = self.db.prepare('DELETE FROM agents WHERE id = ?');
+    const delSettings = self.db.prepare('DELETE FROM host_settings WHERE scope = ?');
     for (const id of ids) {
       const res = del.run(id);
       if (res.changes > 0) {
+        delSettings.run(harmonyRunScope(id));
         self.search.removeAgent(id);
         self.deleteMemoryItemsForOwner('agent', id);
         deleted.push(id);
@@ -281,7 +292,7 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
     if (newestChat.kind === 'message') {
       const rawText = String((newestChat as { content?: string }).content ?? '');
       const text = isUserChat ? rawText : stripThinkTagBlocks(rawText);
-      lastEntry = { kind: 'text', text };
+      lastEntry = { kind: 'text', text: text.slice(0, 300) };
       lastMessagePreview = text.slice(0, 200);
     } else if (newestChat.kind === 'send-message') {
       const msg = (newestChat as { message?: Record<string, unknown> }).message ?? {};
@@ -307,7 +318,7 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
       } else {
         const rawPreview = stripThinkTagBlocks(String(msg.content ?? msg.text ?? msg.title ?? ''));
         const text = hasVisibleText(rawPreview) ? rawPreview : stripInvisibleChars(rawPreview).trim();
-        lastEntry = { kind: 'text', text };
+        lastEntry = { kind: 'text', text: text.slice(0, 300) };
         lastMessagePreview = text.slice(0, 200);
       }
     } else if (newestChat.kind === 'user-attachment') {

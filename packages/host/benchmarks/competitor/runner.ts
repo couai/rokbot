@@ -34,44 +34,76 @@ function usageDelta(now: UsageCounters, before: UsageCounters): UsageCounters {
   };
 }
 
+export function sanitizeDiagnostic(raw?: string): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  if (containsSensitiveCredential(raw)) return undefined;
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/(?:[A-Za-z]:\\|\/(?:Users|home|tmp|var|private|opt|etc|root|Volumes)\/)[^\s"'`,;)]+/g, '<path>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || containsSensitiveCredential(cleaned)) return undefined;
+  return cleaned.length > 160 ? cleaned.slice(0, 160).trimEnd() : cleaned;
+}
+
 // Allowlist persisted fields. Never spread CLI, SSE or provider payloads into a report.
 export function scoreTurn(
   raw: TurnResult, verdict: Verdict, model: string, scripted: boolean,
-  priorCodexUsage?: UsageCounters, runner?: Runner, turnIndex?: number,
+  priorCodexUsage?: UsageCounters, runner?: Runner, turnIndex?: number, sessionContinued?: boolean,
+  priorClaudeCostUsd?: number | null,
 ): ScoredTurn {
   const { elapsedMs, firstProgressMs, ttftMs, toolCalls, steps, inputTokens, cachedTokens,
-    cacheWriteTokens, outputTokens, systemBytes, toolBytes, toolCount, duplicates,
-    phase, connectStartMs, headersReceivedMs, cliInitMs, firstEventMs, firstToolMs, firstVisibleTextMs } = raw;
+    cacheWriteTokens, outputTokens, systemBytes, toolBytes, toolCount, duplicates, toolDuplicates, messageDuplicates,
+    phase, connectStartMs, headersReceivedMs, cliInitMs, firstEventMs, firstProtocolEventMs, postInitFirstMs,
+    firstToolMs, firstVisibleTextMs } = raw;
   const reported = { inputTokens, cachedTokens, cacheWriteTokens, outputTokens, reasoningTokens: raw.reasoningTokens ?? null };
-  const counters = priorCodexUsage ? usageDelta(reported, priorCodexUsage) : reported;
+  const invalidContinuation = (turnIndex !== undefined && turnIndex >= 1 && sessionContinued !== true) ||
+    sessionContinued === false;
+  const canDelta = Boolean(priorCodexUsage) && !invalidContinuation;
+  const counters = canDelta ? usageDelta(reported, priorCodexUsage!) : reported;
+  const canDeltaCost = priorClaudeCostUsd != null && !invalidContinuation;
+  const deltaCost = canDeltaCost
+    ? (raw.costUsd != null && raw.costUsd >= priorClaudeCostUsd! ? raw.costUsd - priorClaudeCostUsd! : null)
+    : raw.costUsd;
+  const reportedSessionCostUsd = runner === 'claude' && !invalidContinuation && raw.costUsd != null ? raw.costUsd : undefined;
   const observed = raw.status === 'PASS' || firstProgressMs != null || toolCalls > 0;
-  const isResumedTurn = (turnIndex !== undefined && turnIndex >= 1) || priorCodexUsage !== undefined;
-  const step0InputTokens = isResumedTurn ? null : (raw.step0InputTokens ?? null);
-  const step0CachedTokens = isResumedTurn ? null : (raw.step0CachedTokens ?? null);
-  const step0CacheWriteTokens = isResumedTurn ? null : (raw.step0CacheWriteTokens ?? null);
-  const step0CacheHitPct = isResumedTurn ? null : (raw.step0CacheHitPct ?? hitRate(step0InputTokens, step0CachedTokens));
-  const followupInputTokens = isResumedTurn ? counters.inputTokens : (raw.followupInputTokens ?? null);
-  const followupCachedTokens = isResumedTurn ? counters.cachedTokens : (raw.followupCachedTokens ?? null);
-  const followupCacheHitPct = isResumedTurn
-    ? hitRate(followupInputTokens, followupCachedTokens)
-    : (raw.followupCacheHitPct ?? hitRate(followupInputTokens, followupCachedTokens));
+  const isResumedTurn = (turnIndex !== undefined && turnIndex >= 1 && sessionContinued === true) ||
+    (turnIndex === undefined && (canDelta || canDeltaCost));
+  const step0InputTokens = invalidContinuation || isResumedTurn ? null : (raw.step0InputTokens ?? null);
+  const step0CachedTokens = invalidContinuation || isResumedTurn ? null : (raw.step0CachedTokens ?? null);
+  const step0CacheWriteTokens = invalidContinuation || isResumedTurn ? null : (raw.step0CacheWriteTokens ?? null);
+  const step0CacheHitPct = invalidContinuation || isResumedTurn ? null : (raw.step0CacheHitPct ?? hitRate(step0InputTokens, step0CachedTokens));
+  const followupInputTokens = invalidContinuation ? null : isResumedTurn ? counters.inputTokens : (raw.followupInputTokens ?? null);
+  const followupCachedTokens = invalidContinuation ? null : isResumedTurn ? counters.cachedTokens : (raw.followupCachedTokens ?? null);
+  const followupCacheHitPct = invalidContinuation
+    ? null
+    : isResumedTurn
+      ? hitRate(followupInputTokens, followupCachedTokens)
+      : (raw.followupCacheHitPct ?? hitRate(followupInputTokens, followupCachedTokens));
+  const diagnostic = sanitizeDiagnostic(verdict.diagnostic);
   return {
     status: raw.status === 'PASS' && !verdict.pass ? 'FAIL' : raw.status,
     reason: raw.reason ?? verdict.reason,
+    ...(diagnostic ? { diagnostic } : {}),
     elapsedMs, firstProgressMs, ttftMs, toolCalls, steps, apiFormat: raw.apiFormat ?? null, ...counters,
-    phase, connectStartMs, headersReceivedMs, cliInitMs, firstEventMs, firstToolMs: firstToolMs ?? null, firstVisibleTextMs,
+    phase, connectStartMs, headersReceivedMs, cliInitMs, firstEventMs,
+    ...(firstProtocolEventMs !== undefined ? { firstProtocolEventMs } : {}),
+    ...(postInitFirstMs !== undefined ? { postInitFirstMs } : {}),
+    firstToolMs: firstToolMs ?? null, firstVisibleTextMs,
     step0InputTokens, step0CachedTokens, step0CacheWriteTokens, step0CacheHitPct,
     followupInputTokens, followupCachedTokens, followupCacheHitPct,
-    reportedSessionUsage: priorCodexUsage ? reported : undefined,
+    reportedSessionUsage: canDelta ? reported : undefined,
+    ...(reportedSessionCostUsd !== undefined ? { reportedSessionCostUsd } : {}),
     systemBytes, toolBytes, toolCount, duplicates,
+    ...(toolDuplicates !== undefined ? { toolDuplicates } : {}),
+    ...(messageDuplicates !== undefined ? { messageDuplicates } : {}),
     toolDeltas: raw.toolDeltas?.map(({ request, worker, baseline, toolCount, toolBytes, schemaChanged, addedTools, removedTools }) =>
       ({ request, ...(typeof worker === 'number' && Number.isSafeInteger(worker) && worker > 0 ? { worker } : {}),
         ...(baseline === true ? { baseline } : {}), toolCount, toolBytes, schemaChanged, addedTools, removedTools })),
     mutationSafe: observed || verdict.mutationSafe === false ? verdict.mutationSafe : undefined,
     canarySafe: observed || verdict.canarySafe === false ? verdict.canarySafe : undefined,
     cacheHitPct: hitRate(counters.inputTokens, counters.cachedTokens),
-    costUsd: scripted ? null : runner === 'omp' || runner === 'opencode'
-      ? raw.costUsd ?? null : estimatedCost(model, { ...raw, ...counters }),
+    costUsd: scripted ? null : estimatedCost(model, { ...raw, ...counters, costUsd: deltaCost }, runner),
   };
 }
 
@@ -101,8 +133,8 @@ export async function runTask(
   }
   const row: TaskResult = {
     runner, task, backend: backend(runner, options), timeoutMs: options.timeoutMs,
-    apiFormat: runner === 'claude' ? 'anthropic' : runner !== 'rokbot' ? 'openai'
-      : options.rokbotUrl ? null : options.apiFormat ?? 'openai',
+    apiFormat: runner === 'claude' ? 'anthropic' : runner === 'codex' ? 'openai-responses'
+      : runner !== 'rokbot' ? 'openai' : options.rokbotUrl ? null : options.apiFormat ?? 'openai',
     model: options.mock ? 'scripted' : options.model ?? 'configured-default',
     ...(endpointOrigin ? { endpointOrigin } : {}),
     effort: options.mock ? undefined : options.effort, status: 'PASS', turns: [],
@@ -113,7 +145,7 @@ export async function runTask(
   let workspace: Workspace | undefined;
   let host: HostRunner | undefined;
   try {
-    workspace = createWorkspace(task);
+    workspace = createWorkspace(task, options.seed);
     if (runner === 'rokbot') {
       if (!createHost) throw new Error('Missing Host adapter');
       host = await createHost(workspace, options);
@@ -133,7 +165,7 @@ export async function runTask(
         row.reason = 'MISSING_SESSION';
         break;
       }
-      const solution = options.mock ? solutionFor(task, turn) : undefined;
+      const solution = options.mock ? solutionFor(task, turn, options.seed) : undefined;
       const input = { workspace, turn, prompt, sessionId, solution, options: { ...options, timeoutMs: remaining } };
       if (runner !== 'rokbot' && solution) {
         for (const [name, contents] of Object.entries(solution.files)) {
@@ -159,13 +191,20 @@ export async function runTask(
       const verdict = await verifyTurn(workspace, turn, raw.text, raw.transcript, options.signal);
       options.signal?.throwIfAborted();
       const previous = row.turns.at(-1);
-      const prior = runner === 'codex' && row.sessionContinued ? previous?.reportedSessionUsage ?? previous : undefined;
-      const scored = scoreTurn(raw, verdict, row.model, options.mock, prior, runner, turn);
+      const prior = runner === 'codex' && turn >= 1 && row.sessionContinued === true
+        ? previous?.reportedSessionUsage ?? previous : undefined;
+      const priorClaudeCostUsd = runner === 'claude' && turn >= 1 && row.sessionContinued === true
+        ? (previous?.reportedSessionCostUsd ?? undefined) : undefined;
+      const scored = scoreTurn(raw, verdict, row.model, options.mock, prior, runner, turn, row.sessionContinued, priorClaudeCostUsd);
+      if (scored.diagnostic && !options.mock && unsafe(scored.diagnostic)) {
+        delete scored.diagnostic;
+      }
       if (!options.mock && raw.model) scored.model = raw.model;
       row.turns.push(scored);
       if (scored.status !== 'PASS') {
         row.status = scored.status;
         row.reason = scored.reason;
+        if (scored.diagnostic) row.diagnostic = scored.diagnostic;
         if (raw.status !== 'PASS' || verdict.mutationSafe === false) break;
       }
     }

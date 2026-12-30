@@ -51,8 +51,12 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const push = (body.push as Record<string, unknown> | undefined) ?? auth.device.pushConfig;
     const provider = String(push.provider ?? 'none');
+    const harmony = auth.device.platform === 'harmonyos' || auth.device.clientKind === 'harmonyos';
+    if (provider === 'huawei' && (!harmony || typeof push.huaweiToken !== 'string' || !push.huaweiToken ||
+        push.huaweiToken.length > 4096)) throw badRequest('invalid Huawei device registration');
     if (provider !== 'none') {
-      const hasTarget = Boolean(push.barkUrl || push.fcmToken || push.ntfyUrl || push.endpoint || push.webhookUrl || push.deviceToken);
+      const hasTarget = Boolean(push.barkUrl || push.fcmToken || push.ntfyUrl || push.endpoint || push.webhookUrl ||
+        push.deviceToken || provider === 'huawei');
       if (!hasTarget) throw badRequest(`push provider ${provider} requires a token or URL`);
     }
     if (typeof body.locale === 'string' && body.locale.trim().length > 0 && body.locale.trim().length <= 32) {
@@ -64,13 +68,15 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
       )
       .run(
         typeof body.name === 'string' ? body.name : auth.device.deviceName,
-        typeof body.kind === 'string' ? body.kind : auth.device.clientKind,
+        harmony ? 'harmonyos' : typeof body.kind === 'string' && body.kind.toLowerCase() !== 'harmonyos'
+          ? body.kind : auth.device.clientKind,
         typeof body.bundleId === 'string' ? body.bundleId : auth.device.bundleId,
         typeof body.appVersion === 'string' ? body.appVersion : auth.device.appVersion,
         body.pushCapable !== undefined ? (body.pushCapable ? 1 : 0) : auth.device.pushCapable ? 1 : 0,
         JSON.stringify(push),
         auth.device.id,
       );
+    if (harmony && typeof body.foreground === 'boolean') deps.bus.setDeviceForeground(auth.device.id, body.foreground);
     const updated = deps.db.getDeviceById(auth.device.id)!;
     sendJson(res, 200, {
       deviceId: updated.id,
@@ -318,6 +324,10 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
     if (agentId) {
       deps.auth.assertAgentAccess(auth, agentId);
     }
+    if (!text) {
+      sendJson(res, 400, { ok: false, error: 'TTS text is empty' });
+      return true;
+    }
     const agentVoice = agentId ? deps.db.getAgentRecord(agentId)?.voice : undefined;
     const requestedVoice =
       typeof body.voice === 'string' && body.voice.trim()
@@ -380,7 +390,7 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
     let ttsError: string | undefined;
     try {
       for await (const chunk of synthesizeSpeechRawStreamAudio({
-        text: text || ' ',
+        text,
         voice: requestedVoice,
         speed,
         signal: abortController.signal,

@@ -8,6 +8,7 @@ import {
 } from '../engine/index.js';
 import { systemPromptMessage } from '../prompt/sections.js';
 import type { ChatMessage, ToolSpec } from '../providers/types.js';
+import { AUTOMATION_TOOL_DENY } from '../tools/role-policy.js';
 import type { WorkerSession } from './lifecycle.js';
 
 // A fork inherits the parent's selection and byte ordering, never its authorization.
@@ -47,6 +48,7 @@ export async function prepareWorkerContext(
     'emit_widget',
     'emit_user_form',
     'RunRalphLoop',
+    ...(params.subagentType === 'automation' ? [...AUTOMATION_TOOL_DENY] : []),
     ...(peerDelegation
       ? [
           'SendToUser',

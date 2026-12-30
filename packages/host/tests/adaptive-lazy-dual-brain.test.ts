@@ -385,6 +385,45 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
       expect(replies.some((t) => t.includes('我先去统计仓库的代码量'))).toBe(false);
     });
 
+    it('removes streaming unbacked-promise draft without leaving a ghost bubble on retry', async () => {
+      const mock = await startMockOpenAi((_body, idx, res) => {
+        if (idx === 0) {
+          writeSseText(res, '稍后告诉你结果。');
+          return;
+        }
+        writeSseText(res, '直接给出结论：构建已通过。');
+      });
+      const { server, admin } = createServerAndAdmin();
+      server.db.saveModelConfig(
+        {
+          version: 1,
+          providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
+          profiles: [{ id: 'prof-1', name: 'Main', providerId: 'p-mock', model: 'test-model' }],
+          defaultRoute: { profileId: 'prof-1', effort: 'default', fallbacks: [] },
+          botRoutes: {},
+          botVoiceRoutes: {},
+          scenarioRoutes: {},
+        },
+        'ok',
+        null,
+      );
+      const bot = server.db.listAllAgentRecords()[0]!;
+      server.kernel.sendPrompt({
+        agentId: bot.id,
+        userId: admin.id,
+        clientNonce: 'unbacked-stream-1',
+        prompt: '检查构建状态',
+      });
+      await server.kernel.drainAgent(bot.id);
+
+      expect(mock.calls.length).toBeGreaterThanOrEqual(2);
+      const entries = server.db.getTranscriptTail(bot.id, undefined, 20).entries;
+      const replies = entries
+        .filter((e) => e.kind === 'send-message')
+        .map((e) => String((e as { message?: { content?: string } }).message?.content ?? ''));
+      expect(replies).toEqual(['直接给出结论：构建已通过。']);
+    });
+
     it('launches parallel forked worker for busy-turn NEW_TASK', async () => {
       const mock = await startMockOpenAi((_body, _idx, res) => {
         writeSseDelayedText(res, 'Task completed.', 250);
@@ -768,6 +807,30 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
         matches: ['dir/fallback.ts'],
         truncated: false,
       });
+    });
+
+    it('P2 #1: does not duplicate parent images via initialImages when fork is omitted (defaults to effectiveFork=true)', async () => {
+      const { server, admin } = createServerAndAdmin();
+      const bot = server.db.listAllAgentRecords()[0]!;
+      const collectSpy = vi
+        .spyOn((server.kernel as unknown as { turnAttachments: { collectRecentTurnImages: (id: string) => unknown[] } }).turnAttachments, 'collectRecentTurnImages')
+        .mockReturnValue([{ mimeType: 'image/png', base64: 'ZmFrZQ==' }]);
+      const execSpy = vi
+        .spyOn((server.kernel as unknown as { workerLoop: { executeSubagentLoop: (p: Record<string, unknown>) => unknown } }).workerLoop, 'executeSubagentLoop')
+        .mockReturnValue({
+          record: { id: 'sub-test', status: 'running' },
+          promise: Promise.resolve({ ok: true }),
+        });
+      await server.kernel.dispatchWorkerTask({
+        parentAgentId: bot.id,
+        conversationAgentId: bot.id,
+        userId: admin.id,
+        prompt: 'Inspect file',
+        subagentType: 'generalPurpose',
+      });
+      expect(collectSpy).not.toHaveBeenCalled();
+      expect(execSpy.mock.calls[0]?.[0]?.initialImages).toBeUndefined();
+      expect(execSpy.mock.calls[0]?.[0]?.fork).toBe(true);
     });
   });
 });

@@ -121,6 +121,7 @@ export function publicModelConfig(
     defaultRoute: row.config.defaultRoute,
     botRoutes: row.config.botRoutes,
     botVoiceRoutes: row.config.botVoiceRoutes ?? {},
+    botReviewRoutes: row.config.botReviewRoutes ?? {},
     scenarioRoutes: row.config.scenarioRoutes,
     ...(row.config.adaptiveRouting !== undefined ? { adaptiveRouting: row.config.adaptiveRouting } : {}),
   };
@@ -613,6 +614,17 @@ export function parseModelConfig(
       }
     }
   }
+  const botReviewRoutes: Record<string, ScenarioRoute> = {};
+  if (raw.botReviewRoutes && typeof raw.botReviewRoutes === 'object') {
+    for (const [k, v] of Object.entries(raw.botReviewRoutes as Record<string, ScenarioRoute>)) {
+      if (v && typeof v.profileId === 'string' && profileIds.has(v.profileId)) {
+        botReviewRoutes[k] = {
+          profileId: v.profileId,
+          effort: (v.effort || 'default') as EffortLevel,
+        };
+      }
+    }
+  }
 
   const scenarioRoutes: Partial<Record<ScenarioKey, ScenarioRoute>> = {};
   if (raw.scenarioRoutes && typeof raw.scenarioRoutes === 'object') {
@@ -673,6 +685,7 @@ export function parseModelConfig(
     defaultRoute: validateRoute(defaultRoute),
     botRoutes,
     botVoiceRoutes,
+    botReviewRoutes,
     scenarioRoutes,
     ...(nextAdaptiveRouting !== undefined ? { adaptiveRouting: nextAdaptiveRouting } : {}),
   };

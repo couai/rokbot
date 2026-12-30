@@ -1009,6 +1009,42 @@ export function deleteCanvasAnnotation(self: TranscriptStore, canvasId: string, 
   return res.changes > 0;
 }
 
+export interface TurnMarkerRow {
+  seq: number;
+  kind: 'turn-started' | 'turn-ended';
+  requestId?: string;
+  steeredEntryIds?: string[];
+  targetUserSeq?: number;
+}
+
+export function getTurnMarkersInRange(
+  self: TranscriptStore,
+  agentId: string,
+  minSeq: number,
+  maxSeq: number,
+): TurnMarkerRow[] {
+  const rows = self.db
+    .prepare(
+      `SELECT seq, kind, payload_json
+       FROM transcript_entries
+       WHERE agent_id = ? AND branched = 0 AND seq >= ? AND seq <= ? AND kind IN ('turn-started', 'turn-ended')
+       ORDER BY seq ASC`,
+    )
+    .all(agentId, minSeq, maxSeq) as Array<{ seq: number; kind: 'turn-started' | 'turn-ended'; payload_json: string }>;
+  return rows.map((r) => {
+    const p = safeJsonParse<Record<string, unknown>>(r.payload_json, {});
+    return {
+      seq: r.seq,
+      kind: r.kind,
+      ...(typeof p.requestId === 'string' && p.requestId ? { requestId: p.requestId } : {}),
+      ...(Array.isArray(p.steeredEntryIds)
+        ? { steeredEntryIds: p.steeredEntryIds.filter((x): x is string => typeof x === 'string') }
+        : {}),
+      ...(typeof p.targetUserSeq === 'number' && p.targetUserSeq > 0 ? { targetUserSeq: p.targetUserSeq } : {}),
+    };
+  });
+}
+
 export function clearTranscript(self: TranscriptStore, agentId: string): void {
   self.db.prepare('DELETE FROM transcript_entries WHERE agent_id = ?').run(agentId);
   self.search.removeAgent(agentId);

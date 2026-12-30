@@ -37,7 +37,10 @@ public final class GatewayEndpointRouter {
     public static String resolveGatewayBaseUrl(Context context) {
         if (context == null) return null;
         String directFallback = Storage.getDirectFallbackUrl(context);
-        boolean wantsTailcat = Storage.isTailcatEnabled(context) && Storage.isPreferTailcat(context);
+        boolean wantsTailcat = TailcatManager.shouldUseTailcatRoute(
+                Storage.isTailcatEnabled(context),
+                Storage.isPreferTailcat(context),
+                directFallback);
         if (wantsTailcat) {
             if (!TailcatManager.get().isFallbackActive()) {
                 try {
@@ -58,6 +61,20 @@ public final class GatewayEndpointRouter {
             return TailcatManager.get().resolveServerUrl(context);
         }
         if (directFallback != null && !directFallback.isEmpty()) {
+            if (Storage.isTailcatEnabled(context)
+                    && TailcatManager.get().isDirectFallbackUnhealthy()
+                    && !TailcatManager.get().isFallbackActive()) {
+                try {
+                    String tcUrl = TailcatManager.get().resolveServerUrl(context);
+                    if (tcUrl != null && !tcUrl.isEmpty()) {
+                        return tcUrl;
+                    }
+                } catch (RuntimeException ignored) {
+                    // Tailcat also failed; clear direct bypass and return directFallback.
+                }
+                TailcatManager.get().clearDirectFallbackUnhealthy();
+                TailcatManager.get().markFallbackActive(20_000L);
+            }
             return directFallback;
         }
         return Storage.getGatewayUrl(context);
@@ -77,14 +94,24 @@ public final class GatewayEndpointRouter {
             TailcatManager.get().markFallbackActive(20_000L);
             return directFallback;
         }
-        if (!failedLoopback && Storage.isTailcatEnabled(context) && Storage.isPreferTailcat(context)) {
+        boolean tailcatConfigured = Storage.isTailcatEnabled(context)
+                && Storage.getTailcatLink(context) != null
+                && !Storage.getTailcatLink(context).trim().isEmpty();
+        if (!failedLoopback && (TailcatManager.shouldUseTailcatRoute(
+                Storage.isTailcatEnabled(context),
+                Storage.isPreferTailcat(context),
+                directFallback) || tailcatConfigured)) {
             TailcatManager.get().clearFallback();
+            if (!Storage.isPreferTailcat(context) && directFallback != null && !directFallback.isEmpty()) {
+                TailcatManager.get().markDirectFallbackUnhealthy(20_000L);
+            }
             try {
                 String tcUrl = TailcatManager.get().resolveServerUrl(context);
                 if (tcUrl != null && !tcUrl.isEmpty()) {
                     return tcUrl;
                 }
             } catch (RuntimeException ignored) {
+                TailcatManager.get().clearDirectFallbackUnhealthy();
                 TailcatManager.get().markFallbackActive(20_000L);
             }
         }

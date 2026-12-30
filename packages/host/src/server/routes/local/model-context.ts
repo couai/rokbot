@@ -120,6 +120,12 @@ export async function handleLocalModelContextRoutes(ctx: LocalRouteContext): Pro
         scopedBotVoiceRoutes[aid] = route;
       }
     }
+    const scopedBotReviewRoutes: Record<string, ScenarioRoute> = {};
+    for (const [aid, route] of Object.entries(cfg.botReviewRoutes ?? {})) {
+      if (ownedAgentIds.has(aid) && route) {
+        scopedBotReviewRoutes[aid] = route;
+      }
+    }
     sendJson(res, 200, {
       ok: true,
       revision: pub.reload.revision,
@@ -127,6 +133,7 @@ export async function handleLocalModelContextRoutes(ctx: LocalRouteContext): Pro
       botRoutes: scopedBotRoutes,
       voiceCallRoute: cfg.scenarioRoutes?.voiceCall ?? null,
       botVoiceRoutes: scopedBotVoiceRoutes,
+      botReviewRoutes: scopedBotReviewRoutes,
       profiles,
       canEditDefaultRoute,
     });

@@ -99,9 +99,12 @@ export async function runTurn(
     id: `ts-${turnId}`,
     turnId,
     requestId,
+    steeredEntryIds: [],
+    ...(turnOpts?.targetUserSeq ? { targetUserSeq: turnOpts.targetUserSeq } : {}),
     timestampMs: turnStart,
   });
   const turnStartSeq = typeof startedEntry.seq === 'number' ? startedEntry.seq : 0;
+  const turnRunOpts = turnStartSeq > 0 ? { ...effectiveTurnOpts, turnStartSeq } : effectiveTurnOpts;
   deps.bus.publish(
     'transcript',
     { type: 'appended', agentId, entry: startedEntry },
@@ -127,9 +130,9 @@ export async function runTurn(
 
   try {
     if (agent.isGroup) {
-      totalUsage = await deps.groupTurns.runGroupSpeakers(agent, userId, promptText, requestId, turn, regeneratedFromEntryId, effectiveTurnOpts);
+      totalUsage = await deps.groupTurns.runGroupSpeakers(agent, userId, promptText, requestId, turn, regeneratedFromEntryId, turnRunOpts);
     } else {
-      totalUsage = await deps.runBotLoop(agent, agent, userId, requestId, turn, false, regeneratedFromEntryId, effectiveTurnOpts);
+      totalUsage = await deps.runBotLoop(agent, agent, userId, requestId, turn, false, regeneratedFromEntryId, turnRunOpts);
     }
     if (turn.signal.aborted) status = 'interrupted';
   } catch (err) {
@@ -198,6 +201,8 @@ export async function runTurn(
       turnId,
       requestId,
       status,
+      steeredEntryIds: [...turn.steeredEntryIds],
+      ...(turnOpts?.targetUserSeq ? { targetUserSeq: turnOpts.targetUserSeq } : {}),
       ...(errorMsg ? { error: errorMsg } : {}),
       durationMs: endMs - turnStart,
       usage: {
@@ -251,7 +256,7 @@ export async function runTurn(
         : {}),
     ...(shouldUnread ? { hasUnread: true, unreadCount: (latest?.unreadCount ?? 0) + 1 } : {}),
     ...(shouldAdvanceViewedForSilentRead ? { lastViewedAtMs: Math.max(latest!.lastViewedAtMs ?? 0, endMs) } : {}),
-  });
+  }, status === 'error' ? 'failed' : status === 'completed' ? 'completed' : 'interrupted');
   const syncedFinal = deps.syncActiveProgress(agentId) ?? finalRec;
 
   if (syncedFinal) {

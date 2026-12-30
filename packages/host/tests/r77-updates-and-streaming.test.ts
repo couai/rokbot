@@ -60,9 +60,12 @@ describe('R77: streamingReplies default OFF, seamless Host self-update, and remo
     const initial = server.db.getHostSettings(admin.id);
     expect(initial.streamingReplies).toBe(false);
 
-    const updated = server.db.setHostSettings(admin.id, 'admin', { streamingReplies: true });
-    expect(updated.settings.streamingReplies).toBe(true);
-    expect(updated.userScopedOnly).toBe(true);
+    const toggledOn = server.db.setHostSettings(admin.id, 'admin', { streamingReplies: true });
+    expect(toggledOn.settings.streamingReplies).toBe(true);
+    expect(toggledOn.userScopedOnly).toBe(true);
+
+    const toggledOff = server.db.setHostSettings(admin.id, 'admin', { streamingReplies: false });
+    expect(toggledOff.settings.streamingReplies).toBe(false);
 
     // Buffered non-streaming path: run a prompt and verify no partial streaming=true assistant entries emitted
     server.db.setHostSettings(admin.id, 'admin', { streamingReplies: false });
@@ -349,6 +352,7 @@ describe('R77: streamingReplies default OFF, seamless Host self-update, and remo
       null,
     );
     await server.start(false);
+    server.db.setHostSettings(admin.id, 'admin', { streamingReplies: true });
     cleanups.push(async () => {
       await server.stop();
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
@@ -542,5 +546,258 @@ describe('R77: streamingReplies default OFF, seamless Host self-update, and remo
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('transitions streaming pre-tool kickoff to streaming: false on tool start and emits ephemeral tool-progress without DB persistence', async () => {
+    let step = 0;
+    let toolStartSentAt = 0;
+    let toolDoneAt = 0;
+    const mockServer = http.createServer(async (req, res) => {
+      for await (const _ of req) { /* drain */ }
+      step += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (step === 1) {
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Checking files.' }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_s_1', type: 'function', function: { name: 'box_list_files', arguments: '' } }] }, finish_reason: null }] })}\n\n`);
+        toolStartSentAt = Date.now();
+        await new Promise((r) => setTimeout(r, 250));
+        toolDoneAt = Date.now();
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"path":"."}' } }] }, finish_reason: 'tool_calls' }] })}\n\n`);
+      } else {
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'All clear.' }, finish_reason: 'stop' }] })}\n\n`);
+      }
+      res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 10 } })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const addr = mockServer.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-r77-stream-pretool-'));
+    const server = new HostServer({ dataDir: dir, port: 0, forceDemoLlm: false, boxMode: 'host', hostBoxWorkspaceDir: dir });
+    const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'password123' });
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'MockProvider', apiFormat: 'openai', baseUrl, apiKey: 'sk-mock-key-1234' }],
+        profiles: [{ id: 'prof-mock', name: 'MockM', providerId: 'p-mock', model: 'mock-gpt', contextWindowTokens: 128_000 }],
+        defaultRoute: { profileId: 'prof-mock', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+    await server.start(false);
+    server.db.setHostSettings(admin.id, 'admin', { streamingReplies: true });
+    cleanups.push(async () => {
+      await server.stop();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const events: Array<{ at: number; type: string; kind: string; streaming?: boolean; ephemeral?: boolean; toolName?: string; content?: string }> = [];
+    const origPublish = server.bus.publish.bind(server.bus);
+    const spy = vi.spyOn(server.bus, 'publish').mockImplementation((channel, payload, scope) => {
+      if (channel === 'transcript') {
+        const p = payload as {
+          type?: string;
+          entry?: { kind?: string; streaming?: boolean; ephemeral?: boolean; toolName?: string; message?: { content?: string } };
+        };
+        if (p.entry?.kind === 'send-message' || p.entry?.kind === 'tool-progress' || p.entry?.kind === 'reasoning') {
+          events.push({
+            at: Date.now(),
+            type: String(p.type ?? ''),
+            kind: String(p.entry.kind),
+            streaming: p.entry.streaming,
+            ephemeral: p.entry.ephemeral,
+            toolName: p.entry.toolName,
+            content: p.entry.message?.content,
+          });
+        }
+      }
+      return origPublish(channel, payload, scope);
+    });
+
+    try {
+      server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, clientNonce: `sp-${Date.now()}`, prompt: 'check files' });
+      await server.kernel.drainAgent('main');
+      const finalizedKickoff = events.find((e) => e.kind === 'send-message' && e.content === 'Checking files.' && e.streaming === false);
+      expect(finalizedKickoff).toBeDefined();
+      expect(finalizedKickoff!.at).toBeLessThan(toolDoneAt);
+      expect(finalizedKickoff!.at - toolStartSentAt).toBeLessThan(150);
+
+      // tool-progress is not emitted after visible kickoff was already sent; test pure tool-start without prior text too:
+      events.length = 0;
+      step = 0;
+      const mock2 = http.createServer(async (req, res) => {
+        for await (const _ of req) { /* drain */ }
+        step += 1;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (step === 1) {
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_p_1', type: 'function', function: { name: 'box_list_files', arguments: '{"path":"."}' } }] }, finish_reason: 'tool_calls' }] })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Done.' }, finish_reason: 'stop' }] })}\n\n`);
+        }
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+      await new Promise<void>((resolve) => mock2.listen(0, '127.0.0.1', resolve));
+      const addr2 = mock2.address() as { port: number };
+      server.db.saveModelConfig(
+        {
+          version: 1,
+          providers: [{ id: 'p-mock', name: 'MockProvider', apiFormat: 'openai', baseUrl: `http://127.0.0.1:${addr2.port}/v1`, apiKey: 'sk-mock-key-1234' }],
+          profiles: [{ id: 'prof-mock', name: 'MockM', providerId: 'p-mock', model: 'mock-gpt', contextWindowTokens: 128_000 }],
+          defaultRoute: { profileId: 'prof-mock', effort: 'default', fallbacks: [] },
+          botRoutes: {},
+          scenarioRoutes: {},
+        },
+        'ok',
+        null,
+      );
+      try {
+        server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, clientNonce: `tp-${Date.now()}`, prompt: 'silent start' });
+        await server.kernel.drainAgent('main');
+      } finally {
+        await new Promise<void>((resolve) => mock2.close(() => resolve()));
+      }
+      const progEvents = events.filter((e) => e.kind === 'tool-progress');
+      expect(progEvents).toHaveLength(1);
+      expect(progEvents[0]).toMatchObject({ type: 'appended', kind: 'tool-progress', ephemeral: true, streaming: true, toolName: 'box_list_files' });
+      const dbRows = server.db.getTranscriptTail('main', undefined, 50).entries;
+      expect(dbRows.some((r) => (r.kind as string) === 'tool-progress')).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('emits completed OpenAI tool calls mid-stream on index advance and finish_reason without double emission', async () => {
+    const { createOpenAiChatProvider } = await import('../src/kernel/providers/openai-chat.js');
+    const provider = createOpenAiChatProvider(
+      { id: 'p1', name: 'P1', apiFormat: 'openai', baseUrl: 'https://p1.invalid/v1', apiKey: 'k' },
+      async () => {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c0', function: { name: 'box_read_file', arguments: '{"path":"a"}' } }] }, finish_reason: null }] })}\n\n`));
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: 'c1', function: { name: 'box_read_file', arguments: '{"path":"b"}' } }] }, finish_reason: null }] })}\n\n`));
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`));
+            controller.enqueue(enc.encode('data: [DONE]\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+      },
+    );
+    const seen: Array<{ type: string; id?: string; args?: Record<string, unknown> }> = [];
+    for await (const ev of provider.stream({ model: 'm', messages: [{ role: 'user', content: 'hi' }] })) {
+      seen.push({
+        type: ev.type,
+        ...(ev.type === 'tool-call' ? { id: ev.call.id, args: ev.call.arguments } : {}),
+      });
+    }
+    expect(seen.filter((e) => e.type === 'tool-call').map((e) => e.id)).toEqual(['c0', 'c1']);
+    expect(seen.at(-1)?.type).toBe('done');
+  });
+
+  it('defers interleaved incomplete and out-of-order OpenAI tool calls until complete and ordered', async () => {
+    const { createOpenAiChatProvider } = await import('../src/kernel/providers/openai-chat.js');
+    const mkStream = (chunks: unknown[]) =>
+      createOpenAiChatProvider(
+        { id: 'p-order', name: 'PO', apiFormat: 'openai', baseUrl: 'https://p1.invalid/v1', apiKey: 'k' },
+        async () => {
+          const enc = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              for (const c of chunks) {
+                controller.enqueue(enc.encode(`data: ${JSON.stringify(c)}\n\n`));
+              }
+              controller.enqueue(enc.encode('data: [DONE]\n\n'));
+              controller.close();
+            },
+          });
+          return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+        },
+      );
+
+    // Interleaved: index 0 incomplete -> index 1 complete -> index 0 completes
+    const interleaved = mkStream([
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c0', function: { name: 'box_read_file', arguments: '{"path":' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: 'c1', function: { name: 'box_read_file', arguments: '{"path":"1"}' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"file"}' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+    ]);
+    const calls1: Array<{ id: string; arguments: Record<string, unknown> }> = [];
+    for await (const ev of interleaved.stream({ model: 'm', messages: [{ role: 'user', content: 'hi' }] })) {
+      if (ev.type === 'tool-call') calls1.push({ id: ev.call.id, arguments: ev.call.arguments });
+    }
+    expect(calls1).toEqual([
+      { id: 'c0', arguments: { path: 'file' } },
+      { id: 'c1', arguments: { path: '1' } },
+    ]);
+
+    // Out-of-order arrival (1, 2, 0) emits in strict 0, 1, 2 order
+    const reordered = mkStream([
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: 'c1', function: { name: 'box_read_file', arguments: '{"path":"b"}' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 2, id: 'c2', function: { name: 'box_read_file', arguments: '{"path":"c"}' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c0', function: { name: 'box_read_file', arguments: '{"path":"a"}' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+    ]);
+    const calls2: string[] = [];
+    for await (const ev of reordered.stream({ model: 'm', messages: [{ role: 'user', content: 'hi' }] })) {
+      if (ev.type === 'tool-call') calls2.push(ev.call.id);
+    }
+    expect(calls2).toEqual(['c0', 'c1', 'c2']);
+  });
+
+  it('retains transient retry and fallback when a tool-only OpenAI stream disconnects after early tool emission', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-speculative-retry-'));
+    let attempts = 0;
+    const mock = http.createServer(async (req, res) => {
+      for await (const _ of req) { /* drain */ }
+      attempts += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (attempts === 1) {
+        // Emit complete tool 0, start tool 1 so decoder flushes tool 0 early, then drop the socket mid-stream.
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_drop_0', type: 'function', function: { name: 'box_list_files', arguments: '{"path":"."}' } }] }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: 'call_drop_1', type: 'function', function: { name: 'box_list_files', arguments: '{"pa' } }] }, finish_reason: null }] })}\n\n`);
+        req.socket.destroy();
+        return;
+      }
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Recovered cleanly.' }, finish_reason: 'stop' }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', resolve));
+    const addr = mock.address() as { port: number };
+    const server = new HostServer({ dataDir: dir, port: 0, forceDemoLlm: false, boxMode: 'host', hostBoxWorkspaceDir: dir });
+    cleanups.push(async () => {
+      await server.stop();
+      await new Promise<void>((resolve) => mock.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'password123' });
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-drop', name: 'DropProvider', apiFormat: 'openai', baseUrl: `http://127.0.0.1:${addr.port}/v1`, apiKey: 'sk-mock-key-1234' }],
+        profiles: [{ id: 'prof-drop', name: 'DropM', providerId: 'p-drop', model: 'mock-gpt', contextWindowTokens: 128_000 }],
+        defaultRoute: { profileId: 'prof-drop', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+    await server.start(false);
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, clientNonce: `sr-${Date.now()}`, prompt: 'list workspace' });
+    await server.kernel.drainAgent('main');
+    const tail = server.db.getTranscriptTail('main', undefined, 50).entries;
+    const msgs = tail.filter((e) => e.kind === 'send-message').map((e) => (e as { message?: { content?: string } }).message?.content);
+    expect(msgs).toContain('Recovered cleanly.');
+    expect(tail.some((e) => e.kind === 'tool-call' && (e as { name?: string }).name === 'box_list_files')).toBe(false);
+    expect(attempts).toBe(2);
   });
 });

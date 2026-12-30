@@ -761,14 +761,34 @@ export async function execBoxCuaTool(
             res = await client.exec({ cmd: buildCmd(false), timeoutMs: 15_000 });
           }
           if (res.exitCode !== 0 && res.exitCode !== 1) {
-            return { output: { error: res.stderr || res.stdout || 'box_grep failed' }, isError: true };
+            const rawStderr = res.stderrBase64 ? Buffer.from(res.stderr, 'base64').toString('utf8') : res.stderr;
+            const rawStdout = res.stdoutBase64 ? Buffer.from(res.stdout, 'base64').toString('utf8') : res.stdout;
+            return { output: { error: rawStderr || rawStdout || 'box_grep failed' }, isError: true };
           }
-          const sep = usedNullSep ? '\0' : '\n';
-          let parts = res.stdout ? res.stdout.split(sep) : [];
-          if (filesOnly && res.truncated === true && parts.length > 0 && !res.stdout.endsWith(sep)) {
-            parts = parts.slice(0, -1);
+          let lines: string[];
+          if (filesOnly && usedNullSep && res.stdoutBase64) {
+            const rawBuf = res.stdout ? Buffer.from(res.stdout, 'base64') : Buffer.alloc(0);
+            const segments: Buffer[] = [];
+            let start = 0;
+            for (let idx = 0; idx < rawBuf.length; idx++) {
+              if (rawBuf[idx] === 0) {
+                if (idx > start) segments.push(rawBuf.subarray(start, idx));
+                start = idx + 1;
+              }
+            }
+            if (start < rawBuf.length && res.truncated !== true) {
+              segments.push(rawBuf.subarray(start));
+            }
+            lines = segments.map((seg) => seg.toString('utf8')).filter(Boolean);
+          } else {
+            const rawStdout = res.stdoutBase64 ? Buffer.from(res.stdout, 'base64').toString('utf8') : res.stdout;
+            const sep = usedNullSep ? '\0' : '\n';
+            let parts = rawStdout ? rawStdout.split(sep) : [];
+            if (filesOnly && res.truncated === true && parts.length > 0 && !rawStdout.endsWith(sep)) {
+              parts = parts.slice(0, -1);
+            }
+            lines = parts.filter(Boolean);
           }
-          const lines = parts.filter(Boolean);
           return {
             output: {
               ok: true,

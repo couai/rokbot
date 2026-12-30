@@ -797,7 +797,367 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       panelHtml: `<section style="padding:20px;font-family:system-ui,sans-serif"><h2>Antigravity Remote</h2><p>Loading proxied Antigravity interface via <code>/plugins/agy-remote/</code>...</p></section>`,
     },
   },
+  {
+    id: 'agent-notes',
+    apiVersion: 3,
+    name: { zh: 'Bot 便签', en: 'Agent Notes' },
+    description: {
+      zh: '零服务端代码的声明式插件示例：基于 plugin_state 持久化每个 Bot 的私有便签。',
+      en: 'Zero-code declarative plugin example storing per-Bot notes in isolated plugin_state.',
+    },
+    version: '1.0.0',
+    author: 'RokBot',
+    category: 'productivity',
+    icon: 'sticky-note',
+    permissions: ['state:read', 'state:write'],
+    ui: {
+      entry: 'ui/index.html',
+      title: { zh: 'Bot 便签', en: 'Agent Notes' },
+      slots: [
+        {
+          id: 'agent-notes-btn',
+          slot: 'chat.composer.actions',
+          kind: 'button',
+          title: { zh: '便签', en: 'Notes' },
+          actionId: 'open-notes',
+          icon: 'sparkles',
+        },
+      ],
+    },
+    actions: [
+      {
+        id: 'open-notes',
+        title: { zh: '打开 Bot 便签', en: 'Open Agent Notes' },
+        openPanel: true,
+      },
+    ],
+    tools: [
+      {
+        name: 'notes_list',
+        description: 'List saved notes for the current Bot.',
+        readOnlyHint: true,
+        parameters: { type: 'object', properties: {} },
+        handler: { op: 'state.get', key: 'notes', scope: 'agent' },
+      },
+      {
+        name: 'notes_add',
+        description: "Append a note to the current Bot's persistent notes list.",
+        readOnlyHint: false,
+        parameters: {
+          type: 'object',
+          required: ['text'],
+          properties: {
+            text: { type: 'string', description: 'Note content' },
+            tag: { type: 'string', description: 'Optional short tag' },
+          },
+        },
+        handler: { op: 'state.append', key: 'notes', scope: 'agent', maxItems: 200 },
+      },
+      {
+        name: 'notes_remove',
+        description: "Remove a note by id or index from the current Bot's notes list.",
+        readOnlyHint: false,
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: 'Note id' },
+            index: { type: 'number', description: 'Zero-based index' },
+          },
+        },
+        handler: { op: 'state.remove_item', key: 'notes', scope: 'agent' },
+      },
+    ],
+  },
+  {
+    id: 'rokbot-schedule',
+    apiVersion: 3,
+    name: { zh: '日程提醒', en: 'RokBot Schedule' },
+    description: {
+      zh: '零代码声明式日程与提醒插件（支持一次性与 Cron 周期提醒，到点自动唤醒 Bot 或发通知）',
+      en: 'Zero-code declarative schedule and reminder plugin supporting one-shot and cron reminders with automatic Bot wake/notifications',
+    },
+    version: '1.0.0',
+    author: 'RokBot Examples',
+    category: 'productivity',
+    icon: 'calendar',
+    permissions: ['state:read', 'state:write', 'schedules:read', 'schedules:write', 'bot:wake', 'notifications'],
+    events: ['plugin.schedule'],
+    tools: [
+      {
+        name: 'schedule_create',
+        description: 'Create a one-shot reminder (dueAt ISO string or runAtMs) or recurring cron schedule (cron expression) that triggers the Bot when due.',
+        readOnlyHint: false,
+        parameters: {
+          type: 'object',
+          required: ['title'],
+          properties: {
+            title: { type: 'string', description: 'Reminder or event title.' },
+            dueAt: { type: 'string', description: 'Optional ISO-8601 timestamp for a one-shot reminder.' },
+            runAtMs: { type: 'number', description: 'Optional epoch ms timestamp for a one-shot reminder.' },
+            cron: { type: 'string', description: 'Optional 5-field cron expression for a recurring reminder.' },
+            timeZone: { type: 'string', description: 'Optional IANA timezone (e.g. Asia/Shanghai).' },
+            notes: { type: 'string', description: 'Optional extra details delivered when the schedule fires.' },
+          },
+        },
+        handler: {
+          op: 'schedule.create',
+          nameField: 'title',
+          cronField: 'cron',
+          runAtField: 'runAtMs',
+          dueAtField: 'dueAt',
+          timeZoneField: 'timeZone',
+          payloadFields: ['title', 'notes', 'dueAt', 'cron'],
+          autoRegisterTrigger: true,
+        },
+      },
+      {
+        name: 'schedule_list',
+        description: 'List active and past reminders created by rokbot-schedule for the current user.',
+        readOnlyHint: true,
+        parameters: {
+          type: 'object',
+          properties: {
+            agentId: { type: 'string', description: 'Optional Bot ID filter.' },
+          },
+        },
+        handler: { op: 'schedule.list' },
+      },
+      {
+        name: 'schedule_cancel',
+        description: 'Cancel and remove a reminder created by rokbot-schedule by its ID.',
+        readOnlyHint: false,
+        parameters: {
+          type: 'object',
+          required: ['id'],
+          properties: {
+            id: { type: 'string', description: 'Schedule ID returned by schedule_create or schedule_list.' },
+          },
+        },
+        handler: { op: 'schedule.cancel', idField: 'id' },
+      },
+    ],
+  },
 ];
+
+export const BUILTIN_PLUGIN_STATIC_ASSETS: Record<
+  string,
+  Record<string, { contentType: string; content: string }>
+> = {
+  'agent-notes': {
+    'index.html': {
+      contentType: 'text/html; charset=utf-8',
+      content: `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Notes</title>
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body>
+    <main class="notes-shell">
+      <header class="notes-header">
+        <h1>Agent Notes</h1>
+        <span id="scope-label" class="notes-scope"></span>
+      </header>
+      <form id="note-form" class="note-form">
+        <input id="note-input" type="text" placeholder="Add a note for this bot..." autocomplete="off" />
+        <button type="submit">Add</button>
+      </form>
+      <div id="status" class="notes-status"></div>
+      <ul id="notes-list" class="notes-list"></ul>
+    </main>
+    <script src="./app.js"></script>
+  </body>
+</html>
+`,
+    },
+    'app.css': {
+      contentType: 'text/css; charset=utf-8',
+      content: `body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #ffffff;
+  color: #111827;
+}
+.notes-shell {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.notes-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.notes-header h1 {
+  font-size: 16px;
+  margin: 0;
+}
+.notes-scope {
+  font-size: 11px;
+  font-family: monospace;
+  color: #6b7280;
+}
+.note-form {
+  display: flex;
+  gap: 8px;
+}
+.note-form input {
+  flex: 1;
+  padding: 8px 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.note-form button {
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: #111827;
+  color: #ffffff;
+  font-size: 13px;
+  cursor: pointer;
+}
+.notes-status {
+  font-size: 12px;
+  color: #dc2626;
+}
+.notes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.note-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f3f4f6;
+  font-size: 13px;
+}
+.note-row button {
+  border: 0;
+  background: transparent;
+  color: #6b7280;
+  font-size: 12px;
+  cursor: pointer;
+}
+.notes-empty {
+  color: #6b7280;
+  font-size: 13px;
+}
+`,
+    },
+    'app.js': {
+      contentType: 'application/javascript; charset=utf-8',
+      content: `(() => {
+  let reqSeq = 0;
+  const pending = new Map();
+  let currentAgentId = null;
+
+  function callHost(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = \`an-\${++reqSeq}\`;
+      pending.set(id, { resolve, reject });
+      window.parent.postMessage({ type: 'rokbot:plugin:request', id, method, params }, '*');
+      setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error('Bridge request timed out'));
+        }
+      }, 10000);
+    });
+  }
+
+  window.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data || data.type !== 'rokbot:plugin:response' || !pending.has(data.id)) return;
+    const entry = pending.get(data.id);
+    pending.delete(data.id);
+    if (data.ok) entry.resolve(data.result);
+    else entry.reject(new Error(data.error || 'Unknown error'));
+  });
+
+  const listEl = document.getElementById('notes-list');
+  const statusEl = document.getElementById('status');
+  const scopeEl = document.getElementById('scope-label');
+  const formEl = document.getElementById('note-form');
+  const inputEl = document.getElementById('note-input');
+
+  function stateOpts() {
+    return currentAgentId ? { scope: 'agent', agentId: currentAgentId } : { scope: 'user' };
+  }
+
+  function render(items) {
+    listEl.innerHTML = '';
+    if (!Array.isArray(items) || items.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'notes-empty';
+      empty.textContent = 'No notes yet.';
+      listEl.appendChild(empty);
+      return;
+    }
+    items.forEach((item, idx) => {
+      const li = document.createElement('li');
+      li.className = 'note-row';
+      const span = document.createElement('span');
+      span.textContent = typeof item === 'object' && item && item.text ? item.text : String(item);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = 'Delete';
+      btn.onclick = async () => {
+        const next = items.filter((_, i) => i !== idx);
+        await callHost('state.set', { key: 'notes', value: next, ...stateOpts() });
+        render(next);
+      };
+      li.appendChild(span);
+      li.appendChild(btn);
+      listEl.appendChild(li);
+    });
+  }
+
+  async function loadNotes() {
+    statusEl.textContent = '';
+    try {
+      const ctx = await callHost('context.get', {});
+      currentAgentId = ctx.agentId || null;
+      scopeEl.textContent = currentAgentId ? \`bot:\${currentAgentId}\` : 'user';
+      const res = await callHost('state.get', { key: 'notes', ...stateOpts() });
+      render(Array.isArray(res.value) ? res.value : []);
+    } catch (err) {
+      statusEl.textContent = err.message;
+    }
+  }
+
+  formEl.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = inputEl.value.trim();
+    if (!text) return;
+    inputEl.value = '';
+    try {
+      const cur = await callHost('state.get', { key: 'notes', ...stateOpts() });
+      const items = Array.isArray(cur.value) ? cur.value.slice() : [];
+      items.push({ id: String(Date.now()), text, createdAtMs: Date.now() });
+      await callHost('state.set', { key: 'notes', value: items.slice(-200), ...stateOpts() });
+      render(items.slice(-200));
+    } catch (err) {
+      statusEl.textContent = err.message;
+    }
+  });
+
+  loadNotes();
+})();
+`,
+    },
+  },
+};
 
 export const BUILTIN_PLUGIN_MAP = new Map<string, PluginManifest>(
   BUILTIN_PLUGIN_CATALOG.map((m) => [m.id, m]),

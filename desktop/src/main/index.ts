@@ -45,6 +45,7 @@ import { attachWebContentsContextMenu, showProgrammaticContextMenu } from './con
 import { CredentialStore } from './credential-store.js';
 import { AttachmentStagingManager } from './attachment-staging.js';
 import { LiveScreenVisionController } from './live-vision.js';
+import { restoreMacDockVisibility } from './macos-dock.js';
 import { TeachDesktopCaptureController } from './teach-recorder.js';
 import {
   defaultSpotlightShortcut,
@@ -517,6 +518,8 @@ async function main(): Promise<void> {
     win.webContents.send(IPC.WINDOW_STATE_CHANGED, getWindowStateSnapshot(win));
   };
 
+  let dockIconRef: Electron.NativeImage | null = null;
+
   const showAndFocusMainWindow = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
@@ -544,6 +547,7 @@ async function main(): Promise<void> {
       }, 200);
       winFocusTopTimer.unref?.();
     } else if (process.platform === 'darwin') {
+      restoreMacDockVisibility({ app, icon: dockIconRef, isHeadlessSmoke });
       app.show();
       app.focus({ steal: true });
       mainWindow.show();
@@ -1877,6 +1881,7 @@ async function main(): Promise<void> {
   const windowIcon = nativeImage.createFromPath(
     resolveIconAsset(assetsDir, process.platform === 'darwin' ? 'rokbot-icon-mac-256.png' : 'rokbot-icon-256.png'),
   );
+  dockIconRef = windowIcon;
   if (process.platform === 'darwin' && !windowIcon.isEmpty()) {
     app.dock?.setIcon(windowIcon);
   }
@@ -5618,6 +5623,7 @@ async function main(): Promise<void> {
     if (!isQuitting && !isHeadlessSmoke && trayController) {
       event.preventDefault();
       mainWindow?.hide();
+      restoreMacDockVisibility({ app, icon: dockIconRef, isHeadlessSmoke });
     }
   });
 
@@ -5756,6 +5762,7 @@ async function main(): Promise<void> {
   const handlePowerWake = () => {
     broadcastToAllRenderers(IPC.POWER_RESUME);
     hostBridge.restartStreams();
+    restoreMacDockVisibility({ app, icon: dockIconRef, isHeadlessSmoke });
     void tailcat
       .ensureHealthyOnWake()
       .then((ok) => {

@@ -17,6 +17,7 @@ import coil3.request.crossfade
 import dev.rokbot.app.ui.chat.clearLinkPreviewCaches
 import dev.rokbot.app.ui.chat.clearVideoPosterMemoryCache
 import dev.rokbot.app.ui.components.clearAvatarDataUriByteCache
+import dev.rokbot.app.ui.components.clearIdleAvatarRasterCache
 import dev.rokbot.nativeapp.UiChrome
 import okio.Path.Companion.toOkioPath
 import java.io.File
@@ -206,6 +207,7 @@ class RokBotApp : Application(), SingletonImageLoader.Factory {
         }
         runCatching { UiChrome.clearAvatarCache() }
         runCatching { clearAvatarDataUriByteCache() }
+        runCatching { clearIdleAvatarRasterCache() }
         runCatching { clearLinkPreviewCaches() }
         runCatching { clearVideoPosterMemoryCache() }
     }

@@ -20,6 +20,7 @@ export interface AutomationRunContext {
   startedAtMs: number;
   runTimeoutMs: number;
   unattendedPolicy: AutomationUnattendedPolicy;
+  extraAllowedTools?: string[];
 }
 
 export interface AutomationTriggerPayloadContext {
@@ -43,6 +44,7 @@ export type AutomationSummaryRecord = {
   eventTrigger?: Record<string, unknown>;
   deliveryTarget?: string;
   unattendedPolicy?: AutomationUnattendedPolicy;
+  extraAllowedTools?: string[];
   pluginId?: string;
   pluginPayload?: Record<string, unknown>;
   enabled: boolean;

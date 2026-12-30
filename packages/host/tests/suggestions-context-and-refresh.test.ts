@@ -274,7 +274,7 @@ describe('Suggestions context tracking, quote hashing, prefetch dedupe, and refr
     ]);
   });
 
-  it('persists displayStyle preference (popover | strip) across settings and /local/suggestions and rejects invalid values', async () => {
+  it('defaults displayStyle to strip, migrates legacy un-explicit popover rows, and persists explicit popover choice', async () => {
     const { server, token, postSug } = await setupServerWithMockLlm(() =>
       JSON.stringify(['Option 1', 'Option 2', 'Option 3']),
     );
@@ -283,10 +283,24 @@ describe('Suggestions context tracking, quote hashing, prefetch dedupe, and refr
       'Content-Type': 'application/json',
     };
 
-    // Default is 'popover'
+    // Default is 'strip' (horizontal scrollable bar, non-blocking)
     const getInit = await fetch(`${server.url}/local/suggestions/settings`, { headers });
     expect(getInit.status).toBe(200);
-    expect(((await getInit.json()) as Record<string, any>).displayStyle).toBe('popover');
+    expect(((await getInit.json()) as Record<string, any>).displayStyle).toBe('strip');
+
+    // Legacy DB row with un-explicit displayStyle='popover' automatically migrates to 'strip'
+    const admin = server.db.getUserByUsername('admin')!;
+    server.db.setJsonScope(`suggestions:${admin.id}`, { enabled: true, displayStyle: 'popover' });
+    const getMigrated = await fetch(`${server.url}/local/suggestions/settings`, { headers });
+    expect(((await getMigrated.json()) as Record<string, any>).displayStyle).toBe('strip');
+
+    // Toggling an unrelated setting does NOT lock in stale 'popover'
+    const toggleAi = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ aiEnabled: false }),
+    });
+    expect(((await toggleAi.json()) as Record<string, any>).displayStyle).toBe('strip');
 
     // Reject invalid displayStyle
     const badPut = await fetch(`${server.url}/local/suggestions/settings`, {
@@ -296,21 +310,21 @@ describe('Suggestions context tracking, quote hashing, prefetch dedupe, and refr
     });
     expect(badPut.status).toBe(400);
 
-    // Update to 'strip' and verify both settings GET and POST /local/suggestions reflect it
+    // Explicit update to 'popover' persists across GET, unrelated PUTs, and POST /local/suggestions
     const goodPut = await fetch(`${server.url}/local/suggestions/settings`, {
       method: 'PUT',
       headers,
-      body: JSON.stringify({ displayStyle: 'strip' }),
+      body: JSON.stringify({ displayStyle: 'popover', aiEnabled: true }),
     });
     expect(goodPut.status).toBe(200);
-    expect(((await goodPut.json()) as Record<string, any>).displayStyle).toBe('strip');
+    expect(((await goodPut.json()) as Record<string, any>).displayStyle).toBe('popover');
 
     const getAfter = await fetch(`${server.url}/local/suggestions/settings`, { headers });
-    expect(((await getAfter.json()) as Record<string, any>).displayStyle).toBe('strip');
+    expect(((await getAfter.json()) as Record<string, any>).displayStyle).toBe('popover');
 
     const sugRes = await postSug({ agentId: 'main', locale: 'en' });
     expect(sugRes.status).toBe(200);
-    expect(sugRes.json.displayStyle).toBe('strip');
+    expect(sugRes.json.displayStyle).toBe('popover');
   });
 
   it('rejects truncated JSON fragments in parseSuggestionArray and sanitizeUserVoiceText while keeping valid plain text', () => {

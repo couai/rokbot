@@ -1647,6 +1647,20 @@ export class HostHttpClient {
     });
   }
 
+  publishSkill(skillId: string, options?: RequestOptions): Promise<unknown> {
+    return this.request('POST', `/local/skills/${encodeURIComponent(skillId)}/publish`, {
+      ...options,
+      body: {},
+    });
+  }
+
+  runSkillEval(skillId: string, options?: RequestOptions): Promise<unknown> {
+    return this.request('POST', `/local/skills/${encodeURIComponent(skillId)}/eval`, {
+      ...options,
+      body: {},
+    });
+  }
+
   listAutomationRuns(
     automationId: string,
     query: { cursor?: string; limit?: number } = {},

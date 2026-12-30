@@ -869,14 +869,17 @@ object TranscriptNormalizer {
 
     /** Parses a raw single-line snippet into structured media badge, leading prosody tags, and normalized body. */
     fun parseRichPreviewText(raw: String): ParsedRichPreview {
-        val (kind, count, stripped) = stripLeadingMediaPrefix(raw)
+        val bounded = if (raw.length > 320) raw.substring(0, 320) else raw
+        val (kind, count, stripped) = stripLeadingMediaPrefix(bounded)
         val noThink = stripThinkingTags(stripped).replace(PREVIEW_BR_REGEX, " ").trimStart()
         val (tones, rest) = extractLeadingToneTags(noThink)
+        val normalized = normalizeInlineRichPreview(rest, alreadyStripped = true)
+        val cappedBody = if (normalized.length > 200) normalized.substring(0, 200).trimEnd() + "…" else normalized
         return ParsedRichPreview(
             mediaKind = kind,
             mediaCount = count,
             toneTags = tones,
-            body = normalizeInlineRichPreview(rest, alreadyStripped = true)
+            body = cappedBody
         )
     }
 
@@ -888,6 +891,8 @@ object TranscriptNormalizer {
         isZh: Boolean
     ): ParsedRichPreview {
         val le = agent.lastEntry
+        val leTextSlice = le?.text?.let { if (it.length > 320) it.substring(0, 320) else it }.orEmpty()
+        val previewSlice = agent.lastMessagePreview?.let { if (it.length > 320) it.substring(0, 320) else it }.orEmpty()
         val cacheKey = buildString {
             append(agent.id).append('|')
             append(groupKey.ordinal).append('|')
@@ -896,8 +901,8 @@ object TranscriptNormalizer {
             append(le?.kind.orEmpty()).append('|')
             append(le?.count ?: 0).append('|')
             append(le?.kinds?.firstOrNull()?.kind.orEmpty()).append('|')
-            append(le?.text.orEmpty()).append('|')
-            append(agent.lastMessagePreview.orEmpty()).append('|')
+            append(leTextSlice).append('|')
+            append(previewSlice).append('|')
             append(agent.title).append('|')
             append(agent.description)
         }
@@ -915,20 +920,22 @@ object TranscriptNormalizer {
             val count = le.count ?: 1
             val firstKind = le.kinds.firstOrNull()?.kind ?: "file"
             val mediaKind = PreviewMediaKind.fromAttachmentKind(firstKind)
-            val rawPrev = agent.lastMessagePreview?.trim().orEmpty()
+            val rawPrev = previewSlice.trim()
             val (_, _, stripped) = stripLeadingMediaPrefix(rawPrev)
             val noThink = stripThinkingTags(stripped).replace(PREVIEW_BR_REGEX, " ").trimStart()
             val (tones, rest) = extractLeadingToneTags(noThink)
+            val normalized = normalizeInlineRichPreview(rest, alreadyStripped = true)
+            val cappedBody = if (normalized.length > 200) normalized.substring(0, 200).trimEnd() + "…" else normalized
             ParsedRichPreview(
                 mediaKind = mediaKind,
                 mediaCount = if (count > 1) count else null,
                 toneTags = tones,
-                body = normalizeInlineRichPreview(rest, alreadyStripped = true)
+                body = cappedBody
             )
-        } else if (le != null && le.kind == "text" && !le.text.isNullOrBlank()) {
-            parseRichPreviewText(le.text)
+        } else if (le != null && le.kind == "text" && leTextSlice.isNotBlank()) {
+            parseRichPreviewText(leTextSlice)
         } else {
-            val raw = agent.lastMessagePreview?.takeIf { it.isNotBlank() }
+            val raw = previewSlice.takeIf { it.isNotBlank() }
                 ?: agent.title.takeIf { it.isNotBlank() }
                 ?: agent.description.takeIf { it.isNotBlank() }
                 ?: (if (isZh) "开始对话" else "Start a conversation")

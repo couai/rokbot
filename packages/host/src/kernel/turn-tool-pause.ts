@@ -5,6 +5,7 @@ import type { ApprovalCoordinator } from './approval-coordinator.js';
 import type { AutoReviewAppliedRule } from './auto-review.js';
 import { buildPendingToolBatch, type PendingToolBatchStore, type ToolBatchResult } from './engine/index.js';
 import type { ToolCall } from './providers/types.js';
+import type { PromptRole } from './prompt/types.js';
 import type { AutomationRunContext } from './scheduler/types.js';
 
 function normalizeCardOptions(raw: unknown): Record<string, unknown>[] {
@@ -62,6 +63,7 @@ export interface ToolInteraction {
   isGroup: boolean;
   author?: { id: string; name: string; kind: 'agent' };
   regeneratedFromEntryId?: string;
+  role?: PromptRole;
   automationRun?: AutomationRunContext;
   approvalExpiredFallback?: boolean;
 }

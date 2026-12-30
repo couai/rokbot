@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { BUILTIN_PLUGIN_STATIC_ASSETS } from './catalog.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { I18nText, MarketplacePluginItem, PluginCategory } from './types.js';
 import { PLUGIN_CATEGORIES } from './types.js';
@@ -372,8 +373,23 @@ export async function readInstalledPluginStaticAsset(opts: {
   pluginId: string;
   requestedPath: string;
 }): Promise<{ data: Buffer; contentType: string } | null> {
-  if (!PLUGIN_ID_RE.test(opts.pluginId.trim().toLowerCase())) return null;
-  const dir = pluginInstallDir(opts.dataDir, opts.pluginId);
+  const cleanPluginId = opts.pluginId.trim().toLowerCase();
+  if (!PLUGIN_ID_RE.test(cleanPluginId)) return null;
+  const dir = pluginInstallDir(opts.dataDir, cleanPluginId);
+  const cleanReq = opts.requestedPath.split('?')[0] || '/';
+  const fallbackBuiltin = (entryName = 'index.html'): { data: Buffer; contentType: string } | null => {
+    const assets = BUILTIN_PLUGIN_STATIC_ASSETS[cleanPluginId];
+    if (!assets) return null;
+    const rawRel = cleanReq === '/' || cleanReq === '' ? entryName : cleanReq.replace(/^\/+/, '');
+    try {
+      const safeRel = sanitizeRelativePluginPath(rawRel);
+      const hit = assets[safeRel];
+      if (!hit) return null;
+      return { data: Buffer.from(hit.content, 'utf8'), contentType: hit.contentType };
+    } catch {
+      return null;
+    }
+  };
   let manifestUiEntry = 'ui/index.html';
   try {
     const raw = JSON.parse(await fs.readFile(path.join(dir, 'rokbot-plugin.json'), 'utf8')) as {
@@ -383,12 +399,11 @@ export async function readInstalledPluginStaticAsset(opts: {
       manifestUiEntry = sanitizeRelativePluginPath(raw.ui.entry);
     }
   } catch {
-    return null;
+    return fallbackBuiltin();
   }
 
   const uiDirRel = path.posix.dirname(manifestUiEntry);
   const uiBase = uiDirRel === '.' ? dir : path.resolve(dir, uiDirRel);
-  const cleanReq = opts.requestedPath.split('?')[0] || '/';
   const rawAsset =
     cleanReq === '/' || cleanReq === ''
       ? path.posix.basename(manifestUiEntry)
@@ -410,6 +425,6 @@ export async function readInstalledPluginStaticAsset(opts: {
       contentType: MIME_BY_EXT[ext] ?? 'application/octet-stream',
     };
   } catch {
-    return null;
+    return fallbackBuiltin(path.posix.basename(manifestUiEntry));
   }
 }

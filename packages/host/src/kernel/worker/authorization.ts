@@ -127,6 +127,15 @@ export async function authorizeWorkerTool(
   const toolName = tc.name;
   if (ctx.signal.aborted) return rejected({ error: 'Subagent aborted', aborted: true, toolName }, 'aborted');
   if (excludedTools.has(toolName)) {
+    if (params.subagentType === 'automation') {
+      deps.db.recordSecurityAudit({
+        eventType: 'automation.tool_denied',
+        actorUserId: params.userId,
+        targetId: speaker.id,
+        outcome: 'deny',
+        detail: { toolName, subagentId: ctx.subagentId, subagentType: params.subagentType },
+      });
+    }
     return rejected({ error: `Tool ${toolName} is disabled inside ${params.fork === true ? 'forked subagents' : 'subagents'}` });
   }
 

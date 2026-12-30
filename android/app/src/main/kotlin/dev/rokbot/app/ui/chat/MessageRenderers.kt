@@ -81,7 +81,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -363,6 +362,9 @@ internal fun LiftedCaptionPreview(
     }
 }
 
+private val MediaCaptionShape = RoundedCornerShape(12.dp)
+private val AttachmentImageShape = RoundedCornerShape(16.dp)
+
 @Composable
 private fun MediaCaptionBelowCard(
     text: String,
@@ -382,8 +384,8 @@ private fun MediaCaptionBelowCard(
     Box(
         modifier = Modifier
             .widthIn(max = maxWidthDp)
-            .graphicsLayer { alpha = if (liftedKey == targetKey) 0f else 1f }
-            .onGloballyPositioned { coords ->
+            .then(if (liftedKey == targetKey) Modifier.graphicsLayer { alpha = 0f } else Modifier)
+            .onPlaced { coords ->
                 if (captionRegistry != null && coords.isAttached && !sourceEntryId.isNullOrBlank()) {
                     captionRegistry[targetKey] = RegisteredCaptionTarget(
                         key = targetKey,
@@ -393,7 +395,7 @@ private fun MediaCaptionBelowCard(
                     )
                 }
             }
-            .clip(RoundedCornerShape(12.dp))
+            .clip(MediaCaptionShape)
             .background(colors.bgSurface2)
             .padding(horizontal = 11.dp, vertical = 7.dp)
     ) {
@@ -3054,7 +3056,7 @@ private fun AttachmentImageCard(
     }
 
     val colors = RokBotPalette
-    val imageShape = RoundedCornerShape(16.dp)
+    val imageShape = AttachmentImageShape
     val unavailable = (resolveDone && resolvedSource == null) || imageDecodeError
     var imageLoaded by remember(model) { mutableStateOf(false) }
 
@@ -3074,9 +3076,13 @@ private fun AttachmentImageCard(
                     Modifier
                 }
             )
-            .graphicsLayer {
-                alpha = if (mediaTargetKey != null && liftedMediaKey == mediaTargetKey) 0f else 1f
-            }
+            .then(
+                if (mediaTargetKey != null && liftedMediaKey == mediaTargetKey) {
+                    Modifier.graphicsLayer { alpha = 0f }
+                } else {
+                    Modifier
+                }
+            )
             .clip(imageShape)
             .background(colors.bgSurface2)
             .clickable(enabled = resolvedSource != null || unavailable) {

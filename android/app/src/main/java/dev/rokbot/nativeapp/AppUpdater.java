@@ -154,8 +154,11 @@ public final class AppUpdater {
     public static void onAppForeground(Activity activity) {
         if (activity == null) return;
         final Context app = activity.getApplicationContext();
-        cleanupAfterUpgrade(app);
-        restorePendingUpdate(app);
+        // Run APK cleanup, staged-APK SHA-256 verification, and cache hygiene off the main thread.
+        new Thread(() -> {
+            cleanupAfterUpgrade(app);
+            restorePendingUpdate(app);
+        }, "RokBotUpdateHousekeeping").start();
         if (!Storage.isPaired(app)) return;
         long now = System.currentTimeMillis();
         long lastOk = Storage.getLongPref(app, PREF_LAST_CHECK_OK_AT, 0L);
@@ -450,6 +453,7 @@ public final class AppUpdater {
                 }
             }
         }
+        pruneStaleTempCaches(app, upgraded);
         if (upgraded) {
             String name = Storage.getStringPref(app, PREF_PENDING_INSTALL_NAME, "");
             Storage.setLongPref(app, PREF_PENDING_INSTALL_CODE, 0L);
@@ -457,6 +461,70 @@ public final class AppUpdater {
             main().post(() -> Toast.makeText(app,
                     Localize.t(app, "RokBot 已更新到 " + label, "RokBot updated to " + label),
                     Toast.LENGTH_LONG).show());
+        }
+    }
+
+    private static final long TEMP_CACHE_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L;
+    private static final long TEMP_CACHE_MAX_BYTES = 64L * 1024L * 1024L;
+
+    /**
+     * Prunes unbounded temporary media/preview files under cacheDir so repeated in-place
+     * auto-upgrades do not steadily degrade I/O and memory headroom.
+     */
+    private static void pruneStaleTempCaches(Context app, boolean upgraded) {
+        if (app == null) return;
+        try {
+            File cacheDir = app.getCacheDir();
+            if (cacheDir == null || !cacheDir.isDirectory()) return;
+            long now = System.currentTimeMillis();
+            java.util.List<File> candidates = new java.util.ArrayList<>();
+            String[] subDirs = new String[] { "att_img_cache", "shared_images", "shared_media" };
+            for (String sub : subDirs) {
+                File d = new File(cacheDir, sub);
+                File[] children = d.listFiles();
+                if (children != null) {
+                    for (File f : children) {
+                        if (f.isFile()) candidates.add(f);
+                    }
+                }
+            }
+            String[] prefixes = new String[] {
+                    "viewer_", "preview_", "tts_", "voice_", "video_poster_", "video_src_", "media_"
+            };
+            File[] rootFiles = cacheDir.listFiles();
+            if (rootFiles != null) {
+                for (File f : rootFiles) {
+                    if (!f.isFile()) continue;
+                    String name = f.getName();
+                    for (String p : prefixes) {
+                        if (name.startsWith(p)) {
+                            candidates.add(f);
+                            break;
+                        }
+                    }
+                }
+            }
+            long totalBytes = 0L;
+            java.util.List<File> kept = new java.util.ArrayList<>();
+            for (File f : candidates) {
+                long age = now - f.lastModified();
+                if (age > TEMP_CACHE_MAX_AGE_MS || (upgraded && f.getName().startsWith("viewer_"))) {
+                    f.delete();
+                } else {
+                    totalBytes += f.length();
+                    kept.add(f);
+                }
+            }
+            if (totalBytes > TEMP_CACHE_MAX_BYTES) {
+                kept.sort(java.util.Comparator.comparingLong(File::lastModified));
+                for (File f : kept) {
+                    if (totalBytes <= TEMP_CACHE_MAX_BYTES) break;
+                    long len = f.length();
+                    if (f.delete()) totalBytes -= len;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "temp cache prune skipped", t);
         }
     }
 

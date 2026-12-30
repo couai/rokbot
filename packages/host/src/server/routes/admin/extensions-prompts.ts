@@ -2,6 +2,7 @@ import { ConnectorsManager } from '../../../connectors/manager.js';
 import { handleConnectorRoutes } from '../../../connectors/routes.js';
 import { BUILTIN_PLUGIN_MAP } from '../../../plugins/catalog.js';
 import { getPluginEngine } from '../../../plugins/engine.js';
+import { PluginStateStore } from '../../../plugins/state-store.js';
 import { badRequest, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
 import { ADMIN_BUILTIN_PLUGIN_CATALOG, isMcpConnectorId } from './context.js';
 import type { AdminRouteContext } from './context.js';
@@ -21,6 +22,10 @@ export async function handleAdminExtensionsPromptsRoutes(ctx: AdminRouteContext)
           } catch {
             manifest = null;
           }
+        }
+        const builtinFallback = BUILTIN_PLUGIN_MAP.get(String(r.id));
+        if (builtinFallback && (!manifest || (builtinFallback.apiVersion && !manifest.apiVersion))) {
+          manifest = builtinFallback as unknown as Record<string, unknown>;
         }
         let capabilities: string[] = [];
         try {
@@ -45,6 +50,16 @@ export async function handleAdminExtensionsPromptsRoutes(ctx: AdminRouteContext)
         };
       });
     sendJson(res, 200, { ok: true, plugins });
+    return true;
+  }
+
+  const pluginStateUsageMatch = /^\/plugins\/([^/]+)\/state\/usage$/.exec(sub);
+  if (pluginStateUsageMatch && method === 'GET') {
+    const pluginId = decodeURIComponent(pluginStateUsageMatch[1]!).trim();
+    if (!pluginId) throw badRequest('plugin id is required');
+    const ownerUserId = url.searchParams.get('userId')?.trim() || undefined;
+    const usage = new PluginStateStore(deps.db).getUsage(pluginId, ownerUserId);
+    sendJson(res, 200, { ok: true, usage });
     return true;
   }
 

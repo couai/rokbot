@@ -101,7 +101,7 @@ const writeStatus = (st) => {
   writePrivate(path.join(publicDir, 'status.json'), text);
   const summary = `${out.state}/${out.listening ? 'listening' : 'not-listening'}${out.error ? ` error=${out.error}` : ''}`;
   if (summary !== lastSummary) {
-    log(`status ${summary}`);
+    log(`status ${summary} (accepted=${out.accepted} forwarded=${out.forwarded})`);
     lastSummary = summary;
   }
 };
@@ -140,6 +140,9 @@ readline.createInterface({ input: child.stdout }).on('line', (line) => {
   }
 });
 
+let lastDiagLine = '';
+let lastDiagAt = 0;
+
 readline.createInterface({ input: child.stderr }).on('line', (line) => {
   const ep = /endpoints changed: (.*)$/.exec(line);
   if (ep?.[1]) {
@@ -158,6 +161,16 @@ readline.createInterface({ input: child.stderr }).on('line', (line) => {
     if (key !== lastNetcheckKey) {
       lastNetcheckKey = key;
       log(`netcheck ${netcheck}`);
+    }
+    return;
+  }
+  if (/dial failed|monitor ping|derp.*(?:err|fail|close)|timeout/i.test(line)) {
+    const cleaned = redact(line).slice(0, 400);
+    const now = Date.now();
+    if (cleaned !== lastDiagLine || now - lastDiagAt >= 10_000) {
+      lastDiagLine = cleaned;
+      lastDiagAt = now;
+      log(`helper ${cleaned}`);
     }
   }
 });

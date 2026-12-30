@@ -222,7 +222,10 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
           completionEnabled: sugRaw.completionEnabled !== false,
           learningEnabled: sugRaw.learningEnabled !== false,
           localCompletionEnabled: sugRaw.localCompletionEnabled !== false,
-          displayStyle: sugRaw.displayStyle === 'strip' ? 'strip' : 'popover',
+          displayStyle:
+            sugRaw.displayStyleExplicit === true && sugRaw.displayStyle === 'popover'
+              ? 'popover'
+              : 'strip',
           aiPrompt: typeof sugRaw.aiPrompt === 'string' ? sugRaw.aiPrompt : '',
           completionPrompt: typeof sugRaw.completionPrompt === 'string' ? sugRaw.completionPrompt : '',
           quickPhrases: Array.isArray(sugRaw.quickPhrases)
@@ -297,8 +300,14 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
       if (sugPatch.quickPhrases !== undefined) {
         nextSug.quickPhrases = normalizeQuickPhrasesList(sugPatch.quickPhrases);
       }
-      if (sugPatch.displayStyle !== undefined && sugPatch.displayStyle !== 'popover' && sugPatch.displayStyle !== 'strip') {
-        throw badRequest("suggestions.displayStyle must be 'popover' or 'strip'");
+      if (sugPatch.displayStyle !== undefined) {
+        if (sugPatch.displayStyle !== 'popover' && sugPatch.displayStyle !== 'strip') {
+          throw badRequest("suggestions.displayStyle must be 'popover' or 'strip'");
+        }
+        nextSug.displayStyle = sugPatch.displayStyle;
+        nextSug.displayStyleExplicit = true;
+      } else if (prevSug.displayStyleExplicit !== true && nextSug.displayStyle === 'popover') {
+        delete nextSug.displayStyle;
       }
       nextSug.updatedAt = new Date().toISOString();
       deps.db.setJsonScope('suggestions', nextSug);

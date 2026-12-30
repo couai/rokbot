@@ -157,6 +157,41 @@ export async function collectCliCandidates(
   return candidates;
 }
 
+/** Fast executable existence check without invoking `--version` (safe for stdio JSON-RPC ACP adapters). */
+export async function probeCliExecutable(
+  exeName: string,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    envOverrideKey?: string;
+    customPath?: string;
+    extraPaths?: string[];
+    appBundlePaths?: string[];
+    homeDir?: string;
+  },
+): Promise<{ available: boolean; path?: string }> {
+  const trimmed = exeName.trim();
+  if (!trimmed) return { available: false };
+  const accessMode = process.platform === 'win32' ? fsConstants.constants.F_OK : fsConstants.constants.X_OK;
+  if (path.isAbsolute(trimmed)) {
+    try {
+      await fs.access(trimmed, accessMode);
+      return { available: true, path: trimmed };
+    } catch {
+      return { available: false };
+    }
+  }
+  const candidates = await collectCliCandidates(trimmed, options);
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate, accessMode);
+      return { available: true, path: candidate };
+    } catch {
+      // Probe next candidate.
+    }
+  }
+  return { available: false };
+}
+
 export async function probeCliBinary(
   exeName: string,
   options?: {

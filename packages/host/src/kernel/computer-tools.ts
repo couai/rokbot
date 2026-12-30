@@ -57,6 +57,7 @@ export const NATIVE_COMPUTER_STEP_ACTIONS = [
 export const NATIVE_COMPUTER_TOOLS: ToolSpec[] = [
   {
     name: 'computer_observe',
+    readOnlyHint: true,
     description:
       'Observe the target desktop screen directly with vision. Captures a screenshot (automatically attached to vision), active window metadata, display topology, and optionally the accessibility/UI element tree (AX/UIA) for exact button/input grounding.',
     parameters: {
@@ -82,6 +83,7 @@ export const NATIVE_COMPUTER_TOOLS: ToolSpec[] = [
   },
   {
     name: 'computer_zoom',
+    readOnlyHint: true,
     description:
       'Crop and upscale a rectangular region of the target screen for inspecting small buttons, icons, or dense tables. IMPORTANT: coordinates for subsequent clicks still use full-screen coordinates (logical or normalized 0–999), NOT zoomed-image pixels.',
     parameters: {
@@ -108,6 +110,7 @@ export const NATIVE_COMPUTER_TOOLS: ToolSpec[] = [
   },
   {
     name: 'computer_act',
+    readOnlyHint: false,
     description:
       'Execute a single desktop action or a batch of sequential actions (actions[]) in one round-trip, wait briefly for UI settle, then automatically return a fresh screenshot for vision verification. Supports logical or normalized 0–999 coordinates, intent descriptions, expectChange early-stop, safetyDecision confirmation, and background ax_press. For scroll, negative deltaY scrolls DOWN and positive deltaY scrolls UP (or pass direction: "down"|"up"|"left"|"right" with amount).',
     parameters: {
@@ -205,6 +208,7 @@ export const NATIVE_COMPUTER_TOOLS: ToolSpec[] = [
   },
   {
     name: 'computer_window',
+    readOnlyHint: false,
     description:
       'Inspect or control windows, applications, clipboard, or local shell commands on the target computer.',
     parameters: {
@@ -238,6 +242,7 @@ export const NATIVE_COMPUTER_TOOLS: ToolSpec[] = [
   },
   {
     name: 'computer_displays',
+    readOnlyHint: true,
     description: 'List connected displays, logical bounds, scale factors, and primary display on the target computer.',
     parameters: {
       type: 'object',
@@ -249,6 +254,7 @@ export const NATIVE_COMPUTER_TOOLS: ToolSpec[] = [
   },
   {
     name: 'computer_permissions',
+    readOnlyHint: true,
     description: 'Check OS Accessibility and Screen Recording permissions on the target computer.',
     parameters: {
       type: 'object',
@@ -262,6 +268,7 @@ export const NATIVE_COMPUTER_TOOLS: ToolSpec[] = [
 
 export const COMPUTER_DRIVER_TOOL_SPEC: ToolSpec = {
   name: COMPUTER_DRIVER_TOOL_NAME,
+  readOnlyHint: false,
   description:
     'Drive native desktop apps and browsers in the BACKGROUND (without stealing the user mouse/focus) via trycua/cua `cua-driver` (MCP). Workflow: 1) `list_windows` / `launch_app` to get `pid` and `window_id`; 2) `get_window_state({ pid, window_id, query })` (use `since: "latest"` on re-reads) to get AX element tokens `<snapshot_id>:N`; 3) batch actions in `run_steps({ steps: [{ tool, args }], observe: {} })` using `element_token`, `invoke_menu`, `set_value`, or `type_text` (`delivery_mode: "background"` default); 4) `verify_state` at checkpoints. Also supports `list_tools` / `describe_tool` to inspect all available tools and schemas. Screenshots returned by `get_window_state`, `get_desktop_state`, or `zoom` are attached to vision automatically. Blocked for safety: `install_extension`, recording, and daemon config mutation.',
   parameters: {

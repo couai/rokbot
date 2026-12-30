@@ -1,3 +1,4 @@
+import type { ScenarioKey } from '@rokbot/protocol';
 import type { ConnectorsManager } from '../../connectors/manager.js';
 import type { HostDatabase } from '../../storage/db.js';
 import type { ApprovalCoordinator } from '../approval-coordinator.js';
@@ -71,6 +72,8 @@ export interface WorkerParams {
   origin?: 'chat' | 'voice';
   voiceCallId?: string;
   peerDelegation?: PeerDelegationMeta;
+  /** Optional explicit routing scenario override (e.g. 'review' for independent model reviews). */
+  scenario?: ScenarioKey;
   initialImages?: Array<{ mimeType: string; base64: string }>;
 }
 

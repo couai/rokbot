@@ -286,6 +286,30 @@ function extractBotIdentityFromSystemPrompt(systemText: string): string | null {
   return null;
 }
 
+function readBenchWireMetaHeaders(headers: IncomingMessage['headers']): {
+  benchRole?: string;
+  benchAgent?: string;
+} {
+  const roleRaw = headers['x-rokbot-bench-role'];
+  const agentRaw = headers['x-rokbot-bench-agent'];
+  const role =
+    typeof roleRaw === 'string'
+      ? roleRaw.trim()
+      : Array.isArray(roleRaw)
+        ? roleRaw[0]?.trim()
+        : undefined;
+  const agent =
+    typeof agentRaw === 'string'
+      ? agentRaw.trim()
+      : Array.isArray(agentRaw)
+        ? agentRaw[0]?.trim()
+        : undefined;
+  return {
+    ...(role ? { benchRole: role } : {}),
+    ...(agent ? { benchAgent: agent } : {}),
+  };
+}
+
 function isVoiceCallRequest(fullSystemText: string, toolNames: readonly string[]): boolean {
   return (
     toolNames.includes('EndVoiceCall') ||
@@ -462,6 +486,8 @@ export class PrefixContinuityTracker {
       timestampMs?: number;
       providerRoute?: string;
       injectedTtftDelayMs?: number;
+      benchRole?: string;
+      benchAgent?: string;
     },
   ): WireRequestRecord {
     const msgs = normalizeRequestMessages(body);
@@ -477,9 +503,13 @@ export class PrefixContinuityTracker {
     }
     const fullSystemText = leadingSystemMsgs.map((m) => extractTextContent(m.content)).filter(Boolean).join('\n\n');
     const leadingVolatileText = extractLeadingVolatileReminderText(msgs);
-    const botIdentity =
-      extractBotIdentityFromSystemPrompt(fullSystemText) ??
-      extractBotIdentityFromSystemPrompt(leadingVolatileText);
+    const headerAgent = opts.benchAgent?.trim() || '';
+    const botIdentity = headerAgent
+      ? headerAgent.startsWith('bot:') || headerAgent.startsWith('group:')
+        ? headerAgent
+        : `bot:${headerAgent}`
+      : (extractBotIdentityFromSystemPrompt(fullSystemText) ??
+          extractBotIdentityFromSystemPrompt(leadingVolatileText));
     const systemPromptChars = fullSystemText.length;
     const systemPromptTokens = fullSystemText ? approxTokens(fullSystemText) : 0;
     const rawSystemPrompt = fullSystemText.slice(0, RAW_SYSTEM_PROMPT_LIMIT);
@@ -496,21 +526,26 @@ export class PrefixContinuityTracker {
     const toolsTokens = Math.ceil(toolsMeta.bytes / 4);
     const totalPromptTokens = toolsTokens + msgTokens.reduce((s, t) => s + t, 0);
 
-    const looksLikeFork = isForkedSubagentRequest(msgs, rawCacheKey);
-    const isVoiceCall = isVoiceCallRequest(fullSystemText, toolsMeta.names);
+    const benchRole = opts.benchRole?.trim() || undefined;
+    const looksLikeFork =
+      benchRole === 'subagent' || isForkedSubagentRequest(msgs, rawCacheKey);
+    const isVoiceCall = benchRole
+      ? benchRole === 'voiceCall'
+      : isVoiceCallRequest(fullSystemText, toolsMeta.names);
     const hasExistingMainAgentStream = [...this.byKey.values()].some(
       (s) => !s.isSidecar && !s.failed && s.toolsCount > 0 && s.systemPromptChars > 4000,
     );
-    const isSidecar =
-      botIdentity === null &&
-      isEphemeralSidecarRequest({
-        fullSystemText,
-        toolsCount: toolsMeta.count,
-        toolNames: toolsMeta.names,
-        messageCount: msgs.length,
-        looksLikeFork,
-        hasExistingMainAgentStream,
-      });
+    const isSidecar = benchRole
+      ? benchRole === 'sidecar'
+      : botIdentity === null &&
+        isEphemeralSidecarRequest({
+          fullSystemText,
+          toolsCount: toolsMeta.count,
+          toolNames: toolsMeta.names,
+          messageCount: msgs.length,
+          looksLikeFork,
+          hasExistingMainAgentStream,
+        });
 
     const routePrefix = providerRoute === 'default' ? '' : `${providerRoute}:`;
     let cacheKey = hasExplicitCacheKey && botIdentity
@@ -1043,6 +1078,7 @@ export async function startMockLlmServer(options: { reasoningTokens?: number } =
         latencyMs: 0,
         providerRoute: chatRoute.providerRoute,
         injectedTtftDelayMs: 0,
+        ...readBenchWireMetaHeaders(req.headers),
       });
       const idx = callIndex++;
 
@@ -1198,7 +1234,9 @@ export async function startRecordingProxy(upstreamBaseUrl: string): Promise<Reco
         lower === 'host' ||
         lower === 'content-length' ||
         lower === 'connection' ||
-        lower === 'accept-encoding'
+        lower === 'accept-encoding' ||
+        lower === 'x-rokbot-bench-role' ||
+        lower === 'x-rokbot-bench-agent'
       ) {
         continue;
       }
@@ -1219,6 +1257,7 @@ export async function startRecordingProxy(upstreamBaseUrl: string): Promise<Reco
             timestampMs: startMs,
             statusCode: 200,
             latencyMs: 0,
+            ...readBenchWireMetaHeaders(req.headers),
           })
         : null;
     let statusCode = 502;

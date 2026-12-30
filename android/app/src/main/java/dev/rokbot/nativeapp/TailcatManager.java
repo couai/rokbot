@@ -41,12 +41,16 @@ public final class TailcatManager {
     private static final String TAG = "RokBotTailcat";
     private static final long PEER_INITIAL_GRACE_MS = 25_000L;
     private static final long PEER_RECOVERY_GRACE_MS = 5_000L;
+    private static final long PEER_TRANSIENT_ERROR_GRACE_MS = 10_000L;
     private static final long STALE_SOCKET_BACKGROUND_MS = 5_000L;
     private static final long LONG_BACKGROUND_MS = 30_000L;
     private static final long FRESH_TUNNEL_GRACE_MS = 12_000L;
-    private static final int FRESH_TUNNEL_WAIT_BUDGET_MS = 5_000;
-    private static final int DEFAULT_PROBE_TIMEOUT_MS = 2_500;
-    private static final int POST_RESTART_PROBE_TIMEOUT_MS = 3_500;
+    private static final int FRESH_TUNNEL_WAIT_BUDGET_MS = 8_000;
+    private static final int DEFAULT_PROBE_TIMEOUT_MS = 3_500;
+    private static final int POST_RESTART_PROBE_TIMEOUT_MS = 4_000;
+    private static final int STALE_SOCKET_PROBE_TIMEOUT_MS = 2_000;
+    private static final int WAIT_FOR_HEALTH_STEP_TIMEOUT_MS = 2_500;
+    private static final String TRANSIENT_DEST_CONN_FAILED = "Destination connection failed";
     private static final int MAX_KNOWN_LOOPBACK_PORTS = 32;
     private static final Pattern RAW_ADDRESS = Pattern.compile("^tc[A-Za-z0-9_-]{30,16384}$");
     private static final Pattern PORT_QUERY = Pattern.compile("^port=([1-9][0-9]{0,4})$");
@@ -121,6 +125,7 @@ public final class TailcatManager {
     private volatile TailcatReconnectStateMachine reconnectEngine;
     private volatile boolean fallbackActive = false;
     private volatile long nextRecoveryAttemptMs = 0L;
+    private volatile long directFallbackBypassUntilMs = 0L;
     private final AtomicBoolean recoveryInFlight = new AtomicBoolean(false);
     private final ScheduledExecutorService reconnectExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "RokBotTailcatRecover");
@@ -486,6 +491,10 @@ public final class TailcatManager {
         synchronized (lock) {
             long now = SystemClock.elapsedRealtime();
             TunnelSession current = active;
+            if (current != null && !tailcatLink.equals(current.link)) {
+                failures = 0;
+                lastAttemptMs = 0L;
+            }
             if (current != null && tailcatLink.equals(current.link)) {
                 int curPort = extractLoopbackPort(current.localUrl);
                 if (curPort > 0) {
@@ -502,19 +511,19 @@ public final class TailcatManager {
                     if ("ready".equals(state) && error.isEmpty()) {
                         unhealthySinceMs = 0L;
                         wasReady = true;
+                        failures = 0;
                         return current.localUrl;
                     }
                     if (unhealthySinceMs == 0L || now < unhealthySinceMs) unhealthySinceMs = now;
-                    long grace = wasReady ? PEER_RECOVERY_GRACE_MS : PEER_INITIAL_GRACE_MS;
-                    if (error.isEmpty() && now - unhealthySinceMs < grace) {
+                    if (shouldReuseInGrace(state, error, wasReady, unhealthySinceMs, now)) {
                         return current.localUrl;
                     }
                 }
             }
 
-            long backoffMs = Math.min(10_000L, 500L << Math.min(failures, 4));
+            long backoffMs = computeResolverBackoffMs(failures);
             if (failures > 0 && now >= lastAttemptMs && now - lastAttemptMs < backoffMs) {
-                if (current != null) return current.localUrl;
+                if (current != null && tailcatLink.equals(current.link)) return current.localUrl;
             }
             lastAttemptMs = now;
             int desiredPort = preferredPort;
@@ -546,7 +555,6 @@ public final class TailcatManager {
                 lastHealthyProbeAtMs = 0L;
                 lastHealthyProbeResult = null;
                 wasReady = false;
-                failures = 0;
                 resolved = restarted.localUrl;
             } catch (RuntimeException e) {
                 failures = Math.min(failures + 1, 8);
@@ -559,6 +567,34 @@ public final class TailcatManager {
             if (l != null) l.onTunnelReset();
         }
         return resolved;
+    }
+
+    static boolean isTransientPerStreamError(String error) {
+        return error != null && TRANSIENT_DEST_CONN_FAILED.equalsIgnoreCase(error.trim());
+    }
+
+    static boolean shouldReuseInGrace(
+            String state,
+            String error,
+            boolean wasReady,
+            long unhealthySinceMs,
+            long nowMs
+    ) {
+        if (unhealthySinceMs <= 0L || nowMs < unhealthySinceMs) return false;
+        long elapsed = nowMs - unhealthySinceMs;
+        if ("ready".equals(state) && isTransientPerStreamError(error)) {
+            return elapsed < PEER_TRANSIENT_ERROR_GRACE_MS;
+        }
+        if (error == null || error.isEmpty()) {
+            long grace = wasReady ? PEER_RECOVERY_GRACE_MS : PEER_INITIAL_GRACE_MS;
+            return elapsed < grace;
+        }
+        return false;
+    }
+
+    static long computeResolverBackoffMs(int failures) {
+        if (failures <= 0) return 0L;
+        return Math.min(10_000L, 500L << Math.min(failures - 1, 5));
     }
 
     static long consumeBackgroundElapsedMs(AtomicLong backgroundedAtRef, long nowMs) {
@@ -614,7 +650,7 @@ public final class TailcatManager {
         }
         boolean treatAsLong = longBackground || bgElapsed >= LONG_BACKGROUND_MS;
         boolean staleSocket = treatAsLong || bgElapsed >= STALE_SOCKET_BACKGROUND_MS;
-        int probeTimeout = staleSocket ? 1_200 : DEFAULT_PROBE_TIMEOUT_MS;
+        int probeTimeout = staleSocket ? STALE_SOCKET_PROBE_TIMEOUT_MS : DEFAULT_PROBE_TIMEOUT_MS;
         return probeAndRecoverInternal(context, probeTimeout, true, treatAsLong, staleSocket);
     }
 
@@ -622,7 +658,7 @@ public final class TailcatManager {
         long bgElapsed = consumeBackgroundElapsedMs();
         boolean longBg = bgElapsed >= LONG_BACKGROUND_MS;
         boolean staleSocket = longBg || bgElapsed >= STALE_SOCKET_BACKGROUND_MS;
-        int effectiveTimeout = staleSocket ? Math.min(timeoutMs, 1_200) : timeoutMs;
+        int effectiveTimeout = staleSocket ? Math.min(timeoutMs, STALE_SOCKET_PROBE_TIMEOUT_MS) : timeoutMs;
         return probeAndRecoverInternal(context, effectiveTimeout, notifyOnReset, longBg, staleSocket);
     }
 
@@ -685,7 +721,7 @@ public final class TailcatManager {
                     && resolvedHandle > 0
                     && resolvedHandle != existingHandle;
             if (startedFreshInResolve) {
-                boolean ready = waitForHealthReady(base, FRESH_TUNNEL_WAIT_BUDGET_MS, 1_000);
+                boolean ready = waitForHealthReady(base, FRESH_TUNNEL_WAIT_BUDGET_MS, WAIT_FOR_HEALTH_STEP_TIMEOUT_MS);
                 if (ready) {
                     ProbeResult ok = new ProbeResult(true, true, base, false);
                     synchronized (lock) {
@@ -695,13 +731,25 @@ public final class TailcatManager {
                         lastHealthyProbeAtMs = SystemClock.elapsedRealtime();
                         lastHealthyProbeResult = ok;
                     }
+                    clearFallback();
                     return ok;
+                }
+                synchronized (lock) {
+                    failures = Math.min(failures + 1, 8);
+                    lastAttemptMs = SystemClock.elapsedRealtime();
                 }
                 return new ProbeResult(false, true, base, false);
             }
 
-            int initialProbeTimeout = (longBackground || staleSocket) ? Math.min(timeoutMs, 1_200) : timeoutMs;
-            if (probeHealth(base, initialProbeTimeout)) {
+            int initialProbeTimeout = (longBackground || staleSocket)
+                    ? Math.min(timeoutMs, STALE_SOCKET_PROBE_TIMEOUT_MS)
+                    : timeoutMs;
+            boolean initialHealthy = probeHealth(base, initialProbeTimeout);
+            if (!initialHealthy && !longBackground && !staleSocket && Storage.isTailcatEnabled(context)) {
+                // Retry once before tearing down a potentially live tunnel over a lossy relay.
+                initialHealthy = waitForHealthReady(base, 3_000, 1_500);
+            }
+            if (initialHealthy) {
                 ProbeResult ok = new ProbeResult(true, false, base, false);
                 synchronized (lock) {
                     unhealthySinceMs = 0L;
@@ -709,6 +757,9 @@ public final class TailcatManager {
                     failures = 0;
                     lastHealthyProbeAtMs = SystemClock.elapsedRealtime();
                     lastHealthyProbeResult = ok;
+                }
+                if (Storage.isTailcatEnabled(context)) {
+                    clearFallback();
                 }
                 return ok;
             }
@@ -731,7 +782,7 @@ public final class TailcatManager {
                 }
             }
             if (!shouldRestart) {
-                if (waitForHealthReady(base, 4_500, 1_000)) {
+                if (waitForHealthReady(base, 4_500, WAIT_FOR_HEALTH_STEP_TIMEOUT_MS)) {
                     ProbeResult ok = new ProbeResult(true, false, base, false);
                     synchronized (lock) {
                         unhealthySinceMs = 0L;
@@ -740,12 +791,13 @@ public final class TailcatManager {
                         lastHealthyProbeAtMs = SystemClock.elapsedRealtime();
                         lastHealthyProbeResult = ok;
                     }
+                    clearFallback();
                     return ok;
                 }
                 JSONObject statusAfterWait = resolvedHandle > 0 ? parseJson(TailcatBridge.safeStatus(resolvedHandle)) : null;
                 boolean stillListening = statusAfterWait != null && statusAfterWait.optBoolean("listening", false);
                 String errAfterWait = statusAfterWait != null ? statusAfterWait.optString("error", "") : "";
-                if (stillListening && errAfterWait.isEmpty()) {
+                if (stillListening && (errAfterWait.isEmpty() || isTransientPerStreamError(errAfterWait))) {
                     Log.i(TAG, "Tailcat tunnel on " + base + " is still dialing; keeping handle alive");
                     return new ProbeResult(false, false, base, false);
                 }
@@ -774,7 +826,6 @@ public final class TailcatManager {
                 unhealthySinceMs = 0L;
                 wasReady = false;
                 lastAttemptMs = 0L;
-                failures = 0;
             }
             if (old != null) TailcatBridge.safeStop(old.handle);
 
@@ -787,16 +838,22 @@ public final class TailcatManager {
             }
             int newPort = extractLoopbackPort(next);
             boolean portChanged = oldPort > 0 && newPort > 0 && oldPort != newPort;
-            boolean healthy = !next.isEmpty() && waitForHealthReady(next, FRESH_TUNNEL_WAIT_BUDGET_MS, 800);
+            boolean healthy = !next.isEmpty() && waitForHealthReady(next, FRESH_TUNNEL_WAIT_BUDGET_MS, WAIT_FOR_HEALTH_STEP_TIMEOUT_MS);
             ProbeResult result = new ProbeResult(healthy, true, next, portChanged);
-            if (healthy) {
-                synchronized (lock) {
+            synchronized (lock) {
+                if (healthy) {
                     unhealthySinceMs = 0L;
                     wasReady = true;
                     failures = 0;
                     lastHealthyProbeAtMs = SystemClock.elapsedRealtime();
                     lastHealthyProbeResult = result;
+                } else {
+                    failures = Math.min(failures + 1, 8);
+                    lastAttemptMs = SystemClock.elapsedRealtime();
                 }
+            }
+            if (healthy) {
+                clearFallback();
             }
             if (notifyOnReset) {
                 ResetListener l = resetListener;
@@ -876,6 +933,7 @@ public final class TailcatManager {
 
     public void markFallbackActive(long cooldownMs) {
         fallbackActive = true;
+        directFallbackBypassUntilMs = 0L;
         nextRecoveryAttemptMs = System.currentTimeMillis() + Math.max(2_000L, cooldownMs);
     }
 
@@ -884,14 +942,39 @@ public final class TailcatManager {
         nextRecoveryAttemptMs = 0L;
     }
 
+    public boolean isDirectFallbackUnhealthy() {
+        long until = directFallbackBypassUntilMs;
+        return until > 0L && System.currentTimeMillis() < until;
+    }
+
+    public void markDirectFallbackUnhealthy(long cooldownMs) {
+        directFallbackBypassUntilMs = System.currentTimeMillis() + Math.max(2_000L, cooldownMs);
+    }
+
+    public void clearDirectFallbackUnhealthy() {
+        directFallbackBypassUntilMs = 0L;
+    }
+
     public void resetRecoveryBackoff() {
         nextRecoveryAttemptMs = 0L;
+        directFallbackBypassUntilMs = 0L;
         resetResolverBackoff();
+    }
+
+    public static boolean shouldUseTailcatRoute(boolean tailcatEnabled, boolean preferTailcat, String directFallbackUrl) {
+        if (!tailcatEnabled) return false;
+        boolean hasDirectFallback = directFallbackUrl != null && !directFallbackUrl.trim().isEmpty();
+        return preferTailcat || !hasDirectFallback;
     }
 
     public boolean shouldAttemptBackgroundRecovery(Context context) {
         if (context == null) return false;
-        if (!Storage.isTailcatEnabled(context) || !Storage.isPreferTailcat(context)) return false;
+        if (!shouldUseTailcatRoute(
+                Storage.isTailcatEnabled(context),
+                Storage.isPreferTailcat(context),
+                Storage.getDirectFallbackUrl(context))) {
+            return false;
+        }
         if (!TailcatBridge.isAvailable()) return false;
         String link = Storage.getTailcatLink(context);
         if (link == null || link.trim().isEmpty()) return false;
@@ -901,7 +984,10 @@ public final class TailcatManager {
     }
 
     public String getRouteDescriptor(Context context) {
-        if (context == null || !Storage.isTailcatEnabled(context) || !Storage.isPreferTailcat(context)) {
+        if (context == null || !shouldUseTailcatRoute(
+                Storage.isTailcatEnabled(context),
+                Storage.isPreferTailcat(context),
+                Storage.getDirectFallbackUrl(context))) {
             return "direct";
         }
         String link = Storage.getTailcatLink(context);
@@ -1124,6 +1210,7 @@ public final class TailcatManager {
             failures = 0;
             fallbackActive = false;
             nextRecoveryAttemptMs = 0L;
+            directFallbackBypassUntilMs = 0L;
         }
         TailcatReconnectStateMachine engine = reconnectEngine;
         if (engine != null) {

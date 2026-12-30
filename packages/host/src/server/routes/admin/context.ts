@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthContext } from '../../../auth/service.js';
 import type { AdminDeps } from '../../route-deps.js';
+import { BUILTIN_PLUGIN_CATALOG } from '../../../plugins/catalog.js';
 import { RateLimiter } from '../../../util/rate-limit.js';
 
 export const adminRateLimiter = new RateLimiter();
@@ -16,54 +17,19 @@ export interface AdminRouteContext {
   isLocalRequest: boolean;
 }
 
-export const ADMIN_BUILTIN_PLUGIN_CATALOG = [
-  {
-    id: 'coding-workbench',
-    name: { zh: '编码工作台', en: 'Coding Workbench' },
-    description: {
-      zh: '经由 RokBot 反向隧道在全端并行驱动本机 Codex、Claude Code：Git Worktree 隔离、交互审批与问答、行级 Diff 批注、检查点回滚、PTY 终端与历史会话导入。',
-      en: 'Remote T3 Code-style Coding Workbench over RokBot tunnel for Codex and Claude Code: Git worktrees, approvals & user-input, inline diff review comments, checkpoints, PTY terminal, and local session import.',
-    },
-    version: '2.0.0',
-    author: 'RokBot Official',
-    icon: 'terminal',
-    category: 'development',
-    slots: ['chat.message.actions', 'computer.node.card', 'settings.panel'],
-  },
-  {
-    id: 'markdown-exporter',
-    name: { zh: '对话 Markdown 导出', en: 'Markdown Exporter' },
-    description: { zh: '在聊天顶栏添加一键导出干净 Markdown 对话记录按钮。', en: 'Adds chat.header.actions button to export clean Markdown transcripts.' },
-    version: '1.0.0',
-    author: 'RokBot Official',
-    icon: 'file',
-    category: 'productivity',
-    slots: ['chat.header.actions'],
-  },
-  {
-    id: 'webhook-automator',
-    name: { zh: 'Webhook 自动化触发器', en: 'Webhook Automator' },
-    description: { zh: '提供 composer 快捷触发按钮与 plugin_fire_webhook 工具。', en: 'Adds chat.composer.actions trigger button and SSRF-guarded plugin_fire_webhook tool.' },
-    version: '1.0.0',
-    author: 'RokBot Official',
-    icon: 'webhook',
-    category: 'automation',
-    slots: ['chat.composer.actions'],
-  },
-  {
-    id: 'agy-remote',
-    name: { zh: '反重力远程 (Antigravity Remote)', en: 'Antigravity Remote' },
-    description: {
-      zh: '通过 RokBot 内网穿透/Host 通道直接转发本机 Antigravity 桌面端界面。',
-      en: 'Proxies your local Antigravity Desktop UI through RokBot Host / Tailcat tunnel.',
-    },
-    version: '1.0.0',
-    author: 'RokBot Official',
-    icon: 'monitor',
-    category: 'development',
-    slots: ['home.banner', 'settings.panel'],
-  },
-];
+export const ADMIN_BUILTIN_PLUGIN_CATALOG = BUILTIN_PLUGIN_CATALOG.map((p) => ({
+  id: p.id,
+  name: p.name,
+  description: p.description,
+  version: p.version,
+  author: p.author,
+  icon: p.icon,
+  category: p.category,
+  slots: (p.ui?.slots ?? []).map((s) => s.slot),
+  apiVersion: p.apiVersion ?? 1,
+  permissions: p.permissions ?? [],
+  tools: (p.tools ?? []).map((tool) => ({ name: tool.name, readOnlyHint: tool.readOnlyHint })),
+}));
 
 export function sanitizePluginHtml(raw: string): string {
   return raw

@@ -127,7 +127,7 @@ export const DEFAULT_SUGGESTIONS_SETTINGS = {
   completionEnabled: true,
   learningEnabled: true,
   localCompletionEnabled: true,
-  displayStyle: 'popover' as 'popover' | 'strip',
+  displayStyle: 'strip' as 'popover' | 'strip',
   aiPrompt: '',
   completionPrompt: '',
   quickPhrases: [
@@ -534,12 +534,24 @@ export function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
     if (globalRow && typeof tenantCur[key] === 'boolean') return tenantCur[key] as boolean;
     return true;
   };
-  const rawDisplayStyle =
-    existingRow && (userCur.displayStyle === 'strip' || userCur.displayStyle === 'popover')
-      ? userCur.displayStyle
-      : globalRow && (tenantCur.displayStyle === 'strip' || tenantCur.displayStyle === 'popover')
-        ? tenantCur.displayStyle
-        : DEFAULT_SUGGESTIONS_SETTINGS.displayStyle;
+  const userHasExplicitStyle =
+    existingRow &&
+    userCur.displayStyleExplicit === true &&
+    (userCur.displayStyle === 'strip' || userCur.displayStyle === 'popover');
+  const tenantHasExplicitStyle =
+    globalRow &&
+    tenantCur.displayStyleExplicit === true &&
+    (tenantCur.displayStyle === 'strip' || tenantCur.displayStyle === 'popover');
+  // Legacy rows stored 'popover' before v2 without displayStyleExplicit -> migrate to default 'strip'.
+  const rawDisplayStyle = userHasExplicitStyle
+    ? userCur.displayStyle
+    : tenantHasExplicitStyle
+      ? tenantCur.displayStyle
+      : existingRow && userCur.displayStyle === 'strip'
+        ? 'strip'
+        : globalRow && tenantCur.displayStyle === 'strip'
+          ? 'strip'
+          : DEFAULT_SUGGESTIONS_SETTINGS.displayStyle;
 
   return {
     enabled: pickBool('enabled'),
@@ -547,7 +559,7 @@ export function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
     completionEnabled: pickBool('completionEnabled'),
     learningEnabled: pickBool('learningEnabled'),
     localCompletionEnabled: pickBool('localCompletionEnabled'),
-    displayStyle: rawDisplayStyle === 'strip' ? 'strip' : 'popover',
+    displayStyle: rawDisplayStyle === 'popover' ? 'popover' : 'strip',
     quickPhrases: phrases,
     aiPrompt: userAiPrompt,
     completionPrompt: userCompletionPrompt,

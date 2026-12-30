@@ -15,8 +15,8 @@ export const tasksHabitsLibraryMethods = {
     return tasksHabitsLibrary.getAgentProgressSnapshot(this, agentId);
   },
 
-  getTasksOverview(userId: string, role: UserRole) {
-    return tasksHabitsLibrary.getTasksOverview(this, userId, role);
+  getTasksOverview(userId: string, role: UserRole, includeRuns = false) {
+    return tasksHabitsLibrary.getTasksOverview(this, userId, role, includeRuns);
   },
 
   mutateAgentTask(agentId: string, payload: {

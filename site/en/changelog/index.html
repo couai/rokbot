@@ -41,6 +41,28 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.10 · iOS v0.3.0 (Build 69)</span>
+            <span class="cl-date">2026-12-30</span>
+          </div>
+          <ul>
+            <li><strong>Direct-First Transfers, Concurrent Uploads &amp; Tailcat Resilience (#674, #680, #682)</strong>: Defaults to direct HTTPS and prefers direct transfers over relay, adds concurrent binary attachment uploads with failover recovery across Web, Android, and Host, and hardens Tailcat diagnostics, fallback routing, relay resilience, and tunnel copying.</li>
+            <li><strong>Tool Permission Single Source of Truth, Feedback Loop &amp; HarmonyOS NEXT Support (#501, #668, #669, #670, #671, #675, #676, #678)</strong>: Unifies tool permission resolution across Host and protocol and stops auto-allowing ACP permissions on self-reported tool kinds; adds skill ablation evaluation, independent review routing, and cron property tests; closes Plugin v3, ACP, and automation UI gaps; and adds native HarmonyOS NEXT push and runtime support.</li>
+            <li><strong>Horizontal Suggestion Strip, Smooth Android Scrolling &amp; Platform Polish (#672, #673, #677, #679, #683)</strong>: Restores the non-blocking horizontal suggestion strip by default across Web, Host, Android, and iOS; adds an Android Baseline Profile and Compose stability config to eliminate Home/Chat scroll jank; and fixes the <code>streamingReplies</code> default, context window pruning guards, and Admin UI model profile <code>contextMode</code> persistence.</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.9 · iOS v0.3.0 (Build 68)</span>
+            <span class="cl-date">2026-12-30</span>
+          </div>
+          <ul>
+            <li><strong>First-Class Kernel ACP v1 &amp; Live Progress Capsule (#651, #656, #657)</strong>: Extracts a shared <code>@rokbot/protocol/acp</code> connection layer deduplicating Host and Desktop, adds user-defined ACP agent profiles with access scopes, OS sandbox extra paths, LRU connection pooling, <code>elicitation</code> form bridging, and live ACP progress in <code>TaskCapsule</code> and <code>ToolDetailDrawer</code>.</li>
+            <li><strong>Plugin Platform v3 &amp; Desktop Tool Channel (#649, #650, #654, #655)</strong>: Ships isolated <code>plugin_state</code> storage with declarative <code>state.*</code> primitives, <code>POST /local/plugins/:id/events</code>, inbound webhook plugin routing, plugin schedules with zero-code <code>rokbot-schedule</code>, Gitea/Forgejo preset + custom UI <code>httpActions</code>, and the Host ↔ Desktop <code>CuaRelay</code> plugin tool channel.</li>
+            <li><strong>Streaming Audio Playback, Captioned Galleries, Lower TTFT &amp; Platform Fixes (#644–#648, #652, #653, #658, #662–#664)</strong>: Enables streaming playback across voice memos, calls, read-aloud, and replay; merges captioned image galleries and separates media/text actions; lowers TTFT/first-signal latency, guarantees mid-turn new-task replies, strips hardcoded DERP IPs in Tailcat, reduces Android avatar/QR bitmap memory, and restores macOS Dock visibility on wake and tray hide.</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.7 · iOS v0.3.0 (Build 67)</span>
             <span class="cl-date">2026-12-30</span>
           </div>

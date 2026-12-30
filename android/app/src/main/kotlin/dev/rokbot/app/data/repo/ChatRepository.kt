@@ -933,7 +933,7 @@ class ChatRepository(
         runCatching {
             val cleanHost = rawHost.trim()
             val cleanExplicitTc = explicitTailcatLink?.trim()?.takeIf { it.isNotEmpty() }
-            val tc = useTailcat || TailcatManager.looksLikeTailcatInput(cleanHost) || cleanExplicitTc != null
+            val tc = useTailcat || TailcatManager.looksLikeTailcatInput(cleanHost)
             if (Storage.isPaired(context)) {
                 ConnectionHistory.recordCurrent(context)
             }
@@ -1470,7 +1470,9 @@ class ChatRepository(
                 runCatching { ConnectionHistory.recordCurrent(context) }
             }
             val token = Storage.getToken(context).orEmpty()
-            if (Storage.isPreferTailcat(context) && dev.grokbot.local.TailcatBridge.isAvailable()) {
+            if (TailcatManager.shouldUseTailcatRoute(true, Storage.isPreferTailcat(context), directFallback) &&
+                dev.grokbot.local.TailcatBridge.isAvailable()
+            ) {
                 if (linkChanged || tm.shouldAttemptBackgroundRecovery(context)) {
                     upgradeTailcatAsync(normalized, token)
                 }
@@ -4154,7 +4156,7 @@ class ChatRepository(
 
     // ---- Suggestions & Offline Settings Cache ----
 
-    private fun suggestionSettingsCacheKey(hostId: String): String = "suggestion_settings_cache_$hostId"
+    private fun suggestionSettingsCacheKey(hostId: String): String = "suggestion_settings_cache_v2_$hostId"
 
     private fun loadSuggestionSettingsCache(hostId: String): SuggestionSettings {
         val raw = runCatching { Storage.getStringPref(context, suggestionSettingsCacheKey(hostId), "") }.getOrDefault("")
@@ -4654,8 +4656,12 @@ class ChatRepository(
         manualReconnectJob = scope.launch(Dispatchers.IO) {
             api.invalidateGatewayCache()
             runCatching { api.okHttpClient.connectionPool.evictAll() }
-            val tailcatEnabled = Storage.isTailcatEnabled(context)
-            val tcProbe = if (tailcatEnabled) {
+            val tailcatPreferred = TailcatManager.shouldUseTailcatRoute(
+                Storage.isTailcatEnabled(context),
+                Storage.isPreferTailcat(context),
+                Storage.getDirectFallbackUrl(context)
+            )
+            val tcProbe = if (tailcatPreferred) {
                 runCatching { TailcatManager.get().probeAndRecover(context, 4000, false) }.getOrNull()
             } else {
                 null
@@ -4666,7 +4672,7 @@ class ChatRepository(
                 val isZh = runCatching { Localize.isChinese(context) }.getOrDefault(false)
                 val reason = humanizeReconnectFailure(
                     err = healthResult.exceptionOrNull(),
-                    tailcatEnabled = tailcatEnabled,
+                    tailcatEnabled = tailcatPreferred,
                     tailcatReachable = tcProbe?.reachable,
                     isZh = isZh
                 )

@@ -3,12 +3,13 @@ import type { HostDatabase } from '../../storage/db.js';
 import { badRequest } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import { computeNextCronRunMs, isValidCron } from './cron.js';
+import { normalizeExtraAllowedTools } from '../tools/role-policy.js';
 import { normalizeUnattendedPolicy, type AutomationSummaryRecord, type AutomationTriggerType } from './types.js';
 
 type AutomationInput = Pick<AutomationSummaryRecord, 'name' | 'prompt'> &
   Partial<Pick<AutomationSummaryRecord,
     'triggerType' | 'cron' | 'timeZone' | 'scheduleMeta' | 'triggerPresentation' |
-    'triggerDescription' | 'eventTrigger' | 'deliveryTarget' | 'unattendedPolicy' | 'enabled'
+    'triggerDescription' | 'eventTrigger' | 'deliveryTarget' | 'unattendedPolicy' | 'extraAllowedTools' | 'enabled'
   >> & { schedule?: { kind?: string; cron?: string; timeZone?: string } };
 
 export function backfillMissingNextRuns(db: HostDatabase): void {
@@ -232,6 +233,7 @@ export function insertAutomation(db: HostDatabase, agentId: string, input: Autom
   }
   const enabled = input.enabled !== false;
   const unattendedPolicy = normalizeUnattendedPolicy(input.unattendedPolicy);
+  const extraAllowedTools = normalizeExtraAllowedTools(input.extraAllowedTools);
   const nextRunAtMs = triggerType === 'cron' && enabled ? computeNextCronRunMs(cron, now, timeZone) : null;
 
   const tx = db.db.transaction(() => {
@@ -248,8 +250,8 @@ export function insertAutomation(db: HostDatabase, agentId: string, input: Autom
         `INSERT INTO automations (
              id, agent_id, name, trigger_type, cron, time_zone, schedule_meta_json,
              trigger_presentation, trigger_description, event_trigger_json, delivery_target,
-             unattended_policy, enabled, prompt, last_run_at_ms, next_run_at_ms, last_status, webhook_id, created_at_ms, updated_at_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)`,
+             unattended_policy, extra_allowed_tools_json, enabled, prompt, last_run_at_ms, next_run_at_ms, last_status, webhook_id, created_at_ms, updated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)`,
       )
       .run(
         id,
@@ -264,6 +266,7 @@ export function insertAutomation(db: HostDatabase, agentId: string, input: Autom
         input.eventTrigger ? JSON.stringify(input.eventTrigger) : null,
         input.deliveryTarget ?? null,
         unattendedPolicy,
+        JSON.stringify(extraAllowedTools),
         enabled ? 1 : 0,
         input.prompt,
         nextRunAtMs,
@@ -339,6 +342,7 @@ export function updateAutomation(
              event_trigger_json = COALESCE(?, event_trigger_json),
              delivery_target = COALESCE(?, delivery_target),
              unattended_policy = COALESCE(?, unattended_policy),
+             extra_allowed_tools_json = COALESCE(?, extra_allowed_tools_json),
              prompt = ?, enabled = ?, next_run_at_ms = ?, updated_at_ms = ?
          WHERE id = ? AND agent_id = ?`,
     )
@@ -353,6 +357,7 @@ export function updateAutomation(
       patch.eventTrigger !== undefined ? JSON.stringify(patch.eventTrigger) : null,
       patch.deliveryTarget ?? null,
       patch.unattendedPolicy !== undefined ? normalizeUnattendedPolicy(patch.unattendedPolicy) : null,
+      patch.extraAllowedTools !== undefined ? JSON.stringify(normalizeExtraAllowedTools(patch.extraAllowedTools)) : null,
       patch.prompt ?? cur.prompt,
       nextEnabled ? 1 : 0,
       nextRunAtMs,
@@ -411,6 +416,14 @@ export function mapAutomation(r: Record<string, unknown>): AutomationSummaryReco
   } catch {
     pluginPayload = undefined;
   }
+  let extraAllowedTools: string[] = [];
+  try {
+    if (typeof r.extra_allowed_tools_json === 'string' && r.extra_allowed_tools_json) {
+      extraAllowedTools = normalizeExtraAllowedTools(JSON.parse(r.extra_allowed_tools_json));
+    }
+  } catch {
+    extraAllowedTools = [];
+  }
   const lastStatus =
     r.last_status === 'ok' || r.last_status === 'error' || r.last_status === 'running'
       ? (r.last_status as 'ok' | 'error' | 'running')
@@ -429,6 +442,7 @@ export function mapAutomation(r: Record<string, unknown>): AutomationSummaryReco
     ...(eventTrigger ? { eventTrigger } : {}),
     ...(r.delivery_target ? { deliveryTarget: String(r.delivery_target) } : {}),
     unattendedPolicy: normalizeUnattendedPolicy(r.unattended_policy),
+    ...(extraAllowedTools.length > 0 ? { extraAllowedTools } : {}),
     ...(r.plugin_id ? { pluginId: String(r.plugin_id) } : {}),
     ...(pluginPayload ? { pluginPayload } : {}),
     enabled: Boolean(r.enabled),

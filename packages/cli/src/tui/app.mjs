@@ -5,6 +5,7 @@ import { HostAdminClient } from '../lib/host-client.mjs';
 import {
   downloadHostBundle,
   findNativeHostEntry,
+  isManagedNativeHostEntry,
   logFile,
   startNativeHost,
   stopNativeHost,
@@ -538,7 +539,14 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
       if (actionId === 'download-host') {
         state.busy = '下载云端 @rokbot/host 独立包…'; repaint();
         const r = await downloadHostBundle(state.ctx.home, { onProgress: (m) => { state.busy = m; repaint(); } });
-        state.ctx.state = writeState(state.ctx.home, { ...(state.ctx.state || {}), mode: 'native', hostEntry: r.entry, port: DEFAULT_NATIVE_PORT });
+        const prevState = { ...(state.ctx.state || {}) };
+        if (prevState.hostEntry && isManagedNativeHostEntry(state.ctx.home, prevState.hostEntry)) {
+          delete prevState.hostEntry;
+        }
+        if (!isManagedNativeHostEntry(state.ctx.home, r.entry)) {
+          prevState.hostEntry = r.entry;
+        }
+        state.ctx.state = writeState(state.ctx.home, { ...prevState, mode: 'native', port: DEFAULT_NATIVE_PORT });
         setToast(`已下载 Host v${r.version} 并校验 SHA-256`, 'ok');
         return;
       }

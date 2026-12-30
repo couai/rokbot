@@ -175,7 +175,7 @@ fun PairingScreen(
         mutableStateOf(initialPassword?.takeIf { it.isNotBlank() }.orEmpty())
     }
     var showPassword by remember { mutableStateOf(false) }
-    var useTailcat by remember { mutableStateOf(true) }
+    var useTailcat by remember { mutableStateOf(false) }
     var scannedTailcatLink by remember { mutableStateOf<String?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
     var isPairing by remember { mutableStateOf(false) }
@@ -280,12 +280,12 @@ fun PairingScreen(
             if (!chosen.isNullOrBlank()) {
                 hostInput = chosen
             }
-            if (!parsed.tailcat.isNullOrBlank()) {
-                scannedTailcatLink = parsed.tailcat
-                useTailcat = true
-            } else if (!chosen.isNullOrBlank() && TailcatManager.looksLikeTailcatInput(chosen)) {
+            if (!chosen.isNullOrBlank() && TailcatManager.looksLikeTailcatInput(chosen)) {
                 scannedTailcatLink = chosen
                 useTailcat = true
+            } else if (!parsed.tailcat.isNullOrBlank()) {
+                scannedTailcatLink = parsed.tailcat
+                useTailcat = chosen.isNullOrBlank()
             } else {
                 scannedTailcatLink = null
             }

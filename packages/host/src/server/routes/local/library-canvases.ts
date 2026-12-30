@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { handlePluginRoutes } from '../../../plugins/routes.js';
-import { badRequest, forbidden, notFound, readJson, sendJson } from '../../../util/http.js';
+import { badRequest, forbidden, notFound, readBody, readJson, sendJson } from '../../../util/http.js';
 import { newToken, uuid } from '../../../util/ids.js';
 import { computeFileEtag, resolveScaledImageThumbnail, serveRangeFile } from '../../attachments.js';
 import { compileCanvasTsx } from '../../canvas-compiler.js';
@@ -129,6 +129,35 @@ export async function handleLocalLibraryCanvasesRoutes(ctx: LocalRouteContext): 
       cacheControl: 'private, max-age=86400, immutable',
       etag: serveEtag,
     });
+    return true;
+  }
+
+  if (pathname === '/local/attachments/upload' && method === 'POST') {
+    const agentId = (url.searchParams.get('agentId') ?? '').trim();
+    const uploadId = (url.searchParams.get('uploadId') ?? '').trim();
+    const filename = (url.searchParams.get('filename') ?? '').trim();
+    const offsetRaw = url.searchParams.get('offset');
+    const totalSizeRaw = url.searchParams.get('totalSize');
+    if (!agentId) throw badRequest('missing agentId');
+    deps.auth.assertAgentAccess(auth, agentId);
+    if (!uploadId) throw badRequest('missing uploadId');
+    if (!filename) throw badRequest('missing filename');
+    const offset = offsetRaw === null ? 0 : Number(offsetRaw);
+    const totalSize = totalSizeRaw === null ? Number.NaN : Number(totalSizeRaw);
+    if (!Number.isInteger(offset) || offset < 0) throw badRequest('invalid offset');
+    if (!Number.isSafeInteger(totalSize) || totalSize < 0) throw badRequest('invalid totalSize');
+    const chunk = await readBody(req, 16 * 1024 * 1024);
+    const result = deps.attachments.uploadChunkBuffer({
+      agentId,
+      userId: auth.user.id,
+      uploadId,
+      filename,
+      offset,
+      totalSize,
+      chunk,
+    });
+    res.setHeader('X-RokBot-Upload-Idempotent', '1');
+    sendJson(res, 200, result);
     return true;
   }
 

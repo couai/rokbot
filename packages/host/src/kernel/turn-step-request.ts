@@ -5,6 +5,7 @@ import { autoCompactionThreshold } from './compaction.js';
 import type { ContextObservations } from './context-observations.js';
 import type { ContextPlan, SentPrefixState } from './context-planner.js';
 import { estimateChatMessagesSize, partitionDeferredTools } from './engine/index.js';
+import { resolveRoleToolPolicy } from './tools/role-policy.js';
 import { unwrapImmutableToolCatalog } from './tools/tool-lookup.js';
 import { resolvePromptCacheRetentionMs } from './prompt-retention.js';
 import type { ChatMessage, ToolSpec } from './providers/types.js';
@@ -124,12 +125,18 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
     params.turnOpts?.proactiveTurn || params.turnOpts?.role === 'automation' || params.turnOpts?.isOnboarding,
   );
   const toolListingProactiveTurn = isProactiveTurn && !params.shareParentPrefixForAutomation;
-  const allPermittedTools = deps.tools.getToolsForAgent(speaker.id, {
+  const basePermittedTools = deps.tools.getToolsForAgent(speaker.id, {
     conversationAgentId: convId,
     userId,
     modelSupportsVision: visionKey,
     proactiveTurn: toolListingProactiveTurn,
   });
+  const isAutomationTurn = params.turnOpts?.role === 'automation' || Boolean(params.turnOpts?.automationRun);
+  const rolePolicy = resolveRoleToolPolicy(params.turnOpts?.role, params.turnOpts?.automationRun);
+  const hideDeniedInIsolatedAutomation = isAutomationTurn && !params.shareParentPrefixForAutomation && rolePolicy.deny.size > 0;
+  const allPermittedTools = hideDeniedInIsolatedAutomation
+    ? basePermittedTools.filter((t) => !rolePolicy.deny.has(t.name))
+    : basePermittedTools;
   const activatedSet = deps.history.getEffectiveActivatedTools(convId);
   const partOpts = deps.history.getDeferredPartitionOptions(convId, speaker, false, userId);
   const surfaceKey = createToolSurfaceCacheKey(activatedSet, partOpts);
@@ -165,6 +172,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
     offeredTools, offeredToolNames, stepSignal,
     modelSupportsVision: visionKey,
     proactiveTurn: isProactiveTurn,
+    role: params.turnOpts?.role,
     automationRun: params.turnOpts?.automationRun,
     approvalExpiredFallback: params.turnOpts?.approvalExpiredFallback,
   });

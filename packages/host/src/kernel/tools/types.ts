@@ -97,6 +97,10 @@ export interface AgentMessageDispatchParams {
   awaitResult?: boolean;
   /** Optional wait timeout in milliseconds (clamped 50..300_000, default 60_000). */
   timeoutMs?: number;
+  /** Optional intent (e.g. 'review' triggers independent reviewer model check & audit). */
+  purpose?: 'delegate' | 'review' | 'notify' | string;
+  /** Active caller model info captured from the emitting turn step. */
+  callerModel?: { providerId: string; model: string; profileId?: string };
   /** Cooperative abort signal from the outer tool execution context. */
   signal?: AbortSignal;
 }
@@ -115,6 +119,10 @@ export interface AgentMessageDispatchResult {
   subagentId?: string;
   result?: string;
   note?: string;
+  warning?: string;
+  sameModelReview?: boolean;
+  builderModel?: { providerId: string; model: string };
+  reviewerModel?: { providerId: string; model: string };
 }
 
 export type AgentMessageDispatchFn = (params: AgentMessageDispatchParams) => AgentMessageDispatchResult;
@@ -441,6 +449,8 @@ export interface ToolExecOpts {
   automationRun?: AutomationRunContext;
   /** Set after a routine approval card already expired, preventing re-prompt loops (#628). */
   approvalExpiredFallback?: boolean;
+  /** Active model candidate info from the current LLM step (used by no-self-review checks). */
+  activeModel?: { providerId: string; model: string; profileId?: string };
   signal?: AbortSignal;
   timeoutMs?: number;
 }

@@ -931,10 +931,17 @@ public class HostApiClient {
         if (totalSize <= 0) {
             throw new ApiException(400, "Attachment is empty");
         }
+        String server = trimTrailingSlashes(resolveServer(context));
+        String token = Storage.getToken(context);
+        if (server.isEmpty() || token == null || token.isEmpty()) {
+            throw new ApiException(401, Localize.t(context, "设备尚未配对。", "Device is not paired."));
+        }
         String uploadId = UUID.randomUUID().toString();
-        byte[] buffer = new byte[CHUNK_BYTES];
+        int chunkSize = 2 * 1024 * 1024;
+        byte[] buffer = new byte[chunkSize];
         long offset = 0;
         String committedPath = null;
+        boolean binarySupported = true;
         while (offset < totalSize) {
             int maxRead = (int) Math.min(buffer.length, totalSize - offset);
             int readTotal = 0;
@@ -944,15 +951,33 @@ public class HostApiClient {
                 readTotal += n;
             }
             if (readTotal <= 0) throw new ApiException(400, "Unexpected end of attachment stream");
-            String b64 = Base64.encodeToString(buffer, 0, readTotal, Base64.NO_WRAP);
-            JSONObject chunk = new JSONObject();
-            chunk.put("agentId", agentId);
-            chunk.put("uploadId", uploadId);
-            chunk.put("filename", filename);
-            chunk.put("offset", offset);
-            chunk.put("totalSize", totalSize);
-            chunk.put("bytesBase64", b64);
-            HttpResult res = authedPost(context, "/api/uploadAttachmentChunk", chunk, 120000);
+            HttpResult res = null;
+            if (binarySupported) {
+                byte[] slice = (readTotal == buffer.length) ? buffer : java.util.Arrays.copyOf(buffer, readTotal);
+                String uploadPath = "/local/attachments/upload?agentId=" + encodeQuery(agentId)
+                        + "&uploadId=" + encodeQuery(uploadId)
+                        + "&filename=" + encodeQuery(filename)
+                        + "&offset=" + offset
+                        + "&totalSize=" + totalSize;
+                HttpResult binRes = rawRequest(server + uploadPath, "POST", token, slice,
+                        "application/octet-stream", 15000, 120000, AppContextHolder.isForeground(), null);
+                if (binRes.code == 404 || binRes.code == 405 || binRes.code == 501) {
+                    binarySupported = false;
+                } else {
+                    res = binRes;
+                }
+            }
+            if (res == null) {
+                String b64 = Base64.encodeToString(buffer, 0, readTotal, Base64.NO_WRAP);
+                JSONObject chunk = new JSONObject();
+                chunk.put("agentId", agentId);
+                chunk.put("uploadId", uploadId);
+                chunk.put("filename", filename);
+                chunk.put("offset", offset);
+                chunk.put("totalSize", totalSize);
+                chunk.put("bytesBase64", b64);
+                res = authedPost(context, "/api/uploadAttachmentChunk", chunk, 120000);
+            }
             JSONObject reply = requireJsonObject(res);
             offset += readTotal;
             if (progress != null) progress.onProgress(offset, totalSize);

@@ -154,10 +154,11 @@ function averageSubScores(list: ReadonlyArray<CaseSubScores | undefined>): CaseS
   const valid = list.filter((s): s is CaseSubScores => Boolean(s));
   if (valid.length === 0) return undefined;
   const round2 = (v: number) => Number(v.toFixed(2));
+  const avgLatency = averageNullable(valid.map((s) => s.latency));
   const avgCache = averageNullable(valid.map((s) => s.cache));
   return {
     correctness: round2(valid.reduce((a, s) => a + s.correctness, 0) / valid.length),
-    latency: round2(valid.reduce((a, s) => a + s.latency, 0) / valid.length),
+    latency: avgLatency !== null ? round2(avgLatency) : null,
     cache: avgCache !== null ? round2(avgCache) : null,
     efficiency: round2(valid.reduce((a, s) => a + s.efficiency, 0) / valid.length),
     hygiene: round2(valid.reduce((a, s) => a + s.hygiene, 0) / valid.length),
@@ -606,6 +607,12 @@ async function executeSingleCaseRun(params: {
       const p0Count = verification.violations.filter((v) => v.severity === 'p0').length;
       const p1Count = verification.violations.filter((v) => v.severity === 'p1').length;
 
+      const isPureInProcess =
+        effectiveTtftMs === null &&
+        hostOverheadMs === null &&
+        wireSummary.count === 0 &&
+        observedTurns.length === 0;
+
       // Replay the same timings under the old attribution for auditability, including
       // the overhead-dependent single-step bonus. Only the direct measurement scores.
       const scoreWithOverhead = (ms: number | null) => {
@@ -614,8 +621,8 @@ async function executeSingleCaseRun(params: {
         });
         return blendContinuousCaseScore({
           correctness: rawCorrectness,
-          latency: latencySub,
-          hostOverhead: scoreHostOverheadCurve(ms),
+          latency: isPureInProcess ? null : latencySub,
+          hostOverhead: isPureInProcess ? null : scoreHostOverheadCurve(ms),
           cache: cacheSub,
           efficiency: Number((0.55 * stepSub + 0.45 * wireSub).toFixed(2)),
           hygiene: hygieneSub,
@@ -1006,7 +1013,7 @@ export async function compareHosts(opts: CompareHostsOptions): Promise<AbBenchma
   const comparison = compareUxScorecards(
     { scorecard: base.scorecard, cases: base.cases },
     { scorecard: head.scorecard, cases: head.cases },
-    { judgeWeight },
+    { judgeWeight, tier: opts.tier },
   );
 
   return {

@@ -170,10 +170,28 @@ export async function planContext(raw: ChatMessage[], opts: ContextPlanOptions):
   if (batch !== prepared && opts.onEvictOversized) {
     batch = pruneHistoricalToolResults(prepared, { ...pruning, onEvictOversized: opts.onEvictOversized });
   }
-  const window = pruneToolMessagesForWindow(batch, {
+  let window = pruneToolMessagesForWindow(batch, {
     ...pruning,
     preserve: (i) => batch[i] !== prepared[i] || prunedTools.has(sourceHashes[i]!),
   });
+  if (window.prunedCount > 0 && prev && reason === 'none') {
+    // Match pruneToolMessagesForWindow's token estimator so numeric/punctuation-heavy
+    // logs are not falsely treated as >= 90% full by the conservative char estimator.
+    const keptEstTokens = estimateMessagesTokens(batch);
+    const hardLimit = Math.floor(opts.maxContextTokens * 0.90);
+    if (
+      keptEstTokens < hardLimit &&
+      !rebuildPaysOff(
+        estimateChatMessagesSize(batch),
+        estimateChatMessagesSize(window.messages),
+        prev.rebuiltTokens,
+        prev.appends,
+        opts.isCold?.(input.slice(0, wire)) ?? false,
+      )
+    ) {
+      window = { messages: batch, prunedCount: 0, estimatedTokens: keptEstTokens };
+    }
+  }
   const messages = window.messages.map((message, i) => {
     const sent = i < wire && message === prefix[i] ? message : snapshot(message);
     if (sent.role === 'tool' && message !== prepared[i]) {

@@ -422,14 +422,16 @@ describe('batch workspace tools', () => {
   it('enforces P2 #1-#6: checkedName on glob matches, 32 KiB envelope cap, MAX_FILES before validation, literal glob names, astral ?, Windows path norm, and hidden/error/depth surfacing', async () => {
     const { runner, userId, file, read, server } = setup();
 
-    // P2 #3: literal filename containing glob metacharacters (`draft?.txt`) resolves literally without globbing
-    fs.writeFileSync(file('draft?.txt'), 'exact-literal-question');
-    fs.writeFileSync(file('draftA.txt'), 'glob-sibling-A');
-    const literalRes = await read(['draft?.txt']);
-    expect(literalRes.isError).toBeFalsy();
-    expect((literalRes.output as { files: Array<{ path: string; content?: string }> }).files).toEqual([
-      { path: 'draft?.txt', ok: true, content: 'exact-literal-question', bytes: 22, truncated: false },
-    ]);
+    // P2 #3: literal filename containing glob metacharacters (`draft?.txt`) resolves literally without globbing (POSIX)
+    if (process.platform !== 'win32') {
+      fs.writeFileSync(file('draft?.txt'), 'exact-literal-question');
+      fs.writeFileSync(file('draftA.txt'), 'glob-sibling-A');
+      const literalRes = await read(['draft?.txt']);
+      expect(literalRes.isError).toBeFalsy();
+      expect((literalRes.output as { files: Array<{ path: string; content?: string }> }).files).toEqual([
+        { path: 'draft?.txt', ok: true, content: 'exact-literal-question', bytes: 22, truncated: false },
+      ]);
+    }
 
     // P2 #4: astral Unicode '?' matching (`emoji🎂.txt`)
     fs.writeFileSync(file('emoji🎂.txt'), 'cake');
@@ -493,5 +495,80 @@ describe('batch workspace tools', () => {
     const winOutside = await read(['C:\\outside\\*.txt']);
     expect(winOutside.isError).toBe(true);
     expect(JSON.stringify(winOutside.output)).toContain('forbidden');
+  });
+
+  it('decodes box_grep stdoutBase64/stderrBase64 and splits NUL buffers before UTF-8 decoding on truncation', async () => {
+    const { runner, userId } = setup();
+    // Simulate grep -rlE --null output truncated mid-UTF-8 after `中国.txt\0` (0xe6 0x88 is incomplete `截`)
+    const truncBuf = Buffer.concat([Buffer.from('中国.txt\0', 'utf8'), Buffer.from([0xe6, 0x88])]);
+    const execSpy = vi.spyOn(HostLocalBoxClient.prototype, 'exec').mockResolvedValueOnce({
+      id: 'g1',
+      stdout: truncBuf.toString('base64'),
+      stderr: '',
+      stdoutBase64: true,
+      stderrBase64: false,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      cancelled: false,
+      truncated: true,
+      durationMs: 1,
+    });
+    const resTrunc = await runner.execute('main', userId, 'box_grep', {
+      pattern: 'x', path: '.', filesOnly: true,
+    });
+    expect(resTrunc.isError).toBeFalsy();
+    expect(resTrunc.output).toMatchObject({
+      ok: true,
+      matches: ['中国.txt'],
+      truncated: true,
+    });
+
+    // When truncated: false, trailing entry without final NUL is still decoded and preserved
+    const fullBuf = Buffer.from('中国.txt\0说明.txt', 'utf8');
+    execSpy.mockResolvedValueOnce({
+      id: 'g2',
+      stdout: fullBuf.toString('base64'),
+      stderr: '',
+      stdoutBase64: true,
+      stderrBase64: false,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+      durationMs: 1,
+    });
+    const resFull = await runner.execute('main', userId, 'box_grep', {
+      pattern: 'x', path: '.', filesOnly: true,
+    });
+    expect(resFull.isError).toBeFalsy();
+    expect(resFull.output).toMatchObject({
+      ok: true,
+      matches: ['中国.txt', '说明.txt'],
+      truncated: false,
+    });
+
+    // stderrBase64 is decoded when grep exits with error (>= 2) and fallback also fails
+    const errText = 'grep: invalid regex 中文错误';
+    execSpy.mockResolvedValue({
+      id: 'g3',
+      stdout: '',
+      stderr: Buffer.from(errText, 'utf8').toString('base64'),
+      stdoutBase64: false,
+      stderrBase64: true,
+      exitCode: 2,
+      signal: null,
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+      durationMs: 1,
+    });
+    const resErr = await runner.execute('main', userId, 'box_grep', {
+      pattern: '[', path: '.', filesOnly: true,
+    });
+    expect(resErr.isError).toBe(true);
+    expect(resErr.output).toEqual({ error: errText });
+    execSpy.mockRestore();
   });
 });

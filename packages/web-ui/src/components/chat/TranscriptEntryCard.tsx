@@ -3492,11 +3492,11 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
             setSelectionToolbar({ text: match.text, anchor: match.rect });
           }
         }}
-        className={`mt-1.5 max-w-[min(340px,100%)] rounded-[12px] px-3 py-1.5 bg-[var(--sand-transcript-bubble-agent-fill,var(--rok-assistant-bubble))]/80 text-[13px] leading-[1.45] text-[var(--rok-text-secondary)] whitespace-pre-wrap break-words select-text cursor-text ${
+        className={`mt-1.5 max-w-[min(340px,100%)] rounded-[12px] px-3 py-1.5 bg-[var(--sand-transcript-bubble-agent-fill,var(--rok-assistant-bubble))]/80 text-[13px] leading-[1.45] text-[var(--rok-text-secondary)] [&_.rok-prose]:text-[13px] [&_.rok-prose]:leading-[1.45] break-words select-text cursor-text ${
           align === 'end' ? 'text-right' : 'text-left'
         }`}
       >
-        {trimmed}
+        <MarkdownContent content={trimmed} highlightQuery={highlightQuery} />
       </div>
     );
   };

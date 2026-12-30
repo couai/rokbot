@@ -185,6 +185,10 @@ export const transcriptMethods = {
     return transcript.deleteCanvasAnnotation(this, canvasId, annotationId);
   },
 
+  getTurnMarkersInRange(agentId: string, minSeq: number, maxSeq: number): transcript.TurnMarkerRow[] {
+    return transcript.getTurnMarkersInRange(this, agentId, minSeq, maxSeq);
+  },
+
   clearTranscript(agentId: string): void {
     transcript.clearTranscript(this, agentId);
   },

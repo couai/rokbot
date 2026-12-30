@@ -3,7 +3,7 @@ import type { ScenarioKey, TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { BoxManager } from '../box/client.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { isInternalPeerEntry } from '../storage/db-helpers.js';
-import { extractSendMessageRelayText } from '../storage/repos/transcript.js';
+import { extractSendMessageRelayText, type TurnMarkerRow } from '../storage/repos/transcript.js';
 import { uuid } from '../util/ids.js';
 import { overflowSummaryMessage } from './compaction.js';
 import { planContextImages } from './engine/image-context.js';
@@ -114,6 +114,233 @@ function createSyntheticTimeAnchor(content: string): ChatMessage {
 }
 
 /** Project transcript entries and runtime sections into a prompt. The context planner alone chooses the sent prefix. */
+/**
+ * Re-anchor mid-turn user admissions (and their paired attachments/status/sidecar replies)
+ * that were NOT steered into an enclosing turn so they appear cleanly after that turn completes.
+ * Preserves exact chronological order for normal turns and steered messages.
+ */
+export function reorderUnsteeredMidTurnEntries(
+  entries: readonly TolerantTranscriptEntry[],
+  markers: readonly TurnMarkerRow[],
+): TolerantTranscriptEntry[] {
+  if (entries.length < 2 || markers.length === 0) return entries as TolerantTranscriptEntry[];
+
+  type TurnSpan = {
+    requestId: string;
+    startSeq: number;
+    endSeq: number;
+    closed: boolean;
+    tracked: boolean;
+    steeredIds: Set<string>;
+  };
+
+  const turnByReq = new Map<string, TurnSpan>();
+  for (const m of markers) {
+    if (!m.requestId) continue;
+    let span = turnByReq.get(m.requestId);
+    const fencedStart =
+      typeof m.targetUserSeq === 'number' && m.targetUserSeq > 0
+        ? m.kind === 'turn-started'
+          ? Math.min(m.seq, m.targetUserSeq)
+          : m.targetUserSeq
+        : m.kind === 'turn-started'
+          ? m.seq
+          : -Infinity;
+    if (!span) {
+      span = {
+        requestId: m.requestId,
+        startSeq: fencedStart,
+        endSeq: m.seq,
+        closed: m.kind === 'turn-ended',
+        tracked: false,
+        steeredIds: new Set(),
+      };
+      turnByReq.set(m.requestId, span);
+    } else if (m.kind === 'turn-started') {
+      span.startSeq = Math.min(span.startSeq, fencedStart);
+    } else {
+      if (typeof m.targetUserSeq === 'number' && m.targetUserSeq > 0) {
+        span.startSeq = Math.min(span.startSeq, m.targetUserSeq);
+      }
+      span.endSeq = Math.max(span.endSeq, m.seq);
+      span.closed = true;
+    }
+    if (Array.isArray(m.steeredEntryIds)) {
+      span.tracked = true;
+      for (const id of m.steeredEntryIds) span.steeredIds.add(id);
+    }
+  }
+
+  for (const e of entries) {
+    const reqId = (e as { requestId?: unknown }).requestId;
+    const seq = e.seq;
+    if (typeof reqId === 'string' && reqId && typeof seq === 'number') {
+      const span = turnByReq.get(reqId);
+      // Treat turn-ended as a hard boundary so delayed approval results reusing requestId cannot extend an already-closed span.
+      if (span && !span.closed) span.endSeq = Math.max(span.endSeq, seq);
+    }
+  }
+
+  const trackedTurns = [...turnByReq.values()].filter(
+    (t) => t.tracked && Number.isFinite(t.endSeq) && t.endSeq > t.startSeq,
+  );
+  if (trackedTurns.length === 0) return entries as TolerantTranscriptEntry[];
+
+  const attachedToUserId = new Map<string, number[]>();
+  const claimed = new Set<number>();
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    if (e.kind === 'runtime-context') {
+      const anchor = (e as { anchorEntryId?: unknown }).anchorEntryId;
+      if (typeof anchor === 'string' && anchor) {
+        const list = attachedToUserId.get(anchor) ?? [];
+        list.push(i);
+        attachedToUserId.set(anchor, list);
+      }
+    } else if (
+      e.kind === 'send-message' &&
+      typeof e.id === 'string' &&
+      (e.id.startsWith('status-') || e.id.startsWith('side-'))
+    ) {
+      const targetId =
+        (typeof (e as { interjectionTargetId?: unknown }).interjectionTargetId === 'string' &&
+          (e as { interjectionTargetId: string }).interjectionTargetId) ||
+        (typeof (e as { replyTo?: unknown }).replyTo === 'string' && (e as { replyTo: string }).replyTo) ||
+        '';
+      if (targetId) {
+        const list = attachedToUserId.get(targetId) ?? [];
+        list.push(i);
+        attachedToUserId.set(targetId, list);
+      }
+    }
+  }
+
+  type UserUnit = { indices: number[]; firstSeq: number; userEntryId?: string };
+  const units: UserUnit[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    if (claimed.has(i)) continue;
+    const e = entries[i]!;
+    if (isInternalPeerEntry(e)) continue;
+    if (e.kind === 'user-attachment') {
+      const firstAtt = e as { batchId?: string; clientNonce?: string; seq?: number };
+      if (typeof firstAtt.seq !== 'number') continue;
+      const unitIndices: number[] = [i];
+      claimed.add(i);
+      let batchId = firstAtt.batchId;
+      let clientNonce = firstAtt.clientNonce;
+      let userEntryId: string | undefined;
+      for (let j = i + 1; j < entries.length; j++) {
+        const next = entries[j]!;
+        if (next.kind === 'user-attachment') {
+          const att = next as { batchId?: string; clientNonce?: string };
+          const same =
+            (!batchId || !att.batchId || batchId === att.batchId) &&
+            (!clientNonce || !att.clientNonce || clientNonce === att.clientNonce);
+          if (!same) break;
+          batchId ??= att.batchId;
+          clientNonce ??= att.clientNonce;
+          unitIndices.push(j);
+          claimed.add(j);
+          continue;
+        }
+        if (next.kind === 'message' && !isInternalPeerEntry(next)) {
+          const msg = next as { role?: string; fromAgent?: unknown; batchId?: string; clientNonce?: string };
+          if (msg.role === 'user' || msg.fromAgent) {
+            const same =
+              (!batchId || !msg.batchId || batchId === msg.batchId) &&
+              (!clientNonce || !msg.clientNonce || clientNonce === msg.clientNonce);
+            if (same) {
+              unitIndices.push(j);
+              claimed.add(j);
+              if (next.id) userEntryId = next.id;
+            }
+          }
+        }
+        break;
+      }
+      if (userEntryId) {
+        for (const extraIdx of attachedToUserId.get(userEntryId) ?? []) {
+          if (!claimed.has(extraIdx)) {
+            unitIndices.push(extraIdx);
+            claimed.add(extraIdx);
+          }
+        }
+      }
+      units.push({ indices: unitIndices, firstSeq: firstAtt.seq, userEntryId });
+      continue;
+    }
+    if (e.kind === 'message') {
+      const msg = e as { role?: string; fromAgent?: unknown; seq?: number };
+      if ((msg.role === 'user' || msg.fromAgent) && typeof msg.seq === 'number') {
+        const unitIndices: number[] = [i];
+        claimed.add(i);
+        const userEntryId = e.id;
+        if (userEntryId) {
+          for (const extraIdx of attachedToUserId.get(userEntryId) ?? []) {
+            if (!claimed.has(extraIdx)) {
+              unitIndices.push(extraIdx);
+              claimed.add(extraIdx);
+            }
+          }
+        }
+        units.push({ indices: unitIndices, firstSeq: msg.seq, userEntryId });
+      }
+    }
+  }
+
+  const moved = new Set<number>();
+  const deferredByTargetSeq = new Map<number, TolerantTranscriptEntry[]>();
+  for (const unit of units) {
+    let targetEndSeq: number | null = null;
+    for (const span of trackedTurns) {
+      if (
+        span.startSeq < unit.firstSeq &&
+        unit.firstSeq < span.endSeq &&
+        (!unit.userEntryId || !span.steeredIds.has(unit.userEntryId))
+      ) {
+        if (targetEndSeq === null || span.endSeq > targetEndSeq) {
+          targetEndSeq = span.endSeq;
+        }
+      }
+    }
+    if (targetEndSeq === null) continue;
+    const sortedIndices = [...unit.indices].sort((a, b) => a - b);
+    for (const idx of sortedIndices) moved.add(idx);
+    const bucket = deferredByTargetSeq.get(targetEndSeq) ?? [];
+    for (const idx of sortedIndices) bucket.push(entries[idx]!);
+    deferredByTargetSeq.set(targetEndSeq, bucket);
+  }
+
+  if (moved.size === 0) return entries as TolerantTranscriptEntry[];
+
+  const unmovedIndices: number[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    if (!moved.has(i)) unmovedIndices.push(i);
+  }
+  const sortedTargets = [...deferredByTargetSeq.keys()].sort((a, b) => a - b);
+  let targetCursor = 0;
+  const result: TolerantTranscriptEntry[] = [];
+  for (let ui = 0; ui < unmovedIndices.length; ui++) {
+    const idx = unmovedIndices[ui]!;
+    result.push(entries[idx]!);
+    const nextUnmovedSeq =
+      ui + 1 < unmovedIndices.length && typeof entries[unmovedIndices[ui + 1]!]!.seq === 'number'
+        ? entries[unmovedIndices[ui + 1]!]!.seq!
+        : Infinity;
+    while (targetCursor < sortedTargets.length && sortedTargets[targetCursor]! < nextUnmovedSeq) {
+      const bucket = deferredByTargetSeq.get(sortedTargets[targetCursor]!);
+      if (bucket) result.push(...bucket);
+      targetCursor++;
+    }
+  }
+  while (targetCursor < sortedTargets.length) {
+    const bucket = deferredByTargetSeq.get(sortedTargets[targetCursor]!);
+    if (bucket) result.push(...bucket);
+    targetCursor++;
+  }
+  return result;
+}
+
 export class ChatHistory {
   // A plan/goal can expose a schema before ToolSearch. Record its position
   // until that mode ends, unless an explicit lookup pins it for the session.
@@ -403,6 +630,7 @@ export class ChatHistory {
       isOnboarding?: boolean;
       proactiveTurn?: boolean;
       externalMemorySection?: string | null;
+      maxUserSeq?: number;
     },
   ): ChatMessage[] {
     const conversation = this.deps.db.getAgentRecord(conversationAgentId) ?? speaker;
@@ -490,11 +718,51 @@ export class ChatHistory {
     });
     const baselineKey = `${conversationAgentId}:${speaker.id}:${effectiveRole}:${opts?.voiceCallMode ? 'voice' : 'chat'}`;
     let windowStepped = false;
-    const entries = this.deps.db.getActiveTranscriptAfterSeq(conversationAgentId, afterSeq, transcriptWin.limit, {
+    const rawEntries = this.deps.db.getActiveTranscriptAfterSeq(conversationAgentId, afterSeq, transcriptWin.limit, {
       windowStride: transcriptWin.windowStride,
       excludeTurnMarkers: true,
       onWindowStepped: () => { windowStepped = true; },
     });
+    const firstSeq = rawEntries[0]?.seq;
+    const markers =
+      typeof firstSeq === 'number' && typeof this.deps.db.getTurnMarkersInRange === 'function'
+        ? this.deps.db.getTurnMarkersInRange(conversationAgentId, firstSeq, Number.MAX_SAFE_INTEGER)
+        : [];
+    const reorderedEntries = reorderUnsteeredMidTurnEntries(rawEntries, markers);
+    const maxUserSeq = opts?.maxUserSeq;
+    const entries = (() => {
+      if (typeof maxUserSeq !== 'number' || maxUserSeq <= 0) return reorderedEntries;
+      const excludedUserIds = new Set<string>();
+      for (const e of reorderedEntries) {
+        if (typeof e.seq !== 'number' || e.seq <= maxUserSeq) continue;
+        if (e.kind === 'message' && !isInternalPeerEntry(e)) {
+          const msg = e as { role?: string; fromAgent?: unknown };
+          if ((msg.role === 'user' || msg.fromAgent) && e.id) excludedUserIds.add(e.id);
+        }
+      }
+      return reorderedEntries.filter((e) => {
+        if (typeof e.seq === 'number' && e.seq > maxUserSeq) {
+          if (e.kind === 'user-attachment') return false;
+          if (e.kind === 'message' && !isInternalPeerEntry(e)) {
+            const msg = e as { role?: string; fromAgent?: unknown };
+            if (msg.role === 'user' || msg.fromAgent) return false;
+          }
+        }
+        if (e.kind === 'runtime-context') {
+          const anchor = (e as { anchorEntryId?: unknown }).anchorEntryId;
+          if (typeof anchor === 'string' && excludedUserIds.has(anchor)) return false;
+        }
+        if (e.kind === 'send-message' && typeof e.id === 'string' && (e.id.startsWith('status-') || e.id.startsWith('side-'))) {
+          const targetId =
+            (typeof (e as { interjectionTargetId?: unknown }).interjectionTargetId === 'string' &&
+              (e as { interjectionTargetId: string }).interjectionTargetId) ||
+            (typeof (e as { replyTo?: unknown }).replyTo === 'string' && (e as { replyTo: string }).replyTo) ||
+            '';
+          if (targetId && excludedUserIds.has(targetId)) return false;
+        }
+        return true;
+      });
+    })();
     // A room shares posts, not private tool exchanges or runtime updates. Filter
     // before pairing calls or coalescing deltas. Legacy unowned rows are ambiguous.
     const slice = conversation.isGroup ? entries.filter(e => {
@@ -1062,6 +1330,9 @@ export class ChatHistory {
       }
 
       if (e.kind === 'send-message') {
+        if (typeof e.id === 'string' && e.id.startsWith('kickoff-')) {
+          continue;
+        }
         flushPending();
         if (typeof e.id === 'string' && e.id.startsWith('err-')) {
           flushToolCalls();

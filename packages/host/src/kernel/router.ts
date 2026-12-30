@@ -39,7 +39,7 @@ import {
   magpieRequestContext,
   resolveProviderToken,
 } from './router/provider.js';
-import { firstEnabledCandidate, resolveVoiceCallRoute, snapshotRoute } from './router/routes.js';
+import { firstEnabledCandidate, resolveReviewRoute, resolveVoiceCallRoute, snapshotRoute } from './router/routes.js';
 import { streamWithFallback } from './router/stream.js';
 import type { ResolvedCandidate, RoutingLogEntry, TurnRouteSnapshot } from './router/types.js';
 import { getPricingForModel, recordDecisionLog, refreshExportedUsagePrices } from './router/usage.js';
@@ -146,6 +146,14 @@ export class ModelRouter {
       (provider) => this.isOAuthProviderConnected(provider),
       (baseUrl) => this.isLocalProviderBaseUrl(baseUrl),
     );
+  }
+
+  resolveReviewRoute(agentId: string): {
+    mode: 'bot-review' | 'global-review' | 'bot-default';
+    route: ScenarioRoute | null;
+    hasDedicatedRoute: boolean;
+  } {
+    return resolveReviewRoute(this.db, agentId);
   }
 
   resolveVoiceCallRoute(agentId: string): {

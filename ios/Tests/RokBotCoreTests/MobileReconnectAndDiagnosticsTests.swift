@@ -49,6 +49,18 @@ final class MobileReconnectAndDiagnosticsTests: XCTestCase {
         let http = RokBotHTTPClient(baseURL: URL(string: "http://rokbot-unit-test.invalid"), token: "tok-1", transport: transport)
         let store = try PersistenceStore(databaseURL: nil)
         let session = AppSessionViewModel(http: http, secrets: InMemorySecretStore(), store: store)
+
+        // Finish restoring the empty store before login can save a profile for bootstrap to restore.
+        let clock = ContinuousClock()
+        let bootstrapDeadline = clock.now + .seconds(5)
+        while session.isBootstrapping && clock.now < bootstrapDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard !session.isBootstrapping else {
+            XCTFail("Session bootstrap did not finish before login")
+            return
+        }
+
         try await session.login(hostURLString: "http://rokbot-unit-test.invalid", username: "admin", password: "pw", preferTailcat: false)
 
         // Fail reconnect

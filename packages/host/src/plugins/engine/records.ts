@@ -109,7 +109,15 @@ export function mapPluginRow(row: Record<string, unknown>): InstalledPluginRecor
     running: Boolean(row.running ?? row.enabled),
     hasUi,
     source,
-    overridingBuiltin: Boolean(!isBrokenBuiltinShell && manifest && BUILTIN_PLUGIN_MAP.has(id) && source !== 'builtin' && row.third_party),
+    overridingBuiltin: Boolean(
+      !isBrokenBuiltinShell &&
+        manifest &&
+        BUILTIN_PLUGIN_MAP.has(id) &&
+        id !== 'agent-notes' &&
+        id !== 'rokbot-schedule' &&
+        source !== 'builtin' &&
+        row.third_party,
+    ),
     ...(manifest?.events ? { events: manifest.events } : {}),
     ...(manifest?.promptInstructions ? { promptInstructions: manifest.promptInstructions } : {}),
     capabilities,

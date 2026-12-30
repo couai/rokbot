@@ -92,7 +92,6 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
@@ -1627,7 +1626,36 @@ fun ChatScreen(
     initialOpenSearch: Boolean = false,
     onOpenDiagnostics: () -> Unit = {}
 ) {
-    val homeState by repository.homeState.collectAsState()
+    val homeState by remember(repository, agentId) {
+        repository.homeState.distinctUntilChanged { prev, next ->
+            prev.isPaired == next.isPaired &&
+                prev.connectionState == next.connectionState &&
+                prev.isManualReconnecting == next.isManualReconnecting &&
+                prev.reconnectErrorMessage == next.reconnectErrorMessage &&
+                prev.streamingReplies == next.streamingReplies &&
+                prev.hapticsEnabled == next.hapticsEnabled &&
+                prev.botColorInChat == next.botColorInChat &&
+                prev.hostSettings.userTimeZone == next.hostSettings.userTimeZone &&
+                prev.hostSettings.userTimeZoneOverride == next.hostSettings.userTimeZoneOverride &&
+                prev.suggestionSettings == next.suggestionSettings &&
+                prev.voiceCallNudges[agentId] == next.voiceCallNudges[agentId] &&
+                prev.pluginRuntime?.slashCommands == next.pluginRuntime?.slashCommands &&
+                prev.agents.find { it.id == agentId } == next.agents.find { it.id == agentId } &&
+                TranscriptNormalizer.countOtherUnreadAgents(prev.agents, agentId) ==
+                TranscriptNormalizer.countOtherUnreadAgents(next.agents, agentId) &&
+                prev.agents.size == next.agents.size &&
+                prev.agents.indices.all { i ->
+                    val a = prev.agents[i]
+                    val b = next.agents[i]
+                    a.id == b.id && a.name == b.name &&
+                        a.avatarUrl == b.avatarUrl && a.avatarVersion == b.avatarVersion &&
+                        a.avatarColor == b.avatarColor && a.avatarShape == b.avatarShape &&
+                        a.avatarDataUrl == b.avatarDataUrl &&
+                        a.isHiddenFromSidebar == b.isHiddenFromSidebar &&
+                        a.isRunning == b.isRunning && a.isComposingMessage == b.isComposingMessage
+                }
+        }
+    }.collectAsState(initial = repository.homeState.value)
     val chatState by repository.chatState.collectAsState()
     val colors = RokBotPalette
     val isZh = LocalIsChinese.current
@@ -3962,20 +3990,31 @@ fun ChatScreen(
     val suppressBubbleLongPress = LocalSuppressBubbleLongPress.current
                     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                     var composerDockHeightPx by remember { mutableIntStateOf(0) }
+                    val measuredDockHeightDp = with(density) { composerDockHeightPx.toDp() }
+                    val extraBottomClearanceDp = ChatTranscriptLayoutRules.FLOATING_BOTTOM_CLEARANCE_DP.dp
                     var hasBottomActivityIndicator by remember(agentId) { mutableStateOf(false) }
                     val isSendingOrReceiving = effectiveIsRunning ||
                         hasStreamingEntry ||
                         chatState.normalizedItems.any { (it as? NormalizedChatItem.MessageBubble)?.localStatus == "sending" }
 
-                    SubcomposeLayout(
+                    Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                    ) { constraints ->
-                        val looseConstraints = constraints.copy(minWidth = 0, minHeight = 0)
-                        val dockPlaceables = subcompose("bottom_dock") {
-                            if (!isMultiSelect) {
-                                Box(modifier = Modifier.fillMaxWidth()) {
+                    ) {
+                        // Bottom dock aligned at bottom; measured via onSizeChanged without subcomposition.
+                        if (!isMultiSelect) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .zIndex(2f)
+                                    .fillMaxWidth()
+                                    .onSizeChanged { sz ->
+                                        if (composerDockHeightPx != sz.height) {
+                                            composerDockHeightPx = sz.height
+                                        }
+                                    }
+                            ) {
                                     Box(
                                         modifier = Modifier
                                             .matchParentSize()
@@ -4264,34 +4303,31 @@ fun ChatScreen(
                                             conversationTurnKey = "$lastEntryId|${quoteState?.entryId.orEmpty()}"
                                         )
                                     }
-                                }
                             }
-                        }.map { it.measure(looseConstraints) }
+                        } else {
+                            SideEffect {
+                                if (composerDockHeightPx != 0) composerDockHeightPx = 0
+                            }
+                        }
 
                         // Floating suggestions / mention / emoji overlay measured separately from bottom_dock
-                        // so showing or hiding suggestions never alters measuredDockHeightPx or shifts LazyColumn.
-                        val floatingOverlayPlaceables = subcompose("floating_overlay") {
-                            if (!isMultiSelect) {
-                                ComposerFloatingOverlayHost(
-                                    state = composerFloatingOverlayState,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp)
-                                )
-                            }
-                        }.map { it.measure(looseConstraints) }
-
-                        val measuredDockHeightPx = dockPlaceables.maxOfOrNull { it.height } ?: 0
-                        if (composerDockHeightPx != measuredDockHeightPx) {
-                            composerDockHeightPx = measuredDockHeightPx
+                        // so showing or hiding suggestions never alters composerDockHeightPx or shifts LazyColumn.
+                        if (!isMultiSelect) {
+                            ComposerFloatingOverlayHost(
+                                state = composerFloatingOverlayState,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .zIndex(2.5f)
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 12.dp, bottom = measuredDockHeightDp)
+                            )
                         }
-                        val measuredDockHeightDp = with(density) { measuredDockHeightPx.toDp() }
-                        val extraBottomClearanceDp = ChatTranscriptLayoutRules.FLOATING_BOTTOM_CLEARANCE_DP.dp
 
-                        val transcriptPlaceables = subcompose("transcript") {
+                        run {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .zIndex(0f)
                                     .pointerInput(isMultiSelect, edgeExclusionPx, swipeController) {
                                     if (!isMultiSelect) {
                                         val activationPx = with(density) { 12.dp.toPx() }
@@ -4412,6 +4448,9 @@ fun ChatScreen(
                                     }
                                     val stableAgents = remember(agentsAppearanceKey) {
                                         homeState.agents
+                                    }
+                                    val agentNameById = remember(agentsAppearanceKey) {
+                                        stableAgents.associate { it.id to it.name }
                                     }
                                     val hoistedMentionLookup = remember(agentsAppearanceKey) {
                                         AgentMentionLookup.fromAgents(stableAgents)
@@ -4596,7 +4635,7 @@ fun ChatScreen(
                                                 forwardingTextPrompt != null
                                             ChatLivingActivityFooterSlot(
                                                 agent = agent,
-                                                allAgents = homeState.agents,
+                                                allAgents = stableAgents,
                                                 gatewayUrl = gatewayUrl,
                                                 activeGroupMembers = activeGroupMembers,
                                                 isRunning = effectiveIsRunning,
@@ -4708,7 +4747,7 @@ fun ChatScreen(
                                                 is ChatRowModel.AgentCommRow -> {
                                                     AgentCommEventRow(
                                                         peers = row.peers,
-                                                        allAgents = homeState.agents,
+                                                        allAgents = stableAgents,
                                                         gatewayUrl = gatewayUrl,
                                                         messageCount = row.messageCount,
                                                         onClick = {
@@ -4768,13 +4807,17 @@ fun ChatScreen(
                                                     val isLifted = longPressTarget?.itemKey == row.item.key ||
                                                         liftedItemKeyHeld == row.item.key
                                                     val quotedItem = (row.item as? NormalizedChatItem.MessageBubble)?.replyTo?.let { entryById[it] }
-                                                    val quotedPreview = quotedItem?.let { extractItemCopyText(it).lineSequence().firstOrNull { l -> l.isNotBlank() }?.take(120) }
-                                                    val quotedAuthor = (quotedItem as? NormalizedChatItem.MessageBubble)?.let { qb ->
-                                                        if (qb.isUser) tr("你", "You")
-                                                        else {
-                                                            val liveName = qb.author?.id?.takeIf { it.isNotBlank() }
-                                                                ?.let { aid -> homeState.agents.find { it.id == aid }?.name?.takeIf { it.isNotBlank() } }
-                                                            liveName ?: qb.senderName?.takeIf { it.isNotBlank() } ?: qb.author?.name?.takeIf { it.isNotBlank() } ?: agent.name
+                                                    val quotedPreview = remember(quotedItem) {
+                                                        quotedItem?.let { extractItemCopyText(it).lineSequence().firstOrNull { l -> l.isNotBlank() }?.take(120) }
+                                                    }
+                                                    val quotedAuthor = remember(quotedItem, agentNameById, agent.name, isZh) {
+                                                        (quotedItem as? NormalizedChatItem.MessageBubble)?.let { qb ->
+                                                            if (qb.isUser) trZh(isZh, "你", "You")
+                                                            else {
+                                                                val liveName = qb.author?.id?.takeIf { it.isNotBlank() }
+                                                                    ?.let { aid -> agentNameById[aid]?.takeIf { it.isNotBlank() } }
+                                                                liveName ?: qb.senderName?.takeIf { it.isNotBlank() } ?: qb.author?.name?.takeIf { it.isNotBlank() } ?: agent.name
+                                                            }
                                                         }
                                                     }
                                                     val shouldAnimateArrival = remember(row.key) {
@@ -4885,16 +4928,19 @@ fun ChatScreen(
                                     }
                                 }
                             }
-                        }.map { it.measure(constraints) }
+                        }
 
-                        val overlayPlaceables = subcompose("overlays") {
-                            Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(1f)
+                        ) {
                                 ImePinToBottomEffect(
                                     scrollModeState = scrollModeState,
                                     initialScrollSettled = initialScrollSettled,
                                     isRowPointerActive = { rowPointerActiveRef.get() },
                                     hasRows = displayRowsReversed.isNotEmpty() || effectiveIsRunning,
-                                    composerDockHeightPx = measuredDockHeightPx,
+                                    composerDockHeightPx = composerDockHeightPx,
                                     listState = listState
                                 )
 
@@ -5173,21 +5219,6 @@ fun ChatScreen(
                                         .align(Alignment.BottomCenter)
                                         .zIndex(2f)
                                 )
-                            }
-                        }.map { it.measure(constraints) }
-
-                        layout(constraints.maxWidth, constraints.maxHeight) {
-                            transcriptPlaceables.forEach { it.placeRelative(0, 0) }
-                            overlayPlaceables.forEach { it.placeRelative(0, 0) }
-                            dockPlaceables.forEach { placeable ->
-                                placeable.placeRelative(0, constraints.maxHeight - placeable.height)
-                            }
-                            floatingOverlayPlaceables.forEach { placeable ->
-                                placeable.placeRelative(
-                                    0,
-                                    (constraints.maxHeight - measuredDockHeightPx - placeable.height).coerceAtLeast(0)
-                                )
-                            }
                         }
                     }
                 }
@@ -8710,15 +8741,18 @@ private fun TranscriptEntryRowWrapper(
                                     var downConsumedByChild = false
                                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                                     val downPos = down.position
-                                    val downWinPos = coordsHolder.row?.takeIf { it.isAttached }?.localToWindow(downPos)
                                     val downScrollAnchor = latestListScrollAnchor()
                                     val startedWhileScrolling = latestIsListScrolling()
+                                    val canTrackLongPress = latestCanLongPress && !startedWhileScrolling
+                                    val downWinPos = if (canTrackLongPress) {
+                                        coordsHolder.row?.takeIf { it.isAttached }?.localToWindow(downPos)
+                                    } else null
                                     var lastLocalPos = downPos
                                     val downTime = down.uptimeMillis
                                     latestOnPointerActiveChange(true)
                                     var longPressFired = false
-                                    var movedOrCancelled = startedWhileScrolling
-                                    val holdJob = scope.launch {
+                                    var movedOrCancelled = !canTrackLongPress
+                                    val holdJob: Job? = if (canTrackLongPress) scope.launch {
                                         if (latestCanLongPress && !startedWhileScrolling) {
                                             delay(MESSAGE_PRESS_HIGHLIGHT_DELAY_MS)
                                             val swipeActiveBeforePress = swipeController != null &&
@@ -8812,7 +8846,7 @@ private fun TranscriptEntryRowWrapper(
                                                 }
                                             }
                                         }
-                                    }
+                                    } else null
                                     try {
                                         while (true) {
                                             val event = awaitPointerEvent(PointerEventPass.Final)
@@ -8834,7 +8868,7 @@ private fun TranscriptEntryRowWrapper(
                                             }
                                             if (event.changes.count { it.pressed } > 1) {
                                                 movedOrCancelled = true
-                                                holdJob.cancel()
+                                                holdJob?.cancel()
                                                 pressed = false
                                                 latestOnPointerActiveChange(false)
                                                 break
@@ -8863,31 +8897,44 @@ private fun TranscriptEntryRowWrapper(
                                                 break
                                             }
                                             lastLocalPos = ch.position
+                                            if (movedOrCancelled) {
+                                                continue
+                                            }
                                             val dx = ch.position.x - downPos.x
                                             val dy = ch.position.y - downPos.y
-                                            val curWinPos = coordsHolder.row?.takeIf { it.isAttached }?.localToWindow(ch.position)
-                                            val winDist = if (downWinPos != null && curWinPos != null) (curWinPos - downWinPos).getDistance() else 0f
+                                            val localDist = hypot(dx, dy)
                                             val swipeActive = swipeController != null && swipeController.activeMode != TranscriptSwipeMode.NONE
-                                            if (ChatTranscriptLayoutRules.shouldCancelLongPress(
-                                                    localDisplacementPx = hypot(dx, dy),
+                                            val fastCancel = localDist > moveSlopPx ||
+                                                latestIsListScrolling() ||
+                                                latestListScrollAnchor() != downScrollAnchor ||
+                                                ch.isConsumed ||
+                                                (tableDragLock?.value == true) ||
+                                                (suppressBubbleLongPress?.value == true) ||
+                                                swipeActive
+                                            val winDist = if (fastCancel) 0f else {
+                                                val curWinPos = coordsHolder.row?.takeIf { it.isAttached }?.localToWindow(ch.position)
+                                                if (downWinPos != null && curWinPos != null) (curWinPos - downWinPos).getDistance() else 0f
+                                            }
+                                            if (fastCancel || ChatTranscriptLayoutRules.shouldCancelLongPress(
+                                                    localDisplacementPx = localDist,
                                                     windowDisplacementPx = winDist,
                                                     moveSlopPx = moveSlopPx,
-                                                    isListScrolling = latestIsListScrolling(),
+                                                    isListScrolling = false,
                                                     anchorBefore = downScrollAnchor,
-                                                    anchorNow = latestListScrollAnchor(),
-                                                    isPointerConsumed = ch.isConsumed || (tableDragLock?.value == true) || (suppressBubbleLongPress?.value == true),
-                                                    isSwipeActive = swipeActive
+                                                    anchorNow = downScrollAnchor,
+                                                    isPointerConsumed = false,
+                                                    isSwipeActive = false
                                                 )
                                             ) {
                                                 movedOrCancelled = true
-                                                holdJob.cancel()
+                                                holdJob?.cancel()
                                                 pressed = false
                                                 latestOnPointerActiveChange(false)
                                                 break
                                             }
                                         }
                                     } finally {
-                                        holdJob.cancel()
+                                        holdJob?.cancel()
                                         pressed = false
                                         if (longPressFired && liftBridge?.isTracking == true) {
                                             liftBridge.finishTracking(null)

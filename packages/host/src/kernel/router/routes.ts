@@ -20,6 +20,24 @@ export function resolveVoiceCallRoute(db: HostDatabase, agentId: string): {
   return { mode: 'bot-default', route: null, hasDedicatedRoute: false };
 }
 
+export function resolveReviewRoute(db: HostDatabase, agentId: string): {
+  mode: 'bot-review' | 'global-review' | 'bot-default';
+  route: ScenarioRoute | null;
+  hasDedicatedRoute: boolean;
+} {
+  const { config } = db.getModelConfigRow();
+  const validProfileIds = new Set(config.profiles.map((p) => p.id));
+  const botReview = config.botReviewRoutes?.[agentId];
+  if (botReview?.profileId && validProfileIds.has(botReview.profileId)) {
+    return { mode: 'bot-review', route: botReview, hasDedicatedRoute: true };
+  }
+  const globalReview = config.scenarioRoutes?.review;
+  if (globalReview?.profileId && validProfileIds.has(globalReview.profileId)) {
+    return { mode: 'global-review', route: globalReview, hasDedicatedRoute: true };
+  }
+  return { mode: 'bot-default', route: null, hasDedicatedRoute: false };
+}
+
 export function snapshotRoute(
   db: HostDatabase,
   agentId: string,
@@ -31,6 +49,8 @@ export function snapshotRoute(
   let scRoute: ScenarioRoute | undefined;
   if (scenario === 'voiceCall') {
     scRoute = resolveVoice(agentId).route ?? undefined;
+  } else if (scenario === 'review') {
+    scRoute = resolveReviewRoute(db, agentId).route ?? undefined;
   } else if (scenario) {
     const candidateSc = config.scenarioRoutes?.[scenario];
     if (candidateSc?.profileId && validProfileIds.has(candidateSc.profileId)) {

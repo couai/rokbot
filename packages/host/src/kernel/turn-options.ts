@@ -23,6 +23,10 @@ export interface TurnOptions {
   /** Set on continuation turns after a routine approval card already expired, preventing re-prompt loops. */
   approvalExpiredFallback?: boolean;
   pendingWorkKey?: string;
+  /** Transcript seq of this turn's `turn-started` row; fences startup history from concurrent admissions. */
+  turnStartSeq?: number;
+  /** Transcript seq of the triggering user/attachment entry; fences queued turns from seeing later queued turns. */
+  targetUserSeq?: number;
   resumeAttempts?: number;
   /** In a group: the members this turn is for, instead of those its prompt mentions. */
   groupSpeakerIds?: string[];

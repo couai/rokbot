@@ -29,7 +29,15 @@ export async function runBotLoop(
   const { signal } = turn;
   turn.assertLive();
   const convId = conversation.id;
-  const rawTail = deps.db.getTranscriptTail(convId, undefined, 20).entries;
+  const userFenceSeq =
+    typeof turnOpts?.targetUserSeq === 'number' && turnOpts.targetUserSeq > 0
+      ? turnOpts.targetUserSeq
+      : turnOpts?.turnStartSeq;
+  const rawTailAll = deps.db.getTranscriptTail(convId, undefined, 20).entries;
+  const rawTail =
+    typeof userFenceSeq === 'number' && userFenceSeq > 0
+      ? rawTailAll.filter((e) => typeof e.seq !== 'number' || e.seq <= userFenceSeq)
+      : rawTailAll;
   const syncedAttachments = await deps.syncTurnAttachmentsToBox(convId, rawTail);
   turn.assertLive();
   const scenario = turnOpts?.role === 'automation' ? ('automation' as const) : undefined;
@@ -78,6 +86,7 @@ export async function runBotLoop(
     isOnboarding: turnOpts?.isOnboarding,
     proactiveTurn,
     externalMemorySection,
+    ...(typeof userFenceSeq === 'number' && userFenceSeq > 0 ? { maxUserSeq: userFenceSeq } : {}),
   });
   const lastMsg = messages[messages.length - 1];
   if (turnOpts?.contextNotice && turnOpts.hiddenPrompt?.trim() && lastMsg?.role === 'user') {

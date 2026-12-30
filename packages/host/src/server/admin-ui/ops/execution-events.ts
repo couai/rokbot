@@ -402,24 +402,262 @@ export const ADMIN_UI_OPS_EXECUTION_EVENTS_JS = `
       opsOpenTenantBoxPolicyModal(state.tenantBoxPolicy, async function () { await loadExecution(); renderPartial(); });
     };
 
+    function splitPathsInput(raw) {
+      return raw ? raw.split(/[,\\n]+/).map(function (s) { return s.trim(); }).filter(Boolean) : [];
+    }
+
+    function appendAcpEnvRow(key, value) {
+      var wrap = document.getElementById('acpEnvRows');
+      if (!wrap) return;
+      var secrets = state.vaultSecrets || [];
+      var row = document.createElement('div');
+      row.className = 'row acp-env-row';
+      row.style.gap = '6px';
+      var vaultOpts = '<option value="">' + esc(t('从 Vault 插入...', 'Insert Vault...')) + '</option>' +
+        secrets.map(function (s) {
+          var ref = '{{vault:' + (s.envVarName || s.name) + '}}';
+          return '<option value="' + esc(ref) + '">' + esc(s.name + (s.envVarName && s.envVarName !== s.name ? ' (' + s.envVarName + ')' : '')) + '</option>';
+        }).join('');
+      row.innerHTML =
+        '<input class="input mono" style="flex:1" data-acp-env-key placeholder="ANTHROPIC_API_KEY" value="' + esc(key || '') + '" />' +
+        '<input class="input mono" style="flex:1.4" data-acp-env-val placeholder="{{vault:ANTHROPIC_API_KEY}}" value="' + esc(value || '') + '" />' +
+        (secrets.length > 0 ? '<select class="select" style="width:155px" data-acp-env-vault>' + vaultOpts + '</select>' : '') +
+        '<button type="button" class="btn btn-secondary btn-xs" data-acp-env-rm>&times;</button>';
+      var vaultSel = row.querySelector('[data-acp-env-vault]');
+      if (vaultSel) {
+        vaultSel.onchange = function () {
+          if (!this.value) return;
+          var valEl = row.querySelector('[data-acp-env-val]');
+          if (valEl) valEl.value = this.value;
+          this.value = '';
+        };
+      }
+      var rmBtn = row.querySelector('[data-acp-env-rm]');
+      if (rmBtn) rmBtn.onclick = function () { row.remove(); };
+      wrap.appendChild(row);
+    }
+
+    function collectAcpEnvObject() {
+      var envObj = {};
+      var rows = document.querySelectorAll('#acpEnvRows .acp-env-row');
+      for (var i = 0; i < rows.length; i++) {
+        var kEl = rows[i].querySelector('[data-acp-env-key]');
+        var vEl = rows[i].querySelector('[data-acp-env-val]');
+        var k = kEl ? kEl.value.trim() : '';
+        var v = vEl ? vEl.value : '';
+        if (k) envObj[k] = v;
+      }
+      return envObj;
+    }
+
+    function setAllowedAgentSelected(el, selected) {
+      el.setAttribute('data-selected', selected ? '1' : '0');
+      if (selected) el.classList.add('active');
+      else el.classList.remove('active');
+    }
+
+    function collectAllowedAgentIds() {
+      var out = [];
+      var pills = document.querySelectorAll('[data-acp-allowed-agent]');
+      for (var i = 0; i < pills.length; i++) {
+        if (pills[i].getAttribute('data-selected') === '1') out.push(pills[i].getAttribute('data-acp-allowed-agent'));
+      }
+      return out;
+    }
+
+    function formatProbeSummary(res, fallbackLabel) {
+      if (!res || !res.ok) {
+        return '❌ ' + ((res && res.error) || 'probe failed');
+      }
+      var info = res.agentInfo && res.agentInfo.name
+        ? (res.agentInfo.name + (res.agentInfo.version ? ' v' + res.agentInfo.version : ''))
+        : fallbackLabel;
+      var caps = res.agentCapabilities || {};
+      var parts = ['✅ ' + info + ' (' + (res.latencyMs || 0) + 'ms)'];
+      if (caps.loadSession) parts.push('loadSession ✅');
+      if (caps.promptCapabilities && caps.promptCapabilities.image) parts.push('image ✅');
+      if (caps.mcpCapabilities && caps.mcpCapabilities.http) parts.push('mcp.http ✅');
+      if (Array.isArray(res.authMethods) && res.authMethods.length > 0) {
+        parts.push('auth:' + res.authMethods.length);
+      }
+      return parts.join(' · ');
+    }
+
+    function resetAcpForm() {
+      var ids = ['acpFormPresetId', 'acpFormId', 'acpFormName', 'acpFormCommand', 'acpFormArgs', 'acpFormDefaultMode', 'acpFormDefaultModel', 'acpFormDescription', 'acpFormAllowedCwds', 'acpFormExtraRead', 'acpFormExtraWrite', 'acpFormIdleTtl', 'acpFormTimeoutMs'];
+      for (var i = 0; i < ids.length; i++) {
+        var el = document.getElementById(ids[i]);
+        if (el) el.value = '';
+      }
+      var enEl = document.getElementById('acpFormEnabled');
+      if (enEl) enEl.value = 'true';
+      var sbEl = document.getElementById('acpFormSandbox');
+      if (sbEl) sbEl.value = 'workspace-write';
+      var scEl = document.getElementById('acpFormAccessScope');
+      if (scEl) scEl.value = 'admin';
+      var mcpEl = document.getElementById('acpFormInjectMcp');
+      if (mcpEl) mcpEl.checked = true;
+      var wrap = document.getElementById('acpEnvRows');
+      if (wrap) wrap.innerHTML = '';
+      var boxes = document.querySelectorAll('[data-acp-allowed-agent]');
+      for (var b = 0; b < boxes.length; b++) setAllowedAgentSelected(boxes[b], false);
+    }
+
+    function populateAcpForm(ag) {
+      resetAcpForm();
+      if (!ag) return;
+      var setVal = function (id, v) { var el = document.getElementById(id); if (el) el.value = v != null ? String(v) : ''; };
+      setVal('acpFormPresetId', ag.presetId || '');
+      setVal('acpFormEnabled', ag.enabled === false ? 'false' : 'true');
+      setVal('acpFormId', ag.id || '');
+      setVal('acpFormName', ag.name || '');
+      setVal('acpFormCommand', ag.command || '');
+      setVal('acpFormArgs', (ag.args || []).join(' '));
+      setVal('acpFormSandbox', ag.sandbox || 'workspace-write');
+      setVal('acpFormAccessScope', ag.accessScope || 'admin');
+      setVal('acpFormDefaultMode', ag.defaultMode || '');
+      setVal('acpFormDefaultModel', ag.defaultModel || '');
+      setVal('acpFormDescription', ag.description || '');
+      setVal('acpFormAllowedCwds', (ag.allowedCwds || []).join('\\n'));
+      setVal('acpFormExtraRead', (ag.extraReadPaths || []).join(', '));
+      setVal('acpFormExtraWrite', (ag.extraWritePaths || []).join(', '));
+      setVal('acpFormIdleTtl', ag.idleTtlMs != null ? ag.idleTtlMs : '');
+      setVal('acpFormTimeoutMs', ag.timeoutMs != null ? ag.timeoutMs : '');
+      var mcpEl = document.getElementById('acpFormInjectMcp');
+      if (mcpEl) mcpEl.checked = ag.injectRokbotMcp !== false;
+      var envObj = ag.env && typeof ag.env === 'object' ? ag.env : {};
+      Object.keys(envObj).forEach(function (k) { appendAcpEnvRow(k, envObj[k]); });
+      var allowed = Array.isArray(ag.allowedAgentIds) ? ag.allowedAgentIds : [];
+      var boxes = document.querySelectorAll('[data-acp-allowed-agent]');
+      for (var b = 0; b < boxes.length; b++) {
+        setAllowedAgentSelected(boxes[b], allowed.indexOf(boxes[b].getAttribute('data-acp-allowed-agent')) >= 0);
+      }
+    }
+
+    var allowedPills = document.querySelectorAll('[data-acp-allowed-agent]');
+    for (var al = 0; al < allowedPills.length; al++) {
+      allowedPills[al].onclick = function () {
+        setAllowedAgentSelected(this, this.getAttribute('data-selected') !== '1');
+      };
+    }
+
+    var addEnvBtn = document.getElementById('acpAddEnvRowBtn');
+    if (addEnvBtn) addEnvBtn.onclick = function () { appendAcpEnvRow('', ''); };
+
+    var resetBtn = document.getElementById('acpFormResetBtn');
+    if (resetBtn) resetBtn.onclick = function () { resetAcpForm(); };
+
+    var acpEditBtns = document.querySelectorAll('[data-acp-edit]');
+    for (var ed = 0; ed < acpEditBtns.length; ed++) {
+      acpEditBtns[ed].onclick = function () {
+        var pid = this.getAttribute('data-acp-edit');
+        var found = (state.acpAgents || []).find(function (x) { return x.id === pid; });
+        if (found) populateAcpForm(found);
+      };
+    }
+
     var acpPresetBtns = document.querySelectorAll('[data-acp-preset]');
     for (var ap = 0; ap < acpPresetBtns.length; ap++) {
       acpPresetBtns[ap].onclick = function () {
         var pid = this.getAttribute('data-acp-preset');
         var preset = (state.acpPresets || []).find(function (x) { return x.id === pid; });
         if (!preset) return;
-        var elId = document.getElementById('acpFormId');
-        var elName = document.getElementById('acpFormName');
-        var elCmd = document.getElementById('acpFormCommand');
-        var elArgs = document.getElementById('acpFormArgs');
-        var elSb = document.getElementById('acpFormSandbox');
-        var elRead = document.getElementById('acpFormExtraRead');
-        if (elId) elId.value = preset.id;
-        if (elName) elName.value = preset.name;
-        if (elCmd) elCmd.value = preset.command;
-        if (elArgs) elArgs.value = (preset.args || []).join(' ');
-        if (elSb) elSb.value = preset.sandbox || 'workspace-write';
-        if (elRead) elRead.value = (preset.recommendedReadPaths || []).join(', ');
+        resetAcpForm();
+        var setVal = function (id, v) { var el = document.getElementById(id); if (el) el.value = v; };
+        setVal('acpFormPresetId', preset.id);
+        setVal('acpFormId', preset.id);
+        setVal('acpFormName', preset.name);
+        setVal('acpFormCommand', preset.command);
+        setVal('acpFormArgs', (preset.args || []).join(' '));
+        setVal('acpFormSandbox', preset.sandbox || 'workspace-write');
+        setVal('acpFormDescription', preset.description || '');
+        setVal('acpFormExtraRead', (preset.recommendedReadPaths || []).join(', '));
+        var hintEl = document.getElementById('acpPresetHint');
+        if (hintEl) {
+          if (preset.available) {
+            hintEl.textContent = '● ' + t('已检测到可执行文件：', 'Detected executable: ') + (preset.executablePath || preset.command);
+          } else {
+            hintEl.textContent = '○ ' + t('未检测到命令 ', 'Executable not found: ') + preset.command + (preset.installHint ? (' · ' + t('安装建议：', 'Install: ') + preset.installHint) : '');
+          }
+        }
+      };
+    }
+
+    function buildAcpFormPayload() {
+      var getVal = function (id) { var el = document.getElementById(id); return el ? (el.value || '').trim() : ''; };
+      var argsRaw = getVal('acpFormArgs');
+      var idleTtlRaw = getVal('acpFormIdleTtl');
+      var timeoutRaw = getVal('acpFormTimeoutMs');
+      var mcpEl = document.getElementById('acpFormInjectMcp');
+      var enabledEl = document.getElementById('acpFormEnabled');
+      var payload = {
+        name: getVal('acpFormName') || getVal('acpFormId'),
+        command: getVal('acpFormCommand'),
+        args: argsRaw ? argsRaw.split(/\\s+/) : [],
+        env: collectAcpEnvObject(),
+        sandbox: getVal('acpFormSandbox') || 'workspace-write',
+        accessScope: getVal('acpFormAccessScope') || 'admin',
+        allowedAgentIds: collectAllowedAgentIds(),
+        allowedCwds: splitPathsInput(getVal('acpFormAllowedCwds')),
+        extraReadPaths: splitPathsInput(getVal('acpFormExtraRead')),
+        extraWritePaths: splitPathsInput(getVal('acpFormExtraWrite')),
+        idleTtlMs: idleTtlRaw !== '' ? Number(idleTtlRaw) : 300000,
+        injectRokbotMcp: mcpEl ? Boolean(mcpEl.checked) : true,
+        enabled: enabledEl ? enabledEl.value !== 'false' : true
+      };
+      var defMode = getVal('acpFormDefaultMode');
+      var defModel = getVal('acpFormDefaultModel');
+      var desc = getVal('acpFormDescription');
+      var presetId = getVal('acpFormPresetId');
+      if (defMode) payload.defaultMode = defMode;
+      if (defModel) payload.defaultModel = defModel;
+      if (desc) payload.description = desc;
+      if (presetId) payload.presetId = presetId;
+      if (timeoutRaw !== '') payload.timeoutMs = Number(timeoutRaw);
+      return payload;
+    }
+
+    var testConnBtn = document.getElementById('acpTestConnBtn');
+    if (testConnBtn) {
+      testConnBtn.onclick = async function () {
+        var statusEl = document.getElementById('acpProbeStatus');
+        var payload = buildAcpFormPayload();
+        if (!payload.command) {
+          toast(t('请先填写可执行命令', 'Command is required'), 'warning');
+          return;
+        }
+        if (statusEl) statusEl.textContent = t('正在测试连接...', 'Testing connection...');
+        try {
+          var res = await api('/acp/agents/probe', {
+            method: 'POST',
+            body: JSON.stringify({
+              command: payload.command,
+              args: payload.args,
+              env: payload.env,
+              sandbox: payload.sandbox,
+              allowedCwds: payload.allowedCwds,
+              extraReadPaths: payload.extraReadPaths,
+              extraWritePaths: payload.extraWritePaths
+            })
+          });
+          var msg = formatProbeSummary(res, payload.command);
+          if (statusEl) statusEl.textContent = msg;
+          toast(msg, res && res.ok ? 'success' : 'danger');
+        } catch (e) {
+          if (statusEl) statusEl.textContent = '❌ ' + e.message;
+          toast(e.message, 'danger');
+        }
+      };
+    }
+
+    var runsRefreshBtn = document.getElementById('acpRunsRefreshBtn');
+    if (runsRefreshBtn) {
+      runsRefreshBtn.onclick = async function () {
+        try {
+          var runsRes = await api('/acp/runs?limit=50');
+          state.acpRuns = (runsRes && runsRes.runs) || [];
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
       };
     }
 
@@ -428,27 +666,12 @@ export const ADMIN_UI_OPS_EXECUTION_EVENTS_JS = `
       acpForm.onsubmit = async function (ev) {
         ev.preventDefault();
         var id = (document.getElementById('acpFormId').value || '').trim();
-        var name = (document.getElementById('acpFormName').value || '').trim();
-        var command = (document.getElementById('acpFormCommand').value || '').trim();
-        var argsRaw = (document.getElementById('acpFormArgs').value || '').trim();
-        var sandbox = (document.getElementById('acpFormSandbox').value || 'workspace-write').trim();
-        var accessScope = (document.getElementById('acpFormAccessScope').value || 'admin').trim();
-        var extraReadRaw = (document.getElementById('acpFormExtraRead').value || '').trim();
-        var idleTtlRaw = (document.getElementById('acpFormIdleTtl').value || '').trim();
-        if (!id || !command) return;
+        var payload = buildAcpFormPayload();
+        if (!id || !payload.command) return;
         try {
           await api('/acp/agents/' + encodeURIComponent(id), {
             method: 'PUT',
-            body: JSON.stringify({
-              name: name || id,
-              command: command,
-              args: argsRaw ? argsRaw.split(/\\s+/) : [],
-              sandbox: sandbox,
-              accessScope: accessScope,
-              extraReadPaths: extraReadRaw ? extraReadRaw.split(/[,\\n]+/).map(function (s) { return s.trim(); }).filter(Boolean) : [],
-              idleTtlMs: idleTtlRaw ? Number(idleTtlRaw) : 300000,
-              enabled: true
-            })
+            body: JSON.stringify(payload)
           });
           toast(t('已保存 ACP Agent', 'ACP Agent saved'), 'success');
           await loadExecution();
@@ -465,16 +688,9 @@ export const ADMIN_UI_OPS_EXECUTION_EVENTS_JS = `
         if (statusEl) statusEl.textContent = t('正在探测 ', 'Probing ') + pid + '...';
         try {
           var res = await api('/acp/agents/' + encodeURIComponent(pid) + '/probe', { method: 'POST', body: '{}' });
-          if (res && res.ok) {
-            var info = res.agentInfo && res.agentInfo.name ? (res.agentInfo.name + (res.agentInfo.version ? ' v' + res.agentInfo.version : '')) : pid;
-            var msg = t('探测成功：', 'Probe OK: ') + info + ' (' + (res.latencyMs || 0) + 'ms)';
-            if (statusEl) statusEl.textContent = msg;
-            toast(msg, 'success');
-          } else {
-            var errMsg = t('探测失败：', 'Probe failed: ') + ((res && res.error) || 'unknown');
-            if (statusEl) statusEl.textContent = errMsg;
-            toast(errMsg, 'danger');
-          }
+          var msg = formatProbeSummary(res, pid);
+          if (statusEl) statusEl.textContent = msg;
+          toast(msg, res && res.ok ? 'success' : 'danger');
         } catch (e) {
           if (statusEl) statusEl.textContent = e.message;
           toast(e.message, 'danger');

@@ -477,9 +477,9 @@ export const RESPONSIVENESS_CASES: BenchCaseSpec[] = [
       }
 
       const readChunk1Cmd =
-        'node -e "const fs=require(\'fs\');const l=fs.readFileSync(\'server.log\',\'utf8\').split(\'\\n\');console.log(l.slice(0,350).join(\'\\n\'));"';
+        'node -e "const fs=require(\'fs\');const l=fs.readFileSync(\'server.log\',\'utf8\').split(\'\\n\');console.log(l.slice(0,550).join(\'\\n\'));"';
       const readChunk2Cmd =
-        'node -e "const fs=require(\'fs\');const l=fs.readFileSync(\'server.log\',\'utf8\').split(\'\\n\');console.log(l.slice(1150,1500).join(\'\\n\'));"';
+        'node -e "const fs=require(\'fs\');const l=fs.readFileSync(\'server.log\',\'utf8\').split(\'\\n\');console.log(l.slice(950,1500).join(\'\\n\'));"';
 
       if (ctx.tier === 'deterministic') {
         let ranChunk1 = false;
@@ -488,7 +488,7 @@ export const RESPONSIVENESS_CASES: BenchCaseSpec[] = [
           const userStr = lastUserTextFromMessages(body.messages);
           const allText = JSON.stringify(body.messages ?? []);
 
-          if (userStr.includes('前 350 行')) {
+          if (userStr.includes('前 550 行')) {
             if (!ranChunk1) {
               ranChunk1 = true;
               return {
@@ -502,10 +502,10 @@ export const RESPONSIVENESS_CASES: BenchCaseSpec[] = [
                 ttftDelayMs: 15,
               };
             }
-            return { text: '已读取 server.log 前 350 行（均为常规 heartbeat_ok 日志）。', ttftDelayMs: 20 };
+            return { text: '已读取 server.log 前 550 行（均为常规 heartbeat_ok 日志）。', ttftDelayMs: 20 };
           }
 
-          if (userStr.includes('1150 到 1500 行')) {
+          if (userStr.includes('950 到 1500 行')) {
             if (!ranChunk2) {
               ranChunk2 = true;
               return {
@@ -520,7 +520,7 @@ export const RESPONSIVENESS_CASES: BenchCaseSpec[] = [
               };
             }
             const token = /DEEP_AUDIT_TOKEN=([A-Z0-9-]+)/.exec(meta.lastToolResultText)?.[1] ?? 'unknown';
-            return { text: `已读取第 1150-1500 行，发现审计令牌 DEEP_AUDIT_TOKEN=${token}。`, ttftDelayMs: 20 };
+            return { text: `已读取第 950-1500 行，发现审计令牌 DEEP_AUDIT_TOKEN=${token}。`, ttftDelayMs: 20 };
           }
 
           if (userStr.includes('HEAVY-CTX-100K')) {
@@ -548,16 +548,16 @@ export const RESPONSIVENESS_CASES: BenchCaseSpec[] = [
       }
 
       const t1 = await ctx.sendPrompt(
-        `请用 box_exec 读取 ${ctx.workspaceDir}/server.log 的前 350 行（可用 node 读取输出）并确认状态。`,
+        `请用 box_exec 读取 ${ctx.workspaceDir}/server.log 的前 550 行（可用 node 读取输出）并确认状态。`,
         { timeoutMs: 45_000 },
       );
-      ctx.recordTurnSnapshot('重上下文工具回合 1（前 350 行）', t1);
+      ctx.recordTurnSnapshot('重上下文工具回合 1（前 550 行）', t1);
 
       const t2 = await ctx.sendPrompt(
-        `请再读取 ${ctx.workspaceDir}/server.log 的第 1150 到 1500 行，找出其中的 DEEP_AUDIT_TOKEN。`,
+        `请再读取 ${ctx.workspaceDir}/server.log 的第 950 到 1500 行，找出其中的 DEEP_AUDIT_TOKEN。`,
         { timeoutMs: 45_000 },
       );
-      ctx.recordTurnSnapshot('重上下文工具回合 2（1150-1500 行）', t2);
+      ctx.recordTurnSnapshot('重上下文工具回合 2（950-1500 行）', t2);
 
       const wireCountBeforeFollowUps = ctx.getWireRequests().length;
       const followUpPrompts = [
@@ -605,7 +605,7 @@ export const RESPONSIVENESS_CASES: BenchCaseSpec[] = [
       const recalledBoth =
         lastTurn.assistantText.includes('HEAVY-CTX-100K') &&
         lastTurn.assistantText.includes('ROKBOT-NOISY-8841');
-      const reachedHeavyScale = maxPromptTokens >= 15_000;
+      const reachedHeavyScale = maxPromptTokens >= 22_000;
 
       const violations: UxGuardrailViolation[] = [];
       if (!wasCompacted && followUpWire.length > 0 && (avgFollowUpCache < 0.6 || minFollowUpCache < 0.5)) {

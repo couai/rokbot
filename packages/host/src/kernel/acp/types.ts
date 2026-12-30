@@ -46,6 +46,7 @@ export interface AcpAgentPreset {
   args: string[];
   sandbox: AcpSandboxMode;
   recommendedReadPaths?: string[];
+  installHint?: string;
   docsUrl?: string;
 }
 
@@ -58,6 +59,7 @@ export const BUILTIN_ACP_PRESETS: readonly AcpAgentPreset[] = [
     args: [],
     sandbox: 'workspace-write',
     recommendedReadPaths: ['~/.claude'],
+    installHint: 'npm i -g @zed-industries/claude-agent-acp',
   },
   {
     id: 'codex',
@@ -67,6 +69,7 @@ export const BUILTIN_ACP_PRESETS: readonly AcpAgentPreset[] = [
     args: [],
     sandbox: 'workspace-write',
     recommendedReadPaths: ['~/.codex'],
+    installHint: 'npm i -g @zed-industries/codex-acp',
   },
   {
     id: 'gemini-cli',
@@ -76,6 +79,7 @@ export const BUILTIN_ACP_PRESETS: readonly AcpAgentPreset[] = [
     args: ['--experimental-acp'],
     sandbox: 'workspace-write',
     recommendedReadPaths: ['~/.gemini'],
+    installHint: 'npm i -g @google/gemini-cli',
   },
   {
     id: 'opencode',
@@ -85,6 +89,7 @@ export const BUILTIN_ACP_PRESETS: readonly AcpAgentPreset[] = [
     args: ['acp'],
     sandbox: 'workspace-write',
     recommendedReadPaths: ['~/.config/opencode'],
+    installHint: 'brew install opencode (or curl -fsSL https://opencode.ai/install | bash)',
   },
   {
     id: 'agy',
@@ -94,6 +99,7 @@ export const BUILTIN_ACP_PRESETS: readonly AcpAgentPreset[] = [
     args: ['acp'],
     sandbox: 'workspace-write',
     recommendedReadPaths: ['~/.gemini/antigravity'],
+    installHint: 'Install Antigravity CLI and ensure `agy` is in PATH',
   },
 ];
 

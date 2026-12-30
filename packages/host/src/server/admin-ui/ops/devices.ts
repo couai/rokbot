@@ -170,6 +170,12 @@ export const ADMIN_UI_OPS_DEVICES_JS = `
       '</div>' +
       '</div>' +
       '</div>' +
+      '<form class="card" id="harmonyPushForm">' +
+      '<label class="field-label" for="harmonyPushFile">Huawei Push Kit · AGC JSON</label>' +
+      '<div class="row"><input type="file" accept=".json,application/json" id="harmonyPushFile" />' +
+      '<button class="btn btn-secondary btn-xs" type="submit">' + t('保存', 'Save') + '</button>' +
+      '<button class="btn btn-secondary btn-xs" type="button" id="harmonyPushClear">' + t('移除配置', 'Remove configuration') + '</button>' +
+      '<span id="harmonyPushStatus" aria-live="polite"></span></div></form>' +
 
       (function () {
         var tc = state.tailcatNet;
@@ -323,6 +329,34 @@ export const ADMIN_UI_OPS_DEVICES_JS = `
   }
 
   function bindDevicesEvents() {
+    var pushForm = document.getElementById('harmonyPushForm');
+    var pushStatus = document.getElementById('harmonyPushStatus');
+    if (pushForm && pushStatus) {
+      var showPushStatus = function (data) {
+        pushStatus.textContent = data.configured ? t('已配置', 'Configured') : t('未配置', 'Unconfigured');
+      };
+      api('/harmony/push').then(showPushStatus).catch(function (e) { pushStatus.textContent = e.message; });
+      var savePush = async function (account) {
+        var buttons = pushForm.querySelectorAll('button');
+        buttons.forEach(function (btn) { btn.disabled = true; });
+        try {
+          showPushStatus(await api('/harmony/push', { method: 'PUT', body: JSON.stringify({ serviceAccount: account }) }));
+          pushForm.reset();
+        } catch (e) { pushStatus.textContent = e.message; }
+        finally { buttons.forEach(function (btn) { btn.disabled = false; }); }
+      };
+      pushForm.onsubmit = async function (e) {
+        e.preventDefault();
+        var file = document.getElementById('harmonyPushFile').files[0];
+        if (!file || file.size > 32768) {
+          pushStatus.textContent = t('请选择 AGC 服务账号 JSON', 'Select an AGC service account JSON file');
+          return;
+        }
+        try { await savePush(JSON.parse(await file.text())); }
+        catch (err) { pushStatus.textContent = t('无法读取 AGC JSON', 'Unable to read AGC JSON'); }
+      };
+      document.getElementById('harmonyPushClear').onclick = function () { void savePush(null); };
+    }
     var cpHost = document.getElementById('copyHostUrlBtn');
     if (cpHost) cpHost.onclick = function () {
       var inp = document.getElementById('clientHostUrlInput');

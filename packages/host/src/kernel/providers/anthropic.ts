@@ -9,7 +9,12 @@
  */
 
 import { isOpenRouterBaseUrl } from '../model-catalog.js';
-import { canonicalizeJson, isCompactionSummarySystemContent, sortToolsDeterministically } from './canonical-json.js';
+import {
+  canonicalizeJson,
+  isCompactionSummarySystemContent,
+  isLoopbackBaseUrl,
+  sortToolsDeterministically,
+} from './canonical-json.js';
 import { isReplayRejectedError } from './model-errors.js';
 import { claudeTraits, explicitEffort, normalizeModelId, supportedClaudeEffort } from './model-policy.js';
 import {
@@ -855,6 +860,50 @@ export function createAnthropicProvider(
         }
         if (betas.length > 0) {
           headers['anthropic-beta'] = betas.join(',');
+        }
+        if (process.env.ROKBOT_BENCH_WIRE_META === '1' && isLoopbackBaseUrl(cfg.baseUrl)) {
+          const explicitRole =
+            typeof req.metadata?.benchRole === 'string' && /^[a-z0-9_-]{1,32}$/i.test(req.metadata.benchRole)
+              ? req.metadata.benchRole
+              : '';
+          const isVoiceCall =
+            req.metadata?.scenario === 'voiceCall' ||
+            req.metadata?.voiceCall === true ||
+            Boolean(req.metadata?.voiceCallId);
+          const rawAgentId = typeof req.metadata?.agentId === 'string' ? req.metadata.agentId.trim() : '';
+          const rawBotId = typeof req.metadata?.botId === 'string' ? req.metadata.botId.trim() : '';
+          const rawGroupId =
+            (typeof req.metadata?.conversationId === 'string' && req.metadata.conversationId.trim()) ||
+            (typeof req.metadata?.groupId === 'string' && req.metadata.groupId.trim()) ||
+            (typeof req.metadata?.conversationAgentId === 'string' && req.metadata.conversationAgentId.trim()) ||
+            '';
+          const benchRole =
+            explicitRole ||
+            (isVoiceCall
+              ? 'voiceCall'
+              : req.metadata?.sidecar === true
+                ? 'sidecar'
+                : (typeof req.metadata?.subagentId === 'string' && req.metadata.subagentId.trim()) ||
+                    (typeof req.metadata?.subagentType === 'string' && req.metadata.subagentType.trim())
+                  ? 'subagent'
+                  : rawAgentId
+                    ? 'main'
+                    : '');
+          if (benchRole) {
+            headers['x-rokbot-bench-role'] = benchRole;
+          }
+          const speakerId = rawBotId || rawAgentId;
+          const benchAgent =
+            rawGroupId && rawGroupId !== rawAgentId
+              ? `group:${rawGroupId}:${speakerId}`
+              : req.metadata?.isGroup === true && rawAgentId
+                ? rawBotId && rawBotId !== rawAgentId
+                  ? `group:${rawAgentId}:${rawBotId}`
+                  : `group:${rawAgentId}`
+                : rawAgentId;
+          if (benchAgent && /^[A-Za-z0-9._:-]{1,128}$/.test(benchAgent)) {
+            headers['x-rokbot-bench-agent'] = benchAgent;
+          }
         }
         return headers;
       };

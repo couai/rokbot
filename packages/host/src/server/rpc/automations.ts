@@ -1,4 +1,5 @@
 import { AUTOMATION_UNATTENDED_POLICIES, isValidCron, type AutomationScheduler, type AutomationUnattendedPolicy } from '../../kernel/scheduler.js';
+import { normalizeExtraAllowedTools } from '../../kernel/tools/role-policy.js';
 import { badRequest, forbidden, notFound, optBool, optStr, str, type Args } from '../../util/http.js';
 import type { RpcCall } from './context.js';
 
@@ -16,6 +17,23 @@ function parseRpcUnattendedPolicy(
     throw forbidden('admin permission required for unattendedPolicy=allow-all');
   }
   return raw as AutomationUnattendedPolicy;
+}
+
+function parseRpcExtraAllowedTools(
+  auto: Args,
+  scope: string,
+  role: 'admin' | 'member',
+): string[] | undefined {
+  const raw = auto.extraAllowedTools;
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw badRequest(`${scope}.extraAllowedTools: must be an array of tool names`);
+  }
+  const normalized = normalizeExtraAllowedTools(raw);
+  if (normalized.length > 0 && role !== 'admin') {
+    throw forbidden('admin permission required for extraAllowedTools');
+  }
+  return normalized;
 }
 
 type AutomationCall = RpcCall<{ scheduler: AutomationScheduler }>;
@@ -60,6 +78,7 @@ export function createAgentAutomation({ deps, method, args, auth }: AutomationCa
   const prompt = str(auto, 'prompt', scope, { min: 1 });
   const enabled = optBool(auto, 'enabled', scope);
   const unattendedPolicy = parseRpcUnattendedPolicy(auto, scope, auth.user.role);
+  const extraAllowedTools = parseRpcExtraAllowedTools(auto, scope, auth.user.role);
   return deps.scheduler.createAutomation(id, {
     name,
     triggerType,
@@ -75,6 +94,7 @@ export function createAgentAutomation({ deps, method, args, auth }: AutomationCa
       : {}),
     deliveryTarget: optStr(auto, 'deliveryTarget', scope),
     unattendedPolicy,
+    extraAllowedTools,
     prompt,
     enabled,
   });
@@ -108,6 +128,7 @@ export function updateAgentAutomation({ deps, method, args, auth }: AutomationCa
     throw badRequest(`${method}: invalid cron expression`);
   }
   const unattendedPolicy = parseRpcUnattendedPolicy(auto, scope, auth.user.role);
+  const extraAllowedTools = parseRpcExtraAllowedTools(auto, scope, auth.user.role);
   const updated = deps.scheduler.updateAutomation(id, automationId, {
     name: optStr(auto, 'name', scope),
     triggerType,
@@ -123,6 +144,7 @@ export function updateAgentAutomation({ deps, method, args, auth }: AutomationCa
       : {}),
     deliveryTarget: optStr(auto, 'deliveryTarget', scope),
     unattendedPolicy,
+    extraAllowedTools,
     prompt: optStr(auto, 'prompt', scope),
     enabled: optBool(auto, 'enabled', scope),
   });

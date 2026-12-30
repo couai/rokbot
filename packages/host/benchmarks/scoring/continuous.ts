@@ -402,24 +402,27 @@ export function scoreSilentGapAntiAnxiety(
  */
 export function blendContinuousCaseScore(parts: {
   correctness: number;
-  latency: number;
+  latency: number | null;
   cache: number | null;
   efficiency: number;
   hygiene: number;
   dimension: UxBenchmarkDimension;
-  hostOverhead?: number;
+  hostOverhead?: number | null;
   p0Count?: number;
   p1Count?: number;
 }): { score: number; subScores: CaseSubScores } {
-  const rawLatency = clamp(parts.latency, 0, 100);
-  const effectiveLatency =
-    typeof parts.hostOverhead === 'number' && Number.isFinite(parts.hostOverhead)
-      ? 0.55 * rawLatency + 0.45 * clamp(parts.hostOverhead, 0, 100)
-      : rawLatency;
+  let effectiveLatency: number | null = null;
+  if (parts.latency !== null) {
+    const rawLatency = clamp(parts.latency, 0, 100);
+    effectiveLatency =
+      typeof parts.hostOverhead === 'number' && Number.isFinite(parts.hostOverhead)
+        ? 0.55 * rawLatency + 0.45 * clamp(parts.hostOverhead, 0, 100)
+        : rawLatency;
+  }
 
   const subScores: CaseSubScores = {
     correctness: round2(clamp(parts.correctness, 0, 100)),
-    latency: round2(clamp(effectiveLatency, 0, 100)),
+    latency: effectiveLatency === null ? null : round2(clamp(effectiveLatency, 0, 100)),
     cache: parts.cache === null ? null : round2(clamp(parts.cache, 0, 100)),
     efficiency: round2(clamp(parts.efficiency, 0, 100)),
     hygiene: round2(clamp(parts.hygiene, 0, 100)),
@@ -427,10 +430,11 @@ export function blendContinuousCaseScore(parts: {
 
   const w =
     DIMENSION_SUBSCORE_WEIGHTS[parts.dimension] ?? DIMENSION_SUBSCORE_WEIGHTS.task_completion;
+  const includeLatency = subScores.latency !== null;
   const includeCache = subScores.cache !== null;
   const totalWeight =
     w.correctness +
-    w.latency +
+    (includeLatency ? w.latency : 0) +
     (includeCache ? w.cache : 0) +
     w.efficiency +
     w.hygiene;
@@ -438,16 +442,17 @@ export function blendContinuousCaseScore(parts: {
   const weighted =
     totalWeight > 0
       ? (w.correctness * subScores.correctness +
-          w.latency * subScores.latency +
+          (includeLatency ? w.latency * subScores.latency! : 0) +
           (includeCache ? w.cache * subScores.cache! : 0) +
           w.efficiency * subScores.efficiency +
           w.hygiene * subScores.hygiene) /
         totalWeight
       : 0;
 
-  const opsAxes = includeCache
-    ? [subScores.latency, subScores.efficiency, subScores.cache!]
-    : [subScores.latency, subScores.efficiency];
+  const opsAxes: number[] = [];
+  if (includeLatency) opsAxes.push(subScores.latency!);
+  opsAxes.push(subScores.efficiency);
+  if (includeCache) opsAxes.push(subScores.cache!);
   const opsMean = opsAxes.reduce((s, v) => s + v, 0) / opsAxes.length;
   const minAll = Math.min(subScores.correctness, subScores.hygiene, ...opsAxes);
 

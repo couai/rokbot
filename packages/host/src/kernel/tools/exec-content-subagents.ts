@@ -58,6 +58,10 @@ export async function execContentSubagentsTool(
       outerBudgetMs !== undefined
         ? Math.min(rawTimeoutMs ?? 60_000, outerBudgetMs)
         : rawTimeoutMs;
+    const purpose =
+      typeof args.purpose === 'string' && args.purpose.trim()
+        ? args.purpose.trim()
+        : undefined;
     const dispatchParams = {
       fromAgentId: agentId,
       userId,
@@ -70,6 +74,8 @@ export async function execContentSubagentsTool(
       ...(internal ? { internal: true } : {}),
       ...(typeof args.awaitResult === 'boolean' || internal ? { awaitResult } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(purpose ? { purpose } : {}),
+      ...(opts?.activeModel ? { callerModel: opts.activeModel } : {}),
       ...(opts?.signal ? { signal: opts.signal } : {}),
     };
     const res =
@@ -482,7 +488,7 @@ export async function execContentSubagentsTool(
       row = runner.db.db
         .prepare(
           `SELECT id, name, description, content FROM skills
-           WHERE (agent_id = ? OR (agent_id IS NULL AND published = 1))
+           WHERE ((agent_id = ? AND status = 'active') OR (agent_id IS NULL AND published = 1 AND status = 'active'))
              AND (id = ? OR LOWER(name) = LOWER(?))
            ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END,
                     CASE WHEN agent_id = ? THEN 0 ELSE 1 END
@@ -494,7 +500,7 @@ export async function execContentSubagentsTool(
       row = runner.db.db
         .prepare(
           `SELECT id, name, description, content FROM skills
-           WHERE (agent_id = ? OR (agent_id IS NULL AND published = 1))
+           WHERE ((agent_id = ? AND status = 'active') OR (agent_id IS NULL AND published = 1 AND status = 'active'))
              AND (LOWER(name) = LOWER(?) OR id = ?)
            ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END,
                     CASE WHEN agent_id = ? THEN 0 ELSE 1 END

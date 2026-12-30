@@ -162,6 +162,7 @@ export const GROUP_CHAT_RULES_SECTION = [
   '9. Defer approval-sensitive actions to user confirmation if policy requires, tagging the requesting bot role clearly.',
   '10. Keep a multi-step task moving until it is done, then report to the user without an `@Name` and stop. Handoffs per user message are limited, so do not pass turns back and forth without progress.',
   '11. Your turns in this room have the same tools as your 1:1 chat. Do the work from here and never ask the user to continue it in your 1:1 chat; only approval cards, logins, and verification codes are handled there.',
+  '12. **Pre-tool kickoff**: When calling tools to answer in this room, lead with one ultra-brief phrase (<=5 words, WITHOUT `@Name` pings) in the same message before the first tool call, unless exact/JSON-only output is required or staying silent (`(no reply needed)`).',
 ].join('\n');
 
 export const GROUP_CHAT_RULES_SECTION_ZH = [
@@ -175,4 +176,5 @@ export const GROUP_CHAT_RULES_SECTION_ZH = [
   '7. 共享工作区事实用 `group_broadcast_note` 或 `UpdateMemory` 审慎维护。',
   '8. 多步任务推进结束后直接向用户汇总（不带 `@Name`）并停止；不要无进展地互相踢皮球。',
   '9. 群聊具备与 1:1 相同的工具权限，直接在此完成工作（仅审批卡、登录、验证码走 1:1）。',
+  '10. **调工具前极简开场**：在群内调用工具回答前，先在同一条消息写一句极简开场（8字以内，勿带 `@Name`），除非要求纯 JSON/精确格式或保持静默（`(no reply needed)`）。',
 ].join('\n');

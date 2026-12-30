@@ -172,6 +172,18 @@ export const ADMIN_UI_OPS_UPDATES_JS = `
 
       '<div class="section-head"><span class="section-title">' + t('平台版本清单', 'Platform Versions') + '</span></div>' +
       '<div class="card-flush" style="margin-bottom:16px">' + rowsHtml + '</div>' +
+      '<form class="card" id="harmonyReleaseForm">' +
+      '<h2>HarmonyOS NEXT</h2><div class="grid-3">' +
+      '<label>' + t('安装包', 'Package') + '<input class="input" type="file" name="file" accept=".hap,.app" required /></label>' +
+      '<label>Version name<input class="input" name="versionName" maxlength="64" required /></label>' +
+      '<label>Version code<input class="input" type="number" min="1" name="versionCode" required /></label>' +
+      '<label>Bundle name<input class="input" name="bundleName" value="dev.rokbot.local" required /></label>' +
+      '<label>' + t('发布通道', 'Release track') + '<select class="select" name="track"><option>stable</option><option>nightly</option><option>dogfood</option></select></label>' +
+      '<label>AppGallery URL<input class="input" name="appGalleryUrl" /></label>' +
+      '<label>' + t('企业安装链接', 'Enterprise install URL') + '<input class="input" name="enterpriseInstallUrl" /></label>' +
+      '<label>' + t('发布说明', 'Release notes') + '<textarea class="textarea" name="releaseNotes" maxlength="2048"></textarea></label></div>' +
+      '<div class="row"><button type="submit" class="btn btn-secondary btn-sm">' + t('上传并发布', 'Upload and publish') +
+      '</button><span id="harmonyReleaseStatus" aria-live="polite"></span></div></form>' +
 
       '<div class="card">' +
       '<div class="row" style="justify-content:space-between;align-items:center">' +
@@ -193,6 +205,32 @@ export const ADMIN_UI_OPS_UPDATES_JS = `
   }
 
   function bindUpdatesEvents() {
+    var harmonyForm = document.getElementById('harmonyReleaseForm');
+    if (harmonyForm) {
+      var harmonyStatus = document.getElementById('harmonyReleaseStatus');
+      var harmonySubmit = harmonyForm.querySelector('button');
+      api('/harmony/releases').then(function (result) {
+        harmonyStatus.textContent = Object.keys(result.releases).map(function (track) {
+          return track + ': ' + result.releases[track].versionName;
+        }).join(' · ');
+      }).catch(function (e) { harmonyStatus.textContent = e.message; });
+      harmonyForm.onsubmit = async function (e) {
+        e.preventDefault();
+        var data = new FormData(harmonyForm);
+        var file = data.get('file');
+        if (!(file instanceof File) || !file.size) return;
+        data.delete('file');
+        var params = new URLSearchParams(data);
+        params.set('filename', file.name);
+        harmonySubmit.disabled = true;
+        try {
+          var result = await api('/harmony/releases?' + params, { method: 'POST', body: file,
+            headers: { 'Content-Type': 'application/octet-stream' } });
+          harmonyStatus.textContent = params.get('track') + ': ' + result.release.versionName;
+        } catch (err) { harmonyStatus.textContent = err.message; }
+        finally { harmonySubmit.disabled = false; }
+      };
+    }
     var hostModalBtn = document.getElementById('updPageHostModalBtn');
     if (hostModalBtn) hostModalBtn.onclick = function () { void openSystemUpdateModal(false); };
     var boxModalBtn = document.getElementById('updPageBoxModalBtn');

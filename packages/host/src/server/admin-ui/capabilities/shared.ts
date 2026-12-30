@@ -318,6 +318,20 @@ export const ADMIN_UI_CAP_SHARED_JS = `
     return '';
   }
 
+  function contextModeOf(profile) {
+    return profile && profile.contextMode === 'manual' ? 'manual' : 'auto';
+  }
+
+  function contextModeHintHtml(profile) {
+    var mode = contextModeOf(profile);
+    var isManual = mode === 'manual';
+    return '<div style="font-size:11px;color:var(--text-muted)">' +
+      esc(t('当前模式：', 'Mode: ')) +
+      '<strong style="color:' + (isManual ? 'var(--warning)' : 'var(--text-secondary)') + '">' + mode + '</strong>' +
+      esc(isManual ? t('（手动，按填写的阈值压缩）', ' (manual, compacts at the threshold you set)') : t('（自动，按模型窗口的 75% 自动算阈值并随目录更新）', ' (auto, threshold derived from 75% of the model window, follows catalog updates)')) +
+      '</div>';
+  }
+
   function fmtPriceTooltip(pricing) {
     if (!pricing || typeof pricing !== 'object') return '';
     var sym = pricing.currency === 'CNY' ? '¥' : '$';

@@ -1,21 +1,27 @@
-import type { ScenarioKey } from '@rokbot/protocol';
+import type { ScenarioKey, TolerantTranscriptEntry } from '@rokbot/protocol';
 import { sleepAbortable } from '../util/fetch-retry.js';
 import { uuid } from '../util/ids.js';
 import { hasVisibleText } from '../util/silent-reply.js';
 import type { ChatHistory } from './chat-history.js';
 import { autoCompactionThreshold } from './compaction.js';
-import { turnReminder, type SentPrefixState } from './context-planner.js';
+import { isContextReminder, turnReminder, type SentPrefixState } from './context-planner.js';
 import {
   checkForAgentMessageLooping, createLoopReminderMessage, createMaxStepsFallbackNotice,
-  decideMidTurnSteerIntent, decideSemanticLoopProgress, ExplorationBudgetTracker,
-  isCancelOrRedirectToolMessage, isStatusCheckMessage, RepeatToolReminderTracker, resolveMaxSteps,
-  summarizeTaskIntent, ToolTimeoutSuspension, TurnStateHandle, TurnVerificationTracker,
+  decideMidTurnSteerIntent, decideSemanticLoopProgress, estimateChatMessagesSize,
+  ExplorationBudgetTracker, isCancelOrRedirectToolMessage, isStatusCheckMessage,
+  RepeatToolReminderTracker, resolveMaxSteps, summarizeTaskIntent, ToolTimeoutSuspension,
+  TurnStateHandle, TurnVerificationTracker,
   type SummarizableEntry, type TurnSteerHandle,
 } from './engine/index.js';
-import type { ChatMessage, Usage } from './providers/types.js';
+import type { ChatMessage, ToolCall, Usage } from './providers/types.js';
 import type { TurnRouteSnapshot } from './router.js';
 import type { TurnAttachments } from './turn-attachments.js';
-import { TurnDelivery, HIDDEN_REPLY_DEDUPE_WINDOW_MS, isDuplicateOfRecentBotReply } from './turn-delivery.js';
+import {
+  buildStepZeroKickoffReinforcement, detectRecentSilentToolContagion,
+  HIDDEN_REPLY_DEDUPE_WINDOW_MS, isDuplicateOfRecentBotReply, isExactConstrainedReplyPrompt,
+  TurnDelivery,
+} from './turn-delivery.js';
+import { createInFlightKickoffGuard } from './turn-kickoff.js';
 import type { TurnGeneration, TurnLifecycle } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
 import { createTurnRetries, type TurnRetryDeps } from './turn-retry.js';
@@ -137,8 +143,16 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       .join('\n\n');
     const [pendingWorkKey, ...merged] = leftover.flatMap((s) => s.pendingWorkKey ? [s.pendingWorkKey] : []);
     for (const key of merged) deps.pendingWorkLedger.endTurn(key);
+    let maxLeftoverSeq = 0;
+    for (const s of leftover) {
+      if (!s.entryId) continue;
+      const entrySeq = deps.db.getTranscriptEntry(convId, s.entryId)?.seq;
+      if (typeof entrySeq === 'number' && entrySeq > maxLeftoverSeq) maxLeftoverSeq = entrySeq;
+    }
     void deps.executeTurn(convId, userId, leftover.map((s) => s.text).join('\n\n'), undefined, {
-      pendingWorkKey, hiddenPrompt: hidden || undefined,
+      pendingWorkKey,
+      ...(maxLeftoverSeq > 0 ? { targetUserSeq: maxLeftoverSeq } : {}),
+      hiddenPrompt: hidden || undefined,
     });
   };
   if (steerHandle) turn.setSteeringSeal(sealSteering);
@@ -147,9 +161,61 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
     turnState, delivery, verificationTracker, isHiddenTurn: dedupeHiddenReplies, isSilenceAllowedTurn,
     isDuplicateHiddenReply,
   });
+  const kickoffGuard = createInFlightKickoffGuard(deps, {
+    conversation,
+    speaker,
+    userId,
+    requestId,
+    author,
+    isGroup,
+    isHiddenTurn: Boolean(isHiddenTurn),
+    turnOpts,
+    turnSignal: signal,
+    delivery,
+    getUserPrompt: () => progressPrompt,
+  });
+  if (
+    !isHiddenTurn &&
+    !turnOpts?.isOnboarding &&
+    turnOpts?.role !== 'automation' &&
+    !deps.isDemoLlmMode() &&
+    !isExactConstrainedReplyPrompt(progressPrompt)
+  ) {
+    const estimatedTokens = sentState?.rebuiltTokens ?? estimateChatMessagesSize(messages).tokens;
+    const contagion = detectRecentSilentToolContagion(messages, { estimatedTokens });
+    if (contagion.shouldReinforce) {
+      let lastUserIdx = -1;
+      for (let mi = messages.length - 1; mi >= 0; mi--) {
+        const msg = messages[mi]!;
+        if (msg.role === 'user' && !isContextReminder(msg)) {
+          lastUserIdx = mi;
+          break;
+        }
+      }
+      if (lastUserIdx > 0) {
+        let insertIdx = lastUserIdx;
+        while (insertIdx > 0) {
+          const prev = messages[insertIdx - 1]!;
+          const prevTxt = typeof prev.content === 'string' ? prev.content : '';
+          if (
+            prev.role === 'user' &&
+            prevTxt.startsWith('<system-reminder>\nThe following runtime context has been updated')
+          ) {
+            insertIdx -= 1;
+          } else {
+            break;
+          }
+        }
+        messages.splice(insertIdx, 0, buildStepZeroKickoffReinforcement(progressPrompt));
+      }
+    }
+  }
   let loopBrokeEarly = false;
   let lastStepExecutedToolCalls = false;
+  let lastBatchToolCalls: ToolCall[] = [];
   let lastStepWasCuaVisual = false;
+  let steeredByUser = false;
+  let pendingSteerOnlyRetry = false;
 
   try {
     for (turnState.stepIndex = 0; turnState.stepIndex < turnState.maxSteps; turnState.stepIndex++) {
@@ -161,63 +227,105 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       retries.beginStep();
       if (steerHandle) {
         deps.turnSteer.setStepIndex(convId, steerHandle, turnState.stepIndex + 1);
-        const steers = deps.turnSteer.pending(convId, steerHandle);
-        if (steers.length > 0) {
-          const activeTurnSummary = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
-          const needsSteerIntent =
-            Boolean(activeTurnSummary) &&
-            steers.some((s) => !(isCancelOrRedirectToolMessage(s.text) || isStatusCheckMessage(s.text)));
-          const steerGate = needsSteerIntent && !deps.isDemoLlmMode()
-            ? await deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null)
-            : null;
-          turn.assertLive();
+        if (deps.turnSteer.hasPending(convId)) {
+          const activeTurnSummary =
+            [...messages]
+              .reverse()
+              .find(
+                (m) =>
+                  m.role === 'user' &&
+                  !isContextReminder(m) &&
+                  typeof m.content === 'string' &&
+                  m.content.trim().length > 0,
+              )?.content ?? '';
+          let steerGateResolved = false;
+          let steerGate: Awaited<ReturnType<typeof deps.router.resolveDecisionProvider>> | null = null;
           let steeredAny = false;
-          for (const s of steers) {
-            const steerPrompt = deps.appendReplyToPrompt(convId, s.text, s.replyTo);
-            const urgentSteer = isCancelOrRedirectToolMessage(s.text) || isStatusCheckMessage(s.text);
-            if (!urgentSteer && steerGate && steerGate.provider.kind !== 'openai-moderation' && activeTurnSummary) {
-              const intent = await decideMidTurnSteerIntent(steerGate.provider, {
-                activeTurnSummary,
-                incomingMessage: steerPrompt,
-                signal,
-              });
-              deps.router.recordDecisionLog({
-                agentId: convId,
-                scenario: 'steerIntent',
-                providerId: steerGate.providerId,
-                model: steerGate.model,
-                ok: intent.decision !== null,
-                label: intent.decision,
-                ...(intent.latencyMs !== undefined ? { latencyMs: intent.latencyMs } : {}),
-              });
+          while (true) {
+            const steers = deps.turnSteer.pending(convId, steerHandle);
+            if (steers.length === 0) break;
+            const needsSteerIntent =
+              Boolean(activeTurnSummary) &&
+              steers.some((s) => !(isCancelOrRedirectToolMessage(s.text) || isStatusCheckMessage(s.text)));
+            if (needsSteerIntent && !steerGateResolved && !deps.isDemoLlmMode()) {
+              steerGateResolved = true;
+              steerGate = await deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
               turn.assertLive();
-              if (intent.decision === 'QUEUE_NEXT_TURN') {
-                if (!deps.turnSteer.consume(convId, steerHandle, s)) continue;
-                const queuedWorkKey = s.pendingWorkKey ?? deps.pendingWorkLedger.beginTurn(
-                  convId,
-                  `queued-${uuid().slice(0, 12)}`,
-                  s.text,
-                  Date.now(),
-                  { userId, role: 'parent', resumeAttempts: 0 },
-                );
-                void deps.executeTurn(convId, userId, s.text, undefined, { pendingWorkKey: queuedWorkKey });
-                continue;
-              }
             }
-            if (!deps.turnSteer.consume(convId, steerHandle, s)) continue;
-            messages.push({ role: 'user', content: steerPrompt });
-            progressPrompt = s.text;
-            // The active turn now owns this input and its transcript context.
-            if (s.pendingWorkKey) deps.pendingWorkLedger.endTurn(s.pendingWorkKey);
-            steeredAny = true;
+            for (const s of steers) {
+              const steerPrompt = deps.appendReplyToPrompt(convId, s.text, s.replyTo);
+              const urgentSteer = isCancelOrRedirectToolMessage(s.text) || isStatusCheckMessage(s.text);
+              if (!urgentSteer && steerGate && steerGate.provider.kind !== 'openai-moderation' && activeTurnSummary) {
+                const intent = await decideMidTurnSteerIntent(steerGate.provider, {
+                  activeTurnSummary,
+                  incomingMessage: steerPrompt,
+                  signal,
+                });
+                deps.router.recordDecisionLog({
+                  agentId: convId,
+                  scenario: 'steerIntent',
+                  providerId: steerGate.providerId,
+                  model: steerGate.model,
+                  ok: intent.decision !== null,
+                  label: intent.decision,
+                  ...(intent.latencyMs !== undefined ? { latencyMs: intent.latencyMs } : {}),
+                });
+                turn.assertLive();
+                if (intent.decision === 'QUEUE_NEXT_TURN') {
+                  if (!deps.turnSteer.consume(convId, steerHandle, s)) continue;
+                  const queuedWorkKey = s.pendingWorkKey ?? deps.pendingWorkLedger.beginTurn(
+                    convId,
+                    `queued-${uuid().slice(0, 12)}`,
+                    s.text,
+                    Date.now(),
+                    { userId, role: 'parent', resumeAttempts: 0 },
+                  );
+                  const targetSeq = s.entryId ? deps.db.getTranscriptEntry(convId, s.entryId)?.seq : undefined;
+                  void deps.executeTurn(convId, userId, s.text, undefined, {
+                    pendingWorkKey: queuedWorkKey,
+                    ...(typeof targetSeq === 'number' && targetSeq > 0 ? { targetUserSeq: targetSeq } : {}),
+                  });
+                  continue;
+                }
+              }
+              if (!deps.turnSteer.consume(convId, steerHandle, s)) continue;
+              messages.push({ role: 'user', content: steerPrompt });
+              progressPrompt = s.text;
+              if (s.entryId) {
+                turn.recordSteeredEntryId(s.entryId);
+                const tsEntry = deps.db.getTranscriptEntry(convId, `ts-${turn.id}`);
+                if (tsEntry && tsEntry.kind === 'turn-started') {
+                  deps.db.updateTranscriptEntry(
+                    convId,
+                    { ...tsEntry, steeredEntryIds: [...turn.steeredEntryIds] } as TolerantTranscriptEntry,
+                    { skipSearchIndex: true, knownSeq: tsEntry.seq, knownTimestampMs: tsEntry.timestampMs },
+                  );
+                }
+              }
+              // The active turn now owns this input and its transcript context.
+              if (s.pendingWorkKey) deps.pendingWorkLedger.endTurn(s.pendingWorkKey);
+              steeredAny = true;
+            }
           }
+          const wasSteerOnlyWait = pendingSteerOnlyRetry || delivery.shouldEndTurn;
+          pendingSteerOnlyRetry = false;
           if (steeredAny) {
-            delivery.resetJobReports();
-            retries.onSteer();
+            steeredByUser = true;
+            lastBatchToolCalls = [];
+            delivery.onSteer();
+            kickoffGuard.resetForSteer();
+            retries.onSteer(isGroup);
             explorationTracker.reset();
             repeatTracker.reset();
+          } else if (wasSteerOnlyWait) {
+            loopBrokeEarly = true;
+            break;
           }
         }
+      }
+
+      if (turnState.stepIndex >= 2 && lastBatchToolCalls.length > 0) {
+        kickoffGuard.maybeTriggerForMultiStep(turnState.stepIndex, lastBatchToolCalls);
       }
 
       const stepStartMs = Date.now();
@@ -253,11 +361,37 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       }
       const pendingDraft = retries.takeDraft();
       let lastCandidateInfo = request.initialCandidate;
+      const effectiveHiddenDedupe = steeredByUser ? false : dedupeHiddenReplies;
+      const effectiveSilenceAllowed = steeredByUser ? isGroup : isSilenceAllowedTurn;
       const stream = createStepStream(deps, {
         ...params, stepSignal, stepAbort, stepTools, steerHandle, delivery, streamingRepliesEnabled,
         pendingDraft, dedupeContinuationPrefix: pendingDraft?.text,
-        isOnboarding: turnOpts?.isOnboarding, isHiddenTurn: dedupeHiddenReplies, verifyingReply: retries.verifyingReply,
-        hasRecentVisibleReply, isDuplicateHiddenReply,
+        isOnboarding: turnOpts?.isOnboarding, isHiddenTurn: effectiveHiddenDedupe,
+        isSilenceAllowedTurn: effectiveSilenceAllowed, verifyingReply: retries.verifyingReply,
+        hasRecentVisibleReply: effectiveHiddenDedupe ? hasRecentVisibleReply : undefined,
+        isDuplicateHiddenReply: effectiveHiddenDedupe ? isDuplicateHiddenReply : undefined,
+        onFirstSignal: (!isHiddenTurn || steeredByUser) && !retries.verifyingReply
+          ? (kind, toolName) => {
+              deps.bus.publish(
+                'transcript',
+                {
+                  type: 'appended',
+                  agentId: convId,
+                  entry: {
+                    kind: 'tool-progress',
+                    id: `prog-${requestId}-${turnState.stepIndex}`,
+                    requestId,
+                    phase: kind,
+                    ...(toolName ? { toolName } : {}),
+                    ephemeral: true,
+                    streaming: true,
+                    timestampMs: Date.now(),
+                  },
+                },
+                { ownerUserId: conversation.ownerUserId, agentId: convId },
+              );
+            }
+          : undefined,
       });
       const usage = createStepUsage(deps, {
         convId, userId, requestId, botId: speaker.id, stepIndex: turnState.stepIndex, stepStartMs,
@@ -334,6 +468,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             signal: stepSignal,
             retryBudget: isHiddenTurn ? 'background' : 'interactive',
             onToolCallStart: (name) => stream.onToolCallStart(name),
+            onSpeculativeToolsReset: () => stream.resetSpeculativeTools(),
             onRetryDelay: ({ attempt, delayMs, status }) => {
               if (isHiddenTurn) return;
               const cur = deps.db.getAgentRecord(convId);
@@ -453,6 +588,9 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         if (!stream.loopDetected) {
           if (!signal.aborted && !pivoted) {
             retries.finalizePartialDraftOnFailure(stream);
+            if (!stream.stopReason && !hasVisibleText(stream.reply.draft.text)) {
+              stream.resetSpeculativeTools();
+            }
           }
           if (signal.aborted || hasVisibleText(stream.reply.draft.text) || stream.toolCalls.length) {
             if (!signal.aborted) turnState.recordAbandonedStep(message);
@@ -486,7 +624,11 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       }
       sentState = usage.commit(lastCandidateInfo, stream);
       const action = retries.settle(stream, offeredToolNames, { hasDeferredTools });
-      if (action === 'retry') continue;
+      if (action === 'retry') {
+        pendingSteerOnlyRetry = messages.at(-1)?.role === 'assistant';
+        continue;
+      }
+      pendingSteerOnlyRetry = false;
       if (action === 'stop') {
         loopBrokeEarly = true;
         break;
@@ -498,9 +640,17 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       for (const tc of toolCalls) turnToolNamesUsed.push(tc.name);
       retries.clearMidStreamContinuation();
       messages.push(stream.assistantMessage(lastCandidateInfo));
+      if (lastCandidateInfo?.providerId && lastCandidateInfo?.model) {
+        stepTools.setActiveModel({
+          providerId: lastCandidateInfo.providerId,
+          model: lastCandidateInfo.model,
+          ...(lastCandidateInfo.profileId ? { profileId: lastCandidateInfo.profileId } : {}),
+        });
+      }
 
       const batch = createTurnToolBatch(deps, {
         conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId,
+        role: turnOpts?.role,
         automationRun: turnOpts?.automationRun,
         approvalExpiredFallback: turnOpts?.approvalExpiredFallback,
         turn, stepSignal, turnState, steerHandle, turnTaskIntent, pendingWorkKey: turnOpts?.pendingWorkKey,
@@ -508,6 +658,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         delivery, verificationTracker,
       });
       let batchResult: TurnToolResult;
+      const cancelBatchKickoff = kickoffGuard.armForToolBatch(toolCalls);
       try {
         batchResult = await batch.run();
         batch.assertStepLive();
@@ -517,6 +668,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         if (signal.aborted || !pivoted) throw err;
         continue;
       } finally {
+        cancelBatchKickoff();
         batch.dispose();
       }
 
@@ -631,6 +783,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         }
       }
       lastStepExecutedToolCalls = toolCalls.length > 0;
+      lastBatchToolCalls = toolCalls;
     }
 
     const hitMaxSteps = !loopBrokeEarly && !signal.aborted && lastStepExecutedToolCalls;
@@ -641,6 +794,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       !deps.pendingWorkLedger.shuttingDown &&
       deps.isAgentAlive(convId)
     ) {
+      kickoffGuard.dispose();
       let wrapUpText = '';
       let wrapUpSuppressedSilent = false;
       try {
@@ -675,6 +829,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       }
     }
   } finally {
+    kickoffGuard.dispose();
     const obs = deps.lastObservedContext.get(convId);
     if (obs && obs.inFlight) {
       deps.lastObservedContext.set(convId, { ...obs, inFlight: false });

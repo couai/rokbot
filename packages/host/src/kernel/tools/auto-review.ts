@@ -3,7 +3,7 @@ import { detectHostSecretScanCommand } from '../../box/os-sandbox.js';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { resolveLocalToolPermission } from '../../storage/db.js';
 import { uuid } from '../../util/ids.js';
-import { hasSafetyConfirmationRequest } from '../computer-tools.js';
+import { hasSafetyConfirmationRequest, isReadOnlyComputerDriverArgs } from '../computer-tools.js';
 import { READ_ONLY_CONCURRENT_TOOLS } from '../engine/tool-framework.js';
 import { ALWAYS_ALLOW_TTL_MS, BOX_MUTATING_TOOLS, BOX_READ_ONLY_TOOLS, BOX_POLICY_EXTRA_TOOLS } from './policy.js';
 import { type ApprovalCheck, buildActionSignature, type ToolRunnerAccess } from './types.js';
@@ -13,6 +13,9 @@ export { getToolsForAgent } from './tool-lookup.js';
 export function isReadOnlyTool(runner: ToolRunnerAccess, agentId: string, toolName: string, args?: Record<string, unknown>, opts?: { userId?: string }): boolean {
   if (toolName === 'box_apply_edits') return false;
   if (READ_ONLY_CONCURRENT_TOOLS.has(toolName)) return true;
+  if (toolName === 'computer_driver' && args) {
+    return isReadOnlyComputerDriverArgs(args);
+  }
   if (
     toolName === 'box_gui_action' &&
     !Array.isArray(args?.actions) &&

@@ -1,6 +1,6 @@
 # Round 13 Host verification
 
-The strict comparison uses the archived 87.80 run and the final worktree run on `arch/codex-astra-r13` at `770a834f`. All benchmark cases, assertions, thresholds, and scoring code stayed unchanged. Timings are single-run measurements. The separate wire replays below measure common prefixes on real requests to the scripted provider.
+The strict comparison uses the archived 87.80 run and the final worktree run at `770a834f`. All benchmark cases, assertions, thresholds, and scoring code stayed unchanged. Timings are single-run measurements. The separate wire replays below measure common prefixes on real requests to the scripted provider.
 
 ## Strict results
 

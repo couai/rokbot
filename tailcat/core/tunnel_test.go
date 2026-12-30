@@ -1,7 +1,10 @@
 package core
 
 import (
+	"bytes"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/tailscale/tailcat"
 	"tailscale.com/tailcfg"
@@ -142,5 +145,104 @@ func TestSanitizeTailcatAddressForForward(t *testing.T) {
 	customAddr := customInfo.Addr()
 	if got := sanitizeTailcatAddressForForward(customAddr); got != customAddr {
 		t.Fatalf("expected custom address unchanged")
+	}
+}
+
+func TestMonitorPollIntervalSpeedsUpWhileRelayed(t *testing.T) {
+	if got := monitorPollInterval("ready", "relay", 1); got >= 5*time.Second {
+		t.Fatalf("expected fast relay poll on early cycle, got %v", got)
+	}
+	if got := monitorPollInterval("ready", "direct", 0); got != 10*time.Second {
+		t.Fatalf("expected 10s steady poll on direct path, got %v", got)
+	}
+	if got := monitorPollInterval("ready", "relay", 10); got != 10*time.Second {
+		t.Fatalf("expected 10s backoff poll after initial relay cycles, got %v", got)
+	}
+}
+
+func TestMonitorPollIntervalBoundsUnknownPath(t *testing.T) {
+	if got := monitorPollInterval("ready", "unknown", 0); got != 10*time.Second {
+		t.Fatalf("expected 10s for unknown cycle 0, got %v", got)
+	}
+	if got := monitorPollInterval("ready", "unknown", 1); got != 2*time.Second {
+		t.Fatalf("expected 2s for unknown cycle 1, got %v", got)
+	}
+	if got := monitorPollInterval("ready", "unknown", 3); got != 4*time.Second {
+		t.Fatalf("expected 4s for unknown cycle 3, got %v", got)
+	}
+	if got := monitorPollInterval("ready", "unknown", 5); got != 10*time.Second {
+		t.Fatalf("expected 10s backoff for unknown cycle 5, got %v", got)
+	}
+}
+
+type writerToRecorder struct {
+	data   []byte
+	called bool
+}
+
+func (w *writerToRecorder) Read(p []byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (w *writerToRecorder) WriteTo(dst io.Writer) (int64, error) {
+	w.called = true
+	n, err := dst.Write(w.data)
+	return int64(n), err
+}
+
+type readerFromRecorder struct {
+	buf    bytes.Buffer
+	called bool
+}
+
+func (r *readerFromRecorder) Write(p []byte) (int, error) {
+	return r.buf.Write(p)
+}
+
+func (r *readerFromRecorder) ReadFrom(src io.Reader) (int64, error) {
+	r.called = true
+	return r.buf.ReadFrom(src)
+}
+
+type plainReader struct{ r io.Reader }
+
+func (p plainReader) Read(b []byte) (int, error) { return p.r.Read(b) }
+
+type plainWriter struct{ w io.Writer }
+
+func (p plainWriter) Write(b []byte) (int, error) { return p.w.Write(b) }
+
+func TestCopyBufferedSkipsPoolForWriterToAndReaderFrom(t *testing.T) {
+	payload := []byte("tailcat-buffered-copy-test-payload")
+
+	wt := &writerToRecorder{data: payload}
+	var dst1 bytes.Buffer
+	if n, err := copyBuffered(&dst1, wt); err != nil || n != int64(len(payload)) {
+		t.Fatalf("WriterTo copy failed: n=%d err=%v", n, err)
+	}
+	if !wt.called {
+		t.Fatalf("expected WriterTo.WriteTo to be called directly")
+	}
+	if !bytes.Equal(dst1.Bytes(), payload) {
+		t.Fatalf("WriterTo payload mismatch")
+	}
+
+	rf := &readerFromRecorder{}
+	if n, err := copyBuffered(rf, plainReader{bytes.NewReader(payload)}); err != nil || n != int64(len(payload)) {
+		t.Fatalf("ReaderFrom copy failed: n=%d err=%v", n, err)
+	}
+	if !rf.called {
+		t.Fatalf("expected ReaderFrom.ReadFrom to be called directly")
+	}
+	if !bytes.Equal(rf.buf.Bytes(), payload) {
+		t.Fatalf("ReaderFrom payload mismatch")
+	}
+
+	var dst3 bytes.Buffer
+	if n, err := copyBuffered(plainWriter{&dst3}, plainReader{bytes.NewReader(payload)}); err != nil || n != int64(len(payload)) {
+		t.Fatalf("plain pooled copy failed: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(dst3.Bytes(), payload) {
+		t.Fatalf("plain pooled copy payload mismatch")
 	}
 }

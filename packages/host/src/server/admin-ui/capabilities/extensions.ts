@@ -191,8 +191,9 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
         '</div>' +
         '</div>' +
         '<div class="row" style="gap:8px">' +
+        '<button type="button" class="btn btn-secondary btn-xs" data-plugin-inspect="' + esc(p.id) + '">' + esc(t('查看', 'Details')) + '</button>' +
         switchHtml('', Boolean(p.enabled), 'data-plugin-toggle="' + esc(p.id) + '"') +
-        (p.removable !== false ? '<button type="button" class="btn btn-danger btn-sm" data-plugin-uninstall="' + esc(p.id) + '">' + esc(t('卸载', 'Uninstall')) + '</button>' : '') +
+        (p.removable !== false ? '<button type="button" class="btn btn-danger btn-xs" data-plugin-uninstall="' + esc(p.id) + '">' + esc(t('卸载', 'Uninstall')) + '</button>' : '') +
         '</div>' +
         '</div>'
       );
@@ -265,13 +266,17 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
     }).join('');
 
     var autoRows = automations.map(function (a) {
+      var policy = a.unattendedPolicy || a.unattended_policy || 'ask';
+      var policyCls = policy === 'allow-all' ? ' badge-danger' : (policy === 'allow-read-only' ? ' badge-info' : (policy === 'skip' ? ' badge-warning' : ''));
       return (
         '<tr>' +
         '<td><strong>' + esc(a.name || a.title || a.id) + '</strong><div class="mono" style="font-size:11px;color:var(--text-muted)">' + esc(a.agentId || a.agent_id || '-') + '</div></td>' +
         '<td class="mono" style="font-size:12px">' + esc((a.schedule && typeof a.schedule === 'object' ? (a.schedule.cron || a.schedule.rrule || a.schedule.kind) : a.schedule) || a.cron || a.rrule || '-') + '</td>' +
+        '<td><span class="badge' + policyCls + '">' + esc(policy) + '</span></td>' +
         '<td>' + switchHtml('', Boolean(a.enabled !== false && a.status !== 'paused'), 'data-auto-toggle="' + esc(a.id) + '"') + '</td>' +
         '<td style="font-size:12px">' + esc(a.lastRunAtMs ? fmtTime(a.lastRunAtMs) : '-') + '</td>' +
         '<td class="row" style="gap:6px">' +
+        '<button type="button" class="btn btn-secondary btn-xs" data-auto-edit="' + esc(a.id) + '">' + esc(t('编辑', 'Edit')) + '</button>' +
         '<button type="button" class="btn btn-secondary btn-xs" data-auto-run="' + esc(a.id) + '">' + esc(t('立即运行', 'Run Now')) + '</button>' +
         '<button type="button" class="btn btn-danger btn-xs" data-auto-del="' + esc(a.id) + '">' + esc(t('删除', 'Delete')) + '</button>' +
         '</td>' +
@@ -304,8 +309,8 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
       '<strong style="font-size:14px">' + esc(t('定时任务 (Automations)', 'Automations')) + ' <span class="badge">' + automations.length + '</span></strong>' +
       '<button type="button" class="btn btn-sm" id="addAutomationBtn">+ ' + esc(t('新建定时任务', 'New Automation')) + '</button>' +
       '</div>' +
-      '<div class="table-wrap"><table><thead><tr><th>' + esc(t('任务 / Bot', 'Name / Bot')) + '</th><th>' + esc(t('周期', 'Schedule')) + '</th><th>' + esc(t('启用', 'Enabled')) + '</th><th>' + esc(t('上次执行', 'Last Run')) + '</th><th></th></tr></thead><tbody>' +
-      (autoRows || '<tr><td colspan="5" style="color:var(--text-muted);text-align:center;padding:20px">' + esc(t('暂无定时任务', 'No automations configured yet')) + '</td></tr>') +
+      '<div class="table-wrap"><table><thead><tr><th>' + esc(t('任务 / Bot', 'Name / Bot')) + '</th><th>' + esc(t('周期', 'Schedule')) + '</th><th>' + esc(t('无人值守策略', 'Unattended Policy')) + '</th><th>' + esc(t('启用', 'Enabled')) + '</th><th>' + esc(t('上次执行', 'Last Run')) + '</th><th></th></tr></thead><tbody>' +
+      (autoRows || '<tr><td colspan="6" style="color:var(--text-muted);text-align:center;padding:20px">' + esc(t('暂无定时任务', 'No automations configured yet')) + '</td></tr>') +
       '</tbody></table></div>' +
       '</div>'
     );
@@ -645,39 +650,86 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
       };
     }
 
-    var addAutoBtn = document.getElementById('addAutomationBtn');
-    if (addAutoBtn) addAutoBtn.onclick = function () {
-      var bots = state.bots || [];
-      var botOpts = bots.map(function (b) { return '<option value="' + esc(b.id) + '">' + esc(b.name || b.id) + '</option>'; }).join('');
+    function openAutomationModal(existing) {
+      var isEdit = Boolean(existing);
+      var bots = (state.bots && state.bots.length > 0 ? state.bots : state.agents) || [];
+      var curAgent = existing ? (existing.agentId || existing.agent_id || '') : '';
+      var botOpts = bots.map(function (b) {
+        return '<option value="' + esc(b.id) + '"' + (b.id === curAgent ? ' selected' : '') + '>' + esc(b.name || b.id) + '</option>';
+      }).join('');
+      var isAdmin = Boolean(state.user && state.user.role === 'admin');
+      var curPolicy = (existing && (existing.unattendedPolicy || existing.unattended_policy)) || 'ask';
+      var policyDescriptions = {
+        'ask': t('遇到需审批操作时发送审批卡等待人工确认（无人响应时自动超时跳过）', 'Prompts with an approval card for gated actions (expires safely if unattended)'),
+        'allow-read-only': t('自动放行只读工具与安全只读命令，写入或高风险操作仍需审批', 'Auto-allows verified read-only tools/commands; mutating actions still require approval'),
+        'skip': t('遇到需要审批的操作时直接跳过且不阻塞任务执行', 'Skips any approval-gated action immediately without blocking the routine'),
+        'allow-all': t('自动放行全部审批（仅管理员可配置，仍受全局拦截规则约束）', 'Auto-allows all approval-gated actions (admin-only; global block rules still apply)')
+      };
+      var policyOpts =
+        '<option value="ask"' + (curPolicy === 'ask' ? ' selected' : '') + '>' + esc(t('ask — 弹出审批卡', 'ask — Prompt for approval')) + '</option>' +
+        '<option value="allow-read-only"' + (curPolicy === 'allow-read-only' ? ' selected' : '') + '>' + esc(t('allow-read-only — 仅放行只读', 'allow-read-only — Auto-allow read-only')) + '</option>' +
+        '<option value="skip"' + (curPolicy === 'skip' ? ' selected' : '') + '>' + esc(t('skip — 自动跳过', 'skip — Skip gated actions')) + '</option>' +
+        (isAdmin || curPolicy === 'allow-all' ? '<option value="allow-all"' + (curPolicy === 'allow-all' ? ' selected' : '') + '>' + esc(t('allow-all — 全部放行（仅管理员）', 'allow-all — Allow all (admin only)')) + '</option>' : '');
+      var curCron = existing ? ((existing.schedule && typeof existing.schedule === 'object' ? existing.schedule.cron : '') || existing.cron || '0 9 * * *') : '0 9 * * *';
       var body =
         '<form id="newAutoForm">' +
-        '<div class="field-group"><label class="field-label">' + esc(t('任务名称', 'Name')) + '</label><input class="input" id="auName" required /></div>' +
-        (bots.length > 0 ? '<div class="field-group"><label class="field-label">Bot</label><select class="select" id="auAgent">' + botOpts + '</select></div>' : '<div class="field-group"><label class="field-label">Bot ID</label><input class="input mono" id="auAgent" placeholder="default" required /></div>') +
-        '<div class="field-group"><label class="field-label">' + esc(t('Cron 表达式', 'Cron Schedule')) + '</label><input class="input mono" id="auCron" value="0 9 * * *" required /></div>' +
-        '<div class="field-group"><label class="field-label">' + esc(t('执行指令 / Prompt', 'Prompt')) + '</label><textarea class="textarea" id="auPrompt" required></textarea></div>' +
-        '<div class="row" style="justify-content:flex-end;margin-top:12px"><button type="submit" class="btn">' + esc(t('创建定时任务', 'Create Automation')) + '</button></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('任务名称', 'Name')) + '</label><input class="input" id="auName" value="' + esc(existing ? (existing.name || existing.title || '') : '') + '" required /></div>' +
+        (!isEdit ? (bots.length > 0 ? '<div class="field-group"><label class="field-label">Bot</label><select class="select" id="auAgent">' + botOpts + '</select></div>' : '<div class="field-group"><label class="field-label">Bot ID</label><input class="input mono" id="auAgent" placeholder="default" required /></div>') : '') +
+        '<div class="field-group"><label class="field-label">' + esc(t('Cron 表达式', 'Cron Schedule')) + '</label><input class="input mono" id="auCron" value="' + esc(curCron) + '" required /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('无人值守审批策略', 'Unattended Approval Policy')) + '</label><select class="select" id="auUnattendedPolicy">' + policyOpts + '</select><div id="auPolicyHint" style="font-size:11.5px;color:var(--text-muted);margin-top:4px">' + esc(policyDescriptions[curPolicy] || '') + '</div></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('执行指令 / Prompt', 'Prompt')) + '</label><textarea class="textarea" id="auPrompt" required>' + esc(existing ? (existing.prompt || '') : '') + '</textarea></div>' +
+        '<div class="row" style="justify-content:flex-end;margin-top:12px"><button type="submit" class="btn">' + esc(isEdit ? t('保存修改', 'Save Changes') : t('创建定时任务', 'Create Automation')) + '</button></div>' +
         '</form>';
-      openModal(t('新建定时任务', 'New Automation'), body, function (close) {
+      openModal(isEdit ? t('编辑定时任务', 'Edit Automation') : t('新建定时任务', 'New Automation'), body, function (close) {
+        var polEl = document.getElementById('auUnattendedPolicy');
+        var hintEl = document.getElementById('auPolicyHint');
+        if (polEl && hintEl) {
+          polEl.onchange = function () {
+            hintEl.textContent = policyDescriptions[polEl.value] || '';
+          };
+        }
         document.getElementById('newAutoForm').onsubmit = async function (e) {
           e.preventDefault();
+          var payload = {
+            name: document.getElementById('auName').value.trim(),
+            cron: document.getElementById('auCron').value.trim(),
+            unattendedPolicy: polEl ? polEl.value : 'ask',
+            prompt: document.getElementById('auPrompt').value
+          };
           try {
-            await api('/automations', {
-              method: 'POST',
-              body: JSON.stringify({
-                name: document.getElementById('auName').value.trim(),
-                agentId: document.getElementById('auAgent').value.trim(),
-                cron: document.getElementById('auCron').value.trim(),
-                prompt: document.getElementById('auPrompt').value
-              })
-            });
+            if (isEdit) {
+              await api('/automations/' + encodeURIComponent(existing.id), {
+                method: 'PATCH',
+                body: JSON.stringify(payload)
+              });
+              toast(t('定时任务已更新', 'Automation updated'), 'success');
+            } else {
+              payload.agentId = document.getElementById('auAgent').value.trim();
+              await api('/automations', {
+                method: 'POST',
+                body: JSON.stringify(payload)
+              });
+              toast(t('定时任务已创建', 'Automation created'), 'success');
+            }
             close();
-            toast(t('定时任务已创建', 'Automation created'), 'success');
             await loadSkillsAndAutomations();
             render();
           } catch (err) { toast(err.message, 'danger'); }
         };
       });
-    };
+    }
+
+    var addAutoBtn = document.getElementById('addAutomationBtn');
+    if (addAutoBtn) addAutoBtn.onclick = function () { openAutomationModal(null); };
+
+    var auEdits = document.querySelectorAll('[data-auto-edit]');
+    for (var ae = 0; ae < auEdits.length; ae++) {
+      auEdits[ae].onclick = function () {
+        var aid = this.getAttribute('data-auto-edit');
+        var target = (state.automations || []).find(function (a) { return a.id === aid; });
+        if (target) openAutomationModal(target);
+      };
+    }
 
     var auTogs = document.querySelectorAll('[data-auto-toggle]');
     for (var at = 0; at < auTogs.length; at++) {
@@ -859,6 +911,68 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
     }
 
     bindPluginsMarketItemEvents();
+
+    var inspectBtns = document.querySelectorAll('[data-plugin-inspect]');
+    for (var ib = 0; ib < inspectBtns.length; ib++) {
+      inspectBtns[ib].onclick = async function () {
+        var pid = this.getAttribute('data-plugin-inspect');
+        var plugin = (state.plugins || []).find(function (x) { return x.id === pid; });
+        if (!plugin) return;
+        var usageResp = null;
+        try {
+          usageResp = await api('/plugins/' + encodeURIComponent(pid) + '/state/usage');
+        } catch (_err) {
+          usageResp = null;
+        }
+        var m = plugin.manifest || {};
+        var perms = Array.isArray(m.permissions) ? m.permissions : (plugin.capabilities || []);
+        var tools = Array.isArray(m.tools) ? m.tools : [];
+        var actions = Array.isArray(m.actions) ? m.actions : [];
+        var events = Array.isArray(m.events) ? m.events : [];
+        var slots = (m.ui && Array.isArray(m.ui.slots)) ? m.ui.slots : [];
+        var u = usageResp && usageResp.usage ? usageResp.usage : null;
+        var q = u && u.quotas ? u.quotas : null;
+        var fmtBytes = function (n) {
+          var v = Number(n || 0);
+          if (v < 1024) return v + ' B';
+          if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KiB';
+          return (v / (1024 * 1024)).toFixed(2) + ' MiB';
+        };
+        var body =
+          '<div style="display:flex;flex-direction:column;gap:12px;font-size:12.5px">' +
+          '<div class="row" style="gap:6px;flex-wrap:wrap">' +
+          '<span class="badge">id: ' + esc(plugin.id) + '</span>' +
+          '<span class="badge">v' + esc(plugin.version || '1.0.0') + '</span>' +
+          '<span class="badge badge-info">apiVersion: ' + esc(String(m.apiVersion || 1)) + '</span>' +
+          '<span class="badge">' + esc(plugin.source || 'marketplace') + '</span>' +
+          '</div>' +
+          '<div><strong style="display:block;margin-bottom:4px">' + esc(t('权限 (Permissions)', 'Permissions')) + '</strong>' +
+          (perms.length ? '<div class="row" style="gap:4px;flex-wrap:wrap">' + perms.map(function (pm) { return '<span class="badge">' + esc(pm) + '</span>'; }).join('') + '</div>' : '<span style="color:var(--text-muted)">' + esc(t('无', 'None')) + '</span>') +
+          '</div>' +
+          '<div><strong style="display:block;margin-bottom:4px">' + esc(t('工具 (Tools)', 'Tools')) + ' (' + tools.length + ')</strong>' +
+          (tools.length ? tools.map(function (tl) {
+            var roBadge = tl.readOnlyHint === true ? '<span class="badge badge-info">readOnly</span>' : '<span class="badge badge-warning">write/ask</span>';
+            var opBadge = tl.handler && tl.handler.op ? '<span class="badge mono">' + esc(tl.handler.op) + '</span>' : '';
+            return '<div style="padding:6px 8px;border:1px solid var(--border-subtle);border-radius:6px;margin-bottom:6px"><div class="row" style="gap:6px;flex-wrap:wrap"><strong class="mono">' + esc(tl.name || '') + '</strong>' + roBadge + opBadge + '</div><div style="color:var(--text-secondary);margin-top:2px">' + esc(tl.description || '') + '</div></div>';
+          }).join('') : '<span style="color:var(--text-muted)">' + esc(t('无声明工具', 'No declared tools')) + '</span>') +
+          '</div>' +
+          (actions.length ? '<div><strong style="display:block;margin-bottom:4px">' + esc(t('动作 (Actions)', 'Actions')) + '</strong><div class="row" style="gap:4px;flex-wrap:wrap">' + actions.map(function (ac) { return '<span class="badge mono">' + esc(ac.id || '') + '</span>'; }).join('') + '</div></div>' : '') +
+          (events.length ? '<div><strong style="display:block;margin-bottom:4px">' + esc(t('事件 (Events)', 'Events')) + '</strong><div class="row" style="gap:4px;flex-wrap:wrap">' + events.map(function (ev) { return '<span class="badge mono">' + esc(ev) + '</span>'; }).join('') + '</div></div>' : '') +
+          (slots.length ? '<div><strong style="display:block;margin-bottom:4px">' + esc(t('UI 插槽 (Slots)', 'UI Slots')) + '</strong><div class="row" style="gap:4px;flex-wrap:wrap">' + slots.map(function (sl) { return '<span class="badge mono">' + esc(sl.slot || sl.id || '') + '</span>'; }).join('') + '</div></div>' : '') +
+          '<div style="padding:10px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-subtle)">' +
+          '<strong style="display:block;margin-bottom:6px">' + esc(t('plugin_state 状态存储用量', 'plugin_state Usage')) + '</strong>' +
+          (u
+            ? '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">' +
+              '<div><div style="color:var(--text-muted);font-size:11px">' + esc(t('键数', 'Keys')) + '</div><strong>' + esc(String(u.keyCount)) + '</strong>' + (q ? ' <span style="color:var(--text-muted);font-size:11px">/ ' + esc(String(q.maxKeysPerUser)) + '/user</span>' : '') + '</div>' +
+              '<div><div style="color:var(--text-muted);font-size:11px">' + esc(t('占用空间', 'Total Bytes')) + '</div><strong>' + esc(fmtBytes(u.totalBytes)) + '</strong>' + (q ? ' <span style="color:var(--text-muted);font-size:11px">/ ' + esc(fmtBytes(q.maxTotalBytesPerUser)) + '/user</span>' : '') + '</div>' +
+              '<div><div style="color:var(--text-muted);font-size:11px">' + esc(t('用户数', 'Users')) + '</div><strong>' + esc(String(u.userCount)) + '</strong></div>' +
+              '</div>'
+            : '<span style="color:var(--text-muted)">' + esc(t('无法读取用量', 'Usage unavailable')) + '</span>') +
+          '</div>' +
+          '</div>';
+        openModal(t('插件详情：', 'Plugin Details: ') + (plugin.name || plugin.id), body);
+      };
+    }
 
     var togEls = document.querySelectorAll('[data-plugin-toggle]');
     for (var k = 0; k < togEls.length; k++) {

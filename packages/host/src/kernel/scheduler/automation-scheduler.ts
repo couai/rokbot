@@ -373,6 +373,16 @@ export class AutomationScheduler {
           startedAtMs: now,
           runTimeoutMs: this.runTimeoutMs,
           unattendedPolicy: normalizeUnattendedPolicy(row.unattended_policy),
+          extraAllowedTools: (() => {
+            try {
+              const parsed = typeof row.extra_allowed_tools_json === 'string' && row.extra_allowed_tools_json
+                ? JSON.parse(row.extra_allowed_tools_json)
+                : [];
+              return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+            } catch {
+              return [];
+            }
+          })(),
         };
         this.registerInFlightRun(run);
         let triggerPromise: Promise<string | void>;
@@ -426,6 +436,7 @@ export class AutomationScheduler {
       eventTrigger?: Record<string, unknown>;
       deliveryTarget?: string;
       unattendedPolicy?: AutomationUnattendedPolicy;
+      extraAllowedTools?: string[];
       prompt: string;
       enabled?: boolean;
     },
@@ -451,6 +462,7 @@ export class AutomationScheduler {
       eventTrigger?: Record<string, unknown>;
       deliveryTarget?: string;
       unattendedPolicy?: AutomationUnattendedPolicy;
+      extraAllowedTools?: string[];
       prompt?: string;
       enabled?: boolean;
     },
@@ -565,6 +577,9 @@ export class AutomationScheduler {
         startedAtMs: now,
         runTimeoutMs: this.runTimeoutMs,
         unattendedPolicy: normalizeUnattendedPolicy(auto.unattendedPolicy),
+        ...(Array.isArray(auto.extraAllowedTools) && auto.extraAllowedTools.length > 0
+          ? { extraAllowedTools: auto.extraAllowedTools }
+          : {}),
       };
       this.registerInFlightRun(run);
       let triggerPromise: Promise<string | void>;

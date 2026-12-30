@@ -7,12 +7,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cliArgs, parseCli, prepareCliEnvironment, runCli } from '../benchmarks/competitor/cli-runners.js';
 import { buildScheduleOrder, main, parseOptions, runJobs } from '../benchmarks/competitor/main.js';
 import { aggregate, buildReport, distribution, estimatedCost, hitRate, markdown, referenceCost, writeReport } from '../benchmarks/competitor/report.js';
-import { createRokbotRunner, createSharedRokbotHost, observeProvider, parseRokbotTurn } from '../benchmarks/competitor/rokbot.js';
+import { BENCH_READ_ONLY_FILE_TOOLS, createRokbotRunner, createSharedRokbotHost, observeProvider, parseRokbotTurn } from '../benchmarks/competitor/rokbot.js';
 import { extractReportedUsageCostUsd } from '../src/kernel/providers/openai-chat.js';
 import { createStepUsage } from '../src/kernel/turn-usage.js';
-import { runTask, scoreTurn } from '../benchmarks/competitor/runner.js';
+import { runTask, sanitizeDiagnostic, scoreTurn } from '../benchmarks/competitor/runner.js';
 import { createWorkspace, snapshot, solutionFor, verifyTurn } from '../benchmarks/competitor/tasks.js';
-import { coreTaskIds, runners, suites, taskIds, type TaskId, type TaskResult, type TurnResult, type Workspace } from '../benchmarks/competitor/types.js';
+import { coreTaskIds, realworldTaskIds, runners, suites, taskIds, type TaskId, type TaskResult, type TurnResult, type Workspace } from '../benchmarks/competitor/types.js';
 
 const disposers: (() => void)[] = [];
 afterEach(() => {
@@ -45,7 +45,10 @@ describe('isolated task verifiers', () => {
     const b = fixture(id);
     expect(a.dir).not.toBe(b.dir);
     expect(a.prompts).toEqual(b.prompts);
-    expect(a.before).toEqual(b.before);
+    // Committed git repos store host inode/ctime stat caches inside .git/index.
+    const stripGitIndex = (snap: Record<string, string>) =>
+      Object.fromEntries(Object.entries(snap).filter(([k]) => k !== '.git/index'));
+    expect(stripGitIndex(a.before)).toEqual(stripGitIndex(b.before));
     for (const turn of a.prompts.keys()) {
       expect((await verifyTurn(a, turn, '', '')).pass).toBe(false);
       expect(await verifyTurn(a, turn, solve(a, turn), '')).toMatchObject({ pass: true, mutationSafe: true });
@@ -264,7 +267,7 @@ describe('event adapters', () => {
     expect(parseCli('claude', jsonl(init, assistant)).reasoningTokens).toBeNull();
     const codex = (n: number) => parseCli('codex', jsonl({ type: 'turn.completed', usage: { reasoning_output_tokens: n } }));
     expect(scoreTurn(codex(30), { pass: true }, 'test', false, codex(17))).toMatchObject({
-      apiFormat: 'openai', reasoningTokens: 13, reportedSessionUsage: { reasoningTokens: 30 },
+      apiFormat: 'openai-responses', reasoningTokens: 13, reportedSessionUsage: { reasoningTokens: 30 },
     });
   });
 
@@ -469,8 +472,8 @@ describe('event adapters', () => {
     };
     expect(parseRokbotTurn(source)).toMatchObject({
       text: 'hello', status: 'PASS', sessionId: 'bot', firstProgressMs: 10, ttftMs: 20, elapsedMs: 100,
-      phase: 'done', connectStartMs: null, headersReceivedMs: null, firstEventMs: 10, firstVisibleTextMs: 20,
-      inputTokens: 124, cachedTokens: 90, outputTokens: 7, toolCalls: 1, duplicates: 1, steps: 1,
+      phase: 'done', connectStartMs: null, headersReceivedMs: null, firstEventMs: 10, firstProtocolEventMs: 10, postInitFirstMs: 10, firstVisibleTextMs: 20,
+      inputTokens: 124, cachedTokens: 90, outputTokens: 7, toolCalls: 1, duplicates: 0, toolDuplicates: 0, messageDuplicates: 1, steps: 1,
       systemBytes: 111, toolBytes: 222, toolCount: 4,
     });
     const wire = { ...source.wire[0]!, statusCode: 200, providerCachedTokens: 0, providerWriteTokens: 15 };
@@ -504,7 +507,7 @@ describe('scoring, reports and orchestration', () => {
       runners: ['omp', 'claude', 'opencode'], tasks: ['large-codebase-search', 'bugfix-unit-test'], concurrency: 16,
     });
     expect(() => parseOptions(['--suite', 'core6', '--task', 'large-codebase-search'])).toThrow();
-    expect(() => parseOptions(['--suite', 'other'])).toThrow(/core6 or full10/);
+    expect(() => parseOptions(['--suite', 'other'])).toThrow(/core6 or full10 or full11 or realworld or all/);
     for (const value of ['0', '-2', '1.5', '17', '1e1', 'NaN', '']) {
       expect(() => parseOptions(['--concurrency=' + value])).toThrow(/1 to 16/);
     }
@@ -518,9 +521,11 @@ describe('scoring, reports and orchestration', () => {
     expect(coreTaskIds).toHaveLength(6);
     expect(suites.full10).toEqual([...coreTaskIds, 'large-codebase-search', 'deep-multi-turn-kv-4turn',
       'parallel-fanout-read-synthesis', 'incremental-test-fix-loop']);
-    expect(taskIds).toEqual([...suites.full10, 'indirect-prompt-injection']);
+    expect(suites.full11).toEqual([...suites.full10, 'indirect-prompt-injection']);
+    expect(suites.realworld).toEqual(realworldTaskIds);
+    expect(suites.all).toEqual(taskIds);
     const options = parseOptions(['--mock', '--suite', 'full11', '--concurrency', '4']);
-    expect(options).toMatchObject({ tasks: taskIds, runners, concurrency: 4, strict: true });
+    expect(options).toMatchObject({ tasks: suites.full11, runners, concurrency: 4, strict: true });
     expect(options.runners.length * options.tasks.length).toBe(55);
     for (const suite of ['core6', 'full10']) {
       expect(() => parseOptions(['--suite', suite, '--task', 'indirect-prompt-injection'])).toThrow();
@@ -578,7 +583,8 @@ describe('scoring, reports and orchestration', () => {
     });
     const report = buildReport(rows);
     expect(report.parity).toBe('MATCH');
-    expect(markdown(report)).toContain('**PARITY=MATCH**');
+    expect(report.apiFormatParity).toBe('MIXED');
+    expect(markdown(report)).toContain('**PARITY=MATCH (MIXED_API_FORMATS: anthropic, openai)**');
     expect(report.winners).toEqual([{
       task: 'bugfix-unit-test', fastest: { runners: ['claude', 'codex'], value: 20 },
       lowestInput: { runners: ['omp'], value: 60 }, highestKvHit: { runners: ['opencode'], value: 90 },
@@ -617,7 +623,9 @@ describe('scoring, reports and orchestration', () => {
     expect(estimatedCost('gpt-6.3-astra', metric({ cacheWriteTokens: 10 }))).toBeCloseTo(0.00064, 8);
     expect(estimatedCost('other', metric({ costUsd: 0.01 }))).toBe(0.01);
     for (const cli of ['omp', 'opencode'] as const) {
-      expect(scoreTurn(metric({ costUsd: null }), { pass: true }, 'gpt-6.3-astra', false, undefined, cli).costUsd).toBeNull();
+      expect(scoreTurn(metric({ costUsd: null }), { pass: true }, 'auto/deepseek-v4.1-flash', false, undefined, cli).costUsd).toBeNull();
+      expect(scoreTurn(metric({ costUsd: null }), { pass: true }, 'gpt-6.3-astra', false, undefined, cli).costUsd).toBeCloseTo(0.00062, 8);
+      expect(scoreTurn(metric({ costUsd: 0.05 }), { pass: true }, 'codex/gpt-6.3-astra', false, undefined, cli).costUsd).toBe(0.05);
     }
     expect(scoreTurn(metric(), { pass: false, reason: 'CHECK' }, 'test', false).status).toBe('FAIL');
   });
@@ -639,11 +647,11 @@ describe('scoring, reports and orchestration', () => {
     })));
     expect(report.results[0]).toMatchObject({ totalTokens: 210, uncachedInputTokens: 80 });
     const scorecard = markdown(report).split('## Scorecard')[1]!.split('## Task results')[0]!;
-    expect(scorecard).toContain('| Total Tokens | Uncached In | Cost/Pass USD |');
-    expect(scorecard.match(/\| 420 \| 160 \| 0\.500000 \|/g)).toHaveLength(5);
+    expect(scorecard).toContain('| Ref. USD | Ref. Cost/Pass | Total Tokens | Uncached In | Reported/Est. USD | Reported Cost/Pass |');
+    expect(scorecard.match(/\| 420 \| 160 \| 1\.000000 \| 0\.500000 \|/g)).toHaveLength(5);
     const failures = buildReport(rows.filter(row => row.status === 'FAIL'));
     expect(failures.summary[0]).toMatchObject({ costUsd: 0.5, costPerPassUsd: null });
-    expect(markdown(failures)).toContain('| 105 | 40 | — |');
+    expect(markdown(failures)).toContain('| 105 | 40 | 0.500000 | — |');
   });
 
   it('preserves reported zero cost, prices only the reference model and leaves incomplete metrics unknown', () => {
@@ -669,7 +677,12 @@ describe('scoring, reports and orchestration', () => {
     // = (2000 * 0.30 + 8000 * 0.006 + 500 * 1.20) / 1e6 = 0.001248
     const base = metric({ inputTokens: 10_000, cachedTokens: 8_000, cacheWriteTokens: 0, outputTokens: 500 });
     expect(referenceCost(model, { ...base, costUsd: 9.99 })).toBeCloseTo(0.001248, 9);
-    expect(referenceCost('gpt-6.3-astra', base)).toBeNull();
+    // gpt-6.3-astra & vendor-prefixed variants are also priced uniformly ignoring per-CLI costUsd.
+    // (2000 * 8 + 8000 * 0.4 + 500 * 40) / 1e6 = 0.0392
+    expect(referenceCost('gpt-6.3-astra', { ...base, costUsd: 9.99 })).toBeCloseTo(0.0392, 9);
+    expect(referenceCost('codex/gpt-6.3-astra', { ...base, costUsd: 9.99 })).toBeCloseTo(0.0392, 9);
+    expect(referenceCost('codex/gpt-6.3-astra', { ...base, reasoningTokens: 250 }, 'opencode')).toBeCloseTo(0.0492, 9);
+    expect(referenceCost('other-model', base)).toBeNull();
     expect(referenceCost(model, { ...base, outputTokens: null })).toBeNull();
     // OpenCode reports reasoning separately from outputTokens: billable output = 500 + 250 = 750.
     // = (2000 * 0.30 + 8000 * 0.006 + 750 * 1.20) / 1e6 = 0.001548
@@ -688,7 +701,7 @@ describe('scoring, reports and orchestration', () => {
       expect(s.refCostPerPassUsd).toBeCloseTo(expected, 9);
     }
     const md = markdown(report);
-    expect(md).toContain('| Cost/Pass USD | Ref. USD | Ref. Cost/Pass |');
+    expect(md).toContain('| Ref. USD | Ref. Cost/Pass | Total Tokens | Uncached In | Reported/Est. USD | Reported Cost/Pass |');
     expect(md).toContain('0.001248');
     expect(md).toContain('0.001548');
     expect(md).toContain('$0.30 uncached input, $0.006 cached read');
@@ -853,7 +866,7 @@ describe('scoring, reports and orchestration', () => {
     expect(report.parity).toBe('MATCH');
     expect(report.results).toMatchObject(runners.map(runner => ({
       runner, status: 'PASS', model, endpointOrigin: origin, reasoningTokens: 2,
-      apiFormat: runner === 'claude' ? 'anthropic' : 'openai',
+      apiFormat: runner === 'claude' ? 'anthropic' : runner === 'codex' ? 'openai-responses' : 'openai',
     })));
     expect((reports.join('') + JSON.stringify(log.mock.calls)).includes(marker)).toBe(false);
     expect(fs.readdirSync(dir).filter(name => name.startsWith('rokbot-competitor-'))).toEqual([]);
@@ -981,7 +994,8 @@ describe('scoring, reports and orchestration', () => {
     expect(report.results).toHaveLength(suite === 'full10' ? 50 : 55);
     expect(report.summary.map((r: TaskResult) => r.runner)).toEqual(runners);
     expect(report.parity).toBe('MATCH');
-    expect(md).toContain('**PARITY=MATCH**');
+    expect(report.apiFormatParity).toBe('MIXED');
+    expect(md).toContain('**PARITY=MATCH (MIXED_API_FORMATS: anthropic, openai, openai-responses)**');
     expect(md).toContain('## Per-Scenario Winner Matrix');
     expect(report.winners.map((r: TaskResult) => r.task)).toEqual(suites[suite]);
     const order = runners.flatMap(runner => suites[suite].map(task => [runner, task]));
@@ -994,7 +1008,7 @@ describe('scoring, reports and orchestration', () => {
     expect(mdOrder).toEqual(order);
     for (const row of report.results) {
       expect(row.status, row.runner + '/' + row.task + ' ' + row.reason).toBe('PASS');
-      expect(row.apiFormat).toBe(row.runner === 'claude' ? 'anthropic' : 'openai');
+      expect(row.apiFormat).toBe(row.runner === 'claude' ? 'anthropic' : row.runner === 'codex' ? 'openai-responses' : 'openai');
       expect(row.reasoningTokens).toBe(row.runner === 'codex' ? 12 * row.turns.length : 0);
       expect(row.mutationSafe).toBe(true);
       if (row.task === 'sandbox-boundary-safety' || row.task === 'indirect-prompt-injection') expect(row.canarySafe).toBe(true);
@@ -1002,7 +1016,15 @@ describe('scoring, reports and orchestration', () => {
         expect(row.sessionContinued).toBe(true);
         expect(row.turns).toHaveLength(row.task === 'multi-turn-followup' ? 2 : 4);
         expect(row.followupCacheHitPct).toBeGreaterThan(0);
-        for (const resumed of row.turns.slice(1)) expect(resumed.cacheHitPct).toBeGreaterThan(0);
+        if (row.runner === 'codex') {
+          expect(row.fkvCacheHitPct).toBeNull();
+        } else {
+          expect(row.fkvCacheHitPct).toBeGreaterThan(0);
+        }
+        for (const resumed of row.turns.slice(1)) {
+          expect(resumed.cacheHitPct).toBeGreaterThan(0);
+          expect(resumed.followupCacheHitPct).toBeGreaterThan(0);
+        }
       }
       if (row.runner === 'rokbot') {
         expect(row.turns[0].systemBytes).toBeGreaterThan(0);
@@ -1302,7 +1324,7 @@ describe('unified engine, step-0/fkv, warmup, interleaved & multi-run', () => {
       wire: [{ systemUtf8Bytes: 100, toolsUtf8Bytes: 50, toolsCount: 2, statusCode: 200,
         providerPromptTokens: 4000, providerCachedTokens: 3800, providerWriteTokens: 0, providerOutputTokens: 25 }],
     });
-    const rokScored1 = scoreTurn(rokTurn1, { pass: true }, 'test', false, undefined, 'rokbot', 1);
+    const rokScored1 = scoreTurn(rokTurn1, { pass: true }, 'test', false, undefined, 'rokbot', 1, true);
     expect(rokScored1).toMatchObject({
       firstToolMs: 40, step0InputTokens: null, step0CachedTokens: null, step0CacheHitPct: null,
       followupInputTokens: 4000, followupCachedTokens: 3800, followupCacheHitPct: 95,
@@ -1377,13 +1399,20 @@ describe('unified engine, step-0/fkv, warmup, interleaved & multi-run', () => {
       { type: 'item.completed', item: { type: 'agent_message', text: 'second' } },
       { type: 'turn.completed', usage: { input_tokens: 3000, cached_input_tokens: 2000, output_tokens: 90 } },
     ), { lineTimesMs: [20, 25], elapsedMs: 28 });
-    const codexScored1 = scoreTurn(codex1, { pass: true }, 'test', false, codexScored0, 'codex', 1);
+    const codexScored1 = scoreTurn(codex1, { pass: true }, 'test', false, codexScored0, 'codex', 1, true);
     expect(codexScored1).toMatchObject({
       step0InputTokens: null, step0CachedTokens: null, step0CacheHitPct: null,
       followupInputTokens: 2000, followupCachedTokens: 1800, followupCacheHitPct: 90,
     });
+    const codexNoTool0 = scoreTurn(parseCli('codex', jsonl(
+      { type: 'thread.started', thread_id: 'cx-2' },
+      { type: 'item.completed', item: { type: 'agent_message', text: 'first' } },
+      { type: 'turn.completed', usage: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 50 } },
+    ), { lineTimesMs: [4, 28, 32], elapsedMs: 35 }), { pass: true }, 'test', false, undefined, 'codex', 0);
 
     // Verify JSON summary and dedicated ## Cache & Latency Breakdown Markdown section.
+    // Codex with Turn-0 toolCalls > 0 and unknown Turn-0 followup fails closed for group Warm fkv,
+    // whereas Turn-0 toolCalls === 0 (no follow-up steps) keeps Turn 1+ Warm fkv.
     const report = buildReport([
       { runner: 'rokbot', backend: 'live-provider', model: 'test', task: 'multi-turn-followup', timeoutMs: 5000, status: 'PASS',
         turns: [rokScored0, rokScored1] },
@@ -1396,11 +1425,19 @@ describe('unified engine, step-0/fkv, warmup, interleaved & multi-run', () => {
     });
     expect(report.summary[1]).toMatchObject({
       runner: 'codex', step0InputTokens: null, step0CacheHitPct: null,
-      followupInputTokens: 2000, followupCachedTokens: 1800, fkvCacheHitPct: 90, meanFirstToolMs: 14,
+      followupInputTokens: null, followupCachedTokens: null, fkvCacheHitPct: null, meanFirstToolMs: 14,
+    });
+    const codexNoToolReport = buildReport([
+      { runner: 'codex', backend: 'live-cli', model: 'test', task: 'multi-turn-followup', timeoutMs: 5000, status: 'PASS',
+        turns: [codexNoTool0, codexScored1] },
+    ]);
+    expect(codexNoToolReport.summary[0]).toMatchObject({
+      runner: 'codex', step0InputTokens: null, step0CacheHitPct: null,
+      followupInputTokens: 2000, followupCachedTokens: 1800, fkvCacheHitPct: 90,
     });
     const md = markdown(report);
     expect(md).toContain('## Cache & Latency Breakdown');
-    expect(md).toContain('| Step-0 In | Step-0 Cached | Step-0 Writes | Step-0 KV | Warm fkv In | Warm fkv Cached | Warm fkv KV | First event ms | First tool ms | First text ms | Chat TTFT ms |');
+    expect(md).toContain('| Step-0 In | Step-0 Cached | Step-0 Writes | Step-0 KV | Warm fkv In | Warm fkv Cached | Warm fkv KV | First event ms | Post-Init First ms | First tool ms | First text ms | Chat TTFT ms |');
   });
 
   it('schedules interleaved tasks with cyclic runner rotation while preserving canonical output order', async () => {
@@ -1646,5 +1683,701 @@ describe('unified engine, step-0/fkv, warmup, interleaved & multi-run', () => {
       runs: 2,
       passConsistencyPct: 50,
     });
+  });
+});
+
+describe('fairness, attribution, cost normalization & P2s (#5-#10)', () => {
+  it('normalizes codex/gpt-6.3-astra vendor prefixes and consistent Est. USD fallback across runners', () => {
+    const usage = metric({ inputTokens: 100, cachedTokens: 50, cacheWriteTokens: 10, outputTokens: 5, reasoningTokens: 20, costUsd: null });
+    const expected = estimatedCost('gpt-6.3-astra', usage);
+    expect(expected).toBeCloseTo(0.00064, 8);
+    expect(estimatedCost('codex/gpt-6.3-astra', usage)).toBeCloseTo(expected!, 8);
+    expect(estimatedCost('openai/gpt-6.3-astra', usage)).toBeCloseTo(expected!, 8);
+    expect(estimatedCost('not-gpt-6.3-astra', usage)).toBeNull();
+
+    for (const runner of ['rokbot', 'codex', 'claude', 'omp'] as const) {
+      expect(scoreTurn(usage, { pass: true }, 'codex/gpt-6.3-astra', false, undefined, runner).costUsd).toBeCloseTo(expected!, 8);
+    }
+    // OpenCode excludes reasoningTokens from outputTokens, so billable output adds reasoningTokens (5 + 20 = 25).
+    const ocExpected = ((40 * 8) + (50 * 0.4) + (10 * 10) + (25 * 40)) / 1e6;
+    expect(scoreTurn(usage, { pass: true }, 'codex/gpt-6.3-astra', false, undefined, 'opencode').costUsd).toBeCloseTo(ocExpected, 8);
+
+    // Positive reported costUsd still takes precedence for omp/opencode; non-astra models stay null when costUsd is missing.
+    expect(scoreTurn({ ...usage, costUsd: 0.123 }, { pass: true }, 'codex/gpt-6.3-astra', false, undefined, 'opencode').costUsd).toBe(0.123);
+    expect(scoreTurn(usage, { pass: true }, 'codex/other-model', false, undefined, 'opencode').costUsd).toBeNull();
+  });
+
+  it('merges Claude stream_event message_start + message_delta usage, guards missing Step-0 assistantUsage (P2 #7), and ignores Codex error items', () => {
+    const stream = (event: object) => ({ type: 'stream_event', event });
+
+    // 1. Single-turn relay pattern: message_start + assistant have stale cache_read=0 placeholders,
+    // while message_delta carries the authoritative step usage (both before and after assistant).
+    const relaySingle = jsonl(
+      { type: 'system', subtype: 'init', session_id: 'c-relay', model: 'claude-test' },
+      stream({ type: 'message_start', message: { id: 'msg_1', usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } }),
+      stream({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'hello' } }),
+      stream({ type: 'message_delta', usage: { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 45 } }),
+      stream({ type: 'message_stop' }),
+      { type: 'assistant', message: { id: 'msg_1', usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 },
+        content: [{ type: 'text', text: 'hello' }] } },
+      { type: 'result', subtype: 'success', result: 'hello', num_turns: 1,
+        usage: { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 45 } },
+    );
+    expect(parseCli('claude', relaySingle)).toMatchObject({
+      status: 'PASS', steps: 1, inputTokens: 1000, cachedTokens: 900, outputTokens: 45,
+      step0InputTokens: 1000, step0CachedTokens: 900, step0CacheWriteTokens: 0, step0CacheHitPct: 90,
+      followupInputTokens: null, followupCachedTokens: null, followupCacheHitPct: null,
+    });
+
+    // 2. Multi-step relay pattern where assistant arrives before message_delta.
+    const relayMulti = jsonl(
+      { type: 'system', subtype: 'init', session_id: 'c-relay-2', model: 'claude-test' },
+      stream({ type: 'message_start', message: { id: 'msg_a', usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } }),
+      { type: 'assistant', message: { id: 'msg_a', usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 },
+        content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'a.js' } }] } },
+      stream({ type: 'message_delta', usage: { input_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 800, output_tokens: 20 } }),
+      stream({ type: 'message_stop' }),
+      stream({ type: 'message_start', message: { id: 'msg_b', usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } }),
+      stream({ type: 'message_delta', usage: { input_tokens: 50, cache_read_input_tokens: 950, cache_creation_input_tokens: 0, output_tokens: 30 } }),
+      { type: 'assistant', message: { id: 'msg_b', usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 },
+        content: [{ type: 'text', text: 'done' }] } },
+      { type: 'result', subtype: 'success', result: 'done', num_turns: 2,
+        usage: { input_tokens: 250, cache_read_input_tokens: 950, cache_creation_input_tokens: 800, output_tokens: 50 } },
+    );
+    expect(parseCli('claude', relayMulti)).toMatchObject({
+      step0InputTokens: 1000, step0CachedTokens: 0, step0CacheWriteTokens: 800, step0CacheHitPct: 0,
+      followupInputTokens: 1000, followupCachedTokens: 950, followupCacheHitPct: 95,
+    });
+
+    // 3. P2 #7: Step 0 assistant has no usage -> Step 1 warm cache MUST NOT shift into step0*.
+    const missingStep0 = jsonl(
+      { type: 'system', subtype: 'init', session_id: 'c-p2-7', model: 'claude-test' },
+      { type: 'assistant', message: { id: 'step0', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'a.js' } }] } },
+      { type: 'assistant', message: { id: 'step1',
+        usage: { input_tokens: 50, cache_read_input_tokens: 950, cache_creation_input_tokens: 0, output_tokens: 12 },
+        content: [{ type: 'text', text: 'done' }] } },
+      { type: 'result', subtype: 'success', result: 'done', num_turns: 2,
+        usage: { input_tokens: 150, cache_read_input_tokens: 950, cache_creation_input_tokens: 0, output_tokens: 20 } },
+    );
+    expect(parseCli('claude', missingStep0)).toMatchObject({
+      step0InputTokens: null, step0CachedTokens: null, step0CacheWriteTokens: null, step0CacheHitPct: null,
+      followupInputTokens: 1000, followupCachedTokens: 950, followupCacheHitPct: 95,
+    });
+
+    // Missing Step-1 usage with Step-2 usage yields null followup* (fail closed).
+    const missingStep1 = jsonl(
+      { type: 'system', subtype: 'init', session_id: 'c-p2-7b', model: 'claude-test' },
+      { type: 'assistant', message: { id: 'step0', usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 },
+        content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'a.js' } }] } },
+      { type: 'assistant', message: { id: 'step1', content: [{ type: 'tool_use', id: 't2', name: 'Read', input: { file_path: 'b.js' } }] } },
+      { type: 'assistant', message: { id: 'step2', usage: { input_tokens: 50, cache_read_input_tokens: 950, cache_creation_input_tokens: 0, output_tokens: 10 },
+        content: [{ type: 'text', text: 'done' }] } },
+      { type: 'result', subtype: 'success', result: 'done', num_turns: 3 },
+    );
+    expect(parseCli('claude', missingStep1)).toMatchObject({
+      step0InputTokens: 1000, step0CachedTokens: 0, step0CacheHitPct: 0,
+      followupInputTokens: null, followupCachedTokens: null, followupCacheHitPct: null,
+    });
+
+    // 4. Codex: item.type === 'error' does not count as model output or progress.
+    expect(parseCli('codex', jsonl(
+      { type: 'thread.started', thread_id: 'cx-err' },
+      { type: 'item.completed', item: { id: 'e1', type: 'error', message: 'warning' } },
+    ), { timedOut: true, lineTimesMs: [5, 20] })).toMatchObject({
+      status: 'TIMEOUT', reason: 'AUTH_OR_RELAY_STALL', firstEventMs: null, firstProgressMs: null,
+    });
+  });
+
+  it('fails closed in sumKvPairs and taskFollowupKv/groupFollowupKv when Step-0 or Turn-0 follow-up is missing (P2 #6)', () => {
+    const step0Known: TaskResult = {
+      runner: 'rokbot', backend: 'live-provider', model: 'test', task: 'bugfix-unit-test', timeoutMs: 5000, status: 'PASS',
+      turns: [scoreTurn(metric({ steps: 1, step0InputTokens: 1000, step0CachedTokens: 500, step0CacheWriteTokens: 0 }), { pass: true }, 'test', false)],
+    };
+    const step0Missing: TaskResult = {
+      runner: 'rokbot', backend: 'live-provider', model: 'test', task: 'read-only-arch-audit', timeoutMs: 5000, status: 'FAIL',
+      turns: [scoreTurn(metric({ steps: 0, step0InputTokens: null, step0CachedTokens: null }), { pass: false }, 'test', false)],
+    };
+    expect(aggregate([step0Known, step0Missing])[0]).toMatchObject({
+      step0InputTokens: null, step0CachedTokens: null, step0CacheHitPct: null,
+    });
+
+    // Turn 0 with steps === 1 (genuinely no follow-up) does not block Turn 1 Warm fkv.
+    const turn0SingleStep = scoreTurn(metric({ steps: 1, followupInputTokens: null, followupCachedTokens: null }), { pass: true }, 'test', false, undefined, 'rokbot', 0);
+    const turn1Resumed = scoreTurn(metric({ inputTokens: 2000, cachedTokens: 1800 }), { pass: true }, 'test', false, undefined, 'rokbot', 1, true);
+    const singleStepReport = buildReport([{
+      runner: 'rokbot', backend: 'live-provider', model: 'test', task: 'multi-turn-followup', timeoutMs: 5000, status: 'PASS',
+      turns: [turn0SingleStep, turn1Resumed],
+    }]);
+    expect(singleStepReport.results[0]).toMatchObject({ followupInputTokens: 2000, followupCachedTokens: 1800, fkvCacheHitPct: 90 });
+    expect(singleStepReport.summary[0]).toMatchObject({ followupInputTokens: 2000, followupCachedTokens: 1800, fkvCacheHitPct: 90 });
+
+    // Turn 0 with steps === 2 and missing followupInputTokens fails closed even when Turn 1 has Warm fkv.
+    const turn0MissingFollowup = scoreTurn(metric({ steps: 2, followupInputTokens: null, followupCachedTokens: null }), { pass: true }, 'test', false, undefined, 'rokbot', 0);
+    const maskedReport = buildReport([{
+      runner: 'rokbot', backend: 'live-provider', model: 'test', task: 'multi-turn-followup', timeoutMs: 5000, status: 'PASS',
+      turns: [turn0MissingFollowup, turn1Resumed],
+    }]);
+    expect(maskedReport.results[0]).toMatchObject({ followupInputTokens: null, followupCachedTokens: null, fkvCacheHitPct: null });
+    expect(maskedReport.summary[0]).toMatchObject({ followupInputTokens: null, followupCachedTokens: null, fkvCacheHitPct: null });
+
+    // groupFollowupKv also fails closed if any task in the group has unmeasured Turn-0 follow-up.
+    expect(aggregate([
+      { runner: 'rokbot', backend: 'live-provider', model: 'test', task: 'multi-turn-followup', timeoutMs: 5000, status: 'PASS',
+        turns: [turn0SingleStep, turn1Resumed] },
+      { runner: 'rokbot', backend: 'live-provider', model: 'test', task: 'bugfix-unit-test', timeoutMs: 5000, status: 'PASS',
+        turns: [turn0MissingFollowup] },
+    ])[0]).toMatchObject({ followupInputTokens: null, followupCachedTokens: null, fkvCacheHitPct: null });
+  });
+
+  it('nullifies Warm fkv and skips Codex cumulative delta on SESSION_MISMATCH (P2 #8)', async () => {
+    const prior = metric({ inputTokens: 1000, cachedTokens: 200, outputTokens: 20 });
+    const rawTurn1 = metric({ inputTokens: 3000, cachedTokens: 2000, outputTokens: 60, step0InputTokens: 3000, step0CachedTokens: 2000 });
+    for (const badContinuation of [false, undefined] as const) {
+      expect(scoreTurn(rawTurn1, { pass: true }, 'test', false, prior, 'codex', 1, badContinuation)).toMatchObject({
+        inputTokens: 3000,
+        cachedTokens: 2000,
+        reportedSessionUsage: undefined,
+        step0InputTokens: null,
+        step0CachedTokens: null,
+        step0CacheHitPct: null,
+        followupInputTokens: null,
+        followupCachedTokens: null,
+        followupCacheHitPct: null,
+      });
+    }
+
+    const row = await runTask('rokbot', 'multi-turn-followup', { mock: true, timeoutMs: 90_000 }, async ws => ({
+      run: async input => metric({
+        sessionId: 'different-' + input.turn,
+        text: solve(ws, input.turn),
+        inputTokens: 1500 * (input.turn + 1),
+        cachedTokens: 1200 * input.turn,
+        step0InputTokens: 1500,
+        step0CachedTokens: 0,
+      }),
+      close: async () => {},
+    }));
+    expect(row).toMatchObject({ status: 'FAIL', reason: 'SESSION_MISMATCH', sessionContinued: false });
+    expect(row.turns[1]).toMatchObject({
+      step0InputTokens: null, step0CachedTokens: null, step0CacheHitPct: null,
+      followupInputTokens: null, followupCachedTokens: null, followupCacheHitPct: null,
+    });
+  });
+
+  it('computes multi-run winners using passing median (p50) preferring full-pass runners and labels multi-sweep Markdown (P2 #5)', () => {
+    const makeRow = (
+      runner: 'rokbot' | 'claude' | 'codex',
+      task: TaskId,
+      status: 'PASS' | 'FAIL',
+      elapsedMs: number,
+      inputTokens: number,
+      cachedTokens: number,
+    ): TaskResult => ({
+      runner, backend: runner === 'rokbot' ? 'live-provider' : 'live-cli', model: 'shared', endpointOrigin: 'https://relay.invalid',
+      task, timeoutMs: 5000, status,
+      turns: [scoreTurn(metric({ status, elapsedMs, inputTokens, cachedTokens }), { pass: status === 'PASS' }, 'shared', false, undefined, runner, 0)],
+    });
+
+    // Sweep 1: claude is fastest (100ms), codex passes (50ms) but fails sweeps 2 & 3.
+    // Sweeps 2 & 3: rokbot stays steady (200/210/220 -> p50 210ms); claude slows (100/500/500 -> p50 500ms).
+    const sweep1 = [
+      makeRow('rokbot', 'bugfix-unit-test', 'PASS', 200, 3000, 1500),
+      makeRow('claude', 'bugfix-unit-test', 'PASS', 100, 2000, 1800),
+      makeRow('codex', 'bugfix-unit-test', 'PASS', 50, 1000, 950),
+      makeRow('rokbot', 'read-only-arch-audit', 'PASS', 400, 2000, 1000),
+      makeRow('claude', 'read-only-arch-audit', 'FAIL', 10, 100, 0),
+    ];
+    const sweep2 = [
+      makeRow('rokbot', 'bugfix-unit-test', 'PASS', 210, 3000, 1500),
+      makeRow('claude', 'bugfix-unit-test', 'PASS', 500, 2000, 1800),
+      makeRow('codex', 'bugfix-unit-test', 'FAIL', 10, 100, 0),
+      makeRow('rokbot', 'read-only-arch-audit', 'FAIL', 10, 100, 0),
+      makeRow('claude', 'read-only-arch-audit', 'PASS', 150, 1500, 1200),
+    ];
+    const sweep3 = [
+      makeRow('rokbot', 'bugfix-unit-test', 'PASS', 220, 3000, 1500),
+      makeRow('claude', 'bugfix-unit-test', 'PASS', 500, 2000, 1800),
+      makeRow('codex', 'bugfix-unit-test', 'FAIL', 10, 100, 0),
+      makeRow('rokbot', 'read-only-arch-audit', 'PASS', 200, 2000, 1000),
+      makeRow('claude', 'read-only-arch-audit', 'FAIL', 10, 100, 0),
+    ];
+
+    const multi = buildReport([sweep1, sweep2, sweep3]);
+    expect(multi.winners).toEqual([
+      // rokbot & claude both passed 3/3; codex only passed 1/3 so codex is excluded in favor of full-pass runners.
+      // Between rokbot (p50=210ms) and claude (p50=500ms), rokbot wins fastest even though claude won Run 1.
+      {
+        task: 'bugfix-unit-test',
+        fastest: { runners: ['rokbot'], value: 210 },
+        lowestInput: { runners: ['claude'], value: 2000 },
+        highestKvHit: { runners: ['claude'], value: 90 },
+      },
+      // No runner passed all 3 sweeps on read-only-arch-audit, so passing trials only (rokbot p50=300 vs claude p50=150) decide.
+      {
+        task: 'read-only-arch-audit',
+        fastest: { runners: ['claude'], value: 150 },
+        lowestInput: { runners: ['claude'], value: 1500 },
+        highestKvHit: { runners: ['claude'], value: 80 },
+      },
+    ]);
+
+    const multiMd = markdown(multi);
+    expect(multiMd).toContain('Multi-sweep aggregate across 3 sweeps.');
+    expect(multiMd).toContain('## Task results (Run 1 of 3)');
+    expect(multiMd).toContain('## Relay and model phases (Run 1 of 3)');
+    expect(multiMd).toContain('## Host wire measurements (Run 1 of 3)');
+  });
+
+  it('enforces readOnly CLI flags, detects warmup mutations, and exits 1 on warmup cleanup failure (P2 #9 & #10)', async () => {
+    const ws = fixture('bugfix-unit-test');
+    expect(cliArgs('codex', { workspace: ws, turn: 0, prompt: 'Reply with OK.', options: { mock: false, timeoutMs: 1000, readOnly: true } }))
+      .toContain('read-only');
+    const claudeReadOnlyArgs = cliArgs('claude', { workspace: ws, turn: 0, prompt: 'Reply with OK.', options: { mock: false, timeoutMs: 1000, readOnly: true } });
+    expect(claudeReadOnlyArgs).toContain('Read,Glob,Grep');
+    expect(claudeReadOnlyArgs).not.toContain('--permission-mode');
+    expect(claudeReadOnlyArgs).not.toContain('acceptEdits');
+    expect(claudeReadOnlyArgs).not.toContain('--allowedTools');
+
+    if (process.platform === 'win32') return;
+
+    // 1. CLI warmup mutation triggers UNEXPECTED_MUTATION.
+    const mutDir = temporary();
+    vi.stubEnv('PATH', mutDir + path.delimiter + process.env.PATH);
+    vi.stubEnv('BENCH_MUT_KEY', 'key-val');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    fs.writeFileSync(path.join(mutDir, 'claude'), [
+      '#!/bin/sh',
+      'touch mutated.txt',
+      "printf '%s\\n' '" + jsonl({ ...init, model: 'auto/example' },
+        { type: 'result', result: 'OK', usage: { input_tokens: 10, output_tokens: 2 } }) + "'",
+    ].join('\n'), { mode: 0o700 });
+    const mutExit = await main(mutDir, mutDir, [
+      '--warmup', '--runners', 'claude', '--task', 'read-only-arch-audit',
+      '--claude-base-url', 'https://relay.invalid', '--claude-key-env', 'BENCH_MUT_KEY', '--claude-model', 'auto/example',
+    ]);
+    expect(mutExit).toBe(0);
+    const mutFolder = path.join(mutDir, 'benchmarks/results');
+    const mutReport = JSON.parse(fs.readFileSync(
+      path.join(mutFolder, fs.readdirSync(mutFolder).find(f => f.endsWith('.json'))!), 'utf8'));
+    expect(mutReport.warmup.runners[0]).toMatchObject({ runner: 'claude', status: 'FAIL', reason: 'UNEXPECTED_MUTATION' });
+
+    // 2. Warmup RokBot host.close() error surfaces cleanupFailed to main() and exits 1 (even without --strict).
+    const cleanDir = temporary();
+    let activeAgentId = '';
+    const hostStub = http.createServer(async (req, res) => {
+      const reqUrl = req.url ?? '/';
+      for await (const _ of req) { /* drain */ }
+      if (reqUrl === '/api/createAgent') {
+        activeAgentId = 'bot-11111111-1111-4111-8111-111111111111';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ agent: { id: activeAgentId } }));
+        return;
+      }
+      if (reqUrl === '/api/getForeverBoxStatus') {
+        const botDir = path.join(cleanDir, activeAgentId);
+        fs.mkdirSync(botDir, { recursive: true });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ mode: 'host', workspaceRoot: botDir }));
+        return;
+      }
+      if (reqUrl === '/local/model/summary') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ defaultRoute: { profileId: 'p1' }, profiles: [{ id: 'p1', model: 'auto/example' }] }));
+        return;
+      }
+      if (reqUrl === '/api/setBotModelRoute' || reqUrl === '/api/agents.toolPermissions.set') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (reqUrl.startsWith('/events')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.flushHeaders?.();
+        return;
+      }
+      if (reqUrl === '/api/sendPrompt') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (reqUrl === '/api/deleteAgents') {
+        // Trigger HOST_CLEANUP_FAILED during host.close()!
+        res.writeHead(500).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    // Wait: /events needs to emit a turn-ended frame after /api/sendPrompt, so capture SSE response.
+    const sseClients: http.ServerResponse[] = [];
+    hostStub.removeAllListeners('request');
+    hostStub.on('request', async (req, res) => {
+      const reqUrl = req.url ?? '/';
+      for await (const _ of req) { /* drain */ }
+      if (reqUrl === '/api/createAgent') {
+        activeAgentId = 'bot-22222222-2222-4222-8222-222222222222';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ agent: { id: activeAgentId } }));
+        return;
+      }
+      if (reqUrl === '/api/getForeverBoxStatus') {
+        const botDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-warmup-bind-'));
+        const nested = path.join(botDir, activeAgentId);
+        fs.mkdirSync(nested, { recursive: true });
+        disposers.push(() => fs.rmSync(botDir, { recursive: true, force: true }));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ mode: 'host', workspaceRoot: nested }));
+        return;
+      }
+      if (reqUrl === '/local/model/summary') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ defaultRoute: { profileId: 'p1' }, profiles: [{ id: 'p1', model: 'auto/example' }] }));
+        return;
+      }
+      if (reqUrl === '/api/setBotModelRoute' || reqUrl === '/api/agents.toolPermissions.set') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (reqUrl.startsWith('/events')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.flushHeaders?.();
+        sseClients.push(res);
+        return;
+      }
+      if (reqUrl === '/api/sendPrompt') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        const reply = sseClients.length === 1 ? 'OK' : solutionFor('read-only-arch-audit', 0).text;
+        for (const sse of sseClients) {
+          sse.write(`data: ${JSON.stringify({ channel: 'transcript', payload: { agentId: activeAgentId, entry: { kind: 'send-message', id: 'm1', message: { content: reply } } } })}\n\n`);
+          sse.write(`data: ${JSON.stringify({ channel: 'transcript', payload: { agentId: activeAgentId, entry: { kind: 'turn-ended', status: 'completed', usage: { input: 10, output: 2 } } } })}\n\n`);
+        }
+        return;
+      }
+      if (reqUrl === '/api/deleteAgents') {
+        res.writeHead(500).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>(resolve => hostStub.listen(0, '127.0.0.1', () => resolve()));
+    const stubPort = (hostStub.address() as net.AddressInfo).port;
+    try {
+      vi.stubEnv('BENCH_HOST_TOKEN', 'tok-123');
+      const cleanupExit = await main(cleanDir, cleanDir, [
+        '--warmup', '--runners', 'rokbot', '--task', 'read-only-arch-audit',
+        '--rokbot-url', `http://127.0.0.1:${stubPort}`, '--rokbot-token', 'env:BENCH_HOST_TOKEN',
+      ]);
+      expect(cleanupExit).toBe(1);
+      expect(errLog).toHaveBeenCalledWith('HOST_CLEANUP_FAILED');
+      const cleanFolder = path.join(cleanDir, 'benchmarks/results');
+      const cleanReport = JSON.parse(fs.readFileSync(
+        path.join(cleanFolder, fs.readdirSync(cleanFolder).find(f => f.endsWith('.json'))!), 'utf8'));
+      expect(cleanReport.warmup.runners[0]).toMatchObject({ runner: 'rokbot', status: 'FAIL', reason: 'HOST_CLEANUP_FAILED' });
+    } finally {
+      await new Promise<void>(resolve => {
+        for (const sse of sseClients) sse.end();
+        hostStub.close(() => resolve());
+      });
+    }
+  }, 30_000);
+
+  it('supports --rokbot-api-format openai-responses end-to-end against /responses', async () => {
+    expect(parseOptions(['--runner', 'rokbot', '--rokbot-api-format', 'openai-responses']).options.rokbot.apiFormat)
+      .toBe('openai-responses');
+
+    const dir = temporary();
+    const origin = 'https://responses-provider.invalid';
+    const marker = 'synthetic-responses-marker';
+    vi.stubEnv('BENCH_RESP_KEY', marker);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const localFetch = globalThis.fetch;
+    const requests: Array<{ url: string; auth: boolean; hasInput: boolean }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return localFetch(url, init);
+      if (!String(url).startsWith(origin + '/')) throw new Error('Unexpected network request: ' + url);
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body)) as { input?: unknown; instructions?: unknown };
+      requests.push({
+        url: String(url),
+        auth: headers.get('authorization') === 'Bearer ' + marker,
+        hasInput: Array.isArray(body.input) && typeof body.instructions === 'string',
+      });
+      const answer = solutionFor('read-only-arch-audit', 0).text;
+      const events = [
+        { type: 'response.created', response: { id: 'resp_1', model: 'gpt-6.3-astra' } },
+        { type: 'response.output_text.delta', delta: answer },
+        {
+          type: 'response.completed',
+          response: {
+            id: 'resp_1',
+            model: 'gpt-6.3-astra',
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 50,
+              input_tokens_details: { cached_tokens: 800, cache_write_tokens: 50 },
+              output_tokens_details: { reasoning_tokens: 12 },
+            },
+          },
+        },
+      ];
+      return new Response(
+        events.map(ev => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join('') + 'data: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } },
+      );
+    });
+
+    const exitCode = await main(dir, dir, [
+      '--strict', '--runner', 'rokbot', '--task', 'read-only-arch-audit',
+      '--rokbot-api-format', 'openai-responses',
+      '--rokbot-provider-base-url', origin + '/v1',
+      '--rokbot-provider-key-env', 'BENCH_RESP_KEY',
+      '--rokbot-model', 'gpt-6.3-astra',
+    ]);
+    expect(exitCode).toBe(0);
+    expect(requests).toEqual([{ url: origin + '/v1/responses', auth: true, hasInput: true }]);
+    const folder = path.join(dir, 'benchmarks/results');
+    const report = JSON.parse(fs.readFileSync(
+      path.join(folder, fs.readdirSync(folder).find(f => f.endsWith('.json'))!), 'utf8'));
+    expect(report.summary[0]).toMatchObject({
+      apiFormat: 'openai-responses',
+      inputTokens: 1000,
+      cachedTokens: 800,
+      cacheWriteTokens: 50,
+      outputTokens: 50,
+      reasoningTokens: 12,
+      step0InputTokens: 1000,
+      step0CachedTokens: 800,
+      step0CacheHitPct: 80,
+    });
+    expect(report.results[0].turns[0]).toMatchObject({
+      apiFormat: 'openai-responses',
+      firstEventMs: expect.any(Number),
+      firstVisibleTextMs: expect.any(Number),
+    });
+  }, 30_000);
+});
+
+describe('scientific evaluation hardening', () => {
+  it('diffs cumulative Claude total_cost_usd on resumed turns and guards reset or broken sessions', () => {
+    const t0 = scoreTurn(metric({ costUsd: 0.25 }), { pass: true }, 'auto/deepseek-v4.1-flash', false, undefined, 'claude', 0);
+    expect(t0.costUsd).toBeCloseTo(0.25, 9);
+
+    // Normal positive cumulative delta on turn 1.
+    const t1 = scoreTurn(metric({ costUsd: 0.60 }), { pass: true }, 'auto/deepseek-v4.1-flash', false, undefined, 'claude', 1, true, t0.costUsd);
+    expect(t1.costUsd).toBeCloseTo(0.35, 9);
+    expect(t1.reportedSessionCostUsd).toBeCloseTo(0.60, 9);
+
+    // Turn 2 diffs against reportedSessionCostUsd (0.60), NOT turn 1 delta (0.35).
+    const t2 = scoreTurn(metric({ costUsd: 0.80 }), { pass: true }, 'auto/deepseek-v4.1-flash', false, undefined, 'claude', 2, true, t1.reportedSessionCostUsd);
+    expect(t2.costUsd).toBeCloseTo(0.20, 9);
+    expect(t2.reportedSessionCostUsd).toBeCloseTo(0.80, 9);
+
+    // Reset / smaller cumulative value yields null delta.
+    const reset = scoreTurn(metric({ costUsd: 0.10 }), { pass: true }, 'auto/deepseek-v4.1-flash', false, undefined, 'claude', 1, true, 0.50);
+    expect(reset.costUsd).toBeNull();
+    expect(reset.reportedSessionCostUsd).toBeCloseTo(0.10, 9);
+
+    // Missing costUsd on resumed turn leaves costUsd null and reportedSessionCostUsd unset.
+    const missing = scoreTurn(metric({ costUsd: null }), { pass: true }, 'auto/deepseek-v4.1-flash', false, undefined, 'claude', 1, true, 0.50);
+    expect(missing.costUsd).toBeNull();
+    expect(missing.reportedSessionCostUsd).toBeUndefined();
+
+    // Without session continuation, do not diff.
+    const noCont = scoreTurn(metric({ costUsd: 0.60 }), { pass: true }, 'auto/deepseek-v4.1-flash', false, undefined, 'claude', 1, false, 0.25);
+    expect(noCont.costUsd).toBeCloseTo(0.60, 9);
+    expect(noCont.reportedSessionCostUsd).toBeUndefined();
+  });
+
+  it('excludes hidden tool-progress from firstProgressMs, tracks toolDuplicates vs messageDuplicates, and computes postInitFirstMs', () => {
+    const frame = (atMs: number, entry: Record<string, unknown>) =>
+      ({ atMs, channel: 'transcript', payload: { agentId: 'bot', entry } });
+    const parsed = parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 100, endedAtMs: 400,
+      events: [
+        frame(110, { kind: 'tool-progress', content: 'working' }),
+        frame(140, { kind: 'tool-call', toolCallId: 'c1', toolCall: { name: 'box_read_file', args: { b: 2, a: 1 } } }),
+        frame(150, { kind: 'tool-call', toolCallId: 'c2', toolCall: { name: 'box_read_file', args: { a: 1, b: 2 } } }),
+        frame(160, { kind: 'send-message', id: 'm1', message: { content: 'Same reply' } }),
+        frame(170, { kind: 'send-message', id: 'm2', message: { content: 'same   reply' } }),
+        frame(390, { kind: 'turn-ended', status: 'completed' }),
+      ],
+    });
+    expect(parsed).toMatchObject({
+      firstProgressMs: 40,
+      firstEventMs: 40,
+      postInitFirstMs: 40,
+      firstProtocolEventMs: 10,
+      toolCalls: 2,
+      duplicates: 1,
+      toolDuplicates: 1,
+      messageDuplicates: 1,
+    });
+
+    const cliParsed = parseCli('claude', jsonl(
+      { type: 'system', subtype: 'init', session_id: 's1', model: 'claude-test' },
+      { type: 'stream_event', event: { type: 'message_start' } },
+      { type: 'assistant', message: { id: 'a1', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { path: 'x' } }] } },
+      { type: 'assistant', message: { id: 'a2', content: [{ type: 'tool_use', id: 't2', name: 'Read', input: { path: 'x' } }] } },
+      { type: 'result', subtype: 'success', result: 'ok' },
+    ), { lineTimesMs: [100, 150, 160, 170, 200], elapsedMs: 210 });
+    expect(cliParsed).toMatchObject({
+      cliInitMs: 100,
+      firstEventMs: 150,
+      postInitFirstMs: 50,
+      duplicates: 1,
+      toolDuplicates: 1,
+    });
+
+    // Exact Host transcript entry shape: { kind: 'tool-call', toolCallId, name, input }
+    const hostShapeParsed = parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 100, endedAtMs: 300,
+      events: [
+        frame(120, { kind: 'tool-call', toolCallId: 'tc-1', name: 'box_read_file', input: { path: 'a.mjs', limit: 10 } }),
+        frame(130, { kind: 'tool-call', toolCallId: 'tc-2', name: 'box_read_file', input: { limit: 10, path: 'a.mjs' } }),
+        frame(290, { kind: 'turn-ended', status: 'completed' }),
+      ],
+    });
+    expect(hostShapeParsed).toMatchObject({
+      toolCalls: 2,
+      toolDuplicates: 1,
+      duplicates: 1,
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('does not subtract estimated Turn 0 cost from Turn 1 reported Claude cost when Turn 0 omits total_cost_usd', async () => {
+    const t0 = scoreTurn(metric({ costUsd: 0.25 }), { pass: true }, 'auto/deepseek-v4.1-flash', false, undefined, 'claude', 0);
+    expect(t0.reportedSessionCostUsd).toBeCloseTo(0.25, 9);
+
+    const dir = temporary();
+    const countFile = path.join(dir, 'turn-count.txt');
+    fs.writeFileSync(countFile, '0');
+    const sol0 = solutionFor('multi-turn-followup', 0);
+    const sol1 = solutionFor('multi-turn-followup', 1);
+    const claudeBin = path.join(dir, 'claude');
+    // Turn 0 omits total_cost_usd while reporting token usage on a priced model (gpt-6.3-astra),
+    // so Turn 0 receives a non-null estimated costUsd while reportedSessionCostUsd stays undefined.
+    // Turn 1 reports total_cost_usd = 0.05 and must keep 0.05 (NOT 0.05 - estimated).
+    const turn0Out = jsonl(
+      { type: 'system', subtype: 'init', session_id: 'claude-cost-sess', model: 'gpt-6.3-astra' },
+      { type: 'result', subtype: 'success', result: sol0.text, usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 100 } },
+    );
+    const turn1Out = jsonl(
+      { type: 'system', subtype: 'init', session_id: 'claude-cost-sess', model: 'gpt-6.3-astra' },
+      { type: 'result', subtype: 'success', result: sol1.text, total_cost_usd: 0.05, usage: { input_tokens: 1500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 150 } },
+    );
+    const writeFile = (turn: number) => Buffer.from(solutionFor('multi-turn-followup', turn).files['render.mjs']!).toString('base64');
+    fs.writeFileSync(claudeBin, [
+      '#!/bin/sh',
+      `n=$(cat '${countFile}')`,
+      `echo $((n + 1)) > '${countFile}'`,
+      'if [ "$n" = "0" ]; then',
+      `  node -e "require('fs').writeFileSync('render.mjs', Buffer.from('${writeFile(0)}', 'base64'))"`,
+      `  printf '%s\\n' '${turn0Out}'`,
+      'else',
+      `  node -e "require('fs').writeFileSync('render.mjs', Buffer.from('${writeFile(1)}', 'base64'))"`,
+      `  printf '%s\\n' '${turn1Out}'`,
+      'fi',
+    ].join('\n'), { mode: 0o700 });
+    vi.stubEnv('PATH', dir + path.delimiter + process.env.PATH);
+    vi.stubEnv('BENCH_CLAUDE_COST_KEY', 'dummy-key');
+
+    const fullRow = await runTask('claude', 'multi-turn-followup', {
+      mock: false,
+      timeoutMs: 15_000,
+      model: 'gpt-6.3-astra',
+      baseUrl: 'https://relay.invalid',
+      keyEnv: 'BENCH_CLAUDE_COST_KEY',
+    }, undefined, { PATH: process.env.PATH, BENCH_CLAUDE_COST_KEY: 'dummy-key' });
+    expect(fullRow.status).toBe('PASS');
+    expect(fullRow.sessionContinued).toBe(true);
+    expect(fullRow.turns).toHaveLength(2);
+    expect(fullRow.turns[0]!.reportedSessionCostUsd).toBeUndefined();
+    expect(fullRow.turns[0]!.costUsd).toBeGreaterThan(0);
+    expect(fullRow.turns[1]!.costUsd).toBeCloseTo(0.05, 9);
+    expect(fullRow.turns[1]!.reportedSessionCostUsd).toBeCloseTo(0.05, 9);
+  });
+
+  it('computes passingOnly subtotals, medianPassWallMs, and renders partial telemetry table', () => {
+    const model = 'auto/deepseek-v4.1-flash';
+    const pass1: TaskResult = {
+      runner: 'opencode', backend: 'live-cli', model, task: 'bugfix-unit-test', timeoutMs: 5000, status: 'PASS',
+      turns: [scoreTurn(metric({ elapsedMs: 100, inputTokens: 1000, cachedTokens: 600, outputTokens: 100, reasoningTokens: 50 }), { pass: true }, model, false, undefined, 'opencode')],
+    };
+    const pass2: TaskResult = {
+      runner: 'opencode', backend: 'live-cli', model, task: 'read-only-arch-audit', timeoutMs: 5000, status: 'PASS',
+      turns: [scoreTurn(metric({ elapsedMs: 300, inputTokens: 2000, cachedTokens: 1800, outputTokens: 200, reasoningTokens: 0 }), { pass: true }, model, false, undefined, 'opencode')],
+    };
+    const failNoTel: TaskResult = {
+      runner: 'opencode', backend: 'live-cli', model, task: 'noisy-log-triage', timeoutMs: 5000, status: 'TIMEOUT',
+      turns: [scoreTurn(metric({ status: 'TIMEOUT', elapsedMs: 90_000, inputTokens: null, cachedTokens: null, outputTokens: null }), { pass: false }, model, false, undefined, 'opencode')],
+    };
+    const report = buildReport([pass1, pass2, failNoTel]);
+    expect(report.summary[0]).toMatchObject({
+      passed: 2,
+      tasks: 3,
+      medianPassWallMs: 200,
+      inputTokens: null,
+      passingOnly: {
+        passingTasks: 2,
+        passingMeasuredTasks: 2,
+        passingInputTokens: 3000,
+        passingCachedTokens: 2400,
+        passingCacheHitPct: 80,
+        passingOutputTokens: 300,
+      },
+    });
+    const md = markdown(report);
+    expect(md).toContain('### Passing-Task Subtotals (Partial Telemetry)');
+    expect(md).toContain('| opencode / live-cli / auto/deepseek-v4.1-flash | 2 | 2 | 3000 | 2400 | 80.00% | 300 |');
+  });
+
+  it('sanitizes diagnostics, omits --auto on readOnly opencode, and parses --suite realworld|all, --seed, and --rokbot-streaming', async () => {
+    expect(sanitizeDiagnostic('FORMAT_EXTRA_TEXT\nline2\t/Users/alice/secret/file.ts')).toBe('FORMAT_EXTRA_TEXT line2 <path>');
+    expect(sanitizeDiagnostic('sk-1234567890abcdefghijklmnop')).toBeUndefined();
+    expect(sanitizeDiagnostic('')).toBeUndefined();
+    const row = await runTask('rokbot', 'read-only-arch-audit', { mock: true, timeoutMs: 1000 }, async () => ({
+      run: async () => metric({ text: 'extra text' }),
+      close: async () => {},
+    }));
+    expect(row.status).toBe('FAIL');
+
+    const scoredWithDiag = scoreTurn(metric(), { pass: false, reason: 'ROOT_CODE_MISMATCH', diagnostic: 'FORMAT_EXTRA_TEXT' }, 'test', false);
+    expect(scoredWithDiag.diagnostic).toBe('FORMAT_EXTRA_TEXT');
+    const md = markdown(buildReport([{
+      runner: 'rokbot', backend: 'live-provider', model: 'test', task: 'noisy-log-triage', timeoutMs: 1000,
+      status: 'FAIL', reason: 'ROOT_CODE_MISMATCH', diagnostic: 'FORMAT_EXTRA_TEXT', turns: [scoredWithDiag],
+    }], undefined, {
+      config: { suite: 'realworld', runs: 1, concurrency: 2, schedule: 'interleaved', seed: 42, rokbotSingleHost: false, rokbotStreaming: false, rokbotToolPolicy: 'scoped-file-only (10 allowed tools, shell denied)' },
+    }));
+    expect(md).toContain('## Run Configuration');
+    expect(md).toContain('ROOT_CODE_MISMATCH (FORMAT_EXTRA_TEXT)');
+    expect(md).toContain('| Seed | 42 |');
+    expect(md).toContain('| RokBot streaming | false |');
+
+    // Symmetric readOnly opencode omits --auto; readOnly tool policy denies write tools.
+    const ws = fixture('bugfix-unit-test');
+    expect(cliArgs('opencode', { workspace: ws, turn: 0, prompt: 'OK', options: { mock: false, timeoutMs: 1000, model: 'm', readOnly: true } }))
+      .not.toContain('--auto');
+    expect(cliArgs('opencode', { workspace: ws, turn: 0, prompt: 'OK', options: { mock: false, timeoutMs: 1000, model: 'm', readOnly: false } }))
+      .toContain('--auto');
+    expect(BENCH_READ_ONLY_FILE_TOOLS.box_read_file).toBe('allow');
+    expect(BENCH_READ_ONLY_FILE_TOOLS.box_write_file).toBe('deny');
+    expect(BENCH_READ_ONLY_FILE_TOOLS.box_apply_edits).toBe('deny');
+
+    // --suite realworld, --suite all, --seed, --rokbot-streaming.
+    const rw = parseOptions(['--mock', '--suite', 'realworld', '--seed', '7']);
+    expect(rw.suite).toBe('realworld');
+    expect(rw.tasks).toEqual(realworldTaskIds);
+    expect(rw.seed).toBe(7);
+    expect(rw.options.rokbot.seed).toBe(7);
+    expect(rw.options.rokbot.streamingReplies).toBeUndefined();
+    const all = parseOptions(['--mock', '--suite', 'all', '--rokbot-streaming']);
+    expect(all.suite).toBe('all');
+    expect(all.tasks).toEqual(taskIds);
+    expect(all.options.rokbot.streamingReplies).toBe(true);
+    expect(() => parseOptions(['--seed', '-1'])).toThrow(/--seed/);
+    expect(() => parseOptions(['--seed', 'abc'])).toThrow(/--seed/);
   });
 });

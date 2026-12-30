@@ -143,8 +143,9 @@ function fmtCaseWeightTag(weight: number | undefined): string {
 
 function fmtSubScores(sub: CaseSubScores | undefined): string {
   if (!sub) return '—';
+  const latencyPart = sub.latency === null ? '-' : String(Math.round(sub.latency));
   const cachePart = sub.cache === null ? '-' : String(Math.round(sub.cache));
-  return `${Math.round(sub.correctness)}/${Math.round(sub.latency)}/${cachePart}/${Math.round(sub.efficiency)}/${Math.round(sub.hygiene)}`;
+  return `${Math.round(sub.correctness)}/${latencyPart}/${cachePart}/${Math.round(sub.efficiency)}/${Math.round(sub.hygiene)}`;
 }
 
 export function summarizeContinuity(cases: readonly CaseExecutionResult[]): WireSummary {
@@ -233,6 +234,12 @@ export function renderSingleMarkdown(report: HostBenchmarkReport): string {
   const lines: string[] = [
     `# RokBot Host UX Benchmark — ${report.target.label}`,
     '',
+    ...(report.tier === 'deterministic'
+      ? [
+          '> **Deterministic Protocol & Invariant Regression Gate**: Loopback mock TTFT and estimated KV cache hit measure Host overhead & prefix continuity, NOT real LLM quality or end-user latency.',
+          '',
+        ]
+      : []),
     ...gateMarkdown(report),
     `- **Time**: ${report.createdAtIso}`,
     `- **Tier / Suite / Mode / Runs**: \`${report.tier}\` / \`${report.suite}\` / \`${report.target.mode}\` / \`${report.runs}\``,
@@ -298,6 +305,12 @@ export function renderAbMarkdown(report: AbBenchmarkReport): string {
   const lines: string[] = [
     `# RokBot Host UX A/B Benchmark Report`,
     '',
+    ...(report.tier === 'deterministic'
+      ? [
+          '> **Deterministic Protocol & Invariant Regression Gate**: Loopback mock TTFT and estimated KV cache hit measure Host overhead & prefix continuity, NOT real LLM quality or end-user latency.',
+          '',
+        ]
+      : []),
     ...gateMarkdown(report.base, 'Base '),
     ...gateMarkdown(report.head, 'Head '),
     `- **Base classified continuity**: ${fmtContinuity(report.base)}`,

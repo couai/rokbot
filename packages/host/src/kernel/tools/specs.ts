@@ -60,4 +60,5 @@ export const CUA_KERNEL_TOOL_SPECS: ToolSpec[] = CUA_DRIVER_TOOLS.map((t) => ({
   name: `${CUA_TOOL_PREFIX}${t.name}`,
   description: t.description,
   parameters: t.inputSchema ?? { type: 'object', properties: {} },
+  readOnlyHint: t.readOnlyHint ?? false,
 }));

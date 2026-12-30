@@ -157,7 +157,10 @@ export function extractPptxText(buf: Buffer): string {
       const relsXml = relsEntry.readBuffer().toString('utf8');
       const mNote = /Target="([^"]*notesSlides\/notesSlide\d+\.xml)"/i.exec(relsXml);
       if (mNote?.[1]) {
-        const notePath = path.posix.normalize(path.posix.join('ppt/slides', mNote[1]));
+        const target = mNote[1];
+        const notePath = target.startsWith('/')
+          ? path.posix.normalize(target.replace(/^\/+/, ''))
+          : path.posix.normalize(path.posix.join('ppt/slides', target));
         const noteEntry = entryByName.get(notePath);
         if (noteEntry) {
           consumedNotes.add(noteEntry.name);
@@ -218,9 +221,9 @@ function decodeWinAnsiCode(code: number): string {
   return WIN_ANSI_C1_MAP[code] ?? String.fromCharCode(code);
 }
 
-function unescapePdfLiteral(s: string): string {
+function unescapePdfLiteralBytes(s: string): string {
   // Single-pass PDF escape decoding so `\\` followed by digits never re-triggers octal escapes
-  const unescaped = s.replace(/\\(\r\n|\n|\r|[0-7]{1,3}|[\s\S])?/g, (_, esc?: string) => {
+  return s.replace(/\\(\r\n|\n|\r|[0-7]{1,3}|[\s\S])?/g, (_, esc?: string) => {
     if (!esc || esc === '\r\n' || esc === '\n' || esc === '\r') return '';
     if (esc === 'n') return '\n';
     if (esc === 'r') return '\r';
@@ -231,6 +234,10 @@ function unescapePdfLiteral(s: string): string {
     if (/^[0-7]{1,3}$/.test(esc)) return String.fromCharCode(parseInt(esc, 8) & 0xff);
     return esc;
   });
+}
+
+function unescapePdfLiteral(s: string): string {
+  const unescaped = unescapePdfLiteralBytes(s);
   if (unescaped.length >= 2 && unescaped.charCodeAt(0) === 0xfe && unescaped.charCodeAt(1) === 0xff) {
     let utf16 = '';
     for (let i = 2; i + 1 < unescaped.length; i += 2) {
@@ -240,6 +247,16 @@ function unescapePdfLiteral(s: string): string {
     return utf16;
   }
   return unescaped.replace(/[\x80-\x9f]/g, (ch) => decodeWinAnsiCode(ch.charCodeAt(0)));
+}
+
+function decodePdfLiteralText(literal: string, cmap: PdfToUnicodeCMap | null): string {
+  if (!cmap) return unescapePdfLiteral(literal);
+  const rawBytes = unescapePdfLiteralBytes(literal);
+  let hex = '';
+  for (let i = 0; i < rawBytes.length; i++) {
+    hex += (rawBytes.charCodeAt(i) & 0xff).toString(16).padStart(2, '0').toUpperCase();
+  }
+  return decodePdfHexString(hex, cmap);
 }
 
 export const BOX_VISION_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -1023,7 +1040,7 @@ function collectPdfTextOperatorsFromBlock(block: string, out: string[], fontCtx?
       const p = skipPdfInlineWsAndComments(block, lit.nextIdx);
       const afterOp = matchShowTextOp(p);
       if (afterOp !== null) {
-        const raw = unescapePdfLiteral(lit.literal);
+        const raw = decodePdfLiteralText(lit.literal, activeCMap());
         if (raw && !hasInvalidExtractedControlChars(raw)) {
           const t = raw.trim();
           if (t) out.push(t);
@@ -1069,7 +1086,7 @@ function collectPdfTextOperatorsFromBlock(block: string, out: string[], fontCtx?
             p++;
             continue;
           }
-          const piece = unescapePdfLiteral(lit.literal);
+          const piece = decodePdfLiteralText(lit.literal, activeCMap());
           if (piece && !hasInvalidExtractedControlChars(piece)) {
             if (pendingSpace && !/^\s/.test(piece)) pieces.push(' ');
             pendingSpace = false;

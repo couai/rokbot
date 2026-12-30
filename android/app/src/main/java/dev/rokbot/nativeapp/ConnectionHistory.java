@@ -47,6 +47,7 @@ public final class ConnectionHistory {
         String customName;
         String reportedGatewayUrl;
         String tailcatLink;
+        Boolean preferTailcat;
         long lastUsedAt;
         String tokenHash;
         String sealedToken;
@@ -122,6 +123,7 @@ public final class ConnectionHistory {
                 if (customName != null) o.put("customName", customName);
                 if (reportedGatewayUrl != null) o.put("reportedGatewayUrl", reportedGatewayUrl);
                 if (tailcatLink != null && !tailcatLink.isEmpty()) o.put("tailcatLink", tailcatLink);
+                if (preferTailcat != null) o.put("preferTailcat", preferTailcat.booleanValue());
                 o.put("lastUsedAt", lastUsedAt);
                 if (tokenHash != null) o.put("tokenHash", tokenHash);
                 if (sealedToken != null) o.put("sealedToken", sealedToken);
@@ -146,6 +148,9 @@ public final class ConnectionHistory {
             e.customName = optNullable(o, "customName");
             e.reportedGatewayUrl = optNullable(o, "reportedGatewayUrl");
             e.tailcatLink = optNullable(o, "tailcatLink");
+            if (o.has("preferTailcat") && !o.isNull("preferTailcat")) {
+                e.preferTailcat = o.optBoolean("preferTailcat");
+            }
             e.lastUsedAt = o.optLong("lastUsedAt", 0L);
             e.tokenHash = optNullable(o, "tokenHash");
             e.sealedToken = optNullable(o, "sealedToken");
@@ -465,6 +470,7 @@ public final class ConnectionHistory {
         e.reportedGatewayUrl = Storage.getReportedGatewayUrl(context);
         String tcLink = Storage.getTailcatLink(context);
         if (tcLink != null && !tcLink.isEmpty()) e.tailcatLink = tcLink;
+        e.preferTailcat = tailcat ? Boolean.valueOf(Storage.isPreferTailcat(context)) : Boolean.FALSE;
         String host = HostProfile.hostName(context);
         if (host != null && !host.isEmpty()) e.name = host;
         e.lastUsedAt = System.currentTimeMillis();
@@ -601,6 +607,8 @@ public final class ConnectionHistory {
         String lower = raw.toLowerCase(Locale.ROOT);
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null;
         try {
+            java.net.URI u = java.net.URI.create(raw);
+            if (GatewayEndpointRouter.isLoopbackHost(u.getHost())) return null;
             return HostApiClient.normalizeServerUrl(raw);
         } catch (Throwable ignored) {
             while (raw.endsWith("/")) raw = raw.substring(0, raw.length() - 1);
@@ -629,6 +637,8 @@ public final class ConnectionHistory {
         if (target.isTailcat()) {
             String identity = target.sealedIdentity != null ? Storage.openFromHistory(target.sealedIdentity) : null;
             String fallbackUrl = resolveFallbackServerUrl(target);
+            boolean targetPreferTailcat = fallbackUrl == null
+                    || (target.preferTailcat != null ? target.preferTailcat.booleanValue() : true);
             boolean switchedDirectFallback = false;
             TailcatManager.TunnelSession pending = null;
             SwitchException tailcatFailure = null;
@@ -643,7 +653,9 @@ public final class ConnectionHistory {
                     int tcConnectMs = fallbackUrl != null ? 4000 : 10000;
                     int tcReadMs = fallbackUrl != null ? 6000 : 20000;
                     status = verify(app, pending.localUrl, token, tcConnectMs, tcReadMs);
-                    Storage.saveTailcatCredentials(app, token, pending.link, target.deviceId, pending.identityJson, target.reportedGatewayUrl);
+                    Storage.saveTailcatCredentials(app, token, pending.link, target.deviceId, pending.identityJson,
+                            fallbackUrl != null ? fallbackUrl : "");
+                    Storage.setPreferTailcat(app, targetPreferTailcat);
                     TailcatManager.get().commitPending(pending);
                 } catch (SwitchException se) {
                     TailcatManager.get().dropPending(pending);
@@ -662,7 +674,7 @@ public final class ConnectionHistory {
                 }
                 status = verify(app, fallbackUrl, token, 10000, 20000);
                 // Preserve tailcatLink so background recovery upgrades seamlessly without wiping Tailcat.
-                Storage.saveDualPathCredentials(app, token, fallbackUrl, target.address, target.deviceId, identity, Storage.isPreferTailcat(app));
+                Storage.saveDualPathCredentials(app, token, fallbackUrl, target.address, target.deviceId, identity, targetPreferTailcat);
                 TailcatManager.get().markFallbackActive(20_000L);
                 switchedDirectFallback = true;
             }

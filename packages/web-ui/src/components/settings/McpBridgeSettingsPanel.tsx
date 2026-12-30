@@ -20,6 +20,7 @@ import { api, getDesktopBridge, type DesktopMcpClientInfo } from '@/transport';
 type McpStatusData = Awaited<ReturnType<typeof api.getMcpStatus>>;
 type McpTokenItem = Awaited<ReturnType<typeof api.listMcpTokens>>[number];
 type McpHandoffItem = Awaited<ReturnType<typeof api.listMcpHandoffs>>[number];
+type AcpAgentItem = Awaited<ReturnType<typeof api.listAcpAgents>>['agents'][number];
 
 const SCOPE_OPTIONS = [
   { id: 'read', zh: '读取对话/附件', en: 'Read Chats/Files' },
@@ -57,6 +58,8 @@ export const McpBridgeSettingsPanel: React.FC = () => {
   const [clients, setClients] = useState<DesktopMcpClientInfo[]>([]);
   const [tokens, setTokens] = useState<McpTokenItem[]>([]);
   const [handoffs, setHandoffs] = useState<McpHandoffItem[]>([]);
+  const [acpAgents, setAcpAgents] = useState<AcpAgentItem[]>([]);
+  const [acpCanConfigure, setAcpCanConfigure] = useState(isAdmin);
   const [busyTool, setBusyTool] = useState<string | null>(null);
   const [selectedSnippetTool, setSelectedSnippetTool] = useState<string>('antigravity');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -83,14 +86,19 @@ export const McpBridgeSettingsPanel: React.FC = () => {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [st, toks, hos] = await Promise.all([
+      const [st, toks, hos, acpRes] = await Promise.all([
         api.getMcpStatus(),
         api.listMcpTokens(),
         api.listMcpHandoffs({ limit: 12 }),
+        typeof api.listAcpAgents === 'function'
+          ? api.listAcpAgents().catch(() => ({ ok: true, agents: [], canConfigure: isAdmin }))
+          : Promise.resolve({ ok: true, agents: [], canConfigure: isAdmin }),
       ]);
       setStatus(st);
       setTokens(toks);
       setHandoffs(hos);
+      setAcpAgents(Array.isArray(acpRes?.agents) ? acpRes.agents : []);
+      setAcpCanConfigure(Boolean(acpRes?.canConfigure ?? isAdmin));
       if (desktopMcp) {
         setClients(await desktopMcp.detectClients());
       } else if (isAdmin) {
@@ -542,6 +550,75 @@ export const McpBridgeSettingsPanel: React.FC = () => {
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+      {/* Section 5: ACP Agents (RokBot -> External Coding Agents) */}
+      <section data-testid="acp-agents-settings-section" className="space-y-2 pt-2 border-t border-[var(--rok-border-subtle)]">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <span className="text-[12px] font-semibold text-[var(--rok-text-primary)]">
+              {bi('让 RokBot 调用外部编程 Agent（ACP Agents）', 'RokBot → External Coding Agents (ACP)', lang)}
+            </span>
+            <p className="text-[11px] text-[var(--rok-text-muted)] mt-0.5">
+              {bi(
+                '上述 MCP 桥接让外部工具调用 RokBot；此处展示当前账号可用的外部 ACP Coding Agent（由管理员统一配置）。',
+                'MCP above lets external tools call RokBot; below lists external ACP coding agents RokBot can invoke (managed by admins).',
+                lang,
+              )}
+            </p>
+          </div>
+          {(acpCanConfigure || isAdmin) && (
+            <a
+              href="/admin/#/execution"
+              target="_blank"
+              rel="noreferrer"
+              data-testid="acp-open-admin-link"
+              className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11px] font-medium inline-flex items-center gap-1 text-[var(--rok-text-primary)] no-underline shrink-0"
+            >
+              {bi('前往 Admin 配置', 'Configure in Admin', lang)}
+            </a>
+          )}
+        </div>
+        <div className="rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] divide-y divide-[var(--rok-border-subtle)] overflow-hidden">
+          {acpAgents.length === 0 ? (
+            <div className="p-4 text-[12.5px] text-[var(--rok-text-muted)]">
+              {bi(
+                '暂无可用的外部 ACP Agent。管理员可在管理后台「执行环境 → 外部 ACP Agent」中添加并按范围授权。',
+                'No external ACP agents available. Admins can add and share agents under Admin → Execution → External ACP Agents.',
+                lang,
+              )}
+            </div>
+          ) : (
+            acpAgents.map((ag) => (
+              <div key={ag.id} className="p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[12.5px] font-semibold text-[var(--rok-text-primary)]">
+                      {ag.name}
+                    </span>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]">
+                      {ag.id}
+                    </span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--rok-blue-accent)]/12 text-[var(--rok-blue-accent)] font-medium">
+                      {ag.sandbox}
+                    </span>
+                    {ag.accessScope && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]">
+                        {ag.accessScope}
+                      </span>
+                    )}
+                  </div>
+                  {(ag.description || ag.defaultModel || ag.defaultMode) && (
+                    <div className="text-[11px] text-[var(--rok-text-muted)] truncate mt-0.5">
+                      {[ag.description, ag.defaultModel ? `model: ${ag.defaultModel}` : '', ag.defaultMode ? `mode: ${ag.defaultMode}` : '']
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </div>
+                  )}
                 </div>
               </div>
             ))

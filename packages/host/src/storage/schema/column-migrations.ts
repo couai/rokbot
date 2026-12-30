@@ -37,6 +37,7 @@ export function migrateLegacyColumns(db: Database.Database): void {
   ensureColumn(db, 'automations', 'event_trigger_json', 'TEXT');
   ensureColumn(db, 'automations', 'delivery_target', 'TEXT');
   ensureColumn(db, 'automations', 'unattended_policy', "TEXT NOT NULL DEFAULT 'ask'");
+  ensureColumn(db, 'automations', 'extra_allowed_tools_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'automations', 'plugin_id', 'TEXT');
   ensureColumn(db, 'automations', 'plugin_payload_json', 'TEXT');
   try {
@@ -48,6 +49,8 @@ export function migrateLegacyColumns(db: Database.Database): void {
   ensureColumn(db, 'skills', 'version', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'skills', 'author_type', "TEXT NOT NULL DEFAULT 'user'");
   ensureColumn(db, 'skills', 'turn_id', 'TEXT');
+  ensureColumn(db, 'skills', 'status', "TEXT NOT NULL DEFAULT 'active'");
+  ensureColumn(db, 'skills', 'eval_json', 'TEXT');
   ensureColumn(db, 'trays', 'category', "TEXT NOT NULL DEFAULT 'system'");
   ensureColumn(db, 'trays', 'severity', "TEXT NOT NULL DEFAULT 'warning'");
   ensureColumn(db, 'trays', 'resource_id', 'TEXT');

@@ -184,6 +184,7 @@ export async function spawnHostProcess(opts: {
           ...process.env,
           ROKBOT_DEMO_LLM: '0',
           ROKBOT_DATA_DIR: dataDir,
+          ROKBOT_BENCH_WIRE_META: '1',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
@@ -809,18 +810,22 @@ export class HostBenchClient {
     const listener = (evt: SseEventEnvelope) => {
       if (evt.channel === 'transcript' && evt.payload.agentId === agentId) {
         const entry = evt.payload.entry as TranscriptEntryLike | undefined;
+        if (entry?.kind === 'tool-progress') return;
         if (entry?.id && sinceEntryIds.has(entry.id)) return;
         sseEventCount += 1;
         sseTimestamps.push(evt.atMs);
 
         if (entry) {
-          if (firstActivityAtMs === null && entry.kind !== 'turn-started' && entry.kind !== 'message') {
+          if (
+            firstActivityAtMs === null &&
+            entry.kind !== 'turn-started' &&
+            entry.kind !== 'message'
+          ) {
             firstActivityAtMs = evt.atMs;
           }
           if (
             entry.kind === 'tool-call' ||
             entry.kind === 'tool-result' ||
-            entry.kind === 'tool-progress' ||
             entry.kind === 'progress' ||
             entry.kind === 'worker-progress' ||
             entry.streaming === true

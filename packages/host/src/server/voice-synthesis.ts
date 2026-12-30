@@ -532,17 +532,30 @@ function splitBareUrlAndTrailingProse(rawUrl: string): { urlPart: string; traili
   };
 }
 
+function hasValidUrlAuthority(urlPart: string): boolean {
+  const schemeSep = urlPart.indexOf('://');
+  if (schemeSep < 0) return false;
+  const authStart = schemeSep + 3;
+  if (authStart >= urlPart.length) return false;
+  const firstCh = urlPart[authStart]!;
+  return firstCh !== '/' && firstCh !== '?' && firstCh !== '#';
+}
+
+function stripBareUrls(input: string): string {
+  return input.replace(BARE_URL_SCAN_RE, (rawMatch) => {
+    const { urlPart, trailingProse } = splitBareUrlAndTrailingProse(rawMatch);
+    const cleanedTrailing = trailingProse && trailingProse !== rawMatch ? stripBareUrls(trailingProse) : trailingProse;
+    if (!hasValidUrlAuthority(urlPart)) {
+      return `${urlPart}${cleanedTrailing}`;
+    }
+    const commaIdx = findEarliestProseCommaInUrl(urlPart);
+    return `${commaIdx >= 0 ? urlPart.slice(commaIdx) : ''}${cleanedTrailing}`;
+  });
+}
+
 function normalizeSpeechText(text: string, opts?: { preserveMentionUnderscores?: boolean }): string {
   const withoutLinks = stripMarkdownLinksLinear(text.replace(/```[\s\S]*?```/g, ' '));
-  const withoutMarkup = withoutLinks
-    .replace(/<https?:\/\/[^><\s]+>/gi, '')
-    // Only stop bare URLs at whitespace, quotes/brackets, or CJK sentence punctuation; keep apostrophe/em-dash continuations inside IDN hostnames and path/query/fragment segments while preserving prose attached immediately after a bare authority.
-    .replace(BARE_URL_SCAN_RE, (rawMatch) => {
-      const { urlPart, trailingProse } = splitBareUrlAndTrailingProse(rawMatch);
-      if (!urlPart || urlPart.length <= 8) return rawMatch;
-      const commaIdx = findEarliestProseCommaInUrl(urlPart);
-      return `${commaIdx >= 0 ? urlPart.slice(commaIdx) : ''}${trailingProse}`;
-    })
+  const withoutMarkup = stripBareUrls(withoutLinks.replace(/<https?:\/\/[^><\s]+>/gi, ''))
     .replace(/(^|\n)[ \t]{0,3}#{1,6}[ \t]+/g, '$1')
     .replace(/(^|\n)[ \t]*>[ \t]?/g, '$1');
   const cleanedMarks = opts?.preserveMentionUnderscores

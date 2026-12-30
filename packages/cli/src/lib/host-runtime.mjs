@@ -34,19 +34,127 @@ export function isPidAlive(pid) {
   }
 }
 
+function resolveDataDir(home, env = process.env) {
+  const instEnv = readInstanceEnv(home);
+  const raw = env.ROKBOT_DATA_DIR?.trim() || instEnv.ROKBOT_DATA_DIR?.trim() || '';
+  return raw ? path.resolve(home, expandHome(raw)) : path.join(home, 'data');
+}
+
+function readNativeHostVersion(entryPath) {
+  const root = nativeHostRootDir(entryPath);
+  for (const file of ['package.json', '.rokbot-installed.json']) {
+    try {
+      const full = path.join(root, file);
+      if (!fs.existsSync(full)) continue;
+      const parsed = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const ver = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+      if (ver) return ver;
+    } catch {
+      // ignore invalid metadata
+    }
+  }
+  return null;
+}
+
+function parseSemver(raw) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(raw || '').trim());
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split('.') : null,
+  };
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  for (const key of ['major', 'minor', 'patch']) {
+    if (pa[key] !== pb[key]) return pa[key] < pb[key] ? -1 : 1;
+  }
+  if (!pa.prerelease && !pb.prerelease) return 0;
+  if (!pa.prerelease) return 1;
+  if (!pb.prerelease) return -1;
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const sa = pa.prerelease[i];
+    const sb = pb.prerelease[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    const aNum = /^\d+$/.test(sa);
+    const bNum = /^\d+$/.test(sb);
+    if (aNum && bNum) {
+      const na = Number(sa);
+      const nb = Number(sb);
+      if (na !== nb) return na < nb ? -1 : 1;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else if (sa !== sb) {
+      return sa < sb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+function isDefaultInstanceHostEntry(home, entryPath) {
+  if (!home || !entryPath) return false;
+  const norm = normalizePathForCompare(entryPath);
+  const defaultEntries = [
+    path.join(home, 'host', 'dist', 'cli.standalone.mjs'),
+    path.join(home, 'host', 'cli.standalone.mjs'),
+  ];
+  return defaultEntries.some((cand) => norm === normalizePathForCompare(cand));
+}
+
+function pickNewerManaged(selfCand, instCand) {
+  const selfExists = Boolean(selfCand?.entry && fs.existsSync(selfCand.entry));
+  const instExists = Boolean(instCand?.entry && fs.existsSync(instCand.entry));
+  if (selfExists && !instExists) return selfCand;
+  if (!selfExists && instExists) return instCand;
+  if (!selfExists && !instExists) return null;
+  const vSelf = readNativeHostVersion(selfCand.entry);
+  const vInst = readNativeHostVersion(instCand.entry);
+  const cmp = vSelf && vInst ? compareSemver(vSelf, vInst) : null;
+  if (cmp !== null && cmp < 0) return instCand;
+  return selfCand;
+}
+
 export function findNativeHostEntry(home, state = {}, env = process.env) {
-  const candidates = [];
-  if (env.ROKBOT_HOST_BIN?.trim()) candidates.push({ entry: path.resolve(env.ROKBOT_HOST_BIN.trim()), source: 'env:ROKBOT_HOST_BIN' });
-  if (state?.hostEntry) candidates.push({ entry: path.resolve(state.hostEntry), source: 'state' });
-  candidates.push(
-    { entry: path.join(home, 'data', 'host-dist-active', 'dist', 'cli.standalone.mjs'), source: 'self-updated' },
+  if (env.ROKBOT_HOST_BIN?.trim()) {
+    const envEntry = path.resolve(env.ROKBOT_HOST_BIN.trim());
+    if (fs.existsSync(envEntry)) return { entry: envEntry, source: 'env:ROKBOT_HOST_BIN' };
+  }
+  const dataDir = resolveDataDir(home, env);
+  const selfUpdatedCandidate = {
+    entry: path.join(dataDir, 'host-dist-active', 'dist', 'cli.standalone.mjs'),
+    source: 'self-updated',
+  };
+  const instanceCandidates = [
     { entry: path.join(home, 'host', 'dist', 'cli.standalone.mjs'), source: 'instance' },
     { entry: path.join(home, 'host', 'cli.standalone.mjs'), source: 'instance' },
-    { entry: path.resolve(process.cwd(), 'packages', 'host', 'dist', 'cli.standalone.mjs'), source: 'cwd' },
-  );
-  for (const c of candidates) {
-    if (c.entry && fs.existsSync(c.entry)) return c;
+  ];
+  const existingInstance = instanceCandidates.find((c) => fs.existsSync(c.entry)) || null;
+
+  if (state?.hostEntry) {
+    const stateEntry = path.resolve(state.hostEntry);
+    if (normalizePathForCompare(stateEntry) === normalizePathForCompare(selfUpdatedCandidate.entry)) {
+      const picked = pickNewerManaged(selfUpdatedCandidate, existingInstance);
+      if (picked) return picked;
+    } else if (isDefaultInstanceHostEntry(home, stateEntry)) {
+      const picked = pickNewerManaged(selfUpdatedCandidate, { entry: stateEntry, source: 'state' });
+      if (picked) return picked;
+    } else if (fs.existsSync(stateEntry)) {
+      return { entry: stateEntry, source: 'state' };
+    }
+  } else {
+    const picked = pickNewerManaged(selfUpdatedCandidate, existingInstance);
+    if (picked) return picked;
   }
+
+  const cwdEntry = path.resolve(process.cwd(), 'packages', 'host', 'dist', 'cli.standalone.mjs');
+  if (fs.existsSync(cwdEntry)) return { entry: cwdEntry, source: 'cwd' };
   return null;
 }
 
@@ -220,9 +328,13 @@ export function isManagedNativeHostEntry(home, foundOrEntry) {
   const resolvedHome = normalizePathForCompare(home);
   const rawRootResolved = path.resolve(rawRoot);
   const rawRootReal = normalizePathForCompare(rawRoot);
+  const customActiveRoot = path.join(resolveDataDir(home), 'host-dist-active');
   const candidateManagedRoots = [
     path.join(home, 'host'),
     path.join(home, 'data', 'host-dist-active'),
+    ...(path.resolve(customActiveRoot) !== path.resolve(path.join(home, 'data', 'host-dist-active'))
+      ? [customActiveRoot]
+      : []),
   ];
   for (const candidate of candidateManagedRoots) {
     if (isSymlinkPath(candidate)) continue;

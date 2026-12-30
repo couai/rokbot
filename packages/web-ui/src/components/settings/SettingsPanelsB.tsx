@@ -461,7 +461,7 @@ export const SuggestionsSettingsPanel: React.FC = () => {
       : uiStreamingReplies,
   );
   const activeDisplayStyle: 'popover' | 'strip' =
-    settings?.displayStyle === 'strip' || settings?.displayStyle === 'popover'
+    settings?.displayStyle === 'popover' || settings?.displayStyle === 'strip'
       ? settings.displayStyle
       : suggestionsDisplayStyle;
   const [newPhrase, setNewPhrase] = useState('');
@@ -480,7 +480,7 @@ export const SuggestionsSettingsPanel: React.FC = () => {
         setSettings(res);
         setAiPromptDraft(res.aiPrompt ?? '');
         setCompletionPromptDraft(res.completionPrompt ?? '');
-        if (res.displayStyle === 'strip' || res.displayStyle === 'popover') {
+        if (res.displayStyle === 'popover' || res.displayStyle === 'strip') {
           setSuggestionsDisplayStyle(res.displayStyle);
         }
       })
@@ -705,8 +705,8 @@ export const SuggestionsSettingsPanel: React.FC = () => {
                       <div className="text-sm font-medium">{bi('展示样式', 'Display style', lang)}</div>
                       <div className="text-xs text-[var(--rok-text-muted)]">
                         {bi(
-                          '切换为向上轻量弹框（完整显示）或横滑胶囊浮条',
-                          'Switch between an upward popover list or a horizontal pill strip',
+                          '默认横滑胶囊条（不遮挡对话），也可切换为向上轻量弹框',
+                          'Default horizontal scrollable pill strip (non-blocking), or switch to an upward popover list',
                           lang,
                         )}
                       </div>
@@ -714,8 +714,8 @@ export const SuggestionsSettingsPanel: React.FC = () => {
                     <div className="inline-flex items-center rounded-full bg-[var(--rok-bg-surface-2)] p-0.5 border border-[var(--rok-border-subtle)] shrink-0">
                       {(
                         [
-                          { id: 'popover' as const, zh: '向上弹框', en: 'Upward popover' },
                           { id: 'strip' as const, zh: '横滑浮条', en: 'Horizontal strip' },
+                          { id: 'popover' as const, zh: '向上弹框', en: 'Upward popover' },
                         ] as const
                       ).map((opt) => {
                         const active = activeDisplayStyle === opt.id;

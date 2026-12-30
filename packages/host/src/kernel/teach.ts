@@ -398,6 +398,12 @@ export class TeachRecordingService {
     return lines.join('\n');
   }
 
+  private onDraftSkillCreated?: (info: { skillId: string; agentId: string; userId: string }) => void;
+
+  setDraftSkillCreatedHandler(handler: (info: { skillId: string; agentId: string; userId: string }) => void): void {
+    this.onDraftSkillCreated = handler;
+  }
+
   private persistSkillRow(
     agentId: string,
     userId: string,
@@ -405,6 +411,7 @@ export class TeachRecordingService {
     description: string,
     content: string,
     existingId?: string,
+    opts?: { status?: 'active' | 'draft'; evalJson?: string | null },
   ): string {
     const now = Date.now();
     if (existingId) {
@@ -416,12 +423,36 @@ export class TeachRecordingService {
       if (updated.changes > 0) return existingId;
     }
     const skillId = `sk-${uuid().slice(0, 10)}`;
+    const status = opts?.status ?? 'draft';
+    const evalJson =
+      opts?.evalJson !== undefined
+        ? opts.evalJson
+        : status === 'draft'
+          ? JSON.stringify({
+              status: 'pending',
+              ran: 0,
+              baselineToolCalls: 0,
+              candidateToolCalls: 0,
+              toolCallsDelta: 0,
+              newTools: [],
+              removedTools: [],
+              flagged: [],
+              updatedAtMs: now,
+            })
+          : null;
     this.db.db
       .prepare(
-        `INSERT INTO skills (id, agent_id, name, description, content, author_type, published_by_user_id, published, created_at_ms, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, 'teach', ?, 0, ?, ?)`,
+        `INSERT INTO skills (id, agent_id, name, description, content, author_type, published_by_user_id, published, status, eval_json, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, 'teach', ?, 0, ?, ?, ?, ?)`,
       )
-      .run(skillId, agentId, title, description, content, userId, now, now);
+      .run(skillId, agentId, title, description, content, userId, status, evalJson, now, now);
+    if (status === 'draft') {
+      try {
+        this.onDraftSkillCreated?.({ skillId, agentId, userId });
+      } catch {
+        // non-fatal background eval trigger
+      }
+    }
     return skillId;
   }
 

@@ -186,7 +186,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'mcp-bridge',
         zh: 'MCP 与编程工具',
         en: 'MCP & Coding Bridge',
-        subZh: '一键联结 Antigravity、Claude Code、Codex、Cursor 等编程工具与上下文交接',
+        subZh: '通过统一 MCP 与 ACP 桥接双向联结 Antigravity、Claude Code、Codex、Cursor 等编程工具与上下文交接',
         subEn: 'Connect Antigravity, Claude Code, Codex, Cursor & more via unified MCP + ACP bridge',
         icon: Terminal,
       },

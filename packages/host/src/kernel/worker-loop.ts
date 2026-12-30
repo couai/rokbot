@@ -50,9 +50,11 @@ export class WorkerLoop {
     const configuredCuaRoute = this.deps.db.getModelConfigRow().config.scenarioRoutes?.computerUse;
     const subScenario: ScenarioKey | undefined = isFork
       ? undefined
-      : params.subagentType === 'computerUse' && configuredCuaRoute?.profileId
-        ? 'computerUse'
-        : 'subagent';
+      : params.scenario
+        ? params.scenario
+        : params.subagentType === 'computerUse' && configuredCuaRoute?.profileId
+          ? 'computerUse'
+          : 'subagent';
     let routeSnapshot = this.deps.router.snapshotRoute(speaker.id, subScenario);
     let subCandidate = this.deps.router.resolveCandidates(speaker.id, subScenario, routeSnapshot)[0];
     const cachedForkParent = isFork ? this.deps.getSentPrefixState(`${conv.id}:${speaker.id}:chat`) : null;

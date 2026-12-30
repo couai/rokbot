@@ -19,6 +19,7 @@ import {
   isReadOnlyBoxCommand,
   type ToolExecutionResult,
 } from './tools.js';
+import { isToolDeniedByRolePolicy } from './tools/role-policy.js';
 import {
   capToolResultContent, journalFailure, journaledToolResult, interruptedToolReceipt, type ToolResultPublisher,
 } from './tool-results.js';
@@ -294,6 +295,44 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
       assertStepLive();
       if (tc.name === 'emit_user_form' || tc.name === 'emit_widget') {
         return { status: 'paused', kind: tc.name === 'emit_widget' ? 'widget' : 'user-form' };
+      }
+
+      if (isToolDeniedByRolePolicy(tc.name, step.role, step.automationRun)) {
+        const denyReason = 'Tool not available in automation runs';
+        deps.connectors?.recordAudit({
+          agentId: speaker.id,
+          requestId,
+          toolName: tc.name,
+          command: JSON.stringify(tc.arguments),
+          decision: 'deny',
+          reason: `${denyReason} (role policy)`,
+        });
+        deps.db.recordSecurityAudit({
+          eventType: 'automation.tool_denied',
+          actorUserId: userId,
+          targetId: speaker.id,
+          outcome: 'deny',
+          detail: {
+            toolName: tc.name,
+            requestId,
+            automationId: step.automationRun?.automationId ?? null,
+            automationName: step.automationRun?.automationName ?? null,
+          },
+        });
+        return {
+          status: 'completed',
+          outcome: {
+            toolCall: tc,
+            index: 0,
+            result: {
+              kind: 'blocked',
+              reason: denyReason,
+              output: { error: denyReason, blockedByRolePolicy: true },
+            },
+            isError: true,
+            classification: 'permission',
+          },
+        };
       }
 
       let review = stepTools.checkAutoReview(tc);

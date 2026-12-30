@@ -1,4 +1,5 @@
 import { createHash, createSign } from 'node:crypto';
+import { dispatchHuawei } from './harmony-push.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { DeviceRow, HostDatabase } from '../storage/db.js';
 import { validateWebhookTargetUrl } from '../kernel/webhooks.js';
@@ -16,7 +17,7 @@ import {
  * dry-run / unconfigured status reporting.
  */
 
-export type PushProviderKind = 'apns' | 'fcm' | 'unifiedpush' | 'bark' | 'pushover' | 'ntfy' | 'webhook' | 'sse' | 'none';
+export type PushProviderKind = 'apns' | 'fcm' | 'unifiedpush' | 'bark' | 'pushover' | 'ntfy' | 'webhook' | 'sse' | 'none' | 'huawei';
 
 export interface PushPayload {
   title: string;
@@ -82,12 +83,14 @@ function buildApnsJwt(keyId: string, teamId: string, privateKeyPem: string, nowM
 
 export class PushDispatcher {
   private readonly apnsJwtCache = new Map<string, { token: string; issuedAtMs: number }>();
+  private readonly recentHarmonyPush = new Map<string, number>();
 
   constructor(
     private readonly db: HostDatabase,
     private readonly fetchImpl: FetchLike = globalThis.fetch as FetchLike,
     private readonly lookupFn?: DnsLookupFn,
     private readonly nowFn: () => number = () => Date.now(),
+    private readonly harmonyDeviceForeground?: (deviceId: string) => boolean,
   ) {}
 
   private getApnsJwt(keyId: string, teamId: string, privateKeyPem: string): string {
@@ -115,6 +118,7 @@ export class PushDispatcher {
     if (!pushConfig || provider === 'none' || provider === 'sse') {
       return { provider, delivered: false, configured: provider === 'sse' };
     }
+    if (provider === 'huawei') return dispatchHuawei(this.db, this.fetchImpl, pushConfig.huaweiToken, msg);
 
     if (provider === 'webhook' || provider === 'bark' || provider === 'ntfy') {
       const providerUrl =
@@ -395,6 +399,21 @@ export class PushDispatcher {
     const settled = await Promise.allSettled(
       devices.map((dev) => {
         const rawMsg = typeof msg === 'function' ? msg(dev) : msg;
+        if (dev.pushConfig?.provider === 'huawei') {
+          const now = this.nowFn();
+          for (const [key, expiry] of this.recentHarmonyPush) {
+            if (expiry <= now) this.recentHarmonyPush.delete(key);
+          }
+          const key = JSON.stringify([dev.id, rawMsg.notificationId ?? [rawMsg.agentId, rawMsg.type, rawMsg.title, rawMsg.body]]);
+          if (this.harmonyDeviceForeground?.(dev.id) || this.recentHarmonyPush.has(key)) {
+            return { provider: 'huawei' as const, delivered: false, configured: true };
+          }
+          this.recentHarmonyPush.set(key, now + 20_000);
+          return this.dispatchToDeviceConfig(dev.pushConfig, rawMsg).then((result) => {
+            if (!result.delivered) this.recentHarmonyPush.delete(key);
+            return result;
+          });
+        }
         const resolvedMsg: PushPayload = {
           ...rawMsg,
           sound: rawMsg.sound ?? defaultSound,

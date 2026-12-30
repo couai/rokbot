@@ -109,4 +109,182 @@ describe('r65 media streaming ETag/304, Range 206, and thumbnail fallback', () =
     expect(libRange.status).toBe(206);
     expect(Buffer.from(await libRange.arrayBuffer()).toString('utf8')).toBe('0123');
   });
+
+  it('supports concurrent out-of-order binary chunked upload via /local/attachments/upload', async () => {
+    const base = server.url;
+    const authHeaders = { Authorization: `Bearer ${token}` };
+
+    const createRes = await fetch(`${base}/api/createAgent`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'UploadBot' }),
+    });
+    expect(createRes.status).toBe(200);
+    const created = (await createRes.json()) as { id?: string; agent?: { id: string } };
+    const agentId = created.id ?? created.agent?.id ?? '';
+    expect(agentId).toBeTruthy();
+
+    const payload = Buffer.alloc(150_000);
+    for (let i = 0; i < payload.length; i += 1) {
+      payload[i] = (i * 31 + 7) & 0xff;
+    }
+    const uploadId = 'bin-up-1';
+    const partSize = 50_000;
+    const parts = [0, 1, 2].map((idx) => ({
+      offset: idx * partSize,
+      buf: payload.subarray(idx * partSize, (idx + 1) * partSize),
+    }));
+
+    // Upload out-of-order concurrently (chunk 2, chunk 0, chunk 1)
+    const uploadPart = async (offset: number, buf: Buffer) => {
+      const q = new URLSearchParams({
+        agentId,
+        uploadId,
+        filename: 'concurrent-binary.bin',
+        offset: String(offset),
+        totalSize: String(payload.length),
+      });
+      const res = await fetch(`${base}/local/attachments/upload?${q.toString()}`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+        body: buf,
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as { committedPath?: string };
+    };
+
+    const results = await Promise.all([
+      uploadPart(parts[2]!.offset, parts[2]!.buf),
+      uploadPart(parts[0]!.offset, parts[0]!.buf),
+      uploadPart(parts[1]!.offset, parts[1]!.buf),
+    ]);
+    const committedPaths = results.map((r) => r.committedPath).filter((p): p is string => Boolean(p));
+    expect(committedPaths).toHaveLength(1);
+
+    const streamUrl = `${base}/local/attachments/stream?agentId=${encodeURIComponent(agentId)}&path=${encodeURIComponent(committedPaths[0]!)}`;
+    const dlRes = await fetch(streamUrl, { headers: authHeaders });
+    expect(dlRes.status).toBe(200);
+    expect(Buffer.from(await dlRes.arrayBuffer()).equals(payload)).toBe(true);
+  });
+
+  it('keeps completed uploadIds idempotent on replay and rejects mismatched metadata', async () => {
+    const base = server.url;
+    const authHeaders = { Authorization: `Bearer ${token}` };
+
+    const createRes = await fetch(`${base}/api/createAgent`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'IdempotentUploadBot' }),
+    });
+    expect(createRes.status).toBe(200);
+    const created = (await createRes.json()) as { id?: string; agent?: { id: string } };
+    const agentId = created.id ?? created.agent?.id ?? '';
+    expect(agentId).toBeTruthy();
+
+    const uploadBinary = async (params: {
+      uploadId: string;
+      filename: string;
+      offset: number;
+      totalSize: number;
+      buf: Buffer;
+    }) => {
+      const q = new URLSearchParams({
+        agentId,
+        uploadId: params.uploadId,
+        filename: params.filename,
+        offset: String(params.offset),
+        totalSize: String(params.totalSize),
+      });
+      return fetch(`${base}/local/attachments/upload?${q.toString()}`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+        body: params.buf,
+      });
+    };
+
+    // Single-chunk replay returns the same committedPath without duplicate files or DB rows.
+    const singlePayload = Buffer.from('hello-idempotent-single-chunk');
+    const singleRes1 = await uploadBinary({
+      uploadId: 'idem-single-1',
+      filename: 'single.txt',
+      offset: 0,
+      totalSize: singlePayload.length,
+      buf: singlePayload,
+    });
+    expect(singleRes1.status).toBe(200);
+    expect(singleRes1.headers.get('x-rokbot-upload-idempotent')).toBe('1');
+    const singleBody1 = (await singleRes1.json()) as { committedPath?: string };
+    expect(singleBody1.committedPath).toBeTruthy();
+
+    const singleRes2 = await uploadBinary({
+      uploadId: 'idem-single-1',
+      filename: 'single.txt',
+      offset: 0,
+      totalSize: singlePayload.length,
+      buf: singlePayload,
+    });
+    expect(singleRes2.status).toBe(200);
+    const singleBody2 = (await singleRes2.json()) as { committedPath?: string };
+    expect(singleBody2.committedPath).toBe(singleBody1.committedPath);
+
+    // Mismatched metadata for a completed uploadId returns 400.
+    const mismatchName = await uploadBinary({
+      uploadId: 'idem-single-1',
+      filename: 'other.txt',
+      offset: 0,
+      totalSize: singlePayload.length,
+      buf: singlePayload,
+    });
+    expect(mismatchName.status).toBe(400);
+
+    const mismatchSize = await uploadBinary({
+      uploadId: 'idem-single-1',
+      filename: 'single.txt',
+      offset: 0,
+      totalSize: singlePayload.length + 1,
+      buf: singlePayload,
+    });
+    expect(mismatchSize.status).toBe(400);
+
+    // Multi-chunk final-chunk replay also returns the same committedPath.
+    const multiPayload = Buffer.from('abcdef0123456789');
+    const part0 = multiPayload.subarray(0, 8);
+    const part1 = multiPayload.subarray(8);
+    const mRes0 = await uploadBinary({
+      uploadId: 'idem-multi-1',
+      filename: 'multi.bin',
+      offset: 0,
+      totalSize: multiPayload.length,
+      buf: part0,
+    });
+    expect(mRes0.status).toBe(200);
+    const mRes1 = await uploadBinary({
+      uploadId: 'idem-multi-1',
+      filename: 'multi.bin',
+      offset: 8,
+      totalSize: multiPayload.length,
+      buf: part1,
+    });
+    expect(mRes1.status).toBe(200);
+    const mBody1 = (await mRes1.json()) as { committedPath?: string };
+    expect(mBody1.committedPath).toBeTruthy();
+
+    const mReplay = await uploadBinary({
+      uploadId: 'idem-multi-1',
+      filename: 'multi.bin',
+      offset: 8,
+      totalSize: multiPayload.length,
+      buf: part1,
+    });
+    expect(mReplay.status).toBe(200);
+    const mBodyReplay = (await mReplay.json()) as { committedPath?: string };
+    expect(mBodyReplay.committedPath).toBe(mBody1.committedPath);
+
+    const attDir = path.join(server.db.agentsDir, agentId, 'attachments');
+    expect(fs.readdirSync(attDir)).toHaveLength(2);
+    const dbCount = server.db.db
+      .prepare('SELECT COUNT(*) AS cnt FROM attachments WHERE agent_id = ?')
+      .get(agentId) as { cnt: number };
+    expect(dbCount.cnt).toBe(2);
+  });
 });

@@ -850,7 +850,7 @@ private struct InputSuggestionsView: View {
 
     private var cacheKey: String {
         let hostId = session.hostProfile?.hostId ?? "default"
-        return "rokbot.suggestionSettings.cache.\(hostId)"
+        return "rokbot.suggestionSettings.cache.v2.\(hostId)"
     }
 
     private var writesEnabled: Bool {
@@ -995,14 +995,14 @@ private struct InputSuggestionsView: View {
                                 Text(L10n.t("展示样式", "Display style"))
                                     .font(.system(size: 15, weight: .medium))
                                     .foregroundStyle(p.textPrimary)
-                                Text(L10n.t("选择向上轻量弹框（完整显示）或横滑胶囊浮条", "Choose upward popover list or horizontal pill strip"))
+                                Text(L10n.t("默认横滑胶囊条（不遮挡对话），也可切换为向上轻量弹框", "Default horizontal scrollable pill strip (non-blocking), or switch to an upward popover list"))
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(p.textSecondary)
                             }
                             Picker(
                                 L10n.t("展示样式", "Display style"),
                                 selection: Binding(
-                                    get: { settings.displayStyle == "strip" ? "strip" : "popover" },
+                                    get: { settings.displayStyle == "popover" ? "popover" : "strip" },
                                     set: { next in
                                         var optimistic = settings
                                         optimistic.displayStyle = next
@@ -1010,8 +1010,8 @@ private struct InputSuggestionsView: View {
                                     }
                                 )
                             ) {
-                                Text(L10n.t("向上弹框", "Upward popover")).tag("popover")
                                 Text(L10n.t("横滑浮条", "Horizontal strip")).tag("strip")
+                                Text(L10n.t("向上弹框", "Upward popover")).tag("popover")
                             }
                             .pickerStyle(.segmented)
                             .disabled(!(writesEnabled && settings.enabled))

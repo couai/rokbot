@@ -124,6 +124,34 @@ public class TailcatLongBackgroundTest {
         assertFalse(TailcatManager.canReuseHealthyProbe(false, 10_100L, 10_000L, 10_200L, false, false));
     }
 
+    @Test
+    public void transientPerStreamError_reusesReadyTunnelDuringGraceAndBackoffIncreases() {
+        assertTrue(TailcatManager.isTransientPerStreamError("Destination connection failed"));
+        assertFalse(TailcatManager.isTransientPerStreamError("relay unavailable"));
+        assertFalse(TailcatManager.isTransientPerStreamError(""));
+
+        // Ready tunnel with transient Destination connection failed stays reusable within grace (10s).
+        assertTrue(TailcatManager.shouldReuseInGrace("ready", "Destination connection failed", true, 10_000L, 15_000L));
+        assertFalse(TailcatManager.shouldReuseInGrace("ready", "Destination connection failed", true, 10_000L, 21_000L));
+        // Non-transient error still bypasses grace immediately.
+        assertFalse(TailcatManager.shouldReuseInGrace("ready", "relay unavailable", true, 10_000L, 10_500L));
+        // Connecting state with empty error uses recovery/initial grace.
+        assertTrue(TailcatManager.shouldReuseInGrace("connecting", "", false, 10_000L, 30_000L));
+        assertFalse(TailcatManager.shouldReuseInGrace("connecting", "", true, 10_000L, 16_000L));
+
+        assertEquals(0L, TailcatManager.computeResolverBackoffMs(0));
+        assertEquals(500L, TailcatManager.computeResolverBackoffMs(1));
+        assertEquals(1_000L, TailcatManager.computeResolverBackoffMs(2));
+        assertEquals(10_000L, TailcatManager.computeResolverBackoffMs(6));
+
+        // Tailcat-only connections must never be stranded even if preferTailcat=false globally.
+        assertTrue(TailcatManager.shouldUseTailcatRoute(true, false, ""));
+        assertTrue(TailcatManager.shouldUseTailcatRoute(true, false, null));
+        assertFalse(TailcatManager.shouldUseTailcatRoute(true, false, "https://prokbot.cosfoc.com"));
+        assertTrue(TailcatManager.shouldUseTailcatRoute(true, true, "https://prokbot.cosfoc.com"));
+        assertFalse(TailcatManager.shouldUseTailcatRoute(false, true, ""));
+    }
+
     private static void drainImmediate(List<Runnable> tasks) {
         while (!tasks.isEmpty()) {
             Runnable r = tasks.remove(0);

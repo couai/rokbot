@@ -44,6 +44,15 @@ const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 const MAX_READ_CHUNK = 8 * 1024 * 1024;
 const MAX_CONNECT_ATT_BYTES = 32 * 1024 * 1024;
 const STALE_UPLOAD_TTL_MS = 60 * 60 * 1000;
+const COMPLETED_UPLOAD_TTL_MS = 15 * 60 * 1000;
+const MAX_COMPLETED_UPLOAD_ENTRIES = 512;
+
+interface CompletedUploadRecord {
+  filename: string;
+  totalSize: number;
+  committedPath: string;
+  committedAtMs: number;
+}
 
 interface DiskUploadMeta {
   agentId: string;
@@ -362,7 +371,11 @@ export function serveRangeFile(
       res.end();
       return;
     }
-    const stream = fs.createReadStream(opts.absPath, { start, end });
+    const stream = fs.createReadStream(opts.absPath, {
+      start,
+      end,
+      ...(chunkLen >= 256 * 1024 ? { highWaterMark: 256 * 1024 } : {}),
+    });
     stream.on('error', () => {
       if (!res.headersSent) res.writeHead(500);
       res.destroy();
@@ -379,7 +392,10 @@ export function serveRangeFile(
     res.end();
     return;
   }
-  const stream = fs.createReadStream(opts.absPath);
+  const stream = fs.createReadStream(
+    opts.absPath,
+    opts.size >= 256 * 1024 ? { highWaterMark: 256 * 1024 } : undefined,
+  );
   stream.on('error', () => {
     if (!res.headersSent) res.writeHead(500);
     res.destroy();
@@ -558,11 +574,26 @@ export class AttachmentService {
   }
 
   private lastUploadGcMs = 0;
+  private readonly completedUploads = new Map<string, CompletedUploadRecord>();
+
+  private pruneCompletedUploads(now: number): void {
+    for (const [key, entry] of this.completedUploads) {
+      if (now - entry.committedAtMs > COMPLETED_UPLOAD_TTL_MS) {
+        this.completedUploads.delete(key);
+      }
+    }
+    while (this.completedUploads.size > MAX_COMPLETED_UPLOAD_ENTRIES) {
+      const oldestKey = this.completedUploads.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.completedUploads.delete(oldestKey);
+    }
+  }
 
   private gcStaleUploads(): void {
     const now = Date.now();
     if (now - this.lastUploadGcMs < 60_000) return;
     this.lastUploadGcMs = now;
+    this.pruneCompletedUploads(now);
     try {
       if (!fs.existsSync(this.stagingRoot)) return;
       const cutoff = now - STALE_UPLOAD_TTL_MS;
@@ -596,6 +627,26 @@ export class AttachmentService {
     totalSize: number;
     bytesBase64: string;
   }): { committedPath?: string } {
+    return this.uploadChunkBuffer({
+      agentId: params.agentId,
+      userId: params.userId,
+      uploadId: params.uploadId,
+      filename: params.filename,
+      offset: params.offset,
+      totalSize: params.totalSize,
+      chunk: Buffer.from(params.bytesBase64, 'base64'),
+    });
+  }
+
+  uploadChunkBuffer(params: {
+    agentId: string;
+    userId: string;
+    uploadId: string;
+    filename: string;
+    offset: number;
+    totalSize: number;
+    chunk: Buffer;
+  }): { committedPath?: string } {
     const filename = validateFilename(params.filename);
     if (params.totalSize < 0 || !Number.isSafeInteger(params.totalSize)) {
       throw badRequest('invalid totalSize');
@@ -603,12 +654,24 @@ export class AttachmentService {
     if (params.offset < 0 || !Number.isInteger(params.offset)) {
       throw badRequest('invalid offset');
     }
-    const chunk = Buffer.from(params.bytesBase64, 'base64');
+    const { chunk } = params;
     if (params.offset + chunk.length > params.totalSize) {
       throw badRequest('chunk exceeds totalSize');
     }
 
     this.gcStaleUploads();
+    const doneKey = `${params.userId}:${params.agentId}:${params.uploadId}`;
+    const completed = this.completedUploads.get(doneKey);
+    if (completed) {
+      const now = Date.now();
+      if (now - completed.committedAtMs <= COMPLETED_UPLOAD_TTL_MS && fs.existsSync(completed.committedPath)) {
+        if (completed.filename !== filename || completed.totalSize !== params.totalSize) {
+          throw badRequest('chunk metadata mismatch');
+        }
+        return { committedPath: completed.committedPath };
+      }
+      this.completedUploads.delete(doneKey);
+    }
     fs.mkdirSync(this.stagingRoot, { recursive: true });
     const safeStem = sha256Hex(Buffer.from(`${params.agentId}:${params.uploadId}`, 'utf8'));
     const metaPath = path.join(this.stagingRoot, `${safeStem}.meta.json`);
@@ -668,6 +731,14 @@ export class AttachmentService {
         partPath,
         params.totalSize,
       );
+      const now = Date.now();
+      this.completedUploads.set(doneKey, {
+        filename,
+        totalSize: params.totalSize,
+        committedPath,
+        committedAtMs: now,
+      });
+      this.pruneCompletedUploads(now);
       return { committedPath };
     }
 

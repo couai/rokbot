@@ -37,7 +37,8 @@ export function listMarketplace(
       config: installed?.config ?? defaultConfigFromSchema(manifest),
       configSchema: manifest.configSchema ?? [],
       hasUi: Boolean(
-        manifest.ui?.panelHtml ||
+        manifest.ui?.entry ||
+          manifest.ui?.panelHtml ||
           manifest.ui?.slots?.length ||
           (manifest.ui?.themeTokens && Object.keys(manifest.ui.themeTokens).length > 0),
       ),

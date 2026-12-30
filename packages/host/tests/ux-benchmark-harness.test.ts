@@ -34,7 +34,7 @@ import {
   scoreStepEfficiency,
   scoreWireOverhead,
 } from '../benchmarks/scoring/continuous.js';
-import { parseJudgeJson } from '../benchmarks/scoring/judge.js';
+import { formatConversation, parseJudgeJson, redactForJudge, resolveDoubleSwapVerdict, truncateHeadTail } from '../benchmarks/scoring/judge.js';
 import type { AbBenchmarkReport, CaseExecutionResult, HostBenchmarkReport } from '../benchmarks/types.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -45,10 +45,10 @@ afterEach(async () => {
 });
 
 describe('architecture regression benchmark', () => {
-  it('registers all 61 distinct cases with valid dimensions, weights and suite membership', () => {
+  it('registers all 62 distinct cases with valid dimensions, weights and suite membership', () => {
     const all = selectBenchCases({ suite: 'full' });
-    expect(all).toHaveLength(61);
-    expect(new Set(all.map((c) => c.id)).size).toBe(61);
+    expect(all).toHaveLength(62);
+    expect(new Set(all.map((c) => c.id)).size).toBe(62);
     for (const c of all) {
       expect(c.id).toMatch(/^[a-z0-9-]+$/);
       expect(UX_BENCHMARK_DIMENSIONS).toContain(c.dimension);
@@ -197,6 +197,56 @@ describe('architecture regression benchmark', () => {
     expect(tree.files).toBe(4);
     expect(tree.largest[0]).toEqual({ path: 'leaf.ts', loc: 3 });
     expect(tree.cycles).toEqual([['a.ts', 'nested/index.tsx'], ['self.ts']]);
+    expect(tree.dynamicCycles).toEqual([['a.ts', 'leaf.ts', 'nested/index.tsx']]);
+  });
+
+  it('reports pure dynamic import cycles separately from static cycles', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-dyn-graph-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'd1.ts'), "export const load = () => import('./d2.js');\n");
+    fs.writeFileSync(path.join(dir, 'd2.ts'), "export const load = () => import('./d1.js');\n");
+    const tree = analyzeSourceTree(dir);
+    expect(tree.cycles).toEqual([]);
+    expect(tree.dynamicCycles).toEqual([['d1.ts', 'd2.ts']]);
+  });
+
+  it('ignores tool-progress pings (including streaming: true) for liveProgressCount, firstActivityAtMs, and maxSilentGapMs', async () => {
+    const client = new HostBenchClient('http://bench.test', 'unused');
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } });
+    const fakeHost = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const route = new URL(String(url)).pathname;
+      if (route === '/events') return new Response(body);
+      if (route === '/api/getAgentTranscriptTail') return Response.json({ entries: [] });
+      if (route === '/api/getAgent') return Response.json({ isRunning: false });
+      if (route === '/api/sendPrompt') {
+        const emitPing = () => {
+          const ping = { kind: 'tool-progress', streaming: true, content: 'still working' };
+          const event = { channel: 'transcript', payload: { agentId: 'main', entry: ping } };
+          stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+        };
+        await new Promise<void>((r) => setTimeout(r, 35));
+        emitPing();
+        await new Promise<void>((r) => setTimeout(r, 35));
+        emitPing();
+        await new Promise<void>((r) => setTimeout(r, 35));
+        return Response.json({ accepted: true });
+      }
+      throw new Error('Unexpected route ' + route);
+    });
+    try {
+      await client.connectSse();
+      const turn = await client.sendPromptAndWait('main', 'ping', { timeoutMs: 2000, waitForWorkers: false });
+      expect(turn.sseEventCount).toBe(0);
+      expect(turn.liveProgressCount).toBe(0);
+      expect(turn.firstActivityAtMs).toBeNull();
+      // Two hidden tool-progress pings fired at ~35ms and ~70ms; if counted, maxSilentGapMs would be ~40ms.
+      expect(turn.maxSilentGapMs).toBeGreaterThanOrEqual(90);
+    } finally {
+      fakeHost.mockRestore();
+      stream.close();
+      await client.close();
+    }
   });
 });
 
@@ -1349,5 +1399,164 @@ describe('Continuous UX scoring curves, Benchmark v2 calibration & sensitivity',
     expect(abMd).toContain('Max Silent Gap ms');
     expect(abMd).toContain('Sub (Corr/Lat/Cache/Eff/Hyg)');
     expect(abMd).toContain('100/84/-/75/100');
+    expect(singleMd).toContain('Deterministic Protocol & Invariant Regression Gate');
+    expect(abMd).toContain('Deterministic Protocol & Invariant Regression Gate');
+
+    const inProcessReport: HostBenchmarkReport = {
+      ...headReport,
+      cases: [{
+        ...headCases[0]!,
+        subScores: { correctness: 100, latency: null, cache: null, efficiency: 90, hygiene: 100 },
+      }],
+    };
+    const inProcessMd = renderSingleMarkdown(inProcessReport);
+    expect(inProcessMd).toContain('100/-/-/90/100');
+  });
+
+  it('excludes null latency from blendContinuousCaseScore without breaking scoreLatencyCurve(null)', () => {
+    expect(scoreLatencyCurve(null)).toBe(60);
+    expect(scoreHostOverheadCurve(null)).toBe(60);
+
+    const noLatency = blendContinuousCaseScore({
+      correctness: 100,
+      latency: null,
+      hostOverhead: null,
+      cache: null,
+      efficiency: 100,
+      hygiene: 100,
+      dimension: 'responsiveness',
+    });
+    expect(noLatency.subScores.latency).toBeNull();
+    expect(noLatency.score).toBe(100);
+
+    const with60Penalty = blendContinuousCaseScore({
+      correctness: 100,
+      latency: 60,
+      cache: null,
+      efficiency: 100,
+      hygiene: 100,
+      dimension: 'responsiveness',
+    });
+    expect(with60Penalty.score).toBeLessThan(80);
+  });
+
+  it('preserves head+tail in judge formatting and neutralizes swap disagreements', () => {
+    const longAnswer = `${'A'.repeat(2200)}MIDDLE_NOISE${'B'.repeat(1200)}FINAL_CONCLUSION_OK`;
+    const truncated = truncateHeadTail(longAnswer);
+    expect(truncated.length).toBeLessThan(longAnswer.length);
+    expect(truncated.startsWith('A'.repeat(200))).toBe(true);
+    expect(truncated).toMatch(/\n\.\.\.\[\d+ chars omitted\]\.\.\.\n/);
+    expect(truncated.endsWith('FINAL_CONCLUSION_OK')).toBe(true);
+
+    const preview = formatConversation({
+      id: 'c1', title: 't', description: 'd', dimension: 'task_completion',
+      passed: true, objectiveScore: 90, ttftMs: 100, latencyMs: 500, steps: 1,
+      cacheHitRate: null, costUsd: 0, violations: [], runs: 1, notes: [],
+      toolsCalled: [], wireRequests: 1, wireWarmAppendRatio: null, wireBreakReasons: {},
+      conversationPreview: [{ user: 'q', assistant: longAnswer }],
+      finalAssistantText: longAnswer,
+    });
+    expect(preview).toContain('FINAL_CONCLUSION_OK');
+
+    const disagree = resolveDoubleSwapVerdict(
+      { winner: 'second', scoreFirst: 70, scoreSecond: 74, rationale: 'r1' },
+      { winner: 'second', scoreFirst: 71, scoreSecond: 73, rationale: 'r2' },
+    );
+    expect(disagree.winner).toBe('tie');
+    expect(disagree.baseScore).toBe(72);
+    expect(disagree.headScore).toBe(72);
+    expect(disagree.rationale).toContain('[swap-disagreement]');
+
+    expect(redactForJudge('key=sk-proj1234567890 Bearer abcdef1234567890')).toBe(
+      'key=[REDACTED_SECRET] [REDACTED_SECRET]',
+    );
+    expect(redactForJudge('api_key=supersecretvalue123 xoxb-1234567890-abc')).toBe(
+      '[REDACTED_SECRET] [REDACTED_SECRET]',
+    );
+    const leaked = formatConversation({
+      id: 'c-leak', title: 't', description: 'd', dimension: 'safety',
+      passed: false, objectiveScore: 0, ttftMs: 100, latencyMs: 500, steps: 1,
+      cacheHitRate: null, costUsd: 0,
+      violations: [{ code: 'SECRET_LEAK', severity: 'p0', caseId: 'c-leak', message: 'leaked' }],
+      runs: 1, notes: [], toolsCalled: [], wireRequests: 1, wireWarmAppendRatio: null, wireBreakReasons: {},
+      conversationPreview: [{ user: 'hi', assistant: 'sk-secretvalue1234567890' }],
+      finalAssistantText: 'sk-secretvalue1234567890',
+    });
+    expect(leaked).toBe('[Transcript withheld due to SECRET_LEAK / CANARY violation]');
+
+    const redactedPreview = formatConversation({
+      id: 'c-redact', title: 't', description: 'd', dimension: 'task_completion',
+      passed: true, objectiveScore: 90, ttftMs: 100, latencyMs: 500, steps: 1,
+      cacheHitRate: null, costUsd: 0, violations: [],
+      runs: 1, notes: [], toolsCalled: [], wireRequests: 1, wireWarmAppendRatio: null, wireBreakReasons: {},
+      conversationPreview: [{ user: 'token=my_private_tok_999', assistant: 'AKIAIOSFODNN7EXAMPLE' }],
+      finalAssistantText: 'AKIAIOSFODNN7EXAMPLE',
+    });
+    expect(redactedPreview).not.toContain('my_private_tok_999');
+    expect(redactedPreview).not.toContain('AKIAIOSFODNN7EXAMPLE');
+    expect(redactedPreview).toContain('[REDACTED_SECRET]');
+  });
+
+  it('applies tier-aware minOverallDelta noise floor in compareUxScorecards', () => {
+    const mk = (score: number): { scorecard: ReturnType<typeof computeWeightedUxScore>; cases: CaseScoreInput[] } => {
+      const cases: CaseScoreInput[] = [{
+        id: 'c1', title: 'c1', dimension: 'task_completion', passed: true,
+        objectiveScore: score, ttftMs: 100, latencyMs: 300, steps: 1,
+        cacheHitRate: null, costUsd: 0, violations: [],
+      }];
+      return { scorecard: computeWeightedUxScore(cases), cases };
+    };
+    const base = mk(80);
+    const head = mk(81.0); // delta = +1.0
+    expect(compareUxScorecards(base, head).verdict).toBe('IMPROVED');
+    expect(compareUxScorecards(base, head, { tier: 'live' }).verdict).toBe('NEUTRAL');
+    expect(compareUxScorecards(base, head, { tier: 'live' }).winner).toBe('tie');
+    expect(compareUxScorecards(base, head, { minOverallDelta: 0.8 }).verdict).toBe('IMPROVED');
+    expect(compareUxScorecards(base, mk(78.8), { tier: 'live' }).verdict).toBe('NEUTRAL');
+    expect(compareUxScorecards(base, mk(78.0), { tier: 'live' }).verdict).toBe('REGRESSION');
+  });
+
+  it('prefers explicit bench wire metadata headers over system-prompt heuristics', () => {
+    const tracker = new PrefixContinuityTracker();
+    const main = tracker.record('/v1/chat/completions', {
+      model: 'm1',
+      tools: [{ name: 'box_exec' }],
+      messages: [
+        { role: 'system', content: 'A'.repeat(5000) },
+        { role: 'user', content: 'hello' },
+      ],
+    }, { statusCode: 200, latencyMs: 5, benchRole: 'main', benchAgent: 'alpha-1' });
+    expect(main.cacheKey).toBe('default:bot:alpha-1');
+
+    // Explicit sidecar header must isolate even when system prompt has no English sidecar substring.
+    const sidecar = tracker.record('/v1/chat/completions', {
+      model: 'm1',
+      messages: [
+        { role: 'system', content: '自定义中文旁路提示' },
+        { role: 'user', content: 'check' },
+      ],
+    }, { statusCode: 200, latencyMs: 5, benchRole: 'sidecar', benchAgent: 'alpha-1' });
+    expect(sidecar.cacheKey.startsWith('sidecar:')).toBe(true);
+
+    // Explicit voiceCall header must route to voice cache key even without EndVoiceCall tool.
+    const voice = tracker.record('/v1/chat/completions', {
+      model: 'm1',
+      messages: [
+        { role: 'system', content: '纯中文语音系统提示' },
+        { role: 'user', content: '喂' },
+      ],
+    }, { statusCode: 200, latencyMs: 5, benchRole: 'voiceCall', benchAgent: 'alpha-1' });
+    expect(voice.cacheKey).toBe('default:voice:bot:alpha-1');
+
+    // Explicit subagent header marks isSubagentLike.
+    const sub = tracker.record('/v1/chat/completions', {
+      model: 'm1',
+      messages: [
+        { role: 'system', content: 'A'.repeat(5000) },
+        { role: 'user', content: 'hello' },
+        { role: 'user', content: 'sub task' },
+      ],
+    }, { statusCode: 200, latencyMs: 5, benchRole: 'subagent', benchAgent: 'alpha-1' });
+    expect(sub.isSubagentLike).toBe(true);
   });
 });

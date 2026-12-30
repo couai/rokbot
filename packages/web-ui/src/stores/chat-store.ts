@@ -35,6 +35,8 @@ const IGNORED_DISPLAY_KINDS = new Set([
   'introduction-pending',
   'runner-event',
   'turn-started',
+  'tool-progress',
+  'reasoning',
 ]);
 
 const OFFCHAT_CHANNEL_PREFIXES = ['voice:', 'meeting:', 'meeting-request:'];
@@ -170,7 +172,7 @@ function extractVoiceCallId(e: TolerantTranscriptEntry): string | undefined {
   return r.callId || r.call?.callId || r.message?.callId || r.message?.call?.callId || undefined;
 }
 
-const HIDDEN_TRANSCRIPT_KINDS = new Set(['reasoning', 'thinking']);
+const HIDDEN_TRANSCRIPT_KINDS = new Set(['reasoning', 'thinking', 'tool-progress']);
 
 export function mergeTranscriptEntries(
   existing: TolerantTranscriptEntry[],
@@ -783,6 +785,7 @@ function isInterBotEntry(entry: TolerantTranscriptEntry): boolean {
 
 const PREVIEW_SKIP_KINDS = new Set([
   'reasoning',
+  'tool-progress',
   'tool-call',
   'tool-result',
   'turn-started',

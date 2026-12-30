@@ -1,3 +1,4 @@
+import type { ScenarioKey } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
@@ -27,6 +28,7 @@ export function queueFollowUpTurn(
     preserveUnread?: boolean;
     groupSpeakerIds?: string[];
     role?: PromptRole;
+    scenario?: ScenarioKey;
     automationRun?: AutomationRunContext;
     approvalExpiredFallback?: boolean;
   },
@@ -57,6 +59,7 @@ export function queueFollowUpTurn(
     pendingWorkKey: queuedWorkKey,
     groupSpeakerIds: opts.groupSpeakerIds,
     ...(opts.role ? { role: opts.role } : {}),
+    ...(opts.scenario ? { scenario: opts.scenario } : {}),
     ...(opts.automationRun ? { automationRun: opts.automationRun } : {}),
     ...(opts.approvalExpiredFallback ? { approvalExpiredFallback: true } : {}),
   });

@@ -351,6 +351,80 @@ export class PluginStateStore {
     return { removed, items: nextItems, entry: updatedEntry };
   }
 
+  getUsage(pluginId: string, ownerUserId?: string): {
+    pluginId: string;
+    keyCount: number;
+    totalBytes: number;
+    userCount: number;
+    lastUpdatedAtMs: number | null;
+    quotas: {
+      maxValueBytes: number;
+      maxKeysPerUser: number;
+      maxTotalBytesPerUser: number;
+    };
+    scopes: Array<{
+      ownerUserId: string;
+      scope: PluginStateScope;
+      agentId: string | null;
+      keyCount: number;
+      totalBytes: number;
+      lastUpdatedAtMs: number;
+    }>;
+  } {
+    const cleanPluginId = pluginId.trim();
+    const aggSql = ownerUserId
+      ? `SELECT COUNT(*) AS key_count, COALESCE(SUM(byte_size), 0) AS total_bytes, COUNT(DISTINCT owner_user_id) AS user_count, MAX(updated_at_ms) AS last_updated_at_ms
+         FROM plugin_state WHERE plugin_id = ? AND owner_user_id = ?`
+      : `SELECT COUNT(*) AS key_count, COALESCE(SUM(byte_size), 0) AS total_bytes, COUNT(DISTINCT owner_user_id) AS user_count, MAX(updated_at_ms) AS last_updated_at_ms
+         FROM plugin_state WHERE plugin_id = ?`;
+    const agg = (
+      ownerUserId
+        ? this.db.db.prepare(aggSql).get(cleanPluginId, ownerUserId)
+        : this.db.db.prepare(aggSql).get(cleanPluginId)
+    ) as { key_count: number; total_bytes: number; user_count: number; last_updated_at_ms: number | null };
+
+    const scopeSql = ownerUserId
+      ? `SELECT owner_user_id, scope, agent_id, COUNT(*) AS key_count, COALESCE(SUM(byte_size), 0) AS total_bytes, MAX(updated_at_ms) AS last_updated_at_ms
+         FROM plugin_state WHERE plugin_id = ? AND owner_user_id = ?
+         GROUP BY owner_user_id, scope, agent_id ORDER BY total_bytes DESC, owner_user_id ASC`
+      : `SELECT owner_user_id, scope, agent_id, COUNT(*) AS key_count, COALESCE(SUM(byte_size), 0) AS total_bytes, MAX(updated_at_ms) AS last_updated_at_ms
+         FROM plugin_state WHERE plugin_id = ?
+         GROUP BY owner_user_id, scope, agent_id ORDER BY total_bytes DESC, owner_user_id ASC`;
+    const scopeRows = (
+      ownerUserId
+        ? this.db.db.prepare(scopeSql).all(cleanPluginId, ownerUserId)
+        : this.db.db.prepare(scopeSql).all(cleanPluginId)
+    ) as Array<{
+      owner_user_id: string;
+      scope: string;
+      agent_id: string;
+      key_count: number;
+      total_bytes: number;
+      last_updated_at_ms: number;
+    }>;
+
+    return {
+      pluginId: cleanPluginId,
+      keyCount: Number(agg?.key_count ?? 0),
+      totalBytes: Number(agg?.total_bytes ?? 0),
+      userCount: Number(agg?.user_count ?? 0),
+      lastUpdatedAtMs: agg?.last_updated_at_ms != null ? Number(agg.last_updated_at_ms) : null,
+      quotas: {
+        maxValueBytes: MAX_PLUGIN_STATE_VALUE_BYTES,
+        maxKeysPerUser: MAX_PLUGIN_STATE_KEYS_PER_USER,
+        maxTotalBytesPerUser: MAX_PLUGIN_STATE_TOTAL_BYTES_PER_USER,
+      },
+      scopes: scopeRows.map((row) => ({
+        ownerUserId: String(row.owner_user_id),
+        scope: row.scope === 'agent' ? 'agent' : 'user',
+        agentId: row.agent_id ? String(row.agent_id) : null,
+        keyCount: Number(row.key_count ?? 0),
+        totalBytes: Number(row.total_bytes ?? 0),
+        lastUpdatedAtMs: Number(row.last_updated_at_ms ?? 0),
+      })),
+    };
+  }
+
   clearPlugin(pluginId: string): number {
     return this.db.db.prepare('DELETE FROM plugin_state WHERE plugin_id = ?').run(pluginId).changes;
   }

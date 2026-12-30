@@ -173,13 +173,16 @@ export function buildRuntimeSections(
   const sanitizeCatalogText = (raw: string, maxLen: number): string =>
     raw.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/#{1,6}\s*/g, '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
 
-  const skillRows = db.db
-    .prepare(
-      `SELECT id, name, description FROM skills
-         WHERE agent_id = ? OR (agent_id IS NULL AND published = 1)
-         ORDER BY created_at_ms DESC, id ASC LIMIT 40`,
-    )
-    .all(speaker.id) as Array<{ id: string; name: string; description: string }>;
+  const skillRows =
+    params.skillOverride !== undefined
+      ? params.skillOverride
+      : (db.db
+          .prepare(
+            `SELECT id, name, description FROM skills
+               WHERE (agent_id = ? AND status = 'active') OR (agent_id IS NULL AND published = 1 AND status = 'active')
+               ORDER BY created_at_ms DESC, id ASC LIMIT 40`,
+          )
+          .all(speaker.id) as Array<{ id: string; name: string; description: string }>);
   if (skillRows.length > 0) {
     const skillLines = skillRows.map((s) => {
       const safeName = sanitizeCatalogText(s.name, 80);

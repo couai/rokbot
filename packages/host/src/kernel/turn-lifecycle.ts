@@ -11,12 +11,21 @@ export class TurnGeneration {
   private toolBatches = 0;
   private discardSteers = false;
   private seal?: (discard: boolean) => void;
+  private readonly steeredIds: string[] = [];
 
   constructor(private readonly onQueuedCancel: () => void, readonly queueKey?: string) {}
 
   get state(): TurnPhase { return this.phase; }
 
   get steeringDiscarded(): boolean { return this.discardSteers; }
+
+  get steeredEntryIds(): readonly string[] { return this.steeredIds; }
+
+  recordSteeredEntryId(entryId: string): void {
+    if (entryId && !this.steeredIds.includes(entryId)) {
+      this.steeredIds.push(entryId);
+    }
+  }
 
   start(): boolean {
     if (this.phase !== 'QUEUED') return false;

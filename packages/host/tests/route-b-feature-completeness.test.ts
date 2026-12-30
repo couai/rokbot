@@ -532,6 +532,6 @@ describe('Route B feature completeness', () => {
     expect(mock.calls.length).toBeGreaterThanOrEqual(2);
     const secondCallMsgs = mock.calls[1]!.messages.map((m) => String(m.content ?? '')).join('\n');
     expect(secondCallMsgs).toContain('<system_reminder>');
-    expect(secondCallMsgs).toContain('kickoff sentence');
+    expect(secondCallMsgs).toContain('你已开始执行工具');
   });
 });

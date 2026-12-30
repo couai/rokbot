@@ -46,7 +46,7 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
     useOutboxStore.setState({ items: [], pendingKeys: new Set() });
     useUiStore.setState({
       composerSuggestionsVisible: false,
-      suggestionsDisplayStyle: 'popover',
+      suggestionsDisplayStyle: 'strip',
       voiceCallAgentId: null,
       pendingComposerQuote: null,
     });
@@ -180,11 +180,24 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
     await waitFor(() => expect(screen.getByTestId('suggestion-chip-0')).toHaveTextContent('BotB exclusive chip'));
   });
 
-  it('renders a lightweight upward select listbox with full wrapped text, keyboard navigation, inline send/remove, refresh, and gestures', async () => {
+  it('migrates legacy rokbot.suggestionsDisplayStyle="popover" to strip by default while honoring explicit v2 choice', async () => {
+    localStorage.setItem('rokbot.suggestionsDisplayStyle', 'popover');
+    vi.resetModules();
+    const { useUiStore: reloadedStore } = await import('@/stores/ui-store');
+    expect(reloadedStore.getState().suggestionsDisplayStyle).toBe('strip');
+    expect(localStorage.getItem('rokbot.suggestionsDisplayStyle')).toBeNull();
+
+    localStorage.setItem('rokbot.suggestionsDisplayStyle.v2', 'popover');
+    vi.resetModules();
+    const { useUiStore: explicitStore } = await import('@/stores/ui-store');
+    expect(explicitStore.getState().suggestionsDisplayStyle).toBe('popover');
+  });
+
+  it('defaults to non-blocking horizontal strip with tap-to-fill/Undo, long-press & context-menu full preview, expand wrap, double-click send, refresh, and touch gestures', async () => {
     const bot = makeAgent('bot-ux', 'UXBot');
     useRosterStore.setState({ agents: [bot] });
 
-    const longText = '这是一条非常长的智能输入建议，用来验证在向上弹出的轻量选择框里可以直接完整阅读而不会被截断丢失核心信息';
+    const longText = '这是一条非常长的智能输入建议，用来验证在默认横滑浮条里通过长按预览或一键展开可以完整阅读而不会被截断丢失核心信息';
     const sugSpy = vi
       .spyOn(api, 'getSuggestions')
       .mockResolvedValueOnce({
@@ -227,37 +240,88 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
 
     await waitFor(() => expect(screen.getByTestId('suggestion-chip-1')).toHaveTextContent(longText));
 
-    // 1. Upward select listbox with full wrapped text (no truncate)
+    // 1. Default non-blocking horizontal scrollable strip (no vertical listbox overlay or button clutter)
     const bar = screen.getByTestId('suggestions-bar');
-    expect(bar).toHaveAttribute('role', 'listbox');
-    const longOption = screen.getByTestId('suggestion-chip-1');
-    expect(longOption).toHaveAttribute('role', 'option');
-    expect(longOption.innerHTML).toContain('whitespace-normal');
-    expect(longOption.innerHTML).not.toContain('truncate');
+    expect(bar).toHaveAttribute('data-suggestions-style', 'strip');
+    expect(bar).not.toHaveAttribute('role', 'listbox');
+    expect(screen.getByTestId('suggestions-strip-scroll').className).toContain('flex-nowrap');
+    expect(screen.queryByTestId('suggestions-scroll-left')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('suggestions-scroll-right')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('suggestions-expand-btn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('suggestions-strip-scroll')).toContainElement(
+      screen.getByTestId('suggestions-refresh-btn'),
+    );
 
-    // 2. Keyboard navigation: ArrowDown twice highlights AI option 1, Enter fills without sending
-    fireEvent.keyDown(input, { key: 'ArrowDown' });
-    expect(screen.getByTestId('suggestion-chip-0')).toHaveAttribute('data-suggestion-highlighted', 'true');
-    fireEvent.keyDown(input, { key: 'ArrowDown' });
-    expect(screen.getByTestId('suggestion-chip-1')).toHaveAttribute('data-suggestion-highlighted', 'true');
-    fireEvent.keyDown(input, { key: 'Enter' });
+    // 2. Right-click or long-press opens full-text preview popover with fill/send/remove
+    const longChip = screen.getByTestId('suggestion-chip-1');
+    fireEvent.contextMenu(longChip);
+    const previewCard = await screen.findByTestId('suggestion-preview-popover');
+    expect(previewCard).toHaveTextContent(longText);
+    fireEvent.click(screen.getByTestId('suggestion-preview-fill'));
     expect(sendSpy).not.toHaveBeenCalled();
     expect(input.value).toBe(longText);
+    expect(screen.queryByTestId('suggestion-preview-popover')).not.toBeInTheDocument();
     expect(screen.getByTestId('suggestion-chip-1')).toHaveAttribute('data-suggestion-filled', 'true');
 
     // Undo restores empty draft
     fireEvent.click(screen.getByTestId('suggestions-undo-btn'));
     expect(input.value).toBe('');
 
-    // Clicking AI option fills without sending; Undo restores empty draft
+    // Touch long-press (~420ms) also opens full-text preview popover
+    const dispatchTouchPointer = (target: Element, type: string, clientX: number, clientY: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY, button: 0 });
+      Object.defineProperty(ev, 'pointerType', { value: 'touch' });
+      fireEvent(target, ev);
+    };
+    vi.useFakeTimers();
+    try {
+      dispatchTouchPointer(screen.getByTestId('suggestion-chip-1'), 'pointerdown', 140, 120);
+      act(() => {
+        vi.advanceTimersByTime(450);
+      });
+      dispatchTouchPointer(screen.getByTestId('suggestion-chip-1'), 'pointerup', 140, 120);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(screen.getByTestId('suggestion-preview-popover')).toHaveTextContent(longText);
+    fireEvent.click(screen.getByTestId('suggestion-preview-close'));
+    expect(screen.queryByTestId('suggestion-preview-popover')).not.toBeInTheDocument();
+
+    // 3. Hover preview opens only for truncated pills (not short pills)
+    const longLabel = screen.getByTestId('suggestion-chip-1').querySelector('[data-suggestion-label]') as HTMLElement;
+    const shortLabel = screen.getByTestId('suggestion-chip-2').querySelector('[data-suggestion-label]') as HTMLElement;
+    Object.defineProperty(longLabel, 'scrollWidth', { configurable: true, value: 340 });
+    Object.defineProperty(longLabel, 'clientWidth', { configurable: true, value: 180 });
+    Object.defineProperty(shortLabel, 'scrollWidth', { configurable: true, value: 80 });
+    Object.defineProperty(shortLabel, 'clientWidth', { configurable: true, value: 180 });
+    vi.useFakeTimers();
+    try {
+      fireEvent.mouseEnter(screen.getByTestId('suggestion-chip-2'));
+      act(() => {
+        vi.advanceTimersByTime(420);
+      });
+      expect(screen.queryByTestId('suggestion-preview-popover')).not.toBeInTheDocument();
+
+      fireEvent.mouseEnter(screen.getByTestId('suggestion-chip-1'));
+      act(() => {
+        vi.advanceTimersByTime(420);
+      });
+      expect(screen.getByTestId('suggestion-preview-popover')).toHaveTextContent(longText);
+      fireEvent.click(screen.getByTestId('suggestion-preview-close'));
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 4. Clicking AI pill fills without sending; clicking the same highlighted pill again toggles Undo
     fireEvent.click(screen.getByTestId('suggestion-chip-1'));
     expect(sendSpy).not.toHaveBeenCalled();
     expect(input.value).toBe(longText);
-    fireEvent.click(screen.getByTestId('suggestions-undo-btn'));
+    expect(screen.getByTestId('suggestions-undo-btn')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('suggestion-chip-1'));
     expect(input.value).toBe('');
+    expect(screen.queryByTestId('suggestions-undo-btn')).not.toBeInTheDocument();
 
-    // Single-clicking quick phrase sends directly (and does not show redundant inline send icon)
-    expect(screen.queryByTestId('suggestion-send-0')).not.toBeInTheDocument();
+    // Single-clicking quick phrase sends directly
     fireEvent.click(screen.getByTestId('suggestion-chip-0'));
     await waitFor(() =>
       expect(sendSpy).toHaveBeenCalledWith(
@@ -266,12 +330,12 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
     );
     expect(input.value).toBe('');
 
-    // Re-focus so suggestions reappear for inline AI direct-send / remove / swipe / refresh / dismiss checks
+    // Re-focus so suggestions reappear for double-click send / swipe-up remove / refresh / dismiss checks
     fireEvent.focus(input);
     await waitFor(() => expect(screen.getByTestId('suggestions-bar')).toBeInTheDocument());
 
-    // 3. Inline direct-send button on AI option sends that option immediately
-    fireEvent.click(screen.getByTestId('suggestion-send-2'));
+    // 5. Double-clicking AI pill sends that option immediately
+    fireEvent.doubleClick(screen.getByTestId('suggestion-chip-2'));
     await waitFor(() =>
       expect(sendSpy).toHaveBeenCalledWith(
         expect.objectContaining({ agentId: 'bot-ux', prompt: '补充测试用例' }),
@@ -279,30 +343,19 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
     );
     expect(input.value).toBe('');
 
-    // Re-focus so suggestions reappear for remove / swipe / refresh / dismiss checks
+    // Re-focus for touch swipe-up remove / refresh / swipe-down dismiss checks
     fireEvent.focus(input);
     await waitFor(() => expect(screen.getByTestId('suggestions-bar')).toBeInTheDocument());
 
-    // Inline remove button removes single option
-    const removeBtn = screen.getByTestId('suggestion-remove-1');
-    fireEvent.click(removeBtn);
-    expect(screen.queryByText(longText)).not.toBeInTheDocument();
-
-    // Touch swipe-left on remaining option removes that single option
-    const dispatchTouchPointer = (target: Element, type: string, clientX: number, clientY: number) => {
-      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY, button: 0 });
-      Object.defineProperty(ev, 'pointerType', { value: 'touch' });
-      fireEvent(target, ev);
-    };
-    const lastOption = screen.getByTestId('suggestion-chip-1');
+    // 6. Touch swipe-up on remaining pill removes that single option
+    const lastOption = screen.getByTestId('suggestion-chip-2');
     expect(lastOption).toHaveTextContent('检查边界条件');
-    dispatchTouchPointer(lastOption, 'pointerdown', 200, 120);
-    dispatchTouchPointer(lastOption, 'pointermove', 150, 122);
-    dispatchTouchPointer(lastOption, 'pointerup', 150, 122);
+    dispatchTouchPointer(lastOption, 'pointerdown', 180, 120);
+    dispatchTouchPointer(lastOption, 'pointermove', 180, 80);
+    dispatchTouchPointer(lastOption, 'pointerup', 180, 80);
     expect(screen.queryByText('检查边界条件')).not.toBeInTheDocument();
 
-    // 4. Refresh button calls API with refresh: true and excludeSuggestions
-    // ('补充测试用例' was already sent & removed from suggestions by step 3)
+    // 7. Refresh button calls API with refresh: true and excludeSuggestions
     fireEvent.click(screen.getByTestId('suggestions-refresh-btn'));
     await waitFor(() => expect(screen.getByText('换一批后的新建议 A')).toBeInTheDocument());
     expect(sugSpy).toHaveBeenLastCalledWith(
@@ -313,21 +366,21 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
       }),
     );
 
-    // 5. Touch swipe-down on popup header dismisses the popup
-    const header = screen.getByTestId('suggestions-header');
-    dispatchTouchPointer(header, 'pointerdown', 120, 100);
-    dispatchTouchPointer(header, 'pointermove', 120, 145);
-    dispatchTouchPointer(header, 'pointerup', 120, 145);
+    // 8. Touch swipe-down on strip bar dismisses it
+    const stripBar = screen.getByTestId('suggestions-bar');
+    dispatchTouchPointer(stripBar, 'pointerdown', 120, 100);
+    dispatchTouchPointer(stripBar, 'pointermove', 120, 145);
+    dispatchTouchPointer(stripBar, 'pointerup', 120, 145);
     expect(screen.queryByTestId('suggestions-bar')).not.toBeInTheDocument();
 
-    // 6. Re-focus and dismiss with Escape key
+    // 9. Re-focus and dismiss with Escape key
     fireEvent.focus(input);
     await waitFor(() => expect(screen.getByTestId('suggestions-bar')).toBeInTheDocument());
     fireEvent.keyDown(input, { key: 'Escape' });
     expect(screen.queryByTestId('suggestions-bar')).not.toBeInTheDocument();
   });
 
-  it('switches between upward popover and horizontal strip from Settings and updates Composer live', async () => {
+  it('defaults Settings to horizontal strip and switches live to upward popover and back', async () => {
     const bot = makeAgent('bot-style', 'StyleBot');
     useRosterStore.setState({ agents: [bot] });
     vi.spyOn(api, 'getSuggestionsSettings').mockResolvedValue({
@@ -336,7 +389,7 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
       completionEnabled: true,
       learningEnabled: true,
       localCompletionEnabled: true,
-      displayStyle: 'popover',
+      displayStyle: 'strip',
       quickPhrases: [{ id: 'qp1', text: '总结一下' }],
       updatedAt: null,
     });
@@ -346,7 +399,7 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
       completionEnabled: true,
       learningEnabled: true,
       localCompletionEnabled: true,
-      displayStyle: patch.displayStyle ?? 'popover',
+      displayStyle: patch.displayStyle ?? 'strip',
       quickPhrases: [{ id: 'qp1', text: '总结一下' }],
       updatedAt: new Date().toISOString(),
     }));
@@ -377,37 +430,39 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
     );
 
     await waitFor(() => expect(screen.getByTestId('suggestions-display-style-control')).toBeInTheDocument());
-    expect(screen.getByTestId('suggestions-style-popover')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('suggestions-style-strip')).toHaveAttribute('aria-pressed', 'true');
 
-    // Focus Composer -> defaults to upward popover
+    // Focus Composer -> defaults to horizontal strip
     const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
     fireEvent.focus(input);
     await waitFor(() =>
-      expect(screen.getByTestId('suggestions-bar')).toHaveAttribute('data-suggestions-style', 'popover'),
-    );
-
-    // Switch to horizontal strip in Settings -> persists and updates Composer live
-    fireEvent.click(screen.getByTestId('suggestions-style-strip'));
-    expect(updateSpy).toHaveBeenCalledWith({ displayStyle: 'strip' });
-    await waitFor(() =>
       expect(screen.getByTestId('suggestions-bar')).toHaveAttribute('data-suggestions-style', 'strip'),
     );
-    expect(useUiStore.getState().suggestionsDisplayStyle).toBe('strip');
 
-    // In strip mode, click still fills draft without auto-sending and shows Undo
+    // Switch to upward popover in Settings -> persists and updates Composer live
+    fireEvent.click(screen.getByTestId('suggestions-style-popover'));
+    expect(updateSpy).toHaveBeenCalledWith({ displayStyle: 'popover' });
+    await waitFor(() => {
+      const bar = screen.getByTestId('suggestions-bar');
+      expect(bar).toHaveAttribute('data-suggestions-style', 'popover');
+      expect(bar).toHaveAttribute('role', 'listbox');
+    });
+    expect(useUiStore.getState().suggestionsDisplayStyle).toBe('popover');
+
+    // In popover mode, click still fills draft without auto-sending and shows Undo
     fireEvent.click(screen.getByTestId('suggestion-chip-1'));
     expect(sendSpy).not.toHaveBeenCalled();
     expect(input.value).toBe('查看错误日志');
     expect(screen.getByTestId('suggestions-undo-btn')).toBeInTheDocument();
 
-    // Switching back to popover immediately restores upward listbox
+    // Switching back to strip restores horizontal bar immediately
     act(() => {
-      useUiStore.getState().setSuggestionsDisplayStyle('popover');
+      useUiStore.getState().setSuggestionsDisplayStyle('strip');
     });
     await waitFor(() => {
       const bar = screen.getByTestId('suggestions-bar');
-      expect(bar).toHaveAttribute('data-suggestions-style', 'popover');
-      expect(bar).toHaveAttribute('role', 'listbox');
+      expect(bar).toHaveAttribute('data-suggestions-style', 'strip');
+      expect(bar).not.toHaveAttribute('role', 'listbox');
     });
   });
 

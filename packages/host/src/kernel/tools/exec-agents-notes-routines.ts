@@ -499,6 +499,12 @@ export async function execAgentsNotesRoutinesTool(
       Intl.DateTimeFormat().resolvedOptions().timeZone ||
       undefined;
     const timeZone = triggerType === 'cron' ? (explicitTimeZone ?? defaultTimeZone) : explicitTimeZone;
+    if (args.extraAllowedTools !== undefined) {
+      return {
+        output: { error: 'extraAllowedTools must be explicitly configured by an admin via UI/API, not by a Bot' },
+        isError: true,
+      };
+    }
     let unattendedPolicy: 'ask' | 'allow-read-only' | 'skip' | undefined;
     if (args.unattendedPolicy !== undefined) {
       if (args.unattendedPolicy === 'allow-all') {
@@ -544,6 +550,12 @@ export async function execAgentsNotesRoutinesTool(
     const cron = typeof args.cron === 'string' ? args.cron : undefined;
     const timeZone =
       typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone.trim() : undefined;
+    if (args.extraAllowedTools !== undefined) {
+      return {
+        output: { error: 'extraAllowedTools must be explicitly configured by an admin via UI/API, not by a Bot' },
+        isError: true,
+      };
+    }
     let unattendedPolicy: 'ask' | 'allow-read-only' | 'skip' | undefined;
     if (args.unattendedPolicy !== undefined) {
       if (args.unattendedPolicy === 'allow-all') {

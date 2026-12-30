@@ -33,11 +33,14 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Canvas as ComposeCanvas
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asComposePath
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -233,8 +236,74 @@ fun RokBotLivingAvatar(
                 val cachedStroke = if (s > 0f) {
                     Stroke(width = (1.2f * s / 100f))
                 } else null
+                val canUseIdleRaster = effectiveState == BotLivingState.IDLE && !shouldRunLoop && pokeTrigger == 0 && s > 0f
+                val idleRaster = if (canUseIdleRaster) {
+                    val sizePx = s.roundToInt().coerceIn(1, 512)
+                    val cacheKey = "${style.name}|$normalizedShape|${baseColor.value}|$isDark|$sizePx"
+                    val cached = synchronized(idleAvatarRasterCache) { idleAvatarRasterCache.get(cacheKey) }
+                    cached ?: run {
+                        val bmp = ImageBitmap(sizePx, sizePx)
+                        val offscreen = CanvasDrawScope()
+                        val drawSize = Size(sizePx.toFloat(), sizePx.toFloat())
+                        val idlePhase = 0.15 * (2.0 * PI)
+                        offscreen.draw(
+                            density = this,
+                            layoutDirection = layoutDirection,
+                            canvas = ComposeCanvas(bmp),
+                            size = drawSize
+                        ) {
+                            val ds = drawSize.minDimension
+                            when (style) {
+                                BotAvatarStyle.orb -> drawOrbStyle(
+                                    s = ds,
+                                    shapeKey = normalizedShape,
+                                    t = idlePhase,
+                                    blink = 0f,
+                                    livingState = BotLivingState.IDLE,
+                                    pal = palette,
+                                    eyeColor = eyeColor,
+                                    cachedPath = cachedBodyPath,
+                                    cachedStroke = cachedStroke
+                                )
+                                BotAvatarStyle.official -> drawOfficialStyle(
+                                    s = ds,
+                                    shapeKey = normalizedShape,
+                                    t = idlePhase,
+                                    blink = 0f,
+                                    livingState = BotLivingState.IDLE,
+                                    pal = palette,
+                                    eyeColor = eyeColor,
+                                    cachedPath = cachedBodyPath,
+                                    cachedStroke = cachedStroke
+                                )
+                                BotAvatarStyle.chassis -> drawChassisStyle(
+                                    s = ds,
+                                    shapeKey = normalizedShape,
+                                    t = idlePhase,
+                                    blink = 0f,
+                                    isActive = false,
+                                    livingState = BotLivingState.IDLE,
+                                    pal = palette,
+                                    isDark = isDark,
+                                    eyeColor = eyeColor,
+                                    cachedPath = cachedBodyPath,
+                                    cachedBrush = bodyBrush
+                                )
+                                BotAvatarStyle.antenna -> drawAntennaStyle(ds, normalizedShape, idlePhase, 0f, false, palette, isDark, cachedBodyPath, bodyBrush, scratchStemPath)
+                                BotAvatarStyle.visor -> drawVisorStyle(ds, normalizedShape, idlePhase, 0f, false, palette, isDark, cachedBodyPath)
+                                BotAvatarStyle.pixel -> drawPixelStyle(ds, normalizedShape, idlePhase, 0f, false, palette, isDark, cachedBodyPath)
+                            }
+                        }
+                        synchronized(idleAvatarRasterCache) { idleAvatarRasterCache.put(cacheKey, bmp) }
+                        bmp
+                    }
+                } else null
                 onDrawBehind {
                     if (s <= 0f) return@onDrawBehind
+                    if (idleRaster != null) {
+                        drawImage(image = idleRaster)
+                        return@onDrawBehind
+                    }
                     val cycleNorm = progressState?.value ?: 0.15f
                     val phase = cycleNorm * (2f * PI).toFloat()
                     val t = phase.toDouble()
@@ -261,7 +330,8 @@ fun RokBotLivingAvatar(
                                 livingState = effectiveState,
                                 pal = palette,
                                 eyeColor = eyeColor,
-                                cachedPath = cachedBodyPath
+                                cachedPath = cachedBodyPath,
+                                cachedStroke = cachedStroke
                             )
                             BotAvatarStyle.official -> drawOfficialStyle(
                                 s = s,
@@ -420,6 +490,14 @@ fun normalizeShapeKey(raw: String?): String = when (raw?.trim()?.lowercase()) {
 }
 
 private val canonicalShapePathCache = android.util.LruCache<String, Path>(64)
+private val idleAvatarRasterCache = android.util.LruCache<String, ImageBitmap>(128)
+
+/** Clears the cached rasterized idle bot avatars on memory pressure. */
+fun clearIdleAvatarRasterCache() {
+    synchronized(idleAvatarRasterCache) {
+        idleAvatarRasterCache.evictAll()
+    }
+}
 
 /**
  * Scales the canonical 0..100 single-outline organic silhouette from [RokBotAvatarShapes] to

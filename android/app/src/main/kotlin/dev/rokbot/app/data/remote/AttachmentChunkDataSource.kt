@@ -174,8 +174,8 @@ class AttachmentChunkDataSource(
 
     companion object {
         const val SCHEME = "rokbot-chunk"
-        private const val INITIAL_CHUNK_BYTES = 256 * 1024
-        private const val STREAM_CHUNK_BYTES = 512 * 1024
+        private const val INITIAL_CHUNK_BYTES = 512 * 1024
+        private const val STREAM_CHUNK_BYTES = 1024 * 1024
         private val EMPTY_BYTES = ByteArray(0)
         private val metaCache = ConcurrentHashMap<String, CachedMeta>()
 

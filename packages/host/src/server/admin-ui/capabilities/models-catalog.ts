@@ -352,13 +352,16 @@ export const ADMIN_UI_CAP_MODELS_CATALOG_JS = `
         ? '<span class="badge badge-success">' + esc(String(testRes.latencyMs || 0)) + 'ms</span>'
         : '<span class="badge badge-danger">' + esc(t('失败', 'Failed')) + '</span>';
     }
-    var ctxK = fmtShortCtx(pr.contextWindowTokens || 128000);
+    var rawCtx = Number(pr.contextWindowTokens || 0);
+    var ctxBadge = rawCtx > 0
+      ? '<span class="badge">' + fmtShortCtx(rawCtx) + '</span>'
+      : '<span class="badge" style="color:var(--warning)" title="' + esc(t('未设置上下文窗口，运行时按 128K 兜底，建议修正', 'Context window unset, falls back to 128K at runtime; recommended to set')) + '">' + esc(t('未设置', 'Unset')) + '</span>';
     return (
       '<div class="model-profile-row' + (isDefault ? ' is-default' : '') + '">' +
       '<div class="row" style="gap:10px;min-width:0;flex:1;cursor:pointer" data-default-profile="' + esc(pr.id) + '">' +
       '<span class="model-radio' + (isDefault ? ' checked' : '') + '"></span>' +
       '<div style="min-width:0;flex:1">' +
-      '<div class="row" style="gap:6px"><strong>' + esc(pr.name) + '</strong><span class="badge mono">' + esc(pr.model) + '</span><span class="badge">' + ctxK + '</span>' + testBadge + '</div>' +
+      '<div class="row" style="gap:6px"><strong>' + esc(pr.name) + '</strong><span class="badge mono">' + esc(pr.model) + '</span>' + ctxBadge + testBadge + '</div>' +
       (testRes && !testRes.ok ? '<div style="font-size:11.5px;color:var(--danger);margin-top:2px">' + esc(testRes.error || 'Error') + '</div>' : '') +
       '</div>' +
       '</div>' +

@@ -1,3 +1,4 @@
+import { harmonyRunScope } from '../harmony-runs.js';
 import type { UserRole, UserRow, DeviceRow } from '../db-types.js';
 import { safeJsonParse } from '../db-helpers.js';
 import type { BoundOperation, SqliteStore } from './context.js';
@@ -88,8 +89,13 @@ export function updateUserAdmin(self: UserStore, userId: string, patch: { displa
 }
 
 export function deleteUser(self: UserStore, userId: string): boolean {
-  const res = self.db.prepare('DELETE FROM users WHERE id = ?').run(userId);
-  return res.changes > 0;
+  return self.db.transaction(() => {
+    const agents = self.db.prepare('SELECT id FROM agents WHERE owner_user_id = ?').all(userId) as Array<{ id: string }>;
+    const deleted = self.db.prepare('DELETE FROM users WHERE id = ?').run(userId).changes > 0;
+    const deleteScope = self.db.prepare('DELETE FROM host_settings WHERE scope = ?');
+    for (const { id } of agents) deleteScope.run(harmonyRunScope(id));
+    return deleted;
+  })();
 }
 
 function mapUser(self: UserStore, r: Record<string, unknown>): UserRow {

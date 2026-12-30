@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const pluginsDir = path.join(repoRoot, 'plugins');
-const pluginDirs = ['agy-remote-desktop', 'coding-workbench-desktop'];
+const pluginDirs = ['agy-remote-desktop', 'coding-workbench-desktop', 'agent-notes', 'rokbot-schedule'];
 const registryOutPath = path.join(pluginsDir, 'registry.json');
 const bundleOutDir = path.join(pluginsDir, 'bundles');
 

@@ -443,11 +443,23 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       completionEnabled: cur.completionEnabled,
       learningEnabled: cur.learningEnabled,
       localCompletionEnabled: cur.localCompletionEnabled,
-      displayStyle: cur.displayStyle,
       quickPhrases: cur.quickPhrases,
       aiPrompt: cur.aiPrompt,
       completionPrompt: cur.completionPrompt,
     };
+    if (
+      rawStored.displayStyleExplicit === true &&
+      (rawStored.displayStyle === 'popover' || rawStored.displayStyle === 'strip')
+    ) {
+      nextStored.displayStyle = rawStored.displayStyle;
+      nextStored.displayStyleExplicit = true;
+    } else if (rawStored.displayStyle === 'strip') {
+      nextStored.displayStyle = 'strip';
+      delete nextStored.displayStyleExplicit;
+    } else {
+      delete nextStored.displayStyle;
+      delete nextStored.displayStyleExplicit;
+    }
     if (typeof patch.enabled === 'boolean') nextStored.enabled = patch.enabled;
     if (typeof patch.aiEnabled === 'boolean') nextStored.aiEnabled = patch.aiEnabled;
     if (typeof patch.completionEnabled === 'boolean') nextStored.completionEnabled = patch.completionEnabled;
@@ -458,6 +470,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
         throw badRequest("displayStyle must be 'popover' or 'strip'");
       }
       nextStored.displayStyle = patch.displayStyle;
+      nextStored.displayStyleExplicit = true;
     }
     if (patch.aiPrompt !== undefined) {
       nextStored.aiPrompt = validateSuggestionPromptInput(patch.aiPrompt, 'aiPrompt') ?? '';

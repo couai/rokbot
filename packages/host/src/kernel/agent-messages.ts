@@ -1,11 +1,14 @@
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { ScenarioKey } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
+import type { ConnectorsManager } from '../connectors/manager.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { INTERNAL_PEER_CHANNEL, isInternalPeerEntry } from '../storage/db-helpers.js';
 import { uuid } from '../util/ids.js';
 import type { BackgroundJobManager, SubagentRuntime } from './engine/index.js';
 import { groupRelayNotice } from './group-orchestrator.js';
 import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
+import type { ModelRouter } from './router.js';
 import type {
   AgentMessageDispatchFn,
   AgentMessageDispatchParams,
@@ -18,11 +21,15 @@ import type { WorkerLoop } from './worker-loop.js';
 interface AgentMessagesDeps {
   db: Pick<HostDatabase,
     'getAgentRecord' | 'listAgentRecordsForUser' | 'getTranscriptTail' | 'getGroupMemberIds' |
-    'appendTranscriptEntry' | 'updateAgentFields' | 'toAgentSummary'>;
+    'appendTranscriptEntry' | 'updateAgentFields' | 'toAgentSummary'> &
+    Partial<Pick<HostDatabase, 'recordSecurityAudit'>>;
   bus: Pick<EventBus, 'publish' | 'hasForegroundClient'>;
   turns: Pick<TurnLifecycle, 'current'>;
+  router?: Pick<ModelRouter, 'resolveCandidates' | 'resolveReviewRoute'>;
+  connectors?: Pick<ConnectorsManager, 'recordAudit'>;
+  lastObservedContext?: Map<string, { model?: string; providerId?: string }>;
   runHiddenTurn: (agentId: string, userId: string, prompt: string, opts: { role?: 'parent'; groupSpeakerIds?: string[]; contextNotice: boolean }) => Promise<void>;
-  runFollowUpTurn: (agentId: string, userId: string, prompt: string, opts: { preserveUnread: boolean }) => void;
+  runFollowUpTurn: (agentId: string, userId: string, prompt: string, opts: { preserveUnread: boolean; scenario?: ScenarioKey }) => void;
   executeSubagentLoop?: WorkerLoop['executeSubagentLoop'];
   subagents?: Pick<SubagentRuntime, 'getSubagent' | 'listRunningSubagents' | 'hasRunningInConversation'>;
   workerActivity?: Pick<WorkerActivity, 'backgroundWakeSkip'>;
@@ -175,6 +182,65 @@ export class AgentMessages {
     return entry;
   }
 
+  private evaluateReviewModels(
+    sender: AgentRecord,
+    target: AgentRecord,
+    params: AgentMessageDispatchParams,
+    effectiveScenario: ScenarioKey | undefined,
+  ): Pick<AgentMessageDispatchResult, 'warning' | 'sameModelReview' | 'builderModel' | 'reviewerModel'> {
+    if (params.purpose !== 'review' || !this.deps.router) return {};
+    const callerConvId = params.conversationAgentId || sender.id;
+    const obs = this.deps.lastObservedContext?.get(callerConvId);
+    const builderCand = params.callerModel
+      ? { providerId: params.callerModel.providerId, model: params.callerModel.model }
+      : obs?.model && obs?.providerId
+        ? { providerId: obs.providerId, model: obs.model }
+        : (() => {
+            const c = this.deps.router!.resolveCandidates(sender.id)[0];
+            return c ? { providerId: c.providerId, model: c.model } : undefined;
+          })();
+    const revCand = this.deps.router.resolveCandidates(target.id, effectiveScenario)[0];
+    const reviewerModel = revCand ? { providerId: revCand.providerId, model: revCand.model } : undefined;
+    const sameModel = Boolean(
+      builderCand &&
+        reviewerModel &&
+        builderCand.providerId.trim().toLowerCase() === reviewerModel.providerId.trim().toLowerCase() &&
+        builderCand.model.trim().toLowerCase() === reviewerModel.model.trim().toLowerCase(),
+    );
+    const warning = sameModel
+      ? 'Reviewer uses the same model as builder; independent review recommended'
+      : undefined;
+    this.deps.connectors?.recordAudit({
+      agentId: sender.id,
+      toolName: 'message_agent',
+      command: `review:${target.id}`,
+      decision: 'allow',
+      reason: sameModel
+        ? `same-model review warning: ${builderCand?.providerId}/${builderCand?.model} -> ${reviewerModel?.providerId}/${reviewerModel?.model}`
+        : `independent review dispatched: ${builderCand?.providerId ?? 'unknown'}/${builderCand?.model ?? 'unknown'} -> ${reviewerModel?.providerId ?? 'unknown'}/${reviewerModel?.model ?? 'unknown'}`,
+    });
+    this.deps.db.recordSecurityAudit?.({
+      eventType: sameModel ? 'review.same_model_warning' : 'review.dispatched',
+      actorUserId: params.userId,
+      targetId: target.id,
+      outcome: 'allow',
+      detail: {
+        fromAgentId: sender.id,
+        toAgentId: target.id,
+        purpose: 'review',
+        sameModelReview: sameModel,
+        builderModel: builderCand ?? null,
+        reviewerModel: reviewerModel ?? null,
+      },
+    });
+    return {
+      sameModelReview: sameModel,
+      ...(warning ? { warning } : {}),
+      ...(builderCand ? { builderModel: builderCand } : {}),
+      ...(reviewerModel ? { reviewerModel } : {}),
+    };
+  }
+
   sendAgentMessage(params: Parameters<AgentMessageDispatchFn>[0]): ReturnType<AgentMessageDispatchFn> {
     const sender = this.deps.db.getAgentRecord(params.fromAgentId);
     if (!sender) return { ok: false, error: `unknown sender agent: ${params.fromAgentId}` };
@@ -287,8 +353,16 @@ export class AgentMessages {
       this.deps.bus.publish('agent-upserted', { activeAgentId: target.id, agent: this.deps.db.toAgentSummary(updatedTarget, false) }, { ownerUserId: updatedTarget.ownerUserId, agentId: target.id });
     }
 
+    const hasDedicatedReview =
+      params.purpose === 'review' && Boolean(this.deps.router?.resolveReviewRoute(target.id).hasDedicatedRoute);
+    const effectiveScenario: ScenarioKey | undefined = hasDedicatedReview ? 'review' : undefined;
+    const reviewMeta = this.evaluateReviewModels(sender, target, params, effectiveScenario);
+
     if (shouldDispatch) {
-      this.deps.runFollowUpTurn(target.id, target.ownerUserId, text, { preserveUnread: true });
+      this.deps.runFollowUpTurn(target.id, target.ownerUserId, text, {
+        preserveUnread: true,
+        ...(effectiveScenario ? { scenario: effectiveScenario } : {}),
+      });
     }
 
     return {
@@ -298,6 +372,7 @@ export class AgentMessages {
       senderEntryId: senderEntry.id,
       recipientEntryId: recipientEntry.id,
       dispatched: shouldDispatch,
+      ...reviewMeta,
     };
   }
 
@@ -347,6 +422,11 @@ export class AgentMessages {
     const senderGen = this.getGeneration(sender.id);
     const targetGen = this.getGeneration(target.id);
 
+    const hasDedicatedReview =
+      params.purpose === 'review' && Boolean(this.deps.router?.resolveReviewRoute(target.id).hasDedicatedRoute);
+    const effectiveScenario: ScenarioKey | undefined = hasDedicatedReview ? 'review' : 'subagent';
+    const reviewMeta = this.evaluateReviewModels(sender, target, params, effectiveScenario);
+
     const handle = this.deps.executeSubagentLoop({
       // Caller owns lifecycle (await/steer/stop/interrupt); target executes via peerDelegation.targetAgentId.
       parentAgentId: sender.id,
@@ -358,6 +438,7 @@ export class AgentMessages {
       wakeParent: true,
       fork: false,
       bubbleApprovals: false,
+      ...(hasDedicatedReview ? { scenario: 'review' as const } : {}),
       peerDelegation: {
         callerAgentId: sender.id,
         callerAgentName: sender.name,
@@ -446,6 +527,7 @@ export class AgentMessages {
         senderEntryId: senderEntry.id,
         recipientEntryId: recipientEntry.id,
         subagentId: handle.record.id,
+        ...reviewMeta,
         note: 'Dispatched internally in background. Do NOT poll — the final result will be delivered automatically when finished.',
       };
     }
@@ -522,6 +604,7 @@ export class AgentMessages {
         recipientEntryId: recipientEntry.id,
         subagentId: handle.record.id,
         result: raced.result,
+        ...reviewMeta,
         ...(raced.error ? { error: raced.error } : {}),
       };
     }

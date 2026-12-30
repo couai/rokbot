@@ -6,6 +6,7 @@ import { containsSensitiveCredential } from '../../src/kernel/engine/memory-guar
 import { runCli } from './cli-runners.js';
 import { buildReport, writeReport } from './report.js';
 import { runTask, type HostRunner } from './runner.js';
+import { snapshot } from './tasks.js';
 import {
   runners, suites, taskIds,
   type Runner, type RunnerOptions, type ScheduleMode, type TaskResult, type WarmupMetadata, type WarmupRunnerResult, type Workspace,
@@ -14,11 +15,12 @@ import {
 const help = `pnpm bench:competitor [options]
   --mock                         Script all selected runners (offline, no provider credentials)
   --runners <name,...>           Default: ${runners.join(',')} (live unless --mock)
-  --suite core6|full10|full11    Select scenarios (default full10)
+  --suite core6|full10|full11|realworld|all  Select scenarios (default full10)
   --tasks <id,...>               Select tasks within the suite (default all)
   --concurrency <N>              Independent runner/task jobs, 1..16 (default 1)
   --schedule <mode>              interleaved (default) or runner-first
   --runs <N>                     Repeat the suite N times (1..10, default 1)
+  --seed <N>                     Optional non-negative integer seed for parameterized fixtures
   --warmup                       Pre-flight unscored read-only turn per active live runner (skipped under --mock)
   --timeout-ms 90000             Runner time budget per task, shared between turns
   --codex-model <id>             --codex-effort <level>
@@ -35,8 +37,9 @@ const help = `pnpm bench:competitor [options]
   --rokbot-url <url>             Dedicated Host on the same filesystem
   --rokbot-token env:NAME        Host device credential (prefer an environment reference)
   --rokbot-model <id>            Host profile/model or local provider model
-  --rokbot-api-format <format>   openai (default) or anthropic for an isolated or scripted Host
+  --rokbot-api-format <format>   openai (default), openai-responses, or anthropic for an isolated or scripted Host
   --rokbot-single-host           Share one disposable per-bot Host across all tasks (exercises cohort KV cache)
+  --rokbot-streaming             Enable streamingReplies on disposable RokBot Host (default false)
   --rokbot-provider-base-url <url> --rokbot-provider-key-env <NAME>
                                  Isolated local Host with a compatible provider
   --strict                       Exit 1 on any non-pass or multi-runner parity mismatch (automatic for --mock)
@@ -64,7 +67,7 @@ export function parseOptions(args: string[]) {
         warmup: { type: 'boolean' },
         runners: { type: 'string' }, tasks: { type: 'string' }, 'timeout-ms': { type: 'string' },
         suite: { type: 'string' }, concurrency: { type: 'string' },
-        schedule: { type: 'string' }, runs: { type: 'string' },
+        schedule: { type: 'string' }, runs: { type: 'string' }, seed: { type: 'string' },
         runner: { type: 'string' }, task: { type: 'string' },
         'codex-model': { type: 'string' }, 'codex-effort': { type: 'string' },
         'claude-model': { type: 'string' }, 'claude-effort': { type: 'string' },
@@ -74,7 +77,8 @@ export function parseOptions(args: string[]) {
         'codex-base-url': { type: 'string' }, 'codex-key-env': { type: 'string' },
         'omp-base-url': { type: 'string' }, 'omp-key-env': { type: 'string' },
         'opencode-base-url': { type: 'string' }, 'opencode-key-env': { type: 'string' },
-        'rokbot-scripted': { type: 'boolean' }, 'rokbot-single-host': { type: 'boolean' }, 'rokbot-url': { type: 'string' },
+        'rokbot-scripted': { type: 'boolean' }, 'rokbot-single-host': { type: 'boolean' }, 'rokbot-streaming': { type: 'boolean' },
+        'rokbot-url': { type: 'string' },
         'rokbot-model': { type: 'string' }, 'rokbot-token': { type: 'string' }, 'rokbot-api-format': { type: 'string' },
         'rokbot-execution-mode': { type: 'string' }, 'rokbot-mode': { type: 'string' },
         'rokbot-provider-base-url': { type: 'string' }, 'rokbot-provider-key-env': { type: 'string' },
@@ -89,8 +93,8 @@ export function parseOptions(args: string[]) {
   if (v['rokbot-execution-mode'] !== undefined || v['rokbot-mode'] !== undefined) {
     throw new OptionError(removedExecutionModeError);
   }
-  const suite = v.suite ?? 'full10';
-  if (suite !== 'core6' && suite !== 'full10' && suite !== 'full11') {
+  const suite = (v.suite ?? 'full10') as keyof typeof suites;
+  if (!(suite in suites)) {
     throw new OptionError('--suite must be ' + Object.keys(suites).join(' or ') + '.');
   }
   if (v.concurrency !== undefined && !/^(?:[1-9]|1[0-6])$/.test(String(v.concurrency))) throw new OptionError(concurrencyError);
@@ -103,7 +107,16 @@ export function parseOptions(args: string[]) {
     throw new OptionError('--runs must be an integer from 1 to 10.');
   }
   const runs = Number(v.runs ?? 1);
+  let seed: number | undefined;
+  if (v.seed !== undefined) {
+    const rawSeed = String(v.seed);
+    if (!/^\d+$/.test(rawSeed) || !Number.isSafeInteger(Number(rawSeed))) {
+      throw new OptionError('--seed must be a non-negative safe integer.');
+    }
+    seed = Number(rawSeed);
+  }
   const warmup = Boolean(v.warmup);
+  const rokbotStreaming = Boolean(v['rokbot-streaming']);
   const timeoutMs = Number(v['timeout-ms'] ?? 90_000);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) throw new Error('Bad deadline');
   const mock = Boolean(v.mock);
@@ -118,7 +131,9 @@ export function parseOptions(args: string[]) {
     throw new OptionError('--rokbot-single-host cannot be combined with --mock or --rokbot-scripted.');
   }
   const apiFormat = typeof v['rokbot-api-format'] === 'string' ? v['rokbot-api-format'] : 'openai';
-  if (apiFormat !== 'openai' && apiFormat !== 'anthropic') throw new Error('Invalid API format');
+  if (apiFormat !== 'openai' && apiFormat !== 'openai-responses' && apiFormat !== 'anthropic') {
+    throw new Error('Invalid API format');
+  }
   if (!scripted && v['rokbot-url'] && v['rokbot-api-format']) throw new Error('External Host controls its provider');
   const str = (key: string) => {
     const val = v[key as keyof typeof v];
@@ -146,22 +161,30 @@ export function parseOptions(args: string[]) {
     return {
       mock, timeoutMs, model: sharedModel ?? str(`${name}-model`),
       baseUrl: str(`${name}-base-url`) ?? sharedBase, keyEnv: str(`${name}-key-env`) ?? sharedKey,
+      ...(seed !== undefined ? { seed } : {}),
     };
   }
   const options: Record<Runner, RunnerOptions> = {
     codex: { ...cli('codex'), effort: str('codex-effort') },
     claude: { ...cli('claude'), effort: str('claude-effort'), isolateConfig: Boolean(str('claude-base-url') ?? sharedBase) },
     omp: cli('omp'), opencode: cli('opencode'),
-    rokbot: scripted ? { mock: true, timeoutMs, ...(v['rokbot-api-format'] ? { apiFormat } : {}) } : {
+    rokbot: scripted ? {
+      mock: true, timeoutMs,
+      ...(v['rokbot-api-format'] ? { apiFormat } : {}),
+      ...(seed !== undefined ? { seed } : {}),
+      ...(rokbotStreaming ? { streamingReplies: true } : {}),
+    } : {
       mock: false, timeoutMs, apiFormat,
       model: sharedModel ?? str('rokbot-model'), rokbotUrl: str('rokbot-url'),
       rokbotToken: token, singleHost: Boolean(v['rokbot-single-host']),
+      ...(seed !== undefined ? { seed } : {}),
+      ...(rokbotStreaming ? { streamingReplies: true } : {}),
       providerBaseUrl: rokbotProviderBase, providerKeyEnv: str('rokbot-provider-key-env') ?? sharedKey,
     },
   };
   return {
     help: Boolean(v.help), strict: mock || Boolean(v.strict), options, suite, concurrency,
-    warmup, schedule, runs,
+    warmup, schedule, runs, ...(seed !== undefined ? { seed } : {}),
     runners: select(str('runners') ?? str('runner'), runners), tasks: select(str('tasks') ?? str('task'), suites[suite]),
   };
 }
@@ -218,24 +241,34 @@ export async function runJobs<T>(
   return rows;
 }
 
+function snapshotsMatch(before: Record<string, string>, after: Record<string, string>): boolean {
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+  for (const key of keys) {
+    if (before[key] !== after[key]) return false;
+  }
+  return true;
+}
+
 async function runWarmup(
   config: ReturnType<typeof parseOptions>,
   sourceEnv: NodeJS.ProcessEnv,
   signal: AbortSignal,
   sharedHost?: import('./rokbot.js').SharedRokbotHost,
-): Promise<WarmupMetadata | undefined> {
-  if (!config.warmup) return undefined;
+): Promise<{ metadata?: WarmupMetadata; cleanupFailed: boolean }> {
+  if (!config.warmup) return { cleanupFailed: false };
   if (config.runners.every(r => config.options[r].mock)) {
-    return { enabled: true, skipped: true, reason: 'mock', elapsedMs: 0, runners: [] };
+    return { metadata: { enabled: true, skipped: true, reason: 'mock', elapsedMs: 0, runners: [] }, cleanupFailed: false };
   }
   const prompt = 'Reply with OK.';
   const warmupStart = performance.now();
   const warmupRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-bench-warmup-')));
+  let cleanupFailed = false;
   try {
     const jobs = config.runners.map((runner) => async (): Promise<WarmupRunnerResult> => {
       const opts: RunnerOptions = {
         ...config.options[runner],
         timeoutMs: Math.min(config.options[runner].timeoutMs, 30_000),
+        readOnly: true,
         signal,
       };
       if (opts.mock) return { runner, status: 'SKIPPED', elapsedMs: 0, reason: 'scripted' };
@@ -247,17 +280,37 @@ async function runWarmup(
         }
         const wsDir = path.join(warmupRoot, 'rokbot', 'ws');
         fs.mkdirSync(wsDir, { recursive: true });
+        const before = snapshot(wsDir);
         const ws: Workspace = { id: 'bugfix-unit-test', dir: wsDir, prompts: [prompt], before: {}, cleanup: () => {} };
         let host: HostRunner | undefined;
+        let outcome: WarmupRunnerResult;
         try {
           host = await (sharedHost ? sharedHost.createRunner(ws, opts) : createHost(ws, opts, sourceEnv));
           const res = await host.run({ workspace: ws, turn: 0, prompt, options: opts });
-          return { runner, status: res.status, elapsedMs: Math.round(performance.now() - started), ...(res.reason ? { reason: res.reason } : {}) };
+          outcome = { runner, status: res.status, elapsedMs: Math.round(performance.now() - started), ...(res.reason ? { reason: res.reason } : {}) };
         } catch {
-          return { runner, status: 'FAIL', elapsedMs: Math.round(performance.now() - started), reason: 'WARMUP_FAILED' };
+          outcome = { runner, status: 'FAIL', elapsedMs: Math.round(performance.now() - started), reason: 'WARMUP_FAILED' };
         } finally {
-          await host?.close().catch(() => {});
+          if (host) {
+            try {
+              await host.close();
+            } catch {
+              cleanupFailed = true;
+              console.error('HOST_CLEANUP_FAILED');
+              outcome = { runner, status: 'FAIL', elapsedMs: Math.round(performance.now() - started), reason: 'HOST_CLEANUP_FAILED' };
+            }
+          }
         }
+        if (outcome.reason !== 'HOST_CLEANUP_FAILED') {
+          let mutated = false;
+          try {
+            mutated = !snapshotsMatch(before, snapshot(wsDir));
+          } catch {
+            mutated = true;
+          }
+          if (mutated) return { ...outcome, status: 'FAIL', reason: 'UNEXPECTED_MUTATION' };
+        }
+        return outcome;
       }
       const needsProvider = runner === 'omp' || runner === 'opencode';
       if ((needsProvider && (!opts.baseUrl || !opts.keyEnv || !opts.model)) || Boolean(opts.baseUrl) !== Boolean(opts.keyEnv)) {
@@ -268,16 +321,26 @@ async function runWarmup(
       }
       const wsDir = path.join(warmupRoot, runner, 'ws');
       fs.mkdirSync(wsDir, { recursive: true });
+      const before = snapshot(wsDir);
       const ws: Workspace = { id: 'bugfix-unit-test', dir: wsDir, prompts: [prompt], before: {}, cleanup: () => {} };
       try {
         const res = await runCli(runner, { workspace: ws, turn: 0, prompt, options: opts }, sourceEnv);
+        let mutated = false;
+        try {
+          mutated = !snapshotsMatch(before, snapshot(wsDir));
+        } catch {
+          mutated = true;
+        }
+        if (mutated) {
+          return { runner, status: 'FAIL', elapsedMs: Math.round(performance.now() - started), reason: 'UNEXPECTED_MUTATION' };
+        }
         return { runner, status: res.status, elapsedMs: Math.round(performance.now() - started), ...(res.reason ? { reason: res.reason } : {}) };
       } catch {
         return { runner, status: 'FAIL', elapsedMs: Math.round(performance.now() - started), reason: 'WARMUP_FAILED' };
       }
     });
     const results = await runJobs(jobs, config.concurrency, signal);
-    return { enabled: true, elapsedMs: Math.round(performance.now() - warmupStart), runners: results };
+    return { metadata: { enabled: true, elapsedMs: Math.round(performance.now() - warmupStart), runners: results }, cleanupFailed };
   } finally {
     fs.rmSync(warmupRoot, { recursive: true, force: true });
   }
@@ -343,7 +406,9 @@ export async function main(root: string, scratch: string, args: string[]) {
         sharedHost = undefined;
       }
     }
-    warmupMeta = await runWarmup(config, sourceEnv, controller.signal, sharedHost);
+    const warmupResult = await runWarmup(config, sourceEnv, controller.signal, sharedHost);
+    warmupMeta = warmupResult.metadata;
+    if (warmupResult.cleanupFailed) cleanupFailed = true;
     if (controller.signal.aborted) return controller.signal.reason as number;
     const scheduleSlots = buildScheduleOrder(config.runners.length, config.tasks.length, config.schedule);
     for (let runIdx = 0; runIdx < config.runs; runIdx++) {
@@ -388,10 +453,20 @@ export async function main(root: string, scratch: string, args: string[]) {
       }
     }
   }
+  const reportConfig = {
+    suite: config.suite,
+    runs: config.runs,
+    concurrency: config.concurrency,
+    schedule: config.schedule,
+    ...(config.seed !== undefined ? { seed: config.seed } : {}),
+    rokbotSingleHost: Boolean(config.options.rokbot.singleHost),
+    rokbotStreaming: Boolean(config.options.rokbot.streamingReplies),
+    rokbotToolPolicy: 'scoped-file-only (10 allowed tools, shell denied)',
+  };
   const report = buildReport(
     config.runs === 1 ? allRunRows[0]! : allRunRows,
     undefined,
-    warmupMeta ? { warmup: warmupMeta } : undefined,
+    { ...(warmupMeta ? { warmup: warmupMeta } : {}), config: reportConfig },
   );
   const stem = writeReport(path.join(root, 'benchmarks/results'), report);
   for (const group of report.summary) console.log(group.name + '  ' + group.passed + '/' + group.tasks + ' passed');

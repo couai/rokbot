@@ -54,6 +54,9 @@ const UNRELATED_CHAT_ZH_RE =
 const UNRELATED_CHAT_EN_RE =
   /^(?:hi|hello|hey|good morning|good night|good afternoon|good evening|gn|gm|you there|are you there|thanks|thank you|haha+|lol|tell me a joke|what'?s the weather|weather tomorrow|what should i eat)[?!.~,\s]*$/i;
 
+const VOICE_SIMPLE_CHAT_RE =
+  /^(?:你好|您好|哈喽|嗨|在吗|收到|好的|好呀|好滴|好哒|行|行的|可以|嗯|嗯嗯|哦|哦哦|明白了?|知道了?|了解了?|没问题|没事|谢谢|感谢|辛苦了|再见|拜拜|ok|okay|got it|i see|sure|alright|sounds good|makes sense|cool|nice|great|fine|yep|yeah|nope|no thanks|bye|goodbye)[？?！!。.~～,\s]*$/i;
+
 const TASK_REFERENCE_HINT_RE =
   /(?:任务|刚才|上面|那个|这个|报错|错误|日志|代码|文件|测试|语音|tts|接口|命令|部署|构建|编译|截图|窗口|浏览器|git|pr|bug|error|log|file|test|build|deploy|fix|change|instead|skip|cancel|stop|also|wait|actually|另外|顺便|顺带|改成|换成|别|不要|记得|加一个|加上|顺手)/i;
 
@@ -322,7 +325,10 @@ export async function classifyVoiceScreenIntent(params: {
   if (VOICE_SCREEN_QA_RE.test(text)) {
     return { intent: 'FRESH_SCREEN_QA', source: 'heuristic' };
   }
-  if (isUnrelatedChatMessage(text)) {
+  if (
+    isUnrelatedChatMessage(text) ||
+    (text.length <= 32 && !text.includes('\n') && !TASK_REFERENCE_HINT_RE.test(text) && VOICE_SIMPLE_CHAT_RE.test(text))
+  ) {
     return { intent: 'NO_SCREEN', source: 'heuristic' };
   }
 

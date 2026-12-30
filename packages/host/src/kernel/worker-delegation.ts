@@ -380,7 +380,7 @@ export class WorkerDelegation {
     }
 
     const background = params.background !== false;
-    const initialImages = !params.fork
+    const initialImages = !effectiveFork
       ? this.deps.turnAttachments.collectRecentTurnImages(params.conversationAgentId)
       : [];
     const { record, promise } = this.deps.executeSubagentLoop({

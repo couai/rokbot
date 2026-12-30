@@ -1,9 +1,10 @@
 import { BackgroundJobReports } from './background-completion.js';
+import { contextReminder, isContextReminder } from './context-planner.js';
 import { createStepBudgetWarningReminder, type TurnStateHandle } from './engine/index.js';
 import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import type { ChatMessage, ToolCall } from './providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
-import { stripInvisibleChars } from '../util/silent-reply.js';
+import { hasVisibleText, stripInvisibleChars } from '../util/silent-reply.js';
 import type { ToolExecutionResult } from './tools.js';
 import type { TurnLifecycle } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
@@ -34,6 +35,19 @@ const LONG_TASK_TOOL_NAMES = new Set([
   'canvas_update',
   'CreateAgent',
   'CreateGroupChat',
+  'message_agent',
+  'Task',
+  'spawn_subagent',
+  'await_subagent',
+  'message_subagent',
+  'DispatchWorkerTask',
+  'ReadBackgroundJob',
+  'CheckWorkerStatus',
+  'UpdateRoutine',
+  'CreateRoutine',
+  'doc_extract_text',
+  'render_pdf',
+  'TranscribeAudio',
 ]);
 
 const EXPLICIT_MESSAGE_DELIVERY_TOOLS = new Set([
@@ -132,12 +146,141 @@ export function isDuplicateOfRecentBotReply(
   return recent.some((entry) => normalizeReplyTextForRecentDedupe(entry.text) === candidate);
 }
 
+const EXACT_CONSTRAINED_REPLY_RE =
+  /\b(?:(?:reply|answer|respond|return|output)\s+(?:with\s+|as\s+)?(?:only|exactly)|only\s+(?:reply|answer|respond|return|output)\s+(?:with|in|as|(?:(?:a|the)\s+)?(?:(?:valid|raw|pure|strict|single)\s+)*(?:json|csv|xml)\b)|(?:json|csv|xml)(?:\s+(?:object|array))?(?:,\s*|\s+)(?:only|and\s+nothing\s+else)|no progress updates)\b|\b(?:return|output|reply|answer|respond)\b[^\n.]{0,40}\b(?:json|csv|xml)(?:\s+(?:object|array))?(?:,\s*|\s+)(?:only|and\s+nothing\s+else)\b|仅(?:需)?(?:回复|输出|返回)|只(?:需)?(?:回复|输出|返回)|不要(?:汇报|播报)进度/i;
+
+const STEP_ZERO_KICKOFF_MARKER_EN = 'Interactive user turn (not a silent routine).';
+const STEP_ZERO_KICKOFF_MARKER_ZH = '本轮是用户实时对话（非定时静默任务）。';
+
+export function isExactConstrainedReplyPrompt(userPrompt: string): boolean {
+  return EXACT_CONSTRAINED_REPLY_RE.test(userPrompt);
+}
+
+function messageTextOf(m: ChatMessage): string {
+  return typeof m.content === 'string' ? m.content : '';
+}
+
+export type SilentToolContagionReason =
+  | 'silent_streak'
+  | 'routine_send_to_user'
+  | 'long_context_silent_tail';
+
+export function detectRecentSilentToolContagion(
+  messages: readonly ChatMessage[],
+  opts?: { estimatedTokens?: number },
+): { shouldReinforce: boolean; reason?: SilentToolContagionReason } {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role === 'user' && !isContextReminder(m)) {
+      const txt = messageTextOf(m);
+      if (
+        txt.startsWith('<system-reminder>\nThe following runtime context has been updated') ||
+        txt.includes('Prior assistant turn below started at') ||
+        txt.includes('Prior assistant message below was sent at')
+      ) {
+        continue;
+      }
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx <= 0) return { shouldReinforce: false };
+
+  const recentWindowStart = Math.max(0, messages.length - 6);
+  for (let i = recentWindowStart; i < messages.length; i++) {
+    const txt = messageTextOf(messages[i]!);
+    if (txt.includes(STEP_ZERO_KICKOFF_MARKER_EN) || txt.includes(STEP_ZERO_KICKOFF_MARKER_ZH)) {
+      return { shouldReinforce: false };
+    }
+  }
+
+  interface PriorTurnSummary {
+    hadToolCalls: boolean;
+    firstHadVisibleText: boolean;
+    usedSendToUser: boolean;
+    standaloneTurnAnchor: boolean;
+  }
+  const turns: PriorTurnSummary[] = [];
+  let current: PriorTurnSummary | null = null;
+  let pendingStandaloneTurnAnchor = false;
+  const finalizeTurn = () => {
+    if (current) {
+      turns.push(current);
+      current = null;
+    }
+  };
+
+  for (let i = 0; i < lastUserIdx; i++) {
+    const m = messages[i]!;
+    if (m.role === 'system') continue;
+    if (m.role === 'user') {
+      const txt = messageTextOf(m);
+      if (txt.includes('Prior assistant turn below started at')) {
+        finalizeTurn();
+        pendingStandaloneTurnAnchor = true;
+      } else if (txt.includes('Prior assistant message below was sent at')) {
+        finalizeTurn();
+        pendingStandaloneTurnAnchor = false;
+      } else if (!isContextReminder(m)) {
+        finalizeTurn();
+        pendingStandaloneTurnAnchor = false;
+      }
+      continue;
+    }
+    if (m.role === 'assistant') {
+      const hasTools = Boolean(m.toolCalls && m.toolCalls.length > 0);
+      if (!current) {
+        current = {
+          hadToolCalls: hasTools,
+          firstHadVisibleText: hasVisibleText(messageTextOf(m)),
+          usedSendToUser: Boolean(m.toolCalls?.some((tc) => tc.name === 'SendToUser')),
+          standaloneTurnAnchor: pendingStandaloneTurnAnchor,
+        };
+        pendingStandaloneTurnAnchor = false;
+      } else {
+        if (hasTools) current.hadToolCalls = true;
+        if (m.toolCalls?.some((tc) => tc.name === 'SendToUser')) current.usedSendToUser = true;
+      }
+    }
+  }
+  finalizeTurn();
+
+  const prevTurn = turns.at(-1);
+  if (!prevTurn || !prevTurn.hadToolCalls || prevTurn.firstHadVisibleText) {
+    return { shouldReinforce: false };
+  }
+  if (prevTurn.usedSendToUser || prevTurn.standaloneTurnAnchor) {
+    return { shouldReinforce: true, reason: 'routine_send_to_user' };
+  }
+  const recentToolTurns = turns.filter((t) => t.hadToolCalls).slice(-3);
+  const silentCount = recentToolTurns.filter((t) => !t.firstHadVisibleText).length;
+  if (silentCount >= 2) {
+    return { shouldReinforce: true, reason: 'silent_streak' };
+  }
+  if ((opts?.estimatedTokens ?? 0) >= 100_000) {
+    return { shouldReinforce: true, reason: 'long_context_silent_tail' };
+  }
+  return { shouldReinforce: false };
+}
+
+export function buildStepZeroKickoffReinforcement(userPrompt: string): ChatMessage {
+  const isZh = /[\u4e00-\u9fff]/.test(userPrompt);
+  return contextReminder({
+    role: 'user',
+    content: isZh
+      ? `<system_reminder>${STEP_ZERO_KICKOFF_MARKER_ZH}如需调用工具，请先在同一条消息正文里用一句简短自然的话告诉用户你在做什么，再发起工具调用；不要全程沉默直到最后才回复，也不要改用 SendToUser 替代正文回复。</system_reminder>`
+      : `<system_reminder>${STEP_ZERO_KICKOFF_MARKER_EN} If you call any tool(s), write one short, natural sentence to the user in the SAME message before your first tool call — do not stay silent until the end or wait to call SendToUser.</system_reminder>`,
+  });
+}
+
 export function isLongTaskToolName(toolName: string): boolean {
   return (
     LONG_TASK_TOOL_NAMES.has(toolName) ||
     toolName.startsWith('computer_') ||
     toolName.startsWith('plg_cua_driver_') ||
-    toolName.startsWith('cua_')
+    toolName.startsWith('cua_') ||
+    toolName.startsWith('plugin_')
   );
 }
 
@@ -148,20 +291,25 @@ export interface ToolReceipts {
 
 /** Delivery evidence belongs to one speaker's turn, including retries and mid-turn steers. */
 export class TurnDelivery {
-  private readonly turnStartMs = Date.now();
+  private turnStartMs = Date.now();
   private lastVisibleAtMs = this.turnStartMs;
   private stepsSinceVisible = 0;
   private periodicProgressNudges = 0;
-  private midTurnAckNudged = false;
+  private invisibleAckNudges = 0;
+  private lastInvisibleNudgeAtMs = 0;
   private stepBudgetWarningInjected = false;
   private readonly sentTexts: string[] = [];
+  private readonly kickoffTexts: string[] = [];
   private readonly voiceTranscripts: string[] = [];
+  private readonly visibleListeners = new Set<() => void>();
   private jobReports?: BackgroundJobReports;
   private endAfterBatch = false;
   toolDeliveries = 0;
   explicitDeliveries = 0;
   workAfterDelivery = false;
   visible = false;
+  streamingVisible = false;
+  inFlightKickoffSent = false;
 
   constructor(
     private readonly turns: TurnLifecycle,
@@ -170,16 +318,71 @@ export class TurnDelivery {
     private readonly onJobReported?: (jobId: string) => void,
   ) {}
 
+  get startedAtMs(): number { return this.turnStartMs; }
   get hasVoiceReply(): boolean { return this.voiceTranscripts.length > 0; }
   get shouldEndTurn(): boolean { return this.endAfterBatch && !this.workAfterDelivery; }
 
+  onVisible(listener: () => void): () => void {
+    this.visibleListeners.add(listener);
+    return () => { this.visibleListeners.delete(listener); };
+  }
+
+  private notifyVisible(): void {
+    for (const listener of [...this.visibleListeners]) {
+      try {
+        listener();
+      } catch {
+        // non-fatal listener error
+      }
+    }
+  }
+
   resetJobReports(): void { this.jobReports = undefined; }
   reportDelivered(step: number): void { this.jobReports?.delivered(step); }
+
+  onSteer(): void {
+    this.jobReports = undefined;
+    this.endAfterBatch = false;
+    this.toolDeliveries = 0;
+    this.explicitDeliveries = 0;
+    this.workAfterDelivery = false;
+    this.visible = false;
+    this.streamingVisible = false;
+    this.inFlightKickoffSent = false;
+    this.sentTexts.length = 0;
+    this.kickoffTexts.length = 0;
+    this.voiceTranscripts.length = 0;
+    this.invisibleAckNudges = 0;
+    this.lastInvisibleNudgeAtMs = 0;
+    this.stepsSinceVisible = 0;
+    this.turnStartMs = Date.now();
+    this.lastVisibleAtMs = this.turnStartMs;
+  }
 
   recordVisibleReply(): void {
     this.visible = true;
     this.lastVisibleAtMs = Date.now();
     this.stepsSinceVisible = 0;
+    this.notifyVisible();
+  }
+
+  notifyStreamingVisible(): void {
+    this.streamingVisible = true;
+    this.notifyVisible();
+  }
+
+  clearStreamingVisible(): void {
+    this.streamingVisible = false;
+  }
+
+  recordInFlightKickoff(text: string): void {
+    this.inFlightKickoffSent = true;
+    this.visible = true;
+    this.lastVisibleAtMs = Date.now();
+    this.stepsSinceVisible = 0;
+    const norm = normalizeReplyTextForRecentDedupe(text);
+    if (norm) this.kickoffTexts.push(norm);
+    this.notifyVisible();
   }
 
   recordToolResult(tc: ToolCall, execRes: ToolExecutionResult): void {
@@ -221,6 +424,7 @@ export class TurnDelivery {
         this.lastVisibleAtMs = Date.now();
         this.stepsSinceVisible = 0;
       }
+      this.notifyVisible();
     }
   }
 
@@ -269,10 +473,14 @@ export class TurnDelivery {
   }
 
   alreadyDelivered(textAccum: string): boolean {
-    if (!this.sentTexts.length && !this.voiceTranscripts.length) return false;
+    if (!this.sentTexts.length && !this.kickoffTexts.length && !this.voiceTranscripts.length) return false;
     const norm = normalizeDeliveredTextForDedupe(textAccum);
     if (!norm) return false;
     if (this.sentTexts.some((s) => s === norm || s.includes(norm))) return true;
+    if (this.kickoffTexts.length) {
+      const kickoffNorm = normalizeReplyTextForRecentDedupe(textAccum);
+      if (kickoffNorm && this.kickoffTexts.some((k) => k === kickoffNorm)) return true;
+    }
     if (!this.voiceTranscripts.length) return false;
     const unwrapped = stripVoiceEchoWrapper(norm);
     if (!unwrapped) return true;
@@ -295,51 +503,63 @@ export class TurnDelivery {
 
     // These optional nudges would explicitly contradict a constrained reply.
     // Approval, verification, recovery and step-budget notices still apply.
-    const exactReply =
-      /\b(?:(?:reply|answer|respond|return|output)\s+(?:with\s+|as\s+)?(?:only|exactly)|only\s+(?:reply|answer|respond|return|output)\s+(?:with|in|as|(?:(?:a|the)\s+)?(?:(?:valid|raw|pure|strict|single)\s+)*(?:json|csv|xml)\b)|(?:json|csv|xml)(?:\s+(?:object|array))?(?:,\s*|\s+)(?:only|and\s+nothing\s+else)|no progress updates)\b|\b(?:return|output|reply|answer|respond)\b[^\n.]{0,40}\b(?:json|csv|xml)(?:\s+(?:object|array))?(?:,\s*|\s+)(?:only|and\s+nothing\s+else)\b|仅(?:需)?(?:回复|输出|返回)|只(?:需)?(?:回复|输出|返回)|不要(?:汇报|播报)进度/i.test(
-        userPrompt,
-      );
-    // Gentle mid-turn progress nudge for slow or long-running tool chains with nothing user-visible yet.
-    if (
+    const exactReply = isExactConstrainedReplyPrompt(userPrompt);
+    const isZh = /[\u4e00-\u9fff]/.test(userPrompt);
+    const eligible =
       !exactReply &&
-      !this.midTurnAckNudged &&
-      !this.visible &&
       !turnOpts?.isOnboarding &&
       !turnOpts?.hiddenPrompt &&
       turnOpts?.role !== 'automation' &&
-      !isDemoLlmMode() &&
-      (Date.now() - this.turnStartMs >= 6_000 ||
-        turnState.stepIndex >= 1 ||
-        // A fast foreground shell command has already completed. Keep the
-        // user's question last unless time or another step warrants a nudge.
-        toolCalls.some((tc) => tc.name !== 'box_exec' && isLongTaskToolName(tc.name)))
-    ) {
-      this.midTurnAckNudged = true;
-      this.lastVisibleAtMs = Date.now();
-      this.stepsSinceVisible = 0;
-      addReminder({
-        role: 'user',
-        content:
-          '<system_reminder>You started a longer task without any user-visible reply yet. If more steps remain, immediately write one crisp, natural kickoff sentence telling the user what you are doing right now while continuing; if you already have the answer, deliver it directly.</system_reminder>',
-      });
+      !isDemoLlmMode();
+    const nowMs = Date.now();
+
+    // Escalating mid-turn kickoff reminders while zero user-visible output has been delivered.
+    if (eligible && !this.visible && this.invisibleAckNudges < 3) {
+      const shouldNudge =
+        this.invisibleAckNudges === 0
+          ? nowMs - this.turnStartMs >= 3_000 ||
+            turnState.stepIndex >= 1 ||
+            // A fast foreground shell command has already completed. Keep the
+            // user's question last unless time or another step warrants a nudge.
+            toolCalls.some((tc) => tc.name !== 'box_exec' && isLongTaskToolName(tc.name))
+          : this.invisibleAckNudges === 1
+            ? this.stepsSinceVisible >= 2 || nowMs - this.lastInvisibleNudgeAtMs >= 10_000
+            : this.stepsSinceVisible >= 3 || nowMs - this.lastInvisibleNudgeAtMs >= 15_000;
+      if (shouldNudge) {
+        const level = this.invisibleAckNudges;
+        this.invisibleAckNudges += 1;
+        this.lastInvisibleNudgeAtMs = nowMs;
+        this.lastVisibleAtMs = nowMs;
+        this.stepsSinceVisible = 0;
+        const content =
+          level === 0
+            ? isZh
+              ? '<system_reminder>你已开始执行工具，但用户还看不到任何回复。如果还要继续操作，请立刻在下一条消息正文里先写一句简短自然的话告诉用户你正在做什么；如果已有答案，直接回复。</system_reminder>'
+              : '<system_reminder>You started a longer task without any user-visible reply yet. If more steps remain, immediately write one crisp, natural kickoff sentence telling the user what you are doing right now while continuing; if you already have the answer, deliver it directly.</system_reminder>'
+            : level === 1
+              ? isZh
+                ? '<system_reminder>已连续多步静默执行，用户仍未收到任何可见消息。请在下一条消息正文（紧邻下次工具调用前）立即用一句话说明当前进展，切勿继续闷头静默执行。</system_reminder>'
+                : '<system_reminder>Multiple steps have run with zero user-visible reply. Immediately include one concise progress sentence in your message text right before the next tool call — do not keep working silently.</system_reminder>'
+              : isZh
+                ? '<system_reminder>用户等待已久仍未看到任何回复！本步必须立刻先输出一句简短进展说明（说明已完成什么与正在做什么），再继续下一步操作或直接给出结论。</system_reminder>'
+                : '<system_reminder>The user has been waiting with zero visible output. In this step you MUST emit one brief progress sentence explaining what is done and what you are doing next before calling another tool (or deliver the final answer directly).</system_reminder>';
+        addReminder({ role: 'user', content });
+      }
     } else if (
-      !exactReply &&
+      eligible &&
       this.visible &&
       !this.isSilenceAllowedTurn &&
-      !turnOpts?.isOnboarding &&
-      !turnOpts?.hiddenPrompt &&
-      turnOpts?.role !== 'automation' &&
-      !isDemoLlmMode() &&
       this.periodicProgressNudges < 4 &&
-      (Date.now() - this.lastVisibleAtMs >= 60_000 || this.stepsSinceVisible >= 10)
+      (nowMs - this.lastVisibleAtMs >= 45_000 || this.stepsSinceVisible >= 8)
     ) {
       this.periodicProgressNudges += 1;
-      this.lastVisibleAtMs = Date.now();
+      this.lastVisibleAtMs = nowMs;
       this.stepsSinceVisible = 0;
       addReminder({
         role: 'user',
-        content:
-          '<system_reminder>Periodic progress update: this task has been running for a while without a fresh update to the user. In your next response, include one crisp sentence summarizing what you completed and what you are doing next while continuing the work.</system_reminder>',
+        content: isZh
+          ? '<system_reminder>定期进度同步：任务已持续运行一段时间，请在下次回复里附带一句简短说明，概括已完成的工作和下一步计划，同时继续推进。</system_reminder>'
+          : '<system_reminder>Periodic progress update: this task has been running for a while without a fresh update to the user. In your next response, include one crisp sentence summarizing what you completed and what you are doing next while continuing the work.</system_reminder>',
       });
     }
 

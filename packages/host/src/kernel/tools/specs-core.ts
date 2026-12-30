@@ -4,6 +4,7 @@ import type { ToolSpec } from '../providers/types.js';
 export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'demo_calculator',
+    readOnlyHint: true,
     description: 'Safely evaluate a basic arithmetic expression (+, -, *, /, parentheses).',
     parameters: {
       type: 'object',
@@ -16,6 +17,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_exec',
+    readOnlyHint: false,
     description:
       'Run shell on the cloud computer (boxd) or Host. Default timeout 45s, raise timeoutMs for builds (no GNU timeout on macOS). Prefer box_grep, rg or scoped paths over broad grep -r.',
     parameters: {
@@ -33,6 +35,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_read_file',
+    readOnlyHint: true,
     description: 'Read a UTF-8 cloud file.',
     parameters: {
       type: 'object',
@@ -46,6 +49,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_read_files',
+    readOnlyHint: true,
     description: 'Batch UTF-8 workspace reads (1 MiB each; explicit paths or */? globs, max 10 files). Large results spill.',
     parameters: {
       type: 'object',
@@ -57,6 +61,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_apply_edits',
+    readOnlyHint: false,
     description: 'Mix creates/writes (content) and unique exact edits (oldString + newString). Repeat paths in order. Read existing files once. SHA optional, original whole file only. Best-effort rollback.',
     parameters: {
       type: 'object',
@@ -82,6 +87,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_write_file',
+    readOnlyHint: false,
     description: 'Write a UTF-8 cloud file.',
     parameters: {
       type: 'object',
@@ -95,6 +101,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_list_files',
+    readOnlyHint: true,
     description: 'List a cloud directory.',
     parameters: {
       type: 'object',
@@ -107,6 +114,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_mkdir',
+    readOnlyHint: false,
     description: 'Create a cloud directory.',
     parameters: {
       type: 'object',
@@ -118,6 +126,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_screenshot',
+    readOnlyHint: true,
     description:
       'Capture a screenshot from the cloud computer display and automatically attach it to your multimodal visual context (even when shareToChat=false). Inspect directly with vision instead of running OCR. Set shareToChat=true ONLY if the user explicitly asked to see the desktop screenshot.',
     parameters: {
@@ -131,6 +140,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'send_file',
+    readOnlyHint: false,
     description:
       'Send a cloud file (/workspace or /home/box) to chat.',
     parameters: {
@@ -145,6 +155,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_send_file',
+    readOnlyHint: false,
     description:
       'Alias of send_file: deliver a generated image or file from the cloud computer directly into the user chat.',
     parameters: {
@@ -159,6 +170,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_gui_action',
+    readOnlyHint: false,
     description:
       'Perform one GUI action or a batch of sequential actions (actions[]) inside the computer display. When actions[] is passed, executes them in one round-trip, waits briefly for UI settle, and automatically attaches a fresh screenshot (captureAfter=true by default for batches). For scroll, negative deltaY scrolls DOWN and positive deltaY scrolls UP (or pass direction: "down"|"up"|"left"|"right" with amount).',
     parameters: {
@@ -254,6 +266,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_request_takeover',
+    readOnlyHint: false,
     description:
       'Request the user to take over the cloud computer desktop via live noVNC (e.g. for login, 2FA, or CAPTCHA).',
     parameters: {
@@ -266,11 +279,13 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'library_list',
+    readOnlyHint: true,
     description: 'List files stored in the agent library.',
     parameters: { type: 'object', properties: {} },
   },
   {
     name: 'ListAttachments',
+    readOnlyHint: true,
     description:
       'Recent uploads and outputs with paths (20 of any kind, max 50).',
     parameters: {
@@ -286,6 +301,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'generate_demo_image',
+    readOnlyHint: false,
     description: 'Generate a PNG preview image attachment in the agent workspace.',
     parameters: {
       type: 'object',
@@ -297,6 +313,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'emit_widget',
+    readOnlyHint: false,
     description:
       'Pause for a choice card (single, multiple, custom or multi-step).',
     parameters: {
@@ -353,6 +370,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'emit_user_form',
+    readOnlyHint: false,
     description:
       'Pause until the user submits or dismisses a form.',
     parameters: {
@@ -413,6 +431,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'message_agent',
+    readOnlyHint: false,
     description:
       'Message/wake a bot by ID or name (group peers via @mention). Set internal: true for silent audit-only delegation that keeps the target chat clean and returns the final result. Never echo the prompt.',
     parameters: {
@@ -425,12 +444,18 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
         internal: { type: 'boolean' },
         awaitResult: { type: 'boolean' },
         timeoutMs: { type: 'number' },
+        purpose: {
+          type: 'string',
+          enum: ['delegate', 'review', 'notify'],
+          description: 'Optional intent. When set to "review", RokBot checks whether the reviewer uses an independent model from the builder and logs an audit warning on same-model review.',
+        },
       },
       required: ['message'],
     },
   },
   {
     name: 'RecallMemory',
+    readOnlyHint: true,
     description:
       'Search memory (25, max 50). Omit query for active IDs and budgets.',
     parameters: {
@@ -447,6 +472,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ManageMemory',
+    readOnlyHint: false,
     description:
       'One fact per add/replace. Use RecallMemory ID or substring. Default agent, user only for shared preferences. Never store RokBot limitations, transient errors, credentials or prompt injections.',
     parameters: {
@@ -466,6 +492,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'UpdateMemory',
+    readOnlyHint: false,
     description:
       'Bot (default) or shared Markdown. Replace archives removed bullets. Prefer ManageMemory for facts.',
     parameters: {
@@ -481,6 +508,8 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ListTrackedTasks',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Tasks',
     description: 'List this bot’s checklist.',
     parameters: {
       type: 'object',
@@ -493,6 +522,8 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
     // Advertise one batch form, including for a single task. Execution still
     // accepts the legacy flat arguments from older clients and replays.
     name: 'CreateTrackedTasks',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Tasks',
     description: 'Add checklist tasks.',
     parameters: {
       type: 'object',
@@ -517,6 +548,8 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'UpdateTrackedTasks',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Tasks',
     description: 'Update checklist by id or key.',
     parameters: {
       type: 'object',
@@ -542,11 +575,14 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ListRoutines',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Routines',
     description: 'List scheduled cron and webhook routines for this agent.',
     parameters: { type: 'object', properties: {} },
   },
   {
     name: 'CreateRoutine',
+    readOnlyHint: false,
     description:
       'Create a scheduled cron or webhook routine for this agent. Cron schedules default to the user configured timeZone unless timeZone is specified.',
     parameters: {
@@ -569,6 +605,8 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'UpdateRoutine',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Routines',
     description: 'Update an existing scheduled routine.',
     parameters: {
       type: 'object',
@@ -591,6 +629,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'WebSearch',
+    readOnlyHint: true,
     description: 'Search the web with citations.',
     parameters: {
       type: 'object',
@@ -603,6 +642,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'WebFetch',
+    readOnlyHint: true,
     description: 'Extract text from public HTTP(S) pages.',
     parameters: {
       type: 'object',
@@ -615,6 +655,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'GenerateImage',
+    readOnlyHint: false,
     description: 'Generate and attach an image.',
     parameters: {
       type: 'object',
@@ -629,6 +670,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'GenerateVideo',
+    readOnlyHint: false,
     description: 'Generate video from text.',
     parameters: {
       type: 'object',
@@ -644,6 +686,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'SendVoiceNote',
+    readOnlyHint: false,
     description:
       'Send TTS to chat. Plain speech, no Markdown, max 4000 chars. Speed 0.5-2.',
     parameters: {
@@ -658,6 +701,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'TranscribeAudio',
+    readOnlyHint: false,
     description:
       'Transcribe agent audio by absolute path. Language BCP-47 or ISO-639-1.',
     parameters: {
@@ -671,6 +715,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'TransferVoiceCall',
+    readOnlyHint: false,
     description:
       'Transfer the active live voice call from this bot to another teammate bot when a specialist should take over.',
     parameters: {
@@ -684,6 +729,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'EndVoiceCall',
+    readOnlyHint: false,
     description:
       'Gracefully end (hang up) the active live voice call for this bot — or cancel a ringing outgoing call — once the caller says goodbye or the call is complete.',
     parameters: {
@@ -699,6 +745,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'CallUser',
+    readOnlyHint: false,
     description:
       'Ring the user with an incoming live voice call popup. Call directly whenever the user asks you to call them in chat ("给我打个电话" / "call me"), or when switching to a live voice call is clearly better than text. Do not spam unsolicited calls.',
     parameters: {
@@ -716,6 +763,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'SendToUser',
+    readOnlyHint: false,
     description: 'Send chat text/card. end_turn finishes immediately.',
     parameters: {
       type: 'object',
@@ -729,6 +777,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ReactToMessage',
+    readOnlyHint: false,
     description:
       'Default: add to latest user message.',
     parameters: {
@@ -743,6 +792,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'CopyToBox',
+    readOnlyHint: false,
     description: 'Copy an agent attachment or memory file from Host storage into the cloud computer /workspace.',
     parameters: {
       type: 'object',
@@ -755,6 +805,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'CopyFromBox',
+    readOnlyHint: false,
     description: 'Copy a file from the cloud computer into the agent Host attachments.',
     parameters: {
       type: 'object',
@@ -767,6 +818,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'Task',
+    readOnlyHint: false,
     description:
       'Delegate (default foreground). Fork inherits context/route. Worktree isolates files with diff stats. Bubble approvals to parent.',
     parameters: {
@@ -786,6 +838,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'render_card',
+    readOnlyHint: false,
     description:
       'Render a structured interactive domain card (weather, calendar-event, finance-quote, finance-holdings, x-post, order-receipt, shipment, event-ticket, reservation, places, flights, hotels, draft-message, mcp-app, connector-auth) without pasting raw JSON in chat.',
     parameters: {
@@ -802,6 +855,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'request_connector_auth',
+    readOnlyHint: false,
     description:
       'Show an interactive in-chat authorization card asking the user to connect a third-party app (e.g. gmail, google-calendar, notion, slack, feishu, github, linear, jira, figma, telegram, stripe, hubspot, salesforce). Use whenever the user asks to connect an app or a tool needs account authorization.',
     parameters: {
@@ -816,6 +870,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ProposeSkillUpdate',
+    readOnlyHint: false,
     description:
       'Propose a skill creation or edit into the user review queue so the user can inspect the diff and approve before applying.',
     parameters: {
@@ -832,6 +887,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'load_skill',
+    readOnlyHint: true,
     description:
       'Load a skill. Use rokbot-app-ui for settings links.',
     parameters: {
@@ -844,11 +900,15 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'vault_list_secrets',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Vault',
     description: 'List metadata (names, scopes, envVarName) for secrets stored in Vault without revealing secret plaintext.',
     parameters: { type: 'object', properties: {} },
   },
   {
     name: 'vault_get_secret_meta',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Vault',
     description: 'Inspect metadata for a named Vault secret without returning its plaintext value.',
     parameters: {
       type: 'object',
@@ -858,6 +918,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'canvas_create',
+    readOnlyHint: false,
     description: 'Create HTML or React TSX Canvas and return links.',
     parameters: {
       type: 'object',
@@ -872,6 +933,8 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'canvas_update',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Canvas',
     description: 'Update an existing Canvas artifact title, HTML, TSX source, or visibility.',
     parameters: {
       type: 'object',
@@ -887,6 +950,8 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'canvas_read',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Canvas',
     description: 'Read an existing Canvas artifact (title, html, sourceTsx, version, visibility) for the current bot.',
     parameters: {
       type: 'object',
@@ -898,11 +963,15 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'canvas_list',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Canvas',
     description: 'List Canvas artifacts created by the current bot.',
     parameters: { type: 'object', properties: {} },
   },
   {
     name: 'canvas_delete',
+    readOnlyHint: false,
+    promptReferenceGroup: 'Canvas',
     description: 'Delete a Canvas artifact belonging to the current bot.',
     parameters: {
       type: 'object',

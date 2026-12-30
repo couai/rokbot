@@ -1,5 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { assertSafeMutationOrigin, forbidden, notFound } from '../util/http.js';
+import { hasHuaweiAccount, setHuaweiAccount } from '../notifications/harmony-push.js';
+import { assertSafeMutationOrigin, forbidden, notFound, readJson, sendJson } from '../util/http.js';
+import { listHarmonyReleases, publishHarmonyUpdate } from './harmony-updates.js';
 import type { AdminDeps } from './route-deps.js';
 import { isLoopbackAdminRequest, type AdminRouteContext } from './routes/admin/context.js';
 import { handleAdminPublicRoutes } from './routes/admin/public.js';
@@ -56,6 +58,23 @@ export async function handleAdminApi(
 
   /* ---------------------- Authenticated Admin Routes ---------------------- */
   const auth = deps.auth.authenticateAdminSession(req, true);
+
+  if (sub === '/harmony/push' && (method === 'GET' || method === 'PUT')) {
+    if (method === 'PUT') {
+      const body = await readJson(req, 64 * 1024) as { serviceAccount?: unknown };
+      setHuaweiAccount(deps.db, body.serviceAccount);
+    }
+    sendJson(res, 200, { ok: true, configured: hasHuaweiAccount(deps.db) });
+    return true;
+  }
+  if (sub === '/harmony/releases' && (method === 'GET' || method === 'POST')) {
+    const result = method === 'POST'
+      ? { release: await publishHarmonyUpdate(req, url, deps.db) }
+      : { releases: listHarmonyReleases(deps.db) };
+    sendJson(res, 200, { ok: true, ...result });
+    return true;
+  }
+
   const ctx: AdminRouteContext = { req, res, url, method, sub, auth, deps, isLocalRequest };
 
   for (const handler of AUTH_ADMIN_SUB_ROUTERS) {

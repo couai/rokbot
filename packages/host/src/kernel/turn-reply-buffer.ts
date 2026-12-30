@@ -141,6 +141,7 @@ export function createReplyBuffer(
     draft.seq = created.seq ?? null;
     lastSseAtMs = lastDbAtMs = Date.now();
     db.updateAgentFields(agentId, { isComposingMessage: true });
+    delivery.notifyStreamingVisible();
     bus.publish('transcript', { type: 'appended', agentId, entry: created }, audience);
   }
 
@@ -153,6 +154,7 @@ export function createReplyBuffer(
     draft.entryId = null;
     draft.seq = null;
     draft.timestampMs = null;
+    delivery.clearStreamingVisible();
     db.deleteTranscriptEntries(agentId, [removedId]);
     bus.publish('transcript', { type: 'removed', agentId, entryIds: [removedId] }, audience);
   }
@@ -178,6 +180,12 @@ export function createReplyBuffer(
   function flushPreTool() {
     const afterSend = delivery.toolDeliveries > 0;
     const quietOnboarding = options.isOnboarding && afterSend;
+    if (options.streamingRepliesEnabled && draft.entryId && !quietOnboarding && !suppressLive) {
+      cancelTimer();
+      finalize();
+      if (markedComposing) setComposing(false);
+      return;
+    }
     if (options.streamingRepliesEnabled || quietOnboarding || suppressLive || draft.entryId) return;
     if (
       !hasVisibleText(draft.text) ||

@@ -424,11 +424,15 @@ export const useUiStore = create<UiState>((set, get) => ({
   composerSuggestionsVisible: false,
   suggestionsDisplayStyle: (() => {
     try {
-      return typeof localStorage !== 'undefined' && localStorage.getItem('rokbot.suggestionsDisplayStyle') === 'strip'
-        ? 'strip'
-        : 'popover';
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('rokbot.suggestionsDisplayStyle');
+        return localStorage.getItem('rokbot.suggestionsDisplayStyle.v2') === 'popover'
+          ? 'popover'
+          : 'strip';
+      }
+      return 'strip';
     } catch {
-      return 'popover';
+      return 'strip';
     }
   })(),
   botColorInChatEnabled: readStoredBotColorInChat(),
@@ -610,7 +614,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   setComposerSuggestionsVisible: (composerSuggestionsVisible) => set({ composerSuggestionsVisible }),
   setSuggestionsDisplayStyle: (suggestionsDisplayStyle) => {
     try {
-      localStorage.setItem('rokbot.suggestionsDisplayStyle', suggestionsDisplayStyle);
+      localStorage.removeItem('rokbot.suggestionsDisplayStyle');
+      localStorage.setItem('rokbot.suggestionsDisplayStyle.v2', suggestionsDisplayStyle);
     } catch {
       // ignore
     }

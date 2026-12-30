@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import type { ServerResponse } from 'node:http';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 import ts from 'typescript';
 import { compactUiTree } from '../src/box/compact-ui-tree.js';
 import { computeHostScreenBufferDiffRatio, HostCuaExecutor } from '../src/box/host-cua-driver.js';
@@ -58,17 +60,28 @@ function cyclicComponents(graph: Graph): string[][] {
 
 export function analyzeSourceTree(root: string, checkCycles = true) {
   const graph: Graph = new Map();
+  const dynamicGraph: Graph = new Map();
   const sizes: { path: string; loc: number }[] = [];
   function scan(dir: string) {
     for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
       const file = path.posix.join(dir, entry.name);
       if (entry.isDirectory()) scan(file);
-      if (entry.isFile() && /\.tsx?$/.test(file)) graph.set(file, new Set());
+      if (entry.isFile() && /\.tsx?$/.test(file)) {
+        graph.set(file, new Set());
+        dynamicGraph.set(file, new Set());
+      }
     }
   }
+  const resolveRelative = (fromFile: string, specifier: string): string | undefined => {
+    if (!/^\.{1,2}(?:\/|$)/.test(specifier)) return undefined;
+    const base = path.posix.join(path.posix.dirname(fromFile), specifier.replace(/\.jsx?$/, ''));
+    return [base, base + '.ts', base + '.tsx', path.posix.join(base, 'index.ts'), path.posix.join(base, 'index.tsx')]
+      .find((candidate) => graph.has(candidate));
+  };
   scan('');
   let totalLoc = 0;
   for (const [file, imports] of graph) {
+    const dynImports = dynamicGraph.get(file)!;
     const source = fs.readFileSync(path.join(root, file), 'utf8');
     // Physical lines, counting a final unterminated line but no phantom trailing row.
     const loc = source.length ? source.split('\n').length - Number(source.endsWith('\n')) : 0;
@@ -77,22 +90,50 @@ export function analyzeSourceTree(root: string, checkCycles = true) {
     if (!checkCycles) continue;
     const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest);
     for (const stmt of ast.statements) {
-      // Include static type-only edges and re-exports. Ignore dynamic imports,
-      // comments, and package dependencies outside the source tree.
+      // Include static type-only edges and re-exports. Ignore comments and package dependencies outside the source tree.
       const spec = ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)
         ? stmt.moduleSpecifier
         : ts.isImportEqualsDeclaration(stmt) && ts.isExternalModuleReference(stmt.moduleReference)
           ? stmt.moduleReference.expression : undefined;
-      if (!spec || !ts.isStringLiteral(spec) || !/^\.{1,2}(?:\/|$)/.test(spec.text)) continue;
-      const base = path.posix.join(path.posix.dirname(file), spec.text.replace(/\.jsx?$/, ''));
-      const to = [base, base + '.ts', base + '.tsx', path.posix.join(base, 'index.ts'), path.posix.join(base, 'index.tsx')]
-        .find((candidate) => graph.has(candidate));
+      if (!spec || !ts.isStringLiteral(spec)) continue;
+      const to = resolveRelative(file, spec.text);
       if (to) imports.add(to);
     }
+    const visitDynamic = (node: ts.Node): void => {
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+        node.arguments.length >= 1 &&
+        ts.isStringLiteral(node.arguments[0]!)
+      ) {
+        const to = resolveRelative(file, node.arguments[0]!.text);
+        if (to) dynImports.add(to);
+      }
+      ts.forEachChild(node, visitDynamic);
+    };
+    visitDynamic(ast);
   }
   sizes.sort((a, b) => b.loc - a.loc || a.path.localeCompare(b.path));
   const cycles = checkCycles ? cyclicComponents(graph) : [];
-  return { totalLoc, files: sizes.length, largest: sizes.slice(0, 15), cycles };
+  let dynamicCycles: string[][] = [];
+  if (checkCycles) {
+    const combined: Graph = new Map();
+    for (const [file, staticEdges] of graph) {
+      const merged = new Set(staticEdges);
+      for (const to of dynamicGraph.get(file)!) merged.add(to);
+      combined.set(file, merged);
+    }
+    dynamicCycles = cyclicComponents(combined).filter((comp) => {
+      const memberSet = new Set(comp);
+      return comp.some((file) => {
+        for (const to of dynamicGraph.get(file)!) {
+          if (memberSet.has(to)) return true;
+        }
+        return false;
+      });
+    });
+  }
+  return { totalLoc, files: sizes.length, largest: sizes.slice(0, 15), cycles, dynamicCycles };
 }
 
 const round = (n: number) => Number(n.toFixed(4));
@@ -228,10 +269,198 @@ async function cuaFrameTimings(previous: Buffer, next: Buffer) {
   return timings;
 }
 
+// Measure real multi-connection WAL write contention across 4 worker threads + main thread.
+async function concurrentWalWrites({ db }: HostServer, _userId: string) {
+  const mode = String(db.db.pragma('journal_mode', { simple: true })).toLowerCase();
+  assert.equal(mode, 'wal', `Expected WAL journal_mode, got ${mode}`);
+  const dbPath = db.db.name;
+  assert.ok(dbPath && dbPath !== ':memory:', `Expected file-backed WAL database, got ${dbPath}`);
+
+  const workerCount = 4;
+  const opsPerWriter = 40;
+  const require = createRequire(import.meta.url);
+  const sqliteModulePath = require.resolve('better-sqlite3');
+
+  db.db.pragma('busy_timeout = 5000');
+  db.db.exec(`
+    DROP TABLE IF EXISTS bench_wal_contention;
+    CREATE TABLE bench_wal_contention (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      writer TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      payload TEXT NOT NULL,
+      ts_ms INTEGER NOT NULL
+    );
+  `);
+
+  const workerCode = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { performance } = require('node:perf_hooks');
+    const Database = require(workerData.sqliteModulePath);
+
+    const wdb = new Database(workerData.dbPath);
+    wdb.pragma('journal_mode = WAL');
+    wdb.pragma('busy_timeout = 5000');
+    const insertStmt = wdb.prepare(
+      'INSERT INTO bench_wal_contention (writer, seq, payload, ts_ms) VALUES (?, ?, ?, ?)'
+    );
+    const writeTx = wdb.transaction((writer, seq, payload, ts) => {
+      insertStmt.run(writer, seq, payload, ts);
+    });
+
+    parentPort.on('message', (msg) => {
+      if (msg !== 'go') return;
+      const latencies = [];
+      let busyErrors = 0;
+      const otherErrors = [];
+      let inserted = 0;
+      for (let i = 0; i < workerData.opsPerWriter; i++) {
+        const t0 = performance.now();
+        try {
+          writeTx.immediate(workerData.writerId, i, 'wal-' + workerData.writerId + '-' + i, Date.now());
+          inserted += 1;
+        } catch (err) {
+          const code = err && err.code;
+          if (code === 'SQLITE_BUSY' || code === 'SQLITE_BUSY_SNAPSHOT') {
+            busyErrors += 1;
+          } else {
+            otherErrors.push(String(err));
+          }
+        }
+        latencies.push(performance.now() - t0);
+      }
+      wdb.close();
+      parentPort.postMessage({ latencies, busyErrors, otherErrors, inserted });
+    });
+    parentPort.postMessage('ready');
+  `;
+
+  type WorkerOutcome = {
+    latencies: number[];
+    busyErrors: number;
+    otherErrors: string[];
+    inserted: number;
+  };
+
+  const workers: Worker[] = [];
+  const readyPromises: Promise<void>[] = [];
+  const resultPromises: Promise<WorkerOutcome>[] = [];
+
+  for (let w = 0; w < workerCount; w++) {
+    const worker = new Worker(workerCode, {
+      eval: true,
+      workerData: {
+        dbPath,
+        sqliteModulePath,
+        writerId: `worker-${w}`,
+        opsPerWriter,
+      },
+    });
+    workers.push(worker);
+    readyPromises.push(
+      new Promise<void>((resolve, reject) => {
+        const onMsg = (m: unknown) => {
+          if (m === 'ready') {
+            worker.off('message', onMsg);
+            resolve();
+          }
+        };
+        worker.on('message', onMsg);
+        worker.once('error', reject);
+      }),
+    );
+    resultPromises.push(
+      new Promise<WorkerOutcome>((resolve, reject) => {
+        const onMsg = (m: unknown) => {
+          if (m && typeof m === 'object' && 'latencies' in m) {
+            worker.off('message', onMsg);
+            resolve(m as WorkerOutcome);
+          }
+        };
+        worker.on('message', onMsg);
+        worker.once('error', reject);
+      }),
+    );
+  }
+
+  try {
+    await Promise.all(readyPromises);
+    const mainInsert = db.db.prepare(
+      'INSERT INTO bench_wal_contention (writer, seq, payload, ts_ms) VALUES (?, ?, ?, ?)',
+    );
+    const mainWriteTx = db.db.transaction((seq: number) => {
+      mainInsert.run('main', seq, `wal-main-${seq}`, Date.now());
+    });
+
+    // Release all 4 worker connections at once while main also writes concurrently.
+    for (const worker of workers) worker.postMessage('go');
+
+    const mainLatencies: number[] = [];
+    let busyErrors = 0;
+    const otherErrors: string[] = [];
+    let mainInserted = 0;
+
+    for (let i = 0; i < opsPerWriter; i++) {
+      const t0 = performance.now();
+      try {
+        mainWriteTx.immediate(i);
+        mainInserted += 1;
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        if (code === 'SQLITE_BUSY' || code === 'SQLITE_BUSY_SNAPSHOT') {
+          busyErrors += 1;
+        } else {
+          otherErrors.push(String(err));
+        }
+      }
+      mainLatencies.push(performance.now() - t0);
+      if (i % 5 === 4) await setImmediate();
+    }
+
+    const workerResults = await Promise.all(resultPromises);
+    const samples: number[] = [...mainLatencies];
+    let totalInserted = mainInserted;
+    for (const r of workerResults) {
+      samples.push(...r.latencies);
+      busyErrors += r.busyErrors;
+      otherErrors.push(...r.otherErrors);
+      totalInserted += r.inserted;
+    }
+
+    assert.equal(busyErrors, 0, `Expected zero SQLITE_BUSY errors, got ${busyErrors}`);
+    assert.deepEqual(otherErrors, [], `Unexpected worker SQLite errors: ${otherErrors.join('; ')}`);
+    const rowCount = Number(
+      (db.db.prepare('SELECT COUNT(*) AS cnt FROM bench_wal_contention').get() as { cnt: number }).cnt,
+    );
+    const expectedRows = (workerCount + 1) * opsPerWriter;
+    assert.equal(totalInserted, expectedRows, `Expected ${expectedRows} inserted rows, got ${totalInserted}`);
+    assert.equal(rowCount, expectedRows, `Expected ${expectedRows} persisted rows in WAL DB, got ${rowCount}`);
+
+    return timingStats(`Concurrent WAL writes (${workerCount} workers + main, ${expectedRows} tx)`, samples);
+  } finally {
+    await Promise.allSettled(workers.map((w) => w.terminate()));
+    db.db.exec('DROP TABLE IF EXISTS bench_wal_contention;');
+  }
+}
+
+function fillSeededHighEntropyBytes(buf: Buffer, seed = 0x9e3779b9): void {
+  let state = seed >>> 0;
+  for (let i = 0; i < buf.length; i++) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    buf[i] = state & 0xff;
+  }
+}
+
 async function cuaHotPaths({ db }: HostServer, userId: string) {
-  const previous = Buffer.alloc(512 * 1024, 32);
+  const previous = Buffer.allocUnsafe(512 * 1024);
+  fillSeededHighEntropyBytes(previous);
   const next = Buffer.from(previous);
-  next.fill(192, next.length * 3 / 4);
+  const diffStart = (next.length * 3) / 4;
+  for (let i = diffStart; i < next.length; i++) {
+    next[i] = (previous[i]! + 128) & 0xff;
+  }
   const diff = measure('CUA buffer diff (512 KiB, 1,024 samples)', 500,
     () => computeHostScreenBufferDiffRatio(previous, next), (ratio) => assert.equal(ratio, 0.25));
 
@@ -346,7 +575,8 @@ async function hotPaths(server: HostServer, userId: string) {
     return store.read(agent.id, record.spillId, { grep: 'CHECKPOINT' });
   }, (out) => assert.ok(out.ok && out.matchCount === 1 && out.content?.includes('CHECKPOINT-4321')));
   return [prompt, cold, warm, transcript, list, usage, search, cache, spill,
-    fanout(server, userId), await journalWrites(server), uiTreeCompaction(), ...await cuaHotPaths(server, userId)];
+    fanout(server, userId), await journalWrites(server), await concurrentWalWrites(server, userId),
+    uiTreeCompaction(), ...await cuaHotPaths(server, userId)];
 }
 
 function snapshot(server: HostServer) {
@@ -414,14 +644,64 @@ async function withHost<T>(dir: string, run: (host: HostServer, userId: string) 
   }
 }
 
+async function longLivedMemoryProbe(server: HostServer, userId: string) {
+  const { db, kernel } = server;
+  const baseAgent = db.getAgentRecord('main')!;
+  const agentId = 'long-lived-probe';
+  db.insertAgent({ ...baseAgent, id: agentId, name: agentId, isActive: false });
+  const totalTurns = 100;
+  let compactions = 0;
+
+  async function runOneTurn(i: number) {
+    const ack = kernel.sendPrompt({ agentId, userId, clientNonce: `ll-nonce-${i}`, prompt: 'slow reply' });
+    assert.ok(ack.accepted);
+    await setImmediate();
+    assert.ok(db.getAgentRecord(agentId)?.isRunning, `No running turn for ${agentId} turn ${i}`);
+    kernel.interruptAgentRun(agentId);
+    await kernel.drainAgent(agentId);
+    assert.ok(!kernel.isAgentBusy(agentId));
+    if (i % 25 === 0) {
+      const res = await kernel.compactContext(agentId, true);
+      if (res.compacted) compactions += 1;
+    }
+  }
+
+  await runOneTurn(0); // warm up before taking baseline snapshot
+  const before = snapshot(server);
+  for (let i = 1; i <= totalTurns; i++) {
+    await runOneTurn(i);
+  }
+  await setImmediate();
+  const after = snapshot(server);
+  const activeTranscriptEntries = db.getTranscriptTail(agentId, undefined, 5000).entries.length;
+  const dbPath = db.db.name;
+  const dbSizeBytes = dbPath && dbPath !== ':memory:' && fs.existsSync(dbPath)
+    ? fs.statSync(dbPath).size
+    : 0;
+  return {
+    turns: totalTurns,
+    compactions,
+    forcedGc: Boolean(global.gc),
+    before,
+    after,
+    heapDeltaMiB: round(after.heapUsedMiB - before.heapUsedMiB),
+    activeTranscriptEntries,
+    dbSizeBytes,
+  };
+}
+
 async function collect(hostRoot: string, scratch: string) {
   const host = analyzeSourceTree(path.join(hostRoot, 'src'));
   const { totalLoc, files, largest } = analyzeSourceTree(path.join(hostRoot, '../web-ui/src'), false);
   const timings = await withHost(path.join(scratch, 'hot'), hotPaths);
-  const memory = await withHost(path.join(scratch, 'probe'), memoryProbe);
+  const multiAgent = await withHost(path.join(scratch, 'probe'), memoryProbe);
+  const longLived = await withHost(path.join(scratch, 'long-lived'), longLivedMemoryProbe);
+  const memory = { ...multiAgent, multiAgent, longLived };
   return {
     node: process.version, platform: process.platform, arch: process.arch,
-    host: { ...host, cycleCount: host.cycles.length }, web: { totalLoc, files, largest },
+    gcWarning: !memory.forcedGc,
+    host: { ...host, cycleCount: host.cycles.length, dynamicCycleCount: host.dynamicCycles.length },
+    web: { totalLoc, files, largest },
     warmupIterations: warmups, timings, memory,
   };
 }
@@ -429,10 +709,13 @@ async function collect(hostRoot: string, scratch: string) {
 function markdown({ host, web, timings, memory, node, platform, arch }: Awaited<ReturnType<typeof collect>>) {
   const lines = [
     '# Architecture benchmark', '', node + ' · ' + platform + ' ' + arch, '',
-    '| Source | Files | Physical LOC | Cyclic SCCs |', '|---|---:|---:|---:|',
-    `| host/src | ${host.files} | ${host.totalLoc} | ${host.cycles.length} |`,
-    `| web-ui/src | ${web.files} | ${web.totalLoc} | — |`, '',
-    'Host cycles include relative static imports, type-only dependencies and re-exports.', '',
+    ...(!memory.forcedGc
+      ? ['> Warning: --expose-gc unavailable; heap deltas include uncollected garbage.', '']
+      : []),
+    '| Source | Files | Physical LOC | Static Cyclic SCCs | Dynamic Cyclic SCCs |', '|---|---:|---:|---:|---:|',
+    `| host/src | ${host.files} | ${host.totalLoc} | ${host.cycles.length} | ${host.dynamicCycles.length} |`,
+    `| web-ui/src | ${web.files} | ${web.totalLoc} | — | — |`, '',
+    'Host static cycles include relative static imports, type-only dependencies and re-exports. Dynamic cycles include SCCs containing at least one relative `import(...)` call expression.', '',
     '| Host | LOC | Web UI | LOC |', '|---|---:|---|---:|',
   ];
   for (let i = 0; i < Math.max(host.largest.length, web.largest.length); i++) {
@@ -445,7 +728,7 @@ function markdown({ host, web, timings, memory, node, platform, arch }: Awaited<
     lines.push(`| ${t.name} | ${t.iterations} | ${t.p50Ms} | ${t.p95Ms} | ${t.p99Ms} | ${t.meanMs} | ${t.maxMs} |`);
   }
   lines.push('', 'Tool lookups compare first use per agent with repeated calls on a primed agent. The runner exposes no cache-hit signal.',
-    '', `## Memory after ${memory.turns} prompt, abort and compaction cycles`, '',
+    '', `## Memory after ${memory.turns} prompt, abort and compaction cycles (100-agent churn)`, '',
     `One agent per turn. Forced GC ${memory.forcedGc ? 'enabled' : 'unavailable'}. Heap ${memory.before.heapUsedMiB} → ${memory.after.heapUsedMiB} MiB (Δ ${memory.heapDeltaMiB} MiB).`,
     '', '| Map | Before | After |', '|---|---:|---:|');
   for (const [key, count] of Object.entries(memory.after.maps)) {
@@ -453,6 +736,13 @@ function markdown({ host, web, timings, memory, node, platform, arch }: Awaited<
       lines.push(`| ${key} | ${memory.before.maps[key] ?? 0} | ${count} |`);
     }
   }
+  const ll = memory.longLived;
+  lines.push(
+    '',
+    `## Long-lived agent memory (1 agent × ${ll.turns} turns, ${ll.compactions} compactions)`,
+    '',
+    `Heap ${ll.before.heapUsedMiB} → ${ll.after.heapUsedMiB} MiB (Δ ${ll.heapDeltaMiB} MiB). Active transcript entries: ${ll.activeTranscriptEntries}. SQLite DB size: ${(ll.dbSizeBytes / 1024).toFixed(1)} KiB.`,
+  );
   return lines.join('\n');
 }
 

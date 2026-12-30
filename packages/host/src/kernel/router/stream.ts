@@ -87,9 +87,15 @@ export async function* streamWithFallback(
       }
       acquiredProviderId = slot;
       let emittedVisibleOutput = false;
+      let yieldedSpeculativeTool = false;
       let strippedParams = false;
       let retriedOAuth = false;
       let transientRetries = 0;
+      const resetSpeculative = () => {
+        if (!yieldedSpeculativeTool) return;
+        yieldedSpeculativeTool = false;
+        req.onSpeculativeToolsReset?.();
+      };
       const retryDelays = ctx.opts.transientRetryDelaysMs ?? [350, 1000];
       let activeProvider: LlmProvider | null = null;
       const activeCred = cand.providerConfig ? resolveActiveProviderCredentials(cand.providerConfig) : undefined;
@@ -172,18 +178,17 @@ export async function* streamWithFallback(
             statelessReasoning: req.statelessReasoning ?? true,
           })) {
             if (!emittedVisibleOutput) {
-              if (event.type === 'text' || event.type === 'tool-call') {
+              if (event.type === 'text' || event.type === 'done' || (event.type === 'tool-call' && !req.onSpeculativeToolsReset)) {
                 emittedVisibleOutput = true;
+                yieldedSpeculativeTool = false;
                 for (const prevEv of bufferedEvents) {
                   yield { event: prevEv, candidate: cand };
                 }
                 bufferedEvents.length = 0;
                 yield { event, candidate: cand };
-              } else if (event.type === 'done') {
-                for (const prevEv of bufferedEvents) {
-                  yield { event: prevEv, candidate: cand };
-                }
-                bufferedEvents.length = 0;
+              } else if (event.type === 'tool-call') {
+                // Tool calls before text/done remain speculative prefetches until text delivery or stream completion.
+                yieldedSpeculativeTool = true;
                 yield { event, candidate: cand };
               } else if (event.type === 'discard-prefix-as-reasoning') {
                 // No visible text has been forwarded yet during pre-visible buffering.
@@ -253,6 +258,7 @@ export async function* streamWithFallback(
                 agentId,
                 metadata: req.metadata,
               });
+              resetSpeculative();
               continue attemptLoop;
             } catch (refreshErr) {
               lastError = refreshErr;
@@ -267,6 +273,7 @@ export async function* streamWithFallback(
             !/reasoning\.summary/i.test(errMsg)
           ) {
             strippedParams = true;
+            resetSpeculative();
             continue attemptLoop;
           }
 
@@ -320,6 +327,7 @@ export async function* streamWithFallback(
                 }
               }
               if (!req.signal?.aborted) {
+                resetSpeculative();
                 continue attemptLoop;
               }
             }
@@ -377,6 +385,7 @@ export async function* streamWithFallback(
             const backoffMs = Math.min(150, 30 * 2 ** i);
             await sleepAbortable(backoffMs, req.signal);
             if (!req.signal?.aborted) {
+              resetSpeculative();
               break attemptLoop;
             }
           }

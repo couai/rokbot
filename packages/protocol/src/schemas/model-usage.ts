@@ -14,6 +14,7 @@ export const ScenarioKeySchema = z.enum([
   'proactive',
   'voiceCall',
   'computerUse',
+  'review',
 ]);
 export type ScenarioKey = z.infer<typeof ScenarioKeySchema>;
 
@@ -150,6 +151,7 @@ export const ModelRoutingConfigSchema = z.object({
   defaultRoute: ModelRouteSchema.nullable(),
   botRoutes: z.record(z.string(), ModelRouteSchema).default({}),
   botVoiceRoutes: z.record(z.string(), ScenarioRouteSchema).optional(),
+  botReviewRoutes: z.record(z.string(), ScenarioRouteSchema).optional(),
   scenarioRoutes: z.partialRecord(ScenarioKeySchema, ScenarioRouteSchema).default({}),
   adaptiveRouting: AdaptiveRoutingSchema.optional(),
   migrateLegacyRouting: z.boolean().optional(),
@@ -222,6 +224,7 @@ export const ModelSummaryResponseSchema = z.object({
   botRoutes: z.record(z.string(), ModelRouteSchema).default({}),
   voiceCallRoute: ScenarioRouteSchema.nullable().optional(),
   botVoiceRoutes: z.record(z.string(), ScenarioRouteSchema).optional(),
+  botReviewRoutes: z.record(z.string(), ScenarioRouteSchema).optional(),
   profiles: z.array(ModelSummaryProfileSchema),
   canEditDefaultRoute: z.boolean(),
 });

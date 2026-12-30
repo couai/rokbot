@@ -235,6 +235,31 @@ export class PromptSettingsStore {
     if (byLegacyId && Array.isArray(byLegacyId.revisions) && byLegacyId.revisions.length > 0) {
       return { revisions: byLegacyId.revisions };
     }
+    const prefix = `${role}-`;
+    let bestKey: string | null = null;
+    let bestRevisions: PromptRevision[] | null = null;
+    let bestAt = -1;
+    let bestRev = -1;
+    for (const [key, entry] of Object.entries(settings.entries)) {
+      if (!key.startsWith(prefix) || !entry || !Array.isArray(entry.revisions) || entry.revisions.length === 0) {
+        continue;
+      }
+      const tail = entry.revisions.at(-1)!;
+      const tailAt = typeof tail.at === 'number' ? tail.at : 0;
+      const tailNum = typeof tail.number === 'number' ? tail.number : 0;
+      if (!bestRevisions || tailAt > bestAt || (tailAt === bestAt && tailNum > bestRev)) {
+        bestKey = key;
+        bestRevisions = entry.revisions;
+        bestAt = tailAt;
+        bestRev = tailNum;
+      }
+    }
+    if (bestKey && bestRevisions) {
+      return {
+        revisions: bestRevisions,
+        basedOnDigest: bestKey.slice(prefix.length),
+      };
+    }
     return null;
   }
 
@@ -257,8 +282,18 @@ export class PromptSettingsStore {
       };
     }
     const match = this.ensureCatalog().find((item) => item.id === idOrRole);
-    if (!match) throw new HttpError(404, 'Prompt not found');
-    return match;
+    if (match) return match;
+    const legacyRole = PROMPT_ROLES.find((role) => idOrRole.startsWith(`${role}-`));
+    if (legacyRole) {
+      const settings = this.readSettings();
+      const hasLegacyOverride =
+        Boolean(settings.entries[idOrRole]?.revisions?.length) ||
+        Boolean(settings.roleOverrides?.[legacyRole]?.revisions?.length);
+      if (hasLegacyOverride) {
+        return this.resolveRoleAndOriginal(legacyRole);
+      }
+    }
+    throw new HttpError(404, 'Prompt not found');
   }
 
   getActiveBasePrompt(role: PromptRole): {

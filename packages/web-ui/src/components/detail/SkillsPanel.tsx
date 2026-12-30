@@ -31,6 +31,7 @@ export const SkillsPanel: React.FC<{ agentId: string }> = ({ agentId }) => {
   } | null>(null);
   const [conflictBanner, setConflictBanner] = useState<string | null>(null);
   const [busyReviewId, setBusyReviewId] = useState<string | null>(null);
+  const [busyDraftId, setBusyDraftId] = useState<string | null>(null);
   const [highlightedSkillId, setHighlightedSkillId] = useState<string | null>(() =>
     consumePendingHighlightedSkillId(),
   );
@@ -123,7 +124,48 @@ export const SkillsPanel: React.FC<{ agentId: string }> = ({ agentId }) => {
     }
   };
 
+  const handlePublishDraft = async (skill: SkillSummary) => {
+    setBusyDraftId(skill.id);
+    try {
+      await api.publishSkill(skill.id);
+      await loadAll();
+      pushToast(bi(`已发布技能: ${skill.name}`, `Published ${skill.name}`, lang), 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Publish failed', 'danger');
+    } finally {
+      setBusyDraftId(null);
+    }
+  };
+
+  const handleRerunEval = async (skill: SkillSummary) => {
+    setBusyDraftId(skill.id);
+    try {
+      await api.runSkillEval(skill.id);
+      await loadAll();
+      pushToast(bi(`已完成评估: ${skill.name}`, `Evaluated ${skill.name}`, lang), 'info');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Eval failed', 'danger');
+    } finally {
+      setBusyDraftId(null);
+    }
+  };
+
+  const handleDiscardDraft = async (skill: SkillSummary) => {
+    setBusyDraftId(skill.id);
+    try {
+      await api.deleteSkill(skill.id);
+      await loadAll();
+      pushToast(bi(`已丢弃草稿: ${skill.name}`, `Discarded ${skill.name}`, lang), 'info');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Discard failed', 'danger');
+    } finally {
+      setBusyDraftId(null);
+    }
+  };
+
   const pendingReviews = reviews.filter((r) => r.status === 'pending');
+  const draftSkills = skills.filter((s) => s.status === 'draft');
+  const activeSkills = skills.filter((s) => s.status !== 'draft');
 
   return (
     <div data-testid="skills-panel" className="space-y-4">
@@ -218,18 +260,116 @@ export const SkillsPanel: React.FC<{ agentId: string }> = ({ agentId }) => {
         </div>
       )}
 
+      {/* Pending Eval Draft Skills */}
+      {draftSkills.length > 0 && (
+        <div data-testid="pending-eval-skills-section" className="space-y-2">
+          <div className="text-[11.5px] font-semibold uppercase tracking-wide text-[var(--rok-text-muted)]">
+            {bi(`待评估技能 (${draftSkills.length})`, `Pending Eval Skills (${draftSkills.length})`, lang)}
+          </div>
+          {draftSkills.map((sk) => {
+            const ev = sk.eval;
+            const delta = ev?.toolCallsDelta ?? 0;
+            const deltaLabel = delta > 0 ? `+${delta}` : String(delta);
+            const hasFlagged = Boolean(ev?.flagged && ev.flagged.length > 0);
+            return (
+              <div
+                key={sk.id}
+                data-testid={`draft-skill-card-${sk.id}`}
+                className={`p-3 rounded-[14px] border bg-[var(--rok-bg-card)] space-y-2 ${
+                  hasFlagged ? 'border-[var(--rok-danger)]/60' : 'border-amber-500/40'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[13px] font-semibold truncate">{sk.name}</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 font-semibold">
+                        {ev?.status ?? 'pending'}
+                      </span>
+                      {ev?.status === 'completed' && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]">
+                          ran:{ev.ran} · Δ{deltaLabel}
+                        </span>
+                      )}
+                    </div>
+                    {sk.description && (
+                      <div className="text-[11.5px] text-[var(--rok-text-muted)] truncate mt-0.5">{sk.description}</div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      data-testid={`draft-skill-eval-${sk.id}`}
+                      disabled={busyDraftId === sk.id}
+                      onClick={() => void handleRerunEval(sk)}
+                      className="h-7 px-2 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                    >
+                      {bi('评估', 'Eval', lang)}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`draft-skill-publish-${sk.id}`}
+                      disabled={busyDraftId === sk.id}
+                      onClick={() => void handlePublishDraft(sk)}
+                      className="h-7 px-2.5 rounded-full bg-emerald-600 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    >
+                      <Check className="w-3 h-3" />
+                      <span>{bi('发布', 'Publish', lang)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`draft-skill-discard-${sk.id}`}
+                      disabled={busyDraftId === sk.id}
+                      onClick={() => void handleDiscardDraft(sk)}
+                      className="h-7 px-2.5 rounded-full bg-[var(--rok-danger)]/15 text-[var(--rok-danger)] text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>{bi('丢弃', 'Discard', lang)}</span>
+                    </button>
+                  </div>
+                </div>
+                {ev?.newTools && ev.newTools.length > 0 && (
+                  <div className="flex items-center gap-1 flex-wrap text-[11px]">
+                    <span className="text-[var(--rok-text-muted)]">{bi('新增工具:', 'New tools:', lang)}</span>
+                    {ev.newTools.map((tl) => (
+                      <span key={tl} className="font-mono px-1.5 py-0.5 rounded bg-[var(--rok-bg-surface-2)]">
+                        {tl}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {hasFlagged && (
+                  <div className="flex items-center gap-1 flex-wrap text-[11px] text-[var(--rok-danger)] font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{bi('命中禁用工具:', 'Flagged denied tools:', lang)}</span>
+                    {ev!.flagged.map((tl) => (
+                      <span key={tl} className="font-mono px-1.5 py-0.5 rounded bg-[var(--rok-danger)]/15">
+                        {tl}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {ev?.error && (
+                  <div className="text-[11px] text-[var(--rok-danger)]">{ev.error}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Skills list */}
-      {loading && skills.length === 0 ? (
+      {loading && activeSkills.length === 0 && draftSkills.length === 0 ? (
         <div className="py-8 flex justify-center text-[var(--rok-text-muted)]">
           <Loader2 className="w-5 h-5 animate-spin" />
         </div>
-      ) : skills.length === 0 ? (
+      ) : activeSkills.length === 0 ? (
         <div className="py-6 text-center text-[12.5px] text-[var(--rok-text-muted)]">
           {bi('暂无已安装或自定义技能', 'No skills registered for this Bot', lang)}
         </div>
       ) : (
         <div className="space-y-2">
-          {skills.map((sk) => {
+          {activeSkills.map((sk) => {
             const isHighlighted =
               Boolean(highlightedSkillId) &&
               (sk.id === highlightedSkillId || sk.name.toLowerCase() === highlightedSkillId!.toLowerCase());

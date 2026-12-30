@@ -4367,7 +4367,7 @@ public struct SuggestionSettings: Sendable, Hashable, Codable {
         completionEnabled: Bool = true,
         learningEnabled: Bool = true,
         localCompletionEnabled: Bool = true,
-        displayStyle: String = "popover",
+        displayStyle: String = "strip",
         quickPhrases: [QuickPhrase] = [],
         updatedAt: FlexibleTimestamp? = nil
     ) {
@@ -4376,7 +4376,7 @@ public struct SuggestionSettings: Sendable, Hashable, Codable {
         self.completionEnabled = completionEnabled
         self.learningEnabled = learningEnabled
         self.localCompletionEnabled = localCompletionEnabled
-        self.displayStyle = displayStyle == "strip" ? "strip" : "popover"
+        self.displayStyle = displayStyle == "popover" ? "popover" : "strip"
         self.quickPhrases = quickPhrases
         self.updatedAt = updatedAt
     }
@@ -4388,7 +4388,7 @@ public struct SuggestionSettings: Sendable, Hashable, Codable {
             completionEnabled: json["completionEnabled"]?.bool ?? true,
             learningEnabled: json["learningEnabled"]?.bool ?? true,
             localCompletionEnabled: json["localCompletionEnabled"]?.bool ?? true,
-            displayStyle: json["displayStyle"]?.text == "strip" ? "strip" : "popover",
+            displayStyle: json["displayStyle"]?.text == "popover" ? "popover" : "strip",
             quickPhrases: (json["quickPhrases"]?.array ?? []).compactMap(QuickPhrase.init(json:)),
             updatedAt: FlexibleTimestamp(json: json["updatedAt"])
         )
@@ -4406,7 +4406,7 @@ public struct SuggestionSettings: Sendable, Hashable, Codable {
             completionEnabled: try c.decodeIfPresent(Bool.self, forKey: .completionEnabled) ?? true,
             learningEnabled: try c.decodeIfPresent(Bool.self, forKey: .learningEnabled) ?? true,
             localCompletionEnabled: try c.decodeIfPresent(Bool.self, forKey: .localCompletionEnabled) ?? true,
-            displayStyle: try c.decodeIfPresent(String.self, forKey: .displayStyle) ?? "popover",
+            displayStyle: try c.decodeIfPresent(String.self, forKey: .displayStyle) ?? "strip",
             quickPhrases: try c.decodeIfPresent([QuickPhrase].self, forKey: .quickPhrases) ?? [],
             updatedAt: try c.decodeIfPresent(FlexibleTimestamp.self, forKey: .updatedAt)
         )

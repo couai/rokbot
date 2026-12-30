@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "registryName": "RokBot Extensions Registry",
-  "updatedAt": "2026-12-27T14:59:15.172Z",
+  "updatedAt": "2026-12-30T12:47:33.055Z",
   "plugins": [
     {
       "id": "agy-remote",
@@ -326,6 +326,311 @@
             "path": "ui/index.html",
             "encoding": "utf8",
             "content": "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\n  <meta name=\"referrer\" content=\"no-referrer\">\n  <title>编码工作台控制台</title>\n  <link rel=\"stylesheet\" href=\"./app.css\">\n</head>\n<body>\n  <main class=\"wb-shell\">\n    <header class=\"wb-header\">\n      <div class=\"wb-title-group\">\n        <div class=\"wb-badge\" id=\"status-dot\"></div>\n        <div>\n          <h1>编码工作台</h1>\n          <p class=\"wb-sub\" id=\"subtitle\">检测本机 Codex / Claude Code 服务状态中…</p>\n        </div>\n      </div>\n      <div class=\"wb-header-actions\">\n        <button type=\"button\" class=\"btn btn-secondary btn-sm\" id=\"btn-refresh\">刷新</button>\n        <button type=\"button\" class=\"btn btn-primary btn-sm\" id=\"btn-open-console\">打开工作台</button>\n      </div>\n    </header>\n\n    <div class=\"wb-banner\" id=\"error-banner\" hidden></div>\n\n    <section class=\"wb-grid\">\n      <article class=\"card\">\n        <div class=\"card-label\">服务与通道状态</div>\n        <div class=\"card-value\" id=\"val-status\">检测中…</div>\n        <div class=\"card-meta\" id=\"meta-status\">—</div>\n      </article>\n      <article class=\"card\">\n        <div class=\"card-label\">Codex / Claude CLI</div>\n        <div class=\"card-value\" id=\"val-engines\">—</div>\n        <div class=\"card-meta\" id=\"meta-engines\">—</div>\n      </article>\n      <article class=\"card\">\n        <div class=\"card-label\">活动会话</div>\n        <div class=\"card-value\" id=\"val-threads\">—</div>\n        <div class=\"card-meta\" id=\"meta-threads\">—</div>\n      </article>\n    </section>\n\n    <section class=\"card\">\n      <div class=\"section-head\">\n        <h2>连接与操作</h2>\n        <span class=\"hint\">桌面端启动后自动通过安全隧道注册到 RokBot 工作台</span>\n      </div>\n      <div class=\"actions-row\">\n        <button type=\"button\" class=\"btn btn-primary\" id=\"btn-open-tunnel\">经由 RokBot 通道打开</button>\n        <button type=\"button\" class=\"btn btn-secondary\" id=\"btn-open-lan\" disabled>局域网 / 本机打开</button>\n        <button type=\"button\" class=\"btn btn-secondary\" id=\"btn-redetect\">重新检测 CLI</button>\n        <button type=\"button\" class=\"btn btn-secondary\" id=\"btn-test-push\">发送测试通知</button>\n      </div>\n      <div class=\"toast\" id=\"action-toast\" hidden></div>\n    </section>\n  </main>\n  <script type=\"module\" src=\"./app.js\"></script>\n</body>\n</html>\n"
+          }
+        ]
+      }
+    },
+    {
+      "id": "agent-notes",
+      "name": {
+        "zh": "Bot 便签",
+        "en": "Agent Notes"
+      },
+      "description": {
+        "zh": "零服务端代码的声明式插件示例：基于 plugin_state 持久化每个 Bot 的私有便签。",
+        "en": "Zero-code declarative plugin example storing per-Bot notes in isolated plugin_state."
+      },
+      "version": "1.0.0",
+      "author": "RokBot",
+      "category": "productivity",
+      "icon": "sticky-note",
+      "experimental": false,
+      "builtin": false,
+      "hasUi": true,
+      "bundleUrl": "https://updates.rokbot.cosfoc.com/plugins/bundles/agent-notes-1.0.0.json",
+      "sha256": "0df55abc8f32f3514b4446d8c120c268745b60e65179b3f33909916143060777",
+      "bundle": {
+        "manifest": {
+          "id": "agent-notes",
+          "apiVersion": 3,
+          "name": {
+            "zh": "Bot 便签",
+            "en": "Agent Notes"
+          },
+          "description": {
+            "zh": "零服务端代码的声明式插件示例：基于 plugin_state 持久化每个 Bot 的私有便签。",
+            "en": "Zero-code declarative plugin example storing per-Bot notes in isolated plugin_state."
+          },
+          "version": "1.0.0",
+          "author": "RokBot",
+          "category": "productivity",
+          "icon": "sticky-note",
+          "permissions": [
+            "state:read",
+            "state:write"
+          ],
+          "ui": {
+            "entry": "ui/index.html",
+            "title": {
+              "zh": "Bot 便签",
+              "en": "Agent Notes"
+            },
+            "slots": [
+              {
+                "id": "agent-notes-btn",
+                "slot": "chat.composer.actions",
+                "kind": "button",
+                "title": {
+                  "zh": "便签",
+                  "en": "Notes"
+                },
+                "actionId": "open-notes",
+                "icon": "sparkles"
+              }
+            ]
+          },
+          "actions": [
+            {
+              "id": "open-notes",
+              "title": {
+                "zh": "打开 Bot 便签",
+                "en": "Open Agent Notes"
+              },
+              "openPanel": true
+            }
+          ],
+          "tools": [
+            {
+              "name": "notes_list",
+              "description": "List saved notes for the current Bot.",
+              "readOnlyHint": true,
+              "parameters": {
+                "type": "object",
+                "properties": {}
+              },
+              "handler": {
+                "op": "state.get",
+                "key": "notes",
+                "scope": "agent"
+              }
+            },
+            {
+              "name": "notes_add",
+              "description": "Append a note to the current Bot's persistent notes list.",
+              "readOnlyHint": false,
+              "parameters": {
+                "type": "object",
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "description": "Note content"
+                  },
+                  "tag": {
+                    "type": "string",
+                    "description": "Optional short tag"
+                  }
+                }
+              },
+              "handler": {
+                "op": "state.append",
+                "key": "notes",
+                "scope": "agent",
+                "maxItems": 200
+              }
+            },
+            {
+              "name": "notes_remove",
+              "description": "Remove a note by id or index from the current Bot's notes list.",
+              "readOnlyHint": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Note id"
+                  },
+                  "index": {
+                    "type": "number",
+                    "description": "Zero-based index"
+                  }
+                }
+              },
+              "handler": {
+                "op": "state.remove_item",
+                "key": "notes",
+                "scope": "agent"
+              }
+            }
+          ]
+        },
+        "files": [
+          {
+            "path": "rokbot-plugin.json",
+            "encoding": "utf8",
+            "content": "{\n  \"id\": \"agent-notes\",\n  \"apiVersion\": 3,\n  \"name\": {\n    \"zh\": \"Bot 便签\",\n    \"en\": \"Agent Notes\"\n  },\n  \"description\": {\n    \"zh\": \"零服务端代码的声明式插件示例：基于 plugin_state 持久化每个 Bot 的私有便签。\",\n    \"en\": \"Zero-code declarative plugin example storing per-Bot notes in isolated plugin_state.\"\n  },\n  \"version\": \"1.0.0\",\n  \"author\": \"RokBot\",\n  \"category\": \"productivity\",\n  \"icon\": \"sticky-note\",\n  \"permissions\": [\"state:read\", \"state:write\"],\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"Bot 便签\",\n      \"en\": \"Agent Notes\"\n    },\n    \"slots\": [\n      {\n        \"id\": \"agent-notes-btn\",\n        \"slot\": \"chat.composer.actions\",\n        \"kind\": \"button\",\n        \"title\": {\n          \"zh\": \"便签\",\n          \"en\": \"Notes\"\n        },\n        \"actionId\": \"open-notes\",\n        \"icon\": \"sparkles\"\n      }\n    ]\n  },\n  \"actions\": [\n    {\n      \"id\": \"open-notes\",\n      \"title\": {\n        \"zh\": \"打开 Bot 便签\",\n        \"en\": \"Open Agent Notes\"\n      },\n      \"openPanel\": true\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"notes_list\",\n      \"description\": \"List saved notes for the current Bot.\",\n      \"readOnlyHint\": true,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      },\n      \"handler\": {\n        \"op\": \"state.get\",\n        \"key\": \"notes\",\n        \"scope\": \"agent\"\n      }\n    },\n    {\n      \"name\": \"notes_add\",\n      \"description\": \"Append a note to the current Bot's persistent notes list.\",\n      \"readOnlyHint\": false,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"required\": [\"text\"],\n        \"properties\": {\n          \"text\": { \"type\": \"string\", \"description\": \"Note content\" },\n          \"tag\": { \"type\": \"string\", \"description\": \"Optional short tag\" }\n        }\n      },\n      \"handler\": {\n        \"op\": \"state.append\",\n        \"key\": \"notes\",\n        \"scope\": \"agent\",\n        \"maxItems\": 200\n      }\n    },\n    {\n      \"name\": \"notes_remove\",\n      \"description\": \"Remove a note by id or index from the current Bot's notes list.\",\n      \"readOnlyHint\": false,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"id\": { \"type\": \"string\", \"description\": \"Note id\" },\n          \"index\": { \"type\": \"number\", \"description\": \"Zero-based index\" }\n        }\n      },\n      \"handler\": {\n        \"op\": \"state.remove_item\",\n        \"key\": \"notes\",\n        \"scope\": \"agent\"\n      }\n    }\n  ]\n}\n"
+          },
+          {
+            "path": "ui/app.css",
+            "encoding": "utf8",
+            "content": "body {\n  margin: 0;\n  font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif;\n  background: #ffffff;\n  color: #111827;\n}\n.notes-shell {\n  padding: 16px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n.notes-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n}\n.notes-header h1 {\n  font-size: 16px;\n  margin: 0;\n}\n.notes-scope {\n  font-size: 11px;\n  font-family: monospace;\n  color: #6b7280;\n}\n.note-form {\n  display: flex;\n  gap: 8px;\n}\n.note-form input {\n  flex: 1;\n  padding: 8px 10px;\n  border: 1px solid #d1d5db;\n  border-radius: 8px;\n  font-size: 13px;\n}\n.note-form button {\n  padding: 8px 14px;\n  border: 0;\n  border-radius: 8px;\n  background: #111827;\n  color: #ffffff;\n  font-size: 13px;\n  cursor: pointer;\n}\n.notes-status {\n  font-size: 12px;\n  color: #dc2626;\n}\n.notes-list {\n  list-style: none;\n  margin: 0;\n  padding: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.note-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 8px 10px;\n  border-radius: 8px;\n  background: #f3f4f6;\n  font-size: 13px;\n}\n.note-row button {\n  border: 0;\n  background: transparent;\n  color: #6b7280;\n  font-size: 12px;\n  cursor: pointer;\n}\n.notes-empty {\n  color: #6b7280;\n  font-size: 13px;\n}\n"
+          },
+          {
+            "path": "ui/app.js",
+            "encoding": "utf8",
+            "content": "(() => {\n  let reqSeq = 0;\n  const pending = new Map();\n  let currentAgentId = null;\n\n  function callHost(method, params) {\n    return new Promise((resolve, reject) => {\n      const id = `an-${++reqSeq}`;\n      pending.set(id, { resolve, reject });\n      window.parent.postMessage({ type: 'rokbot:plugin:request', id, method, params }, '*');\n      setTimeout(() => {\n        if (pending.has(id)) {\n          pending.delete(id);\n          reject(new Error('Bridge request timed out'));\n        }\n      }, 10000);\n    });\n  }\n\n  window.addEventListener('message', (event) => {\n    const data = event.data;\n    if (!data || data.type !== 'rokbot:plugin:response' || !pending.has(data.id)) return;\n    const entry = pending.get(data.id);\n    pending.delete(data.id);\n    if (data.ok) entry.resolve(data.result);\n    else entry.reject(new Error(data.error || 'Unknown error'));\n  });\n\n  const listEl = document.getElementById('notes-list');\n  const statusEl = document.getElementById('status');\n  const scopeEl = document.getElementById('scope-label');\n  const formEl = document.getElementById('note-form');\n  const inputEl = document.getElementById('note-input');\n\n  function stateOpts() {\n    return currentAgentId ? { scope: 'agent', agentId: currentAgentId } : { scope: 'user' };\n  }\n\n  function render(items) {\n    listEl.innerHTML = '';\n    if (!Array.isArray(items) || items.length === 0) {\n      const empty = document.createElement('li');\n      empty.className = 'notes-empty';\n      empty.textContent = 'No notes yet.';\n      listEl.appendChild(empty);\n      return;\n    }\n    items.forEach((item, idx) => {\n      const li = document.createElement('li');\n      li.className = 'note-row';\n      const span = document.createElement('span');\n      span.textContent = typeof item === 'object' && item && item.text ? item.text : String(item);\n      const btn = document.createElement('button');\n      btn.type = 'button';\n      btn.textContent = 'Delete';\n      btn.onclick = async () => {\n        const next = items.filter((_, i) => i !== idx);\n        await callHost('state.set', { key: 'notes', value: next, ...stateOpts() });\n        render(next);\n      };\n      li.appendChild(span);\n      li.appendChild(btn);\n      listEl.appendChild(li);\n    });\n  }\n\n  async function loadNotes() {\n    statusEl.textContent = '';\n    try {\n      const ctx = await callHost('context.get', {});\n      currentAgentId = ctx.agentId || null;\n      scopeEl.textContent = currentAgentId ? `bot:${currentAgentId}` : 'user';\n      const res = await callHost('state.get', { key: 'notes', ...stateOpts() });\n      render(Array.isArray(res.value) ? res.value : []);\n    } catch (err) {\n      statusEl.textContent = err.message;\n    }\n  }\n\n  formEl.addEventListener('submit', async (e) => {\n    e.preventDefault();\n    const text = inputEl.value.trim();\n    if (!text) return;\n    inputEl.value = '';\n    try {\n      const cur = await callHost('state.get', { key: 'notes', ...stateOpts() });\n      const items = Array.isArray(cur.value) ? cur.value.slice() : [];\n      items.push({ id: String(Date.now()), text, createdAtMs: Date.now() });\n      await callHost('state.set', { key: 'notes', value: items.slice(-200), ...stateOpts() });\n      render(items.slice(-200));\n    } catch (err) {\n      statusEl.textContent = err.message;\n    }\n  });\n\n  loadNotes();\n})();\n"
+          },
+          {
+            "path": "ui/index.html",
+            "encoding": "utf8",
+            "content": "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <title>Agent Notes</title>\n    <link rel=\"stylesheet\" href=\"./app.css\" />\n  </head>\n  <body>\n    <main class=\"notes-shell\">\n      <header class=\"notes-header\">\n        <h1>Agent Notes</h1>\n        <span id=\"scope-label\" class=\"notes-scope\"></span>\n      </header>\n      <form id=\"note-form\" class=\"note-form\">\n        <input id=\"note-input\" type=\"text\" placeholder=\"Add a note for this bot...\" autocomplete=\"off\" />\n        <button type=\"submit\">Add</button>\n      </form>\n      <div id=\"status\" class=\"notes-status\"></div>\n      <ul id=\"notes-list\" class=\"notes-list\"></ul>\n    </main>\n    <script src=\"./app.js\"></script>\n  </body>\n</html>\n"
+          }
+        ]
+      }
+    },
+    {
+      "id": "rokbot-schedule",
+      "name": {
+        "zh": "日程提醒",
+        "en": "RokBot Schedule"
+      },
+      "description": {
+        "zh": "零代码声明式日程与提醒插件（支持一次性与 Cron 周期提醒，到点自动唤醒 Bot 或发通知）",
+        "en": "Zero-code declarative schedule and reminder plugin supporting one-shot and cron reminders with automatic Bot wake/notifications"
+      },
+      "version": "1.0.0",
+      "author": "RokBot Examples",
+      "category": "productivity",
+      "icon": "calendar",
+      "experimental": false,
+      "builtin": false,
+      "hasUi": false,
+      "bundleUrl": "https://updates.rokbot.cosfoc.com/plugins/bundles/rokbot-schedule-1.0.0.json",
+      "sha256": "57a0c5bde889ffada24cdeb0802964014bfa5f8eaeaafdbcaf534fd5030a7a79",
+      "bundle": {
+        "manifest": {
+          "id": "rokbot-schedule",
+          "apiVersion": 3,
+          "name": {
+            "zh": "日程提醒",
+            "en": "RokBot Schedule"
+          },
+          "description": {
+            "zh": "零代码声明式日程与提醒插件（支持一次性与 Cron 周期提醒，到点自动唤醒 Bot 或发通知）",
+            "en": "Zero-code declarative schedule and reminder plugin supporting one-shot and cron reminders with automatic Bot wake/notifications"
+          },
+          "version": "1.0.0",
+          "author": "RokBot Examples",
+          "category": "productivity",
+          "icon": "calendar",
+          "permissions": [
+            "state:read",
+            "state:write",
+            "schedules:read",
+            "schedules:write",
+            "bot:wake",
+            "notifications"
+          ],
+          "events": [
+            "plugin.schedule"
+          ],
+          "tools": [
+            {
+              "name": "schedule_create",
+              "description": "Create a one-shot reminder (dueAt ISO string or runAtMs) or recurring cron schedule (cron expression) that triggers the Bot when due.",
+              "parameters": {
+                "type": "object",
+                "required": [
+                  "title"
+                ],
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "description": "Reminder or event title."
+                  },
+                  "dueAt": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 timestamp for a one-shot reminder."
+                  },
+                  "runAtMs": {
+                    "type": "number",
+                    "description": "Optional epoch ms timestamp for a one-shot reminder."
+                  },
+                  "cron": {
+                    "type": "string",
+                    "description": "Optional 5-field cron expression for a recurring reminder."
+                  },
+                  "timeZone": {
+                    "type": "string",
+                    "description": "Optional IANA timezone (e.g. Asia/Shanghai)."
+                  },
+                  "notes": {
+                    "type": "string",
+                    "description": "Optional extra details delivered when the schedule fires."
+                  }
+                }
+              },
+              "handler": {
+                "op": "schedule.create",
+                "nameField": "title",
+                "cronField": "cron",
+                "runAtField": "runAtMs",
+                "dueAtField": "dueAt",
+                "timeZoneField": "timeZone",
+                "payloadFields": [
+                  "title",
+                  "notes",
+                  "dueAt",
+                  "cron"
+                ],
+                "autoRegisterTrigger": true
+              }
+            },
+            {
+              "name": "schedule_list",
+              "description": "List active and past reminders created by rokbot-schedule for the current user.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "agentId": {
+                    "type": "string",
+                    "description": "Optional Bot ID filter."
+                  }
+                }
+              },
+              "handler": {
+                "op": "schedule.list"
+              }
+            },
+            {
+              "name": "schedule_cancel",
+              "description": "Cancel and remove a reminder created by rokbot-schedule by its ID.",
+              "parameters": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Schedule ID returned by schedule_create or schedule_list."
+                  }
+                }
+              },
+              "handler": {
+                "op": "schedule.cancel",
+                "idField": "id"
+              }
+            }
+          ]
+        },
+        "files": [
+          {
+            "path": "rokbot-plugin.json",
+            "encoding": "utf8",
+            "content": "{\n  \"id\": \"rokbot-schedule\",\n  \"apiVersion\": 3,\n  \"name\": {\n    \"zh\": \"日程提醒\",\n    \"en\": \"RokBot Schedule\"\n  },\n  \"description\": {\n    \"zh\": \"零代码声明式日程与提醒插件（支持一次性与 Cron 周期提醒，到点自动唤醒 Bot 或发通知）\",\n    \"en\": \"Zero-code declarative schedule and reminder plugin supporting one-shot and cron reminders with automatic Bot wake/notifications\"\n  },\n  \"version\": \"1.0.0\",\n  \"author\": \"RokBot Examples\",\n  \"category\": \"productivity\",\n  \"icon\": \"calendar\",\n  \"permissions\": [\n    \"state:read\",\n    \"state:write\",\n    \"schedules:read\",\n    \"schedules:write\",\n    \"bot:wake\",\n    \"notifications\"\n  ],\n  \"events\": [\n    \"plugin.schedule\"\n  ],\n  \"tools\": [\n    {\n      \"name\": \"schedule_create\",\n      \"description\": \"Create a one-shot reminder (dueAt ISO string or runAtMs) or recurring cron schedule (cron expression) that triggers the Bot when due.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"required\": [\"title\"],\n        \"properties\": {\n          \"title\": { \"type\": \"string\", \"description\": \"Reminder or event title.\" },\n          \"dueAt\": { \"type\": \"string\", \"description\": \"Optional ISO-8601 timestamp for a one-shot reminder.\" },\n          \"runAtMs\": { \"type\": \"number\", \"description\": \"Optional epoch ms timestamp for a one-shot reminder.\" },\n          \"cron\": { \"type\": \"string\", \"description\": \"Optional 5-field cron expression for a recurring reminder.\" },\n          \"timeZone\": { \"type\": \"string\", \"description\": \"Optional IANA timezone (e.g. Asia/Shanghai).\" },\n          \"notes\": { \"type\": \"string\", \"description\": \"Optional extra details delivered when the schedule fires.\" }\n        }\n      },\n      \"handler\": {\n        \"op\": \"schedule.create\",\n        \"nameField\": \"title\",\n        \"cronField\": \"cron\",\n        \"runAtField\": \"runAtMs\",\n        \"dueAtField\": \"dueAt\",\n        \"timeZoneField\": \"timeZone\",\n        \"payloadFields\": [\"title\", \"notes\", \"dueAt\", \"cron\"],\n        \"autoRegisterTrigger\": true\n      }\n    },\n    {\n      \"name\": \"schedule_list\",\n      \"description\": \"List active and past reminders created by rokbot-schedule for the current user.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"agentId\": { \"type\": \"string\", \"description\": \"Optional Bot ID filter.\" }\n        }\n      },\n      \"handler\": {\n        \"op\": \"schedule.list\"\n      }\n    },\n    {\n      \"name\": \"schedule_cancel\",\n      \"description\": \"Cancel and remove a reminder created by rokbot-schedule by its ID.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"required\": [\"id\"],\n        \"properties\": {\n          \"id\": { \"type\": \"string\", \"description\": \"Schedule ID returned by schedule_create or schedule_list.\" }\n        }\n      },\n      \"handler\": {\n        \"op\": \"schedule.cancel\",\n        \"idField\": \"id\"\n      }\n    }\n  ]\n}\n"
           }
         ]
       }
