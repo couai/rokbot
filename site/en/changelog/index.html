@@ -48,6 +48,7 @@
             <li><strong>Suggestions Master Switch &amp; Running-Chips Toggle (#687)</strong>: Adds a master suggestions switch (turning off all suggestion surfaces, quick phrases, habits, and completions) and a running-chips toggle persisted in UI state and Host settings.</li>
             <li><strong>Localized Host Step Labels &amp; CJK Preservation (#690, #694)</strong>: Localizes Host-generated Simplified Chinese progress step labels for non-zh-CN UIs while preserving Traditional Chinese, Japanese, and natural-language CJK task titles.</li>
             <li><strong>Background Delegation, Silent Automation Isolation &amp; Android Reliability (#685, #689, #691–#693, #695–#697)</strong>: Auto-handoffs heavy turns to background workers with stable tool schemas, isolates silent read-only automations, removes redundant sidecar quick-reply paths, and fixes Android background notification cursor seeding, v3 channels, and public HTTPS routing/diagnostics.</li>
+            <li><strong>User-Visible Reply Guarantees, Preemption &amp; Trigger Quota Pruning (#702, #705)</strong>: Restores deterministic pre-tool kickoff safeguards, adds user-priority preemption ahead of queued background wakeups, prevents silent turn/worker endings, attaches catch-up <code>replyTo</code> quoting, preserves finalized messages across retries, and counts only active triggers toward quotas while pruning expired/completed one-shots.</li>
           </ul>
         </article>
         <article class="cl-card">

@@ -27,6 +27,12 @@ export interface TurnOptions {
   turnStartSeq?: number;
   /** Transcript seq of the triggering user/attachment entry; fences queued turns from seeing later queued turns. */
   targetUserSeq?: number;
+  /** Transcript entry ID of the triggering user message (used for delayed/catch-up replyTo attribution). */
+  targetUserEntryId?: string;
+  /** Handed-off or catch-up turn that MUST deliver a visible user-facing reply (NO_REPLY forbidden). */
+  requireVisibleReply?: boolean;
+  /** Scheduling priority inside per-conversation turn queue ('user' jumps ahead of queued background turns). */
+  priority?: 'user' | 'background';
   resumeAttempts?: number;
   /** In a group: the members this turn is for, instead of those its prompt mentions. */
   groupSpeakerIds?: string[];

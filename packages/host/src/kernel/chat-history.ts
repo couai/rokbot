@@ -48,7 +48,7 @@ import {
   formatWidgetSelectionPrompt,
 } from './widget-selection.js';
 import { DEMO_ONLY_TOOL_NAMES, type ToolRunner } from './tools.js';
-import { capToolResultContent } from './tool-results.js';
+import { formatHistoricalToolStub } from './tool-results.js';
 import { loadModelVisibleActiveTranscript } from './transcript-filter.js';
 import type { TurnAttachments, RawAttachmentRef } from './turn-attachments.js';
 
@@ -1292,13 +1292,14 @@ export class ChatHistory {
             role: 'tool',
             toolCallId: tc.id,
             name: tc.name,
-            // Rebuild the same model view and content-addressed spill preview
-            // used by the live loop so the next turn can reuse this prefix.
-            content: capToolResultContent(res.output, {
+            // Earlier turns already consumed this output. Replay a stable pointer instead
+            // of the live preview so old payloads never re-enter the context each turn;
+            // command digests are already small and replay byte-for-byte.
+            content: formatHistoricalToolStub(res.output, {
               toolName: tc.name,
               agentId: conversationAgentId,
               spillStore: this.deps.tools.getHooks().toolSpills,
-              replay: true,
+              isError: res.isError,
             }),
             ...(res.isError ? { isError: true } : {}),
           });

@@ -122,18 +122,19 @@ describe('Cache, workflow & efficiency optimizations', () => {
     expect(writeSpy).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['box_exec', 'await_shell'])('keeps a compact %s preview and retrieves omitted lines by spill ID', (toolName) => {
+  it.each(['box_exec', 'await_shell'])('keeps a compact %s digest and retrieves omitted lines by spill ID', (toolName) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-command-preview-'));
     tmpDirs.push(dir);
     const spillStore = new ToolSpillStore(dir);
     const log = 'event 📦\n'.repeat(3_000);
     const raw = { exitCode: 1, stdout: `start\n${log}diagnostic=42\n${log}`, stderr: 'build failed' };
     const preview = capToolResultContent(raw, { agentId: 'bot', spillStore, toolName });
+    // RD-119 #4: command output is answered with a digest, not a head/tail of the log.
     expect(preview.length).toBeLessThan(2_400);
     expect(preview).toBe(Buffer.from(preview).toString('utf8'));
-    expect(preview).toContain('{"exitCode":1}\nstdout:\nstart');
-    expect(preview).toMatch(/stderr:\nbuild failed$/);
+    expect(preview).toMatch(new RegExp(`^\\[${toolName} · exit=1 · \\d+ lines · [\\d.]+ KB\\]\\nLines matching error\\|fail\\|warn \\(showing 1 of 1\\):\\n  L6007: build failed\\n`));
     expect(preview).not.toContain('diagnostic=42');
+    expect(preview).not.toContain('event 📦');
     expect(preview).toContain('ReadSpilledOutput');
     const id = /spillId="(sp-[a-f0-9]+)"/.exec(preview)?.[1];
     expect(id).toBeDefined();

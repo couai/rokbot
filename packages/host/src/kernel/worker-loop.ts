@@ -439,7 +439,13 @@ export class WorkerLoop {
         );
         ctx.recordStep();
         session.stepsCompleted += 1;
-        if (textAccum.trim()) finalText = textAccum.trim();
+        if (textAccum.trim()) {
+          finalText = textAccum.trim();
+          // New text after an earlier non-terminal SendToUser means the parent still owes a final report.
+          if (session.deliveredToUser && !session.endAfterSendToUser) {
+            session.deliveredToUser = false;
+          }
+        }
         if (toolCalls.length === 0 || ctx.signal.aborted) {
           stepTools.discardAll();
           loopBrokeEarly = true;

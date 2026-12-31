@@ -197,7 +197,7 @@ export class ToolSpillStore {
     record: SpillRecord,
     opts: { headChars?: number; tailChars?: number } = {},
   ): string {
-    const headChars = Math.max(200, opts.headChars ?? 20_000);
+    const headChars = Math.max(200, opts.headChars ?? 3_000);
     const tailChars = Math.max(100, opts.tailChars ?? 4_000);
     const kb = (record.byteLength / 1024).toFixed(1);
     const head = truncateUtf16Safe(rawText, headChars);

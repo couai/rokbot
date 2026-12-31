@@ -675,9 +675,10 @@ export class TurnSteerController {
     }
     let preemptedIdleSample = false;
     if (
-      slot.hadToolWork &&
       slot.preemptIdleSample &&
-      (!slot.canYieldHandoff || slot.canYieldHandoff())
+      (slot.hadToolWork
+        ? !slot.canYieldHandoff || slot.canYieldHandoff()
+        : Boolean(slot.canYieldHandoff?.()))
     ) {
       try {
         preemptedIdleSample = slot.preemptIdleSample();

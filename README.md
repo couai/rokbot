@@ -193,7 +193,7 @@ Head-to-head across 11 coding, refactoring, search, safety & multi-turn tasks (`
 | **Oh My Pi (`omp`)** | `openai` | 4/12 *(33.3%, 8 TO)* | 76.7s *(754.7s)* | 515,490 | $2.497 *($0.6242/pass)* | **0** |
 
 - All 5 runners scored `0/2` on `rw-noisy-stacktrace-recovery` (`TRIAGE_MISMATCH` on unseen stacktrace parsing formats). On the remaining 5 multi-language tasks, RokBot passed **`10/10`**, ranked fastest and lowest-input on all 5, and cost **46.8% less** than Claude (`Ref. USD`).
-- **Historical parity note (`auto/deepseek-v4.1-flash`, `full11`, `PARITY=MATCH`):** All 5 runners passed `11/11`; RokBot led on TTFT (**`7,693 ms`** vs `8,227–40,938 ms`) at **`$0.0437` Ref. USD (`$0.00398/pass`)** vs Codex `$0.0598` (`$0.00544/pass`), OpenCode `$0.0478` (`$0.00435/pass`), Claude `$0.0444` (`$0.00403/pass`), and `omp` `$0.0236` (`$0.00214/pass`).
+- **DeepSeek parity (`auto/deepseek-v4.1-flash`, `full11`, `--runs 3`, `PARITY=MATCH`, `9583c871`, `2026-12-31`):** RokBot & OpenCode led on reliability at **`33/33`** (`100.0%`, vs `32/33` for Claude, Codex, and `omp`); RokBot also led E2E First (**`1,411 ms`** vs `1,751–4,045 ms`), Chat TTFT (**`4,741 ms`** vs `7,582–31,582 ms`), and Step-0 cold KV hit (**`88.16%`**). Claude led Pass Med. Wall (**`9.6s`** vs Codex `11.7s`, RokBot `13.2s`, `omp` `13.6s`, OpenCode `51.0s`), while `omp` led pooled KV hit (**`91.07%`** vs RokBot `85.32%`) and uniform `Ref. USD` (**`$0.0916`** / `$0.00286/pass` vs Claude `$0.0989` / `$0.00309/pass`, RokBot `$0.1208` / `$0.00366/pass`, OpenCode `$0.1435` / `$0.00435/pass`, Codex `$0.1778` / `$0.00556/pass`).
 
 ---
 

@@ -3,7 +3,7 @@ import { truncateHeadTailUtf16Safe } from '../util/text-safe.js';
 const ENTRY_FIELDS = ['name', 'type', 'size', 'mode', 'mtimeMs'];
 export const WORKSPACE_PREVIEW_BYTES = 4096;
 
-interface WorkspaceRows {
+export interface WorkspaceRows {
   header: Record<string, unknown>;
   field: 'matches' | 'entries';
   rows: unknown[];

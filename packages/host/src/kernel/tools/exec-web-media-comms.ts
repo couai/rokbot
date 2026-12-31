@@ -650,15 +650,25 @@ export async function execWebMediaCommsTool(
   if (toolName === 'SendToUser') {
     const rawCleaned = stripThinkTagBlocks(String(args.content ?? args.message ?? ''));
     if (!hasVisibleText(rawCleaned)) {
-      if (containsOnlyInvisibleNonWhitespace(rawCleaned)) {
+      if (containsOnlyInvisibleNonWhitespace(rawCleaned) && !opts?.requireVisibleReply) {
         return { output: { ok: true, suppressedSilent: true, endTurn: true }, isError: false };
       }
       return { output: { error: 'content is required' }, isError: true };
     }
     if (isSilentSentinelText(rawCleaned)) {
+      if (opts?.requireVisibleReply) {
+        return {
+          output: {
+            ok: false,
+            error: 'The user is waiting for your answer — deliver a clear first-person reply instead of NO_REPLY.',
+          },
+          isError: true,
+        };
+      }
       return { output: { ok: true, suppressedSilent: true, endTurn: true }, isError: false };
     }
     const content = stripLeadingBlankOrInvisible(rawCleaned).trim();
+    const explicitReplyTo = typeof args.replyTo === 'string' && args.replyTo.trim() ? args.replyTo.trim() : undefined;
     if (hooks.sendToUserFn) {
       const res = hooks.sendToUserFn({
         agentId: convId,
@@ -667,10 +677,12 @@ export async function execWebMediaCommsTool(
         requestId: opts?.requestId,
         author: opts?.author,
         isHiddenTurn: opts?.isHiddenTurn,
-        ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
+        requireVisibleReply: opts?.requireVisibleReply,
+        ...(explicitReplyTo ? { replyTo: explicitReplyTo } : {}),
+        ...(opts?.defaultReplyTo ? { defaultReplyTo: opts.defaultReplyTo } : {}),
       });
       return {
-        output: args.end_turn === true ? { ...res, endTurn: true } : res,
+        output: args.end_turn === true && res.ok ? { ...res, endTurn: true } : res,
         isError: !res.ok,
       };
     }

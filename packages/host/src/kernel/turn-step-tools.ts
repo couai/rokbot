@@ -10,6 +10,8 @@ import type { ToolInteraction } from './turn-tool-pause.js';
 interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | 'requestId' | 'author'> {
   convId: string;
   isHiddenTurn?: boolean;
+  requireVisibleReply?: boolean;
+  defaultReplyTo?: string | (() => string | undefined);
   offeredTools: ToolSpec[];
   modelSupportsVision: boolean;
   proactiveTurn?: boolean;
@@ -31,11 +33,15 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
   let activeModel: { providerId: string; model: string; profileId?: string } | undefined;
 
   function executeApproved(tc: ToolCall, signal: AbortSignal) {
+    const resolvedDefaultReplyTo =
+      typeof context.defaultReplyTo === 'function' ? context.defaultReplyTo() : context.defaultReplyTo;
     return tools.execute(speaker.id, userId, tc.name, tc.arguments, {
       conversationAgentId: convId,
       requestId,
       author,
       isHiddenTurn,
+      ...(context.requireVisibleReply ? { requireVisibleReply: true } : {}),
+      ...(resolvedDefaultReplyTo ? { defaultReplyTo: resolvedDefaultReplyTo } : {}),
       hostApproved: true,
       sessionTools: offeredTools,
       modelSupportsVision: context.modelSupportsVision,

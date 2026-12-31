@@ -21,7 +21,8 @@ import {
 } from './tools.js';
 import { isToolDeniedByRolePolicy } from './tools/role-policy.js';
 import {
-  capToolResultContent, journalFailure, journaledToolResult, interruptedToolReceipt, type ToolResultPublisher,
+  capToolResultContent, capToolResultContentAsync, journalFailure, journaledToolResult, interruptedToolReceipt,
+  type ToolResultCompressor, type ToolResultPublisher,
 } from './tool-results.js';
 import type { TurnAttachments, VisionFrame } from './turn-attachments.js';
 import type { PendingWorkLedger } from './turn-continuity.js';
@@ -47,6 +48,8 @@ export interface TurnToolBatchDeps extends ToolPauseDeps {
   prewarmHeicForToolResult?: TurnAttachments['prewarmHeicForToolResult'];
   collectVisionFrames: TurnAttachments['collectVisionFrames'];
   toolSpills: ToolSpillStore;
+  /** Optional model-backed compression for tool output above the semantic threshold. */
+  compressToolResult?: ToolResultCompressor;
   workingState: WorkingStateProjector;
 }
 
@@ -754,10 +757,13 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
       visionFrames.push(...collectedVision);
     }
 
-    const cappedLiveToolOut = capToolResultContent(execRes.output, {
+    const cappedLiveToolOut = await capToolResultContentAsync(execRes.output, {
       spillStore: deps.toolSpills,
       agentId: convId,
       toolName: tc.name,
+      isError: Boolean(execRes.isError),
+      signal: stepSignal,
+      compress: deps.compressToolResult,
     });
     deps.workingState.observeToolOutcome(
       convId,

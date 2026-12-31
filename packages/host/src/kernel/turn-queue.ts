@@ -58,6 +58,7 @@ export function queueFollowUpTurn(
   void deps.executeTurn(agentId, userId, promptText, opts.regeneratedFromEntryId, {
     pendingWorkKey: queuedWorkKey,
     groupSpeakerIds: opts.groupSpeakerIds,
+    priority: opts.role === 'automation' ? 'background' : 'user',
     ...(opts.role ? { role: opts.role } : {}),
     ...(opts.scenario ? { scenario: opts.scenario } : {}),
     ...(opts.automationRun ? { automationRun: opts.automationRun } : {}),
@@ -104,7 +105,7 @@ export function queueGroupRoutine(
 }
 
 export type HiddenTurnOptions = Pick<TurnOptions,
-  'role' | 'isOnboarding' | 'proactiveTurn' | 'resumeAttempts' | 'groupSpeakerIds' | 'contextNotice' | 'backgroundJobId' | 'automationRun' | 'approvalExpiredFallback'
+  'role' | 'isOnboarding' | 'proactiveTurn' | 'resumeAttempts' | 'groupSpeakerIds' | 'contextNotice' | 'backgroundJobId' | 'automationRun' | 'approvalExpiredFallback' | 'targetUserSeq' | 'targetUserEntryId' | 'requireVisibleReply'
 > & { recoveredEntries?: PendingWorkEntry[] };
 
 export type RunHiddenTurn = (
@@ -156,6 +157,10 @@ export function queueHiddenTurn(
     proactiveTurn: opts.proactiveTurn,
     automationRun: opts.automationRun,
     approvalExpiredFallback: opts.approvalExpiredFallback,
+    ...(opts.targetUserSeq ? { targetUserSeq: opts.targetUserSeq } : {}),
+    ...(opts.targetUserEntryId ? { targetUserEntryId: opts.targetUserEntryId } : {}),
+    ...(opts.requireVisibleReply ? { requireVisibleReply: true } : {}),
+    priority: 'background',
     pendingWorkKey: queuedWorkKey,
     resumeAttempts: opts.resumeAttempts,
     groupSpeakerIds: opts.groupSpeakerIds,

@@ -6,8 +6,8 @@ import { badRequest, forbidden, notFound } from '../util/http.js';
 import { normalizePluginPermissions } from './types.js';
 
 const SCOPE_KEY = 'plugin_triggers';
-const MAX_TRIGGERS = 500;
-const MAX_TRIGGERS_PER_USER = 50;
+export const MAX_TRIGGERS = 500;
+export const MAX_TRIGGERS_PER_USER = 50;
 const MAX_HISTORY = 200;
 const DEFAULT_COOLDOWN_MS = 30_000;
 const VALID_ACTIONS = new Set<TriggerAction>(['wake', 'notify', 'both']);
@@ -48,6 +48,7 @@ export interface PluginTriggerRecord {
   updatedAt: string;
   lastFiredAt: string | null;
   firedCount: number;
+  expiresAt?: string | null;
 }
 
 export interface PluginTriggerHistoryEntry {
@@ -128,6 +129,8 @@ export interface PluginTriggerInput {
   dataFilter?: Record<string, unknown>;
   oneShot?: boolean;
   cooldownMs?: number;
+  expiresAt?: string | number | null;
+  ttlMs?: number;
 }
 
 export interface PluginEventEnvelope {
@@ -146,6 +149,46 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 function clampString(value: unknown, maxLen = 2000): string {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLen);
+}
+
+function parseExpiresAt(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) throw badRequest('Invalid trigger expiresAt');
+    return new Date(raw).toISOString();
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const ms = Date.parse(trimmed);
+    if (!Number.isFinite(ms)) throw badRequest('Invalid trigger expiresAt');
+    return new Date(ms).toISOString();
+  }
+  throw badRequest('Invalid trigger expiresAt');
+}
+
+function parseExpiresAtMs(trigger: PluginTriggerRecord): number | null {
+  const raw = trigger.expiresAt ?? (trigger as unknown as { expiresAtMs?: unknown }).expiresAtMs;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw.trim());
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function isTriggerExpired(trigger: PluginTriggerRecord, nowMs: number): boolean {
+  const expMs = parseExpiresAtMs(trigger);
+  return expMs !== null && expMs <= nowMs;
+}
+
+function isTriggerCompletedOneShot(trigger: PluginTriggerRecord): boolean {
+  return Boolean(trigger.oneShot && !trigger.enabled && (Number(trigger.firedCount ?? 0) > 0 || trigger.lastFiredAt !== null));
+}
+
+function isTriggerActive(trigger: PluginTriggerRecord, nowMs: number): boolean {
+  return !isTriggerExpired(trigger, nowMs) && !isTriggerCompletedOneShot(trigger);
 }
 
 function normalizeTriggerEvents(rawEvents: unknown): string[] {
@@ -274,6 +317,13 @@ export class PluginTriggerEngine {
     if (store.history.length > MAX_HISTORY) {
       store.history.splice(0, store.history.length - MAX_HISTORY);
     }
+  }
+
+  private pruneInactiveTriggers(store: PluginTriggerStore, nowMs: number): number {
+    const before = store.triggers.length;
+    if (before === 0) return 0;
+    store.triggers = store.triggers.filter((t) => isTriggerActive(t, nowMs));
+    return before - store.triggers.length;
   }
 
   registerEnricher(pluginId: string, fn: PluginTriggerEnricher): () => void {
@@ -451,7 +501,17 @@ export class PluginTriggerEngine {
     }
     const cooldownRaw = input.cooldownMs ?? existing?.cooldownMs ?? DEFAULT_COOLDOWN_MS;
     const cooldownMs = Math.max(0, Math.min(24 * 60 * 60 * 1000, Number(cooldownRaw) || 0));
-    const nowIso = new Date(this.now()).toISOString();
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let expiresAt: string | null | undefined = existing?.expiresAt;
+    if (input.expiresAt !== undefined) {
+      expiresAt = parseExpiresAt(input.expiresAt);
+    } else if (input.ttlMs !== undefined) {
+      if (typeof input.ttlMs !== 'number' || !Number.isFinite(input.ttlMs) || input.ttlMs < 0) {
+        throw badRequest('Invalid trigger ttlMs');
+      }
+      expiresAt = new Date(nowMs + input.ttlMs).toISOString();
+    }
     return {
       id: existing?.id ?? (clampString(input.id, 128) || `trg-${crypto.randomUUID().slice(0, 8)}`),
       name: clampString(input.name ?? existing?.name ?? '', 120) || `${pluginId} watcher`,
@@ -474,6 +534,7 @@ export class PluginTriggerEngine {
       updatedAt: nowIso,
       lastFiredAt: existing?.lastFiredAt ?? null,
       firedCount: Number(existing?.firedCount ?? 0),
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
     };
   }
 
@@ -494,8 +555,10 @@ export class PluginTriggerEngine {
 
   listEnabledTriggers(pluginId?: string): PluginTriggerRecord[] {
     const clean = pluginId ? pluginId.trim().toLowerCase() : '';
+    const nowMs = this.now();
     return this.readStore().triggers.filter((t) => {
       if (!t.enabled) return false;
+      if (isTriggerExpired(t, nowMs)) return false;
       if (clean && t.pluginId !== clean && t.pluginId !== '*') return false;
       return true;
     });
@@ -518,13 +581,22 @@ export class PluginTriggerEngine {
     opts: { userId: string; role?: 'admin' | 'member'; createdByAgentId?: string },
   ): PluginTriggerRecord {
     const store = this.readStore();
-    if (store.triggers.length >= MAX_TRIGGERS) {
-      throw badRequest(`Maximum trigger count (${MAX_TRIGGERS}) reached`);
-    }
-    const userTriggerCount = store.triggers.filter((t) => t.ownerUserId === opts.userId).length;
-    const isUpdatingExisting = Boolean(input.id && store.triggers.some((t) => t.id === input.id && t.ownerUserId === opts.userId));
-    if (!isUpdatingExisting && userTriggerCount >= MAX_TRIGGERS_PER_USER) {
-      throw badRequest(`Maximum trigger count per user (${MAX_TRIGGERS_PER_USER}) reached`);
+    const nowMs = this.now();
+    const pruned = this.pruneInactiveTriggers(store, nowMs);
+    const existingIdx = input.id ? store.triggers.findIndex((t) => t.id === input.id) : -1;
+    const isUpdatingExisting = Boolean(
+      existingIdx >= 0 && store.triggers[existingIdx]?.ownerUserId === opts.userId,
+    );
+    if (!isUpdatingExisting) {
+      if (store.triggers.length >= MAX_TRIGGERS) {
+        if (pruned > 0) this.writeStore(store);
+        throw badRequest(`Maximum trigger count (${MAX_TRIGGERS}) reached`);
+      }
+      const userTriggerCount = store.triggers.filter((t) => t.ownerUserId === opts.userId).length;
+      if (userTriggerCount >= MAX_TRIGGERS_PER_USER) {
+        if (pruned > 0) this.writeStore(store);
+        throw badRequest(`Maximum trigger count per user (${MAX_TRIGGERS_PER_USER}) reached`);
+      }
     }
     const role = opts.role ?? 'member';
     const pluginId = clampString(input.pluginId ?? '*', 64).toLowerCase() || '*';
@@ -544,7 +616,6 @@ export class PluginTriggerEngine {
       agentId: resolved.agentId || input.agentId,
       agentName: resolved.agentName || input.agentName,
     };
-    const existingIdx = input.id ? store.triggers.findIndex((t) => t.id === input.id) : -1;
     if (existingIdx >= 0) {
       const existing = store.triggers[existingIdx]!;
       if (!this.canAccess(existing.ownerUserId, opts.userId, role)) throw notFound(`Trigger not found: ${input.id}`);
@@ -609,6 +680,7 @@ export class PluginTriggerEngine {
     enriched: PluginTriggerEnrichedContext,
   ): boolean {
     if (!trigger.enabled) return false;
+    if (isTriggerExpired(trigger, this.now())) return false;
     // Fail-closed: require explicit matching ownerUserId
     if (!evt.ownerUserId || !trigger.ownerUserId || trigger.ownerUserId !== evt.ownerUserId) return false;
     if (trigger.pluginId !== '*' && trigger.pluginId !== evt.pluginId) return false;
@@ -766,6 +838,8 @@ export class PluginTriggerEngine {
           dataFilter: isPlainObject(data.dataFilter) ? data.dataFilter : undefined,
           oneShot: data.oneShot === true,
           cooldownMs: typeof data.cooldownMs === 'number' ? data.cooldownMs : undefined,
+          expiresAt: typeof data.expiresAt === 'string' || typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
+          ttlMs: typeof data.ttlMs === 'number' ? data.ttlMs : undefined,
         },
         { userId: ownerUserId, role: 'admin' },
       );
@@ -948,6 +1022,8 @@ export class PluginTriggerEngine {
             oneShot: typeof args.oneShot === 'boolean' ? args.oneShot : undefined,
             enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
             cooldownMs: typeof args.cooldownMs === 'number' ? args.cooldownMs : undefined,
+            expiresAt: args.expiresAt === null || typeof args.expiresAt === 'string' || typeof args.expiresAt === 'number' ? args.expiresAt : undefined,
+            ttlMs: typeof args.ttlMs === 'number' ? args.ttlMs : undefined,
           },
           { userId, createdByAgentId: agentId },
         );
@@ -972,6 +1048,10 @@ export class PluginTriggerEngine {
             ...(typeof args.oneShot === 'boolean' ? { oneShot: args.oneShot } : {}),
             ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
             ...(typeof args.cooldownMs === 'number' ? { cooldownMs: args.cooldownMs } : {}),
+            ...(args.expiresAt === null || typeof args.expiresAt === 'string' || typeof args.expiresAt === 'number'
+              ? { expiresAt: args.expiresAt }
+              : {}),
+            ...(typeof args.ttlMs === 'number' ? { ttlMs: args.ttlMs } : {}),
           },
           { userId },
         );

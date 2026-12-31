@@ -188,7 +188,7 @@
 | **Oh My Pi (`omp`)** | `openai` | 4/12 *(33.3%, 8 TO)* | 76.7s *(754.7s)* | 515,490 | $2.497 *($0.6242/pass)* | **0** |
 
 - 5종 모두 `rw-noisy-stacktrace-recovery`에서 `0/2`(미관측 스택트레이스 파싱 형식의 `TRIAGE_MISMATCH`)를 기록했습니다. 나머지 5개 다국어 작업에서는 RokBot이 **`10/10`** 통과, 5개 모두 최단 시간·최소 입력, Claude 대비 **46.8% 저렴**(`Ref. USD`)했습니다.
-- **이전 기준 비용 참고 (`auto/deepseek-v4.1-flash`, `full11`, `PARITY=MATCH`):** 5종 모두 `11/11` 통과; RokBot이 최저 TTFT(**`7,693 ms`** vs `8,227–40,938 ms`) 및 기준 비용 **`$0.0437` (`$0.00398/pass`)** 기록 (Codex `$0.0598` / `$0.00544/pass`, OpenCode `$0.0478` / `$0.00435/pass`, Claude `$0.0444` / `$0.00403/pass`, `omp` `$0.0236` / `$0.00214/pass`).
+- **DeepSeek 동일 모델 비교 (`auto/deepseek-v4.1-flash`, `full11`, `--runs 3`, `PARITY=MATCH`, `9583c871`, `2026-12-31`):** RokBot과 OpenCode가 **`33/33`**(`100.0%`)으로 통과율 공동 1위(Claude·Codex·`omp`는 `32/33`)를 기록했고, RokBot은 E2E First(**`1,411 ms`** vs `1,751–4,045 ms`), 채팅 TTFT(**`4,741 ms`** vs `7,582–31,582 ms`), Step-0 콜드 KV 적중(**`88.16%`**)에서도 1위를 차지했습니다. 통과 중앙값 소요 시간은 Claude(**`9.6s`** vs Codex `11.7s`, RokBot `13.2s`, `omp` `13.6s`, OpenCode `51.0s`), 풀링 KV 적중률(**`91.07%`** vs RokBot `85.32%`) 및 균일 `Ref. USD` 비용(**`$0.0916`** / `$0.00286/pass` vs Claude `$0.0989` / `$0.00309/pass`, RokBot `$0.1208` / `$0.00366/pass`, OpenCode `$0.1435` / `$0.00435/pass`, Codex `$0.1778` / `$0.00556/pass`)은 `omp`가 1위를 기록했습니다.
 
 ---
 

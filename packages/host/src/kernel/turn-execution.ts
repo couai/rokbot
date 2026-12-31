@@ -205,6 +205,7 @@ export async function runTurn(
   if (
     turnOpts?.role === 'automation' &&
     Boolean(turnOpts?.hiddenPrompt) &&
+    !turnOpts?.requireVisibleReply &&
     !agent.isGroup &&
     status === 'completed' &&
     turnOutcome.allToolsReadOnly === true &&

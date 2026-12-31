@@ -43,6 +43,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
   author?: { id: string; name: string; kind: 'agent' };
   regeneratedFromEntryId?: string;
   maxSteps: number;
+  defaultReplyTo?: string;
   isSilenceAllowedTurn?: boolean;
   isHiddenTurn?: boolean;
   isDuplicateHiddenReply?: (text: string) => boolean;
@@ -375,6 +376,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
           requestId,
           ...(params.regeneratedFromEntryId ? { regeneratedFromEntryId: params.regeneratedFromEntryId } : {}),
           ...(author ? { author } : {}),
+          ...(params.defaultReplyTo ? { replyTo: params.defaultReplyTo } : {}),
           message: { type: 'text', content },
           timestampMs: textTs ?? Date.now(),
         });

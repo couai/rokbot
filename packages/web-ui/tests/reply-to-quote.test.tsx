@@ -72,4 +72,72 @@ describe('Reply-to quote draft hydration & sending', () => {
       }),
     );
   });
+
+  it('keeps delivered send-message entries intact after subsequent SendToUser(NO_REPLY) / suppressedSilent turns and refreshTail', async () => {
+    const deliveredEntry = {
+      id: 'reply-5023586f-e62',
+      seq: 9004,
+      kind: 'send-message',
+      streaming: false,
+      requestId: 'req-75c6b26a-358',
+      message: { type: 'text', content: '两个修复线程仍在运行，有结果后再汇报。' },
+      timestampMs: 1_798_670_871_706,
+    } as const;
+
+    const silentToolCall = {
+      id: 'tc-f449b595-569',
+      seq: 9007,
+      kind: 'tool-call',
+      toolCallId: 'call_no_reply',
+      name: 'SendToUser',
+      input: { content: 'NO_REPLY', end_turn: true },
+      status: 'done',
+      requestId: 'req-f203358f-c91',
+      timestampMs: 1_798_670_875_902,
+    } as const;
+
+    const silentToolResult = {
+      id: 'tr-7b1c9e78-594',
+      seq: 9008,
+      kind: 'tool-result',
+      toolCallId: 'call_no_reply',
+      output: { ok: true, suppressedSilent: true, endTurn: true },
+      isError: false,
+      requestId: 'req-f203358f-c91',
+      timestampMs: 1_798_670_875_907,
+    } as const;
+
+    const silentEnded = {
+      id: 'te-turn-ed58251e-ab0',
+      seq: 9009,
+      kind: 'turn-ended',
+      turnId: 'turn-ed58251e-ab0',
+      requestId: 'req-f203358f-c91',
+      status: 'completed',
+      contextExcluded: true,
+      timestampMs: 1_798_670_875_944,
+    } as const;
+
+    vi.useFakeTimers();
+    useChatStore.getState().queueStreamingEntry('bot-quote', 'appended', deliveredEntry as never);
+    useChatStore.getState().queueStreamingEntry('bot-quote', 'appended', silentToolCall as never);
+    useChatStore.getState().queueStreamingEntry('bot-quote', 'appended', silentToolResult as never);
+    useChatStore.getState().queueStreamingEntry('bot-quote', 'appended', silentEnded as never);
+    await vi.advanceTimersByTimeAsync(100);
+    vi.useRealTimers();
+
+    const entriesNow = useChatStore.getState().entriesByAgent['bot-quote'] ?? [];
+    expect(entriesNow.some((e) => e.id === 'reply-5023586f-e62')).toBe(true);
+
+    vi.spyOn(api, 'getAgentTranscriptWindow').mockResolvedValue({
+      entries: [deliveredEntry as never, silentEnded as never],
+      nextBeforeSeq: null,
+      hasMoreBefore: false,
+      windowReachesBoundary: true,
+    });
+    await useChatStore.getState().refreshTail('bot-quote');
+
+    const afterRefresh = useChatStore.getState().entriesByAgent['bot-quote'] ?? [];
+    expect(afterRefresh.some((e) => e.id === 'reply-5023586f-e62')).toBe(true);
+  });
 });

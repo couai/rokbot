@@ -104,6 +104,10 @@ export class WorkerSession {
         ...(params.origin ? { origin: params.origin } : {}),
         ...(params.voiceCallId ? { voiceCallId: params.voiceCallId } : {}),
         ...(params.peerDelegation ? { peerDelegation: params.peerDelegation } : {}),
+        ...(params.requireParentReport ? { requireParentReport: true } : {}),
+        ...(params.targetUserEntryId ? { targetUserEntryId: params.targetUserEntryId } : {}),
+        ...(params.targetUserSeq ? { targetUserSeq: params.targetUserSeq } : {}),
+        ...(params.targetUserPrompt ? { targetUserPrompt: params.targetUserPrompt } : {}),
       },
       execute,
     );

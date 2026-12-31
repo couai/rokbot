@@ -192,7 +192,7 @@ RokBot 的控制面（`@rokbot/host`）与执行面（`box`）彻底解耦，从
 | **Oh My Pi (`omp`)** | `openai` | 4/12 *(33.3%，8 超时)* | 76.7s *(754.7s)* | 515,490 | $2.497 *($0.6242/pass)* | **0** |
 
 - 全部 5 家在 `rw-noisy-stacktrace-recovery` 上均为 `0/2`（未见堆栈解析格式触发 `TRIAGE_MISMATCH`）；在其余 5 项多语言任务上，RokBot **`10/10`** 全过，5 项均排名最快且输入最少，按 `Ref. USD` 比 Claude **节省 46.8%**。
-- **历史同费率参考说明（`auto/deepseek-v4.1-flash`，`full11`，`PARITY=MATCH`）：** 5 家均 `11/11` 通过；RokBot TTFT 全场最低（**`7,693 ms`** vs `8,227–40,938 ms`），统一参考成本 **`$0.0437`（`$0.00398/pass`）**，对比 Codex `$0.0598`（`$0.00544/pass`）、OpenCode `$0.0478`（`$0.00435/pass`）、Claude `$0.0444`（`$0.00403/pass`）与 `omp` `$0.0236`（`$0.00214/pass`）。
+- **DeepSeek 同模型横评（`auto/deepseek-v4.1-flash`，`full11`，`--runs 3`，`PARITY=MATCH`，`9583c871`，`2026-12-31`）：** RokBot 与 OpenCode 以 **`33/33`**（`100.0%`）并列通过率第一（Claude、Codex 与 `omp` 均为 `32/33`）；RokBot 保持 E2E 首动（**`1,411 ms`** vs `1,751–4,045 ms`）、对话 TTFT（**`4,741 ms`** vs `7,582–31,582 ms`）与 Step-0 冷启动缓存命中（**`88.16%`**）全场第一；Claude 取得最快通过中位耗时（**`9.6s`** vs Codex `11.7s`、RokBot `13.2s`、`omp` `13.6s`、OpenCode `51.0s`），`omp` 取得最高汇总 KV 命中（**`91.07%`** vs RokBot `85.32%`）与最低统一 `Ref. USD` 成本（**`$0.0916`** / `$0.00286/pass`，对比 Claude `$0.0989` / `$0.00309/pass`、RokBot `$0.1208` / `$0.00366/pass`、OpenCode `$0.1435` / `$0.00435/pass`、Codex `$0.1778` / `$0.00556/pass`）。
 
 ---
 

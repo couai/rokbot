@@ -28,21 +28,28 @@ export function createToolEventHooks(deps: {
 > {
   return {
     isDuplicateHiddenReply: deps.isDuplicateHiddenReply,
-    sendToUserFn: ({ agentId, userId, content, requestId, author, replyTo, isHiddenTurn }) => {
+    sendToUserFn: ({ agentId, userId, content, requestId, author, replyTo, defaultReplyTo, isHiddenTurn, requireVisibleReply }) => {
       const rawCleaned = stripThinkTagBlocks(content);
       if (!hasVisibleText(rawCleaned)) {
-        if (containsOnlyInvisibleNonWhitespace(rawCleaned)) {
+        if (containsOnlyInvisibleNonWhitespace(rawCleaned) && !requireVisibleReply) {
           return { ok: true, suppressedSilent: true, endTurn: true };
         }
         return { ok: false, error: 'content is empty after removing thinking blocks' };
       }
       if (isSilentSentinelText(rawCleaned)) {
+        if (requireVisibleReply) {
+          return {
+            ok: false,
+            error: 'The user is waiting for your answer — deliver a clear first-person reply instead of NO_REPLY.',
+          };
+        }
         return { ok: true, suppressedSilent: true, endTurn: true };
       }
       const cleaned = stripLeadingBlankOrInvisible(rawCleaned).trim();
-      if (isHiddenTurn && deps.isDuplicateHiddenReply?.(agentId, cleaned)) {
+      if (isHiddenTurn && !requireVisibleReply && deps.isDuplicateHiddenReply?.(agentId, cleaned)) {
         return { ok: true, suppressedSilent: true, endTurn: true };
       }
+      const resolvedReplyTo = replyTo || defaultReplyTo;
       const ag = deps.db.getAgentRecord(agentId);
       const ownerId = ag?.ownerUserId ?? userId;
       const entry = deps.db.appendTranscriptEntry(agentId, {
@@ -51,7 +58,7 @@ export function createToolEventHooks(deps: {
         streaming: false,
         ...(requestId ? { requestId } : {}),
         ...(author ? { author } : {}),
-        ...(replyTo ? { replyTo } : {}),
+        ...(resolvedReplyTo ? { replyTo: resolvedReplyTo } : {}),
         message: { type: 'text', content: cleaned },
         timestampMs: Date.now(),
       });

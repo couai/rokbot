@@ -43,7 +43,9 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
     if (admittedWhileActive && generation.steeringDiscarded) return finishAdmitted();
     void deps.executeTurn(input.agentId, input.userId, promptText, regeneratedFromEntryId, {
       pendingWorkKey,
+      priority: input.role === 'automation' ? 'background' : 'user',
       ...(lastAdmittedSeq > 0 ? { targetUserSeq: lastAdmittedSeq } : {}),
+      ...(createdUserEntry?.id ? { targetUserEntryId: createdUserEntry.id } : {}),
       ...(input.role ? { role: input.role } : {}),
       ...(input.automationRun ? { automationRun: input.automationRun } : {}),
     });

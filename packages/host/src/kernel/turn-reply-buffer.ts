@@ -31,6 +31,7 @@ export interface ReplyOptions extends ToolInteraction {
   isSilenceAllowedTurn: boolean;
   delivery: TurnDelivery;
   verifyingReply: boolean;
+  defaultReplyTo?: () => string | undefined;
   hasRecentVisibleReply?: () => boolean;
   isDuplicateHiddenReply?: (text: string) => boolean;
 }
@@ -65,7 +66,7 @@ export function createReplyBuffer(
     flushTimer = undefined;
   }
 
-  function entry(id: string, operation: 'append' | 'update', streaming: boolean, timestampMs: number) {
+  function entry(id: string, operation: 'append' | 'update', streaming: boolean, timestampMs: number, replyTo?: string) {
     return {
       kind: 'send-message' as const,
       id,
@@ -74,6 +75,7 @@ export function createReplyBuffer(
       requestId,
       ...(regeneratedFromEntryId ? { regeneratedFromEntryId } : {}),
       ...(author ? { author } : {}),
+      ...(replyTo ? { replyTo } : {}),
       message: { type: 'text' as const, content: draft.text },
       timestampMs,
     };
@@ -132,14 +134,20 @@ export function createReplyBuffer(
     noteToken();
     draft.timestampMs ??= Date.now();
     if (!live) {
+      delivery.recordStreamingVisible();
       if (!markedComposing && !quietOnboarding) setComposing(true);
       return;
     }
     draft.text = stripLeadingBlankOrInvisible(draft.text);
     draft.entryId = `reply-${uuid().slice(0, 12)}`;
-    const created = db.appendTranscriptEntry(agentId, entry(draft.entryId, 'append', true, draft.timestampMs));
+    const replyTo = options.defaultReplyTo?.();
+    const created = db.appendTranscriptEntry(
+      agentId,
+      entry(draft.entryId, 'append', true, draft.timestampMs, replyTo && replyTo !== draft.entryId ? replyTo : undefined),
+    );
     draft.seq = created.seq ?? null;
     lastSseAtMs = lastDbAtMs = Date.now();
+    delivery.recordStreamingVisible();
     db.updateAgentFields(agentId, { isComposingMessage: true });
     bus.publish('transcript', { type: 'appended', agentId, entry: created }, audience);
   }
@@ -147,6 +155,10 @@ export function createReplyBuffer(
   function remove() {
     cancelTimer();
     const removedId = draft.entryId;
+    if (removedId && draft.finalizedText !== undefined && !removedId.startsWith('kickoff-')) {
+      // Never delete a user-visible message that was already finalized & delivered.
+      return;
+    }
     draft.text = '';
     draft.finalizedText = undefined;
     if (!removedId) return;
@@ -168,7 +180,11 @@ export function createReplyBuffer(
       if (isInitialVisible && hasVisibleText(draft.text)) delivery.recordVisibleReply();
     } else {
       draft.entryId = `reply-${uuid().slice(0, 12)}`;
-      const done = db.appendTranscriptEntry(agentId, entry(draft.entryId, 'append', false, draft.timestampMs ?? Date.now()));
+      const replyTo = options.defaultReplyTo?.();
+      const done = db.appendTranscriptEntry(
+        agentId,
+        entry(draft.entryId, 'append', false, draft.timestampMs ?? Date.now(), replyTo && replyTo !== draft.entryId ? replyTo : undefined),
+      );
       bus.publish('transcript', { type: 'appended', agentId, entry: done }, audience);
       delivery.recordVisibleReply();
     }

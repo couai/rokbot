@@ -79,6 +79,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
   let unbackedPromiseNudged = false;
   let phantomDispatchRetries = 0;
   let inlineCompactionRetries = 0;
+  let lastStopWasIntentionalSilence = false;
   let lastCompactionSnapshot: {
     previousBoundary: number;
     entries: TolerantTranscriptEntry[];
@@ -250,9 +251,14 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     offeredToolNames: ReadonlySet<string>,
     opts?: { hasDeferredTools?: boolean; toolResults?: ReadonlyMap<string, Record<string, unknown>> },
   ): 'retry' | 'stop' | 'tools' {
+    lastStopWasIntentionalSilence = false;
     const { reply, toolCalls, loopDetected: stepLoopDetected, stopReason: stepStopReason } = stream;
     const raw = reply.draft.text;
-    const stepCallsSendToUser = toolCalls.some((tc) => tc.name === 'SendToUser');
+    const stepCallsNonSilentSendToUser = toolCalls.some((tc) => {
+      if (tc.name !== 'SendToUser') return false;
+      const body = String(tc.arguments?.content ?? tc.arguments?.message ?? '');
+      return hasVisibleText(body) && !isSilentSentinelText(body, { silenceAllowed });
+    });
     const postExplicitDeliveryWithoutNewWork =
       delivery.explicitDeliveries > 0 &&
       !delivery.workAfterDelivery &&
@@ -277,12 +283,12 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     const duplicateHiddenReply =
       hiddenTurn &&
       hasVisibleText(raw) &&
-      !stepCallsSendToUser &&
+      !stepCallsNonSilentSendToUser &&
       Boolean(isDuplicateHiddenReply?.(raw));
     const suppressTrailingText =
       verificationEcho ||
       !hasVisibleText(raw) ||
-      stepCallsSendToUser ||
+      stepCallsNonSilentSendToUser ||
       postExplicitDeliveryWithoutNewWork ||
       alreadyDelivered ||
       duplicateHiddenReply ||
@@ -346,7 +352,8 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     const canRetryAfterEmpty =
       !delivery.visible ||
       (delivery.workAfterDelivery && !delivery.hasVoiceReply);
-    const intentionalSilentReply = isExplicitSilentReply(raw, silentSentinelOpts);
+    const intentionalSilentReply =
+      !turnOpts?.requireVisibleReply && isExplicitSilentReply(raw, silentSentinelOpts);
     if (
       !silenceAllowed &&
       !verificationEcho &&
@@ -438,6 +445,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       return 'retry';
     }
     if (textEntryId && hasVisibleText(textAccum)) delivery.reportDelivered(turnState.stepIndex);
+    lastStopWasIntentionalSilence = !turnOpts?.requireVisibleReply && intentionalSilentReply;
     return 'stop';
   }
 
@@ -447,6 +455,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     beginStep() {
       if (!skipPerStepCounterReset) turnState.resetPerStepCounters();
       skipPerStepCounterReset = false;
+      lastStopWasIntentionalSilence = false;
     },
     onSteer(isGroupTurn = false) {
       verificationReply = undefined;
@@ -457,6 +466,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       turnState.unofferedToolRetriesThisTurn = 0;
       hiddenTurn = false;
       silenceAllowed = isGroupTurn;
+      lastStopWasIntentionalSilence = false;
       clearMidStreamContinuation();
       pendingDraft = undefined;
     },
@@ -467,5 +477,6 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     },
     get verifyingReply() { return verificationReply !== undefined; },
     get turnLocalCompacted() { return turnLocalCompacted; },
+    get stoppedByIntentionalSilence() { return lastStopWasIntentionalSilence; },
   };
 }

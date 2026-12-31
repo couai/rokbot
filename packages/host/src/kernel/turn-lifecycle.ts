@@ -95,10 +95,20 @@ function untilAborted<T>(signal: AbortSignal, operation: Promise<T>): Promise<T>
   });
 }
 
-/** One FIFO per conversation. An interrupt cancels a snapshot of existing work,
- * including queued admissions. Transfers and subsequent submissions get fresh IDs. */
+export type TurnPriority = 'user' | 'background';
+
+interface QueuedTurn {
+  turn: TurnGeneration;
+  priority: TurnPriority;
+  start: () => void;
+}
+
+/** One FIFO-per-priority queue per conversation. User turns preempt queued background turns
+ * while preserving strict FIFO within each priority lane. */
 export class TurnLifecycle {
+  private readonly queues = new Map<string, QueuedTurn[]>();
   private readonly tails = new Map<string, Promise<void>>();
+  private readonly resolveTails = new Map<string, () => void>();
   private readonly waiting = new Map<string, Set<TurnGeneration>>();
   private readonly active = new Map<string, TurnGeneration>();
 
@@ -114,13 +124,67 @@ export class TurnLifecycle {
   queued(id: string) { return this.waiting.get(id)?.size ?? 0; }
   busy(id: string) { return this.tails.has(id); }
 
-  enqueue(id: string, run: (turn: TurnGeneration) => Promise<void>, onQueuedCancel: () => void, queueKey?: string): Promise<void> {
+  enqueue(
+    id: string,
+    run: (turn: TurnGeneration) => Promise<void>,
+    onQueuedCancel: () => void,
+    queueKey?: string,
+    opts?: { priority?: TurnPriority },
+  ): Promise<void> {
     const turn = new TurnGeneration(onQueuedCancel, queueKey);
     const waiting = this.waiting.get(id) ?? new Set<TurnGeneration>();
     waiting.add(turn);
     this.waiting.set(id, waiting);
-    const previous = this.tails.get(id) ?? Promise.resolve();
-    const work = previous.then(async () => {
+
+    const priority: TurnPriority = opts?.priority ?? 'user';
+    const queue = this.queues.get(id) ?? [];
+    this.queues.set(id, queue);
+
+    let resolveSlot!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      resolveSlot = resolve;
+    });
+
+    const entry: QueuedTurn = {
+      turn,
+      priority,
+      start: () => {
+        resolveSlot();
+      },
+    };
+
+    const pickNextQueued = (): QueuedTurn | undefined => {
+      const q = this.queues.get(id);
+      if (!q || q.length === 0) return undefined;
+      const userIdx = q.findIndex((item) => item.priority === 'user' && item.turn.state === 'QUEUED');
+      if (userIdx >= 0) return q.splice(userIdx, 1)[0];
+      while (q.length > 0) {
+        const nextItem = q.shift()!;
+        if (nextItem.turn.state === 'QUEUED') return nextItem;
+      }
+      return undefined;
+    };
+
+    const isFreshChain = !this.tails.has(id);
+    let resolveIdle!: () => void;
+    const idlePromise: Promise<void> = isFreshChain
+      ? new Promise<void>((resolve) => {
+          resolveIdle = resolve;
+        })
+      : this.tails.get(id)!;
+
+    if (isFreshChain) {
+      this.tails.set(id, idlePromise);
+      this.resolveTails.set(id, resolveIdle);
+      void Promise.resolve().then(() => {
+        if (this.tails.get(id) !== idlePromise) return;
+        entry.start();
+      });
+    } else {
+      queue.push(entry);
+    }
+
+    const work = ready.then(async () => {
       waiting.delete(turn);
       if (!waiting.size && this.waiting.get(id) === waiting) this.waiting.delete(id);
       if (!turn.start()) return;
@@ -132,17 +196,27 @@ export class TurnLifecycle {
         if (this.active.get(id) === turn) this.active.delete(id);
       }
     });
-    // Only the queue tail recovers from a failure. Awaiting callers (e.g. an
-    // approval RPC) still receive the actual outcome of their own work.
-    const next = work.catch((err) => {
-      console.error(`[rokbot-host] queued turn failed for agent ${id}:`, err instanceof Error ? err.message : err);
-    }).finally(() => {
-      if (this.tails.get(id) === next) {
-        this.tails.delete(id);
-        this.onIdle?.();
-      }
-    });
-    this.tails.set(id, next);
+
+    // Only the queue settles failures; awaiting callers still receive their own error/result.
+    void work
+      .catch((err) => {
+        console.error(`[rokbot-host] queued turn failed for agent ${id}:`, err instanceof Error ? err.message : err);
+      })
+      .finally(() => {
+        if (this.tails.get(id) !== idlePromise) return;
+        const nextEntry = pickNextQueued();
+        if (nextEntry) {
+          nextEntry.start();
+        } else {
+          this.queues.delete(id);
+          this.tails.delete(id);
+          const done = this.resolveTails.get(id);
+          this.resolveTails.delete(id);
+          done?.();
+          this.onIdle?.();
+        }
+      });
+
     return work;
   }
 
@@ -154,6 +228,11 @@ export class TurnLifecycle {
       if (turn.queueKey !== queueKey) continue;
       waiting.delete(turn);
       if (!waiting.size) this.waiting.delete(id);
+      const q = this.queues.get(id);
+      if (q) {
+        const idx = q.findIndex((item) => item.turn === turn);
+        if (idx >= 0) q.splice(idx, 1);
+      }
       turn.cancel();
       return;
     }
@@ -162,8 +241,18 @@ export class TurnLifecycle {
   interrupt(id: string, discardSteers = false): void {
     const queued = this.waiting.get(id);
     this.waiting.delete(id);
+    const q = this.queues.get(id);
+    this.queues.delete(id);
     for (const turn of queued ?? []) turn.cancel();
+    for (const item of q ?? []) item.start();
     this.active.get(id)?.cancel(discardSteers);
+    // If nothing is actively running to advance the chain, release the idle waiter now.
+    if (!this.active.has(id)) {
+      this.tails.delete(id);
+      const resolveIdle = this.resolveTails.get(id);
+      this.resolveTails.delete(id);
+      resolveIdle?.();
+    }
   }
 
   shutdown(): Promise<unknown> {

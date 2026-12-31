@@ -237,7 +237,7 @@ describe('workspace tool results on the model wire', () => {
     expect(spillStore.read('bot', newer.spillId)).toMatchObject({ ok: true, content: '1: later output' });
   });
 
-  it('rebuilds byte-identical search previews from the full transcript on the next turn', async () => {
+  it('replaces search previews with a spill pointer on the next turn and never writes during replay', async () => {
     const dir = temporaryDirectory();
     const server = createHostServer({
       dataDir: dir, port: 0, forceDemoLlm: true, boxMode: 'host', hostBoxWorkspaceDir: path.join(dir, 'workspace'),
@@ -258,8 +258,14 @@ describe('workspace tool results on the model wire', () => {
       buildChatHistory(agent: string, bot: typeof speaker, opts: { userId: string }): ChatMessage[];
     };
     const save = vi.spyOn(server.kernel.toolSpills, 'save');
-    const messages = kernel.buildChatHistory('main', speaker, { userId: id });
-    expect(messages.find(m => m.role === 'tool')?.content).toBe(live);
+    const toolMessage = kernel.buildChatHistory('main', speaker, { userId: id }).find(m => m.role === 'tool');
+    const content = String(toolMessage?.content);
+    // RD-119: history replays a pointer to the spill the live turn created, not the preview.
+    expect(content).toMatch(/^\[tool box_glob: 301 lines, [\d.]+ KB, spillId=(sp-[a-f0-9]+)\] /);
+    expect(content).toContain('ReadSpilledOutput');
+    expect(content).not.toContain('/project/');
+    expect(content).toContain(JSON.parse(live).spillId);
+    expect(toolMessage?.isError).toBeUndefined();
     expect(save).not.toHaveBeenCalled();
     expect(server.db.getTranscriptEntry('main', 'tr')).toMatchObject({ output });
   });

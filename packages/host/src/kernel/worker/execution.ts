@@ -4,7 +4,7 @@ import {
   type ExecutedToolOutcome, type SubagentExecutionContext, type ToolBatchStepResult,
 } from '../engine/index.js';
 import type { ChatMessage, ToolCall } from '../providers/types.js';
-import { capToolResultContent, journaledToolResult } from '../tool-results.js';
+import { capToolResultContentAsync, journaledToolResult } from '../tool-results.js';
 import type { ToolExecutionResult } from '../tools.js';
 import type { VisionFrame } from '../turn-attachments.js';
 import { authorizeWorkerTool, speculativeArgs } from './authorization.js';
@@ -169,10 +169,13 @@ export function createWorkerToolStep(
       role: 'tool',
       toolCallId: tc.id,
       name: tc.name,
-      content: capToolResultContent(execRes.output, {
+      content: await capToolResultContentAsync(execRes.output, {
         spillStore: deps.toolSpills,
         agentId: scopeAgentId,
         toolName: tc.name,
+        isError: Boolean(execRes.isError),
+        signal: ctx.signal,
+        compress: deps.compressToolResult,
       }),
       isError: execRes.isError,
     });

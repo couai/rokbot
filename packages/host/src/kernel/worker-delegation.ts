@@ -342,6 +342,10 @@ export class WorkerDelegation {
     conversationAgentId: string;
     userId: string;
     prompt: string;
+    requireParentReport?: boolean;
+    targetUserEntryId?: string;
+    targetUserSeq?: number;
+    targetUserPrompt?: string;
     handoff: {
       messages: ChatMessage[];
       sentState: SentPrefixState | null;
@@ -361,6 +365,10 @@ export class WorkerDelegation {
       subagentType: 'generalPurpose',
       background: true,
       bubbleApprovals: true,
+      ...(params.requireParentReport ? { requireParentReport: true } : {}),
+      ...(params.targetUserEntryId ? { targetUserEntryId: params.targetUserEntryId } : {}),
+      ...(params.targetUserSeq ? { targetUserSeq: params.targetUserSeq } : {}),
+      ...(params.targetUserPrompt ? { targetUserPrompt: params.targetUserPrompt } : {}),
       handoff: params.handoff,
     });
     if (record.status === 'error') {

@@ -309,10 +309,13 @@ export class TurnDelivery {
   private readonly voiceTranscripts: string[] = [];
   private jobReports?: BackgroundJobReports;
   private endAfterBatch = false;
+  private onVisibleCb?: () => void;
   toolDeliveries = 0;
   explicitDeliveries = 0;
   workAfterDelivery = false;
   visible = false;
+  streamingVisible = false;
+  inFlightKickoffSent = false;
 
   constructor(
     private readonly turns: TurnLifecycle,
@@ -324,7 +327,10 @@ export class TurnDelivery {
   get startedAtMs(): number { return this.turnStartMs; }
   get hasVoiceReply(): boolean { return this.voiceTranscripts.length > 0; }
   get shouldEndTurn(): boolean { return this.endAfterBatch && !this.workAfterDelivery; }
+  get hasAnyVisibleOrKickoff(): boolean { return this.visible || this.streamingVisible || this.inFlightKickoffSent; }
+  get hasSubstantiveReply(): boolean { return this.visible || this.toolDeliveries > 0 || this.explicitDeliveries > 0; }
 
+  setOnVisible(cb: () => void): void { this.onVisibleCb = cb; }
   resetJobReports(): void { this.jobReports = undefined; }
   reportDelivered(step: number): void { this.jobReports?.delivered(step); }
 
@@ -335,6 +341,8 @@ export class TurnDelivery {
     this.explicitDeliveries = 0;
     this.workAfterDelivery = false;
     this.visible = false;
+    this.streamingVisible = false;
+    this.inFlightKickoffSent = false;
     this.sentTexts.length = 0;
     this.voiceTranscripts.length = 0;
     this.invisibleAckNudges = 0;
@@ -344,10 +352,20 @@ export class TurnDelivery {
     this.lastVisibleAtMs = this.turnStartMs;
   }
 
+  recordStreamingVisible(): void {
+    this.streamingVisible = true;
+    this.onVisibleCb?.();
+  }
+
+  recordInFlightKickoff(): void {
+    this.inFlightKickoffSent = true;
+  }
+
   recordVisibleReply(): void {
     this.visible = true;
     this.lastVisibleAtMs = Date.now();
     this.stepsSinceVisible = 0;
+    this.onVisibleCb?.();
   }
 
   recordToolResult(tc: ToolCall, execRes: ToolExecutionResult): void {

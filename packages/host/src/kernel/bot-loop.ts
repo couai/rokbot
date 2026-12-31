@@ -108,8 +108,10 @@ export async function runBotLoop(
     }));
   }
   const isHiddenTurn = Boolean(turnOpts?.hiddenPrompt);
+  const requireVisibleReply = Boolean(turnOpts?.requireVisibleReply);
   const isSilenceAllowedTurn =
-    isHiddenTurn || isGroup || Boolean(turnOpts?.isOnboarding) || turnOpts?.role === 'automation';
+    !requireVisibleReply &&
+    (isHiddenTurn || isGroup || Boolean(turnOpts?.isOnboarding) || turnOpts?.role === 'automation');
   if (!isGroup && !isHiddenTurn && !turnOpts?.isOnboarding && turnOpts?.role !== 'automation') {
     const liveWorkers = deps.db.getLiveWorkersForAgent?.(convId) ?? [];
     const liveJobs = (deps.db.getLiveBackgroundJobsForAgent?.(convId) ?? []).filter((j) => j.status === 'running');
@@ -171,6 +173,14 @@ export async function runBotLoop(
       lastUserPromptText = msg.content;
       break;
     }
+  }
+  if (requireVisibleReply && turnOpts?.targetUserEntryId) {
+    const targetRef = turnOpts.targetUserEntryId.trim();
+    const replyReminder = contextReminder({
+      role: 'user',
+      content: `<system_reminder>This turn MUST deliver a clear visible answer to the user's earlier message (entryId: ${targetRef}). If newer messages arrived in between, use SendToUser(replyTo: "${targetRef}") or quote the message with \`> excerpt\` so it is clear which message you are replying to. NEVER output NO_REPLY or end silently.</system_reminder>`,
+    });
+    messages.push(replyReminder);
   }
   const routeSnapshot = deps.router.snapshotRoute(speaker.id, scenario);
 

@@ -49,8 +49,11 @@ export function resolveWebDistDir(ctx: HttpContext): string {
   return ctx.services.updates.getActiveWebDistDir() ?? ctx.webDistDir;
 }
 
+const ADMIN_HTML_ETAG = `"admin-${createHash('sha256').update(ADMIN_HTML).digest('hex').slice(0, 16)}"`;
+const ADMIN_HTML_CACHE_HEADERS = { 'Cache-Control': 'no-cache', ETag: ADMIN_HTML_ETAG };
+
 export function handleAdminUi(ctx: RequestContext): boolean {
-  const { res, url, method } = ctx;
+  const { req, res, url, method } = ctx;
   const { pathname } = url;
   if (
     (pathname === '/favicon.svg' ||
@@ -75,7 +78,12 @@ export function handleAdminUi(ctx: RequestContext): boolean {
   }
 
   if (pathname === '/admin/' && (method === 'GET' || method === 'HEAD')) {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    if (matchesIfNoneMatch(req.headers['if-none-match'], ADMIN_HTML_ETAG)) {
+      res.writeHead(304, ADMIN_HTML_CACHE_HEADERS);
+      res.end();
+      return true;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...ADMIN_HTML_CACHE_HEADERS });
     res.end(method === 'HEAD' ? undefined : ADMIN_HTML);
     return true;
   }

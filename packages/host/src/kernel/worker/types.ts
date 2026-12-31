@@ -14,7 +14,7 @@ import type { PromptAssembler, PromptRole } from '../prompt-assembler.js';
 import type { ChatMessage, ToolSpec } from '../providers/types.js';
 import type { ModelRouter, TurnRouteSnapshot } from '../router.js';
 import type { SummaryStreams } from '../summary-streams.js';
-import type { ToolResultPublisher } from '../tool-results.js';
+import type { ToolResultCompressor, ToolResultPublisher } from '../tool-results.js';
 import type { ToolRunner } from '../tools.js';
 import type { TurnAttachments } from '../turn-attachments.js';
 import type { PendingWorkLedger } from '../turn-continuity.js';
@@ -35,6 +35,8 @@ export interface WorkerLoopDeps {
   summarizer: SummarizationOrchestrator;
   contextCacheTracker: ContextCacheTracker;
   toolSpills: ToolSpillStore;
+  /** Optional model-backed compression for tool output above the semantic threshold (demo-gated by the kernel). */
+  compressToolResult?: ToolResultCompressor;
   workingState: WorkingStateProjector;
   autoReviewCache: Map<string, AutoReviewCacheEntry>;
   isDemoLlmMode: () => boolean;
@@ -75,6 +77,11 @@ export interface WorkerParams {
   /** Optional explicit routing scenario override (e.g. 'review' for independent model reviews). */
   scenario?: ScenarioKey;
   initialImages?: Array<{ mimeType: string; base64: string }>;
+  /** Seamless hand-off originated from an unanswered user turn: wakeup MUST deliver a visible reply. */
+  requireParentReport?: boolean;
+  targetUserEntryId?: string;
+  targetUserSeq?: number;
+  targetUserPrompt?: string;
   /** Seamless main-turn hand-off state (preserves messages, tools, route, and warm KV cache prefix). */
   handoff?: {
     messages: ChatMessage[];

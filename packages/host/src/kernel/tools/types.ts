@@ -136,8 +136,10 @@ export type SendToUserFn = (params: {
   requestId?: string;
   author?: { id: string; name: string; kind: 'agent' };
   replyTo?: string;
+  defaultReplyTo?: string;
   isHiddenTurn?: boolean;
-}) => { ok: boolean; entryId?: string; suppressedSilent?: boolean; endTurn?: boolean };
+  requireVisibleReply?: boolean;
+}) => { ok: boolean; entryId?: string; suppressedSilent?: boolean; endTurn?: boolean; error?: string };
 
 export type RunSubagentFn = (params: {
   parentAgentId: string;
@@ -442,6 +444,8 @@ export interface ToolExecOpts {
   requestId?: string;
   author?: { id: string; name: string; kind: 'agent' };
   isHiddenTurn?: boolean;
+  requireVisibleReply?: boolean;
+  defaultReplyTo?: string;
   hostApproved?: boolean;
   /** Worker runs inside an isolated git worktree where main-workspace synced attachments are absent. */
   isolatedWorktree?: boolean;

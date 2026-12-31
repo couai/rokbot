@@ -22,6 +22,10 @@ interface WorkerReport {
   detail: string;
   stepsCompleted: number;
   changedFiles?: string[];
+  requireParentReport?: boolean;
+  targetUserEntryId?: string;
+  targetUserSeq?: number;
+  targetUserPrompt?: string;
 }
 
 interface WorkerCompletionDeps {
@@ -38,6 +42,7 @@ interface WorkerCompletionDeps {
   syncActiveProgress: (agentId: string, opts: { publish: boolean }) => void;
   runHiddenTurn: (agentId: string, userId: string, prompt: string, opts: {
     role: 'parent'; contextNotice: boolean; groupSpeakerIds?: string[];
+    requireVisibleReply?: boolean; targetUserEntryId?: string; targetUserSeq?: number;
   }) => Promise<void>;
 }
 
@@ -216,7 +221,7 @@ export class WorkerCompletion {
       const detail = record.peerDelegation
         ? `[Internal result from ${record.peerDelegation.targetAgentName}] ${compactReport.detail}`
         : compactReport.detail;
-      const item = {
+      const item: WorkerReport = {
         subagentId: record.id,
         subagentType: record.subagentType,
         prompt: record.prompt.slice(0, 120),
@@ -226,6 +231,10 @@ export class WorkerCompletion {
         ...(changedFiles && changedFiles.length > 0
           ? { changedFiles: changedFiles.slice(0, 12) }
           : {}),
+        ...(record.requireParentReport ? { requireParentReport: true } : {}),
+        ...(record.targetUserEntryId ? { targetUserEntryId: record.targetUserEntryId } : {}),
+        ...(record.targetUserSeq ? { targetUserSeq: record.targetUserSeq } : {}),
+        ...(record.targetUserPrompt ? { targetUserPrompt: record.targetUserPrompt } : {}),
       };
       const convId = record.conversationAgentId;
       const groupSpeakerIds = conv.isGroup
@@ -245,8 +254,12 @@ export class WorkerCompletion {
       const coalesceMs = Math.max(0, Number(process.env.ROKBOT_WORKER_WAKEUP_COALESCE_MS ?? 600));
       if (record.peerDelegation || (!existingBuf && (!otherRunning || coalesceMs === 0))) {
         const wakePrompt = this.formatCoalescedWorkerWakePrompt([item]);
+        const targetItem = item.requireParentReport ? item : undefined;
         void this.deps.runHiddenTurn(convId, ownerId, wakePrompt, {
           role: 'parent', contextNotice: true,
+          ...(targetItem ? { requireVisibleReply: true } : {}),
+          ...(targetItem?.targetUserEntryId ? { targetUserEntryId: targetItem.targetUserEntryId } : {}),
+          ...(targetItem?.targetUserSeq ? { targetUserSeq: targetItem.targetUserSeq } : {}),
           ...(groupSpeakerIds ? { groupSpeakerIds } : {}),
         });
       } else if (existingBuf) {
@@ -273,6 +286,18 @@ export class WorkerCompletion {
   }
 
   private formatCoalescedWorkerWakePrompt(items: WorkerReport[]): string {
+    const requiredItem = items.find((item) => item.requireParentReport);
+    const silenceRuleLine = requiredItem
+      ? [
+          `The user is STILL waiting for a direct answer${requiredItem.targetUserPrompt ? ` to "${requiredItem.targetUserPrompt.slice(0, 120)}"` : ''} (no final reply was delivered before hand-off). You MUST deliver a clear, helpful first-person reply now — NEVER stay silent or output NO_REPLY.`,
+          ...(requiredItem.targetUserEntryId
+            ? [
+                `If newer conversation messages arrived after entry "${requiredItem.targetUserEntryId}", quote that original message via SendToUser(replyTo: "${requiredItem.targetUserEntryId}") or a brief \`> quote\` so it is clear which message you are answering.`,
+              ]
+            : []),
+        ].join('\n')
+      : 'If nothing new needs to be reported, stay completely silent (output empty text or exact NO_REPLY).';
+
     if (items.length === 1) {
       const item = items[0]!;
       const metaParts = [`${item.subagentType}`, `id: ${item.subagentId}`, `steps: ${item.stepsCompleted}`];
@@ -287,7 +312,7 @@ export class WorkerCompletion {
         '',
         'Pick the work back up: review the result and either continue working or report the outcome clearly to the user.',
         'Report the outcome to the user naturally in first person ("我" / "I"). NEVER mention "子任务", "后台任务", "子线程", "worker", "subagent", or "我让人/让别人".',
-        'If nothing new needs to be reported, stay completely silent (output empty text or exact NO_REPLY).',
+        silenceRuleLine,
       ].join('\n');
     }
     const sections = items.map((item, idx) => {
@@ -305,7 +330,7 @@ export class WorkerCompletion {
       '',
       'Pick the work back up: review the results and either continue working or report the combined outcome clearly to the user.',
       'Report the outcome to the user naturally in first person ("我" / "I"). NEVER mention "子任务", "后台任务", "子线程", "worker", "subagent", or "我让人/让别人".',
-      'If nothing new needs to be reported, stay completely silent (output empty text or exact NO_REPLY).',
+      silenceRuleLine,
     ].join('\n');
   }
 
@@ -316,8 +341,12 @@ export class WorkerCompletion {
     this.pendingWorkerWakeups.delete(wakeKey);
     if (this.deps.pendingWorkLedger.shuttingDown || !this.deps.db.db.open || pending.items.length === 0) return;
     const wakePrompt = this.formatCoalescedWorkerWakePrompt(pending.items);
+    const targetItem = pending.items.find((item) => item.requireParentReport);
     void this.deps.runHiddenTurn(pending.convId, pending.ownerId, wakePrompt, {
       role: 'parent', contextNotice: true,
+      ...(targetItem ? { requireVisibleReply: true } : {}),
+      ...(targetItem?.targetUserEntryId ? { targetUserEntryId: targetItem.targetUserEntryId } : {}),
+      ...(targetItem?.targetUserSeq ? { targetUserSeq: targetItem.targetUserSeq } : {}),
       ...(pending.groupSpeakerIds ? { groupSpeakerIds: pending.groupSpeakerIds } : {}),
     });
   }

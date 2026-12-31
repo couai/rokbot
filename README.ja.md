@@ -188,7 +188,7 @@
 | **Oh My Pi (`omp`)** | `openai` | 4/12 *(33.3%, 8 TO)* | 76.7s *(754.7s)* | 515,490 | $2.497 *($0.6242/pass)* | **0** |
 
 - 全 5 者が `rw-noisy-stacktrace-recovery` で `0/2`（未知スタックトレース解析形式による `TRIAGE_MISMATCH`）でした。残り 5 つの多言語タスクでは RokBot が **`10/10`** 合格、全 5 タスクで最速・最小入力、Claude より **46.8% 安価**（`Ref. USD`）でした。
-- **過去の参照コスト記録（`auto/deepseek-v4.1-flash`、`full11`、`PARITY=MATCH`）:** 全 5 者が `11/11` 合格。RokBot は最速 TTFT（**`7,693 ms`** vs `8,227–40,938 ms`）・参照コスト **`$0.0437`（`$0.00398/pass`）** を記録（Codex `$0.0598` / `$0.00544/pass`、OpenCode `$0.0478` / `$0.00435/pass`、Claude `$0.0444` / `$0.00403/pass`、`omp` `$0.0236` / `$0.00214/pass`）。
+- **DeepSeek 同一モデル比較（`auto/deepseek-v4.1-flash`、`full11`、`--runs 3`、`PARITY=MATCH`、`9583c871`、`2026-12-31`）:** RokBot と OpenCode が **`33/33`**（`100.0%`）で通過率トップ（Claude・Codex・`omp` は `32/33`）。RokBot は E2E First（**`1,411 ms`** vs `1,751–4,045 ms`）、チャット TTFT（**`4,741 ms`** vs `7,582–31,582 ms`）、Step-0 コールド KV ヒット（**`88.16%`**）でも最上位を記録。通過中央値時間は Claude（**`9.6s`** vs Codex `11.7s`、RokBot `13.2s`、`omp` `13.6s`、OpenCode `51.0s`）、集計 KV ヒット（**`91.07%`** vs RokBot `85.32%`）および統一 `Ref. USD` コスト（**`$0.0916`** / `$0.00286/pass` vs Claude `$0.0989` / `$0.00309/pass`、RokBot `$0.1208` / `$0.00366/pass`、OpenCode `$0.1435` / `$0.00435/pass`、Codex `$0.1778` / `$0.00556/pass`）は `omp` が首位でした。
 
 ---
 

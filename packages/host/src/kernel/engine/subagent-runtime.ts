@@ -44,6 +44,10 @@ export interface SubagentRecord {
   origin?: 'chat' | 'voice';
   voiceCallId?: string;
   peerDelegation?: PeerDelegationMeta;
+  requireParentReport?: boolean;
+  targetUserEntryId?: string;
+  targetUserSeq?: number;
+  targetUserPrompt?: string;
 }
 
 export interface SubagentOutcome {
@@ -73,6 +77,10 @@ export interface SubagentRegisterParams {
   origin?: 'chat' | 'voice';
   voiceCallId?: string;
   peerDelegation?: PeerDelegationMeta;
+  requireParentReport?: boolean;
+  targetUserEntryId?: string;
+  targetUserSeq?: number;
+  targetUserPrompt?: string;
 }
 
 export type SubagentExecutor = (ctx: SubagentExecutionContext) => Promise<{
@@ -116,6 +124,10 @@ export class SubagentRuntime {
       ...(params.origin ? { origin: params.origin } : {}),
       ...(params.voiceCallId ? { voiceCallId: params.voiceCallId } : {}),
       ...(params.peerDelegation ? { peerDelegation: params.peerDelegation } : {}),
+      ...(params.requireParentReport ? { requireParentReport: true } : {}),
+      ...(params.targetUserEntryId ? { targetUserEntryId: params.targetUserEntryId } : {}),
+      ...(params.targetUserSeq ? { targetUserSeq: params.targetUserSeq } : {}),
+      ...(params.targetUserPrompt ? { targetUserPrompt: params.targetUserPrompt } : {}),
     };
 
     this.registry.set(id, record);

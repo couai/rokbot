@@ -22,7 +22,14 @@ function isProtectedFromContextExclusion(e: TolerantTranscriptEntry): boolean {
   if (e.kind === 'send-message') {
     return !isKickoffEntry(e);
   }
-  return e.kind === 'render-card' || e.kind === 'user-attachment' || e.kind === 'voice-call';
+  return (
+    e.kind === 'render-card' ||
+    e.kind === 'user-attachment' ||
+    e.kind === 'voice-call' ||
+    e.kind === 'agent-message' ||
+    e.kind === 'approval' ||
+    e.kind === 'form'
+  );
 }
 
 /**
