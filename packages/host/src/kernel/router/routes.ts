@@ -52,7 +52,11 @@ export function snapshotRoute(
   } else if (scenario === 'review') {
     scRoute = resolveReviewRoute(db, agentId).route ?? undefined;
   } else if (scenario) {
-    const candidateSc = config.scenarioRoutes?.[scenario];
+    // Compaction is the more specific twin of summarization; when it has no
+    // dedicated route, borrow the summarization route (never the reverse).
+    const candidateSc =
+      config.scenarioRoutes?.[scenario] ??
+      (scenario === 'compaction' ? config.scenarioRoutes?.summarization : undefined);
     if (candidateSc?.profileId && validProfileIds.has(candidateSc.profileId)) {
       scRoute = candidateSc;
     }

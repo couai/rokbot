@@ -444,8 +444,8 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
     permissions: ['ui:slots', 'tools:register', 'commands:slash', 'network:proxy', 'bot:wake', 'notifications'],
     events: ['task_done', 'waiting_for_user'],
     promptInstructions: {
-      zh: '当用户询问本机 Antigravity / 反重力任务状态、在跑什么任务或项目进展时，优先调用 `plugin_agy_remote_status` / `plugin_agy_remote_conversations` / `plugin_agy_remote_projects`，不要仅靠端口猜测。需要把聊天里的图片或本机/工作区图片交给反重力看时，可在 `plugin_agy_remote_start_task` 或 `plugin_agy_remote_send_message` 中传入 `images: string[]`（支持 `/workspace/attachments/...` 或 `ListAttachments` 返回的附件路径，单图 ≤10 MiB、单次最多 8 张/总计 ≤20 MiB，支持 PNG/JPEG/WebP/GIF/SVG）。发起或跟进任务并需要完成后提醒某个 Bot 时，传入 `notifyOnDone: true` 或调用 `plugin_agy_remote_watch`。回复中尽量附上工具返回的可点击 `/plugins/agy-remote/...` 链接。',
-      en: 'When asked about live Antigravity tasks or project progress, prefer `plugin_agy_remote_status` / `plugin_agy_remote_conversations` / `plugin_agy_remote_projects` rather than guessing from ports. To send chat or local/workspace images to Antigravity, pass `images: string[]` (e.g. `/workspace/attachments/...` or attachment paths from `ListAttachments`; max 8 images, 10 MiB each, 20 MiB total; PNG/JPEG/WebP/GIF/SVG) to `plugin_agy_remote_start_task` or `plugin_agy_remote_send_message`. Pass `notifyOnDone: true` or call `plugin_agy_remote_watch` to wake a Bot when a task completes or waits. Include clickable `/plugins/agy-remote/...` links.',
+      zh: '当用户询问本机 Antigravity / 反重力任务状态、在跑什么任务或项目进展时，优先调用 `plugin_agy_remote_status` / `plugin_agy_remote_conversations` / `plugin_agy_remote_projects`，不要仅靠端口猜测。需要把聊天里的图片或本机/工作区图片交给反重力看时，可在 `plugin_agy_remote_start_task` 或 `plugin_agy_remote_send_message` 中传入 `images: string[]`（支持 `/workspace/attachments/...` 或 `ListAttachments` 返回的附件路径，单图 ≤10 MiB、单次最多 8 张/总计 ≤20 MiB，支持 PNG/JPEG/WebP/GIF/SVG）。通过 `plugin_agy_remote_start_task` 或 `plugin_agy_remote_send_message` 发起或跟进任务时，默认会在运行期间将当前 Bot 标为运行中并在完成（`task_done`）时自动唤醒提醒（如需关闭请传 `notifyOnDone: false`，或调用 `plugin_agy_remote_watch` 自定义触发规则）。回复中尽量附上工具返回的可点击 `/plugins/agy-remote/...` 链接。',
+      en: 'When asked about live Antigravity tasks or project progress, prefer `plugin_agy_remote_status` / `plugin_agy_remote_conversations` / `plugin_agy_remote_projects` rather than guessing from ports. To send chat or local/workspace images to Antigravity, pass `images: string[]` (e.g. `/workspace/attachments/...` or attachment paths from `ListAttachments`; max 8 images, 10 MiB each, 20 MiB total; PNG/JPEG/WebP/GIF/SVG) to `plugin_agy_remote_start_task` or `plugin_agy_remote_send_message`. Tasks started or followed up via `plugin_agy_remote_start_task` or `plugin_agy_remote_send_message` automatically mark the Bot as running and wake it on `task_done` by default (pass `notifyOnDone: false` to disable wake, or use `plugin_agy_remote_watch` for custom rules). Include clickable `/plugins/agy-remote/...` links.',
     },
     configSchema: [
       {
@@ -555,7 +555,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       {
         name: 'plugin_agy_remote_start_task',
         readOnlyHint: false,
-        description: 'Create and start a new Antigravity task/conversation inside a project. Supports optional images (local/attachment/workspace image file paths) and notifyOnDone=true to register a one-shot Bot reminder when it completes or waits.',
+        description: 'Create and start a new Antigravity task/conversation inside a project. Supports optional images (local/attachment/workspace image file paths). By default (notifyOnDone=true), marks the Bot as running and registers/reuses a one-shot wake trigger on task_done (pass notifyOnDone=false to disable wake).',
         parameters: {
           type: 'object',
           properties: {
@@ -581,7 +581,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       {
         name: 'plugin_agy_remote_send_message',
         readOnlyHint: false,
-        description: 'Send a follow-up prompt and/or images to an existing Antigravity conversation. Supports optional images (local/attachment/workspace image file paths) and notifyOnDone=true to wake a RokBot Bot when finished.',
+        description: 'Send a follow-up prompt and/or images to an existing Antigravity conversation. Supports optional images (local/attachment/workspace image file paths). By default (notifyOnDone=true), marks the Bot as running and registers/reuses a one-shot wake trigger on task_done (pass notifyOnDone=false to disable wake).',
         parameters: {
           type: 'object',
           required: ['conversationId'],

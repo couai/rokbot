@@ -105,7 +105,7 @@ export function queueGroupRoutine(
 }
 
 export type HiddenTurnOptions = Pick<TurnOptions,
-  'role' | 'isOnboarding' | 'proactiveTurn' | 'resumeAttempts' | 'groupSpeakerIds' | 'contextNotice' | 'backgroundJobId' | 'automationRun' | 'approvalExpiredFallback' | 'targetUserSeq' | 'targetUserEntryId' | 'requireVisibleReply'
+  'role' | 'isOnboarding' | 'proactiveTurn' | 'resumeAttempts' | 'groupSpeakerIds' | 'contextNotice' | 'backgroundJobId' | 'automationRun' | 'approvalExpiredFallback' | 'targetUserSeq' | 'targetUserEntryId' | 'requireVisibleReply' | 'sourceActivityIds'
 > & { recoveredEntries?: PendingWorkEntry[] };
 
 export type RunHiddenTurn = (
@@ -160,6 +160,7 @@ export function queueHiddenTurn(
     ...(opts.targetUserSeq ? { targetUserSeq: opts.targetUserSeq } : {}),
     ...(opts.targetUserEntryId ? { targetUserEntryId: opts.targetUserEntryId } : {}),
     ...(opts.requireVisibleReply ? { requireVisibleReply: true } : {}),
+    ...(opts.sourceActivityIds?.length ? { sourceActivityIds: opts.sourceActivityIds } : {}),
     priority: 'background',
     pendingWorkKey: queuedWorkKey,
     resumeAttempts: opts.resumeAttempts,

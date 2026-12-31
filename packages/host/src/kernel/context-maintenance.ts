@@ -1,4 +1,4 @@
-import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { AnchoredCompactionSummary, TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
@@ -8,10 +8,12 @@ import { autoCompactionThreshold, compactMessagesInPlaceForOverflow } from './co
 import type { ContextRebuildReason } from './context-planner.js';
 import {
   analyzeLegacyToolBloat,
+  buildAnchoredFallbackResult,
   buildSlimmedHistorySummary,
   estimateChatMessagesSize,
   estimateTextTokens,
   findSafeSlimSplitSeq,
+  formatCompactionSummaryForInjection,
   partitionDeferredTools,
   type LegacyToolBloatStats,
   type MemoryExtractionController,
@@ -67,7 +69,7 @@ export class ContextMaintenance {
   inspectContext(agentId: string, includeItems = false, category = 'all', opts?: { workerId?: string }) {
     const candidates = this.deps.router.resolveCandidates(agentId);
     const contextWindowTokens = candidates[0]?.contextWindowTokens ?? 128_000;
-    const summaryThresholdTokens = autoCompactionThreshold(candidates[0]);
+    const summaryThresholdTokens = autoCompactionThreshold(candidates[0], this.deps.router.getCompactionDefaults?.());
     const allEntries = this.deps.db.getTranscriptTail(agentId, undefined, 500).entries;
     const agent = this.deps.db.getAgentRecord(agentId);
 
@@ -144,7 +146,7 @@ export class ContextMaintenance {
     }
 
     if (latestCmp) {
-      const sumText = String(latestCmp.summary ?? '');
+      const sumText = formatCompactionSummaryForInjection(latestCmp);
       const cmpTok = Math.max(1, estimateTextTokens(sumText));
       systemTokens += cmpTok;
       if (includeItems && (category === 'all' || category === 'system')) {
@@ -316,7 +318,7 @@ export class ContextMaintenance {
       ? this.deps.db.listSubagentSessionsForConversation(agentId, 16)
       : [];
     const workerCandidates = this.deps.router.resolveCandidates(agentId, 'subagent');
-    const autoCompactWorker = autoCompactionThreshold(workerCandidates[0]) > 0;
+    const autoCompactWorker = autoCompactionThreshold(workerCandidates[0], this.deps.router.getCompactionDefaults?.()) > 0;
     const resolveWorkerWindow = (modelName: string | undefined): number => {
       if (modelName) {
         const matched = workerCandidates.find((c) => c.model === modelName);
@@ -626,22 +628,38 @@ export class ContextMaintenance {
       record();
 
       const archived = activeEntries.filter((e) => typeof e.seq === 'number' && e.seq <= splitSeq);
-      const det = buildSlimmedHistorySummary(archived, { priorSummary: latestCmp?.summary });
-      let summary = det.summary;
+      const priorSummary = latestCmp?.summary?.trim() || undefined;
+      const priorAnchored = latestCmp?.anchoredSummary;
+      const det = buildSlimmedHistorySummary(archived, { priorSummary });
+      const fallbackAnchored = priorAnchored
+        ? buildAnchoredFallbackResult({
+            extractiveBody: buildSlimmedHistorySummary(archived).summary,
+            priorSummary,
+            priorAnchored,
+          })
+        : null;
+      let summary = fallbackAnchored ? fallbackAnchored.summary : det.summary;
+      let anchoredSummary: AnchoredCompactionSummary | undefined = fallbackAnchored?.anchoredSummary;
       if (!this.deps.isDemoLlmMode() && archived.length >= 8) {
         try {
           const res = await this.deps.summarizer.summarizeNow({
             agentId,
             entries: archived as unknown as SummarizableEntry[],
+            ...(priorSummary ? { priorSummary } : {}),
+            ...(priorAnchored ? { priorAnchored } : {}),
             tokensBefore: before.usedTokens,
             useLlm: true,
             warmPrefix: this.deps.history.buildWarmCompactionPrefix(agentId),
             streamSummaryFn: (p) => this.deps.summaries.streamSummaryText(p),
-            fallbackSummary: det.summary,
+            fallbackSummary: summary,
+            ...(anchoredSummary ? { fallbackAnchored: anchoredSummary } : {}),
           });
-          if (res.summary?.trim()) summary = res.summary.trim();
+          if (res.summary?.trim()) {
+            summary = res.summary.trim();
+            anchoredSummary = res.anchoredSummary;
+          }
         } catch {
-          summary = det.summary;
+          // Keep computed fallback summary & anchoredSummary.
         }
       }
 
@@ -668,6 +686,7 @@ export class ContextMaintenance {
         kind: 'context-compaction',
         id: `slim-${uuid().slice(0, 12)}`,
         summary,
+        ...(anchoredSummary ? { anchoredSummary } : {}),
         isSummary: true,
         compactedThroughSeq: splitSeq,
         slimmedTools: true,
@@ -826,7 +845,7 @@ export class ContextMaintenance {
       if (msgs.length <= 5) continue;
       const workerCandidates = this.deps.router.resolveCandidates(agentId, 'subagent');
       const candidate = workerCandidates.find((c) => c.model === s.model) ?? workerCandidates[0];
-      if (autoCompactionThreshold(candidate) === 0) continue;
+      if (autoCompactionThreshold(candidate, this.deps.router.getCompactionDefaults?.()) === 0) continue;
       const win = candidate?.contextWindowTokens ?? 128_000;
       const est = estimateChatMessagesSize(msgs).tokens;
       const pct = win > 0 ? (est / win) * 100 : 0;
@@ -975,27 +994,24 @@ export class ContextMaintenance {
         (maxSeq, item) => (typeof item.seq === 'number' && item.seq > maxSeq ? item.seq : maxSeq),
         boundary,
       );
-      const priorSummary = latestCmp?.summary?.trim();
-      const entriesToSummarize: SummarizableEntry[] = priorSummary
-        ? [
-            {
-              kind: 'message',
-              role: 'assistant',
-              content: `[Previous compacted context summary]\n${priorSummary}`,
-            },
-            ...(entries as unknown as SummarizableEntry[]),
-          ]
-        : (entries as unknown as SummarizableEntry[]);
-      const { summary } = await this.deps.summarizer.summarizeNow({
+      const priorSummary = latestCmp?.summary?.trim() || undefined;
+      const priorAnchored = latestCmp?.anchoredSummary;
+      const fallbackResult = buildAnchoredFallbackResult({
+        extractiveBody: `Compacted ${entries.length} ${priorSummary || priorAnchored ? 'additional ' : ''}entries (${before.usedTokens} tokens).`,
+        priorSummary,
+        priorAnchored,
+      });
+      const { summary, anchoredSummary } = await this.deps.summarizer.summarizeNow({
         agentId,
-        entries: entriesToSummarize,
+        entries: entries as unknown as SummarizableEntry[],
+        ...(priorSummary ? { priorSummary } : {}),
+        ...(priorAnchored ? { priorAnchored } : {}),
         tokensBefore: before.usedTokens,
         useLlm: !this.deps.isDemoLlmMode(),
         warmPrefix: this.deps.isDemoLlmMode() ? undefined : this.deps.history.buildWarmCompactionPrefix(agentId),
         streamSummaryFn: (p) => this.deps.summaries.streamSummaryText(p),
-        fallbackSummary: priorSummary
-          ? `${priorSummary}\n\nCompacted ${entries.length} additional entries (${before.usedTokens} tokens).`
-          : `Compacted ${entries.length} entries (${before.usedTokens} tokens).`,
+        fallbackSummary: fallbackResult.summary,
+        ...(fallbackResult.anchoredSummary ? { fallbackAnchored: fallbackResult.anchoredSummary } : {}),
       });
 
       const tokensAfter = Math.max(200, Math.ceil(summary.length / 4) + 180);
@@ -1004,6 +1020,7 @@ export class ContextMaintenance {
         kind: 'context-compaction',
         id: `cmp-${uuid().slice(0, 12)}`,
         summary,
+        ...(anchoredSummary ? { anchoredSummary } : {}),
         isSummary: true,
         compactedEntriesCount: entries.length,
         ...(compactedThroughSeq > 0 ? { compactedThroughSeq } : {}),

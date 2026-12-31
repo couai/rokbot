@@ -1,13 +1,47 @@
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
-import type { AgentRecord } from '../../storage/db.js';
+import type { AgentRecord, HostDatabase } from '../../storage/db.js';
+import { isOffChatChannel } from '../../storage/db-helpers.js';
 import { badRequest, notFound, optBool, optStr, str } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import type { RpcCall } from './context.js';
 
-export function startFreshConversation({ deps, method, args, auth, slim }: RpcCall): unknown {
-  const id = str(args, 'id', method, { min: 1 });
-  const rec = deps.auth.assertAgentAccess(auth, id);
-  deps.kernel.interruptAgentRun(id, { discardSteers: true });
+function buildCarryOverTopicSummary(db: HostDatabase, agentId: string): string | null {
+  const latestCmp = db.getLatestActiveCompaction(agentId);
+  const boundary = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
+  const recentRaw = db.getActiveTranscriptAfterSeq(agentId, boundary, 60, { excludeTurnMarkers: true });
+  const recentLines: string[] = [];
+  for (const e of recentRaw) {
+    if (e.kind === 'message') {
+      const msg = e as { role?: string; content?: unknown; channel?: string };
+      if (isOffChatChannel(msg.channel)) continue;
+      if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+      const text = typeof msg.content === 'string' ? msg.content.replace(/\s+/g, ' ').trim() : '';
+      if (text) recentLines.push(`- ${msg.role}: ${text.slice(0, 240)}`);
+    } else if (e.kind === 'send-message') {
+      const sm = e as { message?: { content?: unknown; text?: unknown; channel?: string } };
+      if (isOffChatChannel(sm.message?.channel)) continue;
+      const raw = sm.message?.content ?? sm.message?.text;
+      const text = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : '';
+      if (text) recentLines.push(`- assistant: ${text.slice(0, 240)}`);
+    }
+  }
+  const tailLines = recentLines.slice(-12);
+  const baseSummary = latestCmp?.summary?.trim() ?? '';
+  if (baseSummary && tailLines.length > 0) {
+    return `${baseSummary}\n\nRecent turns:\n${tailLines.join('\n')}`;
+  }
+  if (baseSummary) return baseSummary;
+  if (tailLines.length > 0) return tailLines.join('\n');
+  return null;
+}
+
+function hardClearConversation({ deps, id, auth, rec, slim }: {
+  deps: RpcCall['deps'];
+  id: string;
+  auth: RpcCall['auth'];
+  rec: AgentRecord;
+  slim: boolean;
+}) {
   deps.db.clearTranscript(id);
   deps.kernel.resetAgentRuntime(id);
   deps.db.updateAgentFields(id, { awaitingUserResponse: null, hasUnread: false, unreadCount: 0 });
@@ -21,7 +55,66 @@ export function startFreshConversation({ deps, method, args, auth, slim }: RpcCa
   }
   deps.bus.publish('transcript', { type: 'snapshot', activeAgentId: id, entries: [] }, { ownerUserId: rec.ownerUserId, agentId: id });
   deps.bus.publish('agent-upserted', { activeAgentId: id, agent: deps.db.toAgentSummary(deps.db.getAgentRecord(id)!, slim) }, { ownerUserId: rec.ownerUserId, agentId: id });
-  return null;
+  return { ok: true, hardDeleted: true, topicEpoch: 0 };
+}
+
+export function startFreshConversation({ deps, method, args, auth, slim }: RpcCall): unknown {
+  const id = str(args, 'id', method, { min: 1 });
+  const carrySummary = optBool(args, 'carrySummary', method) === true;
+  const hardDelete = optBool(args, 'hardDelete', method) === true;
+  const title = optStr(args, 'title', method)?.trim();
+  const rec = deps.auth.assertAgentAccess(auth, id);
+  deps.kernel.interruptAgentRun(id, { discardSteers: true });
+
+  if (hardDelete) {
+    return hardClearConversation({ deps, id, auth, rec, slim });
+  }
+
+  const carriedSummaryText = carrySummary ? buildCarryOverTopicSummary(deps.db, id) : null;
+  const archived = deps.db.archiveTranscriptTopic(id, {
+    carrySummaryText: carriedSummaryText,
+    ...(title ? { title } : {}),
+  });
+  deps.kernel.resetAgentRuntime(id, { topicReset: true });
+  deps.db.updateAgentFields(id, { awaitingUserResponse: null, hasUnread: false, unreadCount: 0 });
+  const readAct = deps.db.markAgentActivityRead(auth.user.id, id, { includeApprovals: true });
+  if (readAct > 0) {
+    deps.bus.publish(
+      'activity-inbox',
+      { action: 'updated', agentId: id },
+      { ownerUserId: auth.user.id, agentId: id },
+    );
+  }
+  const entries = deps.db.getTranscriptWindowForDisplay(id, undefined, 120).entries;
+  deps.bus.publish('transcript', { type: 'snapshot', activeAgentId: id, entries }, { ownerUserId: rec.ownerUserId, agentId: id });
+  deps.bus.publish('agent-upserted', { activeAgentId: id, agent: deps.db.toAgentSummary(deps.db.getAgentRecord(id)!, slim) }, { ownerUserId: rec.ownerUserId, agentId: id });
+  return {
+    ok: true,
+    archived: archived.archived,
+    topicEpoch: archived.topicEpoch,
+    previousEpoch: archived.previousEpoch,
+    carrySummary: Boolean(archived.seedEntry),
+    ...(archived.dividerEntry ? { dividerEntry: archived.dividerEntry } : {}),
+    ...(archived.seedEntry ? { seedEntryId: archived.seedEntry.id } : {}),
+  };
+}
+
+export function clearConversationHistory({ deps, method, args, auth, slim }: RpcCall): unknown {
+  const id = optStr(args, 'id', method) ?? str(args, 'agentId', method, { min: 1 });
+  const rec = deps.auth.assertAgentAccess(auth, id);
+  deps.kernel.interruptAgentRun(id, { discardSteers: true });
+  return hardClearConversation({ deps, id, auth, rec, slim });
+}
+
+export function listConversationTopics({ deps, method, args, auth }: RpcCall): unknown {
+  const id = optStr(args, 'id', method) ?? str(args, 'agentId', method, { min: 1 });
+  deps.auth.assertAgentAccess(auth, id);
+  return {
+    ok: true,
+    agentId: id,
+    currentTopicEpoch: deps.db.getCurrentTopicEpoch(id),
+    topics: deps.db.listConversationTopics(id),
+  };
 }
 
 export async function rollBackConversation({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
@@ -29,6 +122,11 @@ export async function rollBackConversation({ deps, method, args, auth, slim }: R
   const toEntryId = str(args, 'toEntryId', method, { min: 1 });
   const rollbackFiles = args.rollbackFiles !== false;
   const rec = deps.auth.assertAgentAccess(auth, id);
+  const targetEpoch = deps.db.getTranscriptEntryTopicEpoch(id, toEntryId);
+  if (targetEpoch === null) throw notFound(`entry not found: ${toEntryId}`);
+  if (targetEpoch < deps.db.getCurrentTopicEpoch(id)) {
+    throw badRequest(`${method}: cannot roll back into an archived topic`);
+  }
   deps.kernel.interruptAgentRun(id, { discardSteers: true });
   const { ok, branchedIds } = deps.db.markBranchedAfterReturningIds(id, toEntryId);
   if (!ok) throw notFound(`entry not found: ${toEntryId}`);
@@ -88,6 +186,10 @@ export function editMessage({ deps, method, args, auth }: RpcCall): unknown {
   if ((entry as { branched?: boolean }).branched) {
     throw badRequest(`${method}: cannot edit a branched message`);
   }
+  const entryEpoch = deps.db.getTranscriptEntryTopicEpoch(agentId, entryId);
+  if (entryEpoch !== null && entryEpoch < deps.db.getCurrentTopicEpoch(agentId)) {
+    throw badRequest(`${method}: cannot edit a message in an archived topic`);
+  }
   deps.kernel.interruptAgentRun(agentId, { discardSteers: true });
   const prevContent = String(
     (entry as { content?: string; caption?: string }).content ??
@@ -116,7 +218,7 @@ export function editMessage({ deps, method, args, auth }: RpcCall): unknown {
     const batchId = (updatedEntry as { batchId?: string }).batchId;
     const clientNonce = (updatedEntry as { clientNonce?: string }).clientNonce;
     if (batchId || clientNonce) {
-      const active = deps.db.getTranscriptTail(agentId, undefined, 2000).entries.filter(
+      const active = deps.db.getCurrentTopicTail(agentId, 2000).filter(
         (e) => !(e as { branched?: boolean }).branched,
       );
       const pos = active.findIndex((e) => e.id === updatedEntry.id);
@@ -159,7 +261,7 @@ export function regenerateMessage({ deps, method, args, auth }: RpcCall): unknow
   const rec = deps.auth.assertAgentAccess(auth, agentId);
   deps.kernel.interruptAgentRun(agentId, { discardSteers: true });
 
-  const all = deps.db.getTranscriptTail(agentId, undefined, 2000).entries.filter(
+  const all = deps.db.getCurrentTopicTail(agentId, 2000).filter(
     (e) => !(e as { branched?: boolean }).branched,
   );
 

@@ -318,18 +318,90 @@ export const ADMIN_UI_CAP_SHARED_JS = `
     return '';
   }
 
+  /** Tri-state context mode; profiles saved before have no value and mean inherit. */
   function contextModeOf(profile) {
-    return profile && profile.contextMode === 'manual' ? 'manual' : 'auto';
+    var raw = profile && profile.contextMode;
+    return raw === 'manual' || raw === 'auto' ? raw : 'inherit';
+  }
+
+  /** Global compaction defaults every inherit profile follows (compaction.defaults on the model config). */
+  function globalCompactionDefaults() {
+    var cfg = state.modelResp && state.modelResp.config;
+    return (cfg && cfg.compaction && cfg.compaction.defaults) || {};
+  }
+
+  function contextModeLabel(mode) {
+    if (mode === 'manual') return t('手动', 'manual');
+    if (mode === 'auto') return t('自动', 'auto');
+    return t('继承全局', 'inherit');
+  }
+
+  /** Three-option selector for a profile's context mode. */
+  function contextModeSelectHtml(id, selected, extraAttrs) {
+    var opts = ['inherit', 'auto', 'manual'].map(function (m) {
+      return '<option value="' + m + '"' + (m === selected ? ' selected' : '') + '>' + esc(contextModeLabel(m)) + '</option>';
+    }).join('');
+    return '<select class="select" data-select-compact="1" id="' + esc(id) + '" style="width:132px;flex-shrink:0"' + (extraAttrs || '') + '>' + opts + '</select>';
+  }
+
+  /**
+   * How an inherit profile resolves right now, mirroring the host: global manual disables
+   * automatic compaction, a positive global threshold is used as-is, otherwise the old derivation.
+   */
+  function inheritedCompactionNote() {
+    var d = globalCompactionDefaults();
+    if (d.mode === 'manual') return t('（继承全局：手动，不自动压缩）', ' (inherits global: manual, no automatic compaction)');
+    var gt = Number(d.thresholdTokens);
+    if (Number.isFinite(gt) && gt > 0) return t('（继承全局：自动，阈值 ', ' (inherits global: auto, threshold ') + fmtShortCtx(gt) + t('）', ')');
+    return t('（继承全局：自动，阈值按模型自身配置，未配置时按窗口的 75% 自动算）', ' (inherits global: auto, threshold from the model itself, or 75% of its window)');
+  }
+
+  /** Live description of what the global defaults panel will do for inherit profiles. */
+  function compactionDefaultsHintHtml(mode, thresholdRaw) {
+    var thr = parseTokenShorthand(String(thresholdRaw || '').trim());
+    if (mode === 'manual') {
+      return esc(t('全局手动：所有「继承全局」的模型都不会自动压缩（仍可手动触发）。', 'Global manual: every "inherit" model skips automatic compaction (manual trigger still works).'));
+    }
+    if (thr) {
+      return esc(t('所有「继承全局」的模型在 ', 'Every "inherit" model compacts automatically at ') + fmtShortCtx(thr) + t(' 时自动压缩。', '.'));
+    }
+    return esc(t('未设全局阈值：「继承全局」的模型按各自模型窗口自动算阈值。', 'No global threshold: "inherit" models derive their own threshold from the model window.'));
   }
 
   function contextModeHintHtml(profile) {
     var mode = contextModeOf(profile);
     var isManual = mode === 'manual';
+    var note = mode === 'inherit'
+      ? inheritedCompactionNote()
+      : (isManual
+        ? t('（手动：不自动压缩，仅手动触发；下方阈值不生效）', ' (manual: no automatic compaction, manual trigger only; the threshold below is inactive)')
+        : t('（自动：用本模型自己配置的阈值，未配置时按窗口的 75% 自动算）', ' (auto: compacts at the threshold configured for this model, or 75% of its window when unset)'));
     return '<div style="font-size:11px;color:var(--text-muted)">' +
       esc(t('当前模式：', 'Mode: ')) +
-      '<strong style="color:' + (isManual ? 'var(--warning)' : 'var(--text-secondary)') + '">' + mode + '</strong>' +
-      esc(isManual ? t('（手动，按填写的阈值压缩）', ' (manual, compacts at the threshold you set)') : t('（自动，按模型窗口的 75% 自动算阈值并随目录更新）', ' (auto, threshold derived from 75% of the model window, follows catalog updates)')) +
+      '<strong style="color:' + (isManual ? 'var(--warning)' : 'var(--text-secondary)') + '">' + esc(contextModeLabel(mode)) + '</strong>' +
+      esc(note) +
       '</div>';
+  }
+
+  /**
+   * Keep a tri-state mode select, its threshold input and hint in sync: while the profile
+   * inherits, the threshold input is greyed out because the global default decides; manual
+   * greys it out too because that mode never compacts automatically.
+   */
+  function bindContextModeInputs(modeSel, sumInput, hintEl) {
+    if (!modeSel) return;
+    var refresh = function () {
+      var mode = modeSel.value;
+      // The threshold only drives automatic compaction, so it is inert for inherit and manual.
+      var thresholdInert = mode === 'inherit' || mode === 'manual';
+      if (sumInput) {
+        sumInput.disabled = thresholdInert;
+        sumInput.style.opacity = thresholdInert ? '0.55' : '';
+      }
+      if (hintEl) hintEl.innerHTML = contextModeHintHtml({ contextMode: mode });
+    };
+    modeSel.onchange = refresh;
+    refresh();
   }
 
   function fmtPriceTooltip(pricing) {

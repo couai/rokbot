@@ -315,6 +315,7 @@ export const IPC_ARG_SCHEMAS = {
     })
     .optional(),
   [IPC.CUA_EMERGENCY_STOP]: z.string().max(512).optional(),
+  [IPC.CUA_SET_EMERGENCY_STOP_SHORTCUT]: z.string().max(128),
   [IPC.WORKBENCH_DETECT_ENGINES]: z.boolean().optional(),
   [IPC.WORKBENCH_ADD_PROJECT]: z.string().min(1).max(4096),
   [IPC.WORKBENCH_REMOVE_PROJECT]: z.string().min(1).max(128),

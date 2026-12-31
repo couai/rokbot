@@ -12,6 +12,7 @@ interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | '
   isHiddenTurn?: boolean;
   requireVisibleReply?: boolean;
   defaultReplyTo?: string | (() => string | undefined);
+  targetUserEntryId?: string;
   offeredTools: ToolSpec[];
   modelSupportsVision: boolean;
   proactiveTurn?: boolean;
@@ -42,6 +43,7 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
       isHiddenTurn,
       ...(context.requireVisibleReply ? { requireVisibleReply: true } : {}),
       ...(resolvedDefaultReplyTo ? { defaultReplyTo: resolvedDefaultReplyTo } : {}),
+      ...(context.targetUserEntryId ? { targetUserEntryId: context.targetUserEntryId } : {}),
       hostApproved: true,
       sessionTools: offeredTools,
       modelSupportsVision: context.modelSupportsVision,
@@ -63,7 +65,7 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
     },
     prefetch(tc: ToolCall) {
       if (!offeredToolNames.has(tc.name) || !isReadOnly(tc)) return;
-      if (isToolDeniedByRolePolicy(tc.name, context.role, context.automationRun)) return;
+      if (isToolDeniedByRolePolicy(tc.name, context.role, context.automationRun, tc.arguments)) return;
       const review = checkAutoReview(tc);
       const allowed = !review.required && !review.blocked && !stepSignal.aborted &&
         !pathAccessApprovalReview(tools, speaker.id, userId, tc.name, tc.arguments);

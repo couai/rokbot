@@ -265,7 +265,12 @@ export class AgentKernel {
     this.idleCompaction = createIdleCompaction({
       db, router, turns: this.turns, toolSpills: this.toolSpills,
       observations: this.observations, memoryExtractor: this.memoryExtractor,
-      compactIfNeeded: (args) => this.compactor.compactIfNeeded(args),
+      compactIfNeededAsync: (args) => this.compactor.compactIfNeededAsync({
+        ...args,
+        useLlm: !this.isDemoLlmMode(),
+        warmPrefix: this.isDemoLlmMode() ? undefined : this.buildWarmCompactionPrefix(args.agentId),
+        streamSummaryFn: (p) => this.summaries.streamSummaryText(p),
+      }),
       invalidateSentPrefixState: (id) => this.invalidateSentPrefixState(id),
       compactIdleWorkersForAgent: (...args) => this.compactIdleWorkersForAgent(...args),
     });
@@ -286,6 +291,8 @@ export class AgentKernel {
       idleCompaction: this.idleCompaction, workerResourceLock: this.workerResourceLock,
       toolSpills: this.toolSpills, observations: this.observations,
       workerActivity: this.workerActivity, voiceActivity: this.voiceActivity,
+      turns: this.turns,
+      getLastUserMessageAtMs: (id) => this.backgroundWakeups.getLastUserTurnAtMs(id),
       syncActiveProgress: (...args) => this.syncActiveProgress(...args),
       runHiddenTurn: (...args) => this.runHiddenTurn(...args),
     });
@@ -675,7 +682,7 @@ export class AgentKernel {
     return this.agentMessages.sendAgentMessage(params);
   }
 
-  sendPrompt(input: SendPromptInput): { accepted: true } {
+  sendPrompt(input: SendPromptInput): { accepted: true; entries?: TolerantTranscriptEntry[] } {
     return dispatchPrompt({
       db: this.db, bus: this.bus, turns: this.turns,
       pendingWorkLedger: this.pendingWorkLedger, turnSteer: this.turnSteer,
@@ -735,6 +742,7 @@ export class AgentKernel {
       recoveredEntries?: PendingWorkEntry[]; contextNotice?: boolean; backgroundJobId?: string;
       automationRun?: AutomationRunContext; approvalExpiredFallback?: boolean;
       targetUserSeq?: number; targetUserEntryId?: string; requireVisibleReply?: boolean;
+      sourceActivityIds?: string[];
     } = {},
   ): Promise<void> {
     queueHiddenTurn({
@@ -743,7 +751,7 @@ export class AgentKernel {
     }, agentId, userId, promptText, opts);
   }
 
-  getPromptAcceptanceStatus(clientNonce: string, userId: string, agentId?: string): { accepted: boolean } | null {
+  getPromptAcceptanceStatus(clientNonce: string, userId: string, agentId?: string): { accepted: boolean; entries?: TolerantTranscriptEntry[] } | null {
     return promptAcceptanceStatus(this.db, clientNonce, userId, agentId);
   }
 
@@ -806,6 +814,15 @@ export class AgentKernel {
       if (!hasRunningJobs) this.backgroundWakeups.flushPending(agentId);
     }
     await this.turns.drain(agentId);
+    if (this.workerCompletion.hasPendingWakeup(agentId)) {
+      const hasRunningWorkers = this.subagents
+        .listSubagents(agentId)
+        .some((w) => w.conversationAgentId === agentId && w.status === 'running');
+      if (!hasRunningWorkers) {
+        this.workerCompletion.flushReadyForDrain(agentId);
+        await this.turns.drain(agentId);
+      }
+    }
   }
 
   private executeTurn(
@@ -884,23 +901,27 @@ export class AgentKernel {
   }
 
   /** A new transcript or deletion ends the compaction window. Routine prefix
-   * invalidation (including compaction itself) must preserve the rate limit. */
-  resetAgentRuntime(agentId: string, opts: { deleted?: boolean } = {}): void {
+   * invalidation (including compaction itself) must preserve the rate limit.
+   * Opening a new topic (`topicReset`) clears prefix/compaction caches while
+   * preserving active working state, sticky routes, and background continuations. */
+  resetAgentRuntime(agentId: string, opts: { deleted?: boolean; topicReset?: boolean } = {}): void {
     this.invalidateSentPrefixState(agentId);
     this.compactTimestamps.delete(agentId);
-    this.workerCompletion.cancelWakeup(agentId);
-    this.backgroundWakeups.cancelAgent(agentId);
-    this.agentMessages.invalidateAgent(agentId);
+    if (!opts.topicReset) {
+      this.workerCompletion.cancelWakeup(agentId);
+      this.backgroundWakeups.cancelAgent(agentId);
+      this.agentMessages.invalidateAgent(agentId);
+      this.lastStickyWorkerByConv.delete(agentId);
+      this.voiceActivity.lastStickyVoiceWorkerByConv.delete(agentId);
+      this.voiceActivity.voiceDispatchedAgents.delete(agentId);
+      this.voiceActivity.recentVoiceWorkerOutcomesByAgent.delete(agentId);
+      this.router.clearAgentPins(agentId);
+    }
     this.idleCompaction.forgetAgent(agentId);
     this.lastObservedContext.delete(agentId);
     this.observations.lastMicroCompactionByAgent.delete(agentId);
     this.observations.lastForkParityByAgent.delete(agentId);
-    this.lastStickyWorkerByConv.delete(agentId);
-    this.voiceActivity.lastStickyVoiceWorkerByConv.delete(agentId);
-    this.voiceActivity.voiceDispatchedAgents.delete(agentId);
-    this.voiceActivity.recentVoiceWorkerOutcomesByAgent.delete(agentId);
     this.turnAttachments.clear(agentId);
-    this.router.clearAgentPins(agentId);
     this.tools.invalidateToolLookup(agentId);
     if (opts.deleted) {
       this.forgetOnboarding(agentId);

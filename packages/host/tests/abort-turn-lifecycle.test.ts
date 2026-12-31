@@ -110,7 +110,7 @@ describe('generation-fenced turn cancellation', () => {
   function submit(prompt: string) {
     expect(server.kernel.sendPrompt({
       agentId, userId, prompt, clientNonce: prompt === first ? 'original' : 'follow-up',
-    })).toEqual({ accepted: true });
+    })).toMatchObject({ accepted: true });
   }
 
   function expectSettled() {

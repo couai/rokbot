@@ -638,11 +638,12 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
       '<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">' + esc(prof.name) + ' · <span class="mono">' + esc(prof.model) + '</span>' +
       (curPrice.source ? (' <span class="badge">' + esc(priceSourceLabel(curPrice.source)) + '</span>') : '') + '</div>' +
       '<div class="field-group"><label class="field-label">' + esc(t('上下文窗口快捷预设', 'Context Window Presets')) + '</label><div class="mq-ctx-pills">' + presetHtml + '</div></div>' +
-      '<div class="row" style="gap:10px;margin-bottom:12px">' +
+      '<div class="row" style="gap:10px;margin-bottom:12px;align-items:flex-end">' +
       '<div class="field-group" style="margin:0;flex:1"><label class="field-label">' + esc(t('上下文窗口 (支持 128k / 1m)', 'Context Window')) + '</label><input class="input mono" id="qtCtx" value="' + esc(curCtx ? String(curCtx) : '') + '" placeholder="1048576" /></div>' +
       '<div class="field-group" style="margin:0;flex:1"><label class="field-label">' + esc(t('自动压缩阈值', 'Compaction Threshold')) + '</label><input class="input mono" id="qtSum" value="' + esc(curSum ? String(curSum) : '') + '" placeholder="400000" /></div>' +
+      '<div class="field-group" style="margin:0;flex-shrink:0"><label class="field-label">' + esc(t('压缩模式', 'Compaction')) + '</label>' + contextModeSelectHtml('qtMode', contextModeOf(prof)) + '</div>' +
       '</div>' +
-      contextModeHintHtml(prof) +
+      '<div id="qtModeHint" style="margin-bottom:12px">' + contextModeHintHtml(prof) + '</div>' +
       '<div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:6px">' + esc(t('价格配置 ($ / 1M Tokens)', 'Pricing ($ / 1M Tokens)')) + '</div>' +
       '<div class="row" style="gap:8px;margin-bottom:12px">' +
       '<div class="field-group" style="margin:0;flex:1"><label class="field-label">' + esc(t('输入', 'Input')) + '</label><input class="input mono" id="qtPriceIn" type="number" step="any" min="0" value="' + esc(curPrice.input != null ? String(curPrice.input) : '') + '" /></div>' +
@@ -656,6 +657,7 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
       '</div>' +
       '</form>';
     openModal(t('快速调整模型规格与价格', 'Quick Model Context & Pricing'), body, function (close) {
+      bindContextModeInputs(document.getElementById('qtMode'), document.getElementById('qtSum'), document.getElementById('qtModeHint'));
       var btns = document.querySelectorAll('[data-qt-ctx]');
       for (var i = 0; i < btns.length; i++) {
         btns[i].onclick = function () {
@@ -681,9 +683,11 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
         e.preventDefault();
         var ctxVal = parseTokenShorthand(document.getElementById('qtCtx').value);
         var sumVal = parseTokenShorthand(document.getElementById('qtSum').value);
-        var patch = {};
+        var qtMode = (document.getElementById('qtMode') || {}).value || contextModeOf(prof);
+        var patch = { contextMode: qtMode };
         if (ctxVal > 0) patch.contextWindowTokens = ctxVal;
-        if (sumVal > 0) patch.summaryThresholdTokens = sumVal;
+        // While inheriting, the profile keeps its own threshold; the global default decides at runtime.
+        if (qtMode !== 'inherit' && sumVal > 0) patch.summaryThresholdTokens = sumVal;
         var pin = document.getElementById('qtPriceIn').value.trim();
         var pout = document.getElementById('qtPriceOut').value.trim();
         if (pin !== '' && pout !== '') {
@@ -727,8 +731,8 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
       '<div class="field-group"><label class="field-label">' + esc(t('档案显示名称', 'Profile Name')) + '</label><input class="input" id="prfName" value="' + esc(existing ? existing.name : '') + '" placeholder="GPT-4o / Claude Sonnet" required /></div>' +
       '<div class="field-group"><label class="field-label">Model ID</label><input class="input mono" id="prfModel" value="' + esc(existing ? existing.model : '') + '" placeholder="gpt-4o" required /></div>' +
       '<div class="field-group"><div class="row" style="justify-content:space-between;margin-bottom:6px;flex-wrap:wrap;gap:4px"><label class="field-label" style="margin:0">' + esc(t('上下文窗口 (Tokens)', 'Context Window')) + '</label><div class="row" style="gap:4px;flex-wrap:wrap">' + ctxChips + '</div></div>' +
-      '<div class="row" style="gap:8px"><input class="input mono" id="prfCtx" style="flex:1" value="' + esc(String(curCtx)) + '" placeholder="128000 / 1m" /><input class="input mono" id="prfSum" style="flex:1" value="' + esc(String(curSum)) + '" placeholder="96000 / 400k" title="' + esc(t('自动摘要阈值', 'Summary threshold')) + '" /></div>' +
-      contextModeHintHtml(existing) + '</div>' +
+      '<div class="row" style="gap:8px">' + contextModeSelectHtml('prfMode', existing ? contextModeOf(existing) : 'inherit', ' title="' + esc(t('压缩模式', 'Compaction mode')) + '"') + '<input class="input mono" id="prfCtx" style="flex:1" value="' + esc(String(curCtx)) + '" placeholder="128000 / 1m" /><input class="input mono" id="prfSum" style="flex:1" value="' + esc(String(curSum)) + '" placeholder="96000 / 400k" title="' + esc(t('自动摘要阈值', 'Summary threshold')) + '" /></div>' +
+      '<div id="prfModeHint" style="margin-top:6px">' + contextModeHintHtml(existing) + '</div></div>' +
       '<div class="field-group"><div class="row" style="justify-content:space-between;margin-bottom:6px"><label class="field-label" style="margin:0">' + esc(t('价格 ($ / 1M Tokens，留空自动使用参考价)', 'Pricing ($ / 1M Tokens)')) + '</label>' +
       '<span class="badge" id="prfPriceSrcBadge">' + esc(curPrice ? priceSourceLabel(curPrice.source) : t('自动参考价', 'Auto ref')) + '</span></div>' +
       '<div class="row" style="gap:6px">' +
@@ -740,6 +744,7 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
       '<div class="row" style="justify-content:flex-end;margin-top:16px"><button type="submit" class="btn">' + esc(existing ? t('保存修改', 'Save Changes') : t('添加档案', 'Add Profile')) + '</button></div>' +
       '</form>';
     openModal(existing ? t('编辑模型档案', 'Edit Model Profile') : t('添加模型档案', 'Add Model Profile'), body, function (close) {
+      bindContextModeInputs(document.getElementById('prfMode'), document.getElementById('prfSum'), document.getElementById('prfModeHint'));
       var chipBtns = document.querySelectorAll('[data-ctx-k]');
       for (var ci = 0; ci < chipBtns.length; ci++) {
         chipBtns[ci].onclick = function () {
@@ -783,16 +788,18 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
         var sumVal = parseTokenShorthand(document.getElementById('prfSum').value) || Math.round(ctxVal * 0.75);
         var liveEffPr = getCatalogModelEfforts(document.getElementById('prfProvider').value, document.getElementById('prfModel').value.trim());
         var profEffPr = (existing && existing.efforts) || (liveEffPr ? ['default'].concat(liveEffPr.filter(function (e) { return e !== 'default'; })) : ['default', 'low', 'medium', 'high']);
+        // New profiles inherit the global compaction defaults; the stored threshold is only a fallback.
+        var prfMode = (document.getElementById('prfMode') || {}).value || 'inherit';
         var nextItem = {
           id: existing ? existing.id : ('prof-' + Date.now().toString(36)),
           name: document.getElementById('prfName').value.trim(),
           providerId: document.getElementById('prfProvider').value,
           model: document.getElementById('prfModel').value.trim(),
           efforts: profEffPr,
+          contextMode: prfMode,
           contextWindowTokens: ctxVal,
           summaryThresholdTokens: sumVal
         };
-        if (!existing) nextItem.contextMode = 'auto';
         var pInRaw = document.getElementById('prfPriceIn').value.trim();
         var pOutRaw = document.getElementById('prfPriceOut').value.trim();
         if (prfPriceDirty && pInRaw !== '' && pOutRaw !== '') {

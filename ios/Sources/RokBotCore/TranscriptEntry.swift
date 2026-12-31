@@ -20,6 +20,28 @@ public struct ApprovalActionOption: Sendable, Hashable, Codable, Identifiable {
     }
 }
 
+public struct ApprovalSource: Sendable, Hashable, Codable {
+    public var kind: String
+    public var subagentId: String?
+    public var subagentType: String?
+    public var workerName: String?
+    public var taskSummary: String?
+
+    public init(
+        kind: String,
+        subagentId: String? = nil,
+        subagentType: String? = nil,
+        workerName: String? = nil,
+        taskSummary: String? = nil
+    ) {
+        self.kind = kind
+        self.subagentId = subagentId
+        self.subagentType = subagentType
+        self.workerName = workerName
+        self.taskSummary = taskSummary
+    }
+}
+
 public struct NormalisedApproval: Sendable, Hashable, Codable, Identifiable {
     public var id: String { requestId.isEmpty ? "\(approvalType):\(title)" : requestId }
     public var approvalType: String
@@ -33,6 +55,7 @@ public struct NormalisedApproval: Sendable, Hashable, Codable, Identifiable {
     public var command: String?
     public var expiresAtMs: Double?
     public var actions: [ApprovalActionOption]
+    public var source: ApprovalSource? = nil
 }
 
 public struct FormFieldDescriptor: Sendable, Hashable, Codable, Identifiable {
@@ -930,6 +953,17 @@ public enum TranscriptNormaliser {
 
     // MARK: - Private helpers
 
+    private static func parseApprovalSource(_ raw: JSONValue?) -> ApprovalSource? {
+        guard let raw, let kind = raw["kind"]?.text, !kind.isEmpty else { return nil }
+        return ApprovalSource(
+            kind: kind,
+            subagentId: raw["subagentId"]?.text,
+            subagentType: raw["subagentType"]?.text,
+            workerName: raw["workerName"]?.text,
+            taskSummary: raw["taskSummary"]?.text
+        )
+    }
+
     private static func normaliseApproval(from json: JSONValue, msg: JSONValue, approvalType: String, id: String, nowMs: Double) -> NormalisedApproval {
         let box: JSONValue?
         switch approvalType {
@@ -953,6 +987,7 @@ public enum TranscriptNormaliser {
             ?? box?["toolName"]?.text
             ?? approvalType
         let detail = box?["detail"]?.text ?? box?["command"]?.text
+        let source = parseApprovalSource(box?["source"]) ?? parseApprovalSource(msg["source"])
 
         return NormalisedApproval(
             approvalType: approvalType,
@@ -969,7 +1004,8 @@ public enum TranscriptNormaliser {
                 ApprovalActionOption(id: "deny", label: L10n.t("拒绝", "Deny")),
                 ApprovalActionOption(id: "allow-once", label: L10n.t("允许一次", "Allow once")),
                 ApprovalActionOption(id: "always", label: L10n.t("始终允许", "Always allow")),
-            ]
+            ],
+            source: source
         )
     }
 
@@ -977,6 +1013,7 @@ public enum TranscriptNormaliser {
         let expiresAtMs = json["expiresAtMs"]?.double
         let credResolved = json["credentialResolution"].map { !$0.isNull } ?? false
         let status = mapApprovalStatus(raw: json["status"]?.string, expiresAtMs: expiresAtMs, nowMs: nowMs, credentialResolved: credResolved)
+        let source = parseApprovalSource(json["source"])
         return NormalisedApproval(
             approvalType: json["approvalType"]?.text ?? "auto-review-approval",
             status: status,
@@ -992,7 +1029,8 @@ public enum TranscriptNormaliser {
                 ApprovalActionOption(id: "deny", label: L10n.t("拒绝", "Deny")),
                 ApprovalActionOption(id: "allow-once", label: L10n.t("允许一次", "Allow once")),
                 ApprovalActionOption(id: "always", label: L10n.t("始终允许", "Always allow")),
-            ]
+            ],
+            source: source
         )
     }
 

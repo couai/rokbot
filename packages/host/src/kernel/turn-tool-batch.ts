@@ -301,7 +301,7 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
         return { status: 'paused', kind: tc.name === 'emit_widget' ? 'widget' : 'user-form' };
       }
 
-      if (isToolDeniedByRolePolicy(tc.name, step.role, step.automationRun)) {
+      if (isToolDeniedByRolePolicy(tc.name, step.role, step.automationRun, tc.arguments)) {
         const denyReason = 'Tool not available in automation runs';
         deps.connectors?.recordAudit({
           agentId: speaker.id,

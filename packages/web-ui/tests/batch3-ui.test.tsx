@@ -51,6 +51,84 @@ describe('Batch 3: ShortcutRecorder', () => {
     fireEvent.click(screen.getByTestId('rec-reset-reset'));
     expect(onChange).toHaveBeenCalledWith(DEFAULT_SPOTLIGHT_SHORTCUT);
   });
+
+  it('clears shortcut via clear button or Backspace/Delete during recording and renders Not set state', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <ShortcutRecorder
+        testId="rec-clear"
+        value="Alt+Space"
+        defaultValue={DEFAULT_SPOTLIGHT_SHORTCUT}
+        lang="en"
+        onChange={onChange}
+      />,
+    );
+
+    // Click explicit clear button -> emits ''
+    fireEvent.click(screen.getByTestId('rec-clear-clear'));
+    expect(onChange).toHaveBeenLastCalledWith('');
+
+    // When value is '', shows "Not set", clear is disabled, reset is enabled
+    rerender(
+      <ShortcutRecorder
+        testId="rec-clear"
+        value=""
+        defaultValue={DEFAULT_SPOTLIGHT_SHORTCUT}
+        lang="zh-CN"
+        onChange={onChange}
+      />,
+    );
+    expect(screen.getByTestId('rec-clear').textContent).toContain('暂未配置');
+    expect((screen.getByTestId('rec-clear-clear') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('rec-clear-reset') as HTMLButtonElement).disabled).toBe(false);
+
+    // Recording bare Backspace / Delete clears; CmdOrCtrl+Backspace records shortcut
+    onChange.mockClear();
+    rerender(
+      <ShortcutRecorder
+        testId="rec-clear"
+        value="Alt+Space"
+        defaultValue={DEFAULT_SPOTLIGHT_SHORTCUT}
+        lang="en"
+        onChange={onChange}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('rec-clear'));
+    fireEvent.keyDown(window, { key: 'Backspace' });
+    expect(onChange).toHaveBeenLastCalledWith('');
+
+    fireEvent.click(screen.getByTestId('rec-clear'));
+    fireEvent.keyDown(window, { key: 'Backspace', ctrlKey: true });
+    expect(onChange).toHaveBeenLastCalledWith('CmdOrCtrl+Backspace');
+  });
+
+  it('normalizes shifted Period on macOS (key=">", code="Period") and warns on conflicting shortcuts', () => {
+    const onChange = vi.fn();
+    const onConflict = vi.fn();
+    render(
+      <ShortcutRecorder
+        testId="rec-mac"
+        value="Alt+Space"
+        defaultValue={DEFAULT_SPOTLIGHT_SHORTCUT}
+        lang="zh-CN"
+        isMac
+        conflictingAccelerators={[{ accelerator: 'CmdOrCtrl+Shift+.', label: 'CUA 急停快捷键' }]}
+        onConflict={onConflict}
+        onChange={onChange}
+      />,
+    );
+
+    // Pressing Cmd+Shift+. (where browser reports key=">" and code="Period") hits conflict against CmdOrCtrl+Shift+.
+    fireEvent.click(screen.getByTestId('rec-mac'));
+    fireEvent.keyDown(window, { key: '>', code: 'Period', metaKey: true, shiftKey: true });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onConflict).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('rec-mac-conflict').textContent).toContain('CUA 急停快捷键');
+
+    // Pressing a non-conflicting combo (Cmd+Alt+Period) succeeds with "."
+    fireEvent.keyDown(window, { key: '.', code: 'Period', metaKey: true, altKey: true });
+    expect(onChange).toHaveBeenCalledWith('CmdOrCtrl+Alt+.');
+  });
 });
 
 describe('Batch 3: CanvasViewerModal missing connector banner & annotations', () => {

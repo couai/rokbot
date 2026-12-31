@@ -3,9 +3,29 @@ import type { HostDatabase } from '../../storage/db.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
 import { uuid } from '../../util/ids.js';
 import type { AutomationTriggerPayloadContext, AutomationWebhookCredentialResult } from './types.js';
-import { sanitizeWebhookHeaders, signWebhookHmac } from './webhook-headers.js';
+import {
+  readInboundWebhookHeaders,
+  resolveInboundWebhookHeaders,
+  sanitizeWebhookHeaders,
+  signWebhookHmac,
+  WEBHOOK_BEARER_HEADER,
+  type InboundWebhookHeaders,
+} from './webhook-headers.js';
 
 const MAX_WEBHOOK_PAYLOAD_BYTES = 16 * 1024;
+
+interface WebhookMetadata extends InboundWebhookHeaders {
+  targetUrl: string;
+  headers: Record<string, string>;
+}
+
+export type WebhookConfigPatch = {
+  targetUrl?: string;
+  headers?: Record<string, string>;
+  rotateSecret?: boolean;
+  inboundTokenHeader?: unknown;
+  inboundSignatureHeader?: unknown;
+};
 
 export function formatPayloadContextSummary(ctx?: AutomationTriggerPayloadContext | string): string {
   if (!ctx) return '';
@@ -73,11 +93,11 @@ export function ensureInboundWebhookRow(
   return { id: webhookId, secret };
 }
 
-export function readWebhookMeta(db: HostDatabase, webhookId: string): { targetUrl: string; headers: Record<string, string> } {
+export function readWebhookMeta(db: HostDatabase, webhookId: string): WebhookMetadata {
   try {
     const row = db.db
-      .prepare('SELECT target_url, headers_json FROM webhooks WHERE id = ?')
-      .get(webhookId) as { target_url?: string; headers_json?: string } | undefined;
+      .prepare('SELECT target_url, headers_json, inbound_token_header, inbound_signature_header FROM webhooks WHERE id = ?')
+      .get(webhookId) as Record<string, unknown> | undefined;
     const targetUrl = typeof row?.target_url === 'string' ? row.target_url : '';
     let headers: Record<string, string> = {};
     if (typeof row?.headers_json === 'string' && row.headers_json.trim()) {
@@ -87,28 +107,33 @@ export function readWebhookMeta(db: HostDatabase, webhookId: string): { targetUr
         headers = {};
       }
     }
-    return { targetUrl, headers };
+    return { targetUrl, headers, ...readInboundWebhookHeaders(row) };
   } catch {
-    return { targetUrl: '', headers: {} };
+    return { targetUrl: '', headers: {}, ...readInboundWebhookHeaders() };
   }
 }
 
 export function webhookCredential(
   automationId: string,
   hook: { id: string; secret: string },
-  meta: { targetUrl: string; headers: Record<string, string> },
+  meta: WebhookMetadata,
 ): AutomationWebhookCredentialResult {
   const url = `/webhooks/trigger/${hook.id}`;
+  const tokenName = meta.inboundTokenHeader ?? WEBHOOK_BEARER_HEADER;
+  const header = !meta.inboundTokenHeader && meta.inboundSignatureHeader
+    ? `${meta.inboundSignatureHeader}: sha256=<HMAC>`
+    : tokenName === WEBHOOK_BEARER_HEADER
+      ? `Authorization: Bearer ${hook.secret}`
+      : `${tokenName}: ${hook.secret}`;
   return {
     automationId,
     webhookId: hook.id,
     url,
     webhookUrl: url,
-    targetUrl: meta.targetUrl,
-    headers: meta.headers,
+    ...meta,
     secret: hook.secret,
     key: hook.secret,
-    header: `Authorization: Bearer ${hook.secret}`,
+    header,
     hasSecret: true,
   };
 }
@@ -117,8 +142,8 @@ export function updateWebhookConfig(
   db: HostDatabase,
   automationId: string,
   hook: { id: string; secret: string },
-  current: { targetUrl: string; headers: Record<string, string> },
-  patch: { targetUrl?: string; headers?: Record<string, string>; rotateSecret?: boolean },
+  current: WebhookMetadata,
+  patch: WebhookConfigPatch,
 ): AutomationWebhookCredentialResult {
   let nextTargetUrl = current.targetUrl;
   if (patch.targetUrl !== undefined) {
@@ -140,12 +165,19 @@ export function updateWebhookConfig(
   const nextHeaders =
     patch.headers !== undefined ? sanitizeWebhookHeaders(patch.headers) : current.headers;
   const nextSecret = patch.rotateSecret ? randomBytes(32).toString('hex') : hook.secret;
+  const authHeaders = resolveInboundWebhookHeaders(patch, current);
 
   db.db
-    .prepare('UPDATE webhooks SET target_url = ?, headers_json = ?, secret = ? WHERE id = ?')
-    .run(nextTargetUrl, JSON.stringify(nextHeaders), nextSecret, hook.id);
+    .prepare(`UPDATE webhooks SET target_url = ?, headers_json = ?, secret = ?,
+      inbound_token_header = ?, inbound_signature_header = ? WHERE id = ?`)
+    .run(nextTargetUrl, JSON.stringify(nextHeaders), nextSecret, authHeaders.inboundTokenHeader,
+      authHeaders.inboundSignatureHeader, hook.id);
 
-  return webhookCredential(automationId, { id: hook.id, secret: nextSecret }, { targetUrl: nextTargetUrl, headers: nextHeaders });
+  return webhookCredential(automationId, { id: hook.id, secret: nextSecret }, {
+    targetUrl: nextTargetUrl,
+    headers: nextHeaders,
+    ...authHeaders,
+  });
 }
 
 export function prepareOutboundWebhook(db: HostDatabase, webhookId: string, eventName: string, payload: unknown) {

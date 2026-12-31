@@ -41,6 +41,19 @@ const IGNORED_DISPLAY_KINDS = new Set([
 
 const OFFCHAT_CHANNEL_PREFIXES = ['voice:', 'meeting:', 'meeting-request:'];
 
+export function shouldReconcileOptimisticMessage(
+  opt: OptimisticMessage,
+  entry: TolerantTranscriptEntry,
+): boolean {
+  const nonce = opt.clientNonce?.trim();
+  if (!nonce) return false;
+  const rec = entry as { clientNonce?: string; kind?: string; role?: string };
+  if (rec?.clientNonce !== nonce) return false;
+  const hasText = opt.prompt.trim().length > 0;
+  if (hasText) return rec.kind === 'message' && rec.role === 'user';
+  return rec.kind === 'user-attachment' || (rec.kind === 'message' && rec.role === 'user');
+}
+
 export function isEntryRenderable(entry: TolerantTranscriptEntry): boolean {
   if (!entry || typeof entry !== 'object') return false;
   if ((entry as { branched?: boolean }).branched === true) return false;
@@ -86,6 +99,7 @@ export function isEntryRenderable(entry: TolerantTranscriptEntry): boolean {
     k === 'handoff' ||
     k === 'subagent' ||
     k === 'context-compaction' ||
+    k === 'topic-divider' ||
     k === 'turn-ended' ||
     k === 'voice-call' ||
     k === 'voice-call-receipt' ||
@@ -796,6 +810,7 @@ const PREVIEW_SKIP_KINDS = new Set([
   'introduction-pending',
   'runner-event',
   'context-compaction',
+  'topic-divider',
 ]);
 
 export function extractTranscriptEntryPreview(
@@ -1208,11 +1223,10 @@ function flushDeltaBuffer(): void {
         if (HIDDEN_TRANSCRIPT_KINDS.has(norm.kind as string)) {
           continue;
         }
-        const nonce = (norm as { clientNonce?: string }).clientNonce;
         const optList = (nextOptimistic ?? state.optimisticByAgent)[item.agentId];
-        if (nonce && optList && optList.some((o) => o.clientNonce === nonce)) {
+        if (optList && optList.some((o) => shouldReconcileOptimisticMessage(o, norm))) {
           if (!nextOptimistic) nextOptimistic = { ...state.optimisticByAgent };
-          nextOptimistic[item.agentId] = optList.filter((o) => o.clientNonce !== nonce);
+          nextOptimistic[item.agentId] = optList.filter((o) => !shouldReconcileOptimisticMessage(o, norm));
         }
 
         const idx = norm.id ? current.findIndex((e) => e.id === norm.id) : -1;
@@ -1298,6 +1312,7 @@ interface ChatState {
   refreshTail: (agentId: string) => Promise<void>;
   loadOlder: (agentId: string) => Promise<void>;
   applyTranscriptSnapshot: (agentId: string, entries: TolerantTranscriptEntry[]) => void;
+  applySendPromptEntries: (agentId: string, rawEntries: readonly unknown[] | null | undefined) => void;
   applyTranscriptRemoved: (agentId: string, entryIds: string[]) => void;
   queueStreamingEntry: (agentId: string, type: 'appended' | 'updated', entry: TolerantTranscriptEntry) => void;
   queueReasoningDelta: (agentId: string, entryId: string, delta: string) => void;
@@ -1316,7 +1331,7 @@ interface ChatState {
   sendMessage: (agentId: string) => Promise<boolean>;
   cancelQueuedSend: (agentId: string, clientNonce: string) => void;
   interruptRun: (agentId: string) => Promise<void>;
-  startFresh: (agentId: string) => Promise<void>;
+  startFresh: (agentId: string, opts?: { carrySummary?: boolean; hardDelete?: boolean }) => Promise<void>;
   markAsUnreadFromEntry: (agentId: string, entryId: string) => void;
 
   // Interactive cards
@@ -1972,22 +1987,79 @@ export const useChatStore = create<ChatState>((set, get) => ({
     );
     useSessionStore.getState().cache?.writeTranscriptTail(agentId, entries);
     set((s) => {
-      const nonces = new Set(
-        entries
-          .map((e) => (e as { clientNonce?: string }).clientNonce)
-          .filter((x): x is string => Boolean(x)),
-      );
       const prevOpt = s.optimisticByAgent[agentId] ?? [];
+      const serverEntries = entries.filter((e) => !e.id?.startsWith('local-'));
+      const nextOpt = prevOpt.filter(
+        (o) => !serverEntries.some((e) => shouldReconcileOptimisticMessage(o, e)),
+      );
       return {
         entriesByAgent: { ...s.entriesByAgent, [agentId]: entries },
         optimisticByAgent: {
           ...s.optimisticByAgent,
-          [agentId]: prevOpt.filter((o) => !nonces.has(o.clientNonce)),
+          [agentId]: nextOpt,
         },
       };
     });
     const isSelected = useRosterStore.getState().selectedAgentId === agentId;
     syncRosterFromEntriesTail(agentId, entries, isSelected);
+  },
+
+  applySendPromptEntries: (agentId, rawEntries) => {
+    const entries: TolerantTranscriptEntry[] = [];
+    for (const raw of rawEntries ?? []) {
+      try {
+        if (!raw || typeof raw !== 'object') continue;
+        const kind = (raw as { kind?: unknown }).kind;
+        if (typeof kind !== 'string' || kind.length === 0) continue;
+        const norm = normaliseTranscriptEntry(raw as TolerantTranscriptEntry);
+        if (!norm || typeof norm !== 'object') continue;
+        if (HIDDEN_TRANSCRIPT_KINDS.has(norm.kind as string)) continue;
+        if (typeof norm.id !== 'string' || norm.id.length === 0) continue;
+        entries.push(norm);
+      } catch {
+        // Skip malformed admitted entries; never fail an accepted send on them.
+      }
+    }
+    if (entries.length === 0) {
+      if (useRosterStore.getState().selectedAgentId === agentId) {
+        void get().refreshTail(agentId);
+      }
+      return;
+    }
+    for (const entry of entries) {
+      bumpEntryRev(agentId, entry.id!);
+    }
+    let mergedForCache: TolerantTranscriptEntry[] = [];
+    set((s) => {
+      const previous = s.entriesByAgent[agentId] ?? [];
+      let next = previous;
+      let entriesChanged = false;
+      for (const norm of entries) {
+        const idx = next.findIndex((e) => e.id === norm.id);
+        if (idx >= 0) {
+          const copy = [...next];
+          copy[idx] = carryReactions(next[idx]!, norm);
+          next = copy;
+        } else {
+          next = mergeTranscriptEntries(next, [norm], 'upsert');
+        }
+        entriesChanged = true;
+      }
+      mergedForCache = next;
+      const prevOpt = s.optimisticByAgent[agentId] ?? [];
+      const nextOpt = prevOpt.filter(
+        (o) => !entries.some((e) => shouldReconcileOptimisticMessage(o, e)),
+      );
+      const optChanged = nextOpt.length !== prevOpt.length;
+      if (!entriesChanged && !optChanged) return s;
+      return {
+        entriesByAgent: entriesChanged ? { ...s.entriesByAgent, [agentId]: next } : s.entriesByAgent,
+        optimisticByAgent: optChanged ? { ...s.optimisticByAgent, [agentId]: nextOpt } : s.optimisticByAgent,
+      };
+    });
+    useSessionStore.getState().cache?.writeTranscriptTail(agentId, mergedForCache);
+    const isSelected = useRosterStore.getState().selectedAgentId === agentId;
+    syncRosterFromEntriesTail(agentId, mergedForCache, isSelected);
   },
 
   applyTranscriptRemoved: (agentId, entryIds) => {
@@ -2206,12 +2278,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     await api.interruptAgentRun(agentId);
   },
 
-  startFresh: async (agentId) => {
-    await api.startFreshConversation(agentId);
-    set((s) => ({
-      entriesByAgent: { ...s.entriesByAgent, [agentId]: [] },
-      nextBeforeSeqByAgent: { ...s.nextBeforeSeqByAgent, [agentId]: null },
-    }));
+  startFresh: async (agentId, opts) => {
+    await api.startFreshConversation(agentId, opts);
+    if (opts?.hardDelete) {
+      set((s) => ({
+        entriesByAgent: { ...s.entriesByAgent, [agentId]: [] },
+        nextBeforeSeqByAgent: { ...s.nextBeforeSeqByAgent, [agentId]: null },
+      }));
+    } else {
+      await get().refreshTail(agentId);
+    }
   },
 
   markAsUnreadFromEntry: (agentId, entryId) => {
@@ -2382,7 +2458,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({
       entriesByAgent: {
         ...s.entriesByAgent,
-        [agentId]: prev.filter((e) => !e.id || !idSet.has(e.id)),
+        [agentId]: (s.entriesByAgent[agentId] ?? []).filter((e) => !e.id || !idSet.has(e.id)),
       },
       multiSelectMode: false,
       selectedEntryIds: [],
@@ -2391,17 +2467,33 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       const res = await api.deleteMessages(agentId, ids);
       const deletedSet = new Set(res.deletedIds);
-      const finalEntries = prev.filter((e) => !e.id || !deletedSet.has(e.id));
+      let finalEntries: TolerantTranscriptEntry[] = [];
+      set((s) => {
+        finalEntries = (s.entriesByAgent[agentId] ?? []).filter(
+          (e) => !e.id || !deletedSet.has(e.id),
+        );
+        return {
+          entriesByAgent: { ...s.entriesByAgent, [agentId]: finalEntries },
+        };
+      });
       useSessionStore.getState().cache?.writeTranscriptTail(agentId, finalEntries);
-      set((s) => ({
-        entriesByAgent: { ...s.entriesByAgent, [agentId]: finalEntries },
-      }));
     } catch (err) {
-      // Rollback on error (UX_SPEC §4.7)
+      // Rollback on error (UX_SPEC §4.7): restore only the deleted entries still missing
+      // from the latest transcript, preserving messages that arrived while the request was in flight.
       for (const id of ids) bumpEntryRev(agentId, id);
-      set((s) => ({
-        entriesByAgent: { ...s.entriesByAgent, [agentId]: prev },
-      }));
+      let rolledBack: TolerantTranscriptEntry[] = [];
+      set((s) => {
+        const current = s.entriesByAgent[agentId] ?? [];
+        const currentIds = new Set(current.map((e) => e.id).filter((id): id is string => Boolean(id)));
+        const missing = prev.filter(
+          (e) => Boolean(e.id) && idSet.has(e.id!) && !currentIds.has(e.id!),
+        );
+        rolledBack = missing.length > 0 ? mergeTranscriptEntries(current, missing, 'upsert') : current;
+        return {
+          entriesByAgent: { ...s.entriesByAgent, [agentId]: rolledBack },
+        };
+      });
+      useSessionStore.getState().cache?.writeTranscriptTail(agentId, rolledBack);
       useUiStore
         .getState()
         .pushToast(err instanceof Error ? err.message : 'Delete failed', 'danger');
@@ -2415,16 +2507,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({
       entriesByAgent: {
         ...s.entriesByAgent,
-        [agentId]: prev.filter((e) => e.id !== entryId),
+        [agentId]: (s.entriesByAgent[agentId] ?? []).filter((e) => e.id !== entryId),
       },
     }));
     try {
       await api.deleteMessages(agentId, [entryId]);
     } catch (err) {
       bumpEntryRev(agentId, entryId);
-      set((s) => ({
-        entriesByAgent: { ...s.entriesByAgent, [agentId]: prev },
-      }));
+      let rolledBack: TolerantTranscriptEntry[] = [];
+      set((s) => {
+        const current = s.entriesByAgent[agentId] ?? [];
+        const missing = prev.filter(
+          (e) => e.id === entryId && !current.some((c) => c.id === entryId),
+        );
+        rolledBack = missing.length > 0 ? mergeTranscriptEntries(current, missing, 'upsert') : current;
+        return {
+          entriesByAgent: { ...s.entriesByAgent, [agentId]: rolledBack },
+        };
+      });
+      useSessionStore.getState().cache?.writeTranscriptTail(agentId, rolledBack);
       useUiStore
         .getState()
         .pushToast(err instanceof Error ? err.message : 'Delete failed', 'danger');

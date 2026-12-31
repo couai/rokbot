@@ -51,7 +51,7 @@ describe('automatic context policy', () => {
         { id: 'primary', name: 'Primary', providerId: 'local', model: 'main-model', contextWindowTokens: 128_000,
           summaryThresholdTokens, ...(contextMode ? { contextMode } : {}) },
         { id: 'fallback', name: 'Fallback', providerId: 'other', model: 'other-model', contextWindowTokens: 128_000,
-          summaryThresholdTokens: 1 },
+          summaryThresholdTokens: 1, contextMode: 'auto' as const },
       ],
       defaultRoute: { profileId: 'primary', effort: 'default', fallbacks: [{ profileId: 'fallback', effort: 'default' }] },
       botRoutes: {}, botVoiceRoutes: {}, scenarioRoutes: {},
@@ -60,7 +60,6 @@ describe('automatic context policy', () => {
   }
 
   it.each([
-    { threshold: 0, mode: undefined, fallback: false },
     { threshold: 1, mode: 'manual' as const, fallback: false },
     { threshold: 0, mode: 'auto' as const, fallback: true },
   ])('skips speculative, post-turn and idle work but allows explicit compaction for %j', async ({ threshold, mode, fallback }) => {
@@ -98,6 +97,17 @@ describe('automatic context policy', () => {
     expect(db.getLatestActiveCompaction(agentId)).not.toBeNull();
   });
 
+  it('a profile threshold of 0 without an explicit mode inherits instead of disabling compaction', () => {
+    // At resolution time a mode-less profile is `inherit`: it follows the global default, or here
+    // the provider per-model threshold (10). The legacy "0 disables" intent is kept by the startup
+    // migration to `manual` instead (legacy-contextmode-migration.test.ts); this helper writes the
+    // config after startup, so no migration runs here.
+    configure(0);
+    const [primary] = server.router.resolveCandidates(agentId);
+    expect(primary?.summaryThresholdTokens).toBe(10);
+    expect(autoCompactionThreshold(primary)).toBe(10);
+  });
+
   it('rejects zero in both controller paths and still checkpoints an enabled threshold', async () => {
     const { kernel, db } = server;
     const params = { agentId, ownerUserId: userId, estimatedTokens: 150_000, summaryThresholdTokens: 0 };
@@ -113,7 +123,7 @@ describe('automatic context policy', () => {
   });
 
   it('preserves a disabled threshold when the context window changes', () => {
-    configure(0);
+    configure(0, 'manual');
     const { router } = server;
     const { profile } = router.updateProfileQuick('primary', { contextWindowTokens: 200_000 });
     expect(profile.summaryThresholdTokens).toBe(0);

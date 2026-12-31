@@ -245,7 +245,10 @@ export function installDemoDesktopBridge(
     updatedAtMs: Date.now(),
   };
 
+  let cuaEmergencyStopShortcut = 'CmdOrCtrl+Shift+.';
   const cuaListeners = new Set<(snap: CuaDriverSnapshot) => void>();
+  const cuaShortcutListeners = new Set<(state: { shortcut: string; registered?: boolean; error?: string }) => void>();
+  const spotlightPrefsListeners = new Set<(prefs: DesktopSpotlightPrefs) => void>();
   const mountListeners = new Set<(state: DesktopMountState) => void>();
   const callBarListeners = new Set<(state: DesktopCallBarState) => void>();
   const callBarActionListeners = new Set<
@@ -648,6 +651,28 @@ export function installDemoDesktopBridge(
         cuaListeners.add(cb);
         return () => cuaListeners.delete(cb);
       },
+      getEmergencyStopShortcut: async () => ({
+        shortcut: cuaEmergencyStopShortcut,
+        registered: Boolean(cuaEmergencyStopShortcut),
+      }),
+      setEmergencyStopShortcut: async (shortcut) => {
+        const clean = shortcut.trim();
+        if (clean && spotlightPrefs.shortcut && clean === spotlightPrefs.shortcut) {
+          return {
+            shortcut: cuaEmergencyStopShortcut,
+            registered: Boolean(cuaEmergencyStopShortcut),
+            error: `Shortcut ${clean} conflicts with Quick Ask shortcut`,
+          };
+        }
+        cuaEmergencyStopShortcut = clean;
+        const st = { shortcut: clean, registered: Boolean(clean) };
+        for (const cb of cuaShortcutListeners) cb(st);
+        return st;
+      },
+      onEmergencyStopShortcutChanged: (cb) => {
+        cuaShortcutListeners.add(cb);
+        return () => cuaShortcutListeners.delete(cb);
+      },
     },
 
     desktopMount: {
@@ -748,12 +773,33 @@ export function installDemoDesktopBridge(
     spotlight: {
       getPrefs: async () => ({ ...spotlightPrefs }),
       setPrefs: async (patch) => {
-        spotlightPrefs = { ...spotlightPrefs, ...patch };
+        if (
+          typeof patch.shortcut === 'string' &&
+          patch.shortcut.trim() &&
+          cuaEmergencyStopShortcut &&
+          patch.shortcut.trim() === cuaEmergencyStopShortcut
+        ) {
+          return {
+            ...spotlightPrefs,
+            registered: Boolean(spotlightPrefs.shortcut),
+            error: `Shortcut ${patch.shortcut.trim()} conflicts with CUA emergency stop shortcut`,
+          };
+        }
+        spotlightPrefs = {
+          ...spotlightPrefs,
+          ...patch,
+          ...(typeof patch.shortcut === 'string' ? { shortcut: patch.shortcut.trim(), registered: Boolean(patch.shortcut.trim()) } : {}),
+        };
+        for (const cb of spotlightPrefsListeners) cb({ ...spotlightPrefs });
         return { ...spotlightPrefs };
       },
       openWithBot: async () => {
         triggerOverlayCommand('point-and-ask');
         return true;
+      },
+      onPrefsChanged: (cb) => {
+        spotlightPrefsListeners.add(cb);
+        return () => spotlightPrefsListeners.delete(cb);
       },
     },
 

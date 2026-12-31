@@ -709,7 +709,7 @@ export class ProactiveEngine {
         }
       }
 
-      const tail = this.db.getTranscriptTail(agentId, undefined, 8).entries;
+      const tail = this.db.getCurrentTopicTail(agentId, 8);
       const recentTranscript = tail
         .filter((e) => (e.kind === 'message' || e.kind === 'send-message') && !isInternalPeerEntry(e))
         .map((e) => {

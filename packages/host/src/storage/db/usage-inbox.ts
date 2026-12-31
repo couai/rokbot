@@ -75,6 +75,10 @@ export const usageInboxMethods = {
     return usageInbox.resolveActivityItem(this, userId, itemId, resolution);
   },
 
+  updateActivityPayload(userId: string, itemId: string, patch: Record<string, unknown>): boolean {
+    return usageInbox.updateActivityPayload(this, userId, itemId, patch);
+  },
+
   markAgentActivityRead(userId: string, agentId: string, opts?: { includeApprovals?: boolean }): number {
     return usageInbox.markAgentActivityRead(this, userId, agentId, opts);
   },

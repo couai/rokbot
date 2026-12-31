@@ -65,6 +65,34 @@ class HostHttpException(
         get() = statusCode == 401
 }
 
+internal fun decodeSendPromptResponseLenient(
+    raw: String,
+    defaultAccepted: Boolean = true
+): SendPromptResponse {
+    if (raw.isBlank()) return SendPromptResponse(accepted = defaultAccepted)
+    val root = runCatching { HostEventDecoder.json.parseToJsonElement(raw) }.getOrNull()
+    val obj = root as? JsonObject ?: return SendPromptResponse(accepted = defaultAccepted)
+    val accepted = (obj["accepted"] as? JsonPrimitive)?.let { primitive ->
+        primitive.booleanOrNull ?: when (primitive.contentOrNull?.trim()?.lowercase()) {
+            "0", "false", "no", "" -> false
+            else -> true
+        }
+    } ?: defaultAccepted
+    val nonce = (obj["nonce"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+    val messageId = (obj["messageId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+    val entries = (obj["entries"] as? JsonArray)?.mapIndexedNotNull { index, element ->
+        runCatching { HostEventDecoder.decodeTranscriptEntryLenient(element, index) }
+            .onFailure { err -> android.util.Log.w("HostApiService", "skip malformed admitted entry[$index]: ${err.message}") }
+            .getOrNull()
+    }.orEmpty()
+    return SendPromptResponse(
+        accepted = accepted,
+        nonce = nonce,
+        messageId = messageId,
+        entries = entries
+    )
+}
+
 internal fun isHttpGatewayUrl(url: String?): Boolean {
     val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
     return clean.startsWith("http://", ignoreCase = true) ||
@@ -916,7 +944,7 @@ class HostApiService(
         attachmentNames: List<String> = emptyList(),
         replyTo: String? = null
     ): SendPromptResponse {
-        return rpc("sendPrompt", buildJsonObject {
+        val raw = rpcRaw("sendPrompt", buildJsonObject {
             put("agentId", agentId)
             put("clientNonce", clientNonce)
             put("prompt", prompt)
@@ -931,14 +959,16 @@ class HostApiService(
             }
             put("directAddressedAcceptance", true)
         })
+        return decodeSendPromptResponseLenient(raw, defaultAccepted = true)
     }
 
     suspend fun promptAcceptanceStatus(agentId: String?, clientNonce: String): SendPromptResponse? {
         return try {
-            rpc("promptAcceptanceStatus", buildJsonObject {
+            val raw = rpcRaw("promptAcceptanceStatus", buildJsonObject {
                 if (!agentId.isNullOrBlank()) put("agentId", agentId)
                 put("clientNonce", clientNonce)
             })
+            decodeSendPromptResponseLenient(raw, defaultAccepted = false)
         } catch (e: HostHttpException) {
             if (e.statusCode == 404) null else throw e
         }

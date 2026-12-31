@@ -95,7 +95,11 @@ describe('Round 7 Host Admin Console & API Parity', () => {
       await fetch(`${server.url}/admin/api/webhooks`, {
         method: 'POST',
         headers: hdr,
-        body: JSON.stringify({ name: 'CI Hook', targetUrl: 'https://example.com/hook' }),
+        body: JSON.stringify({
+          name: 'CI Hook',
+          targetUrl: 'https://example.com/hook',
+          inboundTokenHeader: 'X-Codeup-Token',
+        }),
       })
     ).json() as { id: string; secret: string };
     expect(whCreate.secret).toBeTruthy();
@@ -184,7 +188,10 @@ describe('Round 7 Host Admin Console & API Parity', () => {
     const wh2 = await (await fetch(`${server2.url}/admin/api/webhooks`, { headers: { Cookie: cookie2 } })).json() as {
       webhooks: Array<{ name: string }>;
     };
-    expect(wh2.webhooks.some((w) => w.name === 'CI Hook')).toBe(true);
+    expect(wh2.webhooks).toContainEqual(expect.objectContaining({
+      name: 'CI Hook',
+      inboundTokenHeader: 'x-codeup-token',
+    }));
 
     const perms2 = await (
       await fetch(`${server2.url}/admin/api/agents/main/tool-permissions`, { headers: { Cookie: cookie2 } })
@@ -285,9 +292,10 @@ describe('Round 7 Host Admin Console & API Parity', () => {
     const whPatch = await fetch(`${server.url}/admin/api/webhooks/${encodeURIComponent(wh.id)}`, {
       method: 'PATCH',
       headers: hdr,
-      body: JSON.stringify({ enabled: false }),
+      body: JSON.stringify({ enabled: false, inboundSignatureHeader: 'X-Hub-Signature-256' }),
     });
     expect(whPatch.status).toBe(200);
+    expect(await whPatch.json()).toMatchObject({ inboundSignatureHeader: 'x-hub-signature-256' });
     const whDel = await fetch(`${server.url}/admin/api/webhooks/${encodeURIComponent(wh.id)}`, {
       method: 'DELETE',
       headers: hdr,

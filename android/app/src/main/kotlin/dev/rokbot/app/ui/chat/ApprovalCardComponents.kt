@@ -492,6 +492,27 @@ fun ApprovalCardView(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                        val workerSrc = item.source?.takeIf { it.kind == "worker" }
+                        if (workerSrc != null) {
+                            val workerLabel = workerSrc.workerName?.takeIf { it.isNotBlank() }
+                                ?: workerSrc.subagentType?.takeIf { it.isNotBlank() }
+                                ?: "worker"
+                            Surface(
+                                shape = RoundedCornerShape(RokBotRadius.pill),
+                                color = colors.bgSurface2,
+                                modifier = Modifier.padding(end = 6.dp)
+                            ) {
+                                Text(
+                                    text = tr("后台任务: $workerLabel", "Worker: $workerLabel"),
+                                    color = colors.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                         if (remainingSec > 0L) {
                             val m = remainingSec / 60L
                             val s = remainingSec % 60L
@@ -1360,6 +1381,33 @@ fun ApprovalDetailSheet(
 
             if (!item.subtitle.isNullOrBlank()) {
                 Text(item.subtitle, color = colors.textSecondary, fontSize = 13.5.sp)
+            }
+            val workerSrc = item.source?.takeIf { it.kind == "worker" }
+            if (workerSrc != null) {
+                val workerLabel = workerSrc.workerName?.takeIf { it.isNotBlank() }
+                    ?: workerSrc.subagentType?.takeIf { it.isNotBlank() }
+                    ?: "worker"
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.bgSurface2,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = tr("来源 Worker: $workerLabel", "Source Worker: $workerLabel"),
+                            color = colors.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (!workerSrc.taskSummary.isNullOrBlank()) {
+                            Text(
+                                text = workerSrc.taskSummary,
+                                color = colors.textPrimary,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
             }
             if (codeText.isNotBlank()) {
                 Surface(

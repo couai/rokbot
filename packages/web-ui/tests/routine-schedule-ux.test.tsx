@@ -39,6 +39,105 @@ describe('routine schedule UX', () => {
     vi.restoreAllMocks();
   });
 
+  it('saves and clears a single custom inbound webhook header', async () => {
+    setupLang('en');
+    vi.spyOn(api, 'getAgentAutomations').mockResolvedValue([{
+      id: 'codeup-webhook',
+      agentId: 'bot-codeup',
+      name: 'Codeup',
+      cron: '',
+      prompt: 'Handle push',
+      enabled: true,
+      triggerType: 'webhook',
+      schedule: { kind: 'webhook' },
+    }] as never[]);
+    vi.spyOn(api, 'getAutomationRuns').mockResolvedValue([]);
+    const credential = {
+      automationId: 'codeup-webhook',
+      webhookUrl: '/webhooks/trigger/codeup-webhook',
+      key: 'test-key',
+      inboundTokenHeader: null,
+      inboundSignatureHeader: null,
+    };
+    vi.spyOn(api, 'getAutomationWebhookCredential').mockResolvedValue(credential);
+    const saved = vi.spyOn(api, 'updateAutomationWebhook')
+      .mockResolvedValueOnce({
+        ...credential,
+        inboundTokenHeader: 'x-codeup-token',
+        header: 'x-codeup-token: test-key',
+      })
+      .mockResolvedValueOnce(credential);
+
+    render(<RoutinesSubTab agentId="bot-codeup" />);
+    await userEvent.click(await screen.findByTestId('routine-item-codeup-webhook'));
+    const header = await screen.findByRole('textbox', { name: 'Custom Inbound Header' });
+    expect(header).toHaveValue('');
+    expect(header).toHaveAttribute('placeholder', 'X-Rokbot-Token');
+    await userEvent.type(header, 'X-Codeup-Token');
+    await userEvent.click(screen.getByTestId('routine-webhook-save-config'));
+    expect(saved).toHaveBeenNthCalledWith(1, 'codeup-webhook', {
+      targetUrl: '',
+      headers: {},
+      inboundTokenHeader: 'X-Codeup-Token',
+    });
+    await waitFor(() => expect(screen.getByTestId('routine-webhook-header')).toHaveTextContent('x-codeup-token:'));
+
+    await userEvent.clear(header);
+    await userEvent.click(screen.getByTestId('routine-webhook-save-config'));
+    expect(saved).toHaveBeenNthCalledWith(2, 'codeup-webhook', {
+      targetUrl: '',
+      headers: {},
+      inboundTokenHeader: null,
+    });
+    await waitFor(() => expect(screen.getByTestId('routine-webhook-header')).toHaveTextContent('Authorization: Bearer'));
+  });
+
+  it('preserves signature authentication when saving or editing inbound webhook headers', async () => {
+    setupLang('en');
+    vi.spyOn(api, 'getAgentAutomations').mockResolvedValue([{
+      id: 'signed-hook',
+      agentId: 'bot-signed-hook',
+      name: 'Signed webhook',
+      cron: '',
+      prompt: 'Handle push',
+      enabled: true,
+      triggerType: 'webhook',
+      schedule: { kind: 'webhook' },
+    }] as never[]);
+    vi.spyOn(api, 'getAutomationRuns').mockResolvedValue([]);
+    const credential = {
+      automationId: 'signed-hook',
+      webhookUrl: '/webhooks/trigger/signed-hook',
+      inboundTokenHeader: 'x-codeup-token',
+      inboundSignatureHeader: 'x-hub-signature-256',
+    };
+    const signatureOnly = { ...credential, inboundTokenHeader: null };
+    vi.spyOn(api, 'getAutomationWebhookCredential').mockResolvedValue(credential);
+    const saved = vi.spyOn(api, 'updateAutomationWebhook')
+      .mockResolvedValueOnce(credential)
+      .mockResolvedValueOnce(signatureOnly)
+      .mockResolvedValueOnce({ ...signatureOnly, inboundSignatureHeader: 'x-new-signature' });
+
+    render(<RoutinesSubTab agentId="bot-signed-hook" />);
+    await userEvent.click(await screen.findByTestId('routine-item-signed-hook'));
+    const token = await screen.findByRole('textbox', { name: 'Custom Inbound Header' });
+    expect(token).toHaveValue('x-codeup-token');
+    const save = screen.getByTestId('routine-webhook-save-config');
+    await userEvent.click(save);
+    expect(saved).toHaveBeenNthCalledWith(1, 'signed-hook', { targetUrl: '', headers: {} });
+
+    await userEvent.clear(token);
+    await userEvent.click(save);
+    expect(saved).toHaveBeenNthCalledWith(2, 'signed-hook', { targetUrl: '', headers: {}, inboundTokenHeader: null });
+
+    const signature = await screen.findByRole('textbox', { name: 'Custom Inbound Signature Header' });
+    expect(signature).toHaveValue('x-hub-signature-256');
+    await userEvent.clear(signature);
+    await userEvent.type(signature, 'X-New-Signature');
+    await userEvent.click(save);
+    expect(saved).toHaveBeenNthCalledWith(3, 'signed-hook', { targetUrl: '', headers: {}, inboundSignatureHeader: 'X-New-Signature' });
+  });
+
   it('renders human-readable schedules, next run time, timezone hint, and fixes event/manual display', async () => {
     setupLang('zh');
     const tz = differentTimeZone();

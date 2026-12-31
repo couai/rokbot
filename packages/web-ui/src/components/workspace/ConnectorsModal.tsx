@@ -39,6 +39,7 @@ import {
   type LoadedConnectorPackInfo,
 } from '@/transport';
 import { getDesktopBridge, type CuaActionLogEntry } from '@/transport/desktop-bridge';
+import { formatShortcutDisplay } from '@/components/settings/ShortcutRecorder';
 import { RokBotSwitch } from '@/components/common/RokBotSwitch';
 import type { ConnectorsTab } from '@/stores/ui-store';
 import { ConnectorAuthModal, type ConnectorAuthModalTarget } from './ConnectorAuthModal';
@@ -121,6 +122,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
   const tab = embedded ? embeddedTab : storeTab;
   const cuaStatus = useUiStore((s) => s.cuaStatus);
   const setCuaStatus = useUiStore((s) => s.setCuaStatus);
+  const cuaEmergencyStopShortcut = useUiStore((s) => s.cuaEmergencyStopShortcut);
   const openLightbox = useUiStore((s) => s.openLightbox);
   const openSettings = useUiStore((s) => s.openSettings);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -206,6 +208,12 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
   const [pluginBusy, setPluginBusy] = useState(false);
 
   const bridge = getDesktopBridge();
+  const isMac =
+    bridge?.platform === 'darwin' ||
+    (typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent || ''));
+  const cuaStopDisplay = cuaEmergencyStopShortcut.trim()
+    ? formatShortcutDisplay(cuaEmergencyStopShortcut, lang, isMac)
+    : '';
 
   const loadCuaActionLog = useCallback(async () => {
     if (!bridge?.cua?.actionLog) return;
@@ -1115,11 +1123,17 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                       )}
                     </div>
                     <p className="text-[12px] text-[var(--rok-text-secondary)] truncate mt-0.5">
-                      {bi(
-                        '屏幕采集、UI 树与键鼠操控（CmdOrCtrl+Shift+. 一键急停）',
-                        'Screen capture, UI tree & input control (CmdOrCtrl+Shift+. to stop)',
-                        lang,
-                      )}
+                      {cuaStopDisplay
+                        ? bi(
+                            `屏幕采集、UI 树与键鼠操控（${cuaStopDisplay} 一键急停）`,
+                            `Screen capture, UI tree & input control (${cuaStopDisplay} to stop)`,
+                            lang,
+                          )
+                        : bi(
+                            '屏幕采集、UI 树与键鼠操控（全局急停快捷键暂未配置）',
+                            'Screen capture, UI tree & input control (global stop shortcut not set)',
+                            lang,
+                          )}
                     </p>
                   </div>
                 </div>

@@ -151,6 +151,100 @@ function resolveSenderLabel(target: TolerantTranscriptEntry): string {
   return 'message';
 }
 
+export function collectUserEntryDetails(
+  db: HostDatabase,
+  conversationAgentId: string,
+  target: TolerantTranscriptEntry,
+): { text: string; labels: string[]; transcripts: string[]; replyTo?: string } {
+  const labels: string[] = [];
+  const transcripts: string[] = [];
+  const seenLabels = new Set<string>();
+  const addLabel = (l: string) => {
+    const clean = l.trim();
+    if (!clean || seenLabels.has(clean)) return;
+    seenLabels.add(clean);
+    labels.push(clean);
+  };
+
+  let text = '';
+  let replyTo =
+    typeof (target as { replyTo?: unknown }).replyTo === 'string' &&
+    (target as { replyTo: string }).replyTo.trim()
+      ? (target as { replyTo: string }).replyTo.trim()
+      : undefined;
+
+  if (target.kind === 'message') {
+    const m = target as {
+      role?: string;
+      content?: unknown;
+      caption?: unknown;
+      message?: Record<string, unknown>;
+    } & Record<string, unknown>;
+    const rawText =
+      typeof m.content === 'string' && m.content
+        ? m.content
+        : typeof m.caption === 'string' && m.caption
+          ? m.caption
+          : typeof m.message?.content === 'string'
+            ? m.message.content
+            : '';
+    text = rawText;
+
+    const inlineAtts = collectAttachmentLabelsFromRecord(m);
+    for (const l of inlineAtts.labels) addLabel(l);
+    transcripts.push(...inlineAtts.transcripts);
+    if (m.message) {
+      const msgAtts = collectAttachmentLabelsFromRecord(m.message);
+      for (const l of msgAtts.labels) addLabel(l);
+      transcripts.push(...msgAtts.transcripts);
+    }
+
+    for (const sib of resolveBatchSiblings(db, conversationAgentId, target)) {
+      if (sib.kind !== 'user-attachment') continue;
+      const att = sib as Record<string, unknown>;
+      addLabel(extractAttachmentLabel(att));
+      if (typeof att.transcript === 'string' && att.transcript.trim()) {
+        transcripts.push(att.transcript.trim());
+      }
+      if (!replyTo && typeof (sib as { replyTo?: unknown }).replyTo === 'string' && (sib as { replyTo: string }).replyTo.trim()) {
+        replyTo = (sib as { replyTo: string }).replyTo.trim();
+      }
+    }
+  } else if (target.kind === 'user-attachment') {
+    const att = target as Record<string, unknown>;
+    addLabel(extractAttachmentLabel(att));
+    if (typeof att.transcript === 'string' && att.transcript.trim()) {
+      transcripts.push(att.transcript.trim());
+    }
+    text =
+      typeof att.content === 'string' && att.content.trim()
+        ? att.content
+        : typeof att.caption === 'string' && att.caption.trim()
+          ? att.caption
+          : '';
+    for (const sib of resolveBatchSiblings(db, conversationAgentId, target)) {
+      if (sib.id === target.id) continue;
+      if (sib.kind === 'user-attachment') {
+        const sibAtt = sib as Record<string, unknown>;
+        addLabel(extractAttachmentLabel(sibAtt));
+        if (typeof sibAtt.transcript === 'string' && sibAtt.transcript.trim()) {
+          transcripts.push(sibAtt.transcript.trim());
+        }
+      } else if (sib.kind === 'message' && (sib as { role?: string }).role === 'user' && !normalizeInlineText(text)) {
+        const sibContent = (sib as { content?: unknown }).content;
+        if (typeof sibContent === 'string' && sibContent.trim()) {
+          text = sibContent;
+        }
+      }
+      if (!replyTo && typeof (sib as { replyTo?: unknown }).replyTo === 'string' && (sib as { replyTo: string }).replyTo.trim()) {
+        replyTo = (sib as { replyTo: string }).replyTo.trim();
+      }
+    }
+  }
+
+  return { text, labels, transcripts: [...new Set(transcripts.filter(Boolean))], replyTo };
+}
+
 function extractEntrySummary(
   db: HostDatabase,
   conversationAgentId: string,

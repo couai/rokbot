@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS agents (
   is_group INTEGER NOT NULL DEFAULT 0,
   execution_mode TEXT NOT NULL DEFAULT 'inherit',
   voice_json TEXT NOT NULL DEFAULT '{}',
+  current_topic_epoch INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
@@ -126,6 +127,7 @@ CREATE TABLE IF NOT EXISTS transcript_entries (
   kind TEXT NOT NULL,
   timestamp_ms INTEGER NOT NULL,
   branched INTEGER NOT NULL DEFAULT 0,
+  topic_epoch INTEGER NOT NULL DEFAULT 0,
   client_nonce TEXT,
   batch_id TEXT,
   request_id TEXT,
@@ -137,6 +139,18 @@ CREATE TABLE IF NOT EXISTS transcript_entries (
 CREATE INDEX IF NOT EXISTS idx_transcript_agent_seq ON transcript_entries(agent_id, seq);
 CREATE INDEX IF NOT EXISTS idx_transcript_nonce ON transcript_entries(agent_id, client_nonce);
 CREATE INDEX IF NOT EXISTS idx_transcript_agent_branched_kind_seq ON transcript_entries(agent_id, branched, kind, seq DESC);
+
+CREATE TABLE IF NOT EXISTS conversation_topics (
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  epoch INTEGER NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  started_at_ms INTEGER NOT NULL,
+  archived_at_ms INTEGER,
+  summary_entry_id TEXT,
+  carry_summary INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (agent_id, epoch)
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_topics_agent_epoch ON conversation_topics(agent_id, epoch DESC);
 
 ${SEND_NONCES_SQL}
 

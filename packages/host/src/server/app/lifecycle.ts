@@ -16,7 +16,7 @@ import type { HttpServices } from './context.js';
 
 interface LifecycleServices extends Pick<HttpServices,
   | 'db' | 'bus' | 'kernel' | 'scheduler' | 'updates' | 'tailcat' | 'connectors'
-  | 'modelOAuth' | 'workbenchRuntime' | 'agyRuntime' | 'voice' | 'localExec' | 'boxManager'
+  | 'modelOAuth' | 'workbenchRuntime' | 'agyRuntime' | 'voice' | 'localExec' | 'boxManager' | 'router'
 > {
   readonly httpServer: Server;
   readonly teach: TeachRecordingService;
@@ -95,6 +95,10 @@ export class HostLifecycle {
       });
     }
     this.restoreCompactionArchivedEntries();
+    const normalizedContextModes = this.services.router.normalizeLegacyContextModes();
+    if (normalizedContextModes > 0) {
+      console.log(`[rokbot-host] Marked ${normalizedContextModes} legacy model profile(s) with an explicit context mode (a zero threshold becomes manual)`);
+    }
     // Settles approval cards that expired while the Host was down and keeps watching the rest.
     kernel.approvalExpiry.start();
     const maxBindAttempts = process.env.ROKBOT_HANDOFF_WAIT_PID ? 60 : 1;

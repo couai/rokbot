@@ -77,8 +77,14 @@ export interface WorkerParams {
   /** Optional explicit routing scenario override (e.g. 'review' for independent model reviews). */
   scenario?: ScenarioKey;
   initialImages?: Array<{ mimeType: string; base64: string }>;
+  /** Originating user message entry ID for non-fork workers (prevents tail guesses in group chats). */
+  sourceUserEntryId?: string;
+  /** Set false for autonomous non-user loops (e.g. Ralph/Workflow) that should not quote a prior user turn. */
+  attachSourceUserContext?: boolean;
   /** Seamless hand-off originated from an unanswered user turn: wakeup MUST deliver a visible reply. */
   requireParentReport?: boolean;
+  /** User explicitly asked to be told the outcome once the background worker finishes. */
+  notifyOnComplete?: boolean;
   targetUserEntryId?: string;
   targetUserSeq?: number;
   targetUserPrompt?: string;

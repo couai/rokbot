@@ -413,9 +413,10 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
             '<div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end">' +
             '<div class="field-group hero-quick-field" style="margin:0;width:160px"><label class="field-label">' + esc(t('上下文窗口', 'Context Window')) + '</label><input class="input mono" id="heroCtxInput" style="height:32px;font-size:12.5px" placeholder="1m / 200k / 128000" value="' + esc(curCtxShort) + '" /></div>' +
             '<div class="field-group hero-quick-field" style="margin:0;width:160px"><label class="field-label">' + esc(t('自动压缩阈值', 'Compaction Threshold')) + '</label><input class="input mono" id="heroSumInput" style="height:32px;font-size:12.5px" placeholder="400k / 75%" value="' + esc(curSumShort) + '" /></div>' +
+            '<div class="field-group hero-quick-field" style="margin:0"><label class="field-label">' + esc(t('压缩模式', 'Compaction')) + '</label>' + contextModeSelectHtml('heroContextMode', contextModeOf(defProfile), ' style="height:32px;font-size:12.5px"') + '</div>' +
             '<button type="button" class="btn btn-sm" id="heroSaveCtxBtn" style="height:32px">' + esc(t('保存生效', 'Save & Apply')) + '</button>' +
             '</div>' +
-            contextModeHintHtml(defProfile) +
+            '<div id="heroContextModeHint">' + contextModeHintHtml(defProfile) + '</div>' +
             '<div style="font-size:11px;color:var(--text-muted)">' + esc(t('支持简写（如 128k、200k、1m）或精确 token 数；仅修改当前主模型，不会被备用模型压低。', 'Supports shorthand (128k, 200k, 1m) or exact tokens; updates only this model without being clamped by fallbacks.')) + '</div>' +
             '</div>'
           : '<div style="display:flex;flex-direction:column;gap:8px">' +
@@ -955,6 +956,40 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
             '<input class="input mono" id="adaptiveClassifierModel" data-rok-combo="1" data-rok-combo-options="' + esc(JSON.stringify(dlOpts)) + '" style="flex:1;min-width:220px;height:32px;font-size:12px" placeholder="' + esc(t('如 gemini-decision-1 或 profileId / providerId/modelId', 'e.g. gemini-decision-1, profileId, or providerId/modelId')) + '" value="' + esc(arModel) + '" />' +
             '</div>' +
             tierRowsHtml +
+            '</div>' +
+            '</div>'
+          );
+        })() +
+
+        (function () {
+          var cd = globalCompactionDefaults();
+          var cdMode = cd.mode === 'manual' ? 'manual' : 'auto';
+          var cdThr = typeof cd.thresholdTokens === 'number' ? String(cd.thresholdTokens) : '';
+          var inheritCount = ((cfg && cfg.profiles) || []).filter(function (p) { return contextModeOf(p) === 'inherit'; }).length;
+          return (
+            '<div class="card-flush" style="margin-bottom:16px" id="compactionDefaultsCard">' +
+            '<div class="row" style="padding:14px 18px;border-bottom:1px solid var(--border-subtle);justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+            '<div><strong style="font-size:14px">' + esc(t('压缩默认设置', 'Compaction Defaults')) + '</strong>' +
+            '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('压缩模式选「继承全局」的模型（当前 ' + inheritCount + ' 个）按这里的设置工作；模型自己选了自动/手动的以模型为准。', 'Models whose context mode is "inherit" (' + inheritCount + ' now) follow these settings; models set to auto/manual keep their own.')) + '</div></div>' +
+            '<div class="row" style="gap:10px;align-items:center">' +
+            '<button type="button" class="btn btn-secondary btn-sm" id="saveCompactionDefaultsBtn">' + esc(t('保存', 'Save')) + '</button>' +
+            '</div>' +
+            '</div>' +
+            '<div style="padding:14px 18px;display:flex;flex-direction:column;gap:10px">' +
+            '<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">' +
+            '<span style="min-width:86px;font-size:12.5px;font-weight:600;color:var(--text-secondary)">' + esc(t('压缩模式', 'Mode')) + '</span>' +
+            '<select class="select" data-select-compact="1" id="compactionDefaultsMode" style="width:132px;flex-shrink:0">' +
+            '<option value="auto"' + (cdMode === 'auto' ? ' selected' : '') + '>' + esc(t('自动', 'auto')) + '</option>' +
+            '<option value="manual"' + (cdMode === 'manual' ? ' selected' : '') + '>' + esc(t('手动', 'manual')) + '</option>' +
+            '</select>' +
+            '<span style="font-size:11.5px;color:var(--text-muted)">' + esc(t('自动 = 到阈值触发压缩；手动 = 不自动压缩', 'auto = compact at the threshold; manual = never compact automatically')) + '</span>' +
+            '</div>' +
+            '<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">' +
+            '<span style="min-width:86px;font-size:12.5px;font-weight:600;color:var(--text-secondary)">' + esc(t('全局阈值', 'Threshold')) + '</span>' +
+            '<input class="input mono" id="compactionDefaultsThreshold" style="width:180px;height:32px;font-size:12px" placeholder="' + esc(t('96k / 400k，留空按模型自动算', '96k / 400k; empty = derived per model')) + '" value="' + esc(cdThr) + '" />' +
+            '<span style="font-size:11.5px;color:var(--text-muted)">' + esc(t('自动模式下生效；留空 = 不设全局阈值', 'Applies in auto mode; empty = no global threshold')) + '</span>' +
+            '</div>' +
+            '<div id="compactionDefaultsHint" style="font-size:11.5px;color:var(--text-muted)">' + compactionDefaultsHintHtml(cdMode, cdThr) + '</div>' +
             '</div>' +
             '</div>'
           );

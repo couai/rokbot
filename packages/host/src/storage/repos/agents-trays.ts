@@ -691,6 +691,7 @@ function mapAgentRecord(self: AgentStore, r: Record<string, unknown>): AgentReco
     origin: String(r.origin ?? 'user'),
     isGroup: Boolean(r.is_group),
     voice: safeJsonParse(String(r.voice_json ?? '{}'), {}),
+    currentTopicEpoch: Number(r.current_topic_epoch ?? 0),
     createdAtMs: Number(r.created_at_ms),
     updatedAtMs: Number(r.updated_at_ms),
   };

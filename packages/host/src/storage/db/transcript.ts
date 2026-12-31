@@ -1,9 +1,29 @@
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
-import type { AgentRecord, SearchHitRow, CompactionArchiveRestoreReport } from '../db-types.js';
+import type { AgentRecord, ConversationTopicRow, SearchHitRow, CompactionArchiveRestoreReport } from '../db-types.js';
 import * as transcript from '../repos/transcript.js';
 import type { RepositoryContext } from './repository-context.js';
 
 export const transcriptMethods = {
+  getCurrentTopicEpoch(agentId: string): number {
+    return transcript.getCurrentTopicEpoch(this, agentId);
+  },
+
+  getTranscriptEntryTopicEpoch(agentId: string, entryId: string): number | null {
+    return transcript.getTranscriptEntryTopicEpoch(this, agentId, entryId);
+  },
+
+  listConversationTopics(agentId: string): ConversationTopicRow[] {
+    return transcript.listConversationTopics(this, agentId);
+  },
+
+  hasArchivedTopics(agentId: string): boolean {
+    return transcript.hasArchivedTopics(this, agentId);
+  },
+
+  getCurrentTopicTail(agentId: string, limit = 40): TolerantTranscriptEntry[] {
+    return transcript.getCurrentTopicTail(this, agentId, limit);
+  },
+
   nextSeq(agentId: string): number {
     return transcript.nextSeq(this, agentId);
   },
@@ -138,6 +158,7 @@ export const transcriptMethods = {
     beforeSeq?: number;
     singleAgentId?: string;
     perBotCap?: number;
+    includeArchived?: boolean;
   }): { matches: SearchHitRow[]; nextCursor?: string; scannedUntilMs?: number; isComplete: boolean; nextBeforeSeq?: number } {
     return transcript.searchTranscriptEntries(this, params);
   },
@@ -187,6 +208,13 @@ export const transcriptMethods = {
 
   getTurnMarkersInRange(agentId: string, minSeq: number, maxSeq: number): transcript.TurnMarkerRow[] {
     return transcript.getTurnMarkersInRange(this, agentId, minSeq, maxSeq);
+  },
+
+  archiveTranscriptTopic(
+    agentId: string,
+    opts?: { carrySummaryText?: string | null; title?: string },
+  ): transcript.ArchiveTranscriptTopicResult {
+    return transcript.archiveTranscriptTopic(this, agentId, opts);
   },
 
   clearTranscript(agentId: string): void {

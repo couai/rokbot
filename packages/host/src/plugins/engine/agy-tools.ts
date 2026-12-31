@@ -19,7 +19,7 @@ import {
   updateAgyConversation,
   type AgyImageMediaInput,
 } from '../agy-remote-client.js';
-import type { PluginTriggerEngine } from '../triggers.js';
+import type { PluginTriggerEngine, PluginTriggerRecord } from '../triggers.js';
 import type { InstalledPluginRecord } from '../types.js';
 
 export interface AgyTaskEvent {
@@ -38,6 +38,120 @@ interface AgyToolHost {
   updateConfig(pluginId: string, patch: Record<string, unknown>): InstalledPluginRecord;
   redactPluginConfig(config: Record<string, unknown>): Record<string, unknown>;
   onAgyTaskEvent?: (ev: AgyTaskEvent) => void;
+}
+
+interface EnsureAgyWatchInput {
+  host: AgyToolHost;
+  callerAgentId: string;
+  userId: string;
+  args: Record<string, unknown>;
+  conversationId: string;
+  defaultTriggerName: string;
+  title?: string;
+  projectId?: string;
+  projectName?: string;
+}
+
+function ensureAgyTaskWatchAndTrigger(input: EnsureAgyWatchInput): PluginTriggerRecord | null {
+  const { host, callerAgentId, userId, args, conversationId, defaultTriggerName, title, projectId, projectName } = input;
+  const convId = conversationId.trim();
+  const notifyOnDone = args.notifyOnDone !== false;
+  const triggers = host.getTriggers();
+
+  let trigger: PluginTriggerRecord | null = null;
+  let notifyAgentId = callerAgentId;
+
+  if (notifyOnDone && triggers && convId) {
+    const explicitAgentId =
+      typeof args.notifyAgentId === 'string' && args.notifyAgentId.trim() ? args.notifyAgentId.trim() : undefined;
+    const explicitAgentName =
+      typeof args.notifyAgentName === 'string' && args.notifyAgentName.trim() ? args.notifyAgentName.trim() : undefined;
+    const explicitEvents = Array.isArray(args.notifyEvents)
+      ? args.notifyEvents.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+      : undefined;
+    const explicitPrompt = typeof args.notifyPrompt === 'string' ? args.notifyPrompt : undefined;
+
+    const resolvedBot = triggers.resolveTargetBot({
+      agentId: explicitAgentId,
+      agentName: explicitAgentName,
+      fallbackAgentId: callerAgentId,
+      pluginId: AGY_REMOTE_PLUGIN_ID,
+      userId,
+    });
+    const targetAgentId = resolvedBot.agentId || explicitAgentId || callerAgentId;
+
+    const enabledForConv = triggers
+      .listEnabledTriggers(AGY_REMOTE_PLUGIN_ID)
+      .filter(
+        (t) =>
+          t.ownerUserId === userId &&
+          t.pluginId === AGY_REMOTE_PLUGIN_ID &&
+          t.conversationId.trim() === convId,
+      );
+    const existing =
+      enabledForConv.find((t) => t.agentId === targetAgentId) ??
+      enabledForConv.find((t) => !t.agentId);
+
+    if (existing) {
+      const mergedEvents = explicitEvents
+        ? explicitEvents.length > 0
+          ? explicitEvents
+          : ['task_done']
+        : existing.events.includes('*') || existing.events.includes('task_done')
+          ? existing.events
+          : [...existing.events, 'task_done'];
+      const mergedAction = existing.action === 'both' || existing.action === 'notify' ? 'both' : 'wake';
+      trigger = triggers.createTrigger(
+        {
+          id: existing.id,
+          name: existing.name,
+          pluginId: AGY_REMOTE_PLUGIN_ID,
+          conversationId: convId,
+          ...(projectId ? { projectId } : {}),
+          ...(projectName ? { projectName } : {}),
+          agentId: resolvedBot.agentId || undefined,
+          agentName: resolvedBot.agentName || undefined,
+          events: mergedEvents,
+          oneShot: existing.oneShot,
+          action: mergedAction,
+          minElapsedSec: 0,
+          ...(explicitPrompt !== undefined ? { promptTemplate: explicitPrompt } : {}),
+        },
+        { userId, createdByAgentId: callerAgentId },
+      );
+    } else {
+      trigger = triggers.createTrigger(
+        {
+          name: defaultTriggerName,
+          pluginId: AGY_REMOTE_PLUGIN_ID,
+          conversationId: convId,
+          projectId,
+          projectName,
+          agentId: explicitAgentId,
+          agentName: explicitAgentName,
+          events: explicitEvents && explicitEvents.length > 0 ? explicitEvents : ['task_done'],
+          oneShot: true,
+          action: 'wake',
+          minElapsedSec: 0,
+          promptTemplate: explicitPrompt,
+        },
+        { userId, createdByAgentId: callerAgentId },
+      );
+    }
+    notifyAgentId = trigger.agentId || targetAgentId;
+  }
+
+  if (convId) {
+    host.onAgyTaskEvent?.({
+      kind: 'started',
+      conversationId: convId,
+      agentId: notifyAgentId,
+      ownerUserId: userId,
+      ...(title ? { title } : {}),
+    });
+  }
+
+  return trigger;
 }
 
 export async function executeAgyExtendedTool(
@@ -184,34 +298,17 @@ export async function executeAgyExtendedTool(
         tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
         mountPrefix: AGY_REMOTE_MOUNT_PREFIX,
       });
-      let trigger = null;
-      const triggers = host.getTriggers();
-      if (args.notifyOnDone && triggers) {
-        trigger = triggers.createTrigger(
-          {
-            name: `完成提醒 · ${created.title.slice(0, 40)}`,
-            pluginId: AGY_REMOTE_PLUGIN_ID,
-            conversationId: created.id,
-            projectId: created.projectId || undefined,
-            projectName: created.projectName || undefined,
-            agentId: typeof args.notifyAgentId === 'string' ? args.notifyAgentId : undefined,
-            agentName: typeof args.notifyAgentName === 'string' ? args.notifyAgentName : undefined,
-            events: Array.isArray(args.notifyEvents) ? (args.notifyEvents as string[]) : ['task_done'],
-            oneShot: true,
-            action: 'wake',
-            minElapsedSec: 0,
-            promptTemplate: typeof args.notifyPrompt === 'string' ? args.notifyPrompt : undefined,
-          },
-          { userId, createdByAgentId: agentId },
-        );
-        host.onAgyTaskEvent?.({
-          kind: 'started',
-          conversationId: created.id,
-          agentId: trigger.agentId,
-          ownerUserId: userId,
-          title: created.title,
-        });
-      }
+      const trigger = ensureAgyTaskWatchAndTrigger({
+        host,
+        callerAgentId: agentId,
+        userId,
+        args,
+        conversationId: created.id,
+        defaultTriggerName: `完成提醒 · ${created.title.slice(0, 40)}`,
+        title: created.title,
+        projectId: created.projectId || undefined,
+        projectName: created.projectName || undefined,
+      });
       return { output: { ...created, trigger } };
     }
     if (toolName === 'plugin_agy_remote_send_message') {
@@ -222,43 +319,39 @@ export async function executeAgyExtendedTool(
         images: loadedImages.length > 0 ? loadedImages : undefined,
         mountPrefix: AGY_REMOTE_MOUNT_PREFIX,
       });
-      let trigger = null;
-      const triggers = host.getTriggers();
-      if (args.notifyOnDone && triggers) {
-        trigger = triggers.createTrigger(
-          {
-            name: `跟进提醒 · ${sent.conversationId.slice(0, 8)}`,
-            pluginId: AGY_REMOTE_PLUGIN_ID,
-            conversationId: sent.conversationId,
-            agentId: typeof args.notifyAgentId === 'string' ? args.notifyAgentId : undefined,
-            agentName: typeof args.notifyAgentName === 'string' ? args.notifyAgentName : undefined,
-            events: Array.isArray(args.notifyEvents) ? (args.notifyEvents as string[]) : ['task_done'],
-            oneShot: true,
-            action: 'wake',
-            minElapsedSec: 0,
-            promptTemplate: typeof args.notifyPrompt === 'string' ? args.notifyPrompt : undefined,
-          },
-          { userId, createdByAgentId: agentId },
-        );
-        host.onAgyTaskEvent?.({
-          kind: 'started',
-          conversationId: sent.conversationId,
-          agentId: trigger.agentId,
-          ownerUserId: userId,
-        });
-      }
+      const trigger = ensureAgyTaskWatchAndTrigger({
+        host,
+        callerAgentId: agentId,
+        userId,
+        args,
+        conversationId: sent.conversationId,
+        defaultTriggerName: `跟进提醒 · ${sent.conversationId.slice(0, 8)}`,
+      });
       return { output: { ...sent, trigger } };
     }
     if (toolName === 'plugin_agy_remote_cancel_task') {
-      const convId = String(args.conversationId ?? '');
+      const convId = String(args.conversationId ?? '').trim();
       const result = await cancelAgyTask(baseUrl, {
         conversationId: convId,
         killBackgroundTasks: typeof args.killBackgroundTasks === 'boolean' ? args.killBackgroundTasks : true,
         force: Boolean(args.force),
       });
+      const triggers = host.getTriggers();
+      if (triggers && result.conversationId) {
+        for (const t of triggers.listEnabledTriggers(AGY_REMOTE_PLUGIN_ID)) {
+          if (
+            t.ownerUserId === userId &&
+            t.pluginId === AGY_REMOTE_PLUGIN_ID &&
+            t.oneShot &&
+            t.conversationId.trim() === result.conversationId
+          ) {
+            triggers.deleteTrigger(t.id, { userId });
+          }
+        }
+      }
       host.onAgyTaskEvent?.({
         kind: 'cancelled',
-        conversationId: convId,
+        conversationId: result.conversationId,
         ownerUserId: userId,
       });
       return { output: result };

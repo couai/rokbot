@@ -79,7 +79,19 @@ export function filterModelVisibleTranscriptEntries<T extends TolerantTranscript
 interface RawSqliteHandle {
   prepare: (sql: string) => {
     all: (...params: unknown[]) => Array<Record<string, unknown>>;
+    get?: (...params: unknown[]) => Record<string, unknown> | undefined;
   };
+}
+
+function readCurrentTopicEpoch(sqlite: RawSqliteHandle, agentId: string): number {
+  try {
+    const stmt = sqlite.prepare('SELECT current_topic_epoch FROM agents WHERE id = ?');
+    const row = typeof stmt.get === 'function' ? stmt.get(agentId) : stmt.all(agentId)[0];
+    const val = row?.current_topic_epoch;
+    return typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : 0;
+  } catch {
+    return 0;
+  }
 }
 
 export interface ActiveTranscriptReader {
@@ -89,6 +101,7 @@ export interface ActiveTranscriptReader {
     limit?: number,
     opts?: ActiveTranscriptOptions,
   ) => TolerantTranscriptEntry[];
+  getCurrentTopicEpoch?: (agentId: string) => number;
   db?: { prepare: (sql: string) => unknown };
 }
 
@@ -96,16 +109,17 @@ function resolveExcludedRequestIdsAfterSeq(
   sqlite: RawSqliteHandle,
   agentId: string,
   afterSeq: number,
+  topicEpoch: number,
 ): Set<string> {
   const excludedRequestIds = new Set<string>();
   const markerRows = sqlite
     .prepare(
       `SELECT request_id, payload_json FROM transcript_entries
-       WHERE agent_id = ? AND branched = 0 AND seq > ?
+       WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq > ?
          AND kind = 'turn-ended'
          AND payload_json LIKE '%contextExcluded%'`,
     )
-    .all(agentId, afterSeq) as Array<{ request_id: string | null; payload_json: string }>;
+    .all(agentId, topicEpoch, afterSeq) as Array<{ request_id: string | null; payload_json: string }>;
 
   for (const row of markerRows) {
     try {
@@ -134,13 +148,13 @@ function resolveExcludedRequestIdsAfterSeq(
   const candidateRows = sqlite
     .prepare(
       `SELECT kind, id, request_id, payload_json FROM transcript_entries
-       WHERE agent_id = ? AND branched = 0 AND seq > ?
+       WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq > ?
          AND request_id IS NOT NULL AND request_id <> ''
          AND kind IN ('message', 'send-message', 'render-card', 'user-attachment', 'voice-call')
          AND (kind <> 'send-message' OR substr(id, 1, 8) <> 'kickoff-')
          AND ${EXCLUDE_INTERNAL_PEER_SQL}`,
     )
-    .all(agentId, afterSeq) as Array<{
+    .all(agentId, topicEpoch, afterSeq) as Array<{
     kind: string;
     id: string;
     request_id: string;
@@ -170,6 +184,7 @@ function countModelVisibleActiveEntriesAfterSeq(
   sqlite: RawSqliteHandle,
   agentId: string,
   afterSeq: number,
+  topicEpoch: number,
   kindFilter: string,
   excludedRequestIds: ReadonlySet<string>,
 ): number {
@@ -183,19 +198,19 @@ function countModelVisibleActiveEntriesAfterSeq(
         ? sqlite
             .prepare(
               `SELECT seq, kind, id, request_id FROM transcript_entries
-               WHERE agent_id = ? AND branched = 0 AND seq > ?
+               WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq > ?
                  AND ${kindFilter} AND ${EXCLUDE_INTERNAL_PEER_SQL}
                ORDER BY seq DESC LIMIT ?`,
             )
-            .all(agentId, afterSeq, pageSize)
+            .all(agentId, topicEpoch, afterSeq, pageSize)
         : sqlite
             .prepare(
               `SELECT seq, kind, id, request_id FROM transcript_entries
-               WHERE agent_id = ? AND branched = 0 AND seq > ? AND seq < ?
+               WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq > ? AND seq < ?
                  AND ${kindFilter} AND ${EXCLUDE_INTERNAL_PEER_SQL}
                ORDER BY seq DESC LIMIT ?`,
             )
-            .all(agentId, afterSeq, beforeSeq, pageSize)
+            .all(agentId, topicEpoch, afterSeq, beforeSeq, pageSize)
     ) as Array<{ seq: number; kind: string; id: string; request_id: string | null }>;
 
     for (const row of rows) {
@@ -215,6 +230,7 @@ function fetchNewestModelVisibleEntries(
   sqlite: RawSqliteHandle,
   agentId: string,
   afterSeq: number,
+  topicEpoch: number,
   kindFilter: string,
   excludedRequestIds: ReadonlySet<string>,
   keepCount: number,
@@ -229,19 +245,19 @@ function fetchNewestModelVisibleEntries(
         ? sqlite
             .prepare(
               `SELECT seq, kind, id, request_id, payload_json FROM transcript_entries
-               WHERE agent_id = ? AND branched = 0 AND seq > ?
+               WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq > ?
                  AND ${kindFilter} AND ${EXCLUDE_INTERNAL_PEER_SQL}
                ORDER BY seq DESC LIMIT ?`,
             )
-            .all(agentId, afterSeq, pageSize)
+            .all(agentId, topicEpoch, afterSeq, pageSize)
         : sqlite
             .prepare(
               `SELECT seq, kind, id, request_id, payload_json FROM transcript_entries
-               WHERE agent_id = ? AND branched = 0 AND seq > ? AND seq < ?
+               WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq > ? AND seq < ?
                  AND ${kindFilter} AND ${EXCLUDE_INTERNAL_PEER_SQL}
                ORDER BY seq DESC LIMIT ?`,
             )
-            .all(agentId, afterSeq, beforeSeq, pageSize)
+            .all(agentId, topicEpoch, afterSeq, beforeSeq, pageSize)
     ) as Array<{
       seq: number;
       kind: string;
@@ -320,15 +336,20 @@ export function loadModelVisibleActiveTranscript(
   // Exact SQL-backed pagination path for histories exceeding `initialLimit`.
   if (db.db) {
     const sqlite = db.db as RawSqliteHandle;
+    const topicEpoch =
+      typeof db.getCurrentTopicEpoch === 'function'
+        ? db.getCurrentTopicEpoch(agentId)
+        : readCurrentTopicEpoch(sqlite, agentId);
     const kindFilter = opts?.excludeTurnMarkers
-      ? "kind NOT IN ('reasoning', 'thinking', 'context-compaction', 'turn-started', 'turn-ended')"
-      : "kind NOT IN ('reasoning', 'thinking', 'context-compaction')";
-    const excludedRequestIds = resolveExcludedRequestIdsAfterSeq(sqlite, agentId, afterSeq);
+      ? "kind NOT IN ('reasoning', 'thinking', 'context-compaction', 'topic-divider', 'turn-started', 'turn-ended')"
+      : "kind NOT IN ('reasoning', 'thinking', 'context-compaction', 'topic-divider')";
+    const excludedRequestIds = resolveExcludedRequestIdsAfterSeq(sqlite, agentId, afterSeq, topicEpoch);
     if (hasStride) {
       const total = countModelVisibleActiveEntriesAfterSeq(
         sqlite,
         agentId,
         afterSeq,
+        topicEpoch,
         kindFilter,
         excludedRequestIds,
       );
@@ -340,6 +361,7 @@ export function loadModelVisibleActiveTranscript(
         sqlite,
         agentId,
         afterSeq,
+        topicEpoch,
         kindFilter,
         excludedRequestIds,
         keepCount,
@@ -349,6 +371,7 @@ export function loadModelVisibleActiveTranscript(
       sqlite,
       agentId,
       afterSeq,
+      topicEpoch,
       kindFilter,
       excludedRequestIds,
       capped,

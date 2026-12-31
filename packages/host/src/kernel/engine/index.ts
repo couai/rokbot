@@ -1,4 +1,5 @@
 export * from './abort-drain.js';
+export * from './anchored-summary.js';
 export * from './loop-detector.js';
 export * from './tool-framework.js';
 export * from './pending-tool-contract.js';

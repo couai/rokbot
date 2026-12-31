@@ -346,11 +346,17 @@ interface ToolResultPublisherDeps {
 export class ToolResultPublisher {
   constructor(private readonly deps: ToolResultPublisherDeps) {}
 
-  /** Rollback keeps the old branch on disk. Cleanup must never upsert it back into view. */
+  /** Rollback keeps the old branch on disk and soft-archive keeps old epochs on disk.
+   * Cleanup must never upsert archived/branched entries back into active view. */
   hasActiveEntry(agentId: string, entryId: string): boolean {
     if (!this.deps.db.db.open) return false;
     const row = this.deps.db.getTranscriptEntry(agentId, entryId);
-    return Boolean(row && !(row as { branched?: boolean }).branched);
+    if (!row || (row as { branched?: boolean }).branched) return false;
+    const entryEpoch = this.deps.db.getTranscriptEntryTopicEpoch(agentId, entryId);
+    if (entryEpoch !== null && entryEpoch !== this.deps.db.getCurrentTopicEpoch(agentId)) {
+      return false;
+    }
+    return true;
   }
 
   closeInterruptedCall(

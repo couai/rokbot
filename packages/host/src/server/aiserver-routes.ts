@@ -56,6 +56,8 @@ const ROKBOT_SERVICE_RPC_MAP: Record<string, string> = {
   InterruptAgentRun: 'interruptAgentRun',
   KickstartAgent: 'kickstartAgent',
   StartFreshConversation: 'startFreshConversation',
+  ClearConversationHistory: 'clearConversationHistory',
+  ListConversationTopics: 'listConversationTopics',
   RollBackConversation: 'rollBackConversation',
   EditMessage: 'editMessage',
   RegenerateMessage: 'regenerateMessage',

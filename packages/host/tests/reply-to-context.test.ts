@@ -288,7 +288,7 @@ describe('replyTo quoted message context injection', () => {
         prompt: 'Compare this',
         replyTo: origEntry.id,
       }),
-    ).toEqual({ accepted: true });
+    ).toMatchObject({ accepted: true });
 
     // Conflict when clientNonce reused with different replyTo
     expect(() =>

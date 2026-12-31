@@ -605,5 +605,29 @@ describe('Phase A Parity (Domains 2–4)', () => {
     expect(screen.getByTestId('emoji-picker-tabs')).toBeInTheDocument();
     await userEvent.type(screen.getByTestId('emoji-picker-search'), 'rocket');
     expect(screen.getByTestId('picker-option-🚀')).toBeInTheDocument();
+
+    cleanup();
+
+    // Worker approval card displays source worker badge and task summary in detail modal
+    const workerApr: ApprovalTranscriptEntry = {
+      id: 'apr-worker-src',
+      kind: 'approval',
+      requestId: 'req-worker-src',
+      approvalType: 'auto-review-approval',
+      status: 'pending',
+      title: 'Approve box_exec',
+      subtitle: '[Worker: generalPurpose · Clean build dir] Requires approval',
+      command: 'rm -rf build/',
+      source: {
+        kind: 'worker',
+        subagentId: 'sub-w1',
+        subagentType: 'generalPurpose',
+        taskSummary: 'Clean build dir',
+      },
+      timestampMs: 2000,
+    };
+    render(<ApprovalCard agentId="bot-a" entry={workerApr} />);
+    expect(screen.getByTestId('approval-source-worker-apr-worker-src')).toHaveTextContent('generalPurpose');
+    expect(screen.getByText('[Worker: generalPurpose · Clean build dir] Requires approval')).toBeInTheDocument();
   });
 });

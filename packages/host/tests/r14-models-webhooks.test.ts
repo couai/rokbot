@@ -361,6 +361,64 @@ describe('Round 14: Free Model Presets, Webhooks, Admin UI & Performance', () =>
     expect(delRes.status).toBe(200);
   });
 
+  it('uses only configured inbound webhook auth headers and restores defaults when cleared', async () => {
+    const { server, adminToken } = await startTestHost();
+    const headers = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+    const collectionUrl = `${server.url}/local/webhooks`;
+    const created = await fetch(collectionUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'Codeup', agentId: 'main', inboundTokenHeader: 'X-Codeup-Token' }),
+    });
+    expect(created.status).toBe(201);
+    const { id, secret, webhook } = await created.json() as {
+      id: string; secret: string; webhook: { inboundUrl: string; inboundTokenHeader: string };
+    };
+    expect(webhook.inboundTokenHeader).toBe('x-codeup-token');
+
+    const webhookUrl = `${collectionUrl}/${id}`;
+    const configure = (patch: Record<string, unknown>) => fetch(webhookUrl, {
+      method: 'PATCH', headers, body: JSON.stringify(patch),
+    });
+    expect((await configure({ inboundSignatureHeader: 'X-Codeup-Token' })).status).toBe(400);
+    expect((await configure({ inboundSignatureHeader: 'invalid: value' })).status).toBe(400);
+    for (const header of [' Host ', 'Content-Length', 'Content-Type', 'Transfer-Encoding', 'Connection', 'Cookie', 'Accept', 'User-Agent']) {
+      expect((await configure({ inboundSignatureHeader: header })).status, header).toBe(400);
+    }
+    expect((await configure({ inboundTokenHeader: 'Host' })).status).toBe(400);
+
+    const payload = '{"event":"push"}';
+    const signature = `sha256=${signWebhookHmac(secret, payload)}`;
+    const trigger = (auth: Record<string, string>, body = payload) => fetch(`${server.url}${webhook.inboundUrl}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...auth }, body,
+    });
+    expect((await trigger({ 'X-Codeup-Token': 'wrong-secret' })).status).toBe(401);
+    expect((await trigger({ Authorization: `Bearer ${secret}` })).status).toBe(401);
+    expect((await trigger({ 'X-RokBot-Signature-256': signature })).status).toBe(401);
+    expect((await trigger({ 'X-RokBot-Signature': signature })).status).toBe(401);
+    expect((await trigger({ 'X-Codeup-Token': secret })).status).toBe(200);
+    expect((await trigger({ 'X-Codeup-Token': signature }, '{}')).status).toBe(401);
+    expect((await trigger({ 'X-Codeup-Token': signature })).status).toBe(200);
+
+    expect((await configure({ inboundSignatureHeader: 'X-Hub-Signature-256' })).status).toBe(200);
+    expect((await trigger({ 'X-Codeup-Token': secret })).status).toBe(200);
+    expect((await trigger({ 'X-Hub-Signature-256': signature }, '{}')).status).toBe(401);
+    expect((await trigger({ 'X-Hub-Signature-256': signature })).status).toBe(200);
+
+    expect((await configure({ inboundTokenHeader: null })).status).toBe(200);
+    expect((await trigger({ 'X-Codeup-Token': secret })).status).toBe(401);
+    expect((await trigger({ Authorization: `Bearer ${secret}` })).status).toBe(401);
+    expect((await trigger({ 'X-RokBot-Signature-256': signature })).status).toBe(401);
+    expect((await trigger({ 'X-Hub-Signature-256': secret })).status).toBe(401);
+    expect((await trigger({ 'X-Hub-Signature-256': signature })).status).toBe(200);
+
+    expect((await configure({ inboundTokenHeader: null, inboundSignatureHeader: null })).status).toBe(200);
+    expect((await trigger({ 'X-Codeup-Token': secret })).status).toBe(401);
+    expect((await trigger({ Authorization: `Bearer ${secret}` })).status).toBe(200);
+    expect((await trigger({ 'X-RokBot-Signature': signature })).status).toBe(200);
+    await server.kernel.drainAgent('main');
+  });
+
   it('serves Admin UI quick-connect & deduplicated Plugins Marketplace with custom JSON installer', async () => {
     const { server, adminCookie } = await startTestHost();
 

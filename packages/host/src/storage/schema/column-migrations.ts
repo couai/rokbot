@@ -11,6 +11,15 @@ export function migrateLegacyColumns(db: Database.Database): void {
   ensureColumn(db, 'agents', 'avatar_style', "TEXT NOT NULL DEFAULT 'orb'");
   ensureColumn(db, 'agents', 'instructions', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'agents', 'execution_mode', "TEXT NOT NULL DEFAULT 'inherit'");
+  ensureColumn(db, 'agents', 'current_topic_epoch', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'transcript_entries', 'topic_epoch', 'INTEGER NOT NULL DEFAULT 0');
+  try {
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_transcript_agent_epoch_branched_seq ON transcript_entries(agent_id, topic_epoch, branched, seq DESC)',
+    );
+  } catch {
+    // non-fatal
+  }
   ensureColumn(db, 'connectors', 'catalog_id', 'TEXT');
   ensureColumn(db, 'connectors', 'category', "TEXT NOT NULL DEFAULT 'custom'");
   ensureColumn(db, 'connectors', 'tools_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -87,6 +96,8 @@ export function migrateLegacyColumns(db: Database.Database): void {
   ensureColumn(db, 'auto_approve_rules', 'owner_user_id', 'TEXT');
   ensureColumn(db, 'webhooks', 'owner_user_id', 'TEXT');
   ensureColumn(db, 'webhooks', 'headers_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, 'webhooks', 'inbound_token_header', 'TEXT');
+  ensureColumn(db, 'webhooks', 'inbound_signature_header', 'TEXT');
   ensureColumn(db, 'webhooks', 'plugin_id', 'TEXT');
   ensureColumn(db, 'webhooks', 'plugin_event', 'TEXT');
   ensureColumn(db, 'registered_computers', 'plugin_tools_json', "TEXT NOT NULL DEFAULT '[]'");

@@ -1320,4 +1320,47 @@ describe('Subagent approval bubbling', () => {
     expect(row?.decision).toBe('expire');
     expect(row?.always_allow_until_ms ?? null).toBeNull();
   });
+
+  it('16. worker approval cards include worker label, collapsed/truncated task summary in subtitle, and structured source metadata', async () => {
+    const { server, client, userId } = await bootHost((body) => {
+      if (toolMessages(body).length === 0) {
+        return {
+          toolCalls: [
+            {
+              id: 'tc-worker-src',
+              name: 'WriteNote',
+              arguments: { title: 'WorkerSrc', content: 'from worker' },
+            },
+          ],
+        };
+      }
+      return { text: 'worker done' };
+    });
+    const bot = await createBot(client, 'SrcBot');
+    setToolPermissions(server, bot.id, { WriteNote: 'ask' });
+
+    const longTask = 'Fix   broken\nbuild   script in   packages/host/scripts/verify-everything-before-release-now.ts please';
+    const dispatched = await dispatchWorker(server, bot.id, userId, longTask, {
+      subagentType: 'generalPurpose',
+    });
+    expect(dispatched.ok).toBe(true);
+    await waitFor(() => pendingApprovalRows(server, bot.id).length === 1);
+
+    const row = pendingApprovalRows(server, bot.id)[0]!;
+    const box = cardBox(server, bot.id, row.entry_id);
+    expect(box).toBeDefined();
+    expect(box?.subtitle).toContain('[Worker: generalPurpose · Fix broken build script in packages/host/scripts/verify-ev');
+    expect(box?.subtitle).toContain('Requires approval');
+    expect(box?.subtitle).not.toContain('\n');
+    expect(box?.source).toEqual({
+      kind: 'worker',
+      subagentId: dispatched.subagentId,
+      subagentType: 'generalPurpose',
+      taskSummary: expect.stringMatching(/^Fix broken build script in packages\/host\/scripts\/verify-.*…$/),
+    });
+    expect((box?.source as { taskSummary?: string })?.taskSummary?.length).toBeLessThanOrEqual(60);
+
+    await server.kernel.resolveApproval({ agentId: bot.id, entryId: row.entry_id, decision: 'allow-once' });
+    await waitFor(() => server.kernel.subagents.getSubagent(String(dispatched.subagentId))?.status === 'done');
+  });
 });

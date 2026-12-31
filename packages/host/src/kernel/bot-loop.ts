@@ -34,7 +34,7 @@ export async function runBotLoop(
     typeof turnOpts?.targetUserSeq === 'number' && turnOpts.targetUserSeq > 0
       ? turnOpts.targetUserSeq
       : turnOpts?.turnStartSeq;
-  const rawTailAll = deps.db.getTranscriptTail(convId, undefined, 20).entries;
+  const rawTailAll = deps.db.getCurrentTopicTail(convId, 20);
   const rawTail =
     typeof userFenceSeq === 'number' && userFenceSeq > 0
       ? rawTailAll.filter((e) => typeof e.seq !== 'number' || e.seq <= userFenceSeq)
@@ -78,6 +78,7 @@ export async function runBotLoop(
   const messages = deps.buildChatHistory(convId, speaker, {
     userId,
     role: turnOpts?.role,
+    automationRun: turnOpts?.automationRun,
     scenario,
     syncedAttachments,
     injectedUserPrompt: turnOpts?.hiddenPrompt,
@@ -184,7 +185,7 @@ export async function runBotLoop(
   }
   const routeSnapshot = deps.router.snapshotRoute(speaker.id, scenario);
 
-  const { loopBrokeEarly, sentState, agg, allToolsReadOnly } = await runTurnSteps(deps, {
+  const { loopBrokeEarly, sentState, agg, allToolsReadOnly, sendToUserReason } = await runTurnSteps(deps, {
     conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId, turn, turnOpts,
     messages, scenario, prefixCacheScenario: shareParentPrefixForAutomation ? undefined : scenario,
     shareParentPrefixForAutomation,
@@ -193,6 +194,7 @@ export async function runBotLoop(
   });
   if (turnOpts?.turnOutcome) {
     turnOpts.turnOutcome.allToolsReadOnly = allToolsReadOnly;
+    if (sendToUserReason) turnOpts.turnOutcome.sendToUserReason = sendToUserReason;
   }
 
   finishBotTurn(deps, {

@@ -24,6 +24,7 @@ export interface TrayStateSnapshot {
   isAdmin?: boolean;
   desktopMountVisible?: boolean;
   spotlightShortcut?: string;
+  cuaEmergencyStopShortcut?: string;
 }
 
 export interface TrackedTrayAgent {
@@ -211,6 +212,23 @@ export function formatTrayTooltip(state: TrayStateSnapshot): string {
   return state.detail ? `RokBot — ${suffix} (${state.detail})` : `RokBot — ${suffix}`;
 }
 
+export function resolveMenuShortcutAccelerators(shortcuts?: {
+  spotlightShortcut?: string;
+  cuaEmergencyStopShortcut?: string;
+}): { spotlightAccelerator: string; cuaEmergencyStopAccelerator: string } {
+  const spotlightAccelerator =
+    shortcuts?.spotlightShortcut === undefined
+      ? process.platform === 'linux'
+        ? 'Control+Alt+Space'
+        : 'Alt+Space'
+      : shortcuts.spotlightShortcut.trim();
+  const cuaEmergencyStopAccelerator =
+    shortcuts?.cuaEmergencyStopShortcut === undefined
+      ? 'CmdOrCtrl+Shift+.'
+      : shortcuts.cuaEmergencyStopShortcut.trim();
+  return { spotlightAccelerator, cuaEmergencyStopAccelerator };
+}
+
 export function buildTrayMenuTemplate(
   state: TrayStateSnapshot,
   deps: Pick<
@@ -234,6 +252,7 @@ export function buildTrayMenuTemplate(
       ? tMain('下载可用更新…', 'Download Available Update…', lang)
       : tMain('检查更新…', 'Check for Updates…', lang);
   const attentionBots = (state.attentionBots ?? []).slice(0, 3);
+  const { spotlightAccelerator, cuaEmergencyStopAccelerator } = resolveMenuShortcutAccelerators(state);
 
   return [
     { label: formatTrayStatusLabel(state), enabled: false },
@@ -254,7 +273,7 @@ export function buildTrayMenuTemplate(
     { label: tMain('显示主窗口', 'Show Main Window', lang), click: () => deps.onShowWindow() },
     {
       label: tMain('全局快问', 'Quick Ask', lang),
-      accelerator: state.spotlightShortcut || (process.platform === 'linux' ? 'Control+Alt+Space' : 'Alt+Space'),
+      ...(spotlightAccelerator ? { accelerator: spotlightAccelerator } : {}),
       click: () => deps.onToggleSpotlight?.(),
     },
     ...(deps.onOpenWorkbenchPopout
@@ -321,7 +340,7 @@ export function buildTrayMenuTemplate(
     { type: 'separator' },
     {
       label: tMain('CUA 紧急停止', 'CUA Emergency Stop', lang),
-      accelerator: 'CmdOrCtrl+Shift+.',
+      ...(cuaEmergencyStopAccelerator ? { accelerator: cuaEmergencyStopAccelerator } : {}),
       click: () => {
         if (deps.onCuaEmergencyStop) deps.onCuaEmergencyStop();
         else deps.onMenuCommand('cua-emergency-stop');
@@ -368,6 +387,10 @@ export function createTrayController(deps: TrayAndMenuDeps): TrayController {
       s.updateReadyToInstall ? '1' : '0',
       String(s.badgeCount ?? 0),
       s.language ?? '',
+      s.isAdmin ? '1' : '0',
+      s.desktopMountVisible ? '1' : '0',
+      s.spotlightShortcut ?? '',
+      s.cuaEmergencyStopShortcut ?? '',
       bots,
     ].join('\x1f');
   };
@@ -493,9 +516,14 @@ export function installApplicationMenu(
   onCheckForUpdates?: () => void,
   language: TrayLanguage = 'en',
   isAdmin = false,
+  shortcuts?: {
+    spotlightShortcut?: string;
+    cuaEmergencyStopShortcut?: string;
+  },
 ): void {
   const isMac = process.platform === 'darwin';
   const lang = language;
+  const { spotlightAccelerator, cuaEmergencyStopAccelerator } = resolveMenuShortcutAccelerators(shortcuts);
   const send = (cmd: DesktopMenuCommand) => () => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
     if (win) {
@@ -583,7 +611,7 @@ export function installApplicationMenu(
         { label: tMain('搜索', 'Search', lang), accelerator: 'CmdOrCtrl+K', click: send('search') },
         {
           label: tMain('全局快问', 'Quick Ask', lang),
-          accelerator: process.platform === 'linux' ? 'Control+Alt+Space' : 'Alt+Space',
+          ...(spotlightAccelerator ? { accelerator: spotlightAccelerator } : {}),
           click: () => onToggleSpotlight?.(),
         },
         { label: tMain('切换详情面板', 'Toggle Detail Panel', lang), accelerator: 'CmdOrCtrl+\\', click: send('toggle-right-panel') },
@@ -598,7 +626,7 @@ export function installApplicationMenu(
         { label: tMain('停止运行', 'Stop Run', lang), accelerator: 'CmdOrCtrl+.', click: send('stop-run') },
         {
           label: tMain('CUA 紧急停止', 'CUA Emergency Stop', lang),
-          accelerator: 'CmdOrCtrl+Shift+.',
+          ...(cuaEmergencyStopAccelerator ? { accelerator: cuaEmergencyStopAccelerator } : {}),
           click: () => {
             if (onCuaEmergencyStop) onCuaEmergencyStop();
             else onMenuCommand('cua-emergency-stop');

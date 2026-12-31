@@ -55,7 +55,9 @@ import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -107,6 +109,20 @@ final class TaskProgressOverlay {
     private static PillShrinkState sShrinkState = null;
     private static volatile boolean sCapsulePressed = false;
     private static volatile boolean sDeferredRebuild = false;
+    private static final Set<String> sExpandedPopoverKeys = new HashSet<>();
+    private static TaskProgressModel.UndoTaskMutation sPendingPopoverUndo = null;
+    private static final Runnable CLEAR_POPOVER_UNDO = () -> {
+        sPendingPopoverUndo = null;
+        Activity cur = sActivity.get();
+        if (sPopoverOpen && cur != null && cur.getWindow() != null) {
+            String aid = activeAgentId();
+            TaskProgressModel.AgentProgressSnapshot snap = aid.isEmpty() ? null : CACHE.get(aid);
+            View d = cur.getWindow().getDecorView();
+            if (d instanceof ViewGroup && snap != null) {
+                refreshOpenPopoverContent(cur, (ViewGroup) d, aid, snap);
+            }
+        }
+    };
 
     private static final Runnable SCAN = () -> {
         sScanScheduled = false;
@@ -173,6 +189,9 @@ final class TaskProgressOverlay {
         sCapsulePressed = false;
         sDeferredRebuild = false;
         sRenderedCapsuleKey = "";
+        sExpandedPopoverKeys.clear();
+        sPendingPopoverUndo = null;
+        MAIN.removeCallbacks(CLEAR_POPOVER_UNDO);
         MAIN.removeCallbacks(SCAN);
         MAIN.removeCallbacks(POLL);
         sScanScheduled = false;
@@ -219,6 +238,9 @@ final class TaskProgressOverlay {
             if (changed) {
                 sPopoverOpen = false;
                 sRenderedCapsuleKey = "";
+                sExpandedPopoverKeys.clear();
+                sPendingPopoverUndo = null;
+                MAIN.removeCallbacks(CLEAR_POPOVER_UNDO);
             }
             Activity act = sActivity.get();
             if (act != null && sResumed && Storage.isPaired(act)) {
@@ -1813,26 +1835,47 @@ final class TaskProgressOverlay {
         body.setPadding(UiChrome.dp(act, 9), UiChrome.dp(act, 1), UiChrome.dp(act, 9), UiChrome.dp(act, 6));
 
         for (TaskProgressModel.TaskItem item : currentTasks) {
+            String rowId = !item.key.isEmpty() ? item.key : item.title;
+            boolean expanded = sExpandedPopoverKeys.contains(rowId);
+            boolean isDone = "done".equals(item.status);
+            boolean isCanceled = "canceled".equals(item.status);
+            boolean showNote = !item.notes.isEmpty()
+                    && (expanded || "for_review".equals(item.status) || "in_progress".equals(item.status));
+
             LinearLayout row = new LinearLayout(act);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setContentDescription(TaskProgressModel.statusLabel(item.status, zh));
+            row.setContentDescription((item.title.isEmpty() ? item.key : item.title) + " · " + TaskProgressModel.statusLabel(item.status, zh));
             row.setBackground(UiChrome.roundRect(p.bgSurface2, UiChrome.dp(act, 9), 0, 0));
-            row.setPadding(UiChrome.dp(act, 8), UiChrome.dp(act, 5), UiChrome.dp(act, 8), UiChrome.dp(act, 5));
+            row.setPadding(UiChrome.dp(act, 5), UiChrome.dp(act, 5), UiChrome.dp(act, 8), UiChrome.dp(act, 5));
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             rowLp.bottomMargin = UiChrome.dp(act, 3);
 
-            boolean isDone = "done".equals(item.status);
-            boolean isCanceled = "canceled".equals(item.status);
-            boolean showNote = !item.notes.isEmpty()
-                    && ("for_review".equals(item.status) || "in_progress".equals(item.status));
-
+            FrameLayout checkTarget = new FrameLayout(act);
+            checkTarget.setClickable(true);
+            checkTarget.setFocusable(true);
+            checkTarget.setContentDescription(TaskProgressModel.resolveTaskCompletionActionLabel(item.status, zh));
+            int checkTapSz = UiChrome.dp(act, 28);
+            LinearLayout.LayoutParams chkLp = new LinearLayout.LayoutParams(checkTapSz, checkTapSz);
+            chkLp.rightMargin = UiChrome.dp(act, 5);
+            FrameLayout checkRing = new FrameLayout(act);
+            checkRing.setBackground(UiChrome.circle(p.bgCard, p.border, Math.max(1, UiChrome.dp(act, 1))));
+            int ringSz = UiChrome.dp(act, 22);
+            checkTarget.addView(checkRing, new FrameLayout.LayoutParams(ringSz, ringSz, Gravity.CENTER));
             TaskStatusIconView statusIcon = new TaskStatusIconView(act, item.status, p);
-            int iconSize = UiChrome.dp(act, 17);
-            LinearLayout.LayoutParams chkLp = new LinearLayout.LayoutParams(iconSize, iconSize);
-            chkLp.rightMargin = UiChrome.dp(act, 6);
-            row.addView(statusIcon, chkLp);
+            int iconSize = UiChrome.dp(act, 15);
+            checkRing.addView(statusIcon, new FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER));
+            checkTarget.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                String nextStatus = isDone ? "in_progress" : "done";
+                String displayTitle = item.title.isEmpty() ? item.key : item.title;
+                TaskProgressModel.UndoTaskMutation undo = "done".equals(nextStatus)
+                        ? new TaskProgressModel.UndoTaskMutation(agentId, item.key, displayTitle, item.status, "done")
+                        : null;
+                mutatePopoverTask(act, decor, agentId, item.key, nextStatus, undo);
+            });
+            row.addView(checkTarget, chkLp);
 
             LinearLayout copy = new LinearLayout(act);
             copy.setOrientation(LinearLayout.VERTICAL);
@@ -1841,48 +1884,40 @@ final class TaskProgressOverlay {
             tvTitle.setTextColor(p.textPrimary);
             tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            tvTitle.setSingleLine(true);
-            tvTitle.setEllipsize(TextUtils.TruncateAt.END);
+            if (!expanded) {
+                tvTitle.setSingleLine(true);
+                tvTitle.setEllipsize(TextUtils.TruncateAt.END);
+            }
             if (isDone) tvTitle.setAlpha(0.68f);
             if (isCanceled) {
                 tvTitle.setAlpha(0.55f);
                 tvTitle.setPaintFlags(tvTitle.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
             }
             copy.addView(tvTitle);
-            if (showNote) {
+            if (showNote || expanded) {
                 TextView tvNotes = new TextView(act);
-                tvNotes.setText(item.notes);
+                String detail = !item.notes.isEmpty()
+                        ? (TaskProgressModel.statusLabel(item.status, zh) + " · " + item.notes)
+                        : TaskProgressModel.statusLabel(item.status, zh);
+                tvNotes.setText(detail);
                 tvNotes.setTextColor(p.textSecondary);
                 tvNotes.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-                tvNotes.setSingleLine(true);
-                tvNotes.setEllipsize(TextUtils.TruncateAt.END);
+                if (!expanded) {
+                    tvNotes.setSingleLine(true);
+                    tvNotes.setEllipsize(TextUtils.TruncateAt.END);
+                }
                 copy.addView(tvNotes);
             }
             row.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+            // Tapping the row body expands/collapses details instead of silently marking done
             row.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                String nextStatus = isDone ? "in_progress" : "done";
-                IO.execute(() -> {
-                    try {
-                        JSONObject req = new JSONObject()
-                                .put("op", "update")
-                                .put("key", item.key)
-                                .put("status", nextStatus);
-                        JSONObject res = HostApiClient.mutateAgentTask(act.getApplicationContext(), agentId, req);
-                        TaskProgressModel.AgentProgressSnapshot updated = TaskProgressModel.parseSnapshot(res);
-                        if (updated != null) {
-                            CACHE.put(agentId, updated);
-                            MAIN.post(() -> {
-                                sRenderedCapsuleKey = "";
-                                scheduleScan(0L);
-                                refreshOpenPopoverContent(act, decor, agentId, updated);
-                            });
-                        }
-                    } catch (Throwable err) {
-                        MAIN.post(() -> Toast.makeText(act, err.getMessage(), Toast.LENGTH_SHORT).show());
-                    }
-                });
+                if (sExpandedPopoverKeys.contains(rowId)) {
+                    sExpandedPopoverKeys.remove(rowId);
+                } else {
+                    sExpandedPopoverKeys.add(rowId);
+                }
+                populatePopoverCard(act, decor, card, agentId, botName, snap, cardW);
             });
             body.addView(row, rowLp);
         }
@@ -2031,18 +2066,66 @@ final class TaskProgressOverlay {
 
         View spacer = new View(act);
         footer.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-        TextView pctNote = new TextView(act);
-        String footerText = (done > 0 && total > 0)
-                ? (done + "/" + total + " · " + pct + "%")
-                : (currentTasks.size() > 0
-                        ? (zh ? ("当前 " + currentTasks.size() + " 项") : (currentTasks.size() + " active"))
-                        : (activeSweep ? (zh ? "进行中" : "Running") : ""));
-        pctNote.setText(footerText);
-        pctNote.setTextColor(p.textMuted);
-        pctNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        pctNote.setTypeface(Typeface.DEFAULT_BOLD);
-        footer.addView(pctNote);
+        TaskProgressModel.UndoTaskMutation activeUndo = sPendingPopoverUndo;
+        if (activeUndo != null && agentId.equals(activeUndo.agentId)) {
+            TextView undoBtn = new TextView(act);
+            undoBtn.setText(zh ? "撤销完成" : "Undo");
+            undoBtn.setTextColor(p.accentText);
+            undoBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            undoBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            undoBtn.setPadding(UiChrome.dp(act, 9), UiChrome.dp(act, 4), UiChrome.dp(act, 9), UiChrome.dp(act, 4));
+            undoBtn.setBackground(UiChrome.roundRect(p.accent, UiChrome.dp(act, 12), 0, 0));
+            undoBtn.setOnClickListener(v -> {
+                String prev = TaskProgressModel.resolvePreviousStatusForUndo(activeUndo);
+                sPendingPopoverUndo = null;
+                MAIN.removeCallbacks(CLEAR_POPOVER_UNDO);
+                mutatePopoverTask(act, decor, agentId, activeUndo.key, prev, null);
+            });
+            footer.addView(undoBtn);
+        } else {
+            TextView pctNote = new TextView(act);
+            String footerText = (done > 0 && total > 0)
+                    ? (done + "/" + total + " · " + pct + "%")
+                    : (currentTasks.size() > 0
+                            ? (zh ? ("当前 " + currentTasks.size() + " 项") : (currentTasks.size() + " active"))
+                            : (activeSweep ? (zh ? "进行中" : "Running") : ""));
+            pctNote.setText(footerText);
+            pctNote.setTextColor(p.textMuted);
+            pctNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            pctNote.setTypeface(Typeface.DEFAULT_BOLD);
+            footer.addView(pctNote);
+        }
         card.addView(footer);
+    }
+
+    private static void mutatePopoverTask(Activity act, ViewGroup decor, String agentId,
+                                          String key, String nextStatus,
+                                          TaskProgressModel.UndoTaskMutation undoAfter) {
+        IO.execute(() -> {
+            try {
+                JSONObject req = new JSONObject()
+                        .put("op", "update")
+                        .put("key", key)
+                        .put("status", nextStatus);
+                JSONObject res = HostApiClient.mutateAgentTask(act.getApplicationContext(), agentId, req);
+                TaskProgressModel.AgentProgressSnapshot updated = TaskProgressModel.parseSnapshot(res);
+                if (updated != null) {
+                    CACHE.put(agentId, updated);
+                    MAIN.post(() -> {
+                        if (undoAfter != null) {
+                            sPendingPopoverUndo = undoAfter;
+                            MAIN.removeCallbacks(CLEAR_POPOVER_UNDO);
+                            MAIN.postDelayed(CLEAR_POPOVER_UNDO, 6500L);
+                        }
+                        sRenderedCapsuleKey = "";
+                        scheduleScan(0L);
+                        refreshOpenPopoverContent(act, decor, agentId, updated);
+                    });
+                }
+            } catch (Throwable err) {
+                MAIN.post(() -> Toast.makeText(act, err.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        });
     }
 
     private static void triggerNudgeAsync(Activity act, String agentId, String kind, String workId) {

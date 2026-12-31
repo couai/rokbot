@@ -26,6 +26,7 @@ export { adaptBasePromptForExecutionEnv } from './prompt/execution-env.js';
 export {
   buildAutomationTailReminder,
   buildBasePromptForRole,
+  formatAutomationRunIdentityHint,
 } from './prompt/role-templates.js';
 export { formatLocalDate, formatLocalTimestamp } from './prompt/runtime-context.js';
 export { formatRuntimeContextDeltaReminder, hashPromptSections, RUNTIME_CONTEXT_SECTION_KEYS } from './prompt/sections.js';

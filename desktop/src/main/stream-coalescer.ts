@@ -128,6 +128,9 @@ export function buildTrayStateSignature(state: {
   badgeCount?: number;
   language?: string;
   isAdmin?: boolean;
+  desktopMountVisible?: boolean;
+  spotlightShortcut?: string;
+  cuaEmergencyStopShortcut?: string;
   attentionBots?: ReadonlyArray<{ id: string; label?: string; detail?: string; reason?: string }>;
 }): string {
   const bots = state.attentionBots
@@ -141,6 +144,9 @@ export function buildTrayStateSignature(state: {
     String(state.badgeCount ?? 0),
     state.language ?? '',
     state.isAdmin ? '1' : '0',
+    state.desktopMountVisible ? '1' : '0',
+    state.spotlightShortcut ?? '',
+    state.cuaEmergencyStopShortcut ?? '',
     bots,
   ].join('\x1f');
 }

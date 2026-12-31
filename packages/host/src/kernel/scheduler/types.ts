@@ -1,3 +1,5 @@
+import type { InboundWebhookHeaders } from './webhook-headers.js';
+
 export type AutomationTriggerType = 'cron' | 'webhook' | 'event' | 'manual' | 'plugin';
 
 export type AutomationUnattendedPolicy = 'ask' | 'allow-read-only' | 'allow-all' | 'skip';
@@ -57,7 +59,7 @@ export type AutomationSummaryRecord = {
   webhook?: { id: string; url?: string; hasSecret?: boolean };
 };
 
-export interface AutomationWebhookCredentialResult {
+export interface AutomationWebhookCredentialResult extends InboundWebhookHeaders {
   automationId: string;
   webhookId: string;
   url: string;

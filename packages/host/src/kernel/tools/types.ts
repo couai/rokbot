@@ -1,3 +1,4 @@
+import type { SendToUserReason } from '@rokbot/protocol';
 import type { AcpKernelRunner } from '../acp/runner.js';
 import type { AutomationRunContext } from '../scheduler/types.js';
 import { computeToolFingerprint } from '../engine/tool-journal.js';
@@ -139,7 +140,15 @@ export type SendToUserFn = (params: {
   defaultReplyTo?: string;
   isHiddenTurn?: boolean;
   requireVisibleReply?: boolean;
-}) => { ok: boolean; entryId?: string; suppressedSilent?: boolean; endTurn?: boolean; error?: string };
+  reason?: SendToUserReason;
+}) => {
+  ok: boolean;
+  entryId?: string;
+  suppressedSilent?: boolean;
+  endTurn?: boolean;
+  reason?: SendToUserReason;
+  error?: string;
+};
 
 export type RunSubagentFn = (params: {
   parentAgentId: string;
@@ -151,6 +160,8 @@ export type RunSubagentFn = (params: {
   fork?: boolean;
   worktree?: boolean;
   bubbleApprovals?: boolean;
+  sourceUserEntryId?: string;
+  attachSourceUserContext?: boolean;
 }) => Promise<{
   ok: boolean;
   result: string;
@@ -172,6 +183,9 @@ export type SpawnBackgroundSubagentFn = (params: {
   fork?: boolean;
   worktree?: boolean;
   bubbleApprovals?: boolean;
+  sourceUserEntryId?: string;
+  attachSourceUserContext?: boolean;
+  notifyOnComplete?: boolean;
 }) => { ok: boolean; subagentId?: string; status?: 'running'; error?: string };
 
 export interface ToolRunnerHooks {
@@ -245,6 +259,8 @@ export interface ToolRunnerHooks {
     reuseSticky?: boolean;
     maxSteps?: number;
     bubbleApprovals?: boolean;
+    sourceUserEntryId?: string;
+    notifyOnComplete?: boolean;
   }) => Promise<Record<string, unknown>>;
   checkWorkerStatusFn?: (params: {
     parentAgentId: string;
@@ -446,6 +462,7 @@ export interface ToolExecOpts {
   isHiddenTurn?: boolean;
   requireVisibleReply?: boolean;
   defaultReplyTo?: string;
+  targetUserEntryId?: string;
   hostApproved?: boolean;
   /** Worker runs inside an isolated git worktree where main-workspace synced attachments are absent. */
   isolatedWorktree?: boolean;

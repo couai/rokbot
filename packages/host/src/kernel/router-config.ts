@@ -1,6 +1,9 @@
 import type {
   AdaptiveTier,
+  CompactionDefaults,
+  ContextMode,
   EffortLevel,
+  ModelCompactionConfig,
   ModelPricingPerMillion,
   ModelProvider,
   ModelRoutingConfig,
@@ -14,7 +17,7 @@ import { HttpError } from '../util/http.js';
 import { getModelsDevCatalogMeta, loadModelsDevCache, resolveModelPricing } from './model-pricing.js';
 import type { ModelOAuthManager } from './oauth-providers.js';
 import { maskApiKeyPreview, normalizeApiKeyInput, resolveActiveProviderCredentials } from './router-credentials.js';
-import { resolveEffectiveProfileEfforts } from './router-profiles.js';
+import { normalizeLegacyProfileContextModes, resolveEffectiveProfileEfforts } from './router-profiles.js';
 
 export function publicModelConfig(
   db: HostDatabase,
@@ -124,6 +127,7 @@ export function publicModelConfig(
     botReviewRoutes: row.config.botReviewRoutes ?? {},
     scenarioRoutes: row.config.scenarioRoutes,
     ...(row.config.adaptiveRouting !== undefined ? { adaptiveRouting: row.config.adaptiveRouting } : {}),
+    ...(row.config.compaction !== undefined ? { compaction: row.config.compaction } : {}),
   };
   return {
     ok: true,
@@ -504,6 +508,58 @@ function parseProfilePricing(rawP: unknown): ModelPricingPerMillion | undefined 
   };
 }
 
+const MAX_THRESHOLD_TOKENS = 100_000_000;
+
+/** Global compaction defaults shared by every profile whose context mode is `inherit`. */
+export function parseCompactionDefaults(raw: unknown): CompactionDefaults {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new HttpError(400, 'invalid compaction.defaults');
+  }
+  const d = raw as Record<string, unknown>;
+  const { mode, thresholdTokens } = d;
+  if (mode !== undefined && mode !== 'auto' && mode !== 'manual') {
+    throw new HttpError(400, 'compaction.defaults.mode must be auto or manual');
+  }
+  if (
+    thresholdTokens !== undefined &&
+    (typeof thresholdTokens !== 'number' || !Number.isInteger(thresholdTokens) || thresholdTokens < 0 || thresholdTokens > MAX_THRESHOLD_TOKENS)
+  ) {
+    throw new HttpError(400, 'invalid compaction.defaults.thresholdTokens');
+  }
+  return {
+    ...(mode ? { mode } : {}),
+    ...(thresholdTokens !== undefined ? { thresholdTokens } : {}),
+  };
+}
+
+function parseCompactionConfig(raw: unknown): ModelCompactionConfig | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new HttpError(400, 'invalid compaction config');
+  }
+  const defaults = (raw as Record<string, unknown>).defaults;
+  return { ...(defaults ? { defaults: parseCompactionDefaults(defaults) } : {}) };
+}
+
+/** Merge a partial patch into the stored defaults; `null` clears a field. */
+export function patchCompactionDefaults(
+  config: ModelRoutingConfig,
+  patch: { mode?: 'auto' | 'manual' | null; thresholdTokens?: number | null },
+): ModelRoutingConfig {
+  const current = config.compaction?.defaults ?? {};
+  const mode = patch.mode === undefined ? current.mode : patch.mode;
+  const thresholdTokens = patch.thresholdTokens === undefined ? current.thresholdTokens : patch.thresholdTokens;
+  return {
+    ...config,
+    compaction: {
+      defaults: parseCompactionDefaults({
+        ...(mode ? { mode } : {}),
+        ...(thresholdTokens !== null && thresholdTokens !== undefined ? { thresholdTokens } : {}),
+      }),
+    },
+  };
+}
+
 export function parseModelConfig(
   db: HostDatabase,
   incoming: unknown,
@@ -547,7 +603,10 @@ export function parseModelConfig(
     }
     const prevPr = oldProfilesById.get(id);
     const sameTarget = Boolean(prevPr && prevPr.model === model && prevPr.providerId === providerId);
-    const contextMode = pr.contextMode === 'auto' || pr.contextMode === 'manual' ? pr.contextMode : prevPr?.contextMode;
+    const contextMode =
+      pr.contextMode === 'auto' || pr.contextMode === 'manual' || pr.contextMode === 'inherit'
+        ? pr.contextMode
+        : prevPr?.contextMode;
     const effortsMode = pr.effortsMode === 'auto' || pr.effortsMode === 'manual' ? pr.effortsMode : prevPr?.effortsMode;
     const pricing = pr.pricing === null ? undefined : (parseProfilePricing(pr.pricing) ?? prevPr?.pricing);
     const supportsVision =
@@ -678,7 +737,17 @@ export function parseModelConfig(
     nextAdaptiveRouting = existing.adaptiveRouting;
   }
 
-  return {
+  // Like adaptiveRouting, an omitted `compaction` block keeps the stored global defaults.
+  let nextCompaction: ModelRoutingConfig['compaction'] | undefined;
+  if (raw.compaction === null) {
+    nextCompaction = undefined;
+  } else if (raw.compaction !== undefined) {
+    nextCompaction = parseCompactionConfig(raw.compaction);
+  } else if (existing.compaction !== undefined) {
+    nextCompaction = existing.compaction;
+  }
+
+  const nextConfig: ModelRoutingConfig = {
     version: 1,
     providers,
     profiles,
@@ -688,5 +757,8 @@ export function parseModelConfig(
     botReviewRoutes,
     scenarioRoutes,
     ...(nextAdaptiveRouting !== undefined ? { adaptiveRouting: nextAdaptiveRouting } : {}),
+    ...(nextCompaction !== undefined ? { compaction: nextCompaction } : {}),
   };
+  // The explicit migrate hook also writes the implicit `inherit` context mode of legacy profiles.
+  return migrateLegacyRouting ? normalizeLegacyProfileContextModes(nextConfig).config : nextConfig;
 }

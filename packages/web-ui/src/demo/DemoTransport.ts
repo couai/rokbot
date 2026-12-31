@@ -1015,13 +1015,56 @@ export class DemoTransport implements RokBotTransport {
 
       case 'startFreshConversation': {
         if (agentId) {
+          const hardDelete = args.hardDelete === true;
+          const carrySummary = args.carrySummary === true;
+          if (hardDelete) {
+            this.dataset.transcripts[agentId] = [];
+            this.emit({
+              channel: 'transcript',
+              payload: { type: 'snapshot', activeAgentId: agentId, entries: [] },
+            } as HostSseEnvelope);
+            return { ok: true, hardDeleted: true, topicEpoch: 0 } as T;
+          }
+          const existing = this.dataset.transcripts[agentId] ?? [];
+          if (existing.length > 0) {
+            const maxEpoch = existing.reduce((m, e) => {
+              const ep = typeof (e as { topicEpoch?: number }).topicEpoch === 'number'
+                ? (e as { topicEpoch: number }).topicEpoch
+                : 0;
+              return Math.max(m, ep);
+            }, 0);
+            const nextEpoch = maxEpoch + 1;
+            const maxSeq = existing.reduce((m, e) => Math.max(m, Number(e.seq ?? 0)), 0);
+            const divider = {
+              id: `topic-${Date.now()}`,
+              kind: 'topic-divider',
+              epoch: nextEpoch,
+              previousEpoch: maxEpoch,
+              topicEpoch: nextEpoch,
+              carrySummary,
+              seq: maxSeq + 1,
+              timestampMs: Date.now(),
+            } as TolerantTranscriptEntry;
+            const nextList = [...existing, divider];
+            this.dataset.transcripts[agentId] = nextList;
+            this.emit({
+              channel: 'transcript',
+              payload: { type: 'snapshot', activeAgentId: agentId, entries: nextList },
+            } as HostSseEnvelope);
+          }
+        }
+        return { ok: true, archived: true } as T;
+      }
+
+      case 'clearConversationHistory': {
+        if (agentId) {
           this.dataset.transcripts[agentId] = [];
           this.emit({
             channel: 'transcript',
             payload: { type: 'snapshot', activeAgentId: agentId, entries: [] },
           } as HostSseEnvelope);
         }
-        return { ok: true } as T;
+        return { ok: true, hardDeleted: true, topicEpoch: 0 } as T;
       }
 
       case 'searchMessages':

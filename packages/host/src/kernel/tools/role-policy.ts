@@ -28,7 +28,21 @@ export const AUTOMATION_TOOL_DENY: ReadonlySet<string> = new Set([
   'message_agent',
 ]);
 
+/**
+ * Routine mutation tools permitted in an active automation run only when
+ * scoped to the running routine itself (`args.id === automationRun.automationId`).
+ */
+export const AUTOMATION_SELF_SCOPED_ROUTINE_TOOLS: ReadonlySet<string> = new Set([
+  'SetRoutineEnabled',
+  'UpdateRoutine',
+  'DeleteRoutine',
+]);
+
 const EMPTY_DENY: ReadonlySet<string> = new Set();
+
+function hasActiveAutomationId(automationRun?: AutomationRunContext): automationRun is AutomationRunContext {
+  return typeof automationRun?.automationId === 'string' && automationRun.automationId.trim().length > 0;
+}
 
 export function normalizeExtraAllowedTools(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -48,26 +62,39 @@ export function normalizeExtraAllowedTools(raw: unknown): string[] {
 export function resolveRoleToolPolicy(
   role?: PromptRole,
   automationRun?: AutomationRunContext,
-): { deny: ReadonlySet<string> } {
+): { deny: ReadonlySet<string>; selfScoped: ReadonlySet<string> } {
   if (role !== 'automation' && !automationRun) {
-    return { deny: EMPTY_DENY };
+    return { deny: EMPTY_DENY, selfScoped: EMPTY_DENY };
   }
-  const overrides = normalizeExtraAllowedTools(automationRun?.extraAllowedTools);
-  if (overrides.length === 0) {
-    return { deny: AUTOMATION_TOOL_DENY };
-  }
-  const overrideSet = new Set(overrides);
+  const overrideSet = new Set(normalizeExtraAllowedTools(automationRun?.extraAllowedTools));
+  const hasRunId = hasActiveAutomationId(automationRun);
   const deny = new Set<string>();
+  const selfScoped = new Set<string>();
   for (const name of AUTOMATION_TOOL_DENY) {
-    if (!overrideSet.has(name)) deny.add(name);
+    if (overrideSet.has(name)) continue;
+    if (hasRunId && name === 'CreateRoutine') continue;
+    deny.add(name);
+    if (hasRunId && AUTOMATION_SELF_SCOPED_ROUTINE_TOOLS.has(name)) {
+      selfScoped.add(name);
+    }
   }
-  return { deny };
+  return { deny, selfScoped };
 }
 
 export function isToolDeniedByRolePolicy(
   toolName: string,
   role?: PromptRole,
   automationRun?: AutomationRunContext,
+  args?: Record<string, unknown>,
 ): boolean {
-  return resolveRoleToolPolicy(role, automationRun).deny.has(toolName);
+  const policy = resolveRoleToolPolicy(role, automationRun);
+  if (!policy.deny.has(toolName)) return false;
+  if (policy.selfScoped.has(toolName)) {
+    const runningId = automationRun?.automationId.trim();
+    const targetId = typeof args?.id === 'string' ? args.id.trim() : '';
+    if (runningId && targetId === runningId) {
+      return false;
+    }
+  }
+  return true;
 }

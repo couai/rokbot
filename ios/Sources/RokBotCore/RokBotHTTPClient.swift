@@ -709,14 +709,30 @@ public actor RokBotHTTPClient {
 
     // MARK: - Send Pipeline (Idempotent on clientNonce, API_CONTRACT §2.3)
 
-    public func sendPrompt(
+    public struct SendPromptResult: Sendable {
+        public let accepted: Bool
+        public let entries: [TranscriptEntry]
+
+        public init(accepted: Bool, entries: [TranscriptEntry] = []) {
+            self.accepted = accepted
+            self.entries = entries
+        }
+    }
+
+    private func decodeSendPromptResult(_ res: JSONValue, defaultAccepted: Bool = true) -> SendPromptResult {
+        let accepted = res["accepted"]?.bool ?? defaultAccepted
+        let entries = (res["entries"]?.array ?? []).compactMap { TranscriptNormaliser.normalise($0) }
+        return SendPromptResult(accepted: accepted, entries: entries)
+    }
+
+    public func sendPromptWithResult(
         agentId: String,
         clientNonce: String,
         prompt: String,
         attachmentPaths: [String] = [],
         attachmentNames: [String] = [],
         replyTo: String? = nil
-    ) async throws -> Bool {
+    ) async throws -> SendPromptResult {
         var args: [String: JSONValue] = [
             "agentId": .string(agentId),
             "clientNonce": .string(clientNonce),
@@ -734,26 +750,51 @@ public actor RokBotHTTPClient {
 
         do {
             let res = try await rpc("sendPrompt", args: .object(args))
-            return res["accepted"]?.bool ?? true
+            return decodeSendPromptResult(res, defaultAccepted: true)
         } catch let err as RokBotError where !err.isPermanentSendFailure && !err.isUnauthorized {
             // Network/timeout ambiguity: check promptAcceptanceStatus before caller schedules a retry.
-            if let alreadyAccepted = try? await promptAcceptanceStatus(agentId: agentId, clientNonce: clientNonce),
-               alreadyAccepted {
-                return true
+            if let alreadyAccepted = try? await promptAcceptanceStatusWithResult(agentId: agentId, clientNonce: clientNonce),
+               alreadyAccepted.accepted {
+                return alreadyAccepted
             }
             throw err
         }
     }
 
-    public func promptAcceptanceStatus(agentId: String?, clientNonce: String) async throws -> Bool {
+    public func sendPrompt(
+        agentId: String,
+        clientNonce: String,
+        prompt: String,
+        attachmentPaths: [String] = [],
+        attachmentNames: [String] = [],
+        replyTo: String? = nil
+    ) async throws -> Bool {
+        try await sendPromptWithResult(
+            agentId: agentId,
+            clientNonce: clientNonce,
+            prompt: prompt,
+            attachmentPaths: attachmentPaths,
+            attachmentNames: attachmentNames,
+            replyTo: replyTo
+        ).accepted
+    }
+
+    public func promptAcceptanceStatusWithResult(
+        agentId: String?,
+        clientNonce: String
+    ) async throws -> SendPromptResult {
         var args: [String: JSONValue] = ["clientNonce": .string(clientNonce)]
         if let agentId { args["agentId"] = .string(agentId) }
         do {
             let res = try await rpc("promptAcceptanceStatus", args: .object(args))
-            return res["accepted"]?.bool ?? true
+            return decodeSendPromptResult(res, defaultAccepted: false)
         } catch let err as RokBotError where err.statusCode == 404 {
-            return false
+            return SendPromptResult(accepted: false, entries: [])
         }
+    }
+
+    public func promptAcceptanceStatus(agentId: String?, clientNonce: String) async throws -> Bool {
+        try await promptAcceptanceStatusWithResult(agentId: agentId, clientNonce: clientNonce).accepted
     }
 
     public func interruptAgentRun(id: String) async throws {

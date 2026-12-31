@@ -11,13 +11,17 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Film,
   GitBranch,
   Globe,
+  Image as ImageIcon,
   Loader2,
   MailCheck,
   Maximize2,
+  Mic,
   Monitor,
   MoreHorizontal,
+  Paperclip,
   Pencil,
   Play,
   Plus,
@@ -45,7 +49,7 @@ import {
 } from '@rokbot/protocol';
 import { resolveAvatarColorHex } from '@/lib/avatar-shapes';
 import { copyTextToClipboard } from '@/lib/clipboard';
-import { bi, formatExactClock } from '@/lib/i18n';
+import { bi, formatExactClock, stripMarkdownForPreview } from '@/lib/i18n';
 import {
   clearLinkFaviconCacheForTesting,
   getSafeOrigin,
@@ -793,6 +797,9 @@ interface EntryCardProps {
   onJumpToEntry?: (entryId: string) => void;
   onOpenDetailTab?: (tab: RightPanelTab) => void;
   onPeekSwipeChange?: (peekPx: number) => void;
+  topicCollapsedCount?: number;
+  topicExpanded?: boolean;
+  onToggleTopicExpand?: (dividerId: string) => void;
 }
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {
@@ -1672,6 +1679,9 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   onJumpToEntry,
   onOpenDetailTab,
   onPeekSwipeChange,
+  topicCollapsedCount = 0,
+  topicExpanded = false,
+  onToggleTopicExpand,
 }) => {
   const lang = useSessionStore((s) => s.lang);
   const localePackVersion = useSessionStore((s) => s.localePackVersion);
@@ -2129,6 +2139,43 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     );
   }
 
+  if (entry.kind === 'topic-divider') {
+    const td = entry as { carrySummary?: boolean; epoch?: number };
+    const dividerId = entry.id ?? '';
+    const hasToggle = Boolean(dividerId) && topicCollapsedCount > 0 && Boolean(onToggleTopicExpand);
+    return (
+      <div
+        data-testid={`topic-divider-${dividerId}`}
+        className="my-5 flex items-center gap-3 text-[12px] text-[var(--rok-text-muted)]"
+      >
+        <div className="flex-1 h-px bg-[var(--rok-border)]" />
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="font-medium text-[var(--rok-text-secondary)]">
+            {bi('新话题', 'New topic', lang)}
+          </span>
+          {td.carrySummary && (
+            <span className="px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border)] text-[11px]">
+              {bi('已携带摘要', 'Summary carried', lang)}
+            </span>
+          )}
+          {hasToggle && (
+            <button
+              type="button"
+              data-testid={`topic-divider-toggle-${dividerId}`}
+              onClick={() => onToggleTopicExpand?.(dividerId)}
+              className="px-2.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-bg-surface-3)] border border-[var(--rok-border)] text-[11px] text-[var(--rok-text-secondary)] cursor-pointer transition"
+            >
+              {topicExpanded
+                ? bi(`收起旧话题 (${topicCollapsedCount})`, `Hide earlier (${topicCollapsedCount})`, lang)
+                : bi(`展开旧话题 (${topicCollapsedCount})`, `Show earlier (${topicCollapsedCount})`, lang)}
+            </button>
+          )}
+        </div>
+        <div className="flex-1 h-px bg-[var(--rok-border)]" />
+      </div>
+    );
+  }
+
   if (entry.kind === 'turn-ended') {
     const te = entry as { error?: string; status?: string };
     if (te.status !== 'error') return null;
@@ -2474,6 +2521,43 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
   });
   const currentAgentName = useRosterStore((s) => s.agents.find((x) => x.id === agentId)?.name);
 
+  const replyToIdTop = (entry as { replyTo?: string }).replyTo?.trim() || undefined;
+  const quotedTargetTop =
+    replyToEntry ??
+    (replyToIdTop && allEntries ? allEntries.find((e) => e.id === replyToIdTop) : undefined);
+  const quotedRawAuthorTop = quotedTargetTop as
+    | {
+        role?: string;
+        author?: { id?: string; name?: string };
+        authorId?: string;
+        senderId?: string;
+        senderName?: string;
+        authorName?: string;
+      }
+    | undefined;
+  const quotedAuthorIdForLookup =
+    quotedRawAuthorTop?.author?.id ||
+    quotedRawAuthorTop?.authorId ||
+    quotedRawAuthorTop?.senderId;
+  const quotedAuthorNameForLookup =
+    quotedRawAuthorTop?.author?.name ||
+    quotedRawAuthorTop?.senderName ||
+    quotedRawAuthorTop?.authorName;
+  const matchedQuotedAuthor = useRosterStore((s) => {
+    if (!isGroup || !quotedTargetTop || quotedRawAuthorTop?.role === 'user') return undefined;
+    if (quotedAuthorIdForLookup) {
+      const byId = s.agents.find((a) => a.id === quotedAuthorIdForLookup);
+      if (byId) return byId;
+    }
+    return quotedAuthorNameForLookup
+      ? s.agents.find((a) => a.name === quotedAuthorNameForLookup)
+      : undefined;
+  });
+  const quotedAttachments = useMemo(
+    () => (quotedTargetTop ? extractEntryAttachments(quotedTargetTop) : []),
+    [quotedTargetTop],
+  );
+
   const resolveGalleryImages = (): LightboxImageItem[] =>
     allImages ?? allImagesRef?.current ?? [];
 
@@ -2711,14 +2795,61 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     textContent = displayUserText;
   }
 
-  const replyToId = (entry as { replyTo?: string }).replyTo;
-  const quotedTarget =
-    replyToEntry ?? (replyToId && allEntries ? allEntries.find((e) => e.id === replyToId) : undefined);
-  const quotedExcerpt = quotedTarget
+  const replyToId = replyToIdTop;
+  const quotedTarget = quotedTargetTop;
+  const quotedFirstAtt = quotedAttachments[0];
+  const rawQuotedText = quotedTarget
     ? ((quotedTarget as { content?: string }).content ??
-      (quotedTarget as { message?: { content?: string } }).message?.content ??
+      (quotedTarget as { message?: { content?: string; caption?: string } }).message?.content ??
+      (quotedTarget as { message?: { caption?: string } }).message?.caption ??
       '')
     : '';
+  const cleanedQuotedText = stripMarkdownForPreview(rawQuotedText);
+  const quotedDisplayText = cleanedQuotedText
+    ? cleanedQuotedText
+    : quotedFirstAtt
+      ? quotedFirstAtt.name ||
+        (quotedFirstAtt.kind === 'image'
+          ? bi('图片', 'Image', lang)
+          : quotedFirstAtt.kind === 'video'
+            ? bi('视频', 'Video', lang)
+            : quotedFirstAtt.kind === 'audio'
+              ? bi('语音消息', 'Voice message', lang)
+              : bi('文件', 'File', lang))
+      : bi('引用了更早的消息', 'Quoted earlier message', lang);
+  const quotedThumbSrc = (() => {
+    if (quotedFirstAtt?.kind !== 'image') return undefined;
+    if (quotedFirstAtt.url && /^(?:data:|blob:)/i.test(quotedFirstAtt.url)) {
+      return quotedFirstAtt.url;
+    }
+    if (quotedFirstAtt.path) {
+      const cached = resolvedImageCache.get(`${agentId}:${quotedFirstAtt.path}`);
+      if (cached) return cached;
+      const desktopUrl = api.transport.assetUrl(
+        `/local/attachments/stream?agentId=${encodeURIComponent(agentId)}&path=${encodeURIComponent(quotedFirstAtt.path)}`,
+      );
+      if (desktopUrl.startsWith('rokbot-host://')) {
+        return appendThumbnailWidthParam(desktopUrl, 64);
+      }
+    }
+    return undefined;
+  })();
+  const quotedMediaKind =
+    quotedFirstAtt?.kind === 'image'
+      ? 'image'
+      : !cleanedQuotedText && quotedFirstAtt
+        ? quotedFirstAtt.kind
+        : undefined;
+  const quotedRole = quotedRawAuthorTop?.role;
+  const quotedAuthorLabel = !quotedTarget
+    ? undefined
+    : isGroup
+      ? quotedRole === 'user'
+        ? bi('你', 'You', lang)
+        : matchedQuotedAuthor?.name || quotedAuthorNameForLookup || undefined
+      : !isUser && quotedRole === 'user' && Boolean(cleanedQuotedText)
+        ? bi('你', 'You', lang)
+        : undefined;
 
   const rawAuthor = entry as {
     author?: { id?: string; name?: string };
@@ -2789,7 +2920,9 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     const baseText = contextMenu?.captionOverride?.text || textContent;
     const excerpt = selected
       ? formatSelectionQuoteExcerpt(selected)
-      : baseText.slice(0, 140) || attachments[0]?.name || '[Message]';
+      : stripMarkdownForPreview(baseText).slice(0, 140) ||
+        attachments[0]?.name ||
+        bi('引用消息', 'Quoted message', lang);
     setQuote(agentId, {
       entryId: resolvedEntryId,
       excerpt,
@@ -3838,12 +3971,21 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
       onPointerUp={handleRowPointerEnd}
       onPointerCancel={() => handleRowPointerEnd()}
       onWheel={handleRowWheel}
-      style={isHighlighted ? { transformOrigin: isUser ? '100% 50%' : '0% 50%' } : undefined}
+      style={
+        isHighlighted
+          ? ({
+              transformOrigin: isUser ? '100% 50%' : '0% 50%',
+              ...(!isUser && effectiveBotColorInChat && botColorHex
+                ? { '--rok-anchor-ring': botColorHex }
+                : {}),
+            } as React.CSSProperties)
+          : undefined
+      }
       className={`group relative overflow-x-clip flex flex-col ${
         groupedWithPrev ? 'mt-2 mb-0' : 'mt-3 mb-0'
       } rounded-[16px] transition-colors ${multiSelectMode && !deletable ? 'opacity-45' : ''} ${
         isHighlighted
-          ? 'ring-2 ring-[var(--rok-blue-accent)] bg-[var(--rok-blue-accent)]/8 px-1.5 py-1 rok-anchor-highlight'
+          ? 'ring-1 ring-[var(--rok-hairline-strong)] bg-[var(--rok-quaternary-fill)] px-1.5 py-1 rok-anchor-highlight'
           : ''
       }`}
     >
@@ -4108,20 +4250,49 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
 
           {isUser && nonVideoOtherAtts.length > 0 && renderOtherAttachmentsBlock(nonVideoOtherAtts)}
 
-          {/* ReplyQuote OUTSIDE above bubble */}
-          {quotedTarget && (
+          {/* ReplyQuote — Plan A Whisper Hairline (borderless single-line cue) */}
+          {(quotedTarget || replyToId) && (
             <button
               type="button"
               data-testid={`reply-quote-${entry.id}`}
               onClick={() => replyToId && onJumpToEntry?.(replyToId)}
-              style={
-                !isUser && effectiveBotColorInChat && botColorHex
-                  ? { borderLeftColor: botColorHex }
-                  : undefined
-              }
-              className="mb-1 max-w-[252px] text-left pl-2.5 pr-2 py-1 rounded-[10px] bg-[var(--rok-bg-surface-2)]/75 border-l-2 border-[var(--rok-blue-accent)] text-[12px] text-[var(--rok-text-secondary)] line-clamp-2 cursor-pointer hover:bg-[var(--rok-bg-surface-2)] transition"
+              className={`inline-flex items-center gap-1.5 max-w-[min(100%,280px)] px-1.5 py-0.5 rounded-[8px] text-[12px] leading-[17px] text-[var(--rok-text-muted)] hover:bg-[var(--rok-quaternary-fill)] hover:text-[var(--rok-text-primary)] active:opacity-65 cursor-pointer transition-colors min-w-0 ${
+                isUser ? 'self-end mb-0.5 text-right' : 'self-start mb-1 ml-0.5 text-left'
+              }`}
             >
-              {quotedExcerpt || '[Message]'}
+              {!isUser && (
+                <Reply
+                  className="w-3 h-3 shrink-0"
+                  style={
+                    effectiveBotColorInChat && botColorHex ? { color: botColorHex } : undefined
+                  }
+                />
+              )}
+              {quotedThumbSrc ? (
+                <img
+                  src={quotedThumbSrc}
+                  alt=""
+                  className="w-[15px] h-[15px] rounded-[4px] object-cover shrink-0 border border-[var(--rok-hairline-ring)]"
+                />
+              ) : !cleanedQuotedText && quotedMediaKind === 'image' ? (
+                <ImageIcon className="w-3 h-3 shrink-0 opacity-80" />
+              ) : !cleanedQuotedText && quotedMediaKind === 'video' ? (
+                <Film className="w-3 h-3 shrink-0 opacity-80" />
+              ) : !cleanedQuotedText && quotedMediaKind === 'audio' ? (
+                <Mic className="w-3 h-3 shrink-0 opacity-80" />
+              ) : !cleanedQuotedText && quotedMediaKind ? (
+                <Paperclip className="w-3 h-3 shrink-0 opacity-80" />
+              ) : null}
+              {quotedAuthorLabel && (
+                <>
+                  <span className="font-medium text-[var(--rok-text-secondary)] shrink-0">
+                    {quotedAuthorLabel}
+                  </span>
+                  <span className="shrink-0 opacity-75">·</span>
+                </>
+              )}
+              <span className="truncate">{quotedDisplayText}</span>
+              {isUser && <Reply className="w-3 h-3 shrink-0 -scale-x-100" />}
             </button>
           )}
 

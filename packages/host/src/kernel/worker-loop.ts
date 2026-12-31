@@ -135,7 +135,7 @@ export class WorkerLoop {
 
       const maxSteps = Math.max(1, Math.min(64, params.handoff?.maxRemainingSteps ?? params.maxSteps ?? 24));
       const subWindowLimit = subCandidate?.contextWindowTokens ?? 128_000;
-      const autoCompactWorker = autoCompactionThreshold(subCandidate) > 0;
+      const autoCompactWorker = autoCompactionThreshold(subCandidate, this.deps.router.getCompactionDefaults?.()) > 0;
       const turnState = new TurnStateHandle({ maxSteps });
       let finalText = '';
       let loopBrokeEarly = false;

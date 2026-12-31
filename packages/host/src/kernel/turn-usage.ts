@@ -147,7 +147,7 @@ export function createStepUsage(deps: StepUsageDeps, params: {
       cacheWriteTokens: usage.cacheWrite ?? 0,
       outputTokens: usage.output,
       contextWindowTokens: candidate.contextWindowTokens,
-      summaryThresholdTokens: autoCompactionThreshold(candidate),
+      summaryThresholdTokens: autoCompactionThreshold(candidate, deps.router.getCompactionDefaults?.()),
       model: candidate.model,
       providerId: candidate.providerId,
       providerName: candidate.providerConfig?.name ?? candidate.providerId,

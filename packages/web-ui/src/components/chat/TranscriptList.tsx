@@ -253,6 +253,7 @@ const NON_GROUPABLE_KINDS = new Set([
   'subagent',
   'reasoning',
   'context-compaction',
+  'topic-divider',
   'turn-ended',
   'voice-call',
   'voice-call-receipt',
@@ -438,6 +439,18 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
 
   const [unviewedArrivalIds, setUnviewedArrivalIds] = useState<string[]>([]);
   const [highlightedEntryId, setHighlightedEntryId] = useState<string | null>(null);
+  const [expandedTopicDividerIds, setExpandedTopicDividerIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    setExpandedTopicDividerIds(new Set());
+  }, [agentId]);
+  const toggleTopicExpand = useCallback((dividerId: string) => {
+    setExpandedTopicDividerIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(dividerId)) next.delete(dividerId);
+      else next.add(dividerId);
+      return next;
+    });
+  }, []);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpLoadAttemptsRef = useRef<{ targetId: string | null; count: number }>({
     targetId: null,
@@ -700,6 +713,41 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     onToolStepsChange(toolSteps);
   }, [isActive, onToolStepsChange, toolSteps]);
 
+  const { visibleTranscriptRows, topicSegmentCounts } = useMemo(() => {
+    const counts = new Map<string, number>();
+    const out: RenderRowItem[] = [];
+    let pendingSegment: RenderRowItem[] = [];
+    const jumpTarget = pendingJumpEntryId || highlightedEntryId;
+    const rowMatchesJump = (r: RenderRowItem): boolean => {
+      if (!jumpTarget) return false;
+      if (r.kind === 'entry') {
+        if (r.entry.id === jumpTarget) return true;
+        return Boolean(r.mergedEntries?.some((m) => m.id === jumpTarget));
+      }
+      if (r.kind === 'agent-comm-group') {
+        return r.id === jumpTarget || r.entries.some((m) => m.id === jumpTarget);
+      }
+      return r.id === jumpTarget;
+    };
+
+    for (const row of transcriptRows) {
+      if (row.kind === 'entry' && row.entry.kind === 'topic-divider') {
+        const dividerId = row.entry.id ?? `topic-seq-${row.entry.seq ?? out.length}`;
+        counts.set(dividerId, pendingSegment.length);
+        const autoExpand = pendingSegment.some(rowMatchesJump);
+        if (expandedTopicDividerIds.has(dividerId) || autoExpand) {
+          out.push(...pendingSegment);
+        }
+        out.push(row);
+        pendingSegment = [];
+      } else {
+        pendingSegment.push(row);
+      }
+    }
+    out.push(...pendingSegment);
+    return { visibleTranscriptRows: out, topicSegmentCounts: counts };
+  }, [transcriptRows, expandedTopicDividerIds, pendingJumpEntryId, highlightedEntryId]);
+
   // Track prependedCount separately so firstItemIndex ONLY decrements on prepend (loadOlder)
   const prependTrackerRef = useRef<{
     agentId: string;
@@ -724,22 +772,22 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       tracker.count = 0;
       tracker.prependedCount = 0;
     }
-    if (tracker.rowsRef === transcriptRows) {
+    if (tracker.rowsRef === visibleTranscriptRows) {
       return tracker.prependedCount;
     }
-    const keyed = transcriptRows.map((r) => ({
+    const keyed = visibleTranscriptRows.map((r) => ({
       id: r.kind === 'entry' ? (r.entry.id ?? `${r.entry.kind}-${r.entry.seq ?? 0}`) : r.id,
     }));
     const next = computeNextPrependedCount(
       { firstId: tracker.firstId, count: tracker.count, prependedCount: tracker.prependedCount },
       keyed,
     );
-    tracker.rowsRef = transcriptRows;
+    tracker.rowsRef = visibleTranscriptRows;
     tracker.firstId = next.firstId;
     tracker.count = next.count;
     tracker.prependedCount = next.prependedCount;
     return next.prependedCount;
-  }, [agentId, transcriptRows]);
+  }, [agentId, visibleTranscriptRows]);
 
   const firstItemIndex = Math.max(0, BASE_FIRST_INDEX - prependedCount);
   const virtuosoEpochRef = useRef<{ agentId: string; prevFirstIdx: number; epoch: number }>({
@@ -792,8 +840,8 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
   // Combine transcript rows (stacking consecutive/grouped pending approvals) + optimistic (with queued divider) + outbox + activity row
   const renderItems: VirtuosoRowItem[] = useMemo(() => {
     const list: VirtuosoRowItem[] = [];
-    for (let i = 0; i < transcriptRows.length; i += 1) {
-      const row = transcriptRows[i]!;
+    for (let i = 0; i < visibleTranscriptRows.length; i += 1) {
+      const row = visibleTranscriptRows[i]!;
       if (row.kind === 'entry' && row.entry.kind === 'approval') {
         const apr = row.entry as ApprovalTranscriptEntry;
         const isPending =
@@ -802,8 +850,8 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
         if (isPending) {
           const stack: ApprovalTranscriptEntry[] = [apr];
           let j = i + 1;
-          while (j < transcriptRows.length) {
-            const nextRow = transcriptRows[j]!;
+          while (j < visibleTranscriptRows.length) {
+            const nextRow = visibleTranscriptRows[j]!;
             if (nextRow.kind !== 'entry' || nextRow.entry.kind !== 'approval') break;
             const nextApr = nextRow.entry as ApprovalTranscriptEntry;
             const nextPending =
@@ -856,7 +904,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       });
     }
     return withQueued;
-  }, [transcriptRows, optimistic, agentOutbox, showActivityRow]);
+  }, [visibleTranscriptRows, optimistic, agentOutbox, showActivityRow]);
 
   renderItemsLengthRef.current = renderItems.length;
   renderItemsRef.current = renderItems;
@@ -2123,6 +2171,21 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
                   onOpenDetailTab={onOpenDetailTab}
                   onPeekSwipeChange={handlePeekSwipeChange}
                   onJumpToEntry={handleJumpToEntry}
+                  topicCollapsedCount={
+                    item.kind === 'entry' && item.entry.kind === 'topic-divider' && item.entry.id
+                      ? (topicSegmentCounts.get(item.entry.id) ?? 0)
+                      : 0
+                  }
+                  topicExpanded={
+                    item.kind === 'entry' && item.entry.kind === 'topic-divider' && item.entry.id
+                      ? expandedTopicDividerIds.has(item.entry.id)
+                      : false
+                  }
+                  onToggleTopicExpand={
+                    item.kind === 'entry' && item.entry.kind === 'topic-divider' && item.entry.id
+                      ? toggleTopicExpand
+                      : undefined
+                  }
                 />
               </div>
             );
@@ -2143,6 +2206,9 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       onOpenToolDrawer,
       handlePeekSwipeChange,
       handleJumpToEntry,
+      topicSegmentCounts,
+      expandedTopicDividerIds,
+      toggleTopicExpand,
     ],
   );
 

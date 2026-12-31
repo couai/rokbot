@@ -14,6 +14,7 @@ import {
   CORE_ALWAYS_ON_TOOLS,
   formatDegradedHistoricalToolCall,
   estimateChatMessagesSize,
+  formatCompactionSummaryForInjection,
   formatDeferredToolCatalog,
   formatGoalRuntimeSection,
   pairToolResults,
@@ -27,6 +28,7 @@ import {
 import { inferBotProactivePersona, resolveEffectiveProactiveCallEnabled, resolveEffectiveSessionCallEnabled } from './proactive.js';
 import {
   buildAutomationTailReminder,
+  formatAutomationRunIdentityHint,
   formatLocalDate,
   formatLocalTimestamp,
   formatRuntimeContextDeltaReminder,
@@ -42,6 +44,7 @@ import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import { formatReplyToContext } from './reply-context.js';
 import type { ChatMessage, ToolCall, ToolSpec } from './providers/types.js';
 import type { ModelRouter } from './router.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 import {
   formatCardAssistantPrompt,
   formatFormSubmissionPrompt,
@@ -570,10 +573,9 @@ export class ChatHistory {
   buildWarmCompactionPrefix(
     agentId: string,
   ): { messages: ChatMessage[]; tools?: ToolSpec[] } | undefined {
-    const cfg = this.deps.db.getModelConfigRow().config;
-    const compactionOverride = cfg.scenarioRoutes?.compaction?.profileId;
     const chatCandidate = this.deps.router.resolveCandidates(agentId)[0];
-    if (compactionOverride && chatCandidate && compactionOverride !== chatCandidate.profileId) {
+    const compactionCandidate = this.deps.router.resolveCandidates(agentId, 'compaction')[0];
+    if (compactionCandidate && chatCandidate && compactionCandidate.profileId !== chatCandidate.profileId) {
       return undefined;
     }
     const agent = this.deps.db.getAgentRecord(agentId);
@@ -667,6 +669,7 @@ export class ChatHistory {
       proactiveTurn?: boolean;
       externalMemorySection?: string | null;
       maxUserSeq?: number;
+      automationRun?: AutomationRunContext;
     },
   ): ChatMessage[] {
     const conversation = this.deps.db.getAgentRecord(conversationAgentId) ?? speaker;
@@ -692,11 +695,15 @@ export class ChatHistory {
       resolveEffectiveSessionCallEnabled(this.deps.db, speaker.id, effectiveUserId);
     const effectiveRole: PromptRole = shareParentPrefixForAutomation ? 'parent' : (opts?.role ?? 'parent');
     const effectiveScenario: ScenarioKey | undefined = shareParentPrefixForAutomation ? undefined : opts?.scenario;
+    const autoBase = this.deps.prompts.settingsStore.getActiveBasePrompt('automation');
     const automationTailReminder = shareParentPrefixForAutomation
-      ? buildAutomationTailReminder(this.deps.prompts.settingsStore.getActiveBasePrompt('automation'), {
+      ? buildAutomationTailReminder(autoBase, {
           disableCallUser: !effectiveProactiveCallEnabled,
+          automationRun: opts?.automationRun,
         })
-      : null;
+      : (opts?.role === 'automation' || Boolean(opts?.automationRun))
+        ? formatAutomationRunIdentityHint(autoBase.locale, opts?.automationRun)
+        : null;
     const activeVisionCandidate = this.deps.router.resolveCandidates(speaker.id, effectiveScenario)[0];
     const allPermittedForPrompt = this.deps.tools.getToolsForAgent(speaker.id, {
       conversationAgentId,
@@ -808,7 +815,10 @@ export class ChatHistory {
     // A room shares posts, not private tool exchanges or runtime updates. Filter
     // before pairing calls or coalescing deltas. Legacy unowned rows are ambiguous.
     const slice = conversation.isGroup ? entries.filter(e => {
-      if (e.kind === 'runtime-context') return e.baselineKey === baselineKey && e.staticDigest === assembled.staticDigest;
+      if (e.kind === 'runtime-context') {
+        return Boolean((e as { topicSeed?: boolean }).topicSeed) ||
+          (e.baselineKey === baselineKey && e.staticDigest === assembled.staticDigest);
+      }
       if (e.kind === 'tool-call' || e.kind === 'tool-result') return e.groupSpeakerId === speaker.id;
       return true;
     }) : entries;
@@ -974,15 +984,20 @@ export class ChatHistory {
 
     // Load latest unbranched compaction summary directly so it is never pushed out of a fixed tail window,
     // and retain active unbranched entries after `compactedThroughSeq` (never silently dropping retained turns).
-    const inlineSummary = Boolean(latestCmp?.summary && latestCmp.inlineSummary && !opts?.voiceCallMode);
-    if (latestCmp?.summary) {
+    const canSearchTranscripts = allPermittedForPrompt.some((t) => t.name === 'search_transcripts');
+    const injectedSummary = latestCmp ? formatCompactionSummaryForInjection(latestCmp).trim() : '';
+    const inlineSummary = Boolean(injectedSummary && latestCmp?.inlineSummary && !opts?.voiceCallMode);
+    if (injectedSummary && latestCmp) {
+      const searchHint = canSearchTranscripts
+        ? 'Earlier turns before this summary are searchable via `search_transcripts`.\n'
+        : '';
       const cmpHeader =
         opts?.includeUserTimestamps && typeof latestCmp.timestampMs === 'number' && latestCmp.timestampMs > 0
-          ? `Prior conversation summary (as of ${formatLocalTimestamp(latestCmp.timestampMs, userTz)} (${userTz})):\n`
-          : 'Prior conversation summary:\n';
+          ? `Prior conversation summary (as of ${formatLocalTimestamp(latestCmp.timestampMs, userTz)} (${userTz})):\n${searchHint}`
+          : `Prior conversation summary:\n${searchHint}`;
       msgs.push(inlineSummary
-        ? overflowSummaryMessage(latestCmp.summary)
-        : { role: 'system', content: `${cmpHeader}${latestCmp.summary}` });
+        ? overflowSummaryMessage(injectedSummary)
+        : { role: 'system', content: `${cmpHeader}${injectedSummary}` });
     }
     if (opts?.voiceSession) {
       opts.voiceSession.lastRuntimeDigest = assembled.runtimeContext.digest;

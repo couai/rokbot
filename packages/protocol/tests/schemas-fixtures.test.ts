@@ -171,8 +171,15 @@ describe('@rokbot/protocol schemas and golden fixtures', () => {
           requestId: 'req-ask-1',
           status: 'pending',
           title: 'Allow file write',
+          subtitle: '[Worker: generalPurpose · Fix README typos] Requires approval',
           command: 'touch notes.md',
           expiresAtMs: 50_000,
+          source: {
+            kind: 'worker',
+            subagentId: 'sub-123',
+            subagentType: 'generalPurpose',
+            taskSummary: 'Fix README typos',
+          },
         },
       },
     };
@@ -182,6 +189,13 @@ describe('@rokbot/protocol schemas and golden fixtures', () => {
       expect(normApr.approvalType).toBe('local-tool-permission');
       expect(normApr.status).toBe('pending');
       expect(normApr.requestId).toBe('req-ask-1');
+      expect(normApr.subtitle).toBe('[Worker: generalPurpose · Fix README typos] Requires approval');
+      expect(normApr.source).toEqual({
+        kind: 'worker',
+        subagentId: 'sub-123',
+        subagentType: 'generalPurpose',
+        taskSummary: 'Fix README typos',
+      });
     }
 
     const wireWidget = {

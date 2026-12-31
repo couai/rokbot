@@ -12,7 +12,28 @@ import {
 } from './engine/index.js';
 import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import type { PendingWorkLedger } from './turn-continuity.js';
+import type { TurnLifecycle } from './turn-lifecycle.js';
 import type { VoiceActivity, WorkerActivity } from './worker-activity.js';
+import {
+  parseWorkerStatusMarker,
+  resolveWorkerOutcomeStatusHint,
+  shouldDeferWorkerWakeup,
+  shouldWakeParentForWorker,
+  type WorkerOutcomeReason,
+} from './worker-wakeup-policy.js';
+
+const DEFAULT_COALESCE_MS = 600;
+const DEFAULT_ACTIVE_CHAT_WINDOW_MS = 5 * 60_000;
+const DEFAULT_MAX_DEFER_MS = 10 * 60_000;
+
+function resolveDurationMs(explicit: number | undefined, envVal: string | undefined, fallback: number): number {
+  if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit >= 0) return Math.floor(explicit);
+  if (envVal !== undefined && envVal.trim() !== '') {
+    const parsed = Number(envVal);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+  }
+  return fallback;
+}
 
 interface WorkerReport {
   subagentId: string;
@@ -22,10 +43,29 @@ interface WorkerReport {
   detail: string;
   stepsCompleted: number;
   changedFiles?: string[];
+  statusHint?: WorkerOutcomeReason;
+  activityItemId?: string;
   requireParentReport?: boolean;
   targetUserEntryId?: string;
   targetUserSeq?: number;
   targetUserPrompt?: string;
+}
+
+interface PendingWakeupBuffer {
+  convId: string;
+  ownerId: string;
+  groupSpeakerIds?: string[];
+  items: WorkerReport[];
+  timer: ReturnType<typeof setTimeout>;
+  waitReason: 'coalesce' | 'idle';
+  deferDeadlineAtMs?: number;
+}
+
+export interface WorkerCompletionOptions {
+  coalesceMs?: number;
+  activeChatWindowMs?: number;
+  maxDeferMs?: number;
+  postReplyQuietMs?: number;
 }
 
 interface WorkerCompletionDeps {
@@ -39,24 +79,56 @@ interface WorkerCompletionDeps {
   subagents: SubagentRuntime;
   pendingWorkLedger: PendingWorkLedger;
   toolSpills: ToolSpillStore;
+  turns?: TurnLifecycle;
+  getLastUserMessageAtMs?: (convId: string) => number;
   syncActiveProgress: (agentId: string, opts: { publish: boolean }) => void;
   runHiddenTurn: (agentId: string, userId: string, prompt: string, opts: {
     role: 'parent'; contextNotice: boolean; groupSpeakerIds?: string[];
     requireVisibleReply?: boolean; targetUserEntryId?: string; targetUserSeq?: number;
+    sourceActivityIds?: string[];
   }) => Promise<void>;
 }
 
-/** Settle a worker once, routing voice results to the call and coalescing sibling wakeups for chat. */
+/** Settle a worker once, routing voice results to the call, gating silent completions,
+ * coalescing siblings, and deferring non-urgent wakeups while the user is chatting. */
 export class WorkerCompletion {
-  private readonly pendingWorkerWakeups = new Map<string, {
-    convId: string;
-    ownerId: string;
-    groupSpeakerIds?: string[];
-    items: WorkerReport[];
-    timer: ReturnType<typeof setTimeout>;
-  }>();
+  private readonly pendingWorkerWakeups = new Map<string, PendingWakeupBuffer>();
+  private readonly explicitCoalesceMs?: number;
+  private readonly activeChatWindowMs: number;
+  private readonly maxDeferMs: number;
+  private readonly postReplyQuietMs: number;
+  private unsubscribeIdle?: () => void;
 
-  constructor(private readonly deps: WorkerCompletionDeps) {}
+  constructor(
+    private readonly deps: WorkerCompletionDeps,
+    opts: WorkerCompletionOptions = {},
+  ) {
+    this.explicitCoalesceMs = opts.coalesceMs;
+    this.activeChatWindowMs = resolveDurationMs(
+      opts.activeChatWindowMs,
+      process.env.ROKBOT_WORKER_WAKEUP_ACTIVE_WINDOW_MS,
+      DEFAULT_ACTIVE_CHAT_WINDOW_MS,
+    );
+    this.maxDeferMs = resolveDurationMs(
+      opts.maxDeferMs,
+      process.env.ROKBOT_WORKER_WAKEUP_DEFER_MAX_MS,
+      DEFAULT_MAX_DEFER_MS,
+    );
+    this.postReplyQuietMs = resolveDurationMs(
+      opts.postReplyQuietMs,
+      process.env.ROKBOT_WORKER_WAKEUP_QUIET_MS,
+      0,
+    );
+    this.unsubscribeIdle = this.deps.turns?.subscribeIdle((convId) => this.handleConvIdle(convId));
+  }
+
+  private getCoalesceMs(): number {
+    return resolveDurationMs(
+      this.explicitCoalesceMs,
+      process.env.ROKBOT_WORKER_WAKEUP_COALESCE_MS,
+      DEFAULT_COALESCE_MS,
+    );
+  }
 
   cancelWakeup(agentId: string): void {
     for (const [key, pending] of this.pendingWorkerWakeups) {
@@ -74,8 +146,60 @@ export class WorkerCompletion {
     return false;
   }
 
+  flushReadyForDrain(convId: string): void {
+    for (const [key, pending] of [...this.pendingWorkerWakeups.entries()]) {
+      if (pending.convId !== convId) continue;
+      this.flushPendingWorkerWakeups(key, { force: true });
+    }
+  }
+
   stop(): void {
-    for (const id of this.pendingWorkerWakeups.keys()) this.cancelWakeup(id);
+    this.unsubscribeIdle?.();
+    this.unsubscribeIdle = undefined;
+    for (const id of [...this.pendingWorkerWakeups.keys()]) this.cancelWakeup(id);
+  }
+
+  private handleConvIdle(convId: string): void {
+    if (this.deps.pendingWorkLedger.shuttingDown || !this.deps.db.db.open) return;
+    for (const [key, pending] of [...this.pendingWorkerWakeups.entries()]) {
+      if (pending.convId !== convId || pending.waitReason !== 'idle') continue;
+      this.flushPendingWorkerWakeups(key);
+    }
+  }
+
+  private shouldDeferItems(convId: string, items: ReadonlyArray<{ statusHint?: WorkerOutcomeReason }>): boolean {
+    if (!this.deps.turns) return false;
+    return shouldDeferWorkerWakeup({
+      items,
+      hasActiveTurn: Boolean(this.deps.turns.current(convId)),
+      lastUserMessageAtMs: this.deps.getLastUserMessageAtMs?.(convId) ?? 0,
+      nowMs: Date.now(),
+      activeChatWindowMs: this.activeChatWindowMs,
+      postReplyQuietMs: this.postReplyQuietMs,
+      lastIdleAtMs: this.deps.turns.lastIdleAt(convId),
+    });
+  }
+
+  private dispatchWakeupItems(
+    convId: string,
+    ownerId: string,
+    items: WorkerReport[],
+    groupSpeakerIds?: string[],
+  ): void {
+    const wakePrompt = this.formatCoalescedWorkerWakePrompt(items);
+    const targetItem = items.find((item) => item.requireParentReport);
+    const sourceActivityIds = items
+      .map((item) => item.activityItemId)
+      .filter((id): id is string => Boolean(id));
+    void this.deps.runHiddenTurn(convId, ownerId, wakePrompt, {
+      role: 'parent',
+      contextNotice: true,
+      ...(targetItem ? { requireVisibleReply: true } : {}),
+      ...(targetItem?.targetUserEntryId ? { targetUserEntryId: targetItem.targetUserEntryId } : {}),
+      ...(targetItem?.targetUserSeq ? { targetUserSeq: targetItem.targetUserSeq } : {}),
+      ...(groupSpeakerIds ? { groupSpeakerIds } : {}),
+      ...(sourceActivityIds.length > 0 ? { sourceActivityIds } : {}),
+    });
   }
 
   settle(record: SubagentRecord, outcome: SubagentOutcome): void {
@@ -88,9 +212,10 @@ export class WorkerCompletion {
     }
     if (outcome.status === 'done' && this.deps.db.db.open && !record.peerDelegation) {
       const sess = this.deps.db.getSubagentSession(record.id);
+      const stickySummaryRaw = parseWorkerStatusMarker(outcome.result || record.prompt).cleanedText || outcome.result || record.prompt;
       const stickyEntry = {
         subagentId: record.id,
-        summary: (outcome.result || record.prompt).replace(/\s+/g, ' ').trim().slice(0, 240),
+        summary: stickySummaryRaw.replace(/\s+/g, ' ').trim().slice(0, 240),
         settledAtMs: Date.now(),
         ...(sess?.worktreePath ? { worktreePath: sess.worktreePath } : {}),
       };
@@ -123,6 +248,18 @@ export class WorkerCompletion {
     const conv = this.deps.db.getAgentRecord(record.conversationAgentId);
     const ownerId = conv?.ownerUserId;
     if (!ownerId) return;
+
+    const rawOutcomeText = outcome.status === 'done' ? outcome.result : outcome.error || outcome.result;
+    const parsedMarker = outcome.status === 'done' ? parseWorkerStatusMarker(rawOutcomeText) : { cleanedText: rawOutcomeText };
+    const cleanOutcomeText = parsedMarker.cleanedText || rawOutcomeText;
+    const resolvedStatusHint = resolveWorkerOutcomeStatusHint({
+      outcomeStatus: outcome.status,
+      resultText: rawOutcomeText,
+      explicitHint: outcome.statusHint ?? parsedMarker.hint,
+    });
+    const needsAttention = resolvedStatusHint === 'failed' || resolvedStatusHint === 'need_decision';
+
+    let createdActivityId: string | undefined;
     if (record.origin !== 'voice') {
       const kind = outcome.status === 'done' ? 'subagent-completed' : 'subagent-failed';
       const title = record.peerDelegation
@@ -136,7 +273,7 @@ export class WorkerCompletion {
           : outcome.status === 'aborted'
             ? `Subagent stopped (${record.subagentType})`
             : `Subagent failed (${record.subagentType})`;
-      const body = (outcome.status === 'done' ? outcome.result : outcome.error || outcome.result).slice(0, 300);
+      const body = cleanOutcomeText.slice(0, 300);
       const subAct = this.deps.db.createActivityItem({
         userId: ownerId,
         agentId: record.conversationAgentId,
@@ -149,6 +286,11 @@ export class WorkerCompletion {
           subagentType: record.subagentType,
           status: outcome.status,
           stepsCompleted: outcome.stepsCompleted,
+          summary: cleanOutcomeText.slice(0, 1200),
+          ...(changedFiles && changedFiles.length > 0 ? { changedFiles: changedFiles.slice(0, 12) } : {}),
+          ...(resolvedStatusHint ? { statusHint: resolvedStatusHint } : {}),
+          ...(needsAttention ? { needsAttention: true } : {}),
+          ...(record.notifyOnComplete ? { notifyOnComplete: true } : {}),
           ...(record.origin ? { origin: record.origin } : {}),
           ...(record.peerDelegation ? { peerDelegation: record.peerDelegation } : {}),
         },
@@ -156,9 +298,16 @@ export class WorkerCompletion {
       if (skipWake || record.peerDelegation) {
         this.deps.db.markActivityRead(ownerId, subAct.id);
       } else {
+        createdActivityId = subAct.id;
         this.deps.bus.publish(
           'activity-inbox',
-          { action: 'created', itemId: subAct.id, agentId: record.conversationAgentId },
+          {
+            action: 'created',
+            itemId: subAct.id,
+            agentId: record.conversationAgentId,
+            ...(resolvedStatusHint ? { statusHint: resolvedStatusHint } : {}),
+            ...(needsAttention ? { needsAttention: true } : {}),
+          },
           { ownerUserId: ownerId, agentId: record.conversationAgentId },
         );
       }
@@ -166,8 +315,7 @@ export class WorkerCompletion {
 
     // Voice-origin workers report back strictly within the voice call instead of waking main chat.
     if (record.origin === 'voice') {
-      const rawVoiceReport = outcome.status === 'done' ? outcome.result : outcome.error || outcome.result;
-      const cleanVoiceSummary = stripThinkTagBlocks(rawVoiceReport)
+      const cleanVoiceSummary = stripThinkTagBlocks(cleanOutcomeText)
         .replace(/[`*_#>\[\]]+/g, '')
         .replace(/\s+/g, ' ')
         .trim()
@@ -201,18 +349,45 @@ export class WorkerCompletion {
       return;
     }
 
-    // Auto-wake parent bot when a background subagent finishes or fails (mirrors background-recovery.mjs).
-    // Coalesce concurrent sibling completions into a single parent wakeup turn when siblings are still running.
+    // Auto-wake parent bot when a background subagent needs to report.
+    // Quiet `done` workers only record in activity-inbox unless the user is explicitly waiting.
     if (
       record.background &&
       !skipWake &&
       !this.deps.pendingWorkLedger.shuttingDown &&
       outcome.status !== 'aborted'
     ) {
+      const convId = record.conversationAgentId;
+      const groupSpeakerIds = conv.isGroup
+        ? record.peerDelegation
+          ? [record.peerDelegation.callerAgentId]
+          : record.parentAgentId !== conv.id
+            ? [record.parentAgentId]
+            : undefined
+        : undefined;
+      const wakeKey = groupSpeakerIds?.length ? `${convId}:${groupSpeakerIds.join(',')}` : convId;
+      const otherRunning = record.peerDelegation
+        ? false
+        : this.deps.subagents
+            .listRunningSubagents(record.parentAgentId)
+            .some((w) => w.id !== record.id && w.conversationAgentId === convId && w.background && !w.peerDelegation);
+      const existingBuf = record.peerDelegation ? undefined : this.pendingWorkerWakeups.get(wakeKey);
+
+      if (!shouldWakeParentForWorker({
+        statusHint: resolvedStatusHint,
+        requireParentReport: record.requireParentReport,
+        notifyOnComplete: record.notifyOnComplete,
+        peerDelegation: record.peerDelegation,
+      })) {
+        if (existingBuf && existingBuf.waitReason === 'coalesce' && !otherRunning) {
+          this.flushPendingWorkerWakeups(wakeKey);
+        }
+        return;
+      }
+
       const verb = outcome.status === 'done' ? 'finished' : 'failed';
-      const rawReport = outcome.status === 'done' ? outcome.result : outcome.error || outcome.result;
       const compactReport = formatCompactWorkerWakeupDetail({
-        rawText: rawReport,
+        rawText: cleanOutcomeText,
         spillStore: this.deps.toolSpills,
         convId: record.conversationAgentId,
         subagentId: record.id,
@@ -231,47 +406,48 @@ export class WorkerCompletion {
         ...(changedFiles && changedFiles.length > 0
           ? { changedFiles: changedFiles.slice(0, 12) }
           : {}),
+        ...(resolvedStatusHint ? { statusHint: resolvedStatusHint } : {}),
+        ...(createdActivityId ? { activityItemId: createdActivityId } : {}),
         ...(record.requireParentReport ? { requireParentReport: true } : {}),
         ...(record.targetUserEntryId ? { targetUserEntryId: record.targetUserEntryId } : {}),
         ...(record.targetUserSeq ? { targetUserSeq: record.targetUserSeq } : {}),
         ...(record.targetUserPrompt ? { targetUserPrompt: record.targetUserPrompt } : {}),
       };
-      const convId = record.conversationAgentId;
-      const groupSpeakerIds = conv.isGroup
-        ? record.peerDelegation
-          ? [record.peerDelegation.callerAgentId]
-          : record.parentAgentId !== conv.id
-            ? [record.parentAgentId]
-            : undefined
-        : undefined;
-      const wakeKey = groupSpeakerIds?.length ? `${convId}:${groupSpeakerIds.join(',')}` : convId;
-      const otherRunning = record.peerDelegation
-        ? false
-        : this.deps.subagents
-            .listRunningSubagents(record.parentAgentId)
-            .some((w) => w.id !== record.id && w.conversationAgentId === convId && w.background && !w.peerDelegation);
-      const existingBuf = record.peerDelegation ? undefined : this.pendingWorkerWakeups.get(wakeKey);
-      const coalesceMs = Math.max(0, Number(process.env.ROKBOT_WORKER_WAKEUP_COALESCE_MS ?? 600));
-      if (record.peerDelegation || (!existingBuf && (!otherRunning || coalesceMs === 0))) {
-        const wakePrompt = this.formatCoalescedWorkerWakePrompt([item]);
-        const targetItem = item.requireParentReport ? item : undefined;
-        void this.deps.runHiddenTurn(convId, ownerId, wakePrompt, {
-          role: 'parent', contextNotice: true,
-          ...(targetItem ? { requireVisibleReply: true } : {}),
-          ...(targetItem?.targetUserEntryId ? { targetUserEntryId: targetItem.targetUserEntryId } : {}),
-          ...(targetItem?.targetUserSeq ? { targetUserSeq: targetItem.targetUserSeq } : {}),
-          ...(groupSpeakerIds ? { groupSpeakerIds } : {}),
-        });
-      } else if (existingBuf) {
-        existingBuf.items.push(item);
-        if (!otherRunning) {
-          this.flushPendingWorkerWakeups(wakeKey);
+
+      if (record.peerDelegation) {
+        this.dispatchWakeupItems(convId, ownerId, [item], groupSpeakerIds);
+        return;
+      }
+
+      const coalesceMs = this.getCoalesceMs();
+      const hasFailure =
+        item.statusHint === 'failed' ||
+        Boolean(existingBuf?.items.some((entry) => entry.statusHint === 'failed'));
+
+      if (hasFailure) {
+        if (existingBuf) {
+          existingBuf.items.push(item);
+          this.flushPendingWorkerWakeups(wakeKey, { force: true });
         } else {
+          this.dispatchWakeupItems(convId, ownerId, [item], groupSpeakerIds);
+        }
+        return;
+      }
+
+      if (existingBuf) {
+        existingBuf.items.push(item);
+        if (otherRunning && coalesceMs > 0) {
           clearTimeout(existingBuf.timer);
+          existingBuf.waitReason = 'coalesce';
           existingBuf.timer = setTimeout(() => this.flushPendingWorkerWakeups(wakeKey), coalesceMs);
           existingBuf.timer.unref?.();
+        } else {
+          this.flushPendingWorkerWakeups(wakeKey);
         }
-      } else {
+        return;
+      }
+
+      if (otherRunning && coalesceMs > 0) {
         const timer = setTimeout(() => this.flushPendingWorkerWakeups(wakeKey), coalesceMs);
         timer.unref?.();
         this.pendingWorkerWakeups.set(wakeKey, {
@@ -280,8 +456,29 @@ export class WorkerCompletion {
           ...(groupSpeakerIds ? { groupSpeakerIds } : {}),
           items: [item],
           timer,
+          waitReason: 'coalesce',
         });
+        return;
       }
+
+      if (this.shouldDeferItems(convId, [item])) {
+        const deferMs = Math.max(1, this.maxDeferMs);
+        const deadlineAtMs = Date.now() + deferMs;
+        const timer = setTimeout(() => this.flushPendingWorkerWakeups(wakeKey, { force: true }), deferMs);
+        timer.unref?.();
+        this.pendingWorkerWakeups.set(wakeKey, {
+          convId,
+          ownerId,
+          ...(groupSpeakerIds ? { groupSpeakerIds } : {}),
+          items: [item],
+          timer,
+          waitReason: 'idle',
+          deferDeadlineAtMs: deadlineAtMs,
+        });
+        return;
+      }
+
+      this.dispatchWakeupItems(convId, ownerId, [item], groupSpeakerIds);
     }
   }
 
@@ -296,11 +493,16 @@ export class WorkerCompletion {
               ]
             : []),
         ].join('\n')
-      : 'If nothing new needs to be reported, stay completely silent (output empty text or exact NO_REPLY).';
+      : 'If reporting via SendToUser, include `reason` ("done" | "need_decision" | "failed" | "progress"); if nothing new needs to be reported, stay completely silent (output empty text or exact NO_REPLY).';
 
     if (items.length === 1) {
       const item = items[0]!;
-      const metaParts = [`${item.subagentType}`, `id: ${item.subagentId}`, `steps: ${item.stepsCompleted}`];
+      const metaParts = [
+        `${item.subagentType}`,
+        `id: ${item.subagentId}`,
+        `steps: ${item.stepsCompleted}`,
+        ...(item.statusHint ? [`status: ${item.statusHint}`] : []),
+      ];
       const filesLine =
         item.changedFiles && item.changedFiles.length > 0
           ? `Changed files: ${item.changedFiles.join(', ')}\n`
@@ -316,7 +518,12 @@ export class WorkerCompletion {
       ].join('\n');
     }
     const sections = items.map((item, idx) => {
-      const metaParts = [`${item.subagentType}`, `id: ${item.subagentId}`, `steps: ${item.stepsCompleted}`];
+      const metaParts = [
+        `${item.subagentType}`,
+        `id: ${item.subagentId}`,
+        `steps: ${item.stepsCompleted}`,
+        ...(item.statusHint ? [`status: ${item.statusHint}`] : []),
+      ];
       const filesLine =
         item.changedFiles && item.changedFiles.length > 0
           ? `Changed files: ${item.changedFiles.join(', ')}\n`
@@ -334,20 +541,25 @@ export class WorkerCompletion {
     ].join('\n');
   }
 
-  private flushPendingWorkerWakeups(wakeKey: string): void {
+  private flushPendingWorkerWakeups(wakeKey: string, opts?: { force?: boolean }): void {
     const pending = this.pendingWorkerWakeups.get(wakeKey);
     if (!pending) return;
+    if (!opts?.force && this.shouldDeferItems(pending.convId, pending.items)) {
+      const now = Date.now();
+      const deadlineAtMs = pending.deferDeadlineAtMs ?? (now + this.maxDeferMs);
+      const remainingMs = deadlineAtMs - now;
+      if (remainingMs > 0) {
+        clearTimeout(pending.timer);
+        pending.waitReason = 'idle';
+        pending.deferDeadlineAtMs = deadlineAtMs;
+        pending.timer = setTimeout(() => this.flushPendingWorkerWakeups(wakeKey, { force: true }), remainingMs);
+        pending.timer.unref?.();
+        return;
+      }
+    }
     clearTimeout(pending.timer);
     this.pendingWorkerWakeups.delete(wakeKey);
     if (this.deps.pendingWorkLedger.shuttingDown || !this.deps.db.db.open || pending.items.length === 0) return;
-    const wakePrompt = this.formatCoalescedWorkerWakePrompt(pending.items);
-    const targetItem = pending.items.find((item) => item.requireParentReport);
-    void this.deps.runHiddenTurn(pending.convId, pending.ownerId, wakePrompt, {
-      role: 'parent', contextNotice: true,
-      ...(targetItem ? { requireVisibleReply: true } : {}),
-      ...(targetItem?.targetUserEntryId ? { targetUserEntryId: targetItem.targetUserEntryId } : {}),
-      ...(targetItem?.targetUserSeq ? { targetUserSeq: targetItem.targetUserSeq } : {}),
-      ...(pending.groupSpeakerIds ? { groupSpeakerIds: pending.groupSpeakerIds } : {}),
-    });
+    this.dispatchWakeupItems(pending.convId, pending.ownerId, pending.items, pending.groupSpeakerIds);
   }
 }

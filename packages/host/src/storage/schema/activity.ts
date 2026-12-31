@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS webhooks (
   name TEXT NOT NULL,
   target_url TEXT NOT NULL DEFAULT '',
   secret TEXT NOT NULL,
+  inbound_token_header TEXT,
+  inbound_signature_header TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
   last_delivery_at_ms INTEGER,
   last_status INTEGER,

@@ -95,13 +95,13 @@ describe('atomic prompt admission', () => {
     expect(fs.readFileSync(mirror, 'utf8')).toEqual(before);
     db.db.exec('DROP TRIGGER fail_admission');
 
-    expect(kernel.sendPrompt(input)).toEqual({ accepted: true });
+    expect(kernel.sendPrompt(input)).toMatchObject({ accepted: true });
     expect(ledger.listLiveWork('main')).toHaveLength(1);
     expect(db.getJsonScope(PENDING_WORK_SCOPE, null)).toMatchObject({
       pending: [{ kind: 'turn', agentId: 'main', prompt: request.prompt, status: 'running' }],
     });
     db.setJsonScope(draft, { text: 'newer unsent draft' });
-    expect(kernel.sendPrompt({ ...input, attachmentNames: ['evidence.txt'] })).toEqual({ accepted: true });
+    expect(kernel.sendPrompt({ ...input, attachmentNames: ['evidence.txt'] })).toMatchObject({ accepted: true });
     expect(db.getJsonScope(draft, null)).toEqual({ text: 'newer unsent draft' });
     for (const change of [{ attachmentPaths: [] }, { attachmentNames: ['other.txt'] }, { replyTo: 'other' }]) {
       expect(() => kernel.sendPrompt({ ...input, ...change })).toThrow(/clientNonce/);
@@ -119,8 +119,8 @@ describe('atomic prompt admission', () => {
     const habit = vi.spyOn(server.db, 'recordSuggestionHabit').mockImplementationOnce(() => {
       throw new Error('habit unavailable');
     });
-    expect(server.kernel.sendPrompt({ ...request, userId })).toEqual({ accepted: true });
-    expect(server.kernel.sendPrompt({ ...request, userId })).toEqual({ accepted: true });
+    expect(server.kernel.sendPrompt({ ...request, userId })).toMatchObject({ accepted: true });
+    expect(server.kernel.sendPrompt({ ...request, userId })).toMatchObject({ accepted: true });
     await server.kernel.drainAgent('main');
     expect(habit).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('post-admission'), 'Error');
@@ -167,7 +167,9 @@ describe('atomic prompt admission', () => {
     await server.stop();
     server = createHostServer({ dataDir, port: 0, forceDemoLlm: true });
     await server.start(false);
-    expect(server.kernel.sendPrompt({ ...request, userId })).toEqual({ accepted: true });
+    const migratedReplay = server.kernel.sendPrompt({ ...request, userId });
+    expect(migratedReplay).toMatchObject({ accepted: true });
+    expect(migratedReplay.entries?.map((e) => e.id)).toEqual(['prior']);
     expect(() => server.kernel.sendPrompt({ ...request, userId, prompt: 'changed' })).toThrow(/clientNonce/);
     expect(server.db.db.prepare('SELECT length(payload_fingerprint) FROM send_nonces').pluck().get()).toBe(64);
     expect(server.db.getTranscriptTail('main').entries.map((e) => e.id)).toEqual(['prior']);
@@ -201,5 +203,68 @@ describe('atomic prompt admission', () => {
     expect(firstUpsertIdx).toBeGreaterThan(Math.max(transcriptIndices[0]!, transcriptIndices[1]!));
     publishSpy.mockRestore();
     await server.kernel.drainAgent('main');
+  });
+
+  it('returns sanitized admitted entries on first admission, replay, and acceptance status', async () => {
+    const { db, kernel, auth } = server;
+    const attPath = path.join(dataDir, 'entry-order.txt');
+    fs.writeFileSync(attPath, 'hello');
+    const input = {
+      agentId: 'main',
+      userId,
+      clientNonce: 'entries-nonce',
+      prompt: 'with attachment',
+      attachmentPaths: [attPath],
+      attachmentNames: ['entry-order.txt'],
+    };
+    const first = kernel.sendPrompt(input);
+    expect(first).toMatchObject({ accepted: true });
+    expect(Array.isArray(first.entries)).toBe(true);
+    expect(first.entries!.map((entry) => entry.kind)).toEqual(['user-attachment', 'message']);
+    expect(first.entries!.every((entry) => entry.clientNonce === 'entries-nonce')).toBe(true);
+
+    const replay = kernel.sendPrompt(input);
+    expect(replay).toMatchObject({ accepted: true });
+    expect(replay.entries?.map((entry) => entry.id)).toEqual(first.entries!.map((entry) => entry.id));
+
+    const byAgent = kernel.getPromptAcceptanceStatus('entries-nonce', userId, 'main');
+    expect(byAgent).toMatchObject({ accepted: true });
+    expect(byAgent?.entries?.map((entry) => entry.id)).toEqual(first.entries!.map((entry) => entry.id));
+    const withoutAgent = kernel.getPromptAcceptanceStatus('entries-nonce', userId);
+    expect(withoutAgent).toMatchObject({ accepted: true });
+    expect(withoutAgent?.entries?.map((entry) => entry.id)).toEqual(first.entries!.map((entry) => entry.id));
+
+    const { token } = auth.pair({
+      deviceName: 'Test', platform: 'desktop', clientDeviceId: 'entries-device', password: 'test-password',
+    }, server.url);
+    const client = new HostHttpClient({ baseUrl: server.url, token });
+    const rpcStatus = await client.promptAcceptanceStatus('entries-nonce', 'main');
+    expect(rpcStatus).toMatchObject({ accepted: true });
+    expect(rpcStatus.entries).toHaveLength(2);
+
+    expect(db.db.prepare('SELECT response_json FROM send_nonces WHERE client_nonce = ?').pluck().get('entries-nonce'))
+      .toBe('{"accepted":true}');
+    await kernel.drainAgent('main');
+  });
+
+  it('omits entries for empty prompt no-ops, deleted rows, and branched rows', async () => {
+    const { db, kernel } = server;
+    const noop = kernel.sendPrompt({ agentId: 'main', userId, clientNonce: 'empty-nonce', prompt: '   ' });
+    expect(noop).toEqual({ accepted: true });
+    expect(noop.entries).toBeUndefined();
+    expect(kernel.getPromptAcceptanceStatus('empty-nonce', userId, 'main')).toEqual({ accepted: true });
+
+    const deleted = kernel.sendPrompt({ agentId: 'main', userId, clientNonce: 'deleted-nonce', prompt: 'to delete' });
+    expect(deleted.entries).toHaveLength(1);
+    db.deleteTranscriptEntries('main', deleted.entries!.map((entry) => entry.id));
+    expect(kernel.getPromptAcceptanceStatus('deleted-nonce', userId, 'main')).toEqual({ accepted: true });
+    expect(kernel.sendPrompt({ agentId: 'main', userId, clientNonce: 'deleted-nonce', prompt: 'to delete' })).toEqual({ accepted: true });
+
+    const branched = kernel.sendPrompt({ agentId: 'main', userId, clientNonce: 'branched-nonce', prompt: 'to branch' });
+    expect(branched.entries).toHaveLength(1);
+    db.db.prepare('UPDATE transcript_entries SET branched = 1 WHERE client_nonce = ?').run('branched-nonce');
+    expect(kernel.getPromptAcceptanceStatus('branched-nonce', userId, 'main')).toEqual({ accepted: true });
+    expect(kernel.sendPrompt({ agentId: 'main', userId, clientNonce: 'branched-nonce', prompt: 'to branch' })).toEqual({ accepted: true });
+    await kernel.drainAgent('main');
   });
 });

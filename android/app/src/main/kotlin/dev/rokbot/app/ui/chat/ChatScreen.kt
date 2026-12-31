@@ -4807,16 +4807,28 @@ fun ChatScreen(
                                                     val isLifted = longPressTarget?.itemKey == row.item.key ||
                                                         liftedItemKeyHeld == row.item.key
                                                     val quotedItem = (row.item as? NormalizedChatItem.MessageBubble)?.replyTo?.let { entryById[it] }
+                                                    val quotedBubble = quotedItem as? NormalizedChatItem.MessageBubble
+                                                    val quotedAttachment = quotedBubble?.attachments?.firstOrNull()
                                                     val quotedPreview = remember(quotedItem) {
-                                                        quotedItem?.let { extractItemCopyText(it).lineSequence().firstOrNull { l -> l.isNotBlank() }?.take(120) }
+                                                        quotedItem?.let {
+                                                            val cleaned = TranscriptNormalizer.stripMarkdownForPreview(extractItemCopyText(it))
+                                                            cleaned.lineSequence().firstOrNull { l -> l.isNotBlank() }?.take(120)
+                                                        }
                                                     }
-                                                    val quotedAuthor = remember(quotedItem, agentNameById, agent.name, isZh) {
-                                                        (quotedItem as? NormalizedChatItem.MessageBubble)?.let { qb ->
-                                                            if (qb.isUser) trZh(isZh, "你", "You")
-                                                            else {
-                                                                val liveName = qb.author?.id?.takeIf { it.isNotBlank() }
-                                                                    ?.let { aid -> agentNameById[aid]?.takeIf { it.isNotBlank() } }
-                                                                liveName ?: qb.senderName?.takeIf { it.isNotBlank() } ?: qb.author?.name?.takeIf { it.isNotBlank() } ?: agent.name
+                                                    val quotedAuthor = remember(quotedBubble, row.item, agentNameById, agent.name, agent.isGroup, quotedPreview, isZh) {
+                                                        quotedBubble?.let { qb ->
+                                                            val rowIsUser = (row.item as? NormalizedChatItem.MessageBubble)?.isUser == true
+                                                            if (agent.isGroup) {
+                                                                if (qb.isUser) trZh(isZh, "你", "You")
+                                                                else {
+                                                                    val liveName = qb.author?.id?.takeIf { it.isNotBlank() }
+                                                                        ?.let { aid -> agentNameById[aid]?.takeIf { it.isNotBlank() } }
+                                                                    liveName ?: qb.senderName?.takeIf { it.isNotBlank() } ?: qb.author?.name?.takeIf { it.isNotBlank() } ?: agent.name
+                                                                }
+                                                            } else if (!rowIsUser && qb.isUser && !quotedPreview.isNullOrBlank()) {
+                                                                trZh(isZh, "你", "You")
+                                                            } else {
+                                                                null
                                                             }
                                                         }
                                                     }
@@ -4877,6 +4889,7 @@ fun ChatScreen(
                                                             currentUserId = currentUserId,
                                                             quotedPreview = quotedPreview,
                                                             quotedAuthor = quotedAuthor,
+                                                            quotedAttachment = quotedAttachment,
                                                             onClickQuote = rowCallbackTarget.onClickQuote,
                                                             onClickGroupMember = stableRowCallbacks.onClickGroupMember,
                                                             onClickBotChip = stableRowCallbacks.onClickBotChip,
@@ -8408,6 +8421,7 @@ private fun TranscriptEntryRowWrapper(
     currentUserId: String,
     quotedPreview: String?,
     quotedAuthor: String?,
+    quotedAttachment: AttachmentRef? = null,
     onClickQuote: () -> Unit,
     onClickGroupMember: (AgentSummary?, String) -> Unit,
     onClickBotChip: (AgentSummary) -> Unit = {},
@@ -8535,9 +8549,14 @@ private fun TranscriptEntryRowWrapper(
                 }
             } else Modifier
         )
+    val botTint = LocalBotTint.current
     val highlightColor = if (isHighlighted) {
         animateColorAsState(
-            targetValue = colors.blueAccent.copy(alpha = if (colors.isDark) 0.22f else 0.12f),
+            targetValue = if (botTint.enabled) {
+                botTint.strong.copy(alpha = if (colors.isDark) 0.20f else 0.12f)
+            } else {
+                colors.textPrimary.copy(alpha = if (colors.isDark) 0.12f else 0.07f)
+            },
             animationSpec = androidx.compose.animation.core.tween(320),
             label = "search_highlight"
         ).value
@@ -8984,6 +9003,7 @@ private fun TranscriptEntryRowWrapper(
                         currentUserId = currentUserId,
                         quotedPreview = quotedPreview,
                         quotedAuthor = quotedAuthor,
+                        quotedAttachment = quotedAttachment,
                         onClickQuote = onClickQuote,
                         onClickGroupMember = onClickGroupMember,
                         onClickBotChip = onClickBotChip,
@@ -9022,6 +9042,7 @@ private fun TranscriptItemBody(
     currentUserId: String,
     quotedPreview: String?,
     quotedAuthor: String?,
+    quotedAttachment: AttachmentRef? = null,
     onClickQuote: (() -> Unit)?,
     onClickGroupMember: ((AgentSummary?, String) -> Unit)?,
     onClickBotChip: ((AgentSummary) -> Unit)? = null,
@@ -9066,6 +9087,7 @@ private fun TranscriptItemBody(
             isGroupChat = isGroupChat,
             quotedPreview = quotedPreview,
             quotedAuthor = quotedAuthor,
+            quotedAttachment = quotedAttachment,
             onClickQuote = onClickQuote,
             onClickGroupMember = onClickGroupMember,
             onClickBotChip = onClickBotChip,

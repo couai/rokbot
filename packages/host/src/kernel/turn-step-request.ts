@@ -60,6 +60,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   stepSignal: AbortSignal;
   promoteSignal?: AbortSignal;
   defaultReplyTo?: () => string | undefined;
+  targetUserEntryId?: string;
 }) {
   const { speaker, userId, requestId, author, messages, stepSignal,
     sentState, lastStepWasCuaVisual, scenario, routeSnapshot } = params;
@@ -116,8 +117,8 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
     profileId: 'prof-demo',
     model: 'rokbot-demo-1',
     effort: activeCandidate?.effort ?? 'default',
-    contextWindowTokens: 128_000,
-    summaryThresholdTokens: autoCompactionThreshold(activeCandidate),
+    contextWindowTokens: activeCandidate?.contextWindowTokens ?? 128_000,
+    summaryThresholdTokens: autoCompactionThreshold(activeCandidate, deps.router.getCompactionDefaults?.()),
   };
 
   // Two-phase KV-cache-preserving batch pruning + historical image eviction/optional compression.
@@ -137,7 +138,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   const rolePolicy = resolveRoleToolPolicy(params.turnOpts?.role, params.turnOpts?.automationRun);
   const hideDeniedInIsolatedAutomation = isAutomationTurn && !params.shareParentPrefixForAutomation && rolePolicy.deny.size > 0;
   const allPermittedTools = hideDeniedInIsolatedAutomation
-    ? basePermittedTools.filter((t) => !rolePolicy.deny.has(t.name))
+    ? basePermittedTools.filter((t) => !rolePolicy.deny.has(t.name) || rolePolicy.selfScoped.has(t.name))
     : basePermittedTools;
   const activatedSet = deps.history.getEffectiveActivatedTools(convId);
   const partOpts = deps.history.getDeferredPartitionOptions(convId, speaker, false, userId);
@@ -173,6 +174,9 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
     isHiddenTurn: params.dedupeHiddenReplies ?? Boolean(params.turnOpts?.hiddenPrompt),
     requireVisibleReply: Boolean(params.turnOpts?.requireVisibleReply),
     defaultReplyTo: params.defaultReplyTo,
+    ...(params.targetUserEntryId ?? params.turnOpts?.targetUserEntryId
+      ? { targetUserEntryId: params.targetUserEntryId ?? params.turnOpts?.targetUserEntryId }
+      : {}),
     offeredTools, offeredToolNames, stepSignal,
     ...(params.promoteSignal ? { promoteSignal: params.promoteSignal } : {}),
     modelSupportsVision: visionKey,

@@ -1,10 +1,13 @@
 import type {
   AdaptiveTier,
+  CompactionDefaults,
+  ContextMode,
   ModelCatalogSyncResult,
   ModelModality,
   ModelPricingPerMillion,
   ModelProfile,
   ModelProvider,
+  ModelRoutingConfig,
   ModelTestResult,
   ScenarioKey,
   ScenarioRoute,
@@ -19,11 +22,11 @@ import { DemoLlmProvider } from './providers/demo.js';
 import { createProvider, type DecisionProvider } from './providers/index.js';
 import type { FetchLike, LlmProvider, ProviderAdaptationState, StreamEvent, StreamRequest } from './providers/types.js';
 import { addCustomCatalogModel, listModelCatalog, readSyncedCatalog, syncModelCatalog } from './router-catalog.js';
-import { parseModelConfig, publicModelConfig } from './router-config.js';
+import { parseModelConfig, patchCompactionDefaults, publicModelConfig } from './router-config.js';
 import { buildOAuthHeaders, type ProviderRuntime } from './router-credentials.js';
 import { classifyAdaptiveRoute, resolveDecisionProvider } from './router-decision.js';
 import { probeModelProfile } from './router-probe.js';
-import { patchModelProfile } from './router-profiles.js';
+import { normalizeLegacyProfileContextModes, patchModelProfile } from './router-profiles.js';
 import { resolveCandidates } from './router/candidates.js';
 import {
   clearObservedContextCeilings,
@@ -233,7 +236,7 @@ export class ModelRouter {
     patch: {
       contextWindowTokens?: number | null;
       summaryThresholdTokens?: number | null;
-      contextMode?: 'auto' | 'manual';
+      contextMode?: ContextMode;
       pricing?: ModelPricingPerMillion | null;
       resetPricing?: boolean;
       name?: string;
@@ -241,16 +244,38 @@ export class ModelRouter {
   ): { profile: ModelProfile; response: ReturnType<ModelRouter['getPublicResponse']> } {
     const { config } = this.db.getModelConfigRow();
     const { next, nextConfig } = patchModelProfile(config, profileId, patch);
+    this.saveConfigAndResetPins(nextConfig);
+
+    const response = this.getPublicResponse(true);
+    const enriched = response.config.profiles.find((p) => p.id === profileId) ?? next;
+    return { profile: enriched, response };
+  }
+
+  /** Writes the implicit `inherit` context mode of legacy profiles; returns how many changed. */
+  normalizeLegacyContextModes(): number {
+    const { config, changed } = normalizeLegacyProfileContextModes(this.db.getModelConfigRow().config);
+    if (changed > 0) this.saveConfigAndResetPins(config);
+    return changed;
+  }
+
+  /** Global defaults applied to every profile whose context mode is `inherit`. */
+  getCompactionDefaults(): CompactionDefaults | undefined {
+    return this.db.getModelConfigRow().config.compaction?.defaults;
+  }
+
+  updateCompactionDefaults(patch: { mode?: 'auto' | 'manual' | null; thresholdTokens?: number | null }) {
+    const nextConfig = patchCompactionDefaults(this.db.getModelConfigRow().config, patch);
+    this.saveConfigAndResetPins(nextConfig);
+    return this.getPublicResponse(true);
+  }
+
+  private saveConfigAndResetPins(nextConfig: ModelRoutingConfig): void {
     this.db.saveModelConfig(nextConfig, 'ok', null);
     this.providerCooldownUntil.clear();
     this.routeCooldownUntil.clear();
     this.pinnedCandidate.clear();
     this.routePinUsers.clear();
     this.refreshExportedUsagePrices();
-
-    const response = this.getPublicResponse(true);
-    const enriched = response.config.profiles.find((p) => p.id === profileId) ?? next;
-    return { profile: enriched, response };
   }
 
   clearAgentPins(agentId: string): void {

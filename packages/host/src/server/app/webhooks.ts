@@ -1,8 +1,22 @@
-import { verifyWebhookBearer, verifyWebhookHmac } from '../../kernel/scheduler.js';
+import type { IncomingHttpHeaders } from 'node:http';
+import {
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  readInboundWebhookHeaders,
+  verifyWebhookBearer,
+  verifyWebhookHmac,
+  verifyWebhookToken,
+  WEBHOOK_BEARER_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
+} from '../../kernel/scheduler/webhook-headers.js';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { badRequest, HttpError, notFound, readBody, sendJson } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import type { RequestContext } from './context.js';
+
+function webhookHeader(headers: IncomingHttpHeaders, name: string): string | undefined {
+  const value = Object.hasOwn(headers, name) ? headers[name] : undefined;
+  return Array.isArray(value) ? value[0] : value;
+}
 
 export async function handleInboundWebhook(ctx: RequestContext, webhookId: string): Promise<void> {
   const { req, res, services } = ctx;
@@ -14,19 +28,28 @@ export async function handleInboundWebhook(ctx: RequestContext, webhookId: strin
     throw badRequest('webhook is configured as outbound-only');
   }
   const rawBody = await readBody(req, 256 * 1024);
-  const authHeader = Array.isArray(req.headers.authorization) ? req.headers.authorization[0] : req.headers.authorization;
-  const sigHeader = req.headers['x-rokbot-signature-256'] ?? req.headers['x-rokbot-signature'];
-  const sigStr = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
-  const bearerValid = verifyWebhookBearer(String(row.secret), authHeader);
-  const hmacValid = verifyWebhookHmac(String(row.secret), rawBody, sigStr);
-  if (!bearerValid && !hmacValid) {
+  const { inboundTokenHeader, inboundSignatureHeader } = readInboundWebhookHeaders(row);
+  // Custom configuration enables only the specified authentication headers.
+  const useDefaults = inboundTokenHeader === null && inboundSignatureHeader === null;
+  const tokenName = useDefaults ? WEBHOOK_BEARER_HEADER : inboundTokenHeader;
+  const signatureName = useDefaults ? WEBHOOK_SIGNATURE_HEADER : inboundSignatureHeader;
+  const token = tokenName ? webhookHeader(req.headers, tokenName) : undefined;
+  const signature = (signatureName ? webhookHeader(req.headers, signatureName) : undefined)
+    ?? (useDefaults ? webhookHeader(req.headers, LEGACY_WEBHOOK_SIGNATURE_HEADER) : undefined);
+  const secret = String(row.secret);
+  const bearerValid = tokenName === WEBHOOK_BEARER_HEADER && verifyWebhookBearer(secret, token);
+  // A configured header accepts a shared token or an HMAC of the raw body.
+  const customHeaderValid = inboundTokenHeader !== null
+    && (verifyWebhookToken(secret, token) || verifyWebhookHmac(secret, rawBody, token));
+  if (!bearerValid && !customHeaderValid && !verifyWebhookHmac(secret, rawBody, signature)) {
+    const error = 'invalid webhook token or HMAC-SHA256 signature';
     services.db.db
       .prepare(
         `INSERT INTO webhook_deliveries (id, webhook_id, automation_id, status_code, ok, source_ip, signature_valid, error, received_at_ms)
-         VALUES (?, ?, ?, 401, 0, ?, 0, 'invalid HMAC-SHA256 webhook signature', ?)`,
+         VALUES (?, ?, ?, 401, 0, ?, 0, ?, ?)`,
       )
-      .run(uuid(), webhookId, row.automation_id ? String(row.automation_id) : null, req.socket.remoteAddress ?? null, Date.now());
-    throw new HttpError(401, 'invalid HMAC-SHA256 webhook signature');
+      .run(uuid(), webhookId, row.automation_id ? String(row.automation_id) : null, req.socket.remoteAddress ?? null, error, Date.now());
+    throw new HttpError(401, error);
   }
 
   const boundedRaw = rawBody.subarray(0, 16 * 1024).toString('utf8');

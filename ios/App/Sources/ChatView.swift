@@ -5546,6 +5546,7 @@ private struct ChatComposerBannersView: View {
     let controller: ChatScreenController
     let accent: Color
     let palette: RokBotPalette
+    @Environment(\.botTint) private var botTint
     private var p: RokBotPalette { palette }
 
     var body: some View {
@@ -5585,28 +5586,63 @@ private struct ChatComposerBannersView: View {
             }
 
             if let q = vm.quote, !ui.isEditingMessage {
-                HStack(spacing: 8) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(accent)
-                        .frame(width: 3, height: 24)
-                    Text(q.excerpt)
-                        .font(.system(size: 13))
-                        .foregroundStyle(p.textSecondary)
-                        .lineLimit(1)
-                    Spacer()
+                let cleanedExcerpt = TranscriptNormaliser.stripMarkdownForPreview(q.excerpt)
+                let displayExcerpt = !cleanedExcerpt.isEmpty
+                    ? cleanedExcerpt
+                    : (!q.excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? q.excerpt
+                        : L10n.t("引用了更早的消息", "Quoted earlier message"))
+                let quotedTarget = vm.entry(withId: q.entryId)
+                let authorLabel: String? = {
+                    guard let target = quotedTarget else { return nil }
+                    if target.role == "user" {
+                        return L10n.t("你", "You")
+                    }
+                    let rawName = target.author?.name ?? target.senderName
+                    if let n = rawName, !n.isEmpty { return n }
+                    return controller.agent?.name.isEmpty == false ? controller.agent?.name : nil
+                }()
+                let iconColor = botTint.enabled ? botTint.strong : p.textMuted
+
+                HStack(spacing: 6) {
+                    Button {
+                        RokBotHaptics.tick()
+                        Task { await controller.jumpToEntryId(q.entryId) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrowshape.turn.up.left")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(iconColor)
+                            if let authorLabel, !authorLabel.isEmpty {
+                                Text("\(authorLabel):")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(p.textSecondary)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            Text(displayExcerpt)
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.textMuted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
                     Button {
                         vm.clearQuote()
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(p.textMuted)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(RokBotTactileButtonStyle())
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(p.bgSurface2)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 2)
             }
 
             if !vm.attachments.isEmpty && !ui.isEditingMessage {
@@ -7879,7 +7915,7 @@ private struct TranscriptRowView: View, Equatable {
                     .animation(.spring(response: 0.28, dampingFraction: 0.65), value: data.isHighlighted)
                     .background(
                         RoundedRectangle(cornerRadius: RokBotRadius.bubble, style: .continuous)
-                            .fill((botTint.enabled ? botTint.strong : p.blueAccent).opacity(data.isHighlighted ? 0.18 : 0))
+                            .fill((botTint.enabled ? botTint.strong : p.textPrimary).opacity(data.isHighlighted ? (botTint.enabled ? 0.16 : 0.08) : 0))
                             .padding(-4)
                     )
                     .animation(.easeInOut(duration: 0.24), value: data.isHighlighted)
@@ -8119,36 +8155,107 @@ private struct TranscriptRowContentView: View {
 
     @ViewBuilder
     private func replyToQuotePill(replyId: String, isUser: Bool) -> some View {
-        let excerpt: String = {
-            if let q = quotedEntry {
-                let cleaned = TranscriptNormaliser.stripMarkdownForPreview(q.content ?? "")
-                if !cleaned.isEmpty { return cleaned }
-                if let att = q.attachments.first { return "📎 \(att.name)" }
-            }
-            return L10n.t("引用消息", "Quoted message")
+        let cleanedText: String = {
+            guard let q = quotedEntry else { return "" }
+            return TranscriptNormaliser.stripMarkdownForPreview(q.content ?? "")
         }()
-        let barColor = botTint.enabled ? botTint.strong : p.blueAccent
+        let firstAtt = quotedEntry?.attachments.first
+        let attKind = firstAtt.map { attachmentKindResolved($0) }
+        let cachedThumb: UIImage? = (attKind == "image")
+            ? firstAtt.flatMap { ChatAttachmentImageCache.shared.bestImage(agentId: vm.agentId, attachment: $0) }
+            : nil
+        let mediaSymbol: String? = {
+            guard cachedThumb == nil, cleanedText.isEmpty, let attKind else { return nil }
+            switch attKind {
+            case "image": return "photo"
+            case "video": return "video"
+            case "audio": return "waveform"
+            default: return "paperclip"
+            }
+        }()
+        let excerpt: String = {
+            if !cleanedText.isEmpty { return cleanedText }
+            if let att = firstAtt {
+                let name = att.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { return name }
+                switch attKind {
+                case "image": return L10n.t("图片", "Image")
+                case "video": return L10n.t("视频", "Video")
+                case "audio": return L10n.t("语音消息", "Voice message")
+                default: return L10n.t("文件", "File")
+                }
+            }
+            return L10n.t("引用了更早的消息", "Quoted earlier message")
+        }()
+        let authorLabel: String? = {
+            guard let q = quotedEntry else { return nil }
+            let quotedIsUser = q.role == "user"
+            if isGroup {
+                if quotedIsUser { return L10n.t("你", "You") }
+                if let aid = q.author?.id, let live = knownBots.first(where: { $0.id == aid })?.name, !live.isEmpty {
+                    return live
+                }
+                return q.author?.name ?? q.senderName
+            }
+            return (!isUser && quotedIsUser && !cleanedText.isEmpty) ? L10n.t("你", "You") : nil
+        }()
+        let iconColor: Color = isUser
+            ? p.textMuted
+            : (resolvedAuthorTint?.strong ?? (botTint.enabled ? botTint.strong : p.textMuted))
 
         Button {
             RokBotHaptics.tick()
             actions.tapReplyQuote(replyId)
         } label: {
-            HStack(spacing: 6) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(barColor)
-                    .frame(width: 2.5, height: 16)
+            HStack(spacing: 5) {
+                if !isUser {
+                    Image(systemName: "arrowshape.turn.up.left")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(iconColor)
+                }
+                if let thumb = cachedThumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 15, height: 15)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .stroke(p.hairlineRing, lineWidth: 0.5)
+                        )
+                } else if let mediaSymbol {
+                    Image(systemName: mediaSymbol)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(p.textMuted)
+                }
+                if let authorLabel, !authorLabel.isEmpty {
+                    Text(authorLabel)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Text("·")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textMuted)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
                 Text(excerpt)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(p.textSecondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.textMuted)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                if isUser {
+                    Image(systemName: "arrowshape.turn.up.left")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(iconColor)
+                        .scaleEffect(x: -1, y: 1)
+                }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .frame(maxWidth: 252, alignment: .leading)
-            .background(p.bgSurface2)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .frame(maxWidth: 270, alignment: isUser ? .trailing : .leading)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RokBotTactileButtonStyle())
     }
 
     @ViewBuilder
@@ -8332,6 +8439,7 @@ private struct TranscriptRowContentView: View {
                 VStack(alignment: .trailing, spacing: 8) {
                     if let rid = entry.replyTo, !rid.isEmpty {
                         replyToQuotePill(replyId: rid, isUser: true)
+                            .padding(.bottom, -4)
                     }
 
                     if entry.voiceMemo {
@@ -9220,6 +9328,19 @@ private struct ApprovalCard: View {
                 Text(src.label)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(p.textPrimary)
+                if let workerSrc = approval.source, workerSrc.kind == "worker" {
+                    let workerLabel = (workerSrc.workerName?.isEmpty == false ? workerSrc.workerName : nil)
+                        ?? (workerSrc.subagentType?.isEmpty == false ? workerSrc.subagentType : nil)
+                        ?? "worker"
+                    Text(L10n.t("后台任务: \(workerLabel)", "Worker: \(workerLabel)"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(p.bgSurface2)
+                        .clipShape(Capsule())
+                }
                 Spacer()
                 if remainingSec > 0 {
                     Text("\(remainingSec / 60):\(String(format: "%02d", remainingSec % 60))")
@@ -9619,6 +9740,26 @@ private struct ApprovalDetailSheet: View {
                         Text(sub)
                             .font(.system(size: 14.5))
                             .foregroundStyle(p.textSecondary)
+                    }
+
+                    if let workerSrc = approval.source, workerSrc.kind == "worker" {
+                        let workerLabel = (workerSrc.workerName?.isEmpty == false ? workerSrc.workerName : nil)
+                            ?? (workerSrc.subagentType?.isEmpty == false ? workerSrc.subagentType : nil)
+                            ?? "worker"
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L10n.t("来源 Worker: \(workerLabel)", "Source Worker: \(workerLabel)"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(p.textSecondary)
+                            if let summary = workerSrc.taskSummary, !summary.isEmpty {
+                                Text(summary)
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(p.textPrimary)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(p.bgSurface2)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
                     HStack(spacing: 8) {

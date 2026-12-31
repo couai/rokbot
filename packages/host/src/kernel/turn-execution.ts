@@ -106,7 +106,7 @@ export async function runTurn(
     timestampMs: turnStart,
   });
   const turnStartSeq = typeof startedEntry.seq === 'number' ? startedEntry.seq : 0;
-  const turnOutcome = { allToolsReadOnly: false };
+  const turnOutcome: NonNullable<TurnOptions['turnOutcome']> = { allToolsReadOnly: false };
   const turnRunOpts: TurnOptions = {
     ...effectiveTurnOpts,
     ...(turnStartSeq > 0 ? { turnStartSeq } : {}),
@@ -288,6 +288,7 @@ export async function runTurn(
       ...(shouldExcludeSilentAutomation ? { contextExcluded: true } : {}),
       steeredEntryIds: [...turn.steeredEntryIds],
       ...(turnOpts?.targetUserSeq ? { targetUserSeq: turnOpts.targetUserSeq } : {}),
+      ...(turnOutcome.sendToUserReason ? { reportReason: turnOutcome.sendToUserReason } : {}),
       ...(errorMsg ? { error: errorMsg } : {}),
       durationMs: endMs - turnStart,
       usage: {
@@ -310,6 +311,26 @@ export async function runTurn(
     { type: 'appended', agentId, entry: endedEntry },
     { ownerUserId: agent.ownerUserId, agentId },
   );
+
+  if (turnOpts?.hiddenPrompt && turnOutcome.sendToUserReason && turnOpts.sourceActivityIds?.length && deps.db.db.open) {
+    const reason = turnOutcome.sendToUserReason;
+    for (const itemId of turnOpts.sourceActivityIds) {
+      if (!itemId) continue;
+      if (deps.db.updateActivityPayload(agent.ownerUserId, itemId, { reason })) {
+        deps.bus.publish(
+          'activity-inbox',
+          {
+            action: 'updated',
+            itemId,
+            agentId,
+            reason,
+            ...(reason === 'failed' || reason === 'need_decision' ? { needsAttention: true } : {}),
+          },
+          { ownerUserId: agent.ownerUserId, agentId },
+        );
+      }
+    }
+  }
 
   const latest = deps.db.getAgentRecord(agentId);
   const activeForegroundView = Boolean(
@@ -431,7 +452,10 @@ export async function runTurn(
   }
 
   if (status === 'completed' && totalUsage.input > 0) {
-    const summaryThreshold = autoCompactionThreshold(deps.router.resolveCandidates(agentId)[0]);
+    const summaryThreshold = autoCompactionThreshold(
+      deps.router.resolveCandidates(agentId)[0],
+      deps.router.getCompactionDefaults?.(),
+    );
     const observed = deps.lastObservedContext.get(agentId);
     // A scenario route or actual fallback can have stricter policy than the default chat route.
     if (summaryThreshold <= 0 || observed?.summaryThresholdTokens === 0) return;

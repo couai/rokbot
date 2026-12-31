@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.12 · iOS v0.3.0 (Build 70)</span>
+            <span class="cl-date">2026-12-31</span>
+          </div>
+          <ul>
+            <li><strong>长会话压缩与记忆连续性升级（#709、#718、#728、#729、#731、#734）</strong>：新增全局压缩默认配置与三态 <code>contextMode</code>，默认自动压缩阈值按模型上下文窗口比例分档并支持回退至摘要路由；连续压缩保留 <code>priorSummary</code> 并上线 Anchored Iterative Summarization（结构化持久段 + <code>ADD</code> / <code>SUPERSEDE</code> 增量更新），同时增强 <code>search_transcripts</code> 压缩前历史召回。</li>
+            <li><strong><code>topic_epoch</code> 软归档新话题与全端引用/审批/乐观气泡体验统一（#717、#722、#724、#732）</strong>：<code>/fresh</code> 改用 <code>topic_epoch</code> 软归档并支持可选 <code>carrySummary</code> 种子及显式彻底删除；Web、Android 与 iOS 统一切换 Whisper Hairline 无边框引用回复样式、展示工作线程审批来源，并基于受理写入条目实现乐观气泡精确消解与删除回滚。</li>
+            <li><strong>后台调度、Webhook 与桌面/移动端控制打磨（#706、#710、#716、#719、#723、#727、#730、#733）</strong>：支持后台工作线程空闲唤醒、<code>SendToUser.reason</code>、<code>agy-remote</code> 默认运行中与完成自动唤醒、自动化自作用域 Routine 放行、入站 Webhook 自定义认证头、<code>/admin/</code> ETag/304、溢出工具输出存根回放与 64 KB 语义压缩、桌面端清空快捷键与自定义 CUA 急停快捷键，以及 Android 任务卡片防误触与撤销/恢复交互。</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.11 · iOS v0.3.0 (Build 69, 未改动)</span>
             <span class="cl-date">2026-12-31</span>
           </div>

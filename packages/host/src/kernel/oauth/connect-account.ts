@@ -7,6 +7,7 @@ import {
   inferModelContextWindow,
 } from '../model-catalog.js';
 import { decodeJwtExpiryMs } from '../providers/cursor-adapter.js';
+import { defaultAutoCompactionThreshold } from '../compaction.js';
 import { resolveModelCapabilities, summaryThresholdFor } from '../providers/model-policy.js';
 import type { OAuthSessionContext } from './session-context.js';
 import { decodeJwtLabel, encryptBlobJson, exchangeCopilotRuntimeToken } from './tokens.js';
@@ -237,8 +238,10 @@ export async function finalizeAccountFromTokenPayload(
                 ? ['default', ...inferredEfforts]
                 : ['default', 'low', 'medium', 'high']) as EffortLevel[],
               contextWindowTokens: ctx,
-              summaryThresholdTokens:
-                summaryThresholdFor(ctx, { apiFormat, model: modelName }) || Math.round(ctx * 0.75),
+              summaryThresholdTokens: Math.min(
+                summaryThresholdFor(ctx, { apiFormat, model: modelName }) || defaultAutoCompactionThreshold(ctx),
+                defaultAutoCompactionThreshold(ctx),
+              ),
             };
             cfg.profiles.push(prof);
             profilesCreated.push(prof);

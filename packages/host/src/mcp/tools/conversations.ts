@@ -143,6 +143,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             query: { type: 'string' },
             agentId: { type: 'string', description: 'Optional agent ID filter.' },
             limit: { type: 'integer', minimum: 1, maximum: 50, default: 15 },
+            includeArchived: { type: 'boolean', default: false },
           },
         },
         handler: async (args, auth) => {
@@ -159,6 +160,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             limit,
             cursorOffset: 0,
             singleAgentId,
+            includeArchived: Boolean(args.includeArchived),
           });
           return jsonTextResult({ ok: true, query, matches: res.matches, count: res.matches.length });
         },

@@ -163,7 +163,7 @@ export class SummaryStreams {
 
     if (params.warmPrefix && params.warmPrefix.messages.length >= 2) {
       try {
-        const warmInstruction = `${params.systemPrompt}\n\nSummarize the conversation ABOVE into the structured 7-section handoff note. Output ONLY the summary text — do NOT call any tools.`;
+        const warmInstruction = `${params.systemPrompt}\n\nSummarize the conversation ABOVE (preserving prior Sections 1–3 via incremental ops and writing fresh Sections 4–7 in \`recent\`) into the structured 7-section handoff note. Output ONLY the summary JSON — do NOT call any tools.`;
         const warmText = await runAttempt({
           messages: [...params.warmPrefix.messages, { role: 'user', content: warmInstruction }],
           tools: params.warmPrefix.tools,

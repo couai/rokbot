@@ -141,7 +141,7 @@ describe('local time weekday formatting & historical time anchors', () => {
 
     expect(msgs[1]!.role).toBe('system');
     expect(msgs[1]!.content).toBe(
-      'Prior conversation summary (as of 2026-12-28 (Monday), 13:33:00 (Asia/Shanghai)):\nDiscussed today (Monday) meal plan.',
+      'Prior conversation summary (as of 2026-12-28 (Monday), 13:33:00 (Asia/Shanghai)):\nEarlier turns before this summary are searchable via `search_transcripts`.\nDiscussed today (Monday) meal plan.',
     );
 
     expect(msgs[2]!.role).toBe('user');

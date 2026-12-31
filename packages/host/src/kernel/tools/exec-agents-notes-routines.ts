@@ -6,6 +6,7 @@ import { uuid } from '../../util/ids.js';
 import { isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID } from '../prompt-assembler.js';
 import { isValidCron } from '../scheduler.js';
 import { validateWorkspaceDirArg, normalizeWorkspaceDirArg } from './policy.js';
+import { isToolDeniedByRolePolicy } from './role-policy.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
 
 export async function execAgentsNotesRoutinesTool(
@@ -406,6 +407,20 @@ export async function execAgentsNotesRoutinesTool(
     }
     const deleted = runner.db.deleteLibraryDoc(docId);
     return { output: { ok: deleted, deleted, id: docId } };
+  }
+
+  if (
+    (toolName === 'DeleteRoutine' ||
+      toolName === 'SetRoutineEnabled' ||
+      toolName === 'CreateRoutine' ||
+      toolName === 'UpdateRoutine') &&
+    opts?.automationRun &&
+    isToolDeniedByRolePolicy(toolName, 'automation', opts.automationRun, args)
+  ) {
+    return {
+      output: { error: 'Tool not available in automation runs', blockedByRolePolicy: true },
+      isError: true,
+    };
   }
 
   if (toolName === 'DeleteRoutine') {

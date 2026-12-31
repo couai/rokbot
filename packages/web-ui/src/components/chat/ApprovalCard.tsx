@@ -75,6 +75,23 @@ export const ApprovalDetailModal: React.FC<{
           <p className="text-[var(--rok-text-secondary)] m-0">{entry.subtitle || entry.reason}</p>
         )}
 
+        {entry.source?.kind === 'worker' && (
+          <div
+            data-testid={`approval-detail-source-worker-${entry.id}`}
+            className="p-2.5 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-[12px] space-y-0.5"
+          >
+            <div className="font-semibold text-[var(--rok-text-secondary)]">
+              {bi('来源 Worker', 'Source Worker', lang)}:{' '}
+              <span className="font-mono text-[var(--rok-text-primary)]">
+                {entry.source.workerName || entry.source.subagentType || 'worker'}
+              </span>
+            </div>
+            {entry.source.taskSummary && (
+              <div className="text-[var(--rok-text-primary)] break-words">{entry.source.taskSummary}</div>
+            )}
+          </div>
+        )}
+
         {entry.caution && (
           <div
             style={{
@@ -366,6 +383,15 @@ const ApprovalCardInner: React.FC<{
             )}
           </span>
           <span className="truncate">{categoryLabel}</span>
+          {entry.source?.kind === 'worker' && (
+            <span
+              data-testid={`approval-source-worker-${entry.id}`}
+              title={entry.source.taskSummary || entry.source.workerName || entry.source.subagentType}
+              className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-medium truncate max-w-[160px] shrink-0"
+            >
+              {bi('后台任务', 'Worker', lang)}: {entry.source.workerName || entry.source.subagentType || 'worker'}
+            </span>
+          )}
           {entry.surface && (
             <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] font-mono shrink-0">
               {entry.surface}

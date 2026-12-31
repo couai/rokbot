@@ -1,3 +1,4 @@
+import type { SendToUserReason } from '@rokbot/protocol';
 import { BackgroundJobReports } from './background-completion.js';
 import { contextReminder, isContextReminder } from './context-planner.js';
 import { createStepBudgetWarningReminder, type TurnStateHandle } from './engine/index.js';
@@ -8,6 +9,7 @@ import { hasVisibleText, stripInvisibleChars } from '../util/silent-reply.js';
 import type { ToolExecutionResult } from './tools.js';
 import type { TurnLifecycle } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
+import { parseSendToUserReason } from './worker-wakeup-policy.js';
 
 const ASSISTANT_OFFER_RE = /^(would you like me to|do you want me to|shall i|let me know if you|要不要我|需要我帮你|我可以帮你)/i;
 
@@ -310,6 +312,7 @@ export class TurnDelivery {
   private jobReports?: BackgroundJobReports;
   private endAfterBatch = false;
   private onVisibleCb?: () => void;
+  private sendReason?: SendToUserReason;
   toolDeliveries = 0;
   explicitDeliveries = 0;
   workAfterDelivery = false;
@@ -329,6 +332,7 @@ export class TurnDelivery {
   get shouldEndTurn(): boolean { return this.endAfterBatch && !this.workAfterDelivery; }
   get hasAnyVisibleOrKickoff(): boolean { return this.visible || this.streamingVisible || this.inFlightKickoffSent; }
   get hasSubstantiveReply(): boolean { return this.visible || this.toolDeliveries > 0 || this.explicitDeliveries > 0; }
+  get reportReason(): SendToUserReason | undefined { return this.sendReason; }
 
   setOnVisible(cb: () => void): void { this.onVisibleCb = cb; }
   resetJobReports(): void { this.jobReports = undefined; }
@@ -337,6 +341,7 @@ export class TurnDelivery {
   onSteer(): void {
     this.jobReports = undefined;
     this.endAfterBatch = false;
+    this.sendReason = undefined;
     this.toolDeliveries = 0;
     this.explicitDeliveries = 0;
     this.workAfterDelivery = false;
@@ -446,6 +451,10 @@ export class TurnDelivery {
           if (norm) {
             this.sentTexts.push(norm);
             this.jobReports?.delivered(step);
+          }
+          const validatedReason = parseSendToUserReason(outRec?.reason ?? tc.arguments.reason);
+          if (validatedReason) {
+            this.sendReason = validatedReason;
           }
           if (tc.arguments.end_turn === true) {
             this.endAfterBatch = true;

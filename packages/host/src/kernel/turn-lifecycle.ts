@@ -96,6 +96,7 @@ function untilAborted<T>(signal: AbortSignal, operation: Promise<T>): Promise<T>
 }
 
 export type TurnPriority = 'user' | 'background';
+export type TurnIdleListener = (convId: string) => void;
 
 interface QueuedTurn {
   turn: TurnGeneration;
@@ -111,8 +112,34 @@ export class TurnLifecycle {
   private readonly resolveTails = new Map<string, () => void>();
   private readonly waiting = new Map<string, Set<TurnGeneration>>();
   private readonly active = new Map<string, TurnGeneration>();
+  private readonly idleListeners = new Set<TurnIdleListener>();
+  private readonly lastIdleAtByConv = new Map<string, number>();
 
-  constructor(private readonly onIdle?: () => void) {}
+  constructor(onIdle?: TurnIdleListener) {
+    if (onIdle) this.idleListeners.add(onIdle);
+  }
+
+  subscribeIdle(listener: TurnIdleListener): () => void {
+    this.idleListeners.add(listener);
+    return () => {
+      this.idleListeners.delete(listener);
+    };
+  }
+
+  lastIdleAt(id: string): number {
+    return this.lastIdleAtByConv.get(id) ?? 0;
+  }
+
+  private emitIdle(id: string): void {
+    this.lastIdleAtByConv.set(id, Date.now());
+    for (const listener of [...this.idleListeners]) {
+      try {
+        listener(id);
+      } catch {
+        // Never let an idle listener break queue settlement.
+      }
+    }
+  }
 
   busyIds() { return this.tails.keys(); }
 
@@ -213,7 +240,7 @@ export class TurnLifecycle {
           const done = this.resolveTails.get(id);
           this.resolveTails.delete(id);
           done?.();
-          this.onIdle?.();
+          this.emitIdle(id);
         }
       });
 
@@ -252,6 +279,7 @@ export class TurnLifecycle {
       const resolveIdle = this.resolveTails.get(id);
       this.resolveTails.delete(id);
       resolveIdle?.();
+      if (resolveIdle) this.emitIdle(id);
     }
   }
 

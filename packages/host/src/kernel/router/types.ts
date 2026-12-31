@@ -1,4 +1,4 @@
-import type { ModelProvider, ScenarioKey } from '@rokbot/protocol';
+import type { ContextMode, ModelProvider, ScenarioKey } from '@rokbot/protocol';
 import type { ModelVisionCapability } from '../model-catalog.js';
 import type { LlmProvider } from '../providers/types.js';
 
@@ -10,7 +10,8 @@ export interface ResolvedCandidate {
   efforts?: readonly string[];
   contextWindowTokens: number;
   summaryThresholdTokens: number;
-  contextMode?: 'auto' | 'manual';
+  /** Already the effective mode: `inherit` profiles resolve to the global default here. */
+  contextMode?: ContextMode;
   supportsVision?: boolean;
   visionCapability?: ModelVisionCapability;
   inputModalities?: string[];

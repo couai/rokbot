@@ -131,6 +131,8 @@ export const ADMIN_UI_CAP_MODELS_EVENTS_ROUTING_JS = `
         if (sumInp) sumInp.value = String(Math.round(rk.contextWindowTokens * 0.75));
       };
     }
+    var heroCtxModeSel = document.getElementById('heroContextMode');
+    bindContextModeInputs(heroCtxModeSel, document.getElementById('heroSumInput'), document.getElementById('heroContextModeHint'));
     var heroSaveCtxBtn = document.getElementById('heroSaveCtxBtn');
     if (heroSaveCtxBtn && activeDefProf) {
       heroSaveCtxBtn.onclick = async function () {
@@ -141,19 +143,26 @@ export const ADMIN_UI_CAP_MODELS_EVENTS_ROUTING_JS = `
           toast(t('请输入有效的上下文窗口（例如 128k、200k、1m）', 'Enter a valid context window (e.g. 128k, 200k, 1m)'), 'danger');
           return;
         }
+        var mode = heroCtxModeSel ? heroCtxModeSel.value : contextModeOf(activeDefProf);
+        var inherits = mode === 'inherit';
         var sumTok = 0;
-        if (sumRaw.endsWith('%')) {
-          var pct = Number(sumRaw.slice(0, -1));
-          if (Number.isFinite(pct) && pct > 0 && pct < 100) sumTok = Math.round(ctxTok * pct / 100);
-        } else if (sumRaw) {
-          sumTok = parseTokenShorthand(sumRaw);
+        if (!inherits) {
+          if (sumRaw.endsWith('%')) {
+            var pct = Number(sumRaw.slice(0, -1));
+            if (Number.isFinite(pct) && pct > 0 && pct < 100) sumTok = Math.round(ctxTok * pct / 100);
+          } else if (sumRaw) {
+            sumTok = parseTokenShorthand(sumRaw);
+          }
+          if (!sumTok || sumTok >= ctxTok) sumTok = Math.round(ctxTok * 0.75);
         }
-        if (!sumTok || sumTok >= ctxTok) sumTok = Math.round(ctxTok * 0.75);
+        // While inheriting, the profile keeps its own threshold; the global default decides at runtime.
+        var ctxPatch = { contextWindowTokens: ctxTok, contextMode: mode };
+        if (!inherits) ctxPatch.summaryThresholdTokens = sumTok;
         heroSaveCtxBtn.disabled = true;
         try {
           var pRes = await api('/model/profiles/' + encodeURIComponent(activeDefProf.id), {
             method: 'PATCH',
-            body: JSON.stringify({ contextWindowTokens: ctxTok, summaryThresholdTokens: sumTok })
+            body: JSON.stringify(ctxPatch)
           });
           if (pRes.config) state.modelResp = Object.assign({}, state.modelResp, pRes);
           if (pRes.syncedCatalogs) state.syncedCatalogs = pRes.syncedCatalogs;
@@ -486,6 +495,41 @@ export const ADMIN_UI_CAP_MODELS_EVENTS_ROUTING_JS = `
     if (saveBotRoutesBtn) saveBotRoutesBtn.onclick = saveRoutingHandler;
     var saveAdaptiveRoutingBtn = document.getElementById('saveAdaptiveRoutingBtn');
     if (saveAdaptiveRoutingBtn) saveAdaptiveRoutingBtn.onclick = saveRoutingHandler;
+
+    var saveCompactionDefaultsBtn = document.getElementById('saveCompactionDefaultsBtn');
+    if (saveCompactionDefaultsBtn) {
+      var cdModeSel = document.getElementById('compactionDefaultsMode');
+      var cdThrInp = document.getElementById('compactionDefaultsThreshold');
+      var refreshCompactionDefaultsHint = function () {
+        var hintEl = document.getElementById('compactionDefaultsHint');
+        if (hintEl) hintEl.innerHTML = compactionDefaultsHintHtml(cdModeSel ? cdModeSel.value : 'auto', cdThrInp ? cdThrInp.value : '');
+      };
+      if (cdModeSel) cdModeSel.onchange = refreshCompactionDefaultsHint;
+      if (cdThrInp) cdThrInp.oninput = refreshCompactionDefaultsHint;
+      saveCompactionDefaultsBtn.onclick = async function () {
+        var thrRaw = ((cdThrInp || {}).value || '').trim();
+        var thrTok = thrRaw === '' ? null : parseTokenShorthand(thrRaw);
+        if (thrTok !== null && (!thrTok || thrTok < 1024)) {
+          toast(t('请输入有效的全局阈值（例如 96k、400k），或留空', 'Enter a valid global threshold (e.g. 96k, 400k) or leave it empty'), 'danger');
+          return;
+        }
+        saveCompactionDefaultsBtn.disabled = true;
+        try {
+          var cdRes = await api('/model/compaction-defaults', {
+            method: 'PATCH',
+            body: JSON.stringify({ mode: cdModeSel ? cdModeSel.value : 'auto', thresholdTokens: thrTok })
+          });
+          if (cdRes.config) state.modelResp = Object.assign({}, state.modelResp, { config: cdRes.config, pricingCatalogMeta: cdRes.pricingCatalogMeta || cdRes.meta });
+          if (cdRes.syncedCatalogs) state.syncedCatalogs = cdRes.syncedCatalogs;
+          toast(t('压缩默认设置已保存', 'Compaction defaults saved'), 'success');
+          render();
+        } catch (err) {
+          toast((err && err.message) || t('保存失败', 'Save failed'), 'danger');
+        } finally {
+          saveCompactionDefaultsBtn.disabled = false;
+        }
+      };
+    }
 
     var loadPromptDetail = async function (role) {
       try {

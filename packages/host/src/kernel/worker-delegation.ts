@@ -48,6 +48,8 @@ export class WorkerDelegation {
     fork?: boolean;
     worktree?: boolean;
     bubbleApprovals?: boolean;
+    sourceUserEntryId?: string;
+    attachSourceUserContext?: boolean;
   }) {
     const { promise } = this.deps.executeSubagentLoop({ ...params, background: false });
     return await promise;
@@ -64,6 +66,9 @@ export class WorkerDelegation {
     fork?: boolean;
     worktree?: boolean;
     bubbleApprovals?: boolean;
+    sourceUserEntryId?: string;
+    attachSourceUserContext?: boolean;
+    notifyOnComplete?: boolean;
   }): { ok: boolean; subagentId?: string; status?: 'running'; error?: string } {
     const { record } = this.deps.executeSubagentLoop({ ...params, background: true });
     if (record.status === 'error') {
@@ -232,6 +237,7 @@ export class WorkerDelegation {
         background: false,
         wakeParent: false,
         bubbleApprovals: false,
+        attachSourceUserContext: false,
       }).promise;
 
       const marker = parseGoalStatusMarker(workerRes.result);
@@ -314,6 +320,7 @@ export class WorkerDelegation {
           maxSteps: maxSteps ?? 12,
           fork: false,
           bubbleApprovals: false,
+          attachSourceUserContext: false,
         });
         return {
           ok: res.ok,
@@ -390,6 +397,8 @@ export class WorkerDelegation {
     reuseSticky?: boolean;
     maxSteps?: number;
     bubbleApprovals?: boolean;
+    sourceUserEntryId?: string;
+    notifyOnComplete?: boolean;
   }): Promise<Record<string, unknown>> {
     const effectiveFork =
       typeof params.fork === 'boolean'
@@ -437,7 +446,9 @@ export class WorkerDelegation {
       ...(effectiveFork ? { fork: true } : {}),
       ...(params.worktree === true ? { worktree: true } : {}),
       ...(params.maxSteps !== undefined ? { maxSteps: params.maxSteps } : {}),
+      ...(params.notifyOnComplete ? { notifyOnComplete: true } : {}),
       ...(initialImages.length > 0 ? { initialImages } : {}),
+      ...(!effectiveFork && params.sourceUserEntryId ? { sourceUserEntryId: params.sourceUserEntryId } : {}),
     });
     if (record.status === 'error') {
       return { ok: false, subagentId: record.id, error: record.error ?? 'Worker rejected' };

@@ -181,6 +181,8 @@ interface UiState {
   connectorsTab: ConnectorsTab;
   cuaStatus: CuaDriverSnapshot | null;
   cuaIndicatorEnabled: boolean;
+  spotlightShortcut: string;
+  cuaEmergencyStopShortcut: string;
   pendingConnectLink: {
     url: string;
     username?: string;
@@ -259,6 +261,8 @@ interface UiState {
   closeConnectors: () => void;
   setCuaStatus: (status: CuaDriverSnapshot | null) => void;
   setCuaIndicatorEnabled: (enabled: boolean) => void;
+  setSpotlightShortcut: (shortcut: string) => void;
+  setCuaEmergencyStopShortcut: (shortcut: string) => void;
   setPendingConnectLink: (link: UiState['pendingConnectLink']) => void;
   setNewBotOpen: (open: boolean) => void;
   setNewGroupOpen: (open: boolean) => void;
@@ -356,6 +360,22 @@ function readStoredBoolFlag(key: string, fallback: boolean): boolean {
 
 const DEFAULT_VNC_EXIT_SHORTCUT = 'Ctrl+Shift+Escape';
 
+const DEFAULT_CUA_EMERGENCY_STOP_SHORTCUT = 'CmdOrCtrl+Shift+.';
+const DEFAULT_SPOTLIGHT_SHORTCUT_VALUE =
+  typeof navigator !== 'undefined' && /Linux/i.test(navigator.userAgent || '')
+    ? 'Control+Alt+Space'
+    : 'Alt+Space';
+
+function readInitialSpotlightShortcut(): string {
+  const fromBoot = getDesktopBridge()?.bootSnapshot?.preferences?.spotlightShortcut;
+  return typeof fromBoot === 'string' ? fromBoot : DEFAULT_SPOTLIGHT_SHORTCUT_VALUE;
+}
+
+function readInitialCuaEmergencyStopShortcut(): string {
+  const fromBoot = getDesktopBridge()?.bootSnapshot?.preferences?.cuaEmergencyStopShortcut;
+  return typeof fromBoot === 'string' ? fromBoot : DEFAULT_CUA_EMERGENCY_STOP_SHORTCUT;
+}
+
 function readStoredCuaIndicatorEnabled(): boolean {
   const fromBoot = getDesktopBridge()?.bootSnapshot?.preferences?.runtime?.cuaIndicatorEnabled;
   if (typeof fromBoot === 'boolean') {
@@ -418,6 +438,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   connectorsTab: 'catalog',
   cuaStatus: null,
   cuaIndicatorEnabled: readStoredCuaIndicatorEnabled(),
+  spotlightShortcut: readInitialSpotlightShortcut(),
+  cuaEmergencyStopShortcut: readInitialCuaEmergencyStopShortcut(),
   pendingConnectLink: null,
   newBotOpen: false,
   newGroupOpen: false,
@@ -597,6 +619,8 @@ export const useUiStore = create<UiState>((set, get) => ({
     }
     set({ cuaIndicatorEnabled: enabled });
   },
+  setSpotlightShortcut: (spotlightShortcut) => set({ spotlightShortcut }),
+  setCuaEmergencyStopShortcut: (cuaEmergencyStopShortcut) => set({ cuaEmergencyStopShortcut }),
   setPendingConnectLink: (pendingConnectLink) => set({ pendingConnectLink }),
   setNewBotOpen: (newBotOpen) => set({ newBotOpen }),
   setNewGroupOpen: (newGroupOpen) => set({ newGroupOpen }),

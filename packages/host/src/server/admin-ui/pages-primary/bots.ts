@@ -149,6 +149,7 @@ export const ADMIN_UI_PRIMARY_BOTS_JS = `
           '<td>' + switchHtml('', Boolean(w.enabled), 'data-toggle-wh="' + esc(w.id) + '"') + '</td>' +
           '<td>' + esc(w.last_status || '-') + '</td>' +
           '<td class="row" style="gap:6px">' +
+          (w.direction === 'outbound' ? '' : '<button type="button" class="btn btn-secondary btn-sm" data-edit-wh-auth="' + esc(w.id) + '">' + esc(t('入站认证', 'Inbound Auth')) + '</button>') +
           '<button type="button" class="btn btn-secondary btn-sm" data-test-wh="' + esc(w.id) + '">' + esc(t('测试', 'Test')) + '</button>' +
           '<button type="button" class="btn btn-secondary btn-sm" data-logs-wh="' + esc(w.id) + '">' + esc(t('日志', 'Logs')) + '</button>' +
           '<button type="button" class="btn btn-danger btn-sm" data-del-wh="' + esc(w.id) + '">' + esc(t('删除', 'Delete')) + '</button>' +
@@ -320,6 +321,7 @@ export const ADMIN_UI_PRIMARY_BOTS_JS = `
       } catch (e) { toast(e.message, 'danger'); }
     };
 
+    bindWebhookInboundAuthEvents(loadBots);
     var botWhForm = document.getElementById('newBotWebhookForm');
     if (botWhForm) botWhForm.onsubmit = async function (e) {
       e.preventDefault();

@@ -10,6 +10,7 @@ import {
   type QuickConnectBody,
 } from '../kernel/model-presets.js';
 import type { AutomationScheduler } from '../kernel/scheduler.js';
+import { readInboundWebhookHeaders, resolveInboundWebhookHeaders } from '../kernel/scheduler/webhook-headers.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound, readJson, sendJson } from '../util/http.js';
 import { newToken, uuid } from '../util/ids.js';
@@ -47,6 +48,7 @@ function mapWebhookRow(r: Record<string, unknown>) {
     targetUrl: String(r.target_url ?? ''),
     events: parseEventsJson(r.events_json),
     enabled: Boolean(r.enabled),
+    ...readInboundWebhookHeaders(r),
     inboundUrl: `/webhooks/trigger/${encodeURIComponent(String(r.id))}`,
     lastDeliveryAtMs: r.last_delivery_at_ms !== null && r.last_delivery_at_ms !== undefined ? Number(r.last_delivery_at_ms) : null,
     lastStatus: r.last_status !== null && r.last_status !== undefined ? Number(r.last_status) : null,
@@ -167,16 +169,19 @@ export async function handleExtRoutes(
     const targetUrl = rawTargetUrl ? validateHttpUrlFormat(rawTargetUrl) : '';
     const events = normalizeEventsInput(body.events);
     const enabled = body.enabled !== false ? 1 : 0;
+    const { inboundTokenHeader, inboundSignatureHeader } = resolveInboundWebhookHeaders(body);
 
     const id = uuid();
     const secret = newToken();
     const now = Date.now();
     deps.db.db
       .prepare(
-        `INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, secret, enabled, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, secret, enabled,
+           inbound_token_header, inbound_signature_header, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, agentId, auth.user.id, name, direction, targetUrl, JSON.stringify(events), secret, enabled, now);
+      .run(id, agentId, auth.user.id, name, direction, targetUrl, JSON.stringify(events), secret, enabled,
+        inboundTokenHeader, inboundSignatureHeader, now);
 
     const created = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(id) as Record<string, unknown>;
     sendJson(res, 201, {
@@ -366,12 +371,14 @@ export async function handleExtRoutes(
       const nextEvents =
         body.events !== undefined ? JSON.stringify(normalizeEventsInput(body.events)) : String(cur.events_json ?? '["*"]');
       const nextEnabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : Number(cur.enabled);
+      const { inboundTokenHeader, inboundSignatureHeader } = resolveInboundWebhookHeaders(body, readInboundWebhookHeaders(cur));
 
       deps.db.db
         .prepare(
-          'UPDATE webhooks SET name = ?, direction = ?, target_url = ?, events_json = ?, enabled = ? WHERE id = ?',
+          `UPDATE webhooks SET name = ?, direction = ?, target_url = ?, events_json = ?, enabled = ?,
+             inbound_token_header = ?, inbound_signature_header = ? WHERE id = ?`,
         )
-        .run(nextName, nextDirection, nextTargetUrl, nextEvents, nextEnabled, webhookId);
+        .run(nextName, nextDirection, nextTargetUrl, nextEvents, nextEnabled, inboundTokenHeader, inboundSignatureHeader, webhookId);
 
       const updated = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(webhookId) as Record<string, unknown>;
       sendJson(res, 200, { ok: true, id: webhookId, webhook: mapWebhookRow(updated) });

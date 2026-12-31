@@ -1,4 +1,84 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { validateHeaderName } from 'node:http';
+import { badRequest } from '../../util/http.js';
+
+export const WEBHOOK_BEARER_HEADER = 'authorization';
+export const WEBHOOK_SIGNATURE_HEADER = 'x-rokbot-signature-256';
+export const LEGACY_WEBHOOK_SIGNATURE_HEADER = 'x-rokbot-signature';
+
+const RESERVED_INBOUND_WEBHOOK_HEADERS = new Set([
+  'accept',
+  'accept-charset',
+  'accept-encoding',
+  'accept-language',
+  'connection',
+  'content-encoding',
+  'content-length',
+  'content-type',
+  'cookie',
+  'forwarded',
+  'host',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'set-cookie',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'user-agent',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-port',
+  'x-forwarded-proto',
+]);
+
+export interface InboundWebhookHeaders {
+  inboundTokenHeader: string | null;
+  inboundSignatureHeader: string | null;
+}
+
+export function readInboundWebhookHeaders(row?: Record<string, unknown>): InboundWebhookHeaders {
+  return {
+    inboundTokenHeader: typeof row?.inbound_token_header === 'string' ? row.inbound_token_header : null,
+    inboundSignatureHeader: typeof row?.inbound_signature_header === 'string' ? row.inbound_signature_header : null,
+  };
+}
+
+function parseInboundHeaderName(value: unknown, field: keyof InboundWebhookHeaders): string | null {
+  if (value === null) return null;
+  if (typeof value !== 'string' || /[\r\n]/.test(value)) {
+    throw badRequest(`${field} must be an HTTP header name or null`);
+  }
+  const name = value.trim().toLowerCase();
+  if (!name) return null;
+  try {
+    validateHeaderName(name);
+  } catch {
+    throw badRequest(`${field} must be an HTTP header name or null`);
+  }
+  if (RESERVED_INBOUND_WEBHOOK_HEADERS.has(name)) {
+    throw badRequest(`${field} cannot use reserved HTTP header ${name}`);
+  }
+  return name;
+}
+
+export function resolveInboundWebhookHeaders(
+  input: Record<string, unknown>,
+  current = readInboundWebhookHeaders(),
+): InboundWebhookHeaders {
+  const inboundTokenHeader = input.inboundTokenHeader === undefined
+    ? current.inboundTokenHeader
+    : parseInboundHeaderName(input.inboundTokenHeader, 'inboundTokenHeader');
+  const inboundSignatureHeader = input.inboundSignatureHeader === undefined
+    ? current.inboundSignatureHeader
+    : parseInboundHeaderName(input.inboundSignatureHeader, 'inboundSignatureHeader');
+  if (inboundSignatureHeader && inboundTokenHeader === inboundSignatureHeader) {
+    throw badRequest('inbound token and signature headers must be different');
+  }
+  return { inboundTokenHeader, inboundSignatureHeader };
+}
 
 export function signWebhookHmac(secret: string, body: string | Buffer): string {
   return createHmac('sha256', secret).update(body).digest('hex');
@@ -14,10 +94,12 @@ export function verifyWebhookHmac(secret: string, body: string | Buffer, headerV
 }
 
 export function verifyWebhookBearer(secret: string, authHeader: string | undefined): boolean {
-  if (!authHeader || !secret) return false;
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  if (!match) return false;
-  const token = match[1]!.trim();
+  const token = authHeader?.trim().match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+  return verifyWebhookToken(secret, token);
+}
+
+export function verifyWebhookToken(secret: string, token: string | undefined): boolean {
+  if (!token || !secret) return false;
   const a = Buffer.from(token, 'utf8');
   const b = Buffer.from(secret, 'utf8');
   return a.length === b.length && timingSafeEqual(a, b);
@@ -25,8 +107,8 @@ export function verifyWebhookBearer(secret: string, authHeader: string | undefin
 
 export const MAX_WEBHOOK_HEADERS = 20;
 const RESERVED_WEBHOOK_HEADERS = new Set([
-  'x-rokbot-signature',
-  'x-rokbot-signature-256',
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
   'content-length',
   'host',
 ]);

@@ -6,7 +6,7 @@ import { compileCanvasTsx } from '../../server/canvas-compiler.js';
 import { extractDocumentText, isBoxVisionImageExtension, isRichDocumentExtension } from '../../util/doc-extract.js';
 import { uuid } from '../../util/ids.js';
 import { makeDemoPng } from '../../util/png.js';
-import { buildRokBotAppUiDirective, isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID, type PromptLocale, type PromptRole } from '../prompt-assembler.js';
+import { buildRokBotAppUiDirective, formatLocalTimestamp, isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID, type PromptLocale, type PromptRole } from '../prompt-assembler.js';
 import { computeBoxAttachmentPath } from '../attachment-paths.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
 
@@ -816,25 +816,79 @@ export async function execContentSubagentsTool(
 
   if (toolName === 'search_transcripts') {
     const query = String(args.query ?? '').trim();
-    const targetAgentId = typeof args.agentId === 'string' && args.agentId ? args.agentId : undefined;
+    if (!query) {
+      return { output: { error: 'query is required' }, isError: true };
+    }
+    const targetAgentId = typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : undefined;
+    const isCrossBot = args.scope === 'all' || targetAgentId === '*' || targetAgentId === 'all';
     let agents: NonNullable<ReturnType<typeof runner.db.getAgentRecord>>[];
-    if (targetAgentId) {
+    let singleAgentId: string | undefined;
+    let scopeLabel: string;
+    if (isCrossBot) {
+      agents = runner.db.listOwnedAgentRecords(userId);
+      singleAgentId = undefined;
+      scopeLabel = 'all owned bots';
+    } else if (targetAgentId) {
       const rec = runner.db.canUserAccessAgent(userId, 'member', targetAgentId);
       if (!rec) {
         return { output: { error: 'agent not found or inaccessible' }, isError: true };
       }
       agents = [rec];
+      singleAgentId = targetAgentId;
+      scopeLabel = `${rec.name} (${rec.id})`;
     } else {
-      agents = runner.db.listOwnedAgentRecords(userId);
+      const rec = runner.db.canUserAccessAgent(userId, 'member', convId);
+      if (!rec) {
+        return { output: { error: 'conversation not found or inaccessible' }, isError: true };
+      }
+      agents = [rec];
+      singleAgentId = convId;
+      scopeLabel = rec.isGroup ? `room ${rec.name} (${rec.id})` : 'current conversation';
     }
+    const limit =
+      typeof args.limit === 'number' && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(25, Math.floor(args.limit)))
+        : 10;
+    const beforeSeq =
+      typeof args.beforeSeq === 'number' && Number.isFinite(args.beforeSeq)
+        ? Math.floor(args.beforeSeq)
+        : undefined;
+    const includeArchived = args.includeArchived === true;
     const res = runner.db.searchTranscriptEntries({
       agents,
       query,
-      limit: typeof args.limit === 'number' ? Math.max(1, Math.min(50, args.limit)) : 15,
+      limit,
       cursorOffset: 0,
-      singleAgentId: targetAgentId,
+      ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+      singleAgentId,
+      includeArchived,
     });
-    return { output: res };
+    if (res.matches.length === 0) {
+      const cursorNote = beforeSeq !== undefined ? ` before seq=${beforeSeq}` : '';
+      const archivedNote =
+        !includeArchived && agents.some((a) => runner.db.hasArchivedTopics(a.id))
+          ? ' (Archived topics exist; pass includeArchived=true to search earlier topics.)'
+          : '';
+      return { output: `No matching transcripts in ${scopeLabel}${cursorNote}.${archivedNote}` };
+    }
+    const userTz = runner.db.getHostSettings(userId).userTimeZone || 'Asia/Shanghai';
+    const showBotPrefix = !singleAgentId;
+    const lines = res.matches.map((hit) => {
+      const timeStr = formatLocalTimestamp(hit.timestampMs, userTz);
+      const botPart = showBotPrefix ? `bot=${hit.agentName} (${hit.agentId}), ` : '';
+      const archivedPart = hit.archived ? ', archived' : '';
+      return `[${botPart}seq=${hit.seq}, ${timeStr}, ${hit.role}${archivedPart}] ${hit.snippet}`;
+    });
+    const header = `Transcript matches (${scopeLabel}, ${res.matches.length} shown):`;
+    const parts = [header, ...lines];
+    if (!res.isComplete) {
+      if (res.nextBeforeSeq !== undefined) {
+        parts.push(`[More earlier matches available; call search_transcripts with beforeSeq=${res.nextBeforeSeq} to load older turns.]`);
+      } else {
+        parts.push('[More matches exist; refine query or pass a specific agentId with beforeSeq to paginate.]');
+      }
+    }
+    return { output: parts.join('\n') };
   }
 
   if (toolName === 'spawn_subagent') {
@@ -859,7 +913,9 @@ export async function execContentSubagentsTool(
         subagentType,
         fork: effectiveFork,
         ...(args.worktree === true ? { worktree: true } : {}),
+        ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
         bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
+        ...(args.notifyOnComplete === true ? { notifyOnComplete: true } : {}),
       });
       return {
         output: {
@@ -883,6 +939,7 @@ export async function execContentSubagentsTool(
         subagentType,
         fork: effectiveFork,
         ...(args.worktree === true ? { worktree: true } : {}),
+        ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
         ...(args.bubbleApprovals === true ? { bubbleApprovals: true } : {}),
       });
       return { output: { taskId, status: 'completed', ...res } };
@@ -969,6 +1026,8 @@ export async function execContentSubagentsTool(
         ...(args.reuseSticky === true ? { reuseSticky: true } : {}),
         ...(typeof args.maxSteps === 'number' ? { maxSteps: args.maxSteps } : {}),
         ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
+        ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
+        ...(args.notifyOnComplete === true ? { notifyOnComplete: true } : {}),
       });
       return { output: res, isError: res.ok === false };
     }
@@ -981,7 +1040,9 @@ export async function execContentSubagentsTool(
         subagentType,
         ...(typeof args.fork === 'boolean' ? { fork: args.fork } : {}),
         ...(args.worktree === true ? { worktree: true } : {}),
+        ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
         bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
+        ...(args.notifyOnComplete === true ? { notifyOnComplete: true } : {}),
       });
       return {
         output: {

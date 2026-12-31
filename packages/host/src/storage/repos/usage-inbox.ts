@@ -310,6 +310,19 @@ export function resolveActivityItem(self: InboxStore, userId: string, itemId: st
   return true;
 }
 
+export function updateActivityPayload(self: InboxStore, userId: string, itemId: string, patch: Record<string, unknown>): boolean {
+  const now = Date.now();
+  const row = self.db
+    .prepare('SELECT payload_json FROM activity_inbox WHERE id = ? AND user_id = ?')
+    .get(itemId, userId) as { payload_json: string } | undefined;
+  if (!row) return false;
+  const payload = { ...safeJsonParse<Record<string, unknown>>(row.payload_json, {}), ...patch };
+  self.db
+    .prepare('UPDATE activity_inbox SET payload_json = ?, updated_at_ms = ? WHERE id = ? AND user_id = ?')
+    .run(JSON.stringify(payload), now, itemId, userId);
+  return true;
+}
+
 export function markAgentActivityRead(self: InboxStore, userId: string, agentId: string, opts?: { includeApprovals?: boolean }): number {
   const now = Date.now();
   if (opts?.includeApprovals) {

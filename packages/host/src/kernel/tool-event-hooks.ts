@@ -10,6 +10,7 @@ import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import type { ToolRunnerHooks } from './tools.js';
 import type { TurnLifecycle } from './turn-lifecycle.js';
 import type { RunHiddenTurn } from './turn-queue.js';
+import { parseSendToUserReason } from './worker-wakeup-policy.js';
 
 /** Publish tool-driven changes to the transcript, inbox and progress surfaces. */
 export function createToolEventHooks(deps: {
@@ -28,7 +29,7 @@ export function createToolEventHooks(deps: {
 > {
   return {
     isDuplicateHiddenReply: deps.isDuplicateHiddenReply,
-    sendToUserFn: ({ agentId, userId, content, requestId, author, replyTo, defaultReplyTo, isHiddenTurn, requireVisibleReply }) => {
+    sendToUserFn: ({ agentId, userId, content, requestId, author, replyTo, defaultReplyTo, isHiddenTurn, requireVisibleReply, reason }) => {
       const rawCleaned = stripThinkTagBlocks(content);
       if (!hasVisibleText(rawCleaned)) {
         if (containsOnlyInvisibleNonWhitespace(rawCleaned) && !requireVisibleReply) {
@@ -49,6 +50,7 @@ export function createToolEventHooks(deps: {
       if (isHiddenTurn && !requireVisibleReply && deps.isDuplicateHiddenReply?.(agentId, cleaned)) {
         return { ok: true, suppressedSilent: true, endTurn: true };
       }
+      const validatedReason = parseSendToUserReason(reason);
       const resolvedReplyTo = replyTo || defaultReplyTo;
       const ag = deps.db.getAgentRecord(agentId);
       const ownerId = ag?.ownerUserId ?? userId;
@@ -59,11 +61,12 @@ export function createToolEventHooks(deps: {
         ...(requestId ? { requestId } : {}),
         ...(author ? { author } : {}),
         ...(resolvedReplyTo ? { replyTo: resolvedReplyTo } : {}),
+        ...(validatedReason ? { reason: validatedReason } : {}),
         message: { type: 'text', content: cleaned },
         timestampMs: Date.now(),
       });
       deps.bus.publish('transcript', { type: 'appended', agentId, entry }, { ownerUserId: ownerId, agentId });
-      return { ok: true, entryId: entry.id };
+      return { ok: true, entryId: entry.id, ...(validatedReason ? { reason: validatedReason } : {}) };
     },
     onTasksChanged: (agentId) => {
       deps.db.recomputeActiveProgress(agentId);

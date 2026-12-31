@@ -63,6 +63,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -426,6 +427,7 @@ fun MessageBubbleView(
     isGroupChat: Boolean = false,
     quotedPreview: String? = null,
     quotedAuthor: String? = null,
+    quotedAttachment: AttachmentRef? = null,
     onClickQuote: (() -> Unit)? = null,
     onClickGroupMember: ((AgentSummary?, String) -> Unit)? = null,
     onClickBotChip: ((AgentSummary) -> Unit)? = null,
@@ -569,7 +571,7 @@ fun MessageBubbleView(
                 verticalAlignment = Alignment.Top
             ) {
 
-                val hasQuote = !item.replyTo.isNullOrBlank() && !quotedPreview.isNullOrBlank()
+                val hasQuote = !item.replyTo.isNullOrBlank()
                 val hasEditedBadge = item.editedAtMs != null && item.editedAtMs > 0L
                 val sanitizedContent = remember(item.content, item.isUser) {
                     if (item.isUser) item.content else TranscriptNormalizer.stripThinkingTags(item.content)
@@ -610,14 +612,18 @@ fun MessageBubbleView(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = if (item.isUser) Alignment.End else Alignment.Start
                     ) {
-                        // ReplyQuote OUTSIDE above bubble (4.dp gap, 252.dp maxWidth)
+                        // ReplyQuote — Plan A Whisper Hairline (borderless single-line cue)
                         if (!isLiftPreview && hasQuote) {
                             ReplyQuotePill(
+                                isUser = item.isUser,
                                 author = quotedAuthor,
-                                excerpt = quotedPreview!!,
-                                accentColor = if (botTint.enabled) botTint.strong else sand.blueAccent,
+                                excerpt = quotedPreview,
+                                attachment = quotedAttachment,
+                                agentId = agentId,
+                                gatewayUrl = gatewayUrl,
+                                iconTint = if (!item.isUser && botTint.enabled) botTint.strong else colors.textMuted,
                                 onClick = onClickQuote,
-                                modifier = Modifier.widthIn(max = 252.dp)
+                                modifier = Modifier.widthIn(max = 270.dp)
                             )
                             Spacer(Modifier.height(4.dp))
                         }
@@ -949,50 +955,126 @@ fun MessageBubbleView(
 
 @Composable
 private fun ReplyQuotePill(
+    isUser: Boolean,
     author: String?,
-    excerpt: String,
-    accentColor: Color,
+    excerpt: String?,
+    attachment: AttachmentRef?,
+    agentId: String,
+    gatewayUrl: String?,
+    iconTint: Color,
     onClick: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
     val colors = RokBotPalette
     val sand = RokBotSandTokens
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = sand.quaternaryFill,
-        modifier = modifier
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(2.5.dp)
-                    .height(if (!author.isNullOrBlank()) 28.dp else 18.dp)
-                    .background(accentColor, RoundedCornerShape(2.dp))
-            )
-            Spacer(Modifier.width(8.dp))
-            Column(modifier = Modifier.weight(1f, fill = false)) {
-                if (!author.isNullOrBlank()) {
-                    Text(
-                        text = author,
-                        color = colors.textSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+    val isImageAtt = attachment != null && isImageAttachment(attachment)
+    val thumbSource = remember(attachment, agentId, gatewayUrl, isImageAtt) {
+        if (!isImageAtt || attachment == null) null
+        else peekResolvedAttachmentImageSourceMemoryOnly(
+            ref = attachment,
+            agentId = agentId,
+            hostKey = gatewayUrl?.trimEnd('/').orEmpty().ifBlank { "default" }
+        )
+    }
+    val resolvedExcerpt = when {
+        !excerpt.isNullOrBlank() -> excerpt
+        attachment != null -> attachment.resolvedName.takeIf { it.isNotBlank() } ?: when {
+            isImageAtt -> tr("图片", "Image")
+            isVideoAttachment(attachment) -> tr("视频", "Video")
+            isAudioAttachment(attachment) -> tr("语音消息", "Voice message")
+            else -> tr("文件", "File")
+        }
+        else -> tr("引用了更早的消息", "Quoted earlier message")
+    }
+    val annotated = remember(author, resolvedExcerpt, colors.textSecondary, colors.textMuted) {
+        buildAnnotatedString {
+            val cleanAuthor = author?.takeIf { it.isNotBlank() }
+            if (cleanAuthor != null) {
+                withStyle(SpanStyle(color = colors.textSecondary, fontWeight = FontWeight.Medium)) {
+                    append(cleanAuthor)
                 }
-                Text(
-                    text = excerpt,
-                    color = colors.textSecondary,
-                    fontSize = 12.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                withStyle(SpanStyle(color = colors.textMuted)) {
+                    append(" · ")
+                }
             }
+            withStyle(SpanStyle(color = colors.textMuted)) {
+                append(resolvedExcerpt)
+            }
+        }
+    }
+    val mediaIcon = if (thumbSource == null && excerpt.isNullOrBlank() && attachment != null) {
+        when {
+            isImageAtt -> Icons.Rounded.Image
+            isVideoAttachment(attachment) -> Icons.Rounded.Videocam
+            isAudioAttachment(attachment) -> Icons.Rounded.GraphicEq
+            else -> Icons.Rounded.AttachFile
+        }
+    } else null
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        if (!isUser) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.Reply,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(12.dp)
+            )
+        }
+        if (thumbSource != null) {
+            val context = LocalContext.current
+            val imageModel = remember(thumbSource.first, thumbSource.second, context) {
+                if (thumbSource.second.isEmpty()) thumbSource.first
+                else {
+                    val headers = NetworkHeaders.Builder().apply {
+                        thumbSource.second.forEach { (k, v) -> set(k, v) }
+                    }.build()
+                    ImageRequest.Builder(context)
+                        .data(thumbSource.first)
+                        .httpHeaders(headers)
+                        .build()
+                }
+            }
+            AsyncImage(
+                model = imageModel,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(15.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .border(0.5.dp, sand.hairlineRing, RoundedCornerShape(4.dp))
+            )
+        } else if (mediaIcon != null) {
+            Icon(
+                imageVector = mediaIcon,
+                contentDescription = null,
+                tint = colors.textMuted,
+                modifier = Modifier.size(12.dp)
+            )
+        }
+        Text(
+            text = annotated,
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+        if (isUser) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.Reply,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier
+                    .size(12.dp)
+                    .graphicsLayer { scaleX = -1f }
+            )
         }
     }
 }

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { AgentSummarySchema, HostSettingsSchema, parseTolerantAgentSummary } from './agent.js';
-import { NotificationItemSchema } from './common.js';
+import { NotificationItemSchema, SendToUserReasonSchema, WorkerOutcomeReasonSchema } from './common.js';
 import { TolerantTranscriptEntrySchema } from './transcript.js';
 
 export const SseChannelSchema = z.enum([
@@ -204,6 +204,9 @@ export const HostSseEnvelopeSchema = z.discriminatedUnion('channel', [
         action: z.enum(['created', 'updated', 'read-all']).optional(),
         itemId: optNullableStr(),
         agentId: z.string().nullable().optional(),
+        statusHint: WorkerOutcomeReasonSchema.optional(),
+        reason: SendToUserReasonSchema.optional(),
+        needsAttention: z.boolean().optional(),
       })
       .passthrough(),
   }),

@@ -24,6 +24,8 @@ export interface SearchMessageHit {
   matchEnd: number;
   timestamp: number;
   timestampMs: number;
+  topicEpoch?: number;
+  archived?: boolean;
 }
 
 export interface SearchMediaHit {
@@ -170,6 +172,7 @@ export class SearchIndex {
         clean_text TEXT NOT NULL,
         timestamp_ms INTEGER NOT NULL,
         content_hash TEXT NOT NULL,
+        topic_epoch INTEGER NOT NULL DEFAULT 0,
         UNIQUE(agent_id, entry_id)
       );
       CREATE INDEX IF NOT EXISTS idx_search_messages_agent_seq ON search_messages(agent_id, seq DESC);
@@ -188,6 +191,23 @@ export class SearchIndex {
       );
       CREATE INDEX IF NOT EXISTS idx_search_media_agent_ts ON search_media(agent_id, timestamp_ms DESC);
     `);
+
+    const searchMsgCols = this.db.prepare('PRAGMA table_info(search_messages)').all() as { name: string }[];
+    if (!searchMsgCols.some((c) => c.name === 'topic_epoch')) {
+      this.db.exec('ALTER TABLE search_messages ADD COLUMN topic_epoch INTEGER NOT NULL DEFAULT 0');
+      try {
+        this.db.exec(`
+          UPDATE search_messages
+          SET topic_epoch = COALESCE(
+            (SELECT t.topic_epoch FROM transcript_entries t WHERE t.agent_id = search_messages.agent_id AND t.id = search_messages.entry_id),
+            0
+          )
+        `);
+      } catch {
+        // transcript_entries may not exist in standalone SearchIndex tests
+      }
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_search_messages_agent_epoch_seq ON search_messages(agent_id, topic_epoch, seq DESC)');
 
     try {
       this.db.exec(`
@@ -305,18 +325,22 @@ export class SearchIndex {
     if (existingCnt > 0) return;
     const rows = this.db
       .prepare(
-        `SELECT agent_id, id, seq, timestamp_ms, payload_json
+        `SELECT agent_id, id, seq, timestamp_ms, COALESCE(topic_epoch, 0) AS topic_epoch, payload_json
          FROM transcript_entries
          WHERE branched = 0 AND kind IN ('message', 'send-message', 'agent-message', 'user-attachment')
          ORDER BY seq ASC`,
       )
-      .all() as { agent_id: string; id: string; seq: number; timestamp_ms: number; payload_json: string }[];
+      .all() as { agent_id: string; id: string; seq: number; timestamp_ms: number; topic_epoch: number; payload_json: string }[];
     if (rows.length === 0) return;
     const tx = this.db.transaction(() => {
       for (const r of rows) {
         try {
           const entry = JSON.parse(r.payload_json) as TolerantTranscriptEntry;
-          this.indexTranscriptEntry(r.agent_id, { ...entry, id: r.id, seq: r.seq, timestampMs: r.timestamp_ms });
+          this.indexTranscriptEntry(
+            r.agent_id,
+            { ...entry, id: r.id, seq: r.seq, timestampMs: r.timestamp_ms },
+            r.topic_epoch,
+          );
         } catch {
           // skip corrupt row
         }
@@ -325,7 +349,7 @@ export class SearchIndex {
     tx();
   }
 
-  indexTranscriptEntry(agentId: string, entry: TolerantTranscriptEntry): void {
+  indexTranscriptEntry(agentId: string, entry: TolerantTranscriptEntry, topicEpoch?: number): void {
     if ((entry as { branched?: boolean }).branched) {
       this.removeTranscriptEntry(agentId, String(entry.id));
       return;
@@ -335,21 +359,29 @@ export class SearchIndex {
     const entryId = String(entry.id);
     const seq = Number(entry.seq ?? 0);
     const ts = Number(entry.timestampMs ?? Date.now());
+    const epoch =
+      typeof topicEpoch === 'number' && Number.isFinite(topicEpoch)
+        ? Math.max(0, Math.floor(topicEpoch))
+        : typeof (entry as { topicEpoch?: unknown }).topicEpoch === 'number' &&
+            Number.isFinite((entry as { topicEpoch: number }).topicEpoch)
+          ? Math.max(0, Math.floor((entry as { topicEpoch: number }).topicEpoch))
+          : 0;
     const hash = sha256Hex(Buffer.from(extracted.bodyText, 'utf8'));
 
     if (extracted.bodyText) {
       this.db
         .prepare(
-          `INSERT INTO search_messages (agent_id, entry_id, seq, role, clean_text, timestamp_ms, content_hash)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO search_messages (agent_id, entry_id, seq, role, clean_text, timestamp_ms, content_hash, topic_epoch)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(agent_id, entry_id) DO UPDATE SET
              seq = excluded.seq,
              role = excluded.role,
              clean_text = excluded.clean_text,
              timestamp_ms = excluded.timestamp_ms,
-             content_hash = excluded.content_hash`,
+             content_hash = excluded.content_hash,
+             topic_epoch = excluded.topic_epoch`,
         )
-        .run(agentId, entryId, seq, extracted.role, extracted.bodyText, ts, hash);
+        .run(agentId, entryId, seq, extracted.role, extracted.bodyText, ts, hash, epoch);
     }
 
     for (const m of extracted.mediaItems) {
@@ -392,6 +424,7 @@ export class SearchIndex {
     perBotCap?: number;
     beforeSeq?: number;
     singleAgentId?: string;
+    includeArchived?: boolean;
   }): { matches: SearchMessageHit[]; nextCursor?: string; scannedUntilMs?: number; isComplete: boolean; nextBeforeSeq?: number } {
     const allowedIds = [...params.agentNamesById.keys()];
     const trimmed = params.query.trim();
@@ -408,6 +441,12 @@ export class SearchIndex {
     const placeholders = allowedIds.map(() => '?').join(',');
     const seqFilter = params.beforeSeq !== undefined ? ' AND m.seq < ?' : '';
     const extraArgs: unknown[] = params.beforeSeq !== undefined ? [...allowedIds, params.beforeSeq] : [...allowedIds];
+    const hasAgentsTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get(),
+    );
+    const agentJoin = hasAgentsTable ? ' LEFT JOIN agents a ON a.id = m.agent_id' : '';
+    const currentEpochExpr = hasAgentsTable ? 'COALESCE(a.current_topic_epoch, 0)' : '0';
+    const epochFilter = params.includeArchived === true ? '' : ` AND m.topic_epoch = ${currentEpochExpr}`;
 
     let rows: Array<{
       agent_id: string;
@@ -416,6 +455,8 @@ export class SearchIndex {
       role: string;
       clean_text: string;
       timestamp_ms: number;
+      topic_epoch: number;
+      current_topic_epoch: number;
     }> = [];
 
     let usedFtsOrder = false;
@@ -429,10 +470,12 @@ export class SearchIndex {
           : 'ORDER BY bm25(messages_fts), m.timestamp_ms DESC, m.seq DESC';
         rows = this.db
           .prepare(
-            `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms
+            `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms,
+                    COALESCE(m.topic_epoch, 0) AS topic_epoch,
+                    ${currentEpochExpr} AS current_topic_epoch
              FROM messages_fts f
-             JOIN search_messages m ON m.row_id = f.rowid
-             WHERE messages_fts MATCH ? AND m.agent_id IN (${placeholders})${seqFilter}
+             JOIN search_messages m ON m.row_id = f.rowid${agentJoin}
+             WHERE messages_fts MATCH ? AND m.agent_id IN (${placeholders})${seqFilter}${epochFilter}
              ${orderClause}
              LIMIT 1000`,
           )
@@ -450,9 +493,11 @@ export class SearchIndex {
       const likeParams = tokens.map((t) => `%${t}%`);
       const likeRows = this.db
         .prepare(
-          `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms
-           FROM search_messages m
-           WHERE m.agent_id IN (${placeholders})${seqFilter} AND ${likeClauses}
+          `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms,
+                  COALESCE(m.topic_epoch, 0) AS topic_epoch,
+                  ${currentEpochExpr} AS current_topic_epoch
+           FROM search_messages m${agentJoin}
+           WHERE m.agent_id IN (${placeholders})${seqFilter}${epochFilter} AND ${likeClauses}
            ORDER BY m.timestamp_ms DESC, m.seq DESC
            LIMIT 1000`,
         )
@@ -469,6 +514,9 @@ export class SearchIndex {
             rows.push(lr);
           }
         }
+        if (params.singleAgentId) {
+          rows.sort((a, b) => b.seq - a.seq);
+        }
       }
     }
 
@@ -483,6 +531,7 @@ export class SearchIndex {
       if (seen >= perBotCap) continue;
       countPerBot.set(r.agent_id, seen + 1);
       const { snippet, matchStart, matchEnd } = buildSnippet(r.clean_text, tokens);
+      const archived = r.topic_epoch < r.current_topic_epoch;
       hits.push({
         kind: 'message',
         agentId: r.agent_id,
@@ -495,6 +544,8 @@ export class SearchIndex {
         matchEnd,
         timestamp: r.timestamp_ms,
         timestampMs: r.timestamp_ms,
+        topicEpoch: r.topic_epoch,
+        ...(archived ? { archived: true } : {}),
       });
     }
 

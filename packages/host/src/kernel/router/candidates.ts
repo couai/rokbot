@@ -1,5 +1,6 @@
 import type { ScenarioKey, SyncedModelEntry } from '@rokbot/protocol';
 import type { HostDatabase } from '../../storage/db.js';
+import { defaultAutoCompactionThreshold, effectiveContextMode } from '../compaction.js';
 import { inferModelVisionCapability, type ModelVisionCapability } from '../model-catalog.js';
 import { resolveModelReference } from '../model-pricing.js';
 import { DemoLlmProvider } from '../providers/demo.js';
@@ -50,6 +51,7 @@ export function resolveCandidates(
   }
 
   const now = Date.now();
+  const compactionDefaults = config.compaction?.defaults;
   const syncedCatalogs = ctx.getSyncedCatalogV2();
   const healthy: ResolvedCandidate[] = [];
   const cooled: ResolvedCandidate[] = [];
@@ -92,18 +94,34 @@ export function resolveCandidates(
           ctx.runtime.fetchImpl,
         );
 
+    // Explicit auto/manual keeps the profile's own policy; `inherit` follows the global defaults.
+    const explicitMode = profile.contextMode === 'auto' || profile.contextMode === 'manual' ? profile.contextMode : undefined;
+    const contextMode = effectiveContextMode(profile, compactionDefaults);
     const configuredLimits = configuredContextLimits(profile);
     const baseCtx =
       provCfg.modelContextWindows?.[profile.model] ??
       configuredLimits.contextWindowTokens ??
       provCfg.defaultContextWindowTokens ??
       128_000;
-    const baseSummary = configuredLimits.summaryThresholdTokens === 0
-      ? 0
-      : provCfg.modelSummaryThresholds?.[profile.model] ??
-        configuredLimits.summaryThresholdTokens ??
-        provCfg.defaultSummaryThresholdTokens ??
-        Math.round(baseCtx * 0.75);
+    // One global threshold serves every inheriting profile, so it can exceed a smaller profile's
+    // window; clamp it like patchModelProfile does or compaction could never trigger for that model.
+    const globalRaw = explicitMode ? undefined : compactionDefaults?.thresholdTokens;
+    const globalThreshold =
+      globalRaw !== undefined && globalRaw > 0 && globalRaw >= baseCtx
+        ? Math.max(1_024, defaultAutoCompactionThreshold(baseCtx))
+        : globalRaw;
+    // `inherit` ignores the profile's own threshold entirely: the global threshold decides, otherwise
+    // the provider chain and derivation, so a stale profile-level value (0 included) never overrides
+    // what the Admin UI reports as inherited.
+    const modelSummary = provCfg.modelSummaryThresholds?.[profile.model];
+    const derivedSummary = provCfg.defaultSummaryThresholdTokens ?? defaultAutoCompactionThreshold(baseCtx);
+    const baseSummary = explicitMode
+      ? configuredLimits.summaryThresholdTokens === 0
+        ? 0
+        : modelSummary ?? configuredLimits.summaryThresholdTokens ?? derivedSummary
+      : globalThreshold !== undefined && globalThreshold > 0
+        ? globalThreshold
+        : modelSummary ?? derivedSummary;
     const observed = ctx.getObservedContextCeiling(activeCred.apiFormat, activeCred.baseUrl, profile.model, now);
     const effectiveCtx = observed ? Math.min(baseCtx, observed.contextWindowTokens) : baseCtx;
     const effectiveSummary = observed
@@ -112,7 +130,7 @@ export function resolveCandidates(
     // Resolve the primary's policy before cooldown sorting and fallback pinning.
     // A temporary failover cannot opt a manual conversation into summarization.
     const primary = item.profileId === ordered[0]?.profileId;
-    if (primary) routeSummaryDisabled = profile.contextMode === 'manual' || effectiveSummary === 0;
+    if (primary) routeSummaryDisabled = contextMode === 'manual' || effectiveSummary === 0;
     const syncedList = syncedCatalogs[provCfg.id]?.models;
     const effectiveEfforts = resolveEffectiveProfileEfforts(profile, syncedList);
     const clampedEffort = clampSupportedEffort(item.effort, effectiveEfforts) ?? item.effort;
@@ -149,7 +167,7 @@ export function resolveCandidates(
       ...(effectiveEfforts.length > 0 ? { efforts: effectiveEfforts } : {}),
       contextWindowTokens: effectiveCtx,
       summaryThresholdTokens: effectiveSummary,
-      contextMode: !primary && routeSummaryDisabled ? 'manual' : profile.contextMode,
+      contextMode: !primary && routeSummaryDisabled ? 'manual' : contextMode,
       supportsVision,
       visionCapability,
       ...(refInputModalities && refInputModalities.length > 0 ? { inputModalities: refInputModalities } : {}),

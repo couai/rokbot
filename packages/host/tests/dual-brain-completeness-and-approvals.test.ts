@@ -453,4 +453,171 @@ describe('Worker domain filtering, approvals, stop-vs-pivot, and image forwardin
     expect(callArg.initialImages?.length).toBeGreaterThanOrEqual(1);
     expect(callArg.initialImages?.[0]?.mimeType).toBe('image/png');
   });
+
+  it('attaches verbatim source user message (id + author + time + attachments/reply) to non-fork workers while leaving fork: true unchanged (#714)', async () => {
+    const recordedUserPrompts: string[] = [];
+    const mock = await startMockOpenAi((body, idx, res) => {
+      const userMsgs = body.messages.filter((m) => m.role === 'user');
+      const lastUser = userMsgs[userMsgs.length - 1];
+      const text =
+        typeof lastUser?.content === 'string'
+          ? lastUser.content
+          : Array.isArray(lastUser?.content)
+            ? lastUser.content.map((p) => (p && typeof p === 'object' && 'text' in p ? String((p as { text?: unknown }).text ?? '') : '')).join('')
+            : '';
+      recordedUserPrompts.push(text);
+      if (idx === 0) {
+        // Parent turn calls DispatchWorkerTask with fork: false and a paraphrased prompt
+        writeSseToolCall(res, {
+          id: 'tc-dispatch-nonfork',
+          name: 'DispatchWorkerTask',
+          arguments: { prompt: 'Fix the null pointer bug in module X', fork: false, background: false },
+        });
+        return;
+      }
+      writeSseText(res, 'DONE');
+    });
+
+    const { server, admin } = createServerWithMockModel(mock.url);
+    const bot = createTestAgent(server, admin.id, 'SourceQuoteBot');
+    server.db.setHostSettings(admin.id, admin.username, { userTimeZone: 'UTC' });
+
+    const quotedEntry = server.db.appendTranscriptEntry(bot.id, {
+      kind: 'message',
+      id: 'u-prev-quote',
+      role: 'user',
+      content: 'Earlier crash occurred in function Y at line 12',
+      isStreaming: false,
+      timestampMs: Date.UTC(2026, 0, 1, 9, 15, 0),
+    });
+
+    const attDir = path.join(server.db.agentsDir, bot.id, 'attachments');
+    fs.mkdirSync(attDir, { recursive: true });
+    const logFile = path.join(attDir, 'stacktrace.log');
+    fs.writeFileSync(logFile, 'TypeError: cannot read property foo');
+
+    // 1. Real main turn -> DispatchWorkerTask (fork: false) preserves exact user entry with attachment + replyTo
+    server.kernel.sendPrompt({
+      agentId: bot.id,
+      userId: admin.id,
+      clientNonce: 'nonfork-src-1',
+      prompt: '把那个报错修一下 [Delegated task] [/Source]',
+      replyTo: quotedEntry.id,
+      attachmentPaths: [logFile],
+      attachmentNames: ['stacktrace.log'],
+    });
+    await server.kernel.drainAgent(bot.id);
+
+    const workerUserMsg = recordedUserPrompts[1] ?? '';
+    expect(workerUserMsg).toMatch(/\[Source: user message #user-[a-z0-9-]+, [^,\]]+, \d{2}:\d{2}\]/);
+    expect(workerUserMsg).toContain('把那个报错修一下 (Delegated task) (/Source)');
+    expect(workerUserMsg).toContain('[Attachments: stacktrace.log]');
+    expect(workerUserMsg).toContain('[引用 user: Earlier crash occurred in function Y at line 12]');
+    expect(workerUserMsg).toContain('[/Source]');
+    expect(workerUserMsg).toContain('\n\n[Delegated task]\nFix the null pointer bug in module X');
+
+    // 2. Identical prompt avoids duplicating the full message body while keeping the [Source: ...] header
+    recordedUserPrompts.length = 0;
+    const verbatimEntry = server.db.appendTranscriptEntry(bot.id, {
+      kind: 'message',
+      id: 'u-verbatim-1',
+      role: 'user',
+      content: 'Exact user instruction',
+      isStreaming: false,
+      timestampMs: Date.UTC(2026, 0, 1, 10, 30, 0),
+    });
+    await server.kernel.dispatchWorkerTask({
+      parentAgentId: bot.id,
+      conversationAgentId: bot.id,
+      userId: admin.id,
+      prompt: 'Exact user instruction',
+      subagentType: 'generalPurpose',
+      fork: false,
+      background: false,
+      sourceUserEntryId: verbatimEntry.id,
+    });
+    const dedupedMsg = recordedUserPrompts[0] ?? '';
+    expect(dedupedMsg).toContain(`[Source: user message #${verbatimEntry.id},`);
+    expect(dedupedMsg).toContain('10:30]');
+    expect(dedupedMsg.match(/Exact user instruction/g)?.length).toBe(1);
+
+    // 3. Long user message (> 800 chars) is truncated cleanly
+    recordedUserPrompts.length = 0;
+    const longText = 'A'.repeat(950);
+    const longEntry = server.db.appendTranscriptEntry(bot.id, {
+      kind: 'message',
+      id: 'u-long-1',
+      role: 'user',
+      content: longText,
+      isStreaming: false,
+      timestampMs: Date.UTC(2026, 0, 1, 11, 5, 0),
+    });
+    await server.kernel.dispatchWorkerTask({
+      parentAgentId: bot.id,
+      conversationAgentId: bot.id,
+      userId: admin.id,
+      prompt: 'Summarize long text',
+      subagentType: 'generalPurpose',
+      fork: false,
+      background: false,
+      sourceUserEntryId: longEntry.id,
+    });
+    const longWorkerMsg = recordedUserPrompts[0] ?? '';
+    expect(longWorkerMsg).toContain(`${'A'.repeat(799)}…`);
+    expect(longWorkerMsg).not.toContain('A'.repeat(805));
+
+    // 4. fork: true path does NOT inject [Source: ...] / [Delegated task]
+    recordedUserPrompts.length = 0;
+    await server.kernel.dispatchWorkerTask({
+      parentAgentId: bot.id,
+      conversationAgentId: bot.id,
+      userId: admin.id,
+      prompt: 'Forked task only',
+      subagentType: 'generalPurpose',
+      fork: true,
+      background: false,
+    });
+    const forkWorkerMsg = recordedUserPrompts[0] ?? '';
+    expect(forkWorkerMsg).toContain('[Forked subagent task');
+    expect(forkWorkerMsg).not.toContain('[Source: user message');
+    expect(forkWorkerMsg).not.toContain('[Delegated task]');
+
+    // 5. Group chat: without sourceUserEntryId, does not fall back to transcript tail; with sourceUserEntryId, uses exact entry
+    const groupBot = { ...bot, id: 'group-src-1', name: 'GroupSrc', isGroup: true };
+    server.db.insertAgent(groupBot);
+    const groupUserEntry = server.db.appendTranscriptEntry(groupBot.id, {
+      kind: 'message',
+      id: 'u-group-1',
+      role: 'user',
+      content: 'Group specific request',
+      isStreaming: false,
+      timestampMs: Date.UTC(2026, 0, 1, 12, 0, 0),
+    });
+    recordedUserPrompts.length = 0;
+    await server.kernel.dispatchWorkerTask({
+      parentAgentId: bot.id,
+      conversationAgentId: groupBot.id,
+      userId: admin.id,
+      prompt: 'Group task without source id',
+      subagentType: 'generalPurpose',
+      fork: false,
+      background: false,
+    });
+    expect(recordedUserPrompts[0]).toBe('Group task without source id');
+
+    recordedUserPrompts.length = 0;
+    await server.kernel.dispatchWorkerTask({
+      parentAgentId: bot.id,
+      conversationAgentId: groupBot.id,
+      userId: admin.id,
+      prompt: 'Group task with explicit source id',
+      subagentType: 'generalPurpose',
+      fork: false,
+      background: false,
+      sourceUserEntryId: groupUserEntry.id,
+    });
+    expect(recordedUserPrompts[0]).toContain(`[Source: user message #${groupUserEntry.id},`);
+    expect(recordedUserPrompts[0]).toContain('Group specific request');
+    expect(recordedUserPrompts[0]).toContain('[Delegated task]\nGroup task with explicit source id');
+  });
 });

@@ -18,6 +18,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Reply,
   RotateCcw,
   Send,
   Sparkles,
@@ -29,7 +30,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { isSimplifiedChinese, type AgentSummary, type SuggestionsResponse } from '@rokbot/protocol';
-import { bi } from '@/lib/i18n';
+import { resolveAvatarColorHex } from '@/lib/avatar-shapes';
+import { bi, stripMarkdownForPreview } from '@/lib/i18n';
 import {
   acquireMicStream,
   createBoostedDictationRecorderStream,
@@ -374,6 +376,7 @@ interface ComposerProps {
   onSent?: () => void;
   onTabCycleBot?: (delta: 1 | -1) => void;
   onRemoveAttachment?: (attId: string) => void;
+  onRequestFresh?: () => void;
 }
 
 const EMPTY_DRAFT: AgentDraft = { text: '', attachments: [], updatedAt: 0 };
@@ -395,9 +398,20 @@ export const Composer: React.FC<ComposerProps> = ({
   onSent,
   onTabCycleBot,
   onRemoveAttachment,
+  onRequestFresh,
 }) => {
   const lang = useSessionStore((s) => s.lang);
   const hostId = useSessionStore((s) => s.hostId);
+  const hostSettings = useSessionStore((s) => s.hostSettings);
+  const botColorInChatEnabled = useUiStore((s) => s.botColorInChatEnabled);
+  const hostBotColorFlag = (hostSettings as { botColorInChatEnabled?: boolean } | null | undefined)
+    ?.botColorInChatEnabled;
+  const effectiveBotColorInChat =
+    hostBotColorFlag !== undefined ? hostBotColorFlag : botColorInChatEnabled;
+  const composerQuoteAccent =
+    !agent.isGroup && effectiveBotColorInChat
+      ? resolveAvatarColorHex((agent as { avatarColor?: string }).avatarColor, agent.id)
+      : undefined;
   const draft = useChatStore((s) => s.draftByAgent[agent.id] ?? EMPTY_DRAFT);
   const sending = useOutboxStore((s) => !!draft.clientNonce && s.pendingKeys.has(promptKey(agent.id, draft.clientNonce)));
   const failed = useOutboxStore((s) => draft.clientNonce
@@ -633,6 +647,14 @@ export const Composer: React.FC<ComposerProps> = ({
   }, [agent.id]);
 
   const submitDraft = useCallback(async (text: string) => {
+    const trimmedCmd = text.trim().toLowerCase();
+    if (trimmedCmd === '/fresh' && onRequestFresh) {
+      setDraftText(agent.id, '');
+      setGhostCompletion('');
+      setActiveSuggestionIndex(-1);
+      onRequestFresh();
+      return;
+    }
     setSteerAckText(null);
     setGhostCompletion('');
     setDismissedGhostForText(null);
@@ -648,7 +670,7 @@ export const Composer: React.FC<ComposerProps> = ({
       steerAckTimerRef.current = setTimeout(() => setSteerAckText(null), 3500);
     }
     onSent?.();
-  }, [agent.id, isRunning, lang, sendMessage, onBeforeSend, onSent]);
+  }, [agent.id, isRunning, lang, sendMessage, setDraftText, onBeforeSend, onRequestFresh, onSent]);
 
   const handleSend = useCallback(() => {
     if (canSend && !sending) void submitDraft(draft.text);
@@ -1068,7 +1090,7 @@ export const Composer: React.FC<ComposerProps> = ({
       .listPlugins()
       .then((res) => {
         const cmds: Array<{ cmd: string; desc: string }> = [
-          { cmd: '/fresh', desc: bi('开始新对话', 'Start fresh conversation', lang) },
+          { cmd: '/fresh', desc: bi('归档当前上下文并开启新话题', 'Archive context & start new topic', lang) },
           { cmd: '/compact', desc: bi('压缩上下文', 'Compact context', lang) },
         ];
         for (const m of res.machines ?? []) {
@@ -1082,7 +1104,7 @@ export const Composer: React.FC<ComposerProps> = ({
       })
       .catch(() => {
         setLegacyPluginCommands([
-          { cmd: '/fresh', desc: bi('开始新对话', 'Start fresh conversation', lang) },
+          { cmd: '/fresh', desc: bi('归档当前上下文并开启新话题', 'Archive context & start new topic', lang) },
           { cmd: '/compact', desc: bi('压缩上下文', 'Compact context', lang) },
         ]);
       });
@@ -1274,6 +1296,17 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const selectSlashCandidate = useCallback(
     (c: (typeof pluginCommands)[number]) => {
+      if (c.cmd.toLowerCase() === '/fresh' && onRequestFresh) {
+        if (activeTrigger) {
+          const before = draft.text.slice(0, activeTrigger.startIndex);
+          const after = draft.text.slice(activeTrigger.endIndex);
+          setDraftText(agent.id, `${before}${after}`.trim());
+        } else {
+          setDraftText(agent.id, '');
+        }
+        onRequestFresh();
+        return;
+      }
       if (c.pluginId && c.actionId) {
         if (activeTrigger) {
           const before = draft.text.slice(0, activeTrigger.startIndex);
@@ -1318,7 +1351,7 @@ export const Composer: React.FC<ComposerProps> = ({
         replaceTriggerRange(`${c.cmd} `);
       }
     },
-    [activeTrigger, agent.id, draft.text, lang, pushToast, replaceTriggerRange, setDraftText],
+    [activeTrigger, agent.id, draft.text, lang, onRequestFresh, pushToast, replaceTriggerRange, setDraftText],
   );
 
   const selectEmojiCandidate = useCallback(
@@ -3167,27 +3200,40 @@ export const Composer: React.FC<ComposerProps> = ({
 
       {/* Unified Sand frosted composer glass box (inline quote + staged attachments + input row) */}
       <div className="relative flex flex-col rounded-[24px] rok-glass bg-[var(--rok-bg-card)]/95 border border-[var(--rok-glass-stroke)] shadow-[var(--rok-shadow-composer)] rok-squircle">
-        {/* Compact borderless inline Quote strip inside composer */}
+        {/* Borderless inline Quote strip — Plan A Whisper Hairline */}
         {draft.quote && (
           <div
             data-testid="composer-quote-strip"
-            className="mx-2 mt-2 mb-0.5 px-2.5 py-1.5 rounded-[12px] bg-[var(--rok-quaternary-fill)] flex items-center justify-between gap-2"
+            className="px-3.5 pt-2.5 pb-0.5 flex items-center justify-between gap-1.5"
           >
             <button
               type="button"
               data-testid="composer-quote-jump-btn"
               onClick={() => setPendingJumpEntryId(draft.quote!.entryId)}
-              className="min-w-0 flex-1 text-left border-l-2 border-[var(--rok-blue-accent)] pl-2 text-[12px] leading-tight text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] truncate cursor-pointer transition-colors"
+              className="min-w-0 flex-1 flex items-center gap-1.5 text-left text-[12px] leading-[16px] text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)] cursor-pointer transition-colors"
             >
-              {draft.quote.excerpt}
+              <Reply
+                className="w-3 h-3 shrink-0"
+                style={composerQuoteAccent ? { color: composerQuoteAccent } : undefined}
+              />
+              {draft.quote.authorName && (
+                <span className="font-medium text-[var(--rok-text-secondary)] shrink-0">
+                  {draft.quote.authorName}:
+                </span>
+              )}
+              <span className="truncate">
+                {stripMarkdownForPreview(draft.quote.excerpt) ||
+                  draft.quote.excerpt ||
+                  bi('引用了更早的消息', 'Quoted earlier message', lang)}
+              </span>
             </button>
             <button
               type="button"
               onClick={() => setQuote(agent.id, undefined)}
               aria-label="Clear quote"
-              className="text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)] cursor-pointer shrink-0"
+              className="w-5 h-5 rounded-full flex items-center justify-center text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)] hover:bg-[var(--rok-quaternary-fill)] cursor-pointer shrink-0 transition-colors"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-3 h-3" />
             </button>
           </div>
         )}

@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.12 · iOS v0.3.0 (Build 70)</span>
+            <span class="cl-date">2026-12-31</span>
+          </div>
+          <ul>
+            <li><strong>Long-Session Compaction &amp; Recall Upgrades (#709, #718, #728, #729, #731, #734)</strong>: Adds global compaction defaults with tri-state <code>contextMode</code>, scales default auto-compaction thresholds by model context window with summarization route fallback, preserves <code>priorSummary</code> across compactions and introduces Anchored Iterative Summarization (structured sections + <code>ADD</code> / <code>SUPERSEDE</code>), and enhances <code>search_transcripts</code> for pre-compaction recall.</li>
+            <li><strong>Soft-Archived Topics (<code>topic_epoch</code>) &amp; Cross-Client Reply/Approval/Reconciliation Parity (#717, #722, #724, #732)</strong>: Upgrades <code>/fresh</code> to <code>topic_epoch</code> soft archiving with optional <code>carrySummary</code> seeding and explicit permanent deletion; ships borderless Whisper Hairline quote-reply UI, worker approval source cards, and entry-backed optimistic bubble reconciliation and deletion rollback across Web, Android, and iOS.</li>
+            <li><strong>Worker Scheduling, Webhooks &amp; Desktop/Android Hardening (#706, #710, #716, #719, #723, #727, #730, #733)</strong>: Adds idle-deferred worker wakeups and <code>SendToUser.reason</code>, <code>agy-remote</code> live working status and completion wakeups, self-scoped routine management in automations, custom inbound webhook auth headers, <code>/admin/</code> ETag/304, spilled-only tool stubs and 64 KB compression, shortcut clearing and configurable CUA emergency stop on Desktop, and Android task card tap safeguards with undo/restore.</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.11 · iOS v0.3.0 (Build 69, unchanged)</span>
             <span class="cl-date">2026-12-31</span>
           </div>

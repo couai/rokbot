@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { TimezonePicker } from '@/components/settings/TimezonePicker';
-import { DEFAULT_SPOTLIGHT_SHORTCUT, ShortcutRecorder } from './ShortcutRecorder';
+import {
+  DEFAULT_SPOTLIGHT_SHORTCUT,
+  ShortcutRecorder,
+  formatShortcutDisplay,
+  getBuiltinAppShortcutConflicts,
+} from './ShortcutRecorder';
 import { HostModelPicker, type HostModelCatalogItem } from '@/components/common/HostModelPicker';
 import {
   displayModelName,
@@ -1146,6 +1151,8 @@ export const DesktopQuickAccessSettingsPanel: React.FC = () => {
   const pushToast = useUiStore((s) => s.pushToast);
   const cuaIndicatorEnabled = useUiStore((s) => s.cuaIndicatorEnabled);
   const setCuaIndicatorEnabled = useUiStore((s) => s.setCuaIndicatorEnabled);
+  const cuaEmergencyStopShortcut = useUiStore((s) => s.cuaEmergencyStopShortcut);
+  const setSpotlightShortcut = useUiStore((s) => s.setSpotlightShortcut);
   const bridge = getDesktopBridge();
   const isMac =
     bridge?.platform === 'darwin' ||
@@ -1161,14 +1168,22 @@ export const DesktopQuickAccessSettingsPanel: React.FC = () => {
       bridge.spotlight?.getPrefs?.().catch(() => null),
       bridge.desktopMount?.getState?.().catch(() => null),
     ]).then(([sp, dm]) => {
-      if (sp) setQuickAskPrefs(sp);
+      if (sp) {
+        setQuickAskPrefs(sp);
+        setSpotlightShortcut(sp.shortcut ?? '');
+      }
       if (dm) setDesktopMountState(dm);
     });
     const unsubMount = bridge.desktopMount?.onStateChanged?.((st) => setDesktopMountState(st));
+    const unsubPrefs = bridge.spotlight?.onPrefsChanged?.((sp) => {
+      setQuickAskPrefs(sp);
+      setSpotlightShortcut(sp.shortcut ?? '');
+    });
     return () => {
       unsubMount?.();
+      unsubPrefs?.();
     };
-  }, [bridge]);
+  }, [bridge, setSpotlightShortcut]);
 
   const holdKeyOptions: Array<{ value: SpotlightHoldPickKey; label: string }> = [
     { value: 'Alt', label: isMac ? 'Option (⌥)' : 'Alt' },
@@ -1195,6 +1210,7 @@ export const DesktopQuickAccessSettingsPanel: React.FC = () => {
       .setPrefs(patch)
       .then((next) => {
         setQuickAskPrefs(next);
+        setSpotlightShortcut(next.shortcut ?? '');
         if (next.error) {
           pushToast(next.error, 'warning');
         } else if (successMsg) {
@@ -1237,26 +1253,44 @@ export const DesktopQuickAccessSettingsPanel: React.FC = () => {
                   {bi('全局快问快捷键', 'Quick Ask Global Shortcut', lang)}
                 </div>
                 <div className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
-                  {quickAskPrefs?.waylandPortalStatus === 'available'
-                    ? bi('在任意应用中快速弹出悬浮输入框向 Bot 提问（已通过 Wayland Portal 注册）', 'Press from any app to open a floating prompt bar (registered via Wayland Portal)', lang)
-                    : quickAskPrefs?.waylandPortalStatus === 'unavailable'
-                      ? bi('在任意应用中快速弹出悬浮输入框向 Bot 提问（当前 Wayland Portal 不可用，已回退默认注册）', 'Press from any app to open a floating prompt bar (Wayland portal unavailable; using fallback)', lang)
-                      : bi('在任意应用中按下快捷键弹出悬浮输入框，快速向 Bot 提问或下达指令', 'Press from any app to open a floating prompt bar and message your Bot instantly', lang)}
+                  {quickAskPrefs && !quickAskPrefs.shortcut.trim()
+                    ? bi(
+                        '当前未配置全局快捷键；仍可通过右侧「立即试用」或桌面悬浮按钮唤起指点快问',
+                        'No global shortcut configured; you can still open Quick Ask via Try Now or the floating button',
+                        lang,
+                      )
+                    : quickAskPrefs?.waylandPortalStatus === 'available'
+                      ? bi('在任意应用中快速弹出悬浮输入框向 Bot 提问（已通过 Wayland Portal 注册）', 'Press from any app to open a floating prompt bar (registered via Wayland Portal)', lang)
+                      : quickAskPrefs?.waylandPortalStatus === 'unavailable'
+                        ? bi('在任意应用中快速弹出悬浮输入框向 Bot 提问（当前 Wayland Portal 不可用，已回退默认注册）', 'Press from any app to open a floating prompt bar (Wayland portal unavailable; using fallback)', lang)
+                        : bi('在任意应用中按下快捷键弹出悬浮输入框，快速向 Bot 提问或下达指令', 'Press from any app to open a floating prompt bar and message your Bot instantly', lang)}
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0 flex-wrap">
                 <ShortcutRecorder
                   testId="quick-ask-shortcut-recorder"
-                  value={quickAskPrefs?.shortcut ?? DEFAULT_SPOTLIGHT_SHORTCUT}
+                  value={quickAskPrefs ? quickAskPrefs.shortcut : DEFAULT_SPOTLIGHT_SHORTCUT}
                   defaultValue={DEFAULT_SPOTLIGHT_SHORTCUT}
                   disabled={quickAskBusy || !quickAskPrefs}
                   lang={lang}
-                  onChange={(shortcut) =>
-                    updateSpotlightPrefs(
-                      { shortcut },
-                      bi(`全局快问快捷键已更新为 ${shortcut}`, `Quick Ask shortcut updated to ${shortcut}`, lang),
-                    )
-                  }
+                  isMac={isMac}
+                  conflictingAccelerators={[
+                    ...(cuaEmergencyStopShortcut.trim()
+                      ? [{ accelerator: cuaEmergencyStopShortcut, label: bi('CUA 急停快捷键', 'CUA Emergency Stop Shortcut', lang) }]
+                      : []),
+                    ...getBuiltinAppShortcutConflicts(lang),
+                  ]}
+                  onChange={(shortcut) => {
+                    const clean = shortcut.trim();
+                    const msg = clean
+                      ? bi(
+                          `全局快问快捷键已更新为 ${formatShortcutDisplay(clean, lang, isMac)}`,
+                          `Quick Ask shortcut updated to ${formatShortcutDisplay(clean, lang, isMac)}`,
+                          lang,
+                        )
+                      : bi('全局快问快捷键已清空（暂未配置）', 'Quick Ask shortcut cleared (Not set)', lang);
+                    updateSpotlightPrefs({ shortcut: clean }, msg);
+                  }}
                 />
                 <button
                   type="button"
@@ -1419,11 +1453,17 @@ export const DesktopQuickAccessSettingsPanel: React.FC = () => {
                   {bi('显示 CUA 运行状态提示', 'Show CUA running indicator', lang)}
                 </div>
                 <div className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
-                  {bi(
-                    '长耗时 CUA 任务运行期间，在屏幕底部悬浮条与当前会话胶囊右侧显示状态与急停提示；关闭后不影响 CUA 执行（仍可用 ⌘/Ctrl+Shift+. 急停）',
-                    'Show the bottom floating bar and active chat header badge during long-running CUA tasks; turning this off hides the UI only (Cmd/Ctrl+Shift+. emergency stop stays available)',
-                    lang,
-                  )}
+                  {cuaEmergencyStopShortcut.trim()
+                    ? bi(
+                        `长耗时 CUA 任务运行期间，在屏幕底部悬浮条与当前会话胶囊右侧显示状态与急停提示；关闭后不影响 CUA 执行（仍可用 ${formatShortcutDisplay(cuaEmergencyStopShortcut, lang, isMac)} 急停）`,
+                        `Show the bottom floating bar and active chat header badge during long-running CUA tasks; turning this off hides the UI only (${formatShortcutDisplay(cuaEmergencyStopShortcut, lang, isMac)} emergency stop stays available)`,
+                        lang,
+                      )
+                    : bi(
+                        '长耗时 CUA 任务运行期间，在屏幕底部悬浮条与当前会话胶囊右侧显示状态与急停提示；关闭后不影响 CUA 执行',
+                        'Show the bottom floating bar and active chat header badge during long-running CUA tasks; turning this off hides the UI only',
+                        lang,
+                      )}
                 </div>
               </div>
               <RokBotSwitch

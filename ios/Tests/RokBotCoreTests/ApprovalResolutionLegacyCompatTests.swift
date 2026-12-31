@@ -113,4 +113,38 @@ struct ApprovalResolutionLegacyCompatTests {
         )
         #expect(fallback.args["requestId"]?.string == "entry-fb")
     }
+
+    @Test("normalise preserves worker approval source metadata")
+    func normalisesWorkerApprovalSource() throws {
+        let raw: JSONValue = .object([
+            "kind": .string("send-message"),
+            "id": .string("entry-worker-1"),
+            "seq": .number(12),
+            "timestampMs": .number(1_700_000_000_000),
+            "message": .object([
+                "type": .string("auto-review-approval"),
+                "approval": .object([
+                    "requestId": .string("req-w-1"),
+                    "status": .string("pending"),
+                    "title": .string("Approve box_exec"),
+                    "subtitle": .string("[Worker: generalPurpose · Clean build dir] Requires approval"),
+                    "command": .string("rm -rf build/"),
+                    "source": .object([
+                        "kind": .string("worker"),
+                        "subagentId": .string("sub-1"),
+                        "subagentType": .string("generalPurpose"),
+                        "taskSummary": .string("Clean build dir"),
+                    ]),
+                ]),
+            ]),
+        ])
+
+        let entry = try #require(TranscriptNormaliser.normalise(raw, nowMs: 1_700_000_001_000))
+        let apr = try #require(entry.approval)
+        #expect(apr.source?.kind == "worker")
+        #expect(apr.source?.subagentId == "sub-1")
+        #expect(apr.source?.subagentType == "generalPurpose")
+        #expect(apr.source?.taskSummary == "Clean build dir")
+        #expect(apr.subtitle == "[Worker: generalPurpose · Clean build dir] Requires approval")
+    }
 }

@@ -7,6 +7,7 @@ import { ComputersSettingsPanel, NativeComputerControlSettingsPanel } from '@/co
 import { DesktopMountShell } from '@/components/workspace/DesktopMountShell';
 import { SpotlightShell } from '@/components/workspace/SpotlightShell';
 import { DESKTOP_BRIDGE_VERSION, type DesktopSpotlightPrefs } from '@/transport/desktop-bridge';
+import { ShortcutsDialog } from '@/components/workspace/ShortcutsDialog';
 import { useChatStore } from '@/stores/chat-store';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -373,5 +374,125 @@ describe('Desktop Quick Access settings, hold-to-pick, and Voice Call in Spotlig
         // ignore
       }
     }
+  });
+
+  it('supports clearing Quick Ask shortcut to "暂未配置" while keeping Try Now usable, and configuring/clearing CUA emergency stop shortcut without hardcoded text', async () => {
+    let currentPrefs: DesktopSpotlightPrefs = {
+      shortcut: 'Alt+Space',
+      cursorFollow: false,
+      autoPickOnShortcut: true,
+      autoPickOnFloatingButton: false,
+      holdPickKey: 'Alt',
+      registered: true,
+    };
+    let currentCuaShortcut = 'CmdOrCtrl+Shift+.';
+    const setPrefs = vi.fn(async (patch: Partial<DesktopSpotlightPrefs>) => {
+      currentPrefs = { ...currentPrefs, ...patch };
+      return currentPrefs;
+    });
+    const setEmergencyStopShortcut = vi.fn(async (shortcut: string) => {
+      currentCuaShortcut = shortcut.trim();
+      return { shortcut: currentCuaShortcut, registered: Boolean(currentCuaShortcut) };
+    });
+    const toggleSpotlight = vi.fn().mockResolvedValue(true);
+
+    (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop = {
+      version: DESKTOP_BRIDGE_VERSION,
+      platform: 'darwin',
+      app: {
+        getRuntimePreferences: vi.fn().mockResolvedValue({
+          spellCheckEnabled: true,
+          hardwareAccelerationEnabled: true,
+          cuaIndicatorEnabled: true,
+        }),
+        getOpenAtLogin: vi.fn().mockResolvedValue(false),
+      },
+      spotlight: {
+        getPrefs: vi.fn(async () => currentPrefs),
+        setPrefs,
+      },
+      window: {
+        toggleSpotlight,
+      },
+      cua: {
+        status: vi.fn().mockResolvedValue({
+          pluginId: 'cua-driver',
+          enabled: true,
+          available: true,
+          running: false,
+          emergencyStopped: false,
+          platform: 'darwin',
+          machineId: 'mac-1',
+          version: '2.0.0',
+          capabilities: [],
+          permissions: { accessibility: 'granted', screenRecording: 'granted', canPrompt: false },
+          displays: [],
+          actionLogCount: 0,
+          updatedAtMs: Date.now(),
+        }),
+        onStatusChanged: () => () => {},
+        getEmergencyStopShortcut: vi.fn(async () => ({
+          shortcut: currentCuaShortcut,
+          registered: Boolean(currentCuaShortcut),
+        })),
+        setEmergencyStopShortcut,
+      },
+    };
+
+    useUiStore.setState({
+      spotlightShortcut: 'Alt+Space',
+      cuaEmergencyStopShortcut: 'CmdOrCtrl+Shift+.',
+      shortcutsOpen: false,
+    });
+
+    // 1. Quick Ask panel: clear shortcut -> shows 暂未配置, Try Now still works
+    const { unmount: unmountQa } = render(<DesktopQuickAccessSettingsPanel />);
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-ask-shortcut-recorder-clear')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('quick-ask-shortcut-recorder-clear'));
+    await waitFor(() => {
+      expect(setPrefs).toHaveBeenCalledWith({ shortcut: '' });
+      expect(screen.getByTestId('quick-ask-shortcut-recorder').textContent).toContain('暂未配置');
+    });
+    fireEvent.click(screen.getByTestId('quick-ask-try-btn'));
+    expect(toggleSpotlight).toHaveBeenCalledTimes(1);
+    unmountQa();
+
+    // 2. Native Computer Control panel: shows CUA shortcut recorder, rejects conflict with Quick Ask, allows editing & clearing
+    useUiStore.setState({ spotlightShortcut: 'Alt+Space', cuaEmergencyStopShortcut: 'CmdOrCtrl+Shift+.' });
+    const { unmount: unmountCua } = render(<NativeComputerControlSettingsPanel />);
+    const cuaCard = await screen.findByTestId('computer-control-status-card');
+    expect(cuaCard.textContent).not.toContain('⌘/Ctrl+Shift+.');
+    expect(cuaCard.textContent).toContain('⌘+⇧+.');
+
+    // Recording Alt+Space conflicts with Quick Ask
+    fireEvent.click(screen.getByTestId('cua-emergency-stop-shortcut-recorder'));
+    fireEvent.keyDown(window, { key: ' ', code: 'Space', altKey: true });
+    expect(setEmergencyStopShortcut).not.toHaveBeenCalled();
+    expect(screen.getByTestId('cua-emergency-stop-shortcut-recorder-conflict')).toBeTruthy();
+
+    // Change to Cmd+Alt+.
+    fireEvent.keyDown(window, { key: '.', code: 'Period', metaKey: true, altKey: true });
+    await waitFor(() => {
+      expect(setEmergencyStopShortcut).toHaveBeenCalledWith('CmdOrCtrl+Alt+.');
+      expect(useUiStore.getState().cuaEmergencyStopShortcut).toBe('CmdOrCtrl+Alt+.');
+    });
+
+    // Clear CUA shortcut -> shows 暂未配置 and removes shortcut from card descriptions
+    fireEvent.click(screen.getByTestId('cua-emergency-stop-shortcut-recorder-clear'));
+    await waitFor(() => {
+      expect(setEmergencyStopShortcut).toHaveBeenCalledWith('');
+      expect(useUiStore.getState().cuaEmergencyStopShortcut).toBe('');
+      expect(screen.getByTestId('cua-emergency-stop-shortcut-recorder').textContent).toContain('暂未配置');
+      expect(screen.getByTestId('computer-control-status-card').textContent).toContain('未配置全局急停快捷键');
+    });
+    unmountCua();
+
+    // 3. ShortcutsDialog reflects cleared state as 暂未配置
+    useUiStore.setState({ shortcutsOpen: true, spotlightShortcut: '', cuaEmergencyStopShortcut: '' });
+    render(<ShortcutsDialog />);
+    const dialog = screen.getByTestId('shortcuts-dialog');
+    expect(dialog.textContent).toContain('暂未配置');
   });
 });

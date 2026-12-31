@@ -246,6 +246,8 @@ export interface DesktopBootSnapshot {
     notifications: DesktopNotificationPreferences;
     update: DesktopUpdatePreferences;
     openAtLogin: boolean;
+    spotlightShortcut?: string;
+    cuaEmergencyStopShortcut?: string;
   };
   activeAccountId?: string | null;
   systemLocales?: string[];
@@ -578,6 +580,12 @@ export interface CuaDriverSnapshot {
   activeTasks?: CuaActiveTaskSnapshot[];
 }
 
+export interface DesktopCuaEmergencyStopShortcutState {
+  shortcut: string;
+  registered?: boolean;
+  error?: string;
+}
+
 export interface DesktopCuaBridge {
   status(): Promise<CuaDriverSnapshot>;
   setEnabled(enabled: boolean): Promise<CuaDriverSnapshot>;
@@ -595,6 +603,9 @@ export interface DesktopCuaBridge {
   emergencyStop(reason?: string): Promise<CuaDriverSnapshot>;
   resetEmergencyStop(): Promise<CuaDriverSnapshot>;
   onStatusChanged(cb: (status: CuaDriverSnapshot) => void): Unsub;
+  getEmergencyStopShortcut?(): Promise<DesktopCuaEmergencyStopShortcutState>;
+  setEmergencyStopShortcut?(shortcut: string): Promise<DesktopCuaEmergencyStopShortcutState>;
+  onEmergencyStopShortcutChanged?(cb: (state: DesktopCuaEmergencyStopShortcutState) => void): Unsub;
 }
 
 export interface DesktopUpdaterBridge {
@@ -981,6 +992,7 @@ export interface RokBotDesktopBridge {
     dragEnd?(): Promise<void>;
     openWithBot?(agentId?: string, opts?: { startPick?: boolean; trigger?: SpotlightOpenTrigger }): Promise<boolean>;
     onFocusAgent?(cb: (agentId: string) => void): Unsub;
+    onPrefsChanged?(cb: (prefs: DesktopSpotlightPrefs) => void): Unsub;
   };
 
   screenPick?: {

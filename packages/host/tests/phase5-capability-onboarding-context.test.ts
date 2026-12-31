@@ -132,6 +132,7 @@ async function bootServer(baseUrl: string, opts: { autoOnboarding?: boolean } = 
           model: 'mock-model',
           contextWindowTokens: 1_000_000,
           summaryThresholdTokens: 750_000,
+          contextMode: 'auto',
         },
       ],
       defaultRoute: { profileId: 'prof-mock', effort: 'default', fallbacks: [] },

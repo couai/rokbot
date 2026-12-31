@@ -139,6 +139,7 @@ import dev.rokbot.app.data.model.SuggestionSettings
 import dev.rokbot.app.data.model.SuggestionsResponse
 import dev.rokbot.app.data.remote.StreamConnectionState
 import dev.rokbot.app.data.repo.ChatRepository
+import dev.rokbot.app.data.repo.TranscriptNormalizer
 import dev.rokbot.app.ui.components.AgentAvatar
 import dev.rokbot.app.ui.components.LocalBotTint
 import dev.rokbot.app.ui.components.ShimmerBox
@@ -5222,7 +5223,11 @@ private fun ComposerInlineQuotePill(
     onDismiss: () -> Unit
 ) {
     val colors = RokBotPalette
-    val quoteText = remember(quote.authorName, quote.excerpt, colors.textSecondary, colors.textMuted) {
+    val botTint = LocalBotTint.current
+    val cleanedExcerpt = remember(quote.excerpt) {
+        TranscriptNormalizer.stripMarkdownForPreview(quote.excerpt).ifBlank { quote.excerpt }
+    }
+    val quoteText = remember(quote.authorName, cleanedExcerpt, colors.textSecondary, colors.textMuted) {
         buildAnnotatedString {
             val author = quote.authorName?.takeIf { it.isNotBlank() }
             if (author != null) {
@@ -5231,7 +5236,7 @@ private fun ComposerInlineQuotePill(
                 }
             }
             withStyle(SpanStyle(color = colors.textMuted)) {
-                append(quote.excerpt)
+                append(cleanedExcerpt)
             }
         }
     }
@@ -5252,14 +5257,14 @@ private fun ComposerInlineQuotePill(
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.Reply,
                 contentDescription = null,
-                tint = colors.textMuted,
+                tint = if (botTint.enabled) botTint.strong else colors.textMuted,
                 modifier = Modifier.size(12.dp)
             )
             Spacer(Modifier.width(5.dp))
             Text(
                 text = quoteText,
-                fontSize = 11.5.sp,
-                lineHeight = 15.sp,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)

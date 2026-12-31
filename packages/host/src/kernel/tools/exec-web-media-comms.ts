@@ -21,6 +21,7 @@ import {
 import type { FetchLike } from '../providers/types.js';
 import { BOX_DISABLED_MSG, BOX_DISABLED_TOOLS } from './policy.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
+import { parseSendToUserReason } from '../worker-wakeup-policy.js';
 
 export async function execWebMediaCommsTool(
   runner: ToolRunnerAccess,
@@ -669,6 +670,7 @@ export async function execWebMediaCommsTool(
     }
     const content = stripLeadingBlankOrInvisible(rawCleaned).trim();
     const explicitReplyTo = typeof args.replyTo === 'string' && args.replyTo.trim() ? args.replyTo.trim() : undefined;
+    const reason = parseSendToUserReason(args.reason);
     if (hooks.sendToUserFn) {
       const res = hooks.sendToUserFn({
         agentId: convId,
@@ -680,9 +682,14 @@ export async function execWebMediaCommsTool(
         requireVisibleReply: opts?.requireVisibleReply,
         ...(explicitReplyTo ? { replyTo: explicitReplyTo } : {}),
         ...(opts?.defaultReplyTo ? { defaultReplyTo: opts.defaultReplyTo } : {}),
+        ...(reason ? { reason } : {}),
       });
       return {
-        output: args.end_turn === true && res.ok ? { ...res, endTurn: true } : res,
+        output: {
+          ...res,
+          ...(reason && res.ok && !res.suppressedSilent && !res.reason ? { reason } : {}),
+          ...(args.end_turn === true && res.ok ? { endTurn: true } : {}),
+        },
         isError: !res.ok,
       };
     }
@@ -690,6 +697,7 @@ export async function execWebMediaCommsTool(
       output: {
         ok: true,
         content,
+        ...(reason ? { reason } : {}),
         ...(args.end_turn === true ? { endTurn: true } : {}),
       },
     };
@@ -850,6 +858,7 @@ export async function execWebMediaCommsTool(
         maxSteps,
         fork: effectiveFork,
         ...(args.worktree === true ? { worktree: true } : {}),
+        ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
         bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
       });
       return {
@@ -869,6 +878,7 @@ export async function execWebMediaCommsTool(
       maxSteps,
       fork: effectiveFork,
       ...(args.worktree === true ? { worktree: true } : {}),
+      ...(opts?.targetUserEntryId ? { sourceUserEntryId: opts.targetUserEntryId } : {}),
       ...(args.bubbleApprovals === true ? { bubbleApprovals: true } : {}),
     });
     return {

@@ -2,6 +2,7 @@ package dev.rokbot.app.data.repo
 
 import androidx.compose.runtime.Immutable
 import dev.rokbot.app.data.model.AgentSummary
+import dev.rokbot.app.data.model.ApprovalSource
 import dev.rokbot.app.data.model.AttachmentRef
 import dev.rokbot.app.data.model.EntryAgentRef
 import dev.rokbot.app.data.model.EntryAuthor
@@ -220,7 +221,8 @@ interface NormalizedChatItem {
         val resolvedDecision: String? = null,
         val handoffRequestId: String? = null,
         val rulePreview: String? = null,
-        val requestId: String? = null
+        val requestId: String? = null,
+        val source: ApprovalSource? = null
     ) : NormalizedChatItem {
         override val key: String get() = "appr:$entryId"
     }
@@ -1758,7 +1760,8 @@ object TranscriptNormalizer {
                             reason = entry.reason,
                             isCredentialRequest = apprType == "credential-request",
                             handoffRequestId = reqId,
-                            requestId = reqId ?: entry.id
+                            requestId = reqId ?: entry.id,
+                            source = entry.source
                         )
                     )
                 }
@@ -2062,6 +2065,16 @@ object TranscriptNormalizer {
             ?: stateObj?.get("rule")?.str
             ?: msg?.get("rulePreview")?.str
             ?: toolName?.takeIf { it.isNotBlank() }
+        val sourceObj = (stateObj?.get("source") as? JsonObject) ?: (msg?.get("source") as? JsonObject)
+        val source = sourceObj?.get("kind")?.str?.takeIf { it.isNotBlank() }?.let { kind ->
+            ApprovalSource(
+                kind = kind,
+                subagentId = sourceObj["subagentId"]?.str?.takeIf { it.isNotBlank() },
+                subagentType = sourceObj["subagentType"]?.str?.takeIf { it.isNotBlank() },
+                workerName = sourceObj["workerName"]?.str?.takeIf { it.isNotBlank() },
+                taskSummary = sourceObj["taskSummary"]?.str?.takeIf { it.isNotBlank() }
+            )
+        }
         return NormalizedChatItem.ApprovalCard(
             entryId = entry.id,
             seq = entry.seq,
@@ -2087,7 +2100,8 @@ object TranscriptNormalizer {
             isCredentialRequest = msgType == "credential-request",
             resolvedDecision = resolvedDecision,
             rulePreview = rulePreview,
-            requestId = reqId
+            requestId = reqId,
+            source = source
         )
     }
 

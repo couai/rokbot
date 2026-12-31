@@ -855,7 +855,7 @@ html.rok-transparent-shell #root {
     transform: scale(1);
   }
   28% {
-    box-shadow: 0 0 0 3px var(--rok-blue-accent);
+    box-shadow: 0 0 0 3px var(--rok-anchor-ring, var(--rok-hairline-strong));
     transform: scale(1.02);
   }
   100% {

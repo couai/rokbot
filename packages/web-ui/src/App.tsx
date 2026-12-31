@@ -250,9 +250,41 @@ export const App: React.FC = () => {
     });
 
     let unsubCua: (() => void) | undefined;
+    let unsubCuaShortcut: (() => void) | undefined;
+    let unsubSpotlightPrefs: (() => void) | undefined;
     if (bridge.cua) {
       void bridge.cua.status().then(setCuaStatus).catch(() => undefined);
       unsubCua = bridge.cua.onStatusChanged((snap) => setCuaStatus(snap));
+      if (bridge.cua.getEmergencyStopShortcut) {
+        void bridge.cua
+          .getEmergencyStopShortcut()
+          .then((st) => {
+            if (typeof st?.shortcut === 'string') {
+              useUiStore.getState().setCuaEmergencyStopShortcut(st.shortcut);
+            }
+          })
+          .catch(() => undefined);
+      }
+      unsubCuaShortcut = bridge.cua.onEmergencyStopShortcutChanged?.((st) => {
+        if (typeof st?.shortcut === 'string') {
+          useUiStore.getState().setCuaEmergencyStopShortcut(st.shortcut);
+        }
+      });
+    }
+    if (bridge.spotlight?.getPrefs) {
+      void bridge.spotlight
+        .getPrefs()
+        .then((prefs) => {
+          if (typeof prefs?.shortcut === 'string') {
+            useUiStore.getState().setSpotlightShortcut(prefs.shortcut);
+          }
+        })
+        .catch(() => undefined);
+      unsubSpotlightPrefs = bridge.spotlight.onPrefsChanged?.((prefs) => {
+        if (typeof prefs?.shortcut === 'string') {
+          useUiStore.getState().setSpotlightShortcut(prefs.shortcut);
+        }
+      });
     }
 
     let unsubRuntimePrefs: (() => void) | undefined;
@@ -335,6 +367,8 @@ export const App: React.FC = () => {
     return () => {
       unsubDeep();
       unsubCua?.();
+      unsubCuaShortcut?.();
+      unsubSpotlightPrefs?.();
       unsubRuntimePrefs?.();
       unsubAccounts?.();
       unsubDownload?.();

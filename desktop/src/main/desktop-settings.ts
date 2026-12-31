@@ -145,6 +145,7 @@ export class DesktopRuntimeSettingsStore {
   private language: SupportedLocale | undefined;
   private desktopMount: DesktopMountSavedPrefs = { enabled: false };
   private spotlightShortcut: string | undefined;
+  private cuaEmergencyStopShortcut: string | undefined;
   private spotlightCursorFollow = false;
   private spotlightAutoPickOnShortcut = true;
   private spotlightAutoPickOnFloatingButton = false;
@@ -163,6 +164,7 @@ export class DesktopRuntimeSettingsStore {
         language?: unknown;
         desktopMount?: unknown;
         spotlightShortcut?: unknown;
+        cuaEmergencyStopShortcut?: unknown;
         spotlightCursorFollow?: unknown;
         spotlightAutoPickOnShortcut?: unknown;
         spotlightAutoPickOnFloatingButton?: unknown;
@@ -182,8 +184,12 @@ export class DesktopRuntimeSettingsStore {
         };
       }
       this.spotlightShortcut =
-        typeof parsed.spotlightShortcut === 'string' && parsed.spotlightShortcut.trim()
+        typeof parsed.spotlightShortcut === 'string'
           ? parsed.spotlightShortcut.trim()
+          : undefined;
+      this.cuaEmergencyStopShortcut =
+        typeof parsed.cuaEmergencyStopShortcut === 'string'
+          ? parsed.cuaEmergencyStopShortcut.trim()
           : undefined;
       this.spotlightCursorFollow = parsed.spotlightCursorFollow === true;
       this.spotlightAutoPickOnShortcut =
@@ -199,6 +205,7 @@ export class DesktopRuntimeSettingsStore {
       this.language = undefined;
       this.desktopMount = { enabled: false };
       this.spotlightShortcut = undefined;
+      this.cuaEmergencyStopShortcut = undefined;
       this.spotlightCursorFollow = false;
       this.spotlightAutoPickOnShortcut = true;
       this.spotlightAutoPickOnFloatingButton = false;
@@ -298,6 +305,16 @@ export class DesktopRuntimeSettingsStore {
     return this.spotlightShortcut;
   }
 
+  getCuaEmergencyStopShortcut(): string | undefined {
+    return this.cuaEmergencyStopShortcut;
+  }
+
+  async setCuaEmergencyStopShortcut(shortcut: string): Promise<string> {
+    this.cuaEmergencyStopShortcut = shortcut.trim();
+    await this.persist();
+    return this.cuaEmergencyStopShortcut;
+  }
+
   getSpotlightCursorFollow(): boolean {
     return this.spotlightCursorFollow;
   }
@@ -328,8 +345,7 @@ export class DesktopRuntimeSettingsStore {
     holdPickKey: SpotlightHoldPickKey;
   }> {
     if (patch.shortcut !== undefined) {
-      const clean = patch.shortcut.trim();
-      this.spotlightShortcut = clean || undefined;
+      this.spotlightShortcut = patch.shortcut.trim();
     }
     if (typeof patch.cursorFollow === 'boolean') {
       this.spotlightCursorFollow = patch.cursorFollow;
@@ -368,7 +384,10 @@ export class DesktopRuntimeSettingsStore {
           ...(this.themeSource ? { themeSource: this.themeSource } : {}),
           ...(this.language ? { language: this.language } : {}),
           desktopMount: this.desktopMount,
-          ...(this.spotlightShortcut ? { spotlightShortcut: this.spotlightShortcut } : {}),
+          ...(this.spotlightShortcut !== undefined ? { spotlightShortcut: this.spotlightShortcut } : {}),
+          ...(this.cuaEmergencyStopShortcut !== undefined
+            ? { cuaEmergencyStopShortcut: this.cuaEmergencyStopShortcut }
+            : {}),
           spotlightCursorFollow: this.spotlightCursorFollow,
           spotlightAutoPickOnShortcut: this.spotlightAutoPickOnShortcut,
           spotlightAutoPickOnFloatingButton: this.spotlightAutoPickOnFloatingButton,

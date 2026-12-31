@@ -246,8 +246,10 @@ export class MemoryExtractionController {
 
     const stmt = sqlite.prepare(
       `SELECT seq, payload_json FROM transcript_entries
-       WHERE agent_id = ? AND branched = 0 AND seq > ?
-         AND kind NOT IN ('reasoning', 'thinking', 'context-compaction')
+       WHERE agent_id = ?
+         AND topic_epoch = COALESCE((SELECT current_topic_epoch FROM agents WHERE id = ?), 0)
+         AND branched = 0 AND seq > ?
+         AND kind NOT IN ('reasoning', 'thinking', 'context-compaction', 'topic-divider')
          AND ${EXCLUDE_INTERNAL_PEER_SQL}
        ORDER BY seq ASC
        LIMIT ?`,
@@ -274,7 +276,7 @@ export class MemoryExtractionController {
     };
 
     while (scannedRows < MAX_SCAN_ROWS && candidates.length < TARGET_VISIBLE) {
-      const rows = stmt.all(agentId, scanAfterSeq, PAGE_SIZE);
+      const rows = stmt.all(agentId, agentId, scanAfterSeq, PAGE_SIZE);
       const hasMore = rows.length === PAGE_SIZE;
       scannedRows += rows.length;
       if (rows.length > 0) {

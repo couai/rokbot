@@ -142,6 +142,7 @@ export const IPC = {
 
   SPOTLIGHT_GET_PREFS: 'rokbot:spotlight:get-prefs',
   SPOTLIGHT_SET_PREFS: 'rokbot:spotlight:set-prefs',
+  SPOTLIGHT_PREFS_CHANGED: 'rokbot:spotlight:prefs-changed',
   SPOTLIGHT_RESIZE: 'rokbot:spotlight:resize',
   SPOTLIGHT_SET_IGNORE_MOUSE: 'rokbot:spotlight:set-ignore-mouse',
   SPOTLIGHT_DRAG_START: 'rokbot:spotlight:drag-start',
@@ -217,6 +218,9 @@ export const IPC = {
   CUA_EMERGENCY_STOP: 'rokbot:cua:emergency-stop',
   CUA_RESET_EMERGENCY_STOP: 'rokbot:cua:reset-emergency-stop',
   CUA_STATUS_CHANGED: 'rokbot:cua:status-changed',
+  CUA_GET_EMERGENCY_STOP_SHORTCUT: 'rokbot:cua:get-emergency-stop-shortcut',
+  CUA_SET_EMERGENCY_STOP_SHORTCUT: 'rokbot:cua:set-emergency-stop-shortcut',
+  CUA_EMERGENCY_STOP_SHORTCUT_CHANGED: 'rokbot:cua:emergency-stop-shortcut-changed',
 
   CODEX_STATUS: 'rokbot:codex:status',
   WORKBENCH_SNAPSHOT: 'rokbot:workbench:snapshot',

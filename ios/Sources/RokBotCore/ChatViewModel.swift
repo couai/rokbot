@@ -654,7 +654,13 @@ public final class ChatViewModel {
             transcript: { [weak self] event in
                 self?.handleSSE(event)
             },
-            extras: { _ in }
+            extras: { _ in },
+            refreshTail: { [weak self] in
+                guard let self else { return }
+                Task { @MainActor in
+                    await self.refreshTailOnResume()
+                }
+            }
         )
         session.onOptimisticVoiceReceiptCreated = { [weak self] targetAgentId, receipt in
             guard let self, targetAgentId == self.agentId else { return }
@@ -833,6 +839,21 @@ public final class ChatViewModel {
         }
     }
 
+    public static func shouldReconcileOptimisticEntry(
+        local: TranscriptEntry,
+        incoming: TranscriptEntry
+    ) -> Bool {
+        guard let nonce = local.clientNonce, !nonce.isEmpty, incoming.clientNonce == nonce else {
+            return false
+        }
+        let localHasText = !(local.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if localHasText {
+            return incoming.kind == "message" && incoming.role == "user"
+        }
+        return incoming.kind == "user-attachment"
+            || (incoming.kind == "message" && incoming.role == "user")
+    }
+
     public static func mergeRefreshedWindow(
         existing: [TranscriptEntry],
         fresh: [TranscriptEntry],
@@ -894,13 +915,23 @@ public final class ChatViewModel {
             return (cid?.isEmpty == false) ? cid : nil
         })
         let preservedLocal = existingLocal.filter { local in
-            let nonceUnreconciled = (local.clientNonce?.isEmpty != false) || !serverNonces.contains(local.clientNonce!)
-            let localCallId = local.voiceCallReceipt?.callId ?? local.call?.callId
-            let callUnreconciled = !local.id.hasPrefix("local-call-") || (localCallId?.isEmpty != false) || !serverCallIds.contains(localCallId!)
             let isLive = local.localSendStatus != nil
                 || (entryRevisions[local.id] ?? 0) > fetchStartRevision
                 || ((local.clientNonce?.isEmpty == false) && inFlightNonces.contains(local.clientNonce!))
-            return nonceUnreconciled && callUnreconciled && isLive
+            guard isLive else { return false }
+            if local.id.hasPrefix("local-call-") {
+                let nonceUnreconciled = (local.clientNonce?.isEmpty != false) || !serverNonces.contains(local.clientNonce!)
+                let localCallId = local.voiceCallReceipt?.callId ?? local.call?.callId
+                let callUnreconciled = (localCallId?.isEmpty != false) || !serverCallIds.contains(localCallId!)
+                return nonceUnreconciled && callUnreconciled
+            }
+            if local.id.hasPrefix("local-") || local.localSendStatus != nil {
+                return !mergedServer.contains {
+                    Self.shouldReconcileOptimisticEntry(local: local, incoming: $0)
+                }
+            }
+            let nonceUnreconciled = (local.clientNonce?.isEmpty != false) || !serverNonces.contains(local.clientNonce!)
+            return nonceUnreconciled
         }
 
         var finalMap: [String: TranscriptEntry] = [:]
@@ -1060,7 +1091,7 @@ public final class ChatViewModel {
                 self.sendTasks.removeValue(forKey: nonce)
             }
             do {
-                _ = try await self.http.sendPrompt(
+                let result = try await self.http.sendPromptWithResult(
                     agentId: self.agentId,
                     clientNonce: nonce,
                     prompt: finalPrompt,
@@ -1068,7 +1099,12 @@ public final class ChatViewModel {
                     attachmentNames: attNames,
                     replyTo: prevQuote?.entryId
                 )
-                self.recordEntryRevision(optimistic.id)
+                for entry in result.entries {
+                    self.upsertTranscriptEntry(entry)
+                }
+                if self.entries.contains(where: { $0.id == optimistic.id }) {
+                    self.recordEntryRevision(optimistic.id)
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -1564,9 +1600,21 @@ public final class ChatViewModel {
                     try? await store.saveTail(entries.filter { $0.localSendStatus == nil }, hostId: hostId, agentId: agentId)
                 }
             } catch {
-                entries = backup
-                for id in remoteIds {
-                    recordEntryRevision(id)
+                let currentIds = Set(entries.map(\.id))
+                let missing = backup.filter { deleteSet.contains($0.id) && !currentIds.contains($0.id) }
+                for item in missing.reversed() {
+                    if let idx = backup.firstIndex(where: { $0.id == item.id }),
+                       let next = backup[(idx + 1)...].first(where: { candidate in
+                           entries.contains(where: { $0.id == candidate.id })
+                       }),
+                       let insertAt = entries.firstIndex(where: { $0.id == next.id }) {
+                        entries.insert(item, at: insertAt)
+                    } else {
+                        entries.append(item)
+                    }
+                }
+                for item in missing {
+                    recordEntryRevision(item.id)
                 }
                 session.showToast(error.localizedDescription)
             }
@@ -2455,8 +2503,9 @@ public final class ChatViewModel {
             let localVoiceCalls = entries.filter { $0.id.hasPrefix("local-call-") && $0.voiceCallReceipt != nil }
             entries = filteredList
             reconcileToolResults()
+            let serverEntries = filteredList.filter { !$0.id.hasPrefix("local-") }
             for item in localFailed {
-                if let nonce = item.clientNonce, filteredList.contains(where: { $0.clientNonce == nonce }) {
+                if serverEntries.contains(where: { Self.shouldReconcileOptimisticEntry(local: item, incoming: $0) }) {
                     continue
                 }
                 entries.append(item)
@@ -2578,10 +2627,13 @@ public final class ChatViewModel {
             dismissedSuggestionKey = nil
         }
 
-        // Reconcile optimistic bubble by clientNonce
-        if let nonce = entry.clientNonce,
-           let localIdx = entries.firstIndex(where: { $0.localSendStatus != nil && $0.clientNonce == nonce }) {
-            entries.remove(at: localIdx)
+        // Reconcile optimistic bubble by exact clientNonce/kind match
+        if entry.clientNonce != nil {
+            entries.removeAll { local in
+                !local.id.hasPrefix("local-call-")
+                    && (local.localSendStatus != nil || local.id.hasPrefix("local-") || local.id.hasPrefix("outbox-"))
+                    && Self.shouldReconcileOptimisticEntry(local: local, incoming: entry)
+            }
         }
 
         // Reconcile optimistic voice call receipt by callId

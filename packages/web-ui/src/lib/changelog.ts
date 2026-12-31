@@ -19,6 +19,37 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.12',
+    date: '2026-12-31',
+    highlightsZh: [
+      '长会话压缩与记忆连续性升级（#709、#718、#728、#729、#731、#734）：上线全局压缩默认配置与三态 contextMode，按模型窗口比例自动分档压缩阈值并支持回退摘要路由；连续压缩保留 priorSummary 并引入 Anchored Iterative Summarization（结构化持久段 + ADD/SUPERSEDE），同时增强 search_transcripts 对压缩前历史的检索召回。',
+      '/fresh 软归档新话题与全端引用/审批/乐观气泡体验统一（#717、#722、#724、#732）：/fresh 改用 topic_epoch 软归档并支持可选 carrySummary 种子与显式彻底删除；Web、Android 与 iOS 统一切换为 Whisper Hairline 无边框引用回复样式、展示工作线程审批来源，并基于受理写入条目实现乐观气泡精确消解与删除回滚。',
+      '后台调度、Webhook 与桌面/移动端控制打磨（#706、#710、#716、#719、#723、#727、#730、#733）：新增后台工作线程空闲唤醒与 SendToUser.reason、agy-remote 默认运行态与完成自动唤醒、自动化自作用域 Routine 放行、入站 Webhook 自定义认证头、/admin/ ETag/304、溢出工具输出存根回放与 64 KB 语义压缩、桌面端清空快捷键与自定义 CUA 急停键，以及 Android 任务卡片防误触与撤销恢复。',
+    ],
+    highlightsEn: [
+      'Long-Session Compaction & Recall Upgrades (#709, #718, #728, #729, #731, #734): Adds global compaction defaults with tri-state contextMode, scales default thresholds by model context window with summarization route fallback, preserves priorSummary across compactions and introduces Anchored Iterative Summarization (structured sections + ADD/SUPERSEDE), and enhances search_transcripts for pre-compaction recall.',
+      'Soft-Archived Topics & Cross-Client Reply/Approval/Reconciliation Parity (#717, #722, #724, #732): Upgrades /fresh to topic_epoch soft archiving with optional carrySummary seeding and explicit permanent deletion; ships Whisper Hairline borderless quote-reply UI, worker approval source cards, and entry-backed optimistic bubble reconciliation and deletion rollback across Web, Android, and iOS.',
+      'Worker Scheduling, Webhooks & Desktop/Android Hardening (#706, #710, #716, #719, #723, #727, #730, #733): Adds idle-deferred worker wakeups and SendToUser.reason, agy-remote live working status and completion wakeups, self-scoped routine management in automations, custom inbound webhook auth headers, /admin/ ETag/304, spilled-only tool stubs and 64 KB compression, shortcut clearing and configurable CUA emergency stop on Desktop, and Android task tap safeguards with undo/restore.',
+    ],
+    items: [
+      {
+        zh: '支持 /fresh topic_epoch 软归档话题分隔、可选 carrySummary 种子与显式彻底删除（#732）。',
+        en: 'Adds /fresh topic_epoch soft-archived topic dividers, optional carrySummary seeding, and explicit permanent deletion (#732).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '统一切换 Whisper Hairline 无边框引用回复样式，审批卡片展示工作线程来源，并基于受理写入条目精确消解乐观气泡（#717、#722、#724）。',
+        en: 'Ships Whisper Hairline borderless quote-reply UI, worker approval source badges, and entry-backed optimistic bubble reconciliation (#717, #722, #724).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '支持清空桌面端全局快捷键与自定义 CUA 急停快捷键，并新增入站 Webhook 自定义认证头配置（#716、#727）。',
+        en: 'Supports clearing global shortcuts, customizing the CUA emergency stop shortcut, and configuring custom inbound webhook auth headers (#716, #727).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
     version: '0.3.11',
     date: '2026-12-31',
     highlightsZh: [

@@ -579,6 +579,8 @@ public final class AppSessionViewModel {
     private var outboxTask: Task<Void, Never>?
     private var activeTranscriptListener: (@MainActor (HostSSEEvent) -> Void)?
     private var activeExtrasListener: (@MainActor (HostSSEEvent) -> Void)?
+    private var activeTranscriptRefreshTail: (@MainActor () -> Void)?
+    private var mainSSEConnectedOnce = false
     private var notificationWatermark = NotificationReadWatermark()
 
     public init(
@@ -1422,6 +1424,33 @@ public final class AppSessionViewModel {
         }
     }
 
+    private func applyOutboxAdmittedEntries(agentId: String, entries: [TranscriptEntry]) {
+        if entries.isEmpty {
+            if agentId == activeChatAgentId {
+                activeTranscriptRefreshTail?()
+            }
+            return
+        }
+        for entry in entries {
+            let rawEntry: JSONValue
+            if case .object(let obj) = entry.raw, !obj.isEmpty {
+                rawEntry = entry.raw
+            } else {
+                rawEntry = (try? JSONValue.encode(entry)) ?? entry.raw
+            }
+            let payload = JSONValue.object([
+                "type": .string("appended"),
+                "agentId": .string(agentId),
+                "entry": rawEntry,
+            ])
+            let event = HostSSEEvent(id: nil, event: "message", channel: "transcript", payload: payload, rawData: "")
+            mergeTranscriptEventIntoCache(event)
+            if agentId == activeChatAgentId {
+                activeTranscriptListener?(event)
+            }
+        }
+    }
+
     private func prefetchAgentTailReadOnlyIfStale(agent: AgentSummary) {
         let agentId = agent.id
         guard !agentId.isEmpty, agentId != activeChatAgentId, isPaired else { return }
@@ -2180,15 +2209,18 @@ public final class AppSessionViewModel {
 
     public func registerChatListeners(
         transcript: @escaping @MainActor (HostSSEEvent) -> Void,
-        extras: @escaping @MainActor (HostSSEEvent) -> Void
+        extras: @escaping @MainActor (HostSSEEvent) -> Void,
+        refreshTail: (@MainActor () -> Void)? = nil
     ) {
         activeTranscriptListener = transcript
         activeExtrasListener = extras
+        activeTranscriptRefreshTail = refreshTail
     }
 
     public func clearChatListeners() {
         activeTranscriptListener = nil
         activeExtrasListener = nil
+        activeTranscriptRefreshTail = nil
     }
 
     public func showToast(_ message: String) {
@@ -2332,8 +2364,12 @@ public final class AppSessionViewModel {
             }
 
             do {
-                let alreadyAccepted = (try? await http.promptAcceptanceStatus(agentId: item.agentId, clientNonce: item.clientNonce)) ?? false
-                if !alreadyAccepted {
+                var admittedEntries: [TranscriptEntry] = []
+                let statusResult = try? await http.promptAcceptanceStatusWithResult(agentId: item.agentId, clientNonce: item.clientNonce)
+                let alreadyAccepted = statusResult?.accepted ?? false
+                if alreadyAccepted {
+                    admittedEntries = statusResult?.entries ?? []
+                } else {
                     // Finish pending uploads if any
                     var committedPaths = item.attachmentPaths
                     var committedNames = item.attachmentNames
@@ -2353,7 +2389,7 @@ public final class AppSessionViewModel {
                             committedNames.append(att.name)
                         }
                     }
-                    _ = try await http.sendPrompt(
+                    let result = try await http.sendPromptWithResult(
                         agentId: item.agentId,
                         clientNonce: item.clientNonce,
                         prompt: item.prompt,
@@ -2361,7 +2397,9 @@ public final class AppSessionViewModel {
                         attachmentNames: committedNames,
                         replyTo: item.replyTo
                     )
+                    admittedEntries = result.entries
                 }
+                applyOutboxAdmittedEntries(agentId: item.agentId, entries: admittedEntries)
                 // Succeeded — drop from outbox!
             } catch let err as RokBotError {
                 item.lastError = err.localizedDescription
@@ -2416,21 +2454,7 @@ public final class AppSessionViewModel {
             },
             onState: { [weak self] state in
                 await MainActor.run {
-                    guard let self else { return }
-                    self.connectionState = state
-                    if state == .connected {
-                        self.markConnectionHealthy()
-                        Task { await self.processOutboxQueue(ignoreBackoff: true) }
-                        if self.isSnapshotStale {
-                            Task { await self.refreshAll() }
-                        }
-                    } else {
-                        self.evaluateOfflineGrace(
-                            state: state,
-                            isStale: self.isSnapshotStale,
-                            isForeground: self.isForegroundScene
-                        )
-                    }
+                    self?.handleMainSSEConnectionState(state)
                 }
             },
             onUnauthorized: { [weak self] in
@@ -2461,12 +2485,36 @@ public final class AppSessionViewModel {
         await notif.start()
     }
 
+    func handleMainSSEConnectionState(_ state: SSEConnectionState) {
+        let wasConnected = connectionState == .connected
+        let isReconnect = state == .connected && mainSSEConnectedOnce && !wasConnected
+        connectionState = state
+        if state == .connected {
+            mainSSEConnectedOnce = true
+            if isReconnect, activeChatAgentId != nil {
+                activeTranscriptRefreshTail?()
+            }
+            markConnectionHealthy()
+            Task { await self.processOutboxQueue(ignoreBackoff: true) }
+            if isSnapshotStale {
+                Task { await self.refreshAll() }
+            }
+        } else {
+            evaluateOfflineGrace(
+                state: state,
+                isStale: isSnapshotStale,
+                isForeground: isForegroundScene
+            )
+        }
+    }
+
     private func stopStreams() async {
         flushLastEventIdsNow()
         await mainSSE?.stop()
         await notifSSE?.stop()
         mainSSE = nil
         notifSSE = nil
+        mainSSEConnectedOnce = false
         connectionState = .disconnected
     }
 

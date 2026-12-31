@@ -33,7 +33,10 @@ afterEach(async () => {
 });
 
 function startMockOpenAi(
-  handler: (callIndex: number) => {
+  handler: (
+    callIndex: number,
+    body?: { messages?: Array<{ role: string; content: unknown }>; tools?: Array<{ function?: { name?: string } }> },
+  ) => {
     text?: string;
     toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
   },
@@ -48,7 +51,13 @@ function startMockOpenAi(
       }
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk as Buffer);
-      const reply = handler(count++);
+      let parsedBody: { messages?: Array<{ role: string; content: unknown }>; tools?: Array<{ function?: { name?: string } }> } | undefined;
+      try {
+        parsedBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        parsedBody = undefined;
+      }
+      const reply = handler(count++, parsedBody);
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
       if (reply.toolCalls?.length) {
         for (let i = 0; i < reply.toolCalls.length; i++) {
@@ -358,5 +367,214 @@ describe('Issue #669: Tool permission single source of truth', () => {
       (name) => name === 'AllowedName',
     );
     expect(server.db.getAgentRecord('main')!.name).toBe('AllowedName');
+  });
+
+  it('allows self-scoped routine management and CreateRoutine in active automation runs while denying cross-routine and uncontextualized mutations', async () => {
+    const activeRun = {
+      runId: 'run-self-1',
+      automationId: 'auto-self-1',
+      automationName: 'Watcher',
+      startedAtMs: Date.now(),
+      runTimeoutMs: 15_000,
+      unattendedPolicy: 'ask' as const,
+    };
+
+    // 1. Policy-level checks: no context denies all 4 routine tools; active run self-scopes Set/Update/Delete and allows CreateRoutine.
+    expect(isToolDeniedByRolePolicy('SetRoutineEnabled', 'automation')).toBe(true);
+    expect(isToolDeniedByRolePolicy('UpdateRoutine', 'automation')).toBe(true);
+    expect(isToolDeniedByRolePolicy('DeleteRoutine', 'automation')).toBe(true);
+    expect(isToolDeniedByRolePolicy('CreateRoutine', 'automation')).toBe(true);
+    expect(resolveRoleToolPolicy('automation').selfScoped.size).toBe(0);
+
+    const emptyIdRun = { ...activeRun, automationId: '   ' };
+    expect(isToolDeniedByRolePolicy('SetRoutineEnabled', 'automation', emptyIdRun, { id: 'auto-self-1', enabled: false })).toBe(true);
+    expect(isToolDeniedByRolePolicy('CreateRoutine', 'automation', emptyIdRun, { name: 'X', cron: '0 9 * * *', prompt: 'hi' })).toBe(true);
+
+    const activePolicy = resolveRoleToolPolicy('automation', activeRun);
+    expect(activePolicy.selfScoped.has('SetRoutineEnabled')).toBe(true);
+    expect(activePolicy.selfScoped.has('UpdateRoutine')).toBe(true);
+    expect(activePolicy.selfScoped.has('DeleteRoutine')).toBe(true);
+    expect(activePolicy.deny.has('CreateRoutine')).toBe(false);
+
+    for (const toolName of ['SetRoutineEnabled', 'UpdateRoutine', 'DeleteRoutine'] as const) {
+      expect(isToolDeniedByRolePolicy(toolName, 'automation', activeRun, { id: 'auto-self-1' })).toBe(false);
+      expect(isToolDeniedByRolePolicy(toolName, 'automation', activeRun, { id: ' auto-self-1 ' })).toBe(false);
+      expect(isToolDeniedByRolePolicy(toolName, 'automation', activeRun, { id: 'auto-other-2' })).toBe(true);
+      expect(isToolDeniedByRolePolicy(toolName, 'automation', activeRun, {})).toBe(true);
+      expect(isToolDeniedByRolePolicy(toolName, 'automation', activeRun)).toBe(true);
+    }
+    expect(isToolDeniedByRolePolicy('CreateRoutine', 'automation', activeRun, { name: 'Next', cron: '0 9 * * *', prompt: 'go' })).toBe(false);
+    expect(isToolDeniedByRolePolicy('ManagePlugin', 'automation', activeRun, { id: 'auto-self-1' })).toBe(true);
+    expect(
+      isToolDeniedByRolePolicy(
+        'SetRoutineEnabled',
+        'automation',
+        { ...activeRun, extraAllowedTools: ['SetRoutineEnabled'] },
+        { id: 'auto-other-2', enabled: false },
+      ),
+    ).toBe(false);
+
+    // 2. Runtime integration: custom isolated automation prompt still exposes routine tools, executes self-disable + CreateRoutine + self-update,
+    //    and blocks cross-routine mutations + uncontextualized automation turns with automation.tool_denied audit.
+    let selfId = '';
+    let otherId = '';
+    let capturedIsolatedToolNames: string[] = [];
+    let capturedMessagesText = '';
+    const mockUrl = await startMockOpenAi((i, body) => {
+      if (i === 0) {
+        capturedIsolatedToolNames = (body?.tools ?? [])
+          .map((t) => t.function?.name)
+          .filter((n): n is string => typeof n === 'string');
+        capturedMessagesText = JSON.stringify(body?.messages ?? []);
+        return {
+          toolCalls: [
+            { id: 'tc-self-disable', name: 'SetRoutineEnabled', arguments: { id: selfId, enabled: false } },
+            { id: 'tc-self-update', name: 'UpdateRoutine', arguments: { id: selfId, name: 'Watcher Completed' } },
+            {
+              id: 'tc-create-followup',
+              name: 'CreateRoutine',
+              arguments: { name: 'Follow-up Watcher', triggerType: 'cron', cron: '*/15 * * * *', prompt: 'Verify follow-up' },
+            },
+            { id: 'tc-cross-disable', name: 'SetRoutineEnabled', arguments: { id: otherId, enabled: false } },
+            { id: 'tc-cross-update', name: 'UpdateRoutine', arguments: { id: otherId, prompt: 'Hijacked' } },
+            { id: 'tc-cross-delete', name: 'DeleteRoutine', arguments: { id: otherId } },
+          ],
+        };
+      }
+      if (i === 1) return { text: 'Watcher finished' };
+      if (i === 2) {
+        return {
+          toolCalls: [
+            { id: 'tc-noctx-disable', name: 'SetRoutineEnabled', arguments: { id: otherId, enabled: false } },
+            {
+              id: 'tc-noctx-create',
+              name: 'CreateRoutine',
+              arguments: { name: 'Rogue Routine', triggerType: 'cron', cron: '*/5 * * * *', prompt: 'Should fail' },
+            },
+          ],
+        };
+      }
+      return { text: 'No context handled' };
+    });
+
+    const { server, admin, start } = bootServer(mockUrl);
+    await start();
+
+    // Force isolated automation catalog path (!shareParentPrefixForAutomation) to verify routine tools are still offered.
+    server.kernel['prompts'].settingsStore.save('automation', { content: 'Isolated automation contract for test.' });
+
+    const selfRoutine = server.scheduler.createAutomation('main', {
+      name: 'Watcher Routine',
+      triggerType: 'cron',
+      cron: '*/10 * * * *',
+      prompt: 'Check status and disable yourself when done',
+      enabled: true,
+    });
+    const otherRoutine = server.scheduler.createAutomation('main', {
+      name: 'Protected Routine',
+      triggerType: 'cron',
+      cron: '0 8 * * *',
+      prompt: 'Original protected prompt',
+      enabled: true,
+    });
+    selfId = selfRoutine.id;
+    otherId = otherRoutine.id;
+
+    await server.kernel.runHiddenTurn('main', admin.id, 'Run watcher check', {
+      role: 'automation',
+      automationRun: {
+        runId: 'run-watcher-1',
+        automationId: selfId,
+        automationName: selfRoutine.name,
+        startedAtMs: Date.now(),
+        runTimeoutMs: 15_000,
+        unattendedPolicy: 'ask',
+      },
+    });
+    await server.kernel.drainAgent('main');
+
+    // ToolSearch is active in deferred mode or routine tools are directly offered; verify none of the 4 are stripped from permitted set
+    // and non-routine denied tools remain hidden.
+    expect(capturedMessagesText).toContain(selfId);
+    expect(capturedIsolatedToolNames).not.toContain('ManagePlugin');
+    expect(capturedIsolatedToolNames).not.toContain('UpdateProfile');
+
+    // Self-scoped disable + update succeeded
+    const updatedSelf = server.scheduler.getAutomation('main', selfId);
+    expect(updatedSelf?.enabled).toBe(false);
+    expect(updatedSelf?.name).toBe('Watcher Completed');
+
+    // Follow-up routine created
+    const allRoutines = server.scheduler.listForAgent('main');
+    const createdFollowup = allRoutines.find((r) => r.name === 'Follow-up Watcher');
+    expect(createdFollowup).toBeTruthy();
+    expect(createdFollowup?.cron).toBe('*/15 * * * *');
+
+    // Cross-automation mutations were blocked and left otherRoutine intact
+    const intactOther = server.scheduler.getAutomation('main', otherId);
+    expect(intactOther?.enabled).toBe(true);
+    expect(intactOther?.prompt).toBe('Original protected prompt');
+
+    const deniedLogs = server.db.db
+      .prepare("SELECT detail_json FROM security_audit_logs WHERE event_type = 'automation.tool_denied' ORDER BY created_at_ms ASC")
+      .all() as Array<{ detail_json: string }>;
+    const deniedToolNames = deniedLogs.map((r) => (JSON.parse(r.detail_json) as { toolName?: string }).toolName);
+    expect(deniedToolNames).toEqual(expect.arrayContaining(['SetRoutineEnabled', 'UpdateRoutine', 'DeleteRoutine']));
+
+    // 3. Automation turn without automationRun context denies both SetRoutineEnabled and CreateRoutine
+    const countBeforeNoCtx = server.scheduler.listForAgent('main').length;
+    await server.kernel.runHiddenTurn('main', admin.id, 'Run without automation context', {
+      role: 'automation',
+    });
+    await server.kernel.drainAgent('main');
+    expect(server.scheduler.listForAgent('main').length).toBe(countBeforeNoCtx);
+    expect(server.scheduler.getAutomation('main', otherId)?.enabled).toBe(true);
+
+    const deniedLogsAfterNoCtx = server.db.db
+      .prepare("SELECT detail_json FROM security_audit_logs WHERE event_type = 'automation.tool_denied' ORDER BY created_at_ms DESC LIMIT 2")
+      .all() as Array<{ detail_json: string }>;
+    const noCtxToolNames = deniedLogsAfterNoCtx.map((r) => (JSON.parse(r.detail_json) as { toolName?: string }).toolName);
+    expect(noCtxToolNames).toEqual(expect.arrayContaining(['SetRoutineEnabled', 'CreateRoutine']));
+
+    // 4. Direct tool executor defense-in-depth also enforces self-scope when automationRun is supplied
+    const directCross = await server.kernel.tools.execute(
+      'main',
+      admin.id,
+      'SetRoutineEnabled',
+      { id: otherId, enabled: false },
+      {
+        automationRun: {
+          runId: 'run-direct-1',
+          automationId: selfId,
+          automationName: 'Watcher',
+          startedAtMs: Date.now(),
+          runTimeoutMs: 15_000,
+          unattendedPolicy: 'ask',
+        },
+      },
+    );
+    expect(directCross.isError).toBe(true);
+    expect((directCross.output as { blockedByRolePolicy?: boolean }).blockedByRolePolicy).toBe(true);
+    expect(server.scheduler.getAutomation('main', otherId)?.enabled).toBe(true);
+
+    // Self-scoped DeleteRoutine works too
+    const directSelfDelete = await server.kernel.tools.execute(
+      'main',
+      admin.id,
+      'DeleteRoutine',
+      { id: selfId },
+      {
+        automationRun: {
+          runId: 'run-direct-2',
+          automationId: selfId,
+          automationName: 'Watcher',
+          startedAtMs: Date.now(),
+          runTimeoutMs: 15_000,
+          unattendedPolicy: 'ask',
+        },
+      },
+    );
+    expect(directSelfDelete.isError).toBeFalsy();
+    expect(server.scheduler.getAutomation('main', selfId)).toBeNull();
   });
 });

@@ -6,6 +6,7 @@ import {
   type DesktopAppCommand,
   type DesktopBootSnapshot,
   type DesktopCallBarState,
+  type DesktopCuaEmergencyStopShortcutState,
   type DesktopDeepLink,
   type DesktopDownloadEvent,
   type DesktopMenuCommand,
@@ -13,6 +14,7 @@ import {
   type DesktopNotificationPreferences,
   type DesktopPlatform,
   type DesktopRuntimePreferences,
+  type DesktopSpotlightPrefs,
   type DesktopStagedAttachmentResult,
   type DesktopSwipeDirection,
   type DesktopTeachAnnotateState,
@@ -77,6 +79,8 @@ const swipeListeners = new Set<(dir: DesktopSwipeDirection) => void>();
 const appCommandListeners = new Set<(cmd: DesktopAppCommand) => void>();
 const powerResumeListeners = new Set<() => void>();
 const cuaStatusListeners = new Set<(s: CuaDriverSnapshot) => void>();
+const cuaEmergencyStopShortcutListeners = new Set<(s: DesktopCuaEmergencyStopShortcutState) => void>();
+const spotlightPrefsListeners = new Set<(p: DesktopSpotlightPrefs) => void>();
 const workbenchEventListeners = new Set<(e: unknown) => void>();
 const desktopMountListeners = new Set<(s: DesktopMountState) => void>();
 const desktopMountDismissMenuListeners = new Set<() => void>();
@@ -199,6 +203,14 @@ ipcRenderer.on(IPC.POWER_RESUME, () => {
 
 ipcRenderer.on(IPC.CUA_STATUS_CHANGED, (_event, status: CuaDriverSnapshot) => {
   for (const cb of cuaStatusListeners) cb(status);
+});
+
+ipcRenderer.on(IPC.CUA_EMERGENCY_STOP_SHORTCUT_CHANGED, (_event, state: DesktopCuaEmergencyStopShortcutState) => {
+  for (const cb of cuaEmergencyStopShortcutListeners) cb(state);
+});
+
+ipcRenderer.on(IPC.SPOTLIGHT_PREFS_CHANGED, (_event, prefs: DesktopSpotlightPrefs) => {
+  for (const cb of spotlightPrefsListeners) cb(prefs);
 });
 
 ipcRenderer.on(IPC.WORKBENCH_EVENT, (_event, payload: unknown) => {
@@ -531,6 +543,9 @@ const bridge: RokBotDesktopBridge = {
     emergencyStop: (reason) => ipcRenderer.invoke(IPC.CUA_EMERGENCY_STOP, reason),
     resetEmergencyStop: () => ipcRenderer.invoke(IPC.CUA_RESET_EMERGENCY_STOP),
     onStatusChanged: (cb) => addListener(cuaStatusListeners, cb),
+    getEmergencyStopShortcut: () => ipcRenderer.invoke(IPC.CUA_GET_EMERGENCY_STOP_SHORTCUT),
+    setEmergencyStopShortcut: (shortcut) => ipcRenderer.invoke(IPC.CUA_SET_EMERGENCY_STOP_SHORTCUT, shortcut),
+    onEmergencyStopShortcutChanged: (cb) => addListener(cuaEmergencyStopShortcutListeners, cb),
   },
 
   attachments: {
@@ -706,6 +721,7 @@ const bridge: RokBotDesktopBridge = {
     openWithBot: (agentId, opts) =>
       ipcRenderer.invoke(IPC.SPOTLIGHT_OPEN_WITH_BOT, { agentId, ...(opts ?? {}) }),
     onFocusAgent: (cb) => addListener(spotlightFocusAgentListeners, cb),
+    onPrefsChanged: (cb) => addListener(spotlightPrefsListeners, cb),
   },
 
   screenPick: {

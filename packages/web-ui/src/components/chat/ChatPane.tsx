@@ -179,6 +179,8 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
   }, []);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [confirmFreshOpen, setConfirmFreshOpen] = useState(false);
+  const [carrySummaryChecked, setCarrySummaryChecked] = useState(false);
+  const [confirmHardDeleteStep, setConfirmHardDeleteStep] = useState(false);
   const [forwardModalOpen, setForwardModalOpen] = useState(false);
   const [forwardingBusy, setForwardingBusy] = useState(false);
   const [retryingConnection, setRetryingConnection] = useState(false);
@@ -303,6 +305,8 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
       if (confirmFreshOpen) {
         e.stopPropagation();
         setConfirmFreshOpen(false);
+        setCarrySummaryChecked(false);
+        setConfirmHardDeleteStep(false);
         return;
       }
       if (menuOpen) {
@@ -1234,12 +1238,14 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
                   type="button"
                   onClick={() => {
                     setMenuOpen(false);
+                    setCarrySummaryChecked(false);
+                    setConfirmHardDeleteStep(false);
                     setConfirmFreshOpen(true);
                   }}
-                  className="w-full px-3.5 py-2 flex items-center gap-2.5 text-[var(--rok-danger)] hover:bg-[var(--rok-danger)]/10 text-left cursor-pointer"
+                  className="w-full px-3.5 py-2 flex items-center gap-2.5 text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)] text-left cursor-pointer"
                 >
                   <RotateCcw className="w-4 h-4" />
-                  <span>{bi('新对话', 'Start fresh', lang)}</span>
+                  <span>{bi('开新话题', 'New topic', lang)}</span>
                 </button>
               </div>
             )}
@@ -1498,7 +1504,14 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
           </div>
         </div>
       ) : (
-        <Composer agent={agent} />
+        <Composer
+          agent={agent}
+          onRequestFresh={() => {
+            setCarrySummaryChecked(false);
+            setConfirmHardDeleteStep(false);
+            setConfirmFreshOpen(true);
+          }}
+        />
       )}
 
       {/* Forward target picker modal */}
@@ -1623,40 +1636,98 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
         </div>
       )}
 
-      {/* Start fresh confirmation */}
+      {/* Start fresh topic / explicit hard delete confirmation */}
       {confirmFreshOpen && (
         <div
           className="rok-modal-backdrop fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
-          onClick={() => setConfirmFreshOpen(false)}
+          onClick={() => {
+            setConfirmFreshOpen(false);
+            setCarrySummaryChecked(false);
+            setConfirmHardDeleteStep(false);
+          }}
         >
           <div
             className="rok-modal-pop w-full max-w-sm bg-[var(--rok-bg-card)] border border-[var(--rok-border)] rounded-[20px] p-5 space-y-4 shadow-[var(--rok-shadow-floating)]"
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-[17px] font-semibold">
-              {bi('开始全新对话？', 'Start fresh conversation?', lang)}
+              {bi('开启新话题？', 'Start a new topic?', lang)}
             </h3>
             <p className="text-[14px] text-[var(--rok-text-secondary)]">
-              {bi('将清空当前上下文并开启新的对话线程。', 'This clears the current context and begins a new thread.', lang)}
+              {bi(
+                '当前对话历史会保留在时间线中（默认折叠，可随时展开或搜索），仅重置模型上下文并开启新话题。',
+                'Previous history stays in your timeline (collapsed and searchable); only the model context resets for the new topic.',
+                lang,
+              )}
             </p>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmFreshOpen(false)}
-                className="h-9 px-4 rounded-full bg-[var(--rok-bg-surface-2)] text-[14px] font-medium"
-              >
-                {bi('取消', 'Cancel', lang)}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmFreshOpen(false);
-                  void startFresh(agent.id);
-                }}
-                className="h-9 px-4 rounded-full bg-[var(--rok-danger)] text-white text-[14px] font-semibold cursor-pointer"
-              >
-                {bi('确认', 'Start fresh', lang)}
-              </button>
+            <label className="flex items-start gap-2.5 text-[13px] text-[var(--rok-text-primary)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                data-testid="fresh-carry-summary-checkbox"
+                checked={carrySummaryChecked}
+                onChange={(e) => setCarrySummaryChecked(e.target.checked)}
+                className="mt-0.5 rounded border-[var(--rok-border)]"
+              />
+              <span>
+                {bi(
+                  '携带当前话题摘要作为新话题上下文',
+                  'Carry current summary into the new topic',
+                  lang,
+                )}
+              </span>
+            </label>
+            <div className="flex items-center justify-between gap-2 pt-1">
+              {!confirmHardDeleteStep ? (
+                <button
+                  type="button"
+                  data-testid="fresh-hard-delete-btn"
+                  onClick={() => setConfirmHardDeleteStep(true)}
+                  className="text-[12.5px] text-[var(--rok-danger)] hover:underline cursor-pointer"
+                >
+                  {bi('彻底删除历史', 'Delete permanently', lang)}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="fresh-hard-delete-confirm-btn"
+                  onClick={() => {
+                    setConfirmFreshOpen(false);
+                    setCarrySummaryChecked(false);
+                    setConfirmHardDeleteStep(false);
+                    void startFresh(agent.id, { hardDelete: true });
+                  }}
+                  className="h-8 px-3 rounded-full bg-[var(--rok-danger)] text-white text-[12.5px] font-semibold cursor-pointer"
+                >
+                  {bi('确认彻底删除？', 'Confirm delete?', lang)}
+                </button>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmFreshOpen(false);
+                    setCarrySummaryChecked(false);
+                    setConfirmHardDeleteStep(false);
+                  }}
+                  className="h-9 px-4 rounded-full bg-[var(--rok-bg-surface-2)] text-[14px] font-medium cursor-pointer"
+                >
+                  {bi('取消', 'Cancel', lang)}
+                </button>
+                <button
+                  type="button"
+                  data-testid="fresh-confirm-new-topic-btn"
+                  onClick={() => {
+                    const carry = carrySummaryChecked;
+                    setConfirmFreshOpen(false);
+                    setCarrySummaryChecked(false);
+                    setConfirmHardDeleteStep(false);
+                    void startFresh(agent.id, { carrySummary: carry });
+                  }}
+                  className="h-9 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[14px] font-semibold cursor-pointer"
+                >
+                  {bi('开启新话题', 'New topic', lang)}
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -7,7 +7,7 @@ import {
   readStoredListArrangement,
   useRosterStore,
 } from '@/stores/roster-store';
-import { StreamFlushPacer, useChatStore } from '@/stores/chat-store';
+import { StreamFlushPacer, shouldReconcileOptimisticMessage, useChatStore } from '@/stores/chat-store';
 import { useOutboxStore } from '@/stores/outbox-store';
 import { readNotificationWatermark, useSessionStore } from '@/stores/session-store';
 import { api, TransportError } from '@/transport';
@@ -246,5 +246,216 @@ describe('stores (roster, chat, outbox)', () => {
       createdAt: new Date(500).toISOString(),
     });
     expect(useSessionStore.getState().unreadNotificationCount).toBe(0);
+  });
+
+  it('reconciles optimistic messages precisely by kind and clientNonce', async () => {
+    const textOpt = {
+      clientNonce: 'n1',
+      agentId: 'bot-1',
+      prompt: 'hello',
+      attachmentNames: ['a.png'],
+      timestampMs: 1000,
+      status: 'sending' as const,
+    };
+    const attachmentEntry = {
+      id: 'att-1', kind: 'user-attachment', file_path: '/tmp/a.png', file_name: 'a.png',
+      clientNonce: 'n1', timestampMs: 1001,
+    };
+    const messageEntry = {
+      id: 'u-1', kind: 'message', role: 'user', content: 'hello',
+      clientNonce: 'n1', timestampMs: 1002,
+    };
+    expect(shouldReconcileOptimisticMessage(textOpt, attachmentEntry as never)).toBe(false);
+    expect(shouldReconcileOptimisticMessage(textOpt, messageEntry as never)).toBe(true);
+    const pureAttachment = { ...textOpt, prompt: '' };
+    expect(shouldReconcileOptimisticMessage(pureAttachment, attachmentEntry as never)).toBe(true);
+    expect(shouldReconcileOptimisticMessage(textOpt, { ...messageEntry, clientNonce: 'n2' } as never)).toBe(false);
+
+    vi.useFakeTimers();
+    useChatStore.setState({ optimisticByAgent: { 'bot-1': [textOpt] } });
+    const chat = useChatStore.getState();
+    chat.queueStreamingEntry('bot-1', 'appended', attachmentEntry as never);
+    vi.advanceTimersByTime(60);
+    expect(useChatStore.getState().optimisticByAgent['bot-1']).toHaveLength(1);
+    chat.queueStreamingEntry('bot-1', 'appended', messageEntry as never);
+    vi.advanceTimersByTime(60);
+    expect(useChatStore.getState().optimisticByAgent['bot-1']).toHaveLength(0);
+    vi.useRealTimers();
+  });
+
+  it('applyTranscriptSnapshot keeps text optimistic bubble until a matching user message arrives', () => {
+    const optimistic = {
+      clientNonce: 'snap-1',
+      agentId: 'bot-1',
+      prompt: 'hello',
+      attachmentNames: [],
+      timestampMs: 1000,
+      status: 'sending' as const,
+    };
+    useChatStore.setState({
+      entriesByAgent: { 'bot-1': [] },
+      optimisticByAgent: { 'bot-1': [optimistic] },
+    });
+    const chat = useChatStore.getState();
+    chat.applyTranscriptSnapshot('bot-1', [{
+      id: 'att-1', kind: 'user-attachment', file_path: '/tmp/a', file_name: 'a',
+      clientNonce: 'snap-1', timestampMs: 1001,
+    }]);
+    expect(useChatStore.getState().optimisticByAgent['bot-1']).toHaveLength(1);
+
+    chat.applyTranscriptSnapshot('bot-1', [
+      {
+        id: 'att-1', kind: 'user-attachment', file_path: '/tmp/a', file_name: 'a',
+        clientNonce: 'snap-1', timestampMs: 1001,
+      },
+      {
+        id: 'u-1', kind: 'message', role: 'user', content: 'hello',
+        clientNonce: 'snap-1', timestampMs: 1002,
+      },
+    ]);
+    expect(useChatStore.getState().optimisticByAgent['bot-1']).toHaveLength(0);
+  });
+
+  it('applySendPromptEntries normalizes lenient entries, upgrades optimistic bubbles, and refreshes on empty entries', async () => {
+    const optimistic = {
+      clientNonce: 'admit-1',
+      agentId: 'bot-1',
+      prompt: 'hello',
+      attachmentNames: [],
+      timestampMs: 1000,
+      status: 'sending' as const,
+    };
+    useChatStore.setState({
+      entriesByAgent: { 'bot-1': [] },
+      optimisticByAgent: { 'bot-1': [optimistic] },
+    });
+    useChatStore.getState().applySendPromptEntries('bot-1', [
+      null,
+      'bad',
+      { id: 'r-1', kind: 'reasoning', content: 'hidden', timestampMs: 999 },
+      { id: 'att-1', kind: 'user-attachment', file_path: '/tmp/a', file_name: 'a', clientNonce: 'admit-1', timestampMs: 1001 },
+      { id: 'u-1', kind: 'message', role: 'user', content: 'hello', clientNonce: 'admit-1', timestampMs: 1002, seq: 2 },
+    ]);
+    const state = useChatStore.getState();
+    expect(state.entriesByAgent['bot-1']!.map((e) => e.id)).toEqual(['att-1', 'u-1']);
+    expect(state.optimisticByAgent['bot-1']).toHaveLength(0);
+
+    const transcriptSpy = vi.spyOn(api, 'getAgentTranscriptWindow').mockResolvedValue({ entries: [], nextBeforeSeq: null });
+    useRosterStore.setState({ selectedAgentId: 'bot-refresh', agents: [makeAgent('bot-refresh')] });
+    try {
+      useChatStore.getState().applySendPromptEntries('bot-refresh', []);
+      await Promise.resolve();
+      expect(transcriptSpy).toHaveBeenCalledWith({ id: 'bot-refresh', limit: 80 });
+    } finally {
+      useRosterStore.setState({ selectedAgentId: null, agents: [] });
+      transcriptSpy.mockRestore();
+    }
+  });
+
+  it('outbox status probe, sendPrompt, and timeout status probe consume admitted entries', async () => {
+    const makeOptimistic = (nonce: string) => ({
+      clientNonce: nonce,
+      agentId: 'bot-1',
+      prompt: 'hi',
+      attachmentNames: [],
+      timestampMs: 1000,
+      status: 'sending' as const,
+    });
+    const admitted = (id: string, nonce: string) => ({
+      id, kind: 'message', role: 'user', content: 'hi', clientNonce: nonce, timestampMs: 1001, seq: 1,
+    });
+
+    // Retry status probe
+    useChatStore.setState({ optimisticByAgent: { 'bot-1': [makeOptimistic('probe-1')] }, entriesByAgent: {} });
+    const statusSpy = vi.spyOn(api, 'promptAcceptanceStatus').mockResolvedValue({
+      accepted: true, entries: [admitted('m-probe', 'probe-1')],
+    });
+    const sendSpy = vi.spyOn(api, 'sendPrompt').mockResolvedValue({ accepted: true });
+    const item = useOutboxStore.getState().enqueue({
+      agentId: 'bot-1', clientNonce: 'probe-1', prompt: 'hi', attachmentPaths: [], attachmentNames: [],
+    });
+    await expect(useOutboxStore.getState().retryItem(item.id, true)).resolves.toBe(true);
+    expect(useChatStore.getState().entriesByAgent['bot-1']!.map((e) => e.id)).toEqual(['m-probe']);
+    expect(useChatStore.getState().optimisticByAgent['bot-1']).toHaveLength(0);
+
+    // Fresh sendPrompt response
+    useChatStore.setState({ optimisticByAgent: { 'bot-1': [makeOptimistic('send-1')] }, entriesByAgent: {} });
+    statusSpy.mockRestore();
+    sendSpy.mockResolvedValue({ accepted: true, entries: [admitted('m-send', 'send-1')] });
+    await useOutboxStore.getState().submit({
+      agentId: 'bot-1', clientNonce: 'send-1', prompt: 'hi', attachmentPaths: [], attachmentNames: [],
+    });
+    expect(useChatStore.getState().entriesByAgent['bot-1']!.map((e) => e.id)).toEqual(['m-send']);
+    expect(useChatStore.getState().optimisticByAgent['bot-1']).toHaveLength(0);
+
+    // Timeout / lost response then status probe
+    useChatStore.setState({ optimisticByAgent: { 'bot-1': [makeOptimistic('timeout-1')] }, entriesByAgent: {} });
+    sendSpy.mockRejectedValue(new TransportError('timeout', 0));
+    const statusSpy2 = vi.spyOn(api, 'promptAcceptanceStatus').mockResolvedValue({
+      accepted: true, entries: [admitted('m-timeout', 'timeout-1')],
+    });
+    await useOutboxStore.getState().submit({
+      agentId: 'bot-1', clientNonce: 'timeout-1', prompt: 'hi', attachmentPaths: [], attachmentNames: [],
+    });
+    expect(useChatStore.getState().entriesByAgent['bot-1']!.map((e) => e.id)).toEqual(['m-timeout']);
+    expect(useChatStore.getState().optimisticByAgent['bot-1']).toHaveLength(0);
+    statusSpy2.mockRestore();
+    sendSpy.mockRestore();
+  });
+
+  it('deleteSelected success and failure preserve messages that arrive during the request', async () => {
+    const e1 = { id: 'e1', kind: 'message', role: 'user', content: 'one', timestampMs: 1000, seq: 1 };
+    const e2 = { id: 'e2', kind: 'message', role: 'assistant', content: 'two', timestampMs: 2000, seq: 2 };
+    const e3 = { id: 'e3', kind: 'message', role: 'assistant', content: 'arrived', timestampMs: 3000, seq: 3 };
+
+    let resolveDelete!: (value: { ok: boolean; agentId: string; deletedIds: string[]; remainingCount: number }) => void;
+    const deleteSpy = vi.spyOn(api, 'deleteMessages').mockImplementation(
+      () => new Promise((resolve) => { resolveDelete = resolve; }),
+    );
+    useChatStore.setState({
+      entriesByAgent: { 'bot-1': [e1, e2] as never },
+      selectedEntryIds: ['e1'],
+    });
+    const pendingSuccess = useChatStore.getState().deleteSelected('bot-1');
+    useChatStore.setState((s) => ({
+      entriesByAgent: { ...s.entriesByAgent, 'bot-1': [...s.entriesByAgent['bot-1']!, e3 as never] },
+    }));
+    resolveDelete({ ok: true, agentId: 'bot-1', deletedIds: ['e1'], remainingCount: 2 });
+    await pendingSuccess;
+    expect(useChatStore.getState().entriesByAgent['bot-1']!.map((e) => e.id)).toEqual(['e2', 'e3']);
+
+    let rejectDelete!: (err: unknown) => void;
+    deleteSpy.mockImplementation(() => new Promise((_resolve, reject) => { rejectDelete = reject; }));
+    useChatStore.setState({
+      entriesByAgent: { 'bot-1': [e1, e2] as never },
+      selectedEntryIds: ['e1'],
+    });
+    const pendingFail = useChatStore.getState().deleteSelected('bot-1');
+    useChatStore.setState((s) => ({
+      entriesByAgent: { ...s.entriesByAgent, 'bot-1': [...s.entriesByAgent['bot-1']!, e3 as never] },
+    }));
+    rejectDelete(new Error('delete failed'));
+    await pendingFail;
+    expect(useChatStore.getState().entriesByAgent['bot-1']!.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
+    deleteSpy.mockRestore();
+  });
+
+  it('deleteSingleEntry failure restores only the missing entry around newer messages', async () => {
+    const e1 = { id: 'e1', kind: 'message', role: 'user', content: 'one', timestampMs: 1000, seq: 1 };
+    const e2 = { id: 'e2', kind: 'message', role: 'assistant', content: 'two', timestampMs: 2000, seq: 2 };
+    const e3 = { id: 'e3', kind: 'message', role: 'assistant', content: 'arrived', timestampMs: 3000, seq: 3 };
+    let rejectDelete!: (err: unknown) => void;
+    const deleteSpy = vi.spyOn(api, 'deleteMessages').mockImplementation(
+      () => new Promise((_resolve, reject) => { rejectDelete = reject; }),
+    );
+    useChatStore.setState({ entriesByAgent: { 'bot-1': [e1, e2] as never } });
+    const pending = useChatStore.getState().deleteSingleEntry('bot-1', 'e1');
+    useChatStore.setState((s) => ({
+      entriesByAgent: { ...s.entriesByAgent, 'bot-1': [...s.entriesByAgent['bot-1']!, e3 as never] },
+    }));
+    rejectDelete(new Error('delete failed'));
+    await pending;
+    expect(useChatStore.getState().entriesByAgent['bot-1']!.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
+    deleteSpy.mockRestore();
   });
 });

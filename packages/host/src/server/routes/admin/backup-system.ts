@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ConnectorsManager } from '../../../connectors/manager.js';
 import { isValidCron } from '../../../kernel/scheduler.js';
+import { readInboundWebhookHeaders, resolveInboundWebhookHeaders, type InboundWebhookHeaders } from '../../../kernel/scheduler/webhook-headers.js';
 import { buildUsageReport } from '../../../storage/usage.js';
 import { badRequest, readJson, sendJson } from '../../../util/http.js';
 import { newToken, uuid } from '../../../util/ids.js';
@@ -63,7 +64,8 @@ export async function handleAdminBackupRoutes(ctx: AdminRouteContext): Promise<b
     const automations = deps.scheduler.listAll() as Record<string, unknown>[];
     const autoApproveRules = deps.connectors.listAutoApproveRules();
     const webhookRows = deps.db.db
-      .prepare('SELECT id, agent_id, automation_id, name, target_url, secret, enabled, created_at_ms FROM webhooks ORDER BY created_at_ms DESC')
+      .prepare(`SELECT id, agent_id, automation_id, name, target_url, secret, enabled, created_at_ms,
+        inbound_token_header, inbound_signature_header FROM webhooks ORDER BY created_at_ms DESC`)
       .all() as Record<string, unknown>[];
     const webhooks = webhookRows.map((w) => ({
       id: String(w.id),
@@ -72,6 +74,7 @@ export async function handleAdminBackupRoutes(ctx: AdminRouteContext): Promise<b
       name: String(w.name),
       targetUrl: String(w.target_url ?? ''),
       enabled: Boolean(w.enabled),
+      ...readInboundWebhookHeaders(w),
       createdAtMs: Number(w.created_at_ms),
       ...(includeCreds && typeof w.secret === 'string' ? { secret: w.secret } : {}),
     }));
@@ -250,6 +253,18 @@ export async function handleAdminBackupRoutes(ctx: AdminRouteContext): Promise<b
         sections[k] = rawSections[k];
       }
     }
+    const webhookRows = Array.isArray(sections.webhooks) ? sections.webhooks as Record<string, unknown>[] : [];
+    const existingWebhookHeaders = deps.db.db.prepare('SELECT inbound_token_header, inbound_signature_header FROM webhooks WHERE id = ?');
+    const importedWebhookHeaders = new Map<string, InboundWebhookHeaders>();
+    const webhooks = webhookRows.flatMap((row) => {
+      if (!row || typeof row.name !== 'string') return [];
+      const id = typeof row.id === 'string' && row.id.trim() ? row.id.trim() : uuid();
+      const current = importedWebhookHeaders.get(id)
+        ?? readInboundWebhookHeaders(existingWebhookHeaders.get(id) as Record<string, unknown> | undefined);
+      const authHeaders = resolveInboundWebhookHeaders(row, current);
+      importedWebhookHeaders.set(id, authHeaders);
+      return [{ row, id, authHeaders }];
+    });
     const restored = {
       settings: 0,
       modelRouting: 0,
@@ -416,28 +431,28 @@ export async function handleAdminBackupRoutes(ctx: AdminRouteContext): Promise<b
         restored.autoApproveRules++;
       }
     }
-    if (Array.isArray(sections.webhooks)) {
-      for (const w of sections.webhooks as Record<string, unknown>[]) {
-        if (!w || typeof w.name !== 'string') continue;
-        const wid = typeof w.id === 'string' && w.id.trim() ? w.id.trim() : uuid();
-        const agentId = typeof w.agentId === 'string' ? w.agentId : typeof w.agent_id === 'string' ? w.agent_id : null;
-        const safeAgentId = agentId && deps.db.getAgentRecord(agentId) ? agentId : null;
-        const targetUrl = typeof w.targetUrl === 'string' ? w.targetUrl : typeof w.target_url === 'string' ? w.target_url : '';
-        const secret = typeof w.secret === 'string' && w.secret ? w.secret : newToken();
-        const enabled = w.enabled !== false ? 1 : 0;
-        deps.db.db
-          .prepare(
-            `INSERT INTO webhooks (id, agent_id, name, target_url, secret, enabled, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-               agent_id = excluded.agent_id,
-               name = excluded.name,
-               target_url = excluded.target_url,
-               enabled = excluded.enabled`,
-          )
-          .run(wid, safeAgentId, w.name, targetUrl, secret, enabled, now);
-        restored.webhooks++;
-      }
+    for (const { row, id, authHeaders } of webhooks) {
+      const agentId = typeof row.agentId === 'string' ? row.agentId : typeof row.agent_id === 'string' ? row.agent_id : null;
+      const safeAgentId = agentId && deps.db.getAgentRecord(agentId) ? agentId : null;
+      const targetUrl = typeof row.targetUrl === 'string' ? row.targetUrl : typeof row.target_url === 'string' ? row.target_url : '';
+      const secret = typeof row.secret === 'string' && row.secret ? row.secret : newToken();
+      const enabled = row.enabled !== false ? 1 : 0;
+      deps.db.db
+        .prepare(
+          `INSERT INTO webhooks (id, agent_id, name, target_url, secret, enabled, inbound_token_header,
+             inbound_signature_header, created_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             agent_id = excluded.agent_id,
+             name = excluded.name,
+             target_url = excluded.target_url,
+             inbound_token_header = excluded.inbound_token_header,
+             inbound_signature_header = excluded.inbound_signature_header,
+             enabled = excluded.enabled`,
+        )
+        .run(id, safeAgentId, row.name, targetUrl, secret, enabled,
+          authHeaders.inboundTokenHeader, authHeaders.inboundSignatureHeader, now);
+      restored.webhooks++;
     }
     if (sections.botToolPermissions && typeof sections.botToolPermissions === 'object' && !Array.isArray(sections.botToolPermissions)) {
       for (const [agId, permVal] of Object.entries(sections.botToolPermissions as Record<string, unknown>)) {

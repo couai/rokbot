@@ -423,6 +423,8 @@ export const AutomationWebhookCredentialSchema = z.object({
   secret: z.string().optional(),
   key: z.string().optional(),
   header: z.string().optional(),
+  inboundTokenHeader: z.string().nullable().optional(),
+  inboundSignatureHeader: z.string().nullable().optional(),
   hasSecret: z.boolean().optional(),
 }).passthrough();
 export type AutomationWebhookCredential = z.infer<typeof AutomationWebhookCredentialSchema>;

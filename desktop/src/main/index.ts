@@ -54,6 +54,11 @@ import {
   ScreenPickController,
 } from './screen-pick.js';
 import { probeWaylandGlobalShortcutsPortal } from './wayland-shortcuts.js';
+import {
+  DEFAULT_CUA_EMERGENCY_STOP_SHORTCUT,
+  GlobalShortcutCoordinator,
+  resolveStoredShortcut,
+} from './shortcut-manager.js';
 import { CuaIndicatorVisibilityController } from './cua-indicator-visibility.js';
 import {
   CUA_PLUGIN_ID,
@@ -390,7 +395,35 @@ async function main(): Promise<void> {
     verticalAlign: 'top' | 'bottom';
   } | null = null;
   let sharedBrowserLoginWindow: BrowserWindow | null = null;
-  let currentSpotlightShortcut = runtimeSettingsStore.getSpotlightShortcut() || defaultSpotlightShortcut(process.platform);
+  let currentLanguage: DesktopLang =
+    runtimeSettingsStore.getLanguage() ??
+    detectSystemLanguage({
+      preferredLanguages:
+        typeof app.getPreferredSystemLanguages === 'function' ? app.getPreferredSystemLanguages() : [],
+      appLocale: app.getLocale(),
+    });
+  const initialSpotlightShortcut = resolveStoredShortcut(
+    runtimeSettingsStore.getSpotlightShortcut(),
+    defaultSpotlightShortcut(process.platform),
+  );
+  const initialCuaEmergencyStopShortcut = resolveStoredShortcut(
+    runtimeSettingsStore.getCuaEmergencyStopShortcut(),
+    DEFAULT_CUA_EMERGENCY_STOP_SHORTCUT,
+  );
+  let currentSpotlightShortcut = initialSpotlightShortcut;
+  let currentCuaEmergencyStopShortcut = initialCuaEmergencyStopShortcut;
+  const shortcutCoordinator = new GlobalShortcutCoordinator({
+    globalShortcut,
+    platform: process.platform,
+    getLanguage: () => currentLanguage,
+    onSpotlight: () => {
+      void toggleSpotlight().catch(() => undefined);
+    },
+    onCuaEmergencyStop: () => {
+      triggerCuaEmergencyStop();
+    },
+  });
+  let syncApplicationMenuRef: (() => void) | null = null;
   let currentFloatingApprovalState: import('../shared/desktop-bridge.js').FloatingApprovalState = {
     visible: false,
   };
@@ -430,13 +463,6 @@ async function main(): Promise<void> {
   let currentAccountIsAdmin = false;
   const resolveSystemLocales = (): string[] =>
     detectSystemLocales({
-      preferredLanguages:
-        typeof app.getPreferredSystemLanguages === 'function' ? app.getPreferredSystemLanguages() : [],
-      appLocale: app.getLocale(),
-    });
-  let currentLanguage: DesktopLang =
-    runtimeSettingsStore.getLanguage() ??
-    detectSystemLanguage({
       preferredLanguages:
         typeof app.getPreferredSystemLanguages === 'function' ? app.getPreferredSystemLanguages() : [],
       appLocale: app.getLocale(),
@@ -873,6 +899,7 @@ async function main(): Promise<void> {
       isAdmin: currentAccountIsAdmin,
       desktopMountVisible: currentDesktopMountState.visible,
       spotlightShortcut: currentSpotlightShortcut,
+      cuaEmergencyStopShortcut: currentCuaEmergencyStopShortcut,
     };
     const nextSig = buildTrayStateSignature(trayPatch);
     if (nextSig === lastTraySignature) return;
@@ -3217,45 +3244,9 @@ async function main(): Promise<void> {
   };
 
   const registerSpotlightShortcut = (accel: string): { ok: boolean; error?: string } => {
-    const clean = accel.trim() || defaultSpotlightShortcut(process.platform);
-    const prev = currentSpotlightShortcut;
-    if (prev && prev !== clean) {
-      try {
-        globalShortcut.unregister(prev);
-      } catch {
-        // ignore
-      }
-    }
-    try {
-      const ok = globalShortcut.register(clean, () => {
-        void toggleSpotlight().catch(() => undefined);
-      });
-      if (!ok) {
-        if (prev && prev !== clean) {
-          try {
-            globalShortcut.register(prev, () => {
-              void toggleSpotlight().catch(() => undefined);
-            });
-          } catch {
-            // ignore rollback failure
-          }
-        }
-        return { ok: false, error: `Shortcut unavailable or already registered: ${clean}` };
-      }
-      currentSpotlightShortcut = clean;
-      return { ok: true };
-    } catch (err) {
-      if (prev && prev !== clean) {
-        try {
-          globalShortcut.register(prev, () => {
-            void toggleSpotlight().catch(() => undefined);
-          });
-        } catch {
-          // ignore
-        }
-      }
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
+    const res = shortcutCoordinator.setSpotlightShortcut(accel);
+    currentSpotlightShortcut = res.shortcut;
+    return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
   };
 
   const hideSpotlight = (): boolean => {
@@ -3353,6 +3344,8 @@ async function main(): Promise<void> {
         notifications: notificationDecider.getPreferences(),
         update: updater.getPreferencesSync(),
         openAtLogin: getOpenAtLogin(),
+        spotlightShortcut: currentSpotlightShortcut,
+        cuaEmergencyStopShortcut: currentCuaEmergencyStopShortcut,
       },
       activeAccountId: credentialStore.getActiveAccountIdSync(),
       systemLocales: resolveSystemLocales(),
@@ -3446,20 +3439,7 @@ async function main(): Promise<void> {
       toastManager.setLanguage(currentLanguage);
       currentAttentionBots = deriveTrayAttentionBots(trackedTrayAgents.values(), 3, currentLanguage);
       syncTrayStatus();
-      installApplicationMenu(
-        emitMenuCommand,
-        quitApp,
-        triggerCuaEmergencyStop,
-        () => {
-          void openHostAdminConsole().catch(() => undefined);
-        },
-        () => {
-          void toggleSpotlight().catch(() => undefined);
-        },
-        triggerCheckForUpdates,
-        currentLanguage,
-        currentAccountIsAdmin,
-      );
+      syncApplicationMenuRef?.();
       return currentLanguage;
     },
   );
@@ -3507,20 +3487,7 @@ async function main(): Promise<void> {
         await tailcat.syncAccount(account).catch(() => undefined);
         currentAccountIsAdmin = account?.user?.role?.toLowerCase() === 'admin';
         resetAccountTrayState();
-        installApplicationMenu(
-          emitMenuCommand,
-          quitApp,
-          triggerCuaEmergencyStop,
-          () => {
-            void openHostAdminConsole().catch(() => undefined);
-          },
-          () => {
-            void toggleSpotlight().catch(() => undefined);
-          },
-          triggerCheckForUpdates,
-          currentLanguage,
-          currentAccountIsAdmin,
-        );
+        syncApplicationMenuRef?.();
         broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, account);
         cuaRelay.reconnect();
         void agyRemoteService.start().catch(() => undefined);
@@ -3544,20 +3511,7 @@ async function main(): Promise<void> {
       }
       currentAccountIsAdmin = account?.user?.role?.toLowerCase() === 'admin';
       resetAccountTrayState();
-      installApplicationMenu(
-        emitMenuCommand,
-        quitApp,
-        triggerCuaEmergencyStop,
-        () => {
-          void openHostAdminConsole().catch(() => undefined);
-        },
-        () => {
-          void toggleSpotlight().catch(() => undefined);
-        },
-        triggerCheckForUpdates,
-        currentLanguage,
-        currentAccountIsAdmin,
-      );
+      syncApplicationMenuRef?.();
       hostBridge.restartStreams();
       broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, account);
       cuaRelay.reconnect();
@@ -3590,20 +3544,7 @@ async function main(): Promise<void> {
       await tailcat.syncAccount(nextActive).catch(() => undefined);
       currentAccountIsAdmin = nextActive?.user?.role?.toLowerCase() === 'admin';
       resetAccountTrayState();
-      installApplicationMenu(
-        emitMenuCommand,
-        quitApp,
-        triggerCuaEmergencyStop,
-        () => {
-          void openHostAdminConsole().catch(() => undefined);
-        },
-        () => {
-          void toggleSpotlight().catch(() => undefined);
-        },
-        triggerCheckForUpdates,
-        currentLanguage,
-        currentAccountIsAdmin,
-      );
+      syncApplicationMenuRef?.();
       hostBridge.restartStreams();
       broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, nextActive);
       if (!nextActive) {
@@ -4715,7 +4656,11 @@ async function main(): Promise<void> {
     cuaIndicatorWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
   });
   secureIpc.handle(IPC.SPOTLIGHT_GET_PREFS, async () => {
-    const wayland = await probeWaylandGlobalShortcutsPortal(currentSpotlightShortcut);
+    const spotState = shortcutCoordinator.getSpotlightState();
+    currentSpotlightShortcut = spotState.shortcut;
+    const wayland = currentSpotlightShortcut
+      ? await probeWaylandGlobalShortcutsPortal(currentSpotlightShortcut)
+      : { status: 'not_wayland' as const };
     return {
       shortcut: currentSpotlightShortcut,
       cursorFollow: runtimeSettingsStore.getSpotlightCursorFollow(),
@@ -4723,6 +4668,8 @@ async function main(): Promise<void> {
       autoPickOnFloatingButton: runtimeSettingsStore.getSpotlightAutoPickOnFloatingButton(),
       holdPickKey: runtimeSettingsStore.getSpotlightHoldPickKey(),
       waylandPortalStatus: wayland.status,
+      registered: spotState.registered,
+      ...(spotState.error ? { error: spotState.error } : {}),
     };
   });
   secureIpc.handle(
@@ -4739,14 +4686,14 @@ async function main(): Promise<void> {
     ) => {
       let registered = true;
       let error: string | undefined;
-      if (typeof patch?.shortcut === 'string' && patch.shortcut.trim()) {
+      if (typeof patch?.shortcut === 'string') {
         const res = registerSpotlightShortcut(patch.shortcut);
         registered = res.ok;
         error = res.error;
       }
       if (registered) {
         await runtimeSettingsStore.setSpotlightPrefs({
-          ...(typeof patch?.shortcut === 'string' && patch.shortcut.trim()
+          ...(typeof patch?.shortcut === 'string'
             ? { shortcut: currentSpotlightShortcut }
             : {}),
           ...(typeof patch?.cursorFollow === 'boolean' ? { cursorFollow: patch.cursorFollow } : {}),
@@ -4761,9 +4708,12 @@ async function main(): Promise<void> {
             : {}),
         });
       }
-      const wayland = await probeWaylandGlobalShortcutsPortal(currentSpotlightShortcut);
+      const wayland = currentSpotlightShortcut
+        ? await probeWaylandGlobalShortcutsPortal(currentSpotlightShortcut)
+        : { status: 'not_wayland' as const };
       syncTrayStatus();
-      return {
+      syncApplicationMenuRef?.();
+      const payload = {
         shortcut: currentSpotlightShortcut,
         cursorFollow: runtimeSettingsStore.getSpotlightCursorFollow(),
         autoPickOnShortcut: runtimeSettingsStore.getSpotlightAutoPickOnShortcut(),
@@ -4773,6 +4723,8 @@ async function main(): Promise<void> {
         registered,
         ...(error ? { error } : {}),
       };
+      broadcastToAllRenderers(IPC.SPOTLIGHT_PREFS_CHANGED, payload);
+      return payload;
     },
   );
 
@@ -5032,6 +4984,32 @@ async function main(): Promise<void> {
     cuaDriver.emergencyStop(reason),
   );
   secureIpc.handle(IPC.CUA_RESET_EMERGENCY_STOP, () => cuaDriver.resetEmergencyStop());
+  secureIpc.handle(IPC.CUA_GET_EMERGENCY_STOP_SHORTCUT, () => {
+    const st = shortcutCoordinator.getCuaState();
+    currentCuaEmergencyStopShortcut = st.shortcut;
+    return st;
+  });
+  secureIpc.handleValidated(
+    IPC.CUA_SET_EMERGENCY_STOP_SHORTCUT,
+    IPC_ARG_SCHEMAS[IPC.CUA_SET_EMERGENCY_STOP_SHORTCUT],
+    async (_event, shortcut: string) => {
+      const res = shortcutCoordinator.setCuaShortcut(shortcut);
+      currentCuaEmergencyStopShortcut = res.shortcut;
+      if (res.ok) {
+        await runtimeSettingsStore.setCuaEmergencyStopShortcut(currentCuaEmergencyStopShortcut);
+        syncTrayStatus();
+        syncApplicationMenuRef?.();
+        const state = shortcutCoordinator.getCuaState();
+        broadcastToAllRenderers(IPC.CUA_EMERGENCY_STOP_SHORTCUT_CHANGED, state);
+        return state;
+      }
+      return {
+        shortcut: res.shortcut,
+        registered: res.registered,
+        ...(res.error ? { error: res.error } : {}),
+      };
+    },
+  );
 
   secureIpc.handle(IPC.CODEX_STATUS, () => probeCodexCli());
 
@@ -5655,6 +5633,27 @@ async function main(): Promise<void> {
     }
   };
 
+  syncApplicationMenuRef = () => {
+    installApplicationMenu(
+      emitMenuCommand,
+      quitApp,
+      triggerCuaEmergencyStop,
+      () => {
+        void openHostAdminConsole().catch(() => undefined);
+      },
+      () => {
+        void toggleSpotlight().catch(() => undefined);
+      },
+      triggerCheckForUpdates,
+      currentLanguage,
+      currentAccountIsAdmin,
+      {
+        spotlightShortcut: currentSpotlightShortcut,
+        cuaEmergencyStopShortcut: currentCuaEmergencyStopShortcut,
+      },
+    );
+  };
+
   if (!isHeadlessSmoke) {
     trayController = createTrayController({
       iconPath: resolveIconAsset(assetsDir, process.platform === 'darwin' ? 'trayTemplate.png' : 'rokbot-icon-64.png'),
@@ -5712,29 +5711,13 @@ async function main(): Promise<void> {
     void credentialStore.getActiveAccount().then((acc) => {
       currentAccountIsAdmin = acc?.user?.role?.toLowerCase() === 'admin';
       syncTrayStatus();
-      installApplicationMenu(
-        emitMenuCommand,
-        quitApp,
-        triggerCuaEmergencyStop,
-        () => {
-          void openHostAdminConsole().catch(() => undefined);
-        },
-        () => {
-          void toggleSpotlight().catch(() => undefined);
-        },
-        triggerCheckForUpdates,
-        currentLanguage,
-        currentAccountIsAdmin,
-      );
+      syncApplicationMenuRef?.();
     }).catch(() => undefined);
     syncTrayStatus();
 
-    try {
-      globalShortcut.register('CmdOrCtrl+Shift+.', triggerCuaEmergencyStop);
-    } catch {
-      // ignore if shortcut already bound by OS
-    }
-    registerSpotlightShortcut(currentSpotlightShortcut);
+    shortcutCoordinator.registerInitial(initialSpotlightShortcut, initialCuaEmergencyStopShortcut);
+    currentSpotlightShortcut = shortcutCoordinator.getSpotlightShortcut();
+    currentCuaEmergencyStopShortcut = shortcutCoordinator.getCuaShortcut();
     if (runtimeSettingsStore.getDesktopMount().enabled) {
       void showDesktopMount().catch(() => undefined);
     }
@@ -5743,20 +5726,7 @@ async function main(): Promise<void> {
     updater.startPeriodicChecks(UPDATE_CHECK_INTERVAL_MS);
   }
 
-  installApplicationMenu(
-    emitMenuCommand,
-    quitApp,
-    triggerCuaEmergencyStop,
-    () => {
-      void openHostAdminConsole().catch(() => undefined);
-    },
-    () => {
-      void toggleSpotlight().catch(() => undefined);
-    },
-    triggerCheckForUpdates,
-    currentLanguage,
-    currentAccountIsAdmin,
-  );
+  syncApplicationMenuRef?.();
 
   // Wake SSE/daemon connections immediately on system resume or screen unlock.
   const handlePowerWake = () => {

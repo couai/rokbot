@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { parseAcceptLanguageHeader } from '@rokbot/protocol';
 import { deliverOutboundWebhook } from '../../../kernel/kernel.js';
+import { readInboundWebhookHeaders, resolveInboundWebhookHeaders } from '../../../kernel/scheduler/webhook-headers.js';
 import { getPluginEngine } from '../../../plugins/engine.js';
 import { badRequest, forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
 import {
@@ -19,10 +20,16 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
     const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
     const rows = (
       deps.db.db
-        .prepare('SELECT id, agent_id, automation_id, name, direction, target_url, events_json, plugin_id, plugin_event, enabled, last_delivery_at_ms, last_status, created_at_ms FROM webhooks ORDER BY created_at_ms DESC')
+        .prepare(`SELECT id, agent_id, automation_id, name, direction, target_url, events_json, plugin_id, plugin_event,
+          enabled, last_delivery_at_ms, last_status, created_at_ms, inbound_token_header, inbound_signature_header
+          FROM webhooks ORDER BY created_at_ms DESC`)
         .all() as Record<string, unknown>[]
     ).filter((w) => w.agent_id == null || ownedAgentIds.has(String(w.agent_id)));
-    sendJson(res, 200, { ok: true, webhooks: rows });
+    const webhooks = rows.map(({ inbound_token_header, inbound_signature_header, ...row }) => ({
+      ...row,
+      ...readInboundWebhookHeaders({ inbound_token_header, inbound_signature_header }),
+    }));
+    sendJson(res, 200, { ok: true, webhooks });
     return true;
   }
 
@@ -57,10 +64,14 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
         }
       }
     }
+    const authHeaders = resolveInboundWebhookHeaders(body);
     deps.db.db
-      .prepare('INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, plugin_id, plugin_event, secret, enabled, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)')
-      .run(id, agentId, auth.user.id, name, direction, targetUrl, eventsJson, pluginId, pluginEvent, secret, Date.now());
-    sendJson(res, 201, { ok: true, id, secret, ...(pluginId ? { pluginId } : {}), ...(pluginEvent ? { pluginEvent } : {}) });
+      .prepare(`INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, plugin_id,
+        plugin_event, secret, enabled, inbound_token_header, inbound_signature_header, created_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`)
+      .run(id, agentId, auth.user.id, name, direction, targetUrl, eventsJson, pluginId, pluginEvent, secret,
+        authHeaders.inboundTokenHeader, authHeaders.inboundSignatureHeader, Date.now());
+    sendJson(res, 201, { ok: true, id, secret, ...authHeaders, ...(pluginId ? { pluginId } : {}), ...(pluginEvent ? { pluginEvent } : {}) });
     return true;
   }
 
@@ -147,15 +158,19 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
       const cur = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(webhookId) as Record<string, unknown> | undefined;
       if (!cur) throw notFound(`webhook not found: ${webhookId}`);
       if (cur.agent_id != null) deps.auth.assertAgentAccess(auth, String(cur.agent_id));
+      const authHeaders = resolveInboundWebhookHeaders(body, readInboundWebhookHeaders(cur));
       deps.db.db
-        .prepare('UPDATE webhooks SET name = ?, target_url = ?, enabled = ? WHERE id = ?')
+        .prepare(`UPDATE webhooks SET name = ?, target_url = ?, enabled = ?,
+           inbound_token_header = ?, inbound_signature_header = ? WHERE id = ?`)
         .run(
           typeof body.name === 'string' ? body.name : String(cur.name),
           typeof body.targetUrl === 'string' ? body.targetUrl : String(cur.target_url),
           body.enabled !== undefined ? (body.enabled ? 1 : 0) : Number(cur.enabled),
+          authHeaders.inboundTokenHeader,
+          authHeaders.inboundSignatureHeader,
           webhookId,
         );
-      sendJson(res, 200, { ok: true, id: webhookId });
+      sendJson(res, 200, { ok: true, id: webhookId, ...authHeaders });
       return true;
     }
     if (method === 'DELETE') {

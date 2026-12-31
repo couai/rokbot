@@ -1,5 +1,6 @@
-import type { EffortLevel, ModelPricingPerMillion, ModelProfile, ModelRoutingConfig, SyncedModelEntry } from '@rokbot/protocol';
+import type { ContextMode, EffortLevel, ModelPricingPerMillion, ModelProfile, ModelRoutingConfig, SyncedModelEntry } from '@rokbot/protocol';
 import { HttpError } from '../util/http.js';
+import { defaultAutoCompactionThreshold } from './compaction.js';
 import { resolveModelCapabilities } from './providers/model-policy.js';
 
 function isDefaultFourEffortSeed(efforts?: readonly string[]): boolean {
@@ -55,7 +56,7 @@ export function resolveEffectiveProfileEfforts(
 export function configuredContextLimits(profile: {
   contextWindowTokens?: number;
   summaryThresholdTokens?: number;
-  contextMode?: 'auto' | 'manual';
+  contextMode?: ContextMode;
 }): { contextWindowTokens?: number; summaryThresholdTokens?: number } {
   const { contextWindowTokens: window, summaryThresholdTokens: threshold } = profile;
   const hasWindow = window !== undefined && window > 0;
@@ -66,13 +67,33 @@ export function configuredContextLimits(profile: {
   };
 }
 
+/**
+ * Profiles saved before the tri-state context mode existed carry no `contextMode` and
+ * resolve as `inherit`. Write that value out so the stored config is self-describing.
+ * One legacy combination means something else: a stored threshold of 0 (where `inherit` would
+ * now derive one) switched automatic compaction off, so it becomes `manual` to keep that intent.
+ * The stored threshold is left untouched. Idempotent: a second pass changes nothing.
+ */
+export function normalizeLegacyProfileContextModes(config: ModelRoutingConfig): { config: ModelRoutingConfig; changed: number } {
+  let changed = 0;
+  const profiles = config.profiles.map((profile) => {
+    if (profile.contextMode !== undefined) return profile;
+    changed++;
+    // Same test the explicit-mode resolution uses, so the legacy 0-window/0-threshold pair
+    // (auto detection) still becomes `inherit` rather than manual.
+    const legacyDisabled = configuredContextLimits(profile).summaryThresholdTokens === 0;
+    return { ...profile, contextMode: legacyDisabled ? 'manual' as const : 'inherit' as const };
+  });
+  return changed === 0 ? { config, changed } : { config: { ...config, profiles }, changed };
+}
+
 export function patchModelProfile(
   config: ModelRoutingConfig,
   profileId: string,
   patch: {
     contextWindowTokens?: number | null;
     summaryThresholdTokens?: number | null;
-    contextMode?: 'auto' | 'manual';
+    contextMode?: ContextMode;
     pricing?: ModelPricingPerMillion | null;
     resetPricing?: boolean;
     name?: string;
@@ -105,15 +126,15 @@ export function patchModelProfile(
   // Keep summary threshold strictly below context window when both are positive
   if (next.contextWindowTokens && next.contextWindowTokens > 0) {
     if (next.summaryThresholdTokens && next.summaryThresholdTokens >= next.contextWindowTokens) {
-      next.summaryThresholdTokens = Math.max(1_024, Math.floor(next.contextWindowTokens * 0.75));
+      next.summaryThresholdTokens = Math.max(1_024, defaultAutoCompactionThreshold(next.contextWindowTokens));
     } else if (
       patch.contextWindowTokens !== undefined && patch.summaryThresholdTokens === undefined &&
       configuredContextLimits(existing).summaryThresholdTokens === undefined
     ) {
-      next.summaryThresholdTokens = Math.max(1_024, Math.floor(next.contextWindowTokens * 0.75));
+      next.summaryThresholdTokens = Math.max(1_024, defaultAutoCompactionThreshold(next.contextWindowTokens));
     }
   }
-  if (patch.contextMode === 'auto' || patch.contextMode === 'manual') {
+  if (patch.contextMode === 'inherit' || patch.contextMode === 'auto' || patch.contextMode === 'manual') {
     next.contextMode = patch.contextMode;
   }
   if (patch.resetPricing || patch.pricing === null) {

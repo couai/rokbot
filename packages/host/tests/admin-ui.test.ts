@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { ADMIN_HTML, PRE_PAINT_THEME_SCRIPT } from '../src/server/admin-ui.js';
 import { ADMIN_UI_CORE_JS } from '../src/server/admin-ui-core.js';
 import { ADMIN_UI_PAGES_PRIMARY_JS } from '../src/server/admin-ui-pages-primary.js';
+import { ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS } from '../src/server/admin-ui/capabilities/webhooks-memory.js';
 import { ADMIN_SVG_JS, BOT_AVATAR_STYLE_ORDER, renderLivingLogoSvg } from '../src/server/admin-ui-svg.js';
 import { createHostServer } from '../src/server/app.js';
 import { HostDatabase } from '../src/storage/db.js';
@@ -28,6 +29,26 @@ describe('Admin UI (/admin/) cleanroom console', () => {
     for (const [idx, code] of scripts.entries()) {
       expect(() => new vm.Script(code, { filename: `admin-inline-${idx}.js` })).not.toThrow();
     }
+  });
+
+  it('edits the displayed webhook auth field without changing the other auth type', () => {
+    const input = { value: '' };
+    const sandbox = vm.createContext({ document: { getElementById: () => input } });
+    vm.runInContext(ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS, sandbox);
+    const readPatch = (webhook: Record<string, string>, value: string) => {
+      sandbox.webhook = webhook;
+      input.value = value;
+      return vm.runInContext('readWebhookInboundAuthFields(webhook)', sandbox);
+    };
+
+    const signatureOnly = { inboundSignatureHeader: 'x-hub-signature-256' };
+    expect(readPatch(signatureOnly, ' X-Hub-Signature-256 ')).toEqual({});
+    expect(readPatch(signatureOnly, 'X-Provider-Signature')).toEqual({
+      inboundSignatureHeader: 'X-Provider-Signature',
+    });
+    expect(readPatch({ ...signatureOnly, inboundTokenHeader: 'x-codeup-token' }, 'X-Provider-Token')).toEqual({
+      inboundTokenHeader: 'X-Provider-Token',
+    });
   });
 
   it('places synchronous zero-flash theme script in <head> before <style> and applies dark/light pre-paint', () => {

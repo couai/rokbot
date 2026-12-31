@@ -6,6 +6,7 @@ import {
 } from '../engine/index.js';
 import type { ToolCall } from '../providers/types.js';
 import { buildActionSignature, type ApprovalCheck, type ToolExecutionResult } from '../tools.js';
+import { truncateUtf16Safe } from '../../util/text-safe.js';
 import type { WorkerSession } from './lifecycle.js';
 
 type WorkerAuthorization =
@@ -46,6 +47,16 @@ async function waitForApproval(
 ): Promise<SubagentApprovalDecision> {
   const { deps, params, speaker, conv } = session;
   const approvalTc = effectiveArgs === tc.arguments ? tc : { ...tc, arguments: effectiveArgs };
+  const collapsedPrompt = params.prompt.replace(/\s+/g, ' ').trim();
+  const taskPrompt = collapsedPrompt
+    ? collapsedPrompt.length > 120
+      ? `${truncateUtf16Safe(collapsedPrompt, 119).trimEnd()}…`
+      : collapsedPrompt
+    : undefined;
+  const workerName =
+    params.peerDelegation?.targetAgentName?.trim() ||
+    (speaker.id !== conv.id ? speaker.name?.trim() : undefined) ||
+    undefined;
   const { cardId, approvalTargetId } = deps.approvals.emitApprovalRequest({
     conv,
     speaker,
@@ -71,6 +82,8 @@ async function waitForApproval(
       subagentId: ctx.subagentId,
       subagentType: params.subagentType,
       background: params.background,
+      ...(taskPrompt ? { taskPrompt } : {}),
+      ...(workerName ? { workerName } : {}),
     },
     suppressVoiceNotice: params.origin === 'voice',
   });

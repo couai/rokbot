@@ -130,6 +130,12 @@ export type DeviceRegistration = z.infer<typeof DeviceRegistrationSchema>;
 export const NotificationFrequencySchema = z.enum(['every-reply', 'task-complete', 'action-needed']);
 export type NotificationFrequency = z.infer<typeof NotificationFrequencySchema>;
 
+export const WorkerOutcomeReasonSchema = z.enum(['done', 'need_decision', 'failed']);
+export type WorkerOutcomeReason = z.infer<typeof WorkerOutcomeReasonSchema>;
+
+export const SendToUserReasonSchema = z.enum(['done', 'need_decision', 'failed', 'progress']);
+export type SendToUserReason = z.infer<typeof SendToUserReasonSchema>;
+
 export const NOTIFICATION_SOUND_IDS = [
   'ping-1-open-blip',
   'ping-2-tick',

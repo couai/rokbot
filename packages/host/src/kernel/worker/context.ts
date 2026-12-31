@@ -10,6 +10,7 @@ import { systemPromptMessage } from '../prompt/sections.js';
 import type { ChatMessage, ToolSpec } from '../providers/types.js';
 import { AUTOMATION_TOOL_DENY } from '../tools/role-policy.js';
 import type { WorkerSession } from './lifecycle.js';
+import { buildNonForkSourceContext } from './source-context.js';
 
 // A fork inherits the parent's selection and byte ordering, never its authorization.
 // Rebind selected names to current schemas after a policy, connector or plugin update.
@@ -259,11 +260,28 @@ export async function prepareWorkerContext(
     const promptPrefix = peerDelegation
       ? `[Internal task delegated by teammate "${peerDelegation.callerAgentName}" — execute all needed tools directly and return ONLY the final result. Do not emit placeholder progress replies or call message_agent.]\n\n`
       : '';
+    const shouldAttachSource =
+      params.attachSourceUserContext !== false &&
+      !peerDelegation &&
+      params.origin !== 'voice' &&
+      params.subagentType !== 'automation';
+    const sourceBlock = shouldAttachSource
+      ? buildNonForkSourceContext({
+          db: deps.db,
+          conv,
+          userId: params.userId,
+          delegatedPrompt: params.prompt,
+          sourceUserEntryId: params.sourceUserEntryId,
+        })
+      : null;
+    const taskContent = sourceBlock
+      ? `${sourceBlock}\n\n[Delegated task]\n${params.prompt}`
+      : params.prompt;
     messages = [
       systemPromptMessage(assembled),
       {
         role: 'user',
-        content: `${promptPrefix}${params.prompt}${worktreeNotice}`,
+        content: `${promptPrefix}${taskContent}${worktreeNotice}`,
         ...(initialImgs ? { images: initialImgs } : {}),
       },
     ];

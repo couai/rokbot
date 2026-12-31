@@ -34,6 +34,7 @@ import {
   recordWebhookDelivery,
   updateWebhookConfig,
   webhookCredential,
+  type WebhookConfigPatch,
 } from './webhooks.js';
 
 export const DEFAULT_AUTOMATION_RUN_TIMEOUT_MS = 15 * 60_000;
@@ -510,7 +511,7 @@ export class AutomationScheduler {
     return r ? this.mapAutomation(r) : null;
   }
 
-  private readWebhookMeta(webhookId: string): { targetUrl: string; headers: Record<string, string> } {
+  private readWebhookMeta(webhookId: string) {
     return readWebhookMeta(this.db, webhookId);
   }
 
@@ -525,7 +526,7 @@ export class AutomationScheduler {
   updateWebhookConfig(
     agentId: string,
     automationId: string,
-    patch: { targetUrl?: string; headers?: Record<string, string>; rotateSecret?: boolean },
+    patch: WebhookConfigPatch,
   ): AutomationWebhookCredentialResult | null {
     const auto = findWebhookAutomation(this.db, agentId, automationId);
     if (!auto) return null;

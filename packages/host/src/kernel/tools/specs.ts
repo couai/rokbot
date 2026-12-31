@@ -33,6 +33,7 @@ export function registerBuiltinToolHints(): void {
     'RecallMemory',
     'UpdateMemory',
     'ManageMemory',
+    'search_transcripts',
     'ListTrackedTasks',
     'CreateTrackedTasks',
     'UpdateTrackedTasks',

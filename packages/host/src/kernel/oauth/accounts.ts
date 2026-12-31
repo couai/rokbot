@@ -3,6 +3,7 @@ import type { HostDatabase } from '../../storage/db.js';
 import { badRequest, notFound } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import { extractChatGptAccountIdFromToken, extractChatGptPlanFromToken, inferModelContextWindow } from '../model-catalog.js';
+import { defaultAutoCompactionThreshold } from '../compaction.js';
 import { resolveModelCapabilities, summaryThresholdFor } from '../providers/model-policy.js';
 import type { OAuthProviderTemplate } from './catalog.js';
 import { decodeJwtLabel, decryptBlobJson, encryptBlobJson } from './tokens.js';
@@ -459,8 +460,10 @@ export class OAuthAccounts {
                 ? ['default', ...inferredEfforts]
                 : ['default', 'low', 'medium', 'high']) as EffortLevel[],
               contextWindowTokens: ctx,
-              summaryThresholdTokens:
-                summaryThresholdFor(ctx, { apiFormat: input.apiFormat, model: trimmed }) || Math.round(ctx * 0.75),
+              summaryThresholdTokens: Math.min(
+                summaryThresholdFor(ctx, { apiFormat: input.apiFormat, model: trimmed }) || defaultAutoCompactionThreshold(ctx),
+                defaultAutoCompactionThreshold(ctx),
+              ),
             });
           }
         }

@@ -321,7 +321,7 @@ public final class TaskProgressModel {
                 JSONObject item = tArr.optJSONObject(i);
                 if (item == null) continue;
                 tasks.add(new TaskItem(
-                        s(item, "key", ""),
+                        s(item, "key", s(item, "id", "")),
                         s(item, "title", ""),
                         s(item, "status", "queued"),
                         s(item, "notes", ""),
@@ -504,12 +504,80 @@ public final class TaskProgressModel {
     }
 
     public static String statusLabel(String status, boolean zh) {
-        if ("queued".equals(status)) return zh ? "排队中" : "Queued";
-        if ("in_progress".equals(status)) return zh ? "进行中" : "In Progress";
-        if ("for_review".equals(status)) return zh ? "待确认" : "Needs Review";
-        if ("done".equals(status)) return zh ? "已完成" : "Done";
-        if ("canceled".equals(status)) return zh ? "已取消" : "Canceled";
+        if ("queued".equals(status) || "open".equals(status)) return zh ? "排队中" : "Queued";
+        if ("in_progress".equals(status) || "running".equals(status)) return zh ? "进行中" : "In Progress";
+        if ("for_review".equals(status) || "blocked".equals(status)) return zh ? "待确认" : "Needs Review";
+        if ("done".equals(status) || "completed".equals(status)) return zh ? "已完成" : "Done";
+        if ("canceled".equals(status) || "cancelled".equals(status)) return zh ? "已取消" : "Canceled";
         return status != null ? status : "";
+    }
+
+    public static boolean isClosedTaskStatus(String status) {
+        if (status == null) return false;
+        String s = status.trim().toLowerCase(Locale.US);
+        return "done".equals(s)
+                || "completed".equals(s)
+                || "canceled".equals(s)
+                || "cancelled".equals(s)
+                || "dismissed".equals(s)
+                || "archived".equals(s)
+                || "closed".equals(s)
+                || "failed".equals(s)
+                || "skipped".equals(s);
+    }
+
+    public static String resolveTaskCompletionActionLabel(String status, boolean zh) {
+        if (isClosedTaskStatus(status)) {
+            return zh ? "恢复为进行中" : "Restore to active";
+        }
+        return zh ? "标记为已完成" : "Mark as done";
+    }
+
+    public static final class UndoTaskMutation {
+        public final String agentId;
+        public final String key;
+        public final String title;
+        public final String previousStatus;
+        public final String targetStatus;
+
+        public UndoTaskMutation(String agentId, String key, String title, String previousStatus, String targetStatus) {
+            this.agentId = agentId != null ? agentId : "";
+            this.key = key != null ? key : "";
+            this.title = title != null ? title : "";
+            this.previousStatus = previousStatus != null ? previousStatus : "";
+            this.targetStatus = targetStatus != null ? targetStatus : "";
+        }
+    }
+
+    public static String resolvePreviousStatusForUndo(UndoTaskMutation undo) {
+        if (undo == null) return "in_progress";
+        String prev = undo.previousStatus.trim();
+        if (prev.isEmpty() || isClosedTaskStatus(prev)) return "in_progress";
+        return prev;
+    }
+
+    public static String buildUndoBannerMessage(UndoTaskMutation undo, boolean zh) {
+        if (undo == null) return "";
+        String displayTitle = !undo.title.isEmpty() ? undo.title : undo.key;
+        if ("canceled".equals(undo.targetStatus) || "cancelled".equals(undo.targetStatus)) {
+            return zh ? ("已取消任务：" + displayTitle) : ("Canceled: " + displayTitle);
+        }
+        if ("done".equals(undo.targetStatus) || "completed".equals(undo.targetStatus)) {
+            return zh ? ("已标记完成：" + displayTitle) : ("Marked done: " + displayTitle);
+        }
+        return zh ? ("已更新状态：" + displayTitle) : ("Updated: " + displayTitle);
+    }
+
+    public static String buildCancelConfirmMessage(String title, boolean zh) {
+        String safeTitle = title != null ? title.trim() : "";
+        if (safeTitle.isEmpty()) {
+            return zh
+                    ? "确定将此任务标记为「已取消」吗？取消后不会计入已完成，可在最近动态中恢复。"
+                    : "Mark this task as Canceled? It will not count as completed, and can be restored from Recent Activity.";
+        }
+        return zh
+                ? ("确定将「" + safeTitle + "」标记为「已取消」吗？取消后不会计入已完成，可在最近动态中恢复。")
+                : ("Mark \"" + safeTitle + "\" as Canceled? It will not count as completed, and can be restored from Recent Activity.");
     }
 
     public static String archetypeLabel(String archetype, boolean zh) {
@@ -592,6 +660,45 @@ public final class TaskProgressModel {
         return withoutParenShell;
     }
 
+    private static final Pattern TRAILING_TASK_STATUS_RE = Pattern.compile(
+            "^(.*?)\\s*\\((queued|in_progress|for_review|done|completed|canceled|cancelled|open|running|blocked)\\)\\s*$",
+            Pattern.CASE_INSENSITIVE);
+
+    public static String formatActivityLabel(String rawLabel, boolean zh) {
+        String base = humanizeProgressText(rawLabel, zh);
+        if (base.isEmpty()) return "";
+        Matcher m = TRAILING_TASK_STATUS_RE.matcher(base);
+        if (!m.matches()) return base;
+        String prefix = m.group(1) != null ? m.group(1).trim() : "";
+        String rawStatus = m.group(2) != null ? m.group(2).trim().toLowerCase(Locale.US) : "";
+        String localizedStatus = statusLabel(rawStatus, zh);
+        if (prefix.isEmpty()) return localizedStatus;
+        return prefix + " · " + localizedStatus;
+    }
+
+    public static List<TaskItem> filterRecentFinishedTasks(List<TaskItem> tasks, int limit) {
+        List<IndexedTask> indexed = new ArrayList<>();
+        if (tasks != null) {
+            for (int i = 0; i < tasks.size(); i++) {
+                TaskItem t = tasks.get(i);
+                if (t == null) continue;
+                if (!isClosedTaskStatus(t.status)) continue;
+                indexed.add(new IndexedTask(t, i));
+            }
+        }
+        Collections.sort(indexed, (a, b) -> {
+            int cmpTime = Long.compare(b.task.updatedAtMs, a.task.updatedAtMs);
+            if (cmpTime != 0) return cmpTime;
+            return Integer.compare(a.idx, b.idx);
+        });
+        int cap = limit > 0 ? Math.min(limit, indexed.size()) : indexed.size();
+        List<TaskItem> out = new ArrayList<>(cap);
+        for (int i = 0; i < cap; i++) {
+            out.add(indexed.get(i).task);
+        }
+        return out;
+    }
+
     private static int taskStatusRank(String status) {
         if ("in_progress".equals(status) || "for_review".equals(status)) return 0;
         return 1;
@@ -616,7 +723,7 @@ public final class TaskProgressModel {
             for (int i = 0; i < tasks.size(); i++) {
                 TaskItem t = tasks.get(i);
                 if (t == null) continue;
-                if ("done".equals(t.status) || "canceled".equals(t.status)) continue;
+                if (isClosedTaskStatus(t.status)) continue;
                 if (t.updatedAtMs > 0 && nowMs > 0) {
                     long age = nowMs - t.updatedAtMs;
                     if (age > STALE_OPEN_MS) continue;
@@ -648,7 +755,7 @@ public final class TaskProgressModel {
         }
         boolean hasStaleOpenTask = false;
         for (TaskItem t : snap.tasks) {
-            if (t == null || "done".equals(t.status) || "canceled".equals(t.status)) continue;
+            if (t == null || isClosedTaskStatus(t.status)) continue;
             if (t.updatedAtMs > 0 && nowMs > 0) {
                 long age = nowMs - t.updatedAtMs;
                 if (age > STALE_OPEN_MS || ("in_progress".equals(t.status) && !snap.isRunning && !hasRunningWorker && age > STALE_IN_PROGRESS_MS)) {

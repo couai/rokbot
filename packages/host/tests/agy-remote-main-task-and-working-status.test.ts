@@ -816,4 +816,309 @@ describe('AGY Remote main-task-only completion and Bot working status', () => {
     await host.agyBridge.pollNow();
     expect(host.db.getAgentRecord(agent.id)?.activeProgress).toBeNull();
   });
+
+  it('defaults start_task and send_message to live working status + oneShot wake, deduplicates per conv, and supports notifyOnDone=false', async () => {
+    const { host, admin, token, agent, pluginEngine } = await setupIsolatedHost('rokbot-agy-default-wake');
+    const nowMs = Date.now();
+    host.db.insertAgent({
+      id: 'reviewer-bot',
+      ownerUserId: admin.id,
+      name: '评审助手',
+      title: '评审助手',
+      description: '',
+      instructions: '',
+      role: 'assistant',
+      avatarPath: null,
+      avatarVersion: 1,
+      avatarShape: 'circle',
+      avatarColor: 'green',
+      avatarStyle: 'solid',
+      isActive: true,
+      isRunning: false,
+      isComposingMessage: false,
+      hasUnread: false,
+      unreadCount: 0,
+      lastViewedAtMs: 0,
+      lastActivityAtMs: 0,
+      awaitingUserResponse: null,
+      activeProgress: null,
+      notificationsEnabled: true,
+      notifyOnUpdatesEnabled: true,
+      isHiddenFromSidebar: false,
+      origin: 'user',
+      isGroup: false,
+      voice: { enabled: false },
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    });
+
+    const state: MockAgyState = {
+      trajectories: {},
+      conversations: {
+        'conv-follow-only': { rootConversationId: 'conv-follow-only', title: 'Existing Conv', runState: 'RUN_STATE_IDLE' },
+        'conv-silent': { rootConversationId: 'conv-silent', title: 'Silent Conv', runState: 'RUN_STATE_IDLE' },
+      },
+      steps: {},
+      projects: [{ id: 'p-default', name: 'rokbot' }],
+      sseClients: new Set(),
+    };
+    const agy = await startMockAgy(state);
+    await fetch(`${host.url}/local/plugins/agy-remote/config`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ upstreamUrl: agy.url }),
+    });
+
+    const woken: Array<{ agentId: string; prompt: string }> = [];
+    host.pluginTriggers.setWakeBot(async (agentId, _userId, prompt) => {
+      woken.push({ agentId, prompt });
+      return { ok: true };
+    });
+    host.agyBridge.start();
+    await waitFor(() => state.sseClients.size > 0);
+    await host.agyBridge.pollNow();
+
+    // 1. start_task WITHOUT notifyOnDone defaults to working status + oneShot wake trigger on calling Bot
+    const startRes = await pluginEngine.executeTool(
+      agent.id,
+      admin.id,
+      'plugin_agy_remote_start_task',
+      { prompt: 'Build feature X', title: 'Feature X' },
+      { conversationAgentId: agent.id },
+    );
+    expect(startRes.isError).not.toBe(true);
+    const startOut = startRes.output as { id: string; trigger: { id: string; oneShot: boolean; agentId: string } | null };
+    expect(startOut.id).toBe('conv-created-1');
+    expect(startOut.trigger).toBeTruthy();
+    expect(startOut.trigger?.oneShot).toBe(true);
+    expect(startOut.trigger?.agentId).toBe(agent.id);
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress?.phase).toBe('working');
+    expect(host.db.getAgentProgressSnapshot(agent.id)?.workers).toEqual([
+      expect.objectContaining({ kind: 'agy-remote', workId: 'agy:conv-created-1', status: 'running' }),
+    ]);
+
+    // 2. Calling send_message on the same conv WITHOUT notifyOnDone reuses/updates existing enabled trigger (no duplicate!)
+    const followRes1 = await pluginEngine.executeTool(
+      agent.id,
+      admin.id,
+      'plugin_agy_remote_send_message',
+      { conversationId: 'conv-created-1', prompt: 'Also add tests' },
+      { conversationAgentId: agent.id },
+    );
+    expect(followRes1.isError).not.toBe(true);
+    const followOut1 = followRes1.output as { trigger: { id: string } | null };
+    expect(followOut1.trigger?.id).toBe(startOut.trigger?.id);
+
+    const followRes2 = await pluginEngine.executeTool(
+      agent.id,
+      admin.id,
+      'plugin_agy_remote_send_message',
+      { conversationId: 'conv-created-1', prompt: 'One more check' },
+      { conversationAgentId: agent.id },
+    );
+    expect(followRes2.isError).not.toBe(true);
+    expect((followRes2.output as { trigger: { id: string } | null }).trigger?.id).toBe(startOut.trigger?.id);
+    expect(host.pluginTriggers.listEnabledTriggers('agy-remote')).toHaveLength(1);
+
+    // Trajectory becomes running, then finishes -> wakes calling Bot ONCE and clears working status
+    state.trajectories['conv-created-1'] = { status: 'CASCADE_RUN_STATUS_RUNNING', summary: 'Feature X', stepCount: 3 };
+    await host.agyBridge.pollNow();
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress?.phase).toBe('working');
+
+    state.trajectories['conv-created-1'] = { status: 'CASCADE_RUN_STATUS_IDLE', summary: 'Feature X', stepCount: 5 };
+    await host.agyBridge.pollNow();
+    expect(woken).toHaveLength(1);
+    expect(woken[0]?.agentId).toBe(agent.id);
+    expect(woken[0]?.prompt).toContain('conv-created-1');
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress).toBeNull();
+    expect(host.pluginTriggers.listEnabledTriggers('agy-remote')).toHaveLength(0);
+
+    // 3. send_message on a separate conversation WITHOUT notifyOnDone creates a new oneShot trigger (pruning the fired one),
+    // marks Bot running, wakes on task_done, and clears status
+    const followOnlyRes = await pluginEngine.executeTool(
+      agent.id,
+      admin.id,
+      'plugin_agy_remote_send_message',
+      { conversationId: 'conv-follow-only', prompt: 'Continue existing thread' },
+      { conversationAgentId: agent.id },
+    );
+    expect(followOnlyRes.isError).not.toBe(true);
+    const followOnlyTrigger = (followOnlyRes.output as { trigger: { id: string } | null }).trigger;
+    expect(followOnlyTrigger).toBeTruthy();
+    // Completed oneShot trigger from conv-created-1 was pruned automatically on createTrigger
+    expect(host.pluginTriggers.listTriggers({ pluginId: 'agy-remote', userId: admin.id }).map((t) => t.id)).toEqual([
+      followOnlyTrigger!.id,
+    ]);
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress?.phase).toBe('working');
+
+    state.trajectories['conv-follow-only'] = { status: 'CASCADE_RUN_STATUS_RUNNING', summary: 'Existing Conv' };
+    await host.agyBridge.pollNow();
+    state.trajectories['conv-follow-only'] = { status: 'CASCADE_RUN_STATUS_IDLE', summary: 'Existing Conv' };
+    await host.agyBridge.pollNow();
+    expect(woken).toHaveLength(2);
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress).toBeNull();
+
+    // 4. Explicit notifyOnDone: false does NOT create a wake trigger and does NOT wake Bot,
+    // while still showing Bot as running while active and clearing when task_done / idle
+    const silentRes = await pluginEngine.executeTool(
+      agent.id,
+      admin.id,
+      'plugin_agy_remote_send_message',
+      { conversationId: 'conv-silent', prompt: 'Run silently', notifyOnDone: false },
+      { conversationAgentId: agent.id },
+    );
+    expect(silentRes.isError).not.toBe(true);
+    expect((silentRes.output as { trigger: unknown }).trigger).toBeNull();
+    expect(host.pluginTriggers.listEnabledTriggers('agy-remote')).toHaveLength(0);
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress?.phase).toBe('working');
+    expect(host.db.getAgentProgressSnapshot(agent.id)?.workers).toEqual([
+      expect.objectContaining({ kind: 'agy-remote', workId: 'agy:conv-silent', status: 'running' }),
+    ]);
+
+    state.trajectories['conv-silent'] = { status: 'CASCADE_RUN_STATUS_RUNNING', summary: 'Silent Conv' };
+    await host.agyBridge.pollNow();
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress?.phase).toBe('working');
+
+    state.trajectories['conv-silent'] = { status: 'CASCADE_RUN_STATUS_IDLE', summary: 'Silent Conv' };
+    await host.agyBridge.pollNow();
+    expect(woken).toHaveLength(2); // still 2: silent task did NOT wake Bot
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress).toBeNull();
+
+    // 5. Explicit notifyAgentName / notifyEvents / notifyPrompt semantics remain intact, including waiting_for_user
+    // and follow-up send_message without overriding notifyEvents/notifyPrompt preserves them
+    state.conversations['conv-custom'] = { rootConversationId: 'conv-custom', title: 'Custom Conv', runState: 'RUN_STATE_RUNNING' };
+    state.trajectories['conv-custom'] = { status: 'CASCADE_RUN_STATUS_RUNNING', summary: 'Custom Conv' };
+    await host.agyBridge.pollNow();
+
+    const customWatchRes = await pluginEngine.executeTool(
+      agent.id,
+      admin.id,
+      'plugin_agy_remote_send_message',
+      {
+        conversationId: 'conv-custom',
+        prompt: 'Needs review',
+        notifyAgentName: '评审助手',
+        notifyEvents: ['task_done', 'waiting_for_user'],
+        notifyPrompt: 'Custom wake {{conversationId}} {{event}}',
+      },
+      { conversationAgentId: agent.id },
+    );
+    expect(customWatchRes.isError).not.toBe(true);
+    const customTrigger = (customWatchRes.output as { trigger: { id: string; agentId: string; events: string[] } }).trigger;
+    expect(customTrigger.agentId).toBe('reviewer-bot');
+    expect(customTrigger.events).toEqual(['task_done', 'waiting_for_user']);
+    expect(host.db.getAgentRecord('reviewer-bot')?.activeProgress?.phase).toBe('working');
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress).toBeNull();
+
+    // Follow-up from reviewer-bot without notifyEvents/notifyPrompt preserves custom events & prompt
+    const followCustom = await pluginEngine.executeTool(
+      'reviewer-bot',
+      admin.id,
+      'plugin_agy_remote_send_message',
+      { conversationId: 'conv-custom', prompt: 'Extra detail' },
+      { conversationAgentId: 'reviewer-bot' },
+    );
+    expect((followCustom.output as { trigger: { id: string; events: string[]; promptTemplate: string } }).trigger).toMatchObject({
+      id: customTrigger.id,
+      events: ['task_done', 'waiting_for_user'],
+      promptTemplate: 'Custom wake {{conversationId}} {{event}}',
+    });
+
+    // waiting_for_user wakes reviewer-bot once with custom prompt and clears running state
+    state.trajectories['conv-custom'] = { status: 'CASCADE_RUN_STATUS_WAITING_FOR_USER', summary: 'Custom Conv' };
+    await host.agyBridge.pollNow();
+    expect(woken).toHaveLength(3);
+    expect(woken[2]).toEqual({ agentId: 'reviewer-bot', prompt: 'Custom wake conv-custom waiting_for_user' });
+    expect(host.db.getAgentRecord('reviewer-bot')?.activeProgress).toBeNull();
+
+    // 6. cancel_task deletes auto-created oneShot trigger (no leak) while preserving persistent oneShot=false watch
+    const cancelTaskRes = await pluginEngine.executeTool(
+      agent.id,
+      admin.id,
+      'plugin_agy_remote_start_task',
+      { prompt: 'Task to cancel', title: 'Cancelled Task' },
+      { conversationAgentId: agent.id },
+    );
+    const cancelTriggerId = (cancelTaskRes.output as { trigger: { id: string } }).trigger.id;
+    const persistentWatch = host.pluginTriggers.createTrigger(
+      {
+        name: 'Persistent Watch',
+        pluginId: 'agy-remote',
+        conversationId: 'conv-created-1',
+        agentId: agent.id,
+        events: ['task_done'],
+        oneShot: false,
+      },
+      { userId: admin.id, role: 'admin' },
+    );
+    await pluginEngine.executeTool(
+      agent.id,
+      admin.id,
+      'plugin_agy_remote_cancel_task',
+      { conversationId: 'conv-created-1' },
+      { conversationAgentId: agent.id },
+    );
+    const remainingIds = host.pluginTriggers.listEnabledTriggers('agy-remote').map((t) => t.id);
+    expect(remainingIds).not.toContain(cancelTriggerId);
+    expect(remainingIds).toContain(persistentWatch.id);
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress).toBeNull();
+  });
+
+  it('keeps notifyOnDone=false working status past optimistic grace while running and expires cleanly once idle', async () => {
+    const { host, admin, token, agent, pluginEngine } = await setupIsolatedHost('rokbot-agy-silent-grace');
+    let fakeNow = 1_750_000_000_000;
+    const bridge = new AgyRemoteEventBridge(host.db, host.bus, pluginEngine, host.agyRuntime, host.pluginTriggers, {
+      pollIntervalMs: 60_000,
+      optimisticStartGraceMs: 20_000,
+      now: () => fakeNow,
+      onAgentWorkChanged: (id) => {
+        host.kernel.syncActiveProgress(id, { publish: true });
+      },
+    });
+    const unreg = host.kernel.registerExternalWorkerProvider((id) => bridge.getLiveWorkersForAgent(id));
+    cleanups.push(async () => unreg());
+    pluginEngine.attachAgyTaskListener((ev) => {
+      if (ev.kind === 'started') bridge.noteTaskDispatched(ev);
+      else if (ev.kind === 'cancelled') bridge.noteTaskCancelled(ev.conversationId);
+    });
+    bridge.start();
+    cleanups.push(async () => bridge.stop());
+
+    const state: MockAgyState = {
+      trajectories: {},
+      conversations: {
+        'conv-grace': { rootConversationId: 'conv-grace', title: 'Grace Task', runState: 'RUN_STATE_RUNNING' },
+      },
+      steps: {},
+      projects: [],
+      sseClients: new Set(),
+    };
+    const agy = await startMockAgy(state);
+    await fetch(`${host.url}/local/plugins/agy-remote/config`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ upstreamUrl: agy.url }),
+    });
+
+    await pluginEngine.executeTool(
+      agent.id,
+      admin.id,
+      'plugin_agy_remote_send_message',
+      { conversationId: 'conv-grace', prompt: 'Long silent run', notifyOnDone: false },
+      { conversationAgentId: agent.id },
+    );
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress?.phase).toBe('working');
+
+    // Trajectory becomes running, and remains working even past the 20s optimistic grace window
+    state.trajectories['conv-grace'] = { status: 'CASCADE_RUN_STATUS_RUNNING', summary: 'Grace Task' };
+    await bridge.pollNow();
+    fakeNow += 30_000;
+    await bridge.pollNow();
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress?.phase).toBe('working');
+
+    // Once trajectory returns to IDLE, dispatched tracking is pruned and working state clears
+    state.trajectories['conv-grace'] = { status: 'CASCADE_RUN_STATUS_IDLE', summary: 'Grace Task' };
+    await bridge.pollNow();
+    expect(host.db.getAgentRecord(agent.id)?.activeProgress).toBeNull();
+  });
 });

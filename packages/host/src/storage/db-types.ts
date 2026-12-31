@@ -177,6 +177,7 @@ export interface AgentRecord {
   origin: string;
   isGroup: boolean;
   voice: Record<string, unknown>;
+  currentTopicEpoch?: number;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -218,6 +219,18 @@ export interface SearchHitRow {
   matchEnd: number;
   timestamp: number;
   timestampMs: number;
+  topicEpoch?: number;
+  archived?: boolean;
+}
+
+export interface ConversationTopicRow {
+  agentId: string;
+  epoch: number;
+  title: string;
+  startedAtMs: number;
+  archivedAtMs: number | null;
+  summaryEntryId: string | null;
+  carrySummary: boolean;
 }
 
 export interface SuggestionHabitRow {

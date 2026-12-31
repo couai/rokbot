@@ -1,6 +1,7 @@
 import type { PendingAction } from './schemas/agent.js';
 import {
   ApprovalTypeSchema,
+  type ApprovalSource,
   type ApprovalStatus,
   type ApprovalTranscriptEntry,
   type ApprovalType,
@@ -51,6 +52,22 @@ function readString(obj: Record<string, unknown> | undefined, key: string): stri
 function readNumber(obj: Record<string, unknown> | undefined, key: string): number | undefined {
   const val = obj?.[key];
   return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+}
+
+function readApprovalSource(
+  box: Record<string, unknown> | undefined,
+  msg: Record<string, unknown>,
+): ApprovalSource | undefined {
+  const raw = readRecord(box?.source) ?? readRecord(msg.source);
+  const kind = readString(raw, 'kind');
+  if (!kind) return undefined;
+  return {
+    kind,
+    ...(readString(raw, 'subagentId') ? { subagentId: readString(raw, 'subagentId') } : {}),
+    ...(readString(raw, 'subagentType') ? { subagentType: readString(raw, 'subagentType') } : {}),
+    ...(readString(raw, 'workerName') ? { workerName: readString(raw, 'workerName') } : {}),
+    ...(readString(raw, 'taskSummary') ? { taskSummary: readString(raw, 'taskSummary') } : {}),
+  };
 }
 
 function approvalContainer(entry: SendMessageTranscriptEntry, type: ApprovalType): Record<string, unknown> | undefined {
@@ -129,6 +146,7 @@ export function normaliseTranscriptEntry(
       readString(send.message, 'title') ??
       readString(box, 'toolName') ??
       approvalType;
+    const source = readApprovalSource(box, send.message);
 
     const normalised: ApprovalTranscriptEntry = {
       id: send.id,
@@ -160,6 +178,7 @@ export function normaliseTranscriptEntry(
       ...(readString(box, 'approvalGroupId') ?? readString(send.message, 'approvalGroupId')
         ? { approvalGroupId: readString(box, 'approvalGroupId') ?? readString(send.message, 'approvalGroupId') }
         : {}),
+      ...(source ? { source } : {}),
       ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
       actions: [
         { id: 'deny', label: 'Deny' },

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { AgentAuthorSchema } from './agent.js';
 import { RenderCardPayloadSchema } from './cards.js';
+import { SendToUserReasonSchema } from './common.js';
 
 export const TranscriptEntryKindSchema = z.enum([
   'message',
@@ -52,6 +53,8 @@ const BaseTranscriptFields = {
   regeneratedFromEntryId: z.string().optional(),
   /** True when this entry represents a voice memo message. */
   voice_memo: z.boolean().optional(),
+  /** Topic epoch number (>= 0) assigned when soft-archiving conversations. */
+  topicEpoch: z.number().int().nonnegative().optional(),
 };
 
 export const TranscriptAttachmentSchema = z
@@ -119,6 +122,7 @@ export const SendMessageTranscriptEntrySchema = z.object({
   kind: z.literal('send-message'),
   streaming: z.boolean().optional(),
   interjectionTargetId: z.string().optional(),
+  reason: SendToUserReasonSchema.optional(),
   message: SendMessagePayloadSchema,
   formResolution: z.record(z.string(), z.unknown()).nullable().optional(),
   credentialResolution: z.record(z.string(), z.unknown()).nullable().optional(),
@@ -229,6 +233,15 @@ export const ApprovalActionSchema = z.object({
 });
 export type ApprovalAction = z.infer<typeof ApprovalActionSchema>;
 
+export const ApprovalSourceSchema = z.object({
+  kind: z.string().min(1),
+  subagentId: z.string().optional(),
+  subagentType: z.string().optional(),
+  workerName: z.string().optional(),
+  taskSummary: z.string().optional(),
+}).passthrough();
+export type ApprovalSource = z.infer<typeof ApprovalSourceSchema>;
+
 export const ApprovalTranscriptEntrySchema = z.object({
   ...BaseTranscriptFields,
   kind: z.literal('approval'),
@@ -245,6 +258,7 @@ export const ApprovalTranscriptEntrySchema = z.object({
   rulePreview: z.string().optional(),
   surface: z.string().optional(),
   approvalGroupId: z.string().optional(),
+  source: ApprovalSourceSchema.optional(),
   expiresAtMs: z.number().nonnegative().optional(),
   decisionAtMs: z.number().nonnegative().optional(),
   actions: z.array(ApprovalActionSchema).optional(),
@@ -327,10 +341,19 @@ export const SubagentTranscriptEntrySchema = z.object({
 export type SubagentTranscriptEntry = z.infer<typeof SubagentTranscriptEntrySchema>;
 
 // 12. context-compaction (wire)
+export const AnchoredCompactionSummarySchema = z.object({
+  standing: z.array(z.string()).default([]),
+  decisions: z.array(z.string()).default([]),
+  facts: z.array(z.string()).default([]),
+  recent: z.string().default(''),
+});
+export type AnchoredCompactionSummary = z.infer<typeof AnchoredCompactionSummarySchema>;
+
 export const ContextCompactionTranscriptEntrySchema = z.object({
   ...BaseTranscriptFields,
   kind: z.literal('context-compaction'),
   summary: z.string().optional(),
+  anchoredSummary: AnchoredCompactionSummarySchema.optional(),
   compactedEntriesCount: z.number().int().nonnegative().optional(),
   tokensBefore: z.number().int().nonnegative().optional(),
   tokensAfter: z.number().int().nonnegative().optional(),
@@ -359,6 +382,7 @@ export const TurnEndedTranscriptEntrySchema = z.object({
   turnId: z.string().optional(),
   status: z.enum(['ok', 'completed', 'error', 'cancelled', 'interrupted']),
   error: z.string().optional(),
+  reportReason: SendToUserReasonSchema.optional(),
   durationMs: z.number().nonnegative().optional(),
   steeredEntryIds: z.array(z.string()).optional(),
   targetUserSeq: z.number().int().positive().optional(),
@@ -386,6 +410,18 @@ export const RenderCardTranscriptEntrySchema = z.object({
   card: RenderCardPayloadSchema.optional(),
 }).passthrough();
 export type RenderCardTranscriptEntry = z.infer<typeof RenderCardTranscriptEntrySchema>;
+
+// 16. topic-divider (soft-archive topic boundary marker)
+export const TopicDividerTranscriptEntrySchema = z.object({
+  ...BaseTranscriptFields,
+  kind: z.literal('topic-divider'),
+  epoch: z.number().int().nonnegative(),
+  previousEpoch: z.number().int().nonnegative(),
+  carrySummary: z.boolean().optional(),
+  carriedSummaryPreview: z.string().optional(),
+  title: z.string().optional(),
+}).passthrough();
+export type TopicDividerTranscriptEntry = z.infer<typeof TopicDividerTranscriptEntrySchema>;
 
 export const TranscriptEntrySchema = z.discriminatedUnion('kind', [
   MessageTranscriptEntrySchema,
@@ -419,6 +455,7 @@ export type UnknownWireTranscriptEntry = z.infer<typeof UnknownWireTranscriptEnt
 export const TolerantTranscriptEntrySchema = z.union([
   TranscriptEntrySchema,
   RenderCardTranscriptEntrySchema,
+  TopicDividerTranscriptEntrySchema,
   UnknownWireTranscriptEntrySchema,
 ]);
 export type TolerantTranscriptEntry = z.infer<typeof TolerantTranscriptEntrySchema>;
@@ -438,6 +475,7 @@ export const SendPromptResponseSchema = z.object({
   accepted: z.boolean(),
   nonce: z.string().optional(),
   messageId: z.string().optional(),
+  entries: z.array(z.unknown()).optional(),
 }).passthrough();
 export type SendPromptResponse = z.infer<typeof SendPromptResponseSchema>;
 

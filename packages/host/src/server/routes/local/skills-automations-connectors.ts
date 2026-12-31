@@ -339,6 +339,8 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
     if (sub === '/webhook' && (method === 'PATCH' || method === 'PUT')) {
       const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
       const updated = deps.scheduler.updateWebhookConfig(row.agent_id, autoId, {
+        inboundTokenHeader: body.inboundTokenHeader,
+        inboundSignatureHeader: body.inboundSignatureHeader,
         ...(typeof body.targetUrl === 'string' ? { targetUrl: body.targetUrl } : {}),
         ...(body.headers !== undefined && typeof body.headers === 'object' && body.headers !== null && !Array.isArray(body.headers)
           ? { headers: body.headers as Record<string, string> }

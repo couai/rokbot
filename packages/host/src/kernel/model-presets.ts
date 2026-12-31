@@ -2,7 +2,7 @@ import type { EffortLevel, ModelProfile, ModelProvider, ModelRoutingConfig, Sync
 import { resolveModelCapabilities } from './providers/model-policy.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, notFound } from '../util/http.js';
-import { classifyModelModality, extractModelFamily } from './model-catalog.js';
+import { classifyModelModality, extractModelFamily, inferModelContextWindow } from './model-catalog.js';
 import { findCommonProviderById, VOLCENGINE_AGENT_PLAN } from './provider-catalog.js';
 import { ProviderPluginManager } from './provider-plugins.js';
 import {
@@ -517,8 +517,7 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
         efforts: (inferredEfforts.length > 0
           ? ['default', ...inferredEfforts]
           : ['default', 'low', 'medium', 'high']) as EffortLevel[],
-        contextWindowTokens: 128_000,
-        summaryThresholdTokens: 96_000,
+        contextWindowTokens: inferModelContextWindow(modelName),
       });
       connectedProfileIds.push(id);
       profileIdByModel.set(modelName, id);
@@ -579,7 +578,7 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
           id: mid,
           displayName: mid,
           modality,
-          ...(modality === 'chat' ? { contextWindowTokens: 128_000 } : {}),
+          ...(modality === 'chat' ? { contextWindowTokens: inferModelContextWindow(mid) } : {}),
           family: extractModelFamily(mid),
           source: 'builtin',
         });

@@ -62,6 +62,12 @@ import { RokBotSwitch } from '@/components/common/RokBotSwitch';
 import { PluginMarketplacePanel } from '@/components/plugins/PluginMarketplacePanel';
 import { ConnectorsCenterContent } from '@/components/workspace/ConnectorsModal';
 import { ChangelogList } from './ChangelogModal';
+import {
+  DEFAULT_CUA_EMERGENCY_STOP_SHORTCUT,
+  ShortcutRecorder,
+  formatShortcutDisplay,
+  getBuiltinAppShortcutConflicts,
+} from './ShortcutRecorder';
 
 interface ComputerShotPreview {
   dataUrl: string;
@@ -1548,13 +1554,21 @@ export const NativeComputerControlSettingsPanel: React.FC = () => {
   const setCuaStatus = useUiStore((s) => s.setCuaStatus);
   const cuaIndicatorEnabled = useUiStore((s) => s.cuaIndicatorEnabled);
   const setCuaIndicatorEnabled = useUiStore((s) => s.setCuaIndicatorEnabled);
+  const cuaEmergencyStopShortcut = useUiStore((s) => s.cuaEmergencyStopShortcut);
+  const setCuaEmergencyStopShortcut = useUiStore((s) => s.setCuaEmergencyStopShortcut);
+  const spotlightShortcut = useUiStore((s) => s.spotlightShortcut);
   const openLightbox = useUiStore((s) => s.openLightbox);
   const pushToast = useUiStore((s) => s.pushToast);
   const bridge = getDesktopBridge();
+  const isMac =
+    bridge?.platform === 'darwin' ||
+    (typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent || ''));
 
   const [computers, setComputers] = useState<ComputerNodeInfo[]>([]);
   const [selectedDisplayId, setSelectedDisplayId] = useState<string>('');
   const [cuaBusy, setCuaBusy] = useState(false);
+  const [cuaShortcutBusy, setCuaShortcutBusy] = useState(false);
+  const [cuaShortcutError, setCuaShortcutError] = useState<string | null>(null);
   const [cuaBusyId, setCuaBusyId] = useState<string | null>(null);
   const [shotDataUrl, setShotDataUrl] = useState<string | null>(null);
   const [remoteShots, setRemoteShots] = useState<Record<string, ComputerShotPreview>>({});
@@ -1580,14 +1594,68 @@ export const NativeComputerControlSettingsPanel: React.FC = () => {
     if (bridge?.cua?.status) {
       void bridge.cua.status().then(setCuaStatus).catch(() => undefined);
     }
+    if (bridge?.cua?.getEmergencyStopShortcut) {
+      void bridge.cua
+        .getEmergencyStopShortcut()
+        .then((st) => {
+          if (typeof st?.shortcut === 'string') {
+            setCuaEmergencyStopShortcut(st.shortcut);
+          }
+          setCuaShortcutError(st?.error ?? null);
+        })
+        .catch(() => undefined);
+    }
+    const unsubShortcut = bridge?.cua?.onEmergencyStopShortcutChanged?.((st) => {
+      if (typeof st?.shortcut === 'string') {
+        setCuaEmergencyStopShortcut(st.shortcut);
+      }
+      setCuaShortcutError(st?.error ?? null);
+    });
     if (!bridge?.cua) {
       void api
         .getComputers()
         .then((r) => setComputers(r.computers ?? []))
         .catch(() => undefined);
     }
+    return () => {
+      unsubShortcut?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const cuaStopDisplay = cuaEmergencyStopShortcut.trim()
+    ? formatShortcutDisplay(cuaEmergencyStopShortcut, lang, isMac)
+    : '';
+
+  const handleUpdateCuaEmergencyStopShortcut = (nextShortcut: string) => {
+    const cuaApi = bridge?.cua;
+    if (!cuaApi?.setEmergencyStopShortcut) return;
+    setCuaShortcutBusy(true);
+    void cuaApi
+      .setEmergencyStopShortcut(nextShortcut)
+      .then((res) => {
+        if (typeof res?.shortcut === 'string') {
+          setCuaEmergencyStopShortcut(res.shortcut);
+        }
+        setCuaShortcutError(res?.error ?? null);
+        if (res?.error) {
+          pushToast(res.error, 'warning');
+        } else if (!res?.shortcut) {
+          pushToast(
+            bi('CUA 急停快捷键已清空（暂未配置）', 'CUA emergency stop shortcut cleared (Not set)', lang),
+            'success',
+          );
+        } else {
+          const display = formatShortcutDisplay(res.shortcut, lang, isMac);
+          pushToast(
+            bi(`CUA 急停快捷键已更新为 ${display}`, `CUA emergency stop shortcut updated to ${display}`, lang),
+            'success',
+          );
+        }
+      })
+      .catch((err) => pushToast(err instanceof Error ? err.message : String(err), 'danger'))
+      .finally(() => setCuaShortcutBusy(false));
+  };
 
   const handleTestScreenshot = async () => {
     if (!bridge?.cua?.screenshot) return;
@@ -1703,11 +1771,17 @@ export const NativeComputerControlSettingsPanel: React.FC = () => {
                 )}
               </div>
               <div className="text-[12px] text-[var(--rok-text-muted)]">
-                {bi(
-                  '已内化为核心能力并默认开启，支持 computer_observe / zoom / act（批量动作与 0–999 归一化坐标）、AX 无障碍树与 ⌘/Ctrl+Shift+. 一键急停。',
-                  'Built-in core capability enabled by default with computer_observe / zoom / act, AX tree & Cmd/Ctrl+Shift+. emergency stop.',
-                  lang,
-                )}
+                {cuaStopDisplay
+                  ? bi(
+                      `已内化为核心能力并默认开启，支持 computer_observe / zoom / act（批量动作与 0–999 归一化坐标）、AX 无障碍树与 ${cuaStopDisplay} 一键急停。`,
+                      `Built-in core capability enabled by default with computer_observe / zoom / act, AX tree & ${cuaStopDisplay} emergency stop.`,
+                      lang,
+                    )
+                  : bi(
+                      '已内化为核心能力并默认开启，支持 computer_observe / zoom / act（批量动作与 0–999 归一化坐标）与 AX 无障碍树（全局急停快捷键暂未配置）。',
+                      'Built-in core capability enabled by default with computer_observe / zoom / act and AX tree (global emergency stop shortcut not set).',
+                      lang,
+                    )}
               </div>
             </div>
 
@@ -1734,6 +1808,56 @@ export const NativeComputerControlSettingsPanel: React.FC = () => {
               )
             )}
           </div>
+
+          {bridge?.cua && (
+            <div
+              data-testid="cua-emergency-stop-shortcut-row"
+              data-setting-item-id="computer-control.emergency-stop-shortcut"
+              className="pt-3 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3 flex-wrap"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium text-[var(--rok-text-primary)]">
+                  {bi('全局急停快捷键', 'Emergency Stop Global Shortcut', lang)}
+                </div>
+                <div className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
+                  {cuaStopDisplay
+                    ? bi(
+                        `在任意应用中按下 ${cuaStopDisplay} 一键急停本机 CUA 操控（可修改或清空以避开系统快捷键冲突）`,
+                        `Press ${cuaStopDisplay} from any app to halt local CUA control (edit or clear to avoid OS shortcut conflicts)`,
+                        lang,
+                      )
+                    : bi(
+                        '当前未配置全局急停快捷键；仍可通过上方「急停本机」按钮或系统托盘菜单停止',
+                        'No global emergency stop shortcut configured; you can still stop via the Stop Local button above or the tray menu',
+                        lang,
+                      )}
+                </div>
+                {cuaShortcutError && (
+                  <div
+                    data-testid="cua-emergency-stop-shortcut-error"
+                    className="text-[11.5px] text-amber-600 dark:text-amber-400 mt-1"
+                  >
+                    {cuaShortcutError}
+                  </div>
+                )}
+              </div>
+              <ShortcutRecorder
+                testId="cua-emergency-stop-shortcut-recorder"
+                value={cuaEmergencyStopShortcut}
+                defaultValue={DEFAULT_CUA_EMERGENCY_STOP_SHORTCUT}
+                disabled={cuaShortcutBusy || !bridge.cua.setEmergencyStopShortcut}
+                lang={lang}
+                isMac={isMac}
+                conflictingAccelerators={[
+                  ...(spotlightShortcut.trim()
+                    ? [{ accelerator: spotlightShortcut, label: bi('全局快问快捷键', 'Quick Ask Global Shortcut', lang) }]
+                    : []),
+                  ...getBuiltinAppShortcutConflicts(lang),
+                ]}
+                onChange={handleUpdateCuaEmergencyStopShortcut}
+              />
+            </div>
+          )}
         </div>
       </section>
 
@@ -1748,11 +1872,17 @@ export const NativeComputerControlSettingsPanel: React.FC = () => {
               {bi('显示 CUA 运行状态提示', 'Show CUA running indicator', lang)}
             </div>
             <div className="text-[12px] text-[var(--rok-text-muted)]">
-              {bi(
-                '仅在长耗时 CUA 任务（≥ 3 秒）期间于底部悬浮条和当前 Bot 胶囊右侧展示；关闭后仅隐藏展示，不影响执行与 ⌘/Ctrl+Shift+. 急停',
-                'Shown only during long-running CUA tasks (≥ 3s) in the bottom floating bar and active Bot header; hiding does not pause execution or Cmd/Ctrl+Shift+. stop',
-                lang,
-              )}
+              {cuaStopDisplay
+                ? bi(
+                    `仅在长耗时 CUA 任务（≥ 3 秒）期间于底部悬浮条和当前 Bot 胶囊右侧展示；关闭后仅隐藏展示，不影响执行与 ${cuaStopDisplay} 急停`,
+                    `Shown only during long-running CUA tasks (≥ 3s) in the bottom floating bar and active Bot header; hiding does not pause execution or ${cuaStopDisplay} stop`,
+                    lang,
+                  )
+                : bi(
+                    '仅在长耗时 CUA 任务（≥ 3 秒）期间于底部悬浮条和当前 Bot 胶囊右侧展示；关闭后仅隐藏展示，不影响执行',
+                    'Shown only during long-running CUA tasks (≥ 3s) in the bottom floating bar and active Bot header; hiding does not pause execution',
+                    lang,
+                  )}
             </div>
           </div>
           <RokBotSwitch

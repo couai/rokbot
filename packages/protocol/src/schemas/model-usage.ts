@@ -93,6 +93,10 @@ export const ModelProviderSchema = z.object({
 });
 export type ModelProvider = z.infer<typeof ModelProviderSchema>;
 
+/** `inherit` follows the global `compaction.defaults`; it is also what legacy profiles without a mode mean. */
+export const ContextModeSchema = z.enum(['inherit', 'auto', 'manual']);
+export type ContextMode = z.infer<typeof ContextModeSchema>;
+
 export const ModelProfileSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -103,10 +107,21 @@ export const ModelProfileSchema = z.object({
   effortsMode: z.enum(['auto', 'manual']).optional(),
   contextWindowTokens: z.number().int().nonnegative().optional(),
   summaryThresholdTokens: z.number().int().nonnegative().optional(),
-  contextMode: z.enum(['auto', 'manual']).optional(),
+  contextMode: ContextModeSchema.optional(),
   pricing: ModelPricingPerMillionSchema.optional(),
 });
 export type ModelProfile = z.infer<typeof ModelProfileSchema>;
+
+export const CompactionDefaultsSchema = z.object({
+  mode: z.enum(['auto', 'manual']).optional(),
+  thresholdTokens: z.number().int().nonnegative().optional(),
+});
+export type CompactionDefaults = z.infer<typeof CompactionDefaultsSchema>;
+
+export const ModelCompactionConfigSchema = z.object({
+  defaults: CompactionDefaultsSchema.optional(),
+});
+export type ModelCompactionConfig = z.infer<typeof ModelCompactionConfigSchema>;
 
 export const RouteFallbackSchema = z.object({
   profileId: z.string().min(1),
@@ -154,6 +169,7 @@ export const ModelRoutingConfigSchema = z.object({
   botReviewRoutes: z.record(z.string(), ScenarioRouteSchema).optional(),
   scenarioRoutes: z.partialRecord(ScenarioKeySchema, ScenarioRouteSchema).default({}),
   adaptiveRouting: AdaptiveRoutingSchema.optional(),
+  compaction: ModelCompactionConfigSchema.optional(),
   migrateLegacyRouting: z.boolean().optional(),
 });
 export type ModelRoutingConfig = z.infer<typeof ModelRoutingConfigSchema>;

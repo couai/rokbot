@@ -457,7 +457,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'RecallMemory',
     readOnlyHint: true,
     description:
-      'Search memory (25, max 50). Omit query for active IDs and budgets.',
+      'Search memory (25, max 50). Omit query for IDs/budgets.',
     parameters: {
       type: 'object',
       properties: {
@@ -468,6 +468,23 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
         category: { type: 'string', enum: ['profile', 'preference', 'feedback', 'project', 'fact', 'reference'] },
         limit: { type: 'number' },
       },
+    },
+  },
+  {
+    name: 'search_transcripts',
+    readOnlyHint: true,
+    promptReferenceGroup: 'Past chat',
+    description: 'Search chat.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        agentId: { type: 'string' },
+        limit: { type: 'number' },
+        beforeSeq: { type: 'number' },
+        includeArchived: { type: 'boolean' },
+      },
+      required: ['query'],
     },
   },
   {
@@ -494,7 +511,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'UpdateMemory',
     readOnlyHint: false,
     description:
-      'Bot (default) or shared Markdown. Replace archives removed bullets. Prefer ManageMemory for facts.',
+      'Bot (default) or shared Markdown. Replace archives removed bullets. Prefer ManageMemory.',
     parameters: {
       type: 'object',
       properties: {
@@ -771,6 +788,10 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
         content: { type: 'string' },
         replyTo: { type: 'string', description: 'Entry ID to quote.' },
         end_turn: { type: 'boolean' },
+        reason: {
+          type: 'string',
+          enum: ['done', 'need_decision', 'failed', 'progress'],
+        },
       },
       required: ['content'],
     },

@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { OutboxItem } from '@/storage/local-cache';
 import { api, TransportError } from '@/transport';
-import { acknowledgePrompt } from './chat-store';
+import { acknowledgePrompt, useChatStore } from './chat-store';
 import { useSessionStore } from './session-store';
 
 const MAX_AUTO_ATTEMPTS = 5;
@@ -113,18 +113,25 @@ export const useOutboxStore = create<OutboxState>((set, get) => ({
       return current.cache === cache && current.hostId === hostId && current.activeAccount?.id === activeAccount?.id;
     };
     set({ pendingKeys: new Set(get().pendingKeys).add(key) });
+    const applyAdmittedEntries = (entries: readonly unknown[] | undefined) => {
+      if (!sameSession()) return;
+      useChatStore.getState().applySendPromptEntries(agentId, entries);
+    };
     try {
       let accepted = false;
       // Status only verifies the nonce. A 409 explicitly tells us that its
       // payload differs, so only a successful replay can resolve that conflict.
       if (retry && !retry.nonceConflict) {
+        let statusResult;
         try {
-          accepted = (await api.promptAcceptanceStatus(clientNonce, agentId))?.accepted === true;
+          statusResult = await api.promptAcceptanceStatus(clientNonce, agentId);
+          accepted = statusResult?.accepted === true;
         } catch (err) {
           const status = err instanceof TransportError ? err.status : 0;
           if (status !== 404 && (!manual || (status > 0 && status < 500))) throw err;
         }
         if (!sameSession() || !get().items.some((i) => i.id === retry.id)) return false;
+        if (accepted) applyAdmittedEntries(statusResult?.entries);
       }
 
       if (!accepted) {
@@ -140,15 +147,19 @@ export const useOutboxStore = create<OutboxState>((set, get) => ({
           // A lost response is ambiguous. Reconcile against Host admission
           // before scheduling a retry, but never mask an explicit rejection.
           if (!sameSession() || retry?.nonceConflict || (status > 0 && status < 500)) throw err;
+          let statusResult;
           try {
-            accepted = (await api.promptAcceptanceStatus(clientNonce, agentId))?.accepted === true;
+            statusResult = await api.promptAcceptanceStatus(clientNonce, agentId);
+            accepted = statusResult?.accepted === true;
           } catch { /* Keep the original transport error. */ }
           if (!accepted) throw err;
+          applyAdmittedEntries(statusResult?.entries);
         }
         // Older bridges return { ok: true } without an accepted field.
         if (!accepted && result?.accepted !== true && !(result?.accepted === undefined && result?.ok === true)) {
           throw new Error('Prompt was not accepted');
         }
+        if (result) applyAdmittedEntries(result.entries);
       }
     } catch (err) {
       if (!sameSession()) return false;

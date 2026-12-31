@@ -124,4 +124,37 @@ class ApprovalResolutionLegacyCompatTest {
         val (_, pFallback) = buildResolveApprovalRpc("bot-1", "entry-fb", "auto-review-approval", "allow-once", "  ")
         assertEquals("entry-fb", pFallback["requestId"]?.jsonPrimitive?.content)
     }
+
+    @Test
+    fun parsesWorkerSourceMetadataOnApprovalCards() {
+        val entry = TranscriptEntry(
+            kind = "send-message",
+            id = "entry-worker-1",
+            seq = 12L,
+            timestampMs = 1_700_000_000_000L,
+            message = buildJsonObject {
+                put("type", "auto-review-approval")
+                put("approval", buildJsonObject {
+                    put("requestId", "req-w-1")
+                    put("status", "pending")
+                    put("title", "Approve box_exec")
+                    put("subtitle", "[Worker: generalPurpose · Clean build dir] Requires approval")
+                    put("command", "rm -rf build/")
+                    put("source", buildJsonObject {
+                        put("kind", "worker")
+                        put("subagentId", "sub-1")
+                        put("subagentType", "generalPurpose")
+                        put("taskSummary", "Clean build dir")
+                    })
+                })
+            }
+        )
+        val items = TranscriptNormalizer.normalizeTranscript(listOf(entry), nowMs = 1_700_000_001_000L)
+        val card = items.first() as NormalizedChatItem.ApprovalCard
+        assertEquals("worker", card.source?.kind)
+        assertEquals("sub-1", card.source?.subagentId)
+        assertEquals("generalPurpose", card.source?.subagentType)
+        assertEquals("Clean build dir", card.source?.taskSummary)
+        assertEquals("[Worker: generalPurpose · Clean build dir] Requires approval", card.subtitle)
+    }
 }
