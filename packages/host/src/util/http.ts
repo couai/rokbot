@@ -88,15 +88,82 @@ export function cookie(
   return parts.join('; ');
 }
 
+function normalizeIp(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return cleaned.startsWith('::ffff:') ? cleaned.slice(7) : cleaned;
+}
+
+export function isTrustedProxyRequest(req: IncomingMessage): boolean {
+  const remote = req.socket?.remoteAddress;
+  if (typeof remote !== 'string' || !remote.trim()) return false;
+  const norm = normalizeIp(remote);
+  if (norm === '127.0.0.1' || norm === '::1') return true;
+  const configured = process.env.ROKBOT_TRUSTED_PROXIES;
+  if (configured && configured.trim().length > 0) {
+    for (const entry of configured.split(',')) {
+      const candidate = normalizeIp(entry);
+      if (candidate && candidate === norm) return true;
+    }
+  }
+  return false;
+}
+
+export function resolveForwardedProto(req: IncomingMessage): 'http' | 'https' | null {
+  if (!isTrustedProxyRequest(req)) return null;
+  const rawXf = req.headers['x-forwarded-proto'];
+  const first = Array.isArray(rawXf) ? rawXf[0] : rawXf;
+  if (typeof first !== 'string' || !first.trim()) return null;
+  const candidate = first.split(',')[0]!.trim().toLowerCase();
+  if (candidate === 'http' || candidate === 'https') return candidate;
+  return null;
+}
+
 export function isHttpsRequest(req: IncomingMessage): boolean {
-  const xf = req.headers['x-forwarded-proto'];
-  if (typeof xf === 'string' && xf.split(',')[0]?.trim().toLowerCase() === 'https') return true;
-  return Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+  if ((req.socket as { encrypted?: boolean } | undefined)?.encrypted) return true;
+  return resolveForwardedProto(req) === 'https';
+}
+
+function normalizeRequestHost(rawHost: string | undefined): string {
+  return typeof rawHost === 'string' ? rawHost.trim().toLowerCase() : '';
+}
+
+function matchesRequestHost(parsed: URL, hostHeader: string): boolean {
+  if (!hostHeader) return false;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const normHost =
+    (parsed.protocol === 'http:' && hostHeader.endsWith(':80')) ||
+    (parsed.protocol === 'https:' && hostHeader.endsWith(':443'))
+      ? hostHeader.replace(/:(?:80|443)$/, '')
+      : hostHeader;
+  return parsed.host.toLowerCase() === normHost;
 }
 
 /**
- * Validates HTTP `Origin` against the request `Host` (same-origin), loopback origins,
- * native app shells (`app://`, `capacitor://`, `file://`), or configured `ROKBOT_CORS_ORIGINS`.
+ * Returns true if the request carries an HTTP(S) `Origin` header matching
+ * the request `Host` (including port) without an HTTPS-to-HTTP downgrade.
+ */
+export function isSameRequestOrigin(req: IncomingMessage): boolean {
+  const rawOrigin = req.headers.origin;
+  if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) return false;
+  const origin = rawOrigin.trim();
+  if (origin === 'null') return false;
+  const hostHeader = normalizeRequestHost(req.headers.host);
+  if (!hostHeader) return false;
+  try {
+    const parsed = new URL(origin);
+    if (!matchesRequestHost(parsed, hostHeader)) return false;
+    if (isHttpsRequest(req) && parsed.protocol !== 'https:') return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates HTTP `Origin` against the request `Host` (same-origin),
+ * native app shells (`app://`, `rokbot-app://`, `capacitor://`, `file://`),
+ * or explicitly configured `ROKBOT_CORS_ORIGINS` / `extraAllowlist`.
+ * Untrusted cross-port loopback origins are NOT allowed by default.
  */
 export function resolveAllowedCorsOrigin(req: IncomingMessage, extraAllowlist: readonly string[] = []): string | null {
   const rawOrigin = req.headers.origin;
@@ -104,7 +171,7 @@ export function resolveAllowedCorsOrigin(req: IncomingMessage, extraAllowlist: r
   const origin = rawOrigin.trim();
   if (origin === 'null') return null;
 
-  const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+  const hostHeader = normalizeRequestHost(req.headers.host);
   try {
     const parsed = new URL(origin);
     if (
@@ -115,11 +182,7 @@ export function resolveAllowedCorsOrigin(req: IncomingMessage, extraAllowlist: r
     ) {
       return origin;
     }
-    if (hostHeader && parsed.host.toLowerCase() === hostHeader) {
-      return origin;
-    }
-    const hostname = parsed.hostname.toLowerCase();
-    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]') {
+    if (matchesRequestHost(parsed, hostHeader) && (!isHttpsRequest(req) || parsed.protocol === 'https:')) {
       return origin;
     }
   } catch {
@@ -136,7 +199,55 @@ export function resolveAllowedCorsOrigin(req: IncomingMessage, extraAllowlist: r
   return null;
 }
 
-/** Ensures browser `Origin` (when present) matches host/loopback for sensitive mutations. */
+/**
+ * Validates that a cookie-authenticated mutating HTTP request or WebSocket upgrade
+ * is same-origin with the request `Host` and not cross-site/cross-port (`Sec-Fetch-Site`).
+ * Requests authenticated via explicit `Authorization: Bearer` (`isBearerAuth: true`)
+ * are exempt because browsers never attach Bearer headers automatically.
+ *
+ * Returns `null` when allowed, or a short rejection reason when blocked.
+ */
+export function validateSameOriginCookieRequest(
+  req: IncomingMessage,
+  opts: { isBearerAuth?: boolean } = {},
+): string | null {
+  if (opts.isBearerAuth) return null;
+
+  const rawSecFetchSite = req.headers['sec-fetch-site'];
+  const secFetchSite = typeof rawSecFetchSite === 'string' ? rawSecFetchSite.trim().toLowerCase() : '';
+  if (secFetchSite && secFetchSite !== 'same-origin') {
+    return `cross-site or cross-origin request forbidden (Sec-Fetch-Site: ${secFetchSite})`;
+  }
+
+  const rawOrigin = req.headers.origin;
+  if (typeof rawOrigin === 'string' && rawOrigin.trim()) {
+    if (!isSameRequestOrigin(req)) {
+      return 'cross-origin request forbidden';
+    }
+    return null;
+  }
+
+  const rawReferer = req.headers.referer;
+  if (typeof rawReferer === 'string' && rawReferer.trim()) {
+    const hostHeader = normalizeRequestHost(req.headers.host);
+    if (!hostHeader) return 'missing Host header';
+    try {
+      const parsed = new URL(rawReferer.trim());
+      if (!matchesRequestHost(parsed, hostHeader)) {
+        return 'cross-origin referer forbidden';
+      }
+      if (isHttpsRequest(req) && parsed.protocol !== 'https:') {
+        return 'insecure referer scheme forbidden';
+      }
+    } catch {
+      return 'invalid referer header';
+    }
+  }
+
+  return null;
+}
+
+/** Ensures browser `Origin` (when present) matches host/app-shell/allowlist for sensitive mutations. */
 export function assertSafeMutationOrigin(req: IncomingMessage): void {
   const rawOrigin = req.headers.origin;
   if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) return;
@@ -170,10 +281,12 @@ export function str(args: Args, key: string, method: string, opts: { optional?: 
   return v;
 }
 
-export function optStr(args: Args, key: string, method: string): string | undefined {
+export function optStr(args: Args, key: string, method: string, opts: { max?: number; min?: number } = {}): string | undefined {
   const v = args[key];
   if (v === undefined || v === null) return undefined;
   if (typeof v !== 'string') throw badRequest(`${method}: args.${key}: must be string, got ${typeName(v)}`);
+  if (opts.min !== undefined && v.length < opts.min) throw badRequest(`${method}: args.${key}: must be non-empty string`);
+  if (opts.max !== undefined && v.length > opts.max) throw badRequest(`${method}: args.${key}: too long`);
   return v;
 }
 

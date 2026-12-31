@@ -1,4 +1,6 @@
+import type { ConnectorsManager } from '../../connectors/manager.js';
 import type { EventBus } from '../../events/bus.js';
+import type { FetchLike } from '../../kernel/providers/types.js';
 import type { McpStore } from '../../mcp/store.js';
 import type { HostDatabase } from '../../storage/db.js';
 import { badRequest, forbidden, notFound } from '../../util/http.js';
@@ -17,6 +19,7 @@ import {
   fetchWorkbenchHealth,
   type CodingWorkbenchRuntimeContext,
 } from '../coding-workbench-remote.js';
+import { executeDeclarativeHttpHandler } from '../declarative-http.js';
 import { executeDeclarativeScheduleHandler } from '../declarative-schedule.js';
 import { executeDeclarativeStateHandler } from '../declarative-state.js';
 import type { PluginStateStore } from '../state-store.js';
@@ -31,6 +34,8 @@ interface ActionHost {
   triggers?: PluginTriggerEngine;
   bus?: EventBus;
   mcpStore?: McpStore;
+  connectors?: ConnectorsManager;
+  fetchImpl: FetchLike;
   agyRuntime?: AgyRuntimeContext;
   workbenchRuntime?: CodingWorkbenchRuntimeContext;
   issueUiTicket(pluginId: string, userId: string): { ticket: string; url: string };
@@ -439,6 +444,24 @@ export async function executeAction(
     );
     if (declaredAction.handler) {
       const h = declaredAction.handler;
+      if (h.op === 'http.request') {
+        const httpRes = await executeDeclarativeHttpHandler({
+          db: host.db,
+          connectors: host.connectors,
+          fetchImpl: host.fetchImpl,
+          plugin,
+          handler: h,
+          args: payload,
+          userId,
+        });
+        return {
+          ok: !httpRes.isError,
+          ...(declaredAction.openPanel && hasPanelUrl
+            ? { openPanelUrl: `/plugin-ui/${encodeURIComponent(pluginId)}/` }
+            : {}),
+          data: httpRes.output,
+        };
+      }
       const res =
         h.op.startsWith('schedule.')
           ? executeDeclarativeScheduleHandler({

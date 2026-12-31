@@ -87,7 +87,7 @@ function runNpmInstall(cwd: string): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     execFile(
       'npm',
-      ['install', '--omit=dev', '--no-audit', '--no-fund'],
+      ['install', '--omit=dev', '--no-audit', '--no-fund', '--ignore-scripts'],
       { cwd, timeout: 120_000 },
       (err) => resolve(!err),
     );

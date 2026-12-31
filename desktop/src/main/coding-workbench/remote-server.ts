@@ -1,10 +1,28 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
 import type { Duplex } from 'node:stream';
-import { connectRawWebSocket, acceptRawWebSocket, type RawWsClient } from '../raw-ws.js';
+import {
+  connectRawWebSocket,
+  acceptRawWebSocket,
+  forwardTunnelHttpRequest,
+  isValidTunnelPath,
+  type RawWsClient,
+} from '../raw-ws.js';
+import {
+  getConfiguredDesktopDevOrigins,
+  hasStrictJsonContentType,
+  isAllowedLoopbackHostHeader,
+  isAllowedLoopbackOriginHeader,
+  isAuthorizedLocalProxyRequest,
+  LOCAL_PROXY_TOKEN_HEADER,
+  tryConsumeLocalProxyBootstrap,
+  type AllowedLoopbackOriginOptions,
+} from '../stable-loopback-proxy.js';
 import type { CodingWorkbenchService } from './index.js';
 import type { WorkbenchApprovalDecision, WorkbenchEngineId, WorkbenchImageAttachment, WorkbenchLifecycleEvent, WorkbenchPermissionMode } from './types.js';
 import { buildWorkbenchUiHtml } from './workbench-ui-html.js';
+import { validateGitBranchName } from './workspace.js';
 
 function detectLanIp(): string | null {
   const ifaces = os.networkInterfaces();
@@ -29,20 +47,43 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(data);
 }
 
+function makeHttpError(status: number, message: string): Error & { status: number } {
+  return Object.assign(new Error(message), { status });
+}
+
+function parseOptionalGitBranch(value: unknown, fieldName: string): string | undefined {
+  if (typeof value !== 'string' || value === '') return undefined;
+  try {
+    return validateGitBranchName(value);
+  } catch (err) {
+    throw makeHttpError(400, err instanceof Error ? err.message : `Invalid ${fieldName}`);
+  }
+}
+
 function readJsonBody(req: http.IncomingMessage, maxBytes = 40 * 1024 * 1024): Promise<Record<string, unknown>> {
+  const method = (req.method ?? 'GET').toUpperCase();
+  if ((method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') && !hasStrictJsonContentType(req)) {
+    req.resume();
+    return Promise.reject(makeHttpError(415, 'Content-Type must be application/json'));
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
     req.on('data', (c: Buffer) => {
+      if (settled) return;
       total += c.length;
       if (total > maxBytes) {
-        req.destroy(new Error('Body too large'));
-        reject(new Error('Body too large'));
+        settled = true;
+        req.destroy(makeHttpError(413, 'Body too large'));
+        reject(makeHttpError(413, 'Body too large'));
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) {
         resolve({});
@@ -51,10 +92,14 @@ function readJsonBody(req: http.IncomingMessage, maxBytes = 40 * 1024 * 1024): P
       try {
         resolve(JSON.parse(raw) as Record<string, unknown>);
       } catch (err) {
-        reject(err);
+        reject(makeHttpError(400, err instanceof Error ? err.message : 'Invalid JSON body'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -63,6 +108,8 @@ export interface EmbeddedWorkbenchHttpOptions {
   host?: string;
   port?: number;
   pickDirectory?: () => Promise<string | null>;
+  expectedOrigins?: readonly string[];
+  localToken?: string;
 }
 
 /**
@@ -74,8 +121,18 @@ export class EmbeddedWorkbenchHttpServer {
   private boundPort = 0;
   private readonly sseClients = new Set<http.ServerResponse>();
   private unsubEvents: (() => void) | null = null;
+  readonly authToken: string;
 
-  constructor(private readonly opts: EmbeddedWorkbenchHttpOptions) {}
+  constructor(private readonly opts: EmbeddedWorkbenchHttpOptions) {
+    this.authToken = opts.localToken?.trim() || crypto.randomBytes(32).toString('hex');
+  }
+
+  private getAllowedOriginOptions(): AllowedLoopbackOriginOptions {
+    return {
+      allowedPort: this.boundPort,
+      expectedOrigins: [...(this.opts.expectedOrigins ?? []), ...getConfiguredDesktopDevOrigins()],
+    };
+  }
 
   get port(): number {
     return this.boundPort;
@@ -111,7 +168,8 @@ export class EmbeddedWorkbenchHttpServer {
     const server = http.createServer((req, res) => {
       void this.handleHttp(req, res).catch((err) => {
         if (!res.headersSent) {
-          sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          const status = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 500;
+          sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
         } else {
           try {
             res.end();
@@ -179,6 +237,19 @@ export class EmbeddedWorkbenchHttpServer {
   }
 
   private async handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    if (
+      !isAllowedLoopbackHostHeader(req.headers.host, this.opts.host) ||
+      !isAllowedLoopbackOriginHeader(req.headers.origin, this.getAllowedOriginOptions())
+    ) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (!isAuthorizedLocalProxyRequest(req, this.authToken)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     let u: URL;
     try {
       u = new URL(req.url || '/', 'http://127.0.0.1');
@@ -246,26 +317,29 @@ export class EmbeddedWorkbenchHttpServer {
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const hostHdr = req.headers.host;
-    if (hostHdr && !/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(hostHdr.trim())) {
+    if (!isAllowedLoopbackHostHeader(req.headers.host, this.opts.host)) {
       sendJson(res, 403, { ok: false, error: 'Forbidden Host header' });
       return;
     }
-    const originHdr = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-    if (originHdr && originHdr !== 'null' && !originHdr.startsWith('file://') && !originHdr.startsWith('app://')) {
-      try {
-        const parsedOrigin = new URL(originHdr);
-        const h = parsedOrigin.hostname.toLowerCase();
-        if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
-          sendJson(res, 403, { ok: false, error: 'Forbidden cross-origin request' });
-          return;
-        }
-      } catch {
-        sendJson(res, 403, { ok: false, error: 'Forbidden Origin header' });
-        return;
-      }
+    if (!isAllowedLoopbackOriginHeader(req.headers.origin, this.getAllowedOriginOptions())) {
+      sendJson(res, 403, { ok: false, error: 'Forbidden Origin header' });
+      return;
+    }
+    if (tryConsumeLocalProxyBootstrap(req, res, this.authToken)) {
+      return;
+    }
+    if (!isAuthorizedLocalProxyRequest(req, this.authToken)) {
+      sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      return;
     }
     const method = (req.method ?? 'GET').toUpperCase();
+    if (
+      (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') &&
+      !hasStrictJsonContentType(req)
+    ) {
+      sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json' });
+      return;
+    }
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = u.pathname;
 
@@ -412,6 +486,8 @@ export class EmbeddedWorkbenchHttpServer {
         'Content-Type': file.mimeType,
         'Content-Length': String(file.bytes.length),
         'Cache-Control': 'private, max-age=3600',
+        'Content-Security-Policy': "sandbox; default-src 'none'",
+        'X-Content-Type-Options': 'nosniff',
       });
       res.end(file.bytes);
       return;
@@ -433,6 +509,8 @@ export class EmbeddedWorkbenchHttpServer {
     }
     if (pathname === '/api/threads' && method === 'POST') {
       const body = await readJsonBody(req);
+      const branch = parseOptionalGitBranch(body.branch, 'branch');
+      const baseBranch = parseOptionalGitBranch(body.baseBranch, 'baseBranch');
       const thread = await this.opts.service.createThread({
         projectId: String(body.projectId ?? ''),
         title: typeof body.title === 'string' ? body.title : undefined,
@@ -444,8 +522,8 @@ export class EmbeddedWorkbenchHttpServer {
         effort: typeof body.effort === 'string' ? body.effort : undefined,
         permissionMode: typeof body.permissionMode === 'string' ? (body.permissionMode as WorkbenchPermissionMode) : undefined,
         useWorktree: Boolean(body.useWorktree),
-        branch: typeof body.branch === 'string' ? body.branch : undefined,
-        baseBranch: typeof body.baseBranch === 'string' ? body.baseBranch : undefined,
+        branch,
+        baseBranch,
       });
       sendJson(res, 201, { ok: true, thread });
       return;
@@ -502,10 +580,11 @@ export class EmbeddedWorkbenchHttpServer {
       }
       if (action === 'pr' && method === 'POST') {
         const body = await readJsonBody(req);
+        const base = parseOptionalGitBranch(body.base, 'base');
         const out = await this.opts.service.createPr(threadId, {
           title: String(body.title ?? ''),
           body: typeof body.body === 'string' ? body.body : undefined,
-          base: typeof body.base === 'string' ? body.base : undefined,
+          base,
           draft: Boolean(body.draft),
         });
         sendJson(res, 200, { ok: true, ...out });
@@ -643,6 +722,7 @@ export interface DesktopWorkbenchRemoteOptions {
   label?: string;
   preferredPort?: number;
   pickDirectory?: () => Promise<string | null>;
+  expectedOrigins?: readonly string[];
   getAccount: () => Promise<{ id?: string; gatewayUrl: string; token: string } | null>;
   getTailcatBaseUrl?: () => string | null;
 }
@@ -664,12 +744,14 @@ export class DesktopCodingWorkbenchRemoteService {
   private statusTimer: ReturnType<typeof setInterval> | null = null;
   private readonly activeHttpReqs = new Map<string, http.ClientRequest>();
   private readonly activeLocalWs = new Map<string, RawWsClient>();
+  private readonly pendingLocalWs = new Map<string, { abort: () => void; closed: boolean }>();
 
   constructor(private readonly opts: DesktopWorkbenchRemoteOptions) {
     this.server = new EmbeddedWorkbenchHttpServer({
       service: opts.service,
       port: opts.preferredPort ?? 18998,
       pickDirectory: opts.pickDirectory,
+      expectedOrigins: opts.expectedOrigins,
     });
   }
 
@@ -746,6 +828,11 @@ export class DesktopCodingWorkbenchRemoteService {
     }
     for (const r of this.activeHttpReqs.values()) r.destroy();
     this.activeHttpReqs.clear();
+    for (const p of this.pendingLocalWs.values()) {
+      p.closed = true;
+      p.abort();
+    }
+    this.pendingLocalWs.clear();
     for (const w of this.activeLocalWs.values()) w.close();
     this.activeLocalWs.clear();
     this.activeTunnel?.abort();
@@ -832,7 +919,18 @@ export class DesktopCodingWorkbenchRemoteService {
         } catch {
           return;
         }
-        this.handleTunnelFrame(msg);
+        if (!msg || typeof msg !== 'object') return;
+        try {
+          this.handleTunnelFrame(msg);
+        } catch (err) {
+          if (String(msg.type ?? '') === 'http_req') {
+            this.sendFrame({
+              type: 'http_res_error',
+              reqId: String(msg.reqId ?? ''),
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
       },
       onUpgradeRejected: (status) => {
         if (gen !== this.tunnelGen) return;
@@ -846,6 +944,11 @@ export class DesktopCodingWorkbenchRemoteService {
         this.tunnelClient = null;
         for (const r of this.activeHttpReqs.values()) r.destroy();
         this.activeHttpReqs.clear();
+        for (const p of this.pendingLocalWs.values()) {
+          p.closed = true;
+          p.abort();
+        }
+        this.pendingLocalWs.clear();
         for (const w of this.activeLocalWs.values()) w.close();
         this.activeLocalWs.clear();
         if (this.tunnelUnsupportedAccountId !== accountKey) {
@@ -861,84 +964,14 @@ export class DesktopCodingWorkbenchRemoteService {
   private handleTunnelFrame(msg: Record<string, unknown>): void {
     const type = String(msg.type ?? '');
     if (type === 'http_req') {
-      const reqId = String(msg.reqId ?? '');
-      const method = String(msg.method ?? 'GET');
-      const reqPath = String(msg.path ?? '/');
-      const rawHeaders = (msg.headers && typeof msg.headers === 'object' ? msg.headers : {}) as Record<string, string | string[]>;
-      const fwdHeaders: Record<string, string | string[]> = {};
-      for (const [k, v] of Object.entries(rawHeaders)) {
-        const lower = k.toLowerCase();
-        if (
-          lower === 'host' ||
-          lower === 'origin' ||
-          lower === 'connection' ||
-          lower === 'keep-alive' ||
-          lower === 'transfer-encoding' ||
-          lower === 'upgrade' ||
-          lower === 'proxy-connection' ||
-          lower === 'content-length'
-        ) {
-          continue;
-        }
-        fwdHeaders[k] = v;
-      }
-      fwdHeaders.host = `127.0.0.1:${this.server.port}`;
-      const bodyBuf = typeof msg.body === 'string' ? Buffer.from(msg.body, 'base64') : undefined;
-      if (bodyBuf && bodyBuf.length > 0) {
-        fwdHeaders['content-length'] = String(bodyBuf.length);
-      }
-      if (!this.server.port) {
-        this.sendFrame({ type: 'http_res_error', reqId, error: 'Workbench server not started' });
-        return;
-      }
-      let finished = false;
-      const finishEnd = () => {
-        if (finished) return;
-        finished = true;
-        this.activeHttpReqs.delete(reqId);
-        this.sendFrame({ type: 'http_res_end', reqId });
-      };
-      const finishError = (errMsg: string) => {
-        if (finished) return;
-        finished = true;
-        this.activeHttpReqs.delete(reqId);
-        this.sendFrame({ type: 'http_res_error', reqId, error: errMsg });
-      };
-      const pReq = http.request(
-        {
-          host: '127.0.0.1',
-          port: this.server.port,
-          method,
-          path: reqPath,
-          headers: fwdHeaders,
-        },
-        (pRes) => {
-          const outHeaders: Record<string, string | string[]> = {};
-          for (const [k, v] of Object.entries(pRes.headers)) {
-            if (v !== undefined) outHeaders[k] = v;
-          }
-          this.sendFrame({
-            type: 'http_res_start',
-            reqId,
-            status: pRes.statusCode ?? 200,
-            headers: outHeaders,
-          });
-          pRes.on('data', (chunk: Buffer) => {
-            if (!finished) {
-              this.sendFrame({ type: 'http_res_chunk', reqId, data: chunk.toString('base64') });
-            }
-          });
-          pRes.on('end', finishEnd);
-          pRes.on('close', () => {
-            if (!finished) finishEnd();
-          });
-          pRes.on('error', (err) => finishError(err.message));
-        },
-      );
-      this.activeHttpReqs.set(reqId, pReq);
-      pReq.on('error', (err) => finishError(err.message));
-      if (bodyBuf && bodyBuf.length > 0) pReq.write(bodyBuf);
-      pReq.end();
+      forwardTunnelHttpRequest({
+        msg,
+        port: this.server.port,
+        offlineError: 'Workbench server not started',
+        activeHttpReqs: this.activeHttpReqs,
+        sendFrame: (frame) => this.sendFrame(frame),
+        extraHeaders: { [LOCAL_PROXY_TOKEN_HEADER]: this.server.authToken },
+      });
       return;
     }
 
@@ -955,28 +988,87 @@ export class DesktopCodingWorkbenchRemoteService {
     if (type === 'ws_open') {
       const wsId = String(msg.wsId ?? '');
       const wsPath = String(msg.path ?? '/');
+      if (!isValidTunnelPath(wsPath)) {
+        this.sendFrame({ type: 'ws_close', wsId, code: 1008, reason: 'Invalid WebSocket path' });
+        return;
+      }
       if (!this.server.port) {
         this.sendFrame({ type: 'ws_close', wsId, code: 1011, reason: 'Workbench server offline' });
         return;
       }
-      connectRawWebSocket({
-        url: `ws://127.0.0.1:${this.server.port}${wsPath}`,
-        onOpen: (localWs) => {
-          this.activeLocalWs.set(wsId, localWs);
-          this.sendFrame({ type: 'ws_open', wsId });
-        },
-        onMessage: (data, isBinary) => {
-          this.sendFrame({ type: 'ws_msg', wsId, isBinary, data: data.toString('base64') });
-        },
-        onClose: (code, reason) => {
-          this.activeLocalWs.delete(wsId);
-          this.sendFrame({ type: 'ws_close', wsId, code, reason });
-        },
-        onError: () => {
-          this.activeLocalWs.delete(wsId);
-          this.sendFrame({ type: 'ws_close', wsId, code: 1011, reason: 'local ws error' });
-        },
-      });
+      const prevPending = this.pendingLocalWs.get(wsId);
+      if (prevPending) {
+        prevPending.closed = true;
+        this.pendingLocalWs.delete(wsId);
+        prevPending.abort();
+      }
+      const prevActive = this.activeLocalWs.get(wsId);
+      if (prevActive) {
+        this.activeLocalWs.delete(wsId);
+        prevActive.close(1000, 'superseded');
+      }
+      const pending = { abort: () => {}, closed: false };
+      this.pendingLocalWs.set(wsId, pending);
+      let openedWs: RawWsClient | null = null;
+      try {
+        const handle = connectRawWebSocket({
+          url: `ws://127.0.0.1:${this.server.port}${wsPath}`,
+          headers: { [LOCAL_PROXY_TOKEN_HEADER]: this.server.authToken },
+          onOpen: (localWs) => {
+            if (this.pendingLocalWs.get(wsId) === pending) {
+              this.pendingLocalWs.delete(wsId);
+            }
+            if (pending.closed) {
+              localWs.close(1000, 'closed before open');
+              return;
+            }
+            openedWs = localWs;
+            this.activeLocalWs.set(wsId, localWs);
+            this.sendFrame({ type: 'ws_open', wsId });
+          },
+          onMessage: (data, isBinary) => {
+            this.sendFrame({ type: 'ws_msg', wsId, isBinary, data: data.toString('base64') });
+          },
+          onClose: (code, reason) => {
+            if (this.pendingLocalWs.get(wsId) === pending) {
+              this.pendingLocalWs.delete(wsId);
+            }
+            if (openedWs && this.activeLocalWs.get(wsId) === openedWs) {
+              this.activeLocalWs.delete(wsId);
+            }
+            if (!pending.closed) {
+              pending.closed = true;
+              this.sendFrame({ type: 'ws_close', wsId, code, reason });
+            }
+          },
+          onError: () => {
+            if (this.pendingLocalWs.get(wsId) === pending) {
+              this.pendingLocalWs.delete(wsId);
+            }
+            if (openedWs && this.activeLocalWs.get(wsId) === openedWs) {
+              this.activeLocalWs.delete(wsId);
+            }
+            if (!pending.closed) {
+              pending.closed = true;
+              this.sendFrame({ type: 'ws_close', wsId, code: 1011, reason: 'local ws error' });
+            }
+          },
+        });
+        pending.abort = handle.abort;
+      } catch (err) {
+        if (this.pendingLocalWs.get(wsId) === pending) {
+          this.pendingLocalWs.delete(wsId);
+        }
+        if (!pending.closed) {
+          pending.closed = true;
+          this.sendFrame({
+            type: 'ws_close',
+            wsId,
+            code: 1011,
+            reason: err instanceof Error ? err.message : 'local ws error',
+          });
+        }
+      }
       return;
     }
 
@@ -992,6 +1084,12 @@ export class DesktopCodingWorkbenchRemoteService {
 
     if (type === 'ws_close') {
       const wsId = String(msg.wsId ?? '');
+      const pending = this.pendingLocalWs.get(wsId);
+      if (pending) {
+        pending.closed = true;
+        this.pendingLocalWs.delete(wsId);
+        pending.abort();
+      }
       const localWs = this.activeLocalWs.get(wsId);
       if (localWs) {
         this.activeLocalWs.delete(wsId);

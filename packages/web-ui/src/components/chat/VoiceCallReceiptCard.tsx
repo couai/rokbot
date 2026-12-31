@@ -43,10 +43,81 @@ interface CachedVoiceCallDetail {
   ending?: string;
 }
 
+const VOICE_CALL_DETAIL_CACHE_MAX = 64;
 const voiceCallDetailCache = new Map<string, CachedVoiceCallDetail>();
+let voiceCallCacheEpoch = 0;
+let voiceCallCleanupWired = false;
 
-export function clearVoiceCallCacheForTesting(): void {
+export function clearVoiceCallDetailCache(): void {
+  voiceCallCacheEpoch += 1;
   voiceCallDetailCache.clear();
+}
+
+export const clearVoiceCallCacheForTesting = clearVoiceCallDetailCache;
+
+export function getVoiceCallCacheStatsForTesting(): {
+  size: number;
+  maxSize: number;
+  keys: string[];
+} {
+  return {
+    size: voiceCallDetailCache.size,
+    maxSize: VOICE_CALL_DETAIL_CACHE_MAX,
+    keys: Array.from(voiceCallDetailCache.keys()),
+  };
+}
+
+function getVoiceCallSessionScope(state: {
+  hostId?: string | null;
+  activeAccount?: { id?: string | null; gatewayUrl?: string | null } | null;
+}): string {
+  return [state.hostId ?? '', state.activeAccount?.id ?? '', state.activeAccount?.gatewayUrl ?? '']
+    .filter(Boolean)
+    .join('|');
+}
+
+function ensureVoiceCallCacheCleanupWired(): void {
+  if (voiceCallCleanupWired) return;
+  voiceCallCleanupWired = true;
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', clearVoiceCallDetailCache);
+  }
+  try {
+    let prevAuth = useSessionStore.getState().authenticated;
+    let prevScope = getVoiceCallSessionScope(useSessionStore.getState());
+    useSessionStore.subscribe((state) => {
+      const nextAuth = state.authenticated;
+      const nextScope = getVoiceCallSessionScope(state);
+      if ((prevAuth && !nextAuth) || (prevScope && nextScope !== prevScope)) {
+        clearVoiceCallDetailCache();
+      }
+      prevAuth = nextAuth;
+      prevScope = nextScope;
+    });
+  } catch {
+    // ignore if store not available in isolated environments
+  }
+}
+
+function getVoiceCallDetailCached(key: string): CachedVoiceCallDetail | undefined {
+  ensureVoiceCallCacheCleanupWired();
+  const hit = voiceCallDetailCache.get(key);
+  if (hit !== undefined) {
+    voiceCallDetailCache.delete(key);
+    voiceCallDetailCache.set(key, hit);
+  }
+  return hit;
+}
+
+function setVoiceCallDetailCached(key: string, detail: CachedVoiceCallDetail): void {
+  ensureVoiceCallCacheCleanupWired();
+  if (voiceCallDetailCache.has(key)) {
+    voiceCallDetailCache.delete(key);
+  } else if (voiceCallDetailCache.size >= VOICE_CALL_DETAIL_CACHE_MAX) {
+    const oldest = voiceCallDetailCache.keys().next().value;
+    if (oldest !== undefined) voiceCallDetailCache.delete(oldest);
+  }
+  voiceCallDetailCache.set(key, detail);
 }
 
 function asRecord(val: unknown): Record<string, unknown> | null {
@@ -227,7 +298,7 @@ export const VoiceCallReceiptCard: React.FC<{
   const receipt = normalizeVoiceCallReceipt(entry);
   const cacheKey = `${agentId}:${receipt.callId}`;
   const [loadedDetail, setLoadedDetail] = useState<CachedVoiceCallDetail | null>(
-    () => voiceCallDetailCache.get(cacheKey) ?? null,
+    () => getVoiceCallDetailCached(cacheKey) ?? null,
   );
   const [loadingTurns, setLoadingTurns] = useState(false);
   const [fetchedOnce, setFetchedOnce] = useState(() => voiceCallDetailCache.has(cacheKey));
@@ -295,15 +366,17 @@ export const VoiceCallReceiptCard: React.FC<{
 
   const fetchFullCallIfNeeded = async () => {
     if (!needsLazyFetch || loadingTurns || fetchedOnce) return;
-    const cached = voiceCallDetailCache.get(cacheKey);
+    const cached = getVoiceCallDetailCached(cacheKey);
     if (cached) {
       setLoadedDetail(cached);
       setFetchedOnce(true);
       return;
     }
     setLoadingTurns(true);
+    const startEpoch = voiceCallCacheEpoch;
     try {
       const detail = await api.getVoiceCall(agentId, receipt.callId);
+      if (startEpoch !== voiceCallCacheEpoch) return;
       if (detail && Array.isArray(detail.turns)) {
         const parsed: CachedVoiceCallDetail = {
           turns: normalizeVoiceTurns(detail.turns),
@@ -313,7 +386,7 @@ export const VoiceCallReceiptCard: React.FC<{
           summary: typeof detail.summary === 'string' ? detail.summary : undefined,
           ending: typeof detail.ending === 'string' ? detail.ending : undefined,
         };
-        voiceCallDetailCache.set(cacheKey, parsed);
+        setVoiceCallDetailCached(cacheKey, parsed);
         if (mountedRef.current) setLoadedDetail(parsed);
       }
     } catch {

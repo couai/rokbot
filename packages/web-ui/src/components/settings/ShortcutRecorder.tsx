@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Keyboard, RotateCcw, X } from 'lucide-react';
 import { bi, type Lang } from '@/lib/i18n';
 
@@ -229,6 +229,7 @@ export const ShortcutRecorder: React.FC<ShortcutRecorderProps> = ({
 }) => {
   const [recording, setRecording] = useState(false);
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const cleanValue = (value ?? '').trim();
 
   useEffect(() => {
@@ -237,12 +238,15 @@ export const ShortcutRecorder: React.FC<ShortcutRecorderProps> = ({
 
   useEffect(() => {
     if (!recording) return;
+    const cancelRecording = () => {
+      setRecording(false);
+      setConflictMsg(null);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
       if (e.key === 'Escape') {
-        setRecording(false);
-        setConflictMsg(null);
+        cancelRecording();
         return;
       }
       if (
@@ -253,8 +257,7 @@ export const ShortcutRecorder: React.FC<ShortcutRecorderProps> = ({
         !e.altKey &&
         !e.shiftKey
       ) {
-        setRecording(false);
-        setConflictMsg(null);
+        cancelRecording();
         onChange('');
         return;
       }
@@ -283,17 +286,27 @@ export const ShortcutRecorder: React.FC<ShortcutRecorderProps> = ({
           onConflict?.(match);
           return;
         }
-        setConflictMsg(null);
-        setRecording(false);
+        cancelRecording();
         onChange(next);
       }
     };
+    const onOutsideMouseDown = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        cancelRecording();
+      }
+    };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', cancelRecording);
+    document.addEventListener('mousedown', onOutsideMouseDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', cancelRecording);
+      document.removeEventListener('mousedown', onOutsideMouseDown, true);
+    };
   }, [recording, onChange, clearable, conflictingAccelerators, onConflict, isMac, lang]);
 
   return (
-    <div className="flex flex-col items-end gap-1 shrink-0">
+    <div ref={containerRef} className="flex flex-col items-end gap-1 shrink-0">
       <div className="flex items-center gap-1.5 shrink-0">
         <button
           type="button"

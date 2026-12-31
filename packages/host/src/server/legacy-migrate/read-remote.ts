@@ -2,16 +2,35 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FetchLike } from '../../kernel/providers/types.js';
-import { badRequest, HttpError } from '../../util/http.js';
+import { badRequest, forbidden, HttpError } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
+import {
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseBuffer,
+  readBoundedResponseText,
+  type DnsLookupFn,
+} from '../../util/ssrf.js';
 import { emptyBundle, isPlainObject, type LegacyAgentEntry, type LegacyHostMigrationBundle } from './bundle.js';
 import { normalizeModelRoutingObject } from './model-routing.js';
 import { parseLegacyBundleJson } from './read-json.js';
 
-function validateRemoteHostUrl(rawUrl: string): string {
+const REMOTE_FETCH_TIMEOUT_MS = 30_000;
+const MAX_SMALL_JSON_BYTES = 16 * 1024 * 1024;
+const MAX_FULL_EXPORT_JSON_BYTES = 128 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
+const MAX_ERROR_TEXT_BYTES = 16 * 1024;
+const ALWAYS_BLOCKED_METADATA_IPS = new Set(['100.100.100.200']);
+
+async function resolveAndPinRemoteHostUrl(
+  rawUrl: string,
+  opts: { allowLocalhost: boolean; allowPrivate: boolean; lookupFn?: DnsLookupFn },
+): Promise<{ baseUrl: string; addresses: Awaited<ReturnType<typeof assertSafeFetchAddresses>>['addresses'] }> {
+  const trimmed = rawUrl.trim();
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl.trim());
+    parsed = new URL(trimmed);
   } catch {
     throw badRequest('旧版 Host 地址格式无效');
   }
@@ -21,11 +40,53 @@ function validateRemoteHostUrl(rawUrl: string): string {
   if (parsed.username || parsed.password) {
     throw badRequest('旧版 Host 地址不能包含内嵌账号密码');
   }
-  const host = parsed.hostname.toLowerCase();
-  if (host === '169.254.169.254' || host === '100.100.100.200' || host === 'metadata.google.internal') {
-    throw badRequest('禁止访问云元数据地址');
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (ALWAYS_BLOCKED_METADATA_IPS.has(hostname)) {
+    throw forbidden('禁止访问云元数据地址');
   }
-  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+  let safe: Awaited<ReturnType<typeof assertSafeFetchAddresses>>;
+  try {
+    safe = await assertSafeFetchAddresses(trimmed, opts.allowLocalhost, opts.lookupFn, opts.allowPrivate);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/SSRF blocked|Unable to resolve/i.test(msg)) {
+      throw forbidden(msg);
+    }
+    throw badRequest(msg);
+  }
+  for (const entry of safe.addresses) {
+    if (ALWAYS_BLOCKED_METADATA_IPS.has(entry.address)) {
+      throw forbidden(`SSRF blocked metadata address: ${entry.address}`);
+    }
+  }
+  return {
+    baseUrl: `${safe.url.origin}${safe.url.pathname}`.replace(/\/+$/, ''),
+    addresses: safe.addresses,
+  };
+}
+
+function createSafeRemoteFetch(
+  baseFetch: FetchLike,
+): FetchLike {
+  return async (input, init = {}) => {
+    const timeoutSignal = AbortSignal.timeout(REMOTE_FETCH_TIMEOUT_MS);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+    const res = await baseFetch(input, { ...init, redirect: 'error', signal });
+    if (res.status >= 300 && res.status < 400) {
+      void res.body?.cancel().catch(() => {});
+      throw new HttpError(502, `unexpected redirect (HTTP ${res.status})`);
+    }
+    return res;
+  };
+}
+
+async function readBoundedJsonObject(
+  res: Response,
+  maxBytes: number,
+  label: string,
+): Promise<Record<string, unknown>> {
+  const { text } = await readBoundedResponseText(res, maxBytes, { throwOnExceed: true, label });
+  return JSON.parse(text) as Record<string, unknown>;
 }
 
 function extractSetCookieHeader(res: Response): string {
@@ -47,10 +108,17 @@ export async function pullFromLegacyHost(opts: {
   includeTranscripts?: boolean;
   includeAttachments?: boolean;
   includeUsage?: boolean;
+  allowLocalhost?: boolean;
+  allowPrivate?: boolean;
+  lookupFn?: DnsLookupFn;
   fetchImpl?: FetchLike;
 }): Promise<{ bundle: LegacyHostMigrationBundle; tempDirs: string[] }> {
-  const baseUrl = validateRemoteHostUrl(opts.baseUrl);
-  const fetchFn = opts.fetchImpl ?? (globalThis.fetch as FetchLike);
+  const { baseUrl, addresses } = await resolveAndPinRemoteHostUrl(opts.baseUrl, {
+    allowLocalhost: opts.allowLocalhost ?? true,
+    allowPrivate: opts.allowPrivate ?? false,
+    lookupFn: opts.lookupFn,
+  });
+  const fetchFn = createSafeRemoteFetch(opts.fetchImpl ?? (createPinnedFetch(addresses) as FetchLike));
   const includeCredentials = opts.includeCredentials !== false;
   const includeTranscripts = opts.includeTranscripts !== false;
   const includeAttachments = opts.includeAttachments !== false;
@@ -81,13 +149,14 @@ export async function pullFromLegacyHost(opts: {
     }),
   });
   if (!loginRes.ok) {
-    const errText = await loginRes.text().catch(() => '');
+    const errText = (await readBoundedResponseText(loginRes, MAX_ERROR_TEXT_BYTES).catch(() => ({ text: '' }))).text;
     throw new HttpError(
       loginRes.status === 401 ? 401 : 502,
       `登录旧版 Host 失败 (${loginRes.status}): ${errText.slice(0, 200)}`,
     );
   }
   cookieHeader = extractSetCookieHeader(loginRes);
+  void loginRes.body?.cancel().catch(() => {});
 
   try {
     // 2. Prefer full authenticated export endpoint (includes API keys & secrets)
@@ -104,7 +173,7 @@ export async function pullFromLegacyHost(opts: {
     });
 
     if (expRes.ok) {
-      const expJson = (await expRes.json()) as Record<string, unknown>;
+      const expJson = await readBoundedJsonObject(expRes, MAX_FULL_EXPORT_JSON_BYTES, 'Legacy host export');
       const bundle = parseLegacyBundleJson(expJson, 'remote-full');
 
       // Download large non-inline attachments into staging temp dir
@@ -120,14 +189,20 @@ export async function pullFromLegacyHost(opts: {
                 { method: 'GET', headers: adminHeaders() },
               );
               if (attRes.ok) {
-                const buf = Buffer.from(await attRes.arrayBuffer());
+                const { buffer: buf } = await readBoundedResponseBuffer(attRes, MAX_ATTACHMENT_BYTES, {
+                  throwOnExceed: true,
+                  label: `Attachment ${att.name}`,
+                });
+                const safeName = path.basename(att.name).replace(/[/\\]/g, '_');
+                if (!safeName || safeName === '.' || safeName === '..') continue;
                 const safeAgentDir = path.join(dlDir, ag.id.replace(/[^A-Za-z0-9._-]/g, '_'));
                 fs.mkdirSync(safeAgentDir, { recursive: true });
-                const outFile = path.join(safeAgentDir, path.basename(att.name));
+                const outFile = path.join(safeAgentDir, safeName);
                 fs.writeFileSync(outFile, buf);
                 att.localPath = outFile;
                 downloadedAny = true;
               } else {
+                void attRes.body?.cancel().catch(() => {});
                 bundle.warnings.push(`附件 ${ag.id}/${att.name} 下载失败 (HTTP ${attRes.status})`);
               }
             } catch (err) {
@@ -143,12 +218,13 @@ export async function pullFromLegacyHost(opts: {
     }
 
     if (expRes.status !== 404) {
-      const errText = await expRes.text().catch(() => '');
+      const errText = (await readBoundedResponseText(expRes, MAX_ERROR_TEXT_BYTES).catch(() => ({ text: '' }))).text;
       throw new HttpError(
         expRes.status === 401 ? 401 : 502,
         `旧版 Host 导出失败 (${expRes.status}): ${errText.slice(0, 200)}`,
       );
     }
+    void expRes.body?.cancel().catch(() => {});
 
     // 3. Compatibility fallback for older un-upgraded Hosts (404 on /host-export)
     const bundle = emptyBundle('remote-compat');
@@ -163,8 +239,11 @@ export async function pullFromLegacyHost(opts: {
           ...init,
           headers: adminHeaders((init.headers as Record<string, string>) ?? {}),
         });
-        if (!r.ok) return null;
-        const j = (await r.json()) as unknown;
+        if (!r.ok) {
+          void r.body?.cancel().catch(() => {});
+          return null;
+        }
+        const j = (await readBoundedJsonObject(r, MAX_SMALL_JSON_BYTES, urlPath)) as unknown;
         return isPlainObject(j) ? j : null;
       } catch {
         return null;
@@ -247,7 +326,7 @@ export async function pullFromLegacyHost(opts: {
         }),
       });
       if (pairRes.ok) {
-        const pairData = (await pairRes.json()) as Record<string, unknown>;
+        const pairData = await readBoundedJsonObject(pairRes, MAX_SMALL_JSON_BYTES, '/connect/pair');
         const deviceToken = String(pairData.token ?? pairData.accessToken ?? '');
         pairedDeviceId =
           typeof pairData.deviceId === 'string'
@@ -265,8 +344,11 @@ export async function pullFromLegacyHost(opts: {
                 headers: devHeaders,
                 body: JSON.stringify(body),
               });
-              if (!r.ok) return null;
-              const j = (await r.json()) as unknown;
+              if (!r.ok) {
+                void r.body?.cancel().catch(() => {});
+                return null;
+              }
+              const j = (await readBoundedJsonObject(r, MAX_SMALL_JSON_BYTES, `/api/${rpcName}`)) as unknown;
               return isPlainObject(j) ? j : null;
             } catch {
               return null;
@@ -299,13 +381,17 @@ export async function pullFromLegacyHost(opts: {
                   headers: { Authorization: `Bearer ${deviceToken}` },
                 });
                 if (avRes.ok) {
-                  const buf = Buffer.from(await avRes.arrayBuffer());
-                  if (buf.length > 0 && buf.length <= 5 * 1024 * 1024) {
+                  const { buffer: buf, truncated } = await readBoundedResponseBuffer(avRes, MAX_AVATAR_BYTES, {
+                    throwOnExceed: false,
+                  });
+                  if (!truncated && buf.length > 0 && buf.length <= MAX_AVATAR_BYTES) {
                     entry.avatarImage = {
                       mimeType: avRes.headers.get('content-type') || 'image/png',
                       base64: buf.toString('base64'),
                     };
                   }
+                } else {
+                  void avRes.body?.cancel().catch(() => {});
                 }
               } catch {
                 // ignore
@@ -343,19 +429,23 @@ export async function pullFromLegacyHost(opts: {
       }
     }
 
-    return { bundle, tempDirs };
+        return { bundle, tempDirs };
   } finally {
     if (pairedDeviceId) {
       await fetchFn(`${baseUrl}/admin/api/devices/${encodeURIComponent(pairedDeviceId)}/revoke`, {
         method: 'POST',
         headers: adminHeaders({ 'Content-Type': 'application/json' }),
         body: '{}',
-      }).catch(() => {});
+      })
+        .then((r) => r.body?.cancel().catch(() => {}))
+        .catch(() => {});
     }
     await fetchFn(`${baseUrl}/admin/api/logout`, {
       method: 'POST',
       headers: adminHeaders({ 'Content-Type': 'application/json' }),
       body: '{}',
-    }).catch(() => {});
+    })
+      .then((r) => r.body?.cancel().catch(() => {}))
+      .catch(() => {});
   }
 }

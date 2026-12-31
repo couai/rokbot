@@ -7,6 +7,7 @@ import {
   type NotificationItem,
 } from '@rokbot/protocol';
 import { WEB_UI_VERSION } from '@/lib/app-version';
+import { getSafeHttpUrl } from '@/lib/url-safety';
 import { parseTolerantNotificationItem } from './tolerant-notification';
 import {
   computeHostId,
@@ -121,6 +122,12 @@ export function resolveCanonicalBrowserGatewayUrl(
   try {
     const reqUrl = new URL(requested);
     const pairedUrl = new URL(paired);
+    if (
+      (reqUrl.protocol !== 'http:' && reqUrl.protocol !== 'https:') ||
+      (pairedUrl.protocol !== 'http:' && pairedUrl.protocol !== 'https:')
+    ) {
+      return requested;
+    }
     if (pageOrigin) {
       const page = new URL(pageOrigin);
       if (reqUrl.origin === page.origin && pairedUrl.origin !== page.origin) {
@@ -155,6 +162,75 @@ function uint8ToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   return btoa(binary);
+}
+
+const SAFE_DATA_ASSET_MIME_RE =
+  /^(?:image\/(?!svg\+xml\b)[a-z0-9.+-]+|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+|application\/(?:pdf|octet-stream))$/i;
+
+export function isSafeDataAssetUrl(raw: string): boolean {
+  const commaIdx = raw.indexOf(',');
+  if (commaIdx < 0) return false;
+  const meta = raw.slice('data:'.length, commaIdx).trim();
+  const mime = (meta.split(';')[0] ?? '').trim().toLowerCase();
+  if (!mime) return false;
+  if (
+    mime.includes('svg') ||
+    mime.includes('html') ||
+    mime.includes('xml') ||
+    mime.includes('script')
+  ) {
+    return false;
+  }
+  return SAFE_DATA_ASSET_MIME_RE.test(mime);
+}
+
+export type SafeAssetClassification =
+  | { kind: 'reject' }
+  | { kind: 'direct'; url: string }
+  | { kind: 'relative'; path: string };
+
+export function classifySafeAssetPath(
+  rawPath: string,
+  opts?: { allowRokbotScheme?: boolean },
+): SafeAssetClassification {
+  if (typeof rawPath !== 'string') return { kind: 'reject' };
+  const trimmed = rawPath.trim();
+  if (!trimmed) return { kind: 'reject' };
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return { kind: 'reject' };
+  // Reject protocol-relative paths (`//evil.com`, `/\evil.com`, `\evil.com`).
+  if (trimmed.startsWith('//') || trimmed.startsWith('/\\') || trimmed.startsWith('\\')) {
+    return { kind: 'reject' };
+  }
+
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase();
+    if (scheme === 'http' || scheme === 'https') {
+      const safe = getSafeHttpUrl(trimmed);
+      return safe ? { kind: 'direct', url: safe } : { kind: 'reject' };
+    }
+    if (scheme === 'blob') {
+      try {
+        const parsed = new URL(trimmed);
+        return parsed.protocol === 'blob:' ? { kind: 'direct', url: trimmed } : { kind: 'reject' };
+      } catch {
+        return { kind: 'reject' };
+      }
+    }
+    if (scheme === 'data') {
+      return isSafeDataAssetUrl(trimmed) ? { kind: 'direct', url: trimmed } : { kind: 'reject' };
+    }
+    if (opts?.allowRokbotScheme && scheme.startsWith('rokbot-')) {
+      return { kind: 'direct', url: trimmed };
+    }
+    return { kind: 'reject' };
+  }
+
+  const norm = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  if (norm.startsWith('//') || norm.startsWith('/\\')) {
+    return { kind: 'reject' };
+  }
+  return { kind: 'relative', path: norm };
 }
 
 export class BrowserTransport implements RokBotTransport {
@@ -356,6 +432,12 @@ export class BrowserTransport implements RokBotTransport {
       );
     }
     const gatewayUrl = stripTrailingSlash(rawGateway || this.getBaseUrl());
+    if (!getSafeHttpUrl(gatewayUrl)) {
+      throw new TransportError(
+        'Invalid gateway URL: only http:// and https:// are supported.',
+        400,
+      );
+    }
     // Reuse existing clientDeviceId for the same Host + username so re-logging in from the same
     // browser does not pile up duplicate device rows; different accounts still get distinct IDs.
     const desiredUser = (params.username ?? '').trim().toLowerCase();
@@ -425,6 +507,12 @@ export class BrowserTransport implements RokBotTransport {
     }
 
     const paired = ConnectPairResponseSchema.parse(parsed);
+    if (!getSafeHttpUrl(paired.gatewayUrl)) {
+      throw new TransportError(
+        'Invalid paired gatewayUrl: only http: and https: are supported.',
+        502,
+      );
+    }
     const canonicalGateway = resolveCanonicalBrowserGatewayUrl(
       gatewayUrl,
       paired.gatewayUrl,
@@ -628,6 +716,20 @@ export class BrowserTransport implements RokBotTransport {
     const cookieFetch: typeof fetch = (input, init) =>
       this.fetchImpl(input, { ...init, credentials: 'include' });
 
+    const handleStreamError = (
+      stream: 'events' | 'notifications',
+      err: unknown,
+      nextDelayMs: number,
+    ) => {
+      const status = (err as { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        handlers.onConnection?.({ stream, state: 'closed' });
+        handlers.onAuthError?.(status);
+        return;
+      }
+      handlers.onConnection?.({ stream, state: 'connecting', retryInMs: nextDelayMs });
+    };
+
     // Copy the resume windows so a closing or parallel subscription cannot
     // consume IDs for this listener or mutate another account's cursors.
     this.eventsCursor = new SseReplayCursor(this.eventsCursor);
@@ -648,13 +750,7 @@ export class BrowserTransport implements RokBotTransport {
         handlers.onEvent(env, frame.id);
       },
       onError: (err, _attempt, nextDelayMs) => {
-        const status = (err as { status?: number })?.status;
-        if (status === 401 || status === 403) {
-          handlers.onConnection?.({ stream: 'events', state: 'closed' });
-          handlers.onAuthError?.(status);
-          return;
-        }
-        handlers.onConnection?.({ stream: 'events', state: 'connecting', retryInMs: nextDelayMs });
+        handleStreamError('events', err, nextDelayMs);
       },
       onClose: () => {
         handlers.onConnection?.({ stream: 'events', state: 'closed' });
@@ -665,6 +761,7 @@ export class BrowserTransport implements RokBotTransport {
       opts?.foreground !== false &&
       (typeof document === 'undefined' || document.visibilityState !== 'hidden');
     let lastForeground = isTabForeground();
+    let notifStreamForeground = lastForeground;
 
     const notifClient = new SseStreamClient({
       url: `${base}/notifications/events`,
@@ -695,20 +792,36 @@ export class BrowserTransport implements RokBotTransport {
         const parsed = HostSseEnvelopeSchema.safeParse(env);
         if (parsed.success) handlers.onEvent(parsed.data, frame.id);
       },
-      onError: (_err, _attempt, nextDelayMs) => {
-        handlers.onConnection?.({
-          stream: 'notifications',
-          state: 'connecting',
-          retryInMs: nextDelayMs,
-        });
+      onError: (err, _attempt, nextDelayMs) => {
+        handleStreamError('notifications', err, nextDelayMs);
       },
       onClose: () => {
         handlers.onConnection?.({ stream: 'notifications', state: 'closed' });
       },
     });
 
+    const VISIBILITY_RECONNECT_THRESHOLD_MS = 5_000;
+    const STALE_STREAM_MS = 20_000;
     let hiddenAtMs = lastForeground ? 0 : Date.now();
+    let notifHiddenTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const clearNotifHiddenTimer = () => {
+      if (notifHiddenTimer) {
+        clearTimeout(notifHiddenTimer);
+        notifHiddenTimer = null;
+      }
+    };
+
+    const shouldReconnectStream = (client: SseStreamClient, hiddenDuration: number) =>
+      !client.isConnected ||
+      hiddenDuration >= VISIBILITY_RECONNECT_THRESHOLD_MS ||
+      client.lastActivityAt === 0 ||
+      Date.now() - client.lastActivityAt >= STALE_STREAM_MS;
+
     const onOnline = () => {
+      clearNotifHiddenTimer();
+      notifStreamForeground = lastForeground;
       eventsClient.triggerReconnect();
       notifClient.triggerReconnect();
     };
@@ -716,40 +829,54 @@ export class BrowserTransport implements RokBotTransport {
       const nextFg = isTabForeground();
       if (nextFg === lastForeground) return;
       lastForeground = nextFg;
-      // Update foreground header on reconnect
+      // Update foreground header for the next connection attempt
       notifClient.setHeaders({
         ...commonHeaders,
         'x-rokbot-foreground': nextFg ? '1' : '0',
       });
-      notifClient.triggerReconnect();
       if (!nextFg) {
         hiddenAtMs = Date.now();
+        clearNotifHiddenTimer();
+        notifHiddenTimer = setTimeout(() => {
+          notifHiddenTimer = null;
+          if (disposed || lastForeground) return;
+          notifStreamForeground = false;
+          notifClient.triggerReconnect();
+        }, VISIBILITY_RECONNECT_THRESHOLD_MS);
         return;
       }
+      clearNotifHiddenTimer();
       const hiddenDuration = hiddenAtMs > 0 ? Date.now() - hiddenAtMs : 0;
       hiddenAtMs = 0;
-      if (
-        !eventsClient.isConnected ||
-        hiddenDuration >= 5_000 ||
-        eventsClient.lastActivityAt === 0 ||
-        Date.now() - eventsClient.lastActivityAt >= 20_000
-      ) {
+      if (shouldReconnectStream(eventsClient, hiddenDuration)) {
         eventsClient.triggerReconnect();
+      }
+      if (notifStreamForeground !== true || shouldReconnectStream(notifClient, hiddenDuration)) {
+        notifStreamForeground = true;
+        notifClient.triggerReconnect();
       }
     };
     const onPageShow = (ev: Event) => {
       const persisted = Boolean((ev as PageTransitionEvent).persisted);
       if (persisted) {
+        clearNotifHiddenTimer();
+        notifStreamForeground = lastForeground;
         eventsClient.triggerReconnect();
         notifClient.triggerReconnect();
         return;
       }
-      eventsClient.triggerReconnectIfStale(20_000);
-      notifClient.triggerReconnectIfStale(20_000);
+      eventsClient.triggerReconnectIfStale(STALE_STREAM_MS);
+      if (notifClient.triggerReconnectIfStale(STALE_STREAM_MS)) {
+        clearNotifHiddenTimer();
+        notifStreamForeground = lastForeground;
+      }
     };
     const onWindowFocus = () => {
-      eventsClient.triggerReconnectIfStale(20_000);
-      notifClient.triggerReconnectIfStale(20_000);
+      eventsClient.triggerReconnectIfStale(STALE_STREAM_MS);
+      if (notifClient.triggerReconnectIfStale(STALE_STREAM_MS)) {
+        clearNotifHiddenTimer();
+        notifStreamForeground = lastForeground;
+      }
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('online', onOnline);
@@ -764,6 +891,8 @@ export class BrowserTransport implements RokBotTransport {
     void notifClient.start();
 
     return () => {
+      disposed = true;
+      clearNotifHiddenTimer();
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', onOnline);
         window.removeEventListener('pageshow', onPageShow);
@@ -778,12 +907,12 @@ export class BrowserTransport implements RokBotTransport {
   }
 
   assetUrl(path: string): string {
-    if (!path) return '';
-    if (/^(https?:|data:|blob:)/i.test(path)) return path;
+    const classified = classifySafeAssetPath(path);
+    if (classified.kind === 'reject') return '';
+    if (classified.kind === 'direct') return classified.url;
     const base = this.getBaseUrl();
-    const norm = path.startsWith('/') ? path : `/${path}`;
-    if (isSameOriginUrl(base, this.getPageOrigin())) return norm;
-    return `${base}${norm}`;
+    if (isSameOriginUrl(base, this.getPageOrigin())) return classified.path;
+    return `${base}${classified.path}`;
   }
 
   resolveVncUrl(path: string): Promise<string> {

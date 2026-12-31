@@ -16,9 +16,11 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
 import dev.rokbot.app.ui.chat.clearLinkPreviewCaches
 import dev.rokbot.app.ui.chat.clearVideoPosterMemoryCache
+import dev.rokbot.app.ui.chat.prunePreviewAndViewerCache
 import dev.rokbot.app.ui.components.clearAvatarDataUriByteCache
 import dev.rokbot.app.ui.components.clearIdleAvatarRasterCache
 import dev.rokbot.nativeapp.UiChrome
+import dev.rokbot.nativeapp.ZoomImageView
 import okio.Path.Companion.toOkioPath
 import java.io.File
 import dev.rokbot.app.data.local.LocalCacheDb
@@ -30,12 +32,138 @@ import dev.rokbot.app.widget.WidgetDeckRefreshScheduler
 import dev.rokbot.nativeapp.AppContextHolder
 import dev.rokbot.nativeapp.HostApiClient
 import dev.rokbot.nativeapp.Storage
+import dev.rokbot.nativeapp.TailcatManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import java.net.URI
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+internal object CoilImageAuthPolicy {
+    private data class HttpOrigin(val scheme: String, val host: String, val port: Int)
+
+    private fun parseHttpOrigin(rawUrl: String?): HttpOrigin? {
+        val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val uri = runCatching { URI.create(trimmed) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (uri.userInfo != null) return null
+        val host = uri.host?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+        val effectivePort = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
+        return HttpOrigin(scheme, host, effectivePort)
+    }
+
+    fun sameOrigin(urlA: String?, urlB: String?): Boolean {
+        val a = parseHttpOrigin(urlA) ?: return false
+        val b = parseHttpOrigin(urlB) ?: return false
+        return a == b
+    }
+
+    fun isAllowedAuthUrl(
+        requestUrl: String?,
+        allowedOrigins: Collection<String>,
+        isKnownTailcatLoopback: (String) -> Boolean = { false }
+    ): Boolean {
+        val target = requestUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (allowedOrigins.any { sameOrigin(target, it) }) {
+            return true
+        }
+        return parseHttpOrigin(target) != null && isKnownTailcatLoopback(target)
+    }
+
+    fun pairedAllowedOrigins(context: Context, vararg extraOrigins: String?): List<String> {
+        if (!Storage.isPaired(context)) return emptyList()
+        return buildList {
+            extraOrigins.forEach { origin ->
+                val clean = origin?.trim()?.trimEnd('/')
+                if (!clean.isNullOrEmpty()) add(clean)
+            }
+            listOf(
+                Storage.getGatewayUrl(context),
+                Storage.getReportedGatewayUrl(context),
+                Storage.getDirectFallbackUrl(context)
+            ).forEach { origin ->
+                val clean = origin?.trim()?.trimEnd('/')
+                if (!clean.isNullOrEmpty()) add(clean)
+            }
+        }.distinct()
+    }
+
+    fun isKnownTailcatLoopback(context: Context, url: String): Boolean {
+        if (!Storage.isPaired(context) || !Storage.isTailcatEnabled(context)) {
+            return false
+        }
+        val port = TailcatManager.extractLoopbackPort(url)
+        return port > 0 && TailcatManager.get().isKnownTailcatPort(port)
+    }
+
+    fun buildOriginScopedClient(
+        baseClient: OkHttpClient,
+        allowedOrigins: Collection<String>,
+        isKnownTailcatLoopback: (String) -> Boolean = { false }
+    ): OkHttpClient {
+        // Re-evaluate every network hop (including redirects) so Authorization never leaks cross-origin.
+        return baseClient.newBuilder()
+            .addNetworkInterceptor { chain ->
+                val req = chain.request()
+                val reqUrl = req.url.toString()
+                val next = if (!isAllowedAuthUrl(reqUrl, allowedOrigins, isKnownTailcatLoopback) &&
+                    req.header("Authorization") != null
+                ) {
+                    req.newBuilder()
+                        .removeHeader("Authorization")
+                        .build()
+                } else {
+                    req
+                }
+                chain.proceed(next)
+            }
+            .build()
+    }
+
+    fun buildImageOkHttpClient(
+        baseClient: OkHttpClient,
+        tokenProvider: () -> String?,
+        allowedOriginsProvider: () -> List<String>,
+        isKnownTailcatLoopback: (String) -> Boolean = { false }
+    ): OkHttpClient {
+        // Use a network interceptor so every hop (including redirects) is re-evaluated
+        // against the paired Host origin and never leaks Authorization cross-origin.
+        return baseClient.newBuilder()
+            .addNetworkInterceptor { chain ->
+                val req = chain.request()
+                val reqUrl = req.url.toString()
+                val allowed = isAllowedAuthUrl(reqUrl, allowedOriginsProvider(), isKnownTailcatLoopback)
+                val next = if (allowed) {
+                    val token = tokenProvider()?.takeIf { it.isNotBlank() }
+                    if (token != null && req.header("Authorization") == null) {
+                        req.newBuilder()
+                            .header("Authorization", "Bearer $token")
+                            .build()
+                    } else {
+                        req
+                    }
+                } else {
+                    if (req.header("Authorization") != null) {
+                        req.newBuilder()
+                            .removeHeader("Authorization")
+                            .build()
+                    } else {
+                        req
+                    }
+                }
+                chain.proceed(next)
+            }
+            .build()
+    }
+}
 
 class RokBotApp : Application(), SingletonImageLoader.Factory {
     lateinit var okHttpClient: OkHttpClient
@@ -143,22 +271,23 @@ class RokBotApp : Application(), SingletonImageLoader.Factory {
             maxRequests = 32
             maxRequestsPerHost = 8
         }
-        val authClient = okHttpClient.newBuilder()
+        val baseImageClient = okHttpClient.newBuilder()
             .dispatcher(imageDispatcher)
             .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val token = Storage.getToken(context)
-                val next = if (!token.isNullOrBlank() && req.header("Authorization") == null) {
-                    req.newBuilder()
-                        .header("Authorization", "Bearer $token")
-                        .build()
-                } else {
-                    req
-                }
-                chain.proceed(next)
-            }
             .build()
+        val authClient = CoilImageAuthPolicy.buildImageOkHttpClient(
+            baseClient = baseImageClient,
+            tokenProvider = { Storage.getToken(context) },
+            allowedOriginsProvider = {
+                CoilImageAuthPolicy.pairedAllowedOrigins(
+                    context,
+                    if (::apiService.isInitialized) apiService.liveGatewayUrl.value else null
+                )
+            },
+            isKnownTailcatLoopback = { url ->
+                CoilImageAuthPolicy.isKnownTailcatLoopback(context, url)
+            }
+        )
         imageOkHttpClient = authClient
 
         return ImageLoader.Builder(context)
@@ -210,6 +339,12 @@ class RokBotApp : Application(), SingletonImageLoader.Factory {
         runCatching { clearIdleAvatarRasterCache() }
         runCatching { clearLinkPreviewCaches() }
         runCatching { clearVideoPosterMemoryCache() }
+        runCatching { ZoomImageView.clearStaticCaches() }
+        if (trimAll) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                runCatching { prunePreviewAndViewerCache(cacheDir) }
+            }
+        }
     }
 
     companion object {

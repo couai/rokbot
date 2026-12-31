@@ -607,6 +607,7 @@ describe('Milestone M3c — Deep R3 UX Alignment', () => {
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'connected', connected: true, latencyMs: 18 },
           }),
         );
@@ -617,6 +618,7 @@ describe('Milestone M3c — Deep R3 UX Alignment', () => {
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: {
               rokbotVnc: 1,
               phase: 'reconnecting',

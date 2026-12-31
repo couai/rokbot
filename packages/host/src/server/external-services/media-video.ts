@@ -1,5 +1,6 @@
 import type { FetchLike } from '../../kernel/providers/types.js';
-import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
+import { sleepAbortable } from '../../util/fetch-retry.js';
+import { assertSafeEndpointUrlSync, type DnsLookupFn } from '../../util/ssrf.js';
 import { deriveMediaEndpointForProvider, detectMediaProviderKind, getMediaProviderDescriptor } from '../media-provider-registry.js';
 import {
   getExternalOAuthResolver,
@@ -8,7 +9,16 @@ import {
   type ExternalOAuthResolver,
   type MediaProviderConfig,
 } from './config.js';
-import { readErrorSnippet } from './http.js';
+import {
+  computeCandidateAttemptTimeoutMs,
+  createSafeExternalFetch,
+  executeExternalFetchWithRetry,
+  readBoundedExternalJson,
+  readErrorSnippet,
+  resolveOAuthWithSignal,
+} from './http.js';
+
+const MAX_VIDEO_JSON_BYTES = 4 * 1024 * 1024;
 
 export async function generateMediaVideoDirect(opts: {
   provider: MediaProviderConfig;
@@ -23,8 +33,11 @@ export async function generateMediaVideoDirect(opts: {
   timeoutMs?: number;
   signal?: AbortSignal;
   fetchImpl?: FetchLike;
+  lookupFn?: DnsLookupFn;
   resolveOAuthToken?: ExternalOAuthResolver;
   dataDir?: string;
+  retryOn5xx?: boolean;
+  retryOn429?: boolean;
 }): Promise<
   | {
       ok: true;
@@ -45,7 +58,19 @@ export async function generateMediaVideoDirect(opts: {
   if (!opts.prompt?.trim()) {
     return { ok: false, error: 'Video prompt is empty' };
   }
-  const fetchFn: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+  if (opts.signal?.aborted) {
+    return { ok: false, error: 'Request aborted' };
+  }
+  const primaryFetch = createSafeExternalFetch({
+    fetchImpl: opts.fetchImpl,
+    allowLocalhost: true,
+    lookupFn: opts.lookupFn,
+  });
+  const secondaryFetch = createSafeExternalFetch({
+    fetchImpl: opts.fetchImpl,
+    allowLocalhost: false,
+    lookupFn: opts.lookupFn,
+  });
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const deadline = Date.now() + timeoutMs;
   const timeoutSig = AbortSignal.timeout(timeoutMs);
@@ -56,7 +81,7 @@ export async function generateMediaVideoDirect(opts: {
     const resolver = opts.resolveOAuthToken ?? (opts.dataDir ? getExternalOAuthResolver(opts.dataDir) : undefined);
     if (!resolver) return { ok: false, error: 'OAuth token resolver unavailable' };
     try {
-      const resolved = await resolver(provider.oauthAccountId);
+      const resolved = await resolveOAuthWithSignal(resolver, provider.oauthAccountId, signal);
       authToken = resolved.token;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'OAuth token resolution failed' };
@@ -128,32 +153,47 @@ export async function generateMediaVideoDirect(opts: {
   }
 
   try {
-    const resp = await fetchWithTransientRetry(
-      fetchFn,
-      endpoint,
+    const resp = await executeExternalFetchWithRetry(
+      () =>
+        primaryFetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          signal,
+        }),
       {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
+        delaysMs: [350],
         signal,
+        retryOn5xx: Boolean(opts.retryOn5xx),
+        retryOn429: opts.retryOn429 ?? true,
       },
-      { delaysMs: [350], signal },
     );
     if (!resp.ok) {
       const detail = await readErrorSnippet(resp);
+      await resp.body?.cancel?.().catch(() => {});
       return {
         ok: false,
         status: resp.status,
         error: detail ? `Video HTTP ${resp.status}: ${detail}` : `Video HTTP ${resp.status}`,
       };
     }
-    const initial = (await resp.json()) as Record<string, unknown>;
+    const initial = await readBoundedExternalJson<Record<string, unknown>>(
+      resp,
+      MAX_VIDEO_JSON_BYTES,
+      'Video initial response',
+    );
     const jobId = typeof initial.id === 'string' && initial.id.trim() ? initial.id.trim() : undefined;
     // Seedance acknowledges a new asynchronous task with just its ID.
     let status = typeof initial.status === 'string' ? initial.status.trim().toLowerCase() : isSeedance ? 'queued' : 'completed';
-    const pollingUrl =
-      (!isSeedance && typeof initial.polling_url === 'string' && initial.polling_url.trim()) ||
-      (jobId ? `${endpoint}/${encodeURIComponent(jobId)}` : undefined);
+    const upstreamPollingUrl =
+      !isSeedance && typeof initial.polling_url === 'string' && initial.polling_url.trim()
+        ? initial.polling_url.trim()
+        : '';
+    const isUpstreamPollingUrl = Boolean(upstreamPollingUrl);
+    if (isUpstreamPollingUrl) {
+      assertSafeEndpointUrlSync(upstreamPollingUrl, false);
+    }
+    const pollingUrl = upstreamPollingUrl || (jobId ? `${endpoint}/${encodeURIComponent(jobId)}` : undefined);
     let videoUrl = extractVideoUrl(initial);
     const initialError = jobError(initial, status, videoUrl);
     if (initialError) return { ok: false, error: initialError };
@@ -182,34 +222,48 @@ export async function generateMediaVideoDirect(opts: {
       };
     }
 
+    const pollFetchFn = isUpstreamPollingUrl ? secondaryFetch : primaryFetch;
+    const sameOriginPoll = new URL(pollingUrl).origin === new URL(endpoint).origin;
+    const pollHeaders: Record<string, string> = sameOriginPoll
+      ? {
+          Accept: 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          ...extraVidHeaders,
+          ...(provider.headers ?? {}),
+        }
+      : {
+          Accept: 'application/json',
+        };
+
     const pollIntervalMs = Math.max(100, opts.pollIntervalMs ?? 2000);
     while (Date.now() < deadline && !signal.aborted) {
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleepAbortable(Math.min(pollIntervalMs, remaining), signal);
       if (signal.aborted) break;
-      const pollResp = await fetchWithTransientRetry(
-        fetchFn,
-        pollingUrl,
-        {
-          method: 'GET',
-          headers: {
-            Accept: 'application/json',
-            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-            ...extraVidHeaders,
-            ...(provider.headers ?? {}),
-          },
-          signal,
-        },
-        { delaysMs: [350, 1000], signal, retryOn5xx: true },
+      const pollResp = await executeExternalFetchWithRetry(
+        () =>
+          pollFetchFn(pollingUrl, {
+            method: 'GET',
+            headers: pollHeaders,
+            signal,
+          }),
+        { delaysMs: [350, 1000], signal, retryOn5xx: true, retryOn429: true },
       );
       if (!pollResp.ok) {
         const detail = await readErrorSnippet(pollResp);
+        await pollResp.body?.cancel?.().catch(() => {});
         return {
           ok: false,
           status: pollResp.status,
           error: detail ? `Video poll HTTP ${pollResp.status}: ${detail}` : `Video poll HTTP ${pollResp.status}`,
         };
       }
-      const pj = (await pollResp.json()) as Record<string, unknown>;
+      const pj = await readBoundedExternalJson<Record<string, unknown>>(
+        pollResp,
+        MAX_VIDEO_JSON_BYTES,
+        'Video poll response',
+      );
       status = typeof pj.status === 'string' ? pj.status.trim().toLowerCase() : status;
       videoUrl = extractVideoUrl(pj);
       const pollError = jobError(pj, status, videoUrl);
@@ -225,6 +279,13 @@ export async function generateMediaVideoDirect(opts: {
           providerId: provider.id,
         };
       }
+    }
+
+    if (opts.signal?.aborted) {
+      return {
+        ok: false,
+        error: opts.signal.reason instanceof Error ? opts.signal.reason.message : 'Request aborted',
+      };
     }
 
     return {
@@ -249,8 +310,10 @@ export async function generateMediaVideoWithResult(
     aspectRatio?: string;
     generateAudio?: boolean;
     waitForCompletion?: boolean;
+    timeoutMs?: number;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
+    lookupFn?: DnsLookupFn;
     resolveOAuthToken?: ExternalOAuthResolver;
   },
 ): Promise<
@@ -285,10 +348,22 @@ export async function generateMediaVideoWithResult(
   const ordered = defaultId
     ? [...eligibleModels.filter((m) => m.id === defaultId), ...eligibleModels.filter((m) => m.id !== defaultId)]
     : eligibleModels;
+
+  const totalBudgetMs = opts.timeoutMs ?? 120_000;
+  const deadlineMs = Date.now() + totalBudgetMs;
   let lastError = 'Video generation failed';
-  for (const model of ordered) {
+  for (let i = 0; i < ordered.length; i++) {
+    const model = ordered[i]!;
     const provider = providersById.get(model.providerId);
     if (!provider) continue;
+    if (opts.signal?.aborted) break;
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= (i > 0 ? 1000 : 0)) break;
+    const attemptTimeoutMs = computeCandidateAttemptTimeoutMs(remainingMs, ordered.length - i, {
+      maxSingleMs: 120_000,
+      maxMultiMs: 90_000,
+      minMultiMs: 25_000,
+    });
     const defaults = provider.adapter === 'seedance' ? model.parameters : undefined;
     const res = await generateMediaVideoDirect({
       provider,
@@ -299,10 +374,14 @@ export async function generateMediaVideoWithResult(
       aspectRatio: opts.aspectRatio ?? (typeof defaults?.aspectRatio === 'string' ? defaults.aspectRatio : undefined),
       generateAudio: opts.generateAudio ?? (typeof defaults?.generateAudio === 'boolean' ? defaults.generateAudio : undefined),
       waitForCompletion: opts.waitForCompletion,
+      timeoutMs: attemptTimeoutMs,
       signal: opts.signal,
       fetchImpl: opts.fetchImpl,
+      lookupFn: opts.lookupFn,
       resolveOAuthToken: opts.resolveOAuthToken,
       dataDir,
+      retryOn5xx: i === ordered.length - 1,
+      retryOn429: i === ordered.length - 1,
     });
     if (res.ok) return res;
     lastError = res.error;
@@ -319,8 +398,10 @@ export async function generateMediaVideo(
     aspectRatio?: string;
     generateAudio?: boolean;
     waitForCompletion?: boolean;
+    timeoutMs?: number;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
+    lookupFn?: DnsLookupFn;
     resolveOAuthToken?: ExternalOAuthResolver;
   },
 ): Promise<{

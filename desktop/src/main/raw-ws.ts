@@ -108,8 +108,22 @@ function attachWsFrameLoop(opts: {
   let fragOpcode = 0;
   let fragChunks: Buffer[] = [];
 
+  const deliverMessage = (data: Buffer, isBinary: boolean) => {
+    try {
+      opts.onMessage?.(data, isBinary);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      try {
+        opts.onError?.(error);
+      } catch {
+        // ignore secondary onError failure
+      }
+      client.close(1011, 'message handler error');
+    }
+  };
+
   const parseLoop = () => {
-    while (buf.length >= 2) {
+    while (!closed && buf.length >= 2) {
       const b0 = buf[0]!;
       const b1 = buf[1]!;
       const fin = (b0 & 0x80) !== 0;
@@ -167,11 +181,11 @@ function attachWsFrameLoop(opts: {
           const isBin = fragOpcode === 0x2;
           fragChunks = [];
           fragOpcode = 0;
-          opts.onMessage?.(full, isBin);
+          deliverMessage(full, isBin);
         }
       } else if (opcode === 0x1 || opcode === 0x2) {
         if (fin) {
-          opts.onMessage?.(payload, opcode === 0x2);
+          deliverMessage(payload, opcode === 0x2);
         } else {
           fragOpcode = opcode;
           fragChunks = [payload];
@@ -315,4 +329,146 @@ export function acceptRawWebSocket(
     onClose: (code, reason) => callbacks.onClose?.(code, reason),
     onError: callbacks.onError,
   });
+}
+
+/* -------------------- Shared Tunnel HTTP/WS Validation & Forwarding -------------------- */
+
+export const ALLOWED_TUNNEL_HTTP_METHODS = new Set([
+  'GET',
+  'HEAD',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'OPTIONS',
+]);
+
+export function isValidTunnelPath(reqPath: string): boolean {
+  if (!reqPath.startsWith('/') || reqPath.startsWith('//')) return false;
+  if (/[\s\x00-\x1f\x7f\\]/.test(reqPath)) return false;
+  return true;
+}
+
+export function forwardTunnelHttpRequest(opts: {
+  msg: Record<string, unknown>;
+  port: number;
+  offlineError: string;
+  activeHttpReqs: Map<string, http.ClientRequest>;
+  sendFrame: (frame: Record<string, unknown>) => void;
+  extraHeaders?: Record<string, string>;
+}): void {
+  const { msg, port, offlineError, activeHttpReqs, sendFrame, extraHeaders } = opts;
+  const reqId = String(msg.reqId ?? '');
+  const method = String(msg.method ?? 'GET');
+  const reqPath = String(msg.path ?? '/');
+
+  if (!ALLOWED_TUNNEL_HTTP_METHODS.has(method)) {
+    sendFrame({ type: 'http_res_error', reqId, error: 'Invalid HTTP method' });
+    return;
+  }
+  if (!isValidTunnelPath(reqPath)) {
+    sendFrame({ type: 'http_res_error', reqId, error: 'Invalid HTTP path' });
+    return;
+  }
+  if (!port) {
+    sendFrame({ type: 'http_res_error', reqId, error: offlineError });
+    return;
+  }
+
+  const rawHeaders = (
+    msg.headers && typeof msg.headers === 'object' && !Array.isArray(msg.headers) ? msg.headers : {}
+  ) as Record<string, string | string[]>;
+  const fwdHeaders: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const lower = k.toLowerCase();
+    if (
+      lower === 'host' ||
+      lower === 'origin' ||
+      lower === 'connection' ||
+      lower === 'keep-alive' ||
+      lower === 'transfer-encoding' ||
+      lower === 'upgrade' ||
+      lower === 'proxy-connection' ||
+      lower === 'content-length' ||
+      lower === 'x-rokbot-local-token'
+    ) {
+      continue;
+    }
+    fwdHeaders[k] = v;
+  }
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      fwdHeaders[k] = v;
+    }
+  }
+  fwdHeaders.host = `127.0.0.1:${port}`;
+  const bodyBuf = typeof msg.body === 'string' ? Buffer.from(msg.body, 'base64') : undefined;
+  if (bodyBuf && bodyBuf.length > 0) {
+    fwdHeaders['content-length'] = String(bodyBuf.length);
+  }
+
+  const prevReq = activeHttpReqs.get(reqId);
+  if (prevReq) {
+    activeHttpReqs.delete(reqId);
+    prevReq.destroy();
+  }
+
+  let finished = false;
+  let pReq: http.ClientRequest | null = null;
+  const finishEnd = () => {
+    if (finished) return;
+    finished = true;
+    if (pReq && activeHttpReqs.get(reqId) === pReq) {
+      activeHttpReqs.delete(reqId);
+    }
+    sendFrame({ type: 'http_res_end', reqId });
+  };
+  const finishError = (errMsg: string) => {
+    if (finished) return;
+    finished = true;
+    if (pReq && activeHttpReqs.get(reqId) === pReq) {
+      activeHttpReqs.delete(reqId);
+    }
+    sendFrame({ type: 'http_res_error', reqId, error: errMsg });
+  };
+
+  try {
+    pReq = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        method,
+        path: reqPath,
+        headers: fwdHeaders,
+      },
+      (pRes) => {
+        const outHeaders: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(pRes.headers)) {
+          if (v !== undefined) outHeaders[k] = v;
+        }
+        sendFrame({
+          type: 'http_res_start',
+          reqId,
+          status: pRes.statusCode ?? 200,
+          headers: outHeaders,
+        });
+        pRes.on('data', (chunk: Buffer) => {
+          if (!finished) {
+            sendFrame({ type: 'http_res_chunk', reqId, data: chunk.toString('base64') });
+          }
+        });
+        pRes.on('end', finishEnd);
+        pRes.on('close', () => {
+          if (!finished) finishEnd();
+        });
+        pRes.on('error', (err) => finishError(err.message));
+      },
+    );
+    activeHttpReqs.set(reqId, pReq);
+    pReq.on('error', (err) => finishError(err.message));
+    if (bodyBuf && bodyBuf.length > 0) pReq.write(bodyBuf);
+    pReq.end();
+  } catch (err) {
+    finishError(err instanceof Error ? err.message : String(err));
+  }
 }

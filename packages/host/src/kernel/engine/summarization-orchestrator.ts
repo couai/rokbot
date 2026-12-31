@@ -53,6 +53,7 @@ export class BackgroundSummarizationDiscardedError extends Error {
 
 export interface SummarizableEntry {
   id?: string;
+  seq?: number;
   kind: string;
   timestampMs?: number;
   role?: string;
@@ -68,6 +69,7 @@ export interface SummarizableEntry {
 export interface BackgroundSummaryCandidate {
   prefixHash: string;
   entryCount: number;
+  compactedThroughSeq?: number;
   summary: string;
   anchoredSummary?: AnchoredCompactionSummary;
   createdAtMs: number;
@@ -76,10 +78,25 @@ export interface BackgroundSummaryCandidate {
 export interface WarmCompactionPrefix {
   messages: ChatMessage[];
   tools?: ToolSpec[];
+  baseToolCount?: number;
+}
+
+export interface AlignedPrefixMatchOptions {
+  /** Full ordered live entries from which `toArchive` was sliced, used to match an earlier valid split boundary. */
+  liveEntries?: SummarizableEntry[];
+  /** Maximum valid archive split index (inclusive) in `liveEntries`. */
+  maxSplitIndex?: number;
+  /** Validates whether `liveEntries.slice(0, candidateCount)` is a clean tool-boundary split. */
+  isValidSplit?: (candidateCount: number) => boolean;
+  /** Prior plain-text summary included when computing the prefix hash. */
+  priorSummary?: string;
+  /** Prior anchored summary included when computing the prefix hash. */
+  priorAnchored?: AnchoredCompactionSummary;
 }
 
 export type StreamSummaryFn = (params: {
   agentId: string;
+  ownerUserId?: string;
   systemPrompt: string;
   transcriptText: string;
   signal: AbortSignal;
@@ -165,9 +182,71 @@ function buildExtractiveFallbackBody(entries: SummarizableEntry[], tokensBefore?
   return buildExtractiveFallbackSummary(entries, tokensBefore);
 }
 
+function maxEntrySeq(entries: readonly SummarizableEntry[]): number {
+  let maxSeq = 0;
+  for (const item of entries) {
+    if (typeof item.seq === 'number' && item.seq > maxSeq) {
+      maxSeq = item.seq;
+    }
+  }
+  return maxSeq;
+}
+
+function matchesBackgroundCandidate(
+  candidate: { prefixHash: string; entryCount: number; compactedThroughSeq?: number },
+  currentPrefixHash: string,
+  opts?: AlignedPrefixMatchOptions,
+): boolean {
+  if (candidate.prefixHash === currentPrefixHash) return true;
+  if (
+    !opts?.liveEntries ||
+    candidate.entryCount <= 0 ||
+    candidate.entryCount > (opts.maxSplitIndex ?? opts.liveEntries.length)
+  ) {
+    return false;
+  }
+  const slice = opts.liveEntries.slice(0, candidate.entryCount);
+  if (computeEntriesPrefixHash(slice, opts.priorSummary, opts.priorAnchored) !== candidate.prefixHash) return false;
+  if (candidate.compactedThroughSeq !== undefined && maxEntrySeq(slice) !== candidate.compactedThroughSeq) {
+    return false;
+  }
+  return opts.isValidSplit ? opts.isValidSplit(candidate.entryCount) : true;
+}
+
+function isStaleBackgroundCandidate(
+  candidate: { prefixHash: string; entryCount: number; compactedThroughSeq?: number },
+  opts?: AlignedPrefixMatchOptions,
+): boolean {
+  if (!opts?.liveEntries) return false;
+  if (candidate.entryCount <= 0 || candidate.entryCount > opts.liveEntries.length) {
+    return true;
+  }
+  const slice = opts.liveEntries.slice(0, candidate.entryCount);
+  if (computeEntriesPrefixHash(slice, opts.priorSummary, opts.priorAnchored) !== candidate.prefixHash) {
+    return true;
+  }
+  if (candidate.compactedThroughSeq !== undefined && maxEntrySeq(slice) !== candidate.compactedThroughSeq) {
+    return true;
+  }
+  const maxSplit = opts.maxSplitIndex ?? opts.liveEntries.length;
+  if (candidate.entryCount <= maxSplit && opts.isValidSplit && !opts.isValidSplit(candidate.entryCount)) {
+    return true;
+  }
+  return false;
+}
+
 export class SummarizationOrchestrator {
   private readonly cachedByAgent = new Map<string, BackgroundSummaryCandidate>();
-  private readonly inFlightByAgent = new Map<string, { prefixHash: string; controller: AbortController }>();
+  private readonly inFlightByAgent = new Map<
+    string,
+    {
+      prefixHash: string;
+      entryCount: number;
+      compactedThroughSeq?: number;
+      controller: AbortController;
+      promise: Promise<void>;
+    }
+  >();
 
   constructor(private readonly isGroup?: (agentId: string) => boolean) {}
 
@@ -204,62 +283,102 @@ export class SummarizationOrchestrator {
     return computeEntriesPrefixHash(entries, priorSummary, priorAnchored);
   }
 
+  hasInFlightBackgroundSummarization(agentId: string): boolean {
+    return this.inFlightByAgent.has(agentId);
+  }
+
+  hasCachedBackgroundSummary(agentId: string): boolean {
+    return this.cachedByAgent.has(agentId);
+  }
+
   /**
    * Starts a non-blocking speculative summarization when context usage crosses 85%
    * of `summaryThresholdTokens` and no matching background job/cache already exists.
    */
   maybeStartBackgroundSummarization(params: {
     agentId: string;
-    entries: SummarizableEntry[];
+    entries: SummarizableEntry[] | (() => SummarizableEntry[]);
     priorSummary?: string;
     priorAnchored?: AnchoredCompactionSummary;
     estimatedTokens: number;
     summaryThresholdTokens: number;
     streamSummaryFn: StreamSummaryFn;
     timeoutMs?: number;
-    warmPrefix?: WarmCompactionPrefix;
+    signal?: AbortSignal;
+    warmPrefix?: WarmCompactionPrefix | (() => WarmCompactionPrefix | undefined);
   }): boolean {
+    if (params.signal?.aborted) return false;
     if (params.summaryThresholdTokens <= 0) return false;
     const triggerAt = Math.floor(params.summaryThresholdTokens * BACKGROUND_SUMMARY_THRESHOLD_RATIO);
     if (params.estimatedTokens < triggerAt) return false;
-    if (params.entries.length === 0) return false;
 
-    const prefixHash = computeEntriesPrefixHash(params.entries, params.priorSummary, params.priorAnchored);
+    const entries = typeof params.entries === 'function' ? params.entries() : params.entries;
+    if (entries.length === 0) return false;
+
+    const prefixHash = computeEntriesPrefixHash(entries, params.priorSummary, params.priorAnchored);
     const cached = this.cachedByAgent.get(params.agentId);
     if (cached && cached.prefixHash === prefixHash) return false;
 
     const existing = this.inFlightByAgent.get(params.agentId);
-    if (existing && existing.prefixHash === prefixHash) return false;
     if (existing) {
+      if (existing.prefixHash === prefixHash) return false;
+      // Mid-turn tool steps only append rows to the tail; keep the in-flight job
+      // running unless the transcript shrank or diverged before its cutoff.
+      const isTailAppendExtension =
+        entries.length > existing.entryCount &&
+        computeEntriesPrefixHash(
+          entries.slice(0, existing.entryCount),
+          params.priorSummary,
+          params.priorAnchored,
+        ) === existing.prefixHash;
+      if (isTailAppendExtension) return false;
       existing.controller.abort(new BackgroundSummarizationDiscardedError('Prefix changed'));
       this.inFlightByAgent.delete(params.agentId);
     }
 
     const transcriptText = this.formatTranscript(
       params.agentId,
-      params.entries,
+      entries,
       params.priorSummary,
       params.priorAnchored,
     );
     if (!transcriptText) return false;
 
+    const warmPrefix =
+      typeof params.warmPrefix === 'function' ? params.warmPrefix() : params.warmPrefix;
+
+    const entryCount = entries.length;
+    const compactedThroughSeq = maxEntrySeq(entries);
     const controller = new AbortController();
-    this.inFlightByAgent.set(params.agentId, { prefixHash, controller });
+    const inFlightEntry = {
+      prefixHash,
+      entryCount,
+      ...(compactedThroughSeq > 0 ? { compactedThroughSeq } : {}),
+      controller,
+      promise: Promise.resolve(),
+    };
+    this.inFlightByAgent.set(params.agentId, inFlightEntry);
 
     const timeoutMs = params.timeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS;
     const timer = setTimeout(() => {
       controller.abort(new DOMException('Background summarization timed out', 'TimeoutError'));
     }, timeoutMs);
     timer.unref?.();
+    const onOuterAbort = () => {
+      controller.abort(params.signal?.reason ?? new BackgroundSummarizationDiscardedError('Turn aborted'));
+      if (this.inFlightByAgent.get(params.agentId)?.controller === controller) {
+        this.inFlightByAgent.delete(params.agentId);
+      }
+    };
+    params.signal?.addEventListener('abort', onOuterAbort, { once: true });
 
-    const entryCount = params.entries.length;
-    void params
+    const jobPromise = params
       .streamSummaryFn({
         agentId: params.agentId,
         systemPrompt: STRUCTURED_SUMMARY_SYSTEM_PROMPT,
         transcriptText,
         signal: controller.signal,
-        ...(params.warmPrefix ? { warmPrefix: params.warmPrefix } : {}),
+        ...(warmPrefix ? { warmPrefix } : {}),
       })
       .then((raw) => {
         const current = this.inFlightByAgent.get(params.agentId);
@@ -277,6 +396,7 @@ export class SummarizationOrchestrator {
         this.cachedByAgent.set(params.agentId, {
           prefixHash,
           entryCount,
+          ...(compactedThroughSeq > 0 ? { compactedThroughSeq } : {}),
           summary: merged.summary,
           ...(merged.anchoredSummary ? { anchoredSummary: merged.anchoredSummary } : {}),
           createdAtMs: Date.now(),
@@ -287,55 +407,86 @@ export class SummarizationOrchestrator {
       })
       .finally(() => {
         clearTimeout(timer);
+        params.signal?.removeEventListener('abort', onOuterAbort);
         if (this.inFlightByAgent.get(params.agentId)?.controller === controller) {
           this.inFlightByAgent.delete(params.agentId);
         }
       });
+    inFlightEntry.promise = jobPromise;
 
     return true;
   }
 
-  /** Returns and consumes a cached background summary ONLY if its prefix matches exactly. */
+  /**
+   * Returns and consumes a cached background summary if its prefix matches exactly,
+   * or (when `opts.liveEntries` is supplied) if its prefix & `compactedThroughSeq`
+   * match an unmodified valid split prefix of `opts.liveEntries`.
+   */
   takeValidBackgroundSummary(
     agentId: string,
     currentPrefixHash: string,
+    opts?: AlignedPrefixMatchOptions,
   ): BackgroundSummaryCandidate | null {
     const cached = this.cachedByAgent.get(agentId);
     if (!cached) return null;
-    if (cached.prefixHash !== currentPrefixHash) {
+    if (matchesBackgroundCandidate(cached, currentPrefixHash, opts)) {
       this.cachedByAgent.delete(agentId);
-      return null;
+      return cached;
     }
-    this.cachedByAgent.delete(agentId);
-    return cached;
+    if (isStaleBackgroundCandidate(cached, opts)) {
+      this.cachedByAgent.delete(agentId);
+    }
+    return null;
   }
 
   /**
-   * Produces a summary for `entries`: reuses a matching background summary when available,
-   * otherwise invokes `streamSummaryFn` (if enabled), falling back cleanly to a deterministic
-   * extractive summary on error or offline/demo mode.
+   * Produces a summary for `entries`: reuses a matching background summary (or awaits a
+   * matching in-flight speculative job) when available, otherwise invokes `streamSummaryFn`
+   * (if enabled), falling back cleanly to a deterministic extractive summary on error or
+   * offline/demo mode.
    */
   async summarizeNow(params: {
     agentId: string;
+    ownerUserId?: string;
     entries: SummarizableEntry[];
+    liveEntries?: SummarizableEntry[];
+    maxSplitIndex?: number;
+    isValidSplit?: (candidateCount: number) => boolean;
     priorSummary?: string;
     priorAnchored?: AnchoredCompactionSummary;
     tokensBefore?: number;
     useLlm: boolean;
+    signal?: AbortSignal;
     streamSummaryFn?: StreamSummaryFn;
     timeoutMs?: number;
     fallbackSummary?: string;
     fallbackAnchored?: AnchoredCompactionSummary;
-    warmPrefix?: WarmCompactionPrefix;
+    warmPrefix?: WarmCompactionPrefix | (() => WarmCompactionPrefix | undefined);
+    skipBackgroundCache?: boolean;
     onPersisted?: (summary: string, source: 'background_cache' | 'llm' | 'fallback') => void;
   }): Promise<{
     summary: string;
     anchoredSummary?: AnchoredCompactionSummary;
     source: 'background_cache' | 'llm' | 'fallback';
     isSummary: true;
+    archivedCount?: number;
   }> {
+    if (params.signal?.aborted) {
+      return { summary: '', source: 'fallback', isSummary: true };
+    }
     const prefixHash = computeEntriesPrefixHash(params.entries, params.priorSummary, params.priorAnchored);
-    const cached = this.takeValidBackgroundSummary(params.agentId, prefixHash);
+    const alignOpts: AlignedPrefixMatchOptions | undefined = params.liveEntries
+      ? {
+          liveEntries: params.liveEntries,
+          ...(params.maxSplitIndex !== undefined ? { maxSplitIndex: params.maxSplitIndex } : {}),
+          ...(params.isValidSplit ? { isValidSplit: params.isValidSplit } : {}),
+          ...(params.priorSummary ? { priorSummary: params.priorSummary } : {}),
+          ...(params.priorAnchored ? { priorAnchored: params.priorAnchored } : {}),
+        }
+      : undefined;
+    const cached = params.skipBackgroundCache
+      ? null
+      : this.takeValidBackgroundSummary(params.agentId, prefixHash, alignOpts);
     if (cached) {
       params.onPersisted?.(cached.summary, 'background_cache');
       return {
@@ -343,7 +494,72 @@ export class SummarizationOrchestrator {
         ...(cached.anchoredSummary ? { anchoredSummary: cached.anchoredSummary } : {}),
         source: 'background_cache',
         isSummary: true,
+        ...(cached.entryCount < params.entries.length ? { archivedCount: cached.entryCount } : {}),
       };
+    }
+
+    const raceSignalAbort = async <T>(work: Promise<T>): Promise<{ aborted: true } | { aborted: false; value: T }> => {
+      const extSignal = params.signal;
+      if (!extSignal) return { aborted: false, value: await work };
+      if (extSignal.aborted) return { aborted: true };
+      let onAbort: (() => void) | undefined;
+      try {
+        return await Promise.race([
+          work.then((value) => ({ aborted: false as const, value })),
+          new Promise<{ aborted: true }>((resolve) => {
+            onAbort = () => resolve({ aborted: true });
+            extSignal.addEventListener('abort', onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        if (onAbort) extSignal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    if (params.useLlm && !params.skipBackgroundCache) {
+      const inFlight = this.inFlightByAgent.get(params.agentId);
+      if (inFlight) {
+        if (matchesBackgroundCandidate(inFlight, prefixHash, alignOpts)) {
+          const waitMs = params.timeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS;
+          let waitTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await raceSignalAbort(
+              Promise.race([
+                inFlight.promise,
+                new Promise<void>((resolve) => {
+                  waitTimer = setTimeout(resolve, waitMs);
+                  waitTimer.unref?.();
+                }),
+              ]),
+            );
+          } finally {
+            if (waitTimer) clearTimeout(waitTimer);
+          }
+          if (params.signal?.aborted) {
+            return { summary: '', source: 'fallback', isSummary: true };
+          }
+          const resolved = this.takeValidBackgroundSummary(params.agentId, prefixHash, alignOpts);
+          if (resolved) {
+            params.onPersisted?.(resolved.summary, 'background_cache');
+            return {
+              summary: resolved.summary,
+              ...(resolved.anchoredSummary ? { anchoredSummary: resolved.anchoredSummary } : {}),
+              source: 'background_cache',
+              isSummary: true,
+              ...(resolved.entryCount < params.entries.length ? { archivedCount: resolved.entryCount } : {}),
+            };
+          }
+          if (this.inFlightByAgent.get(params.agentId)?.controller === inFlight.controller) {
+            inFlight.controller.abort(new BackgroundSummarizationDiscardedError('Timed out awaiting speculative summary'));
+            this.inFlightByAgent.delete(params.agentId);
+          }
+        } else {
+          inFlight.controller.abort(new BackgroundSummarizationDiscardedError('Prefix changed'));
+          if (this.inFlightByAgent.get(params.agentId)?.controller === inFlight.controller) {
+            this.inFlightByAgent.delete(params.agentId);
+          }
+        }
+      }
     }
 
     const hasPrior = Boolean(params.priorAnchored || params.priorSummary?.trim());
@@ -358,14 +574,23 @@ export class SummarizationOrchestrator {
       if (transcriptText) {
         try {
           const timeoutSignal = AbortSignal.timeout(params.timeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS);
-          const raw = await params.streamSummaryFn({
-            agentId: params.agentId,
-            systemPrompt: STRUCTURED_SUMMARY_SYSTEM_PROMPT,
-            transcriptText,
-            signal: timeoutSignal,
-            ...(params.warmPrefix ? { warmPrefix: params.warmPrefix } : {}),
-          });
-          const trimmed = raw.trim();
+          const signal = params.signal ? AbortSignal.any([timeoutSignal, params.signal]) : timeoutSignal;
+          const resolvedWarmPrefix =
+            typeof params.warmPrefix === 'function' ? params.warmPrefix() : params.warmPrefix;
+          const raced = await raceSignalAbort(
+            params.streamSummaryFn({
+              agentId: params.agentId,
+              ...(params.ownerUserId ? { ownerUserId: params.ownerUserId } : {}),
+              systemPrompt: STRUCTURED_SUMMARY_SYSTEM_PROMPT,
+              transcriptText,
+              signal,
+              ...(resolvedWarmPrefix ? { warmPrefix: resolvedWarmPrefix } : {}),
+            }),
+          );
+          if (raced.aborted || params.signal?.aborted) {
+            return { summary: '', source: 'fallback', isSummary: true };
+          }
+          const trimmed = raced.value.trim();
           if (trimmed) {
             const merged = mergeCompactionOutput({
               rawOutput: trimmed,
@@ -383,9 +608,16 @@ export class SummarizationOrchestrator {
             }
           }
         } catch {
+          if (params.signal?.aborted) {
+            return { summary: '', source: 'fallback', isSummary: true };
+          }
           // Fall back gracefully when offline or compaction LLM fails.
         }
       }
+    }
+
+    if (params.signal?.aborted) {
+      return { summary: '', source: 'fallback', isSummary: true };
     }
 
     if (params.fallbackSummary !== undefined) {

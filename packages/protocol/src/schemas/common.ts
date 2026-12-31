@@ -1,5 +1,17 @@
 import { z } from 'zod';
 
+export const httpUrlSchema = z.string().url().refine(
+  (u) => {
+    try {
+      const p = new URL(u).protocol;
+      return p === 'http:' || p === 'https:';
+    } catch {
+      return false;
+    }
+  },
+  'URL must use http: or https:',
+);
+
 export const ApiFormatSchema = z.enum(['openai', 'openai-responses', 'anthropic']);
 export type ApiFormat = z.infer<typeof ApiFormatSchema>;
 
@@ -65,8 +77,8 @@ export type PairedUser = z.infer<typeof PairedUserSchema>;
 export const ConnectPairResponseSchema = z.object({
   deviceId: z.string().min(1),
   token: z.string().min(1),
-  gatewayUrl: z.string().url(),
-  notificationUrl: z.string().url(),
+  gatewayUrl: httpUrlSchema,
+  notificationUrl: httpUrlSchema,
   user: PairedUserSchema.optional(),
 }).passthrough();
 export type ConnectPairResponse = z.infer<typeof ConnectPairResponseSchema>;

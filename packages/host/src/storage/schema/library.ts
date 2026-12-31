@@ -10,6 +10,9 @@ CREATE TABLE IF NOT EXISTS canvases (
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_canvases_agent_updated ON canvases(agent_id, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_canvases_user_updated ON canvases(user_id, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_canvases_public_token ON canvases(public_token);
 
 CREATE TABLE IF NOT EXISTS canvas_annotations (
   id TEXT PRIMARY KEY,

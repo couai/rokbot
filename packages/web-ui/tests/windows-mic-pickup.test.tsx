@@ -475,4 +475,193 @@ describe('VoiceCallOverlay & Composer Windows mic pickup integration', () => {
       (window as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx;
     }
   });
+
+  it('Composer stops active dictation (recorder, raw/boosted tracks, AudioContext, RAF) on unmount', async () => {
+    const bot = makeAgent('bot-unmount-dict', 'UnmountDictBot');
+    useRosterStore.setState({ agents: [bot], selectedAgentId: 'bot-unmount-dict' });
+
+    const rawStop = vi.fn();
+    const boostedStop = vi.fn();
+    const ctxClose = vi.fn().mockResolvedValue(undefined);
+    const getUserMediaSpy = vi.fn().mockResolvedValue({
+      getTracks: () => [{ stop: rawStop }],
+      getAudioTracks: () => [{ stop: rawStop }],
+    });
+
+    const origMedia = navigator.mediaDevices;
+    const origRec = globalThis.MediaRecorder;
+    const origAudioCtx = window.AudioContext;
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame');
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: getUserMediaSpy },
+    });
+
+    class FakeAudioContext {
+      state = 'running';
+      currentTime = 0;
+      resume = vi.fn().mockResolvedValue(undefined);
+      close = ctxClose;
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      createBiquadFilter = vi.fn(() => ({
+        type: 'highpass',
+        frequency: { value: 0 },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      }));
+      createAnalyser = vi.fn(() => ({
+        fftSize: 64,
+        frequencyBinCount: 32,
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        getByteFrequencyData: vi.fn(),
+        getFloatTimeDomainData: vi.fn((arr: Float32Array) => arr.fill(0.01)),
+      }));
+      createGain = vi.fn(() => ({
+        gain: { value: 1, setTargetAtTime: vi.fn() },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      }));
+      createDynamicsCompressor = vi.fn(() => ({
+        threshold: { value: 0 },
+        knee: { value: 0 },
+        ratio: { value: 0 },
+        attack: { value: 0 },
+        release: { value: 0 },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      }));
+      createMediaStreamDestination = vi.fn(() => ({
+        stream: { getTracks: () => [{ stop: boostedStop }] },
+        disconnect: vi.fn(),
+      }));
+    }
+    (window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+
+    const recorderStopSpy = vi.fn();
+    class FakeRecorder {
+      static isTypeSupported = vi.fn(() => true);
+      state = 'inactive';
+      mimeType = 'audio/webm;codecs=opus';
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      start() {
+        this.state = 'recording';
+      }
+      stop() {
+        recorderStopSpy();
+        this.state = 'inactive';
+        // Intentionally do NOT invoke onstop synchronously to ensure unmount cleans up directly
+      }
+    }
+    (globalThis as unknown as { MediaRecorder: unknown }).MediaRecorder = FakeRecorder;
+
+    vi.spyOn(api, 'getSuggestions').mockResolvedValue({
+      enabled: false,
+      aiEnabled: false,
+      quickPhrases: [],
+      aiSuggestions: [],
+      suggestions: [],
+      items: [],
+      source: 'disabled',
+      cached: false,
+      lang: 'zh',
+      agentId: 'bot-unmount-dict',
+      requestId: 'r1',
+      historyId: 'h1',
+    });
+    vi.spyOn(api, 'listPlugins').mockResolvedValue({ ok: true, machines: [] });
+
+    try {
+      const { unmount } = render(<Composer agent={bot} />);
+      await userEvent.click(screen.getByTestId('composer-mic-btn'));
+      await waitFor(() => expect(screen.getByTestId('composer-dictation-bar')).toBeInTheDocument());
+
+      unmount();
+
+      expect(recorderStopSpy).toHaveBeenCalledTimes(1);
+      expect(rawStop).toHaveBeenCalledTimes(1);
+      expect(boostedStop).toHaveBeenCalledTimes(1);
+      expect(ctxClose).toHaveBeenCalledTimes(1);
+      expect(cancelRafSpy).toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: origMedia });
+      (globalThis as unknown as { MediaRecorder: unknown }).MediaRecorder = origRec;
+      (window as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx;
+    }
+  });
+
+  it('Composer revokes created image/video object URLs on remove, send, and unmount', async () => {
+    const bot = makeAgent('bot-blob', 'BlobBot');
+    useRosterStore.setState({ agents: [bot], selectedAgentId: 'bot-blob' });
+    useChatStore.setState({ draftByAgent: {}, entriesByAgent: {}, optimisticByAgent: {} });
+
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    let urlSeq = 0;
+    const createSpy = vi.fn(() => `blob:test-url-${++urlSeq}`);
+    const revokeSpy = vi.fn();
+    URL.createObjectURL = createSpy;
+    URL.revokeObjectURL = revokeSpy;
+
+    vi.spyOn(api, 'getSuggestions').mockResolvedValue({
+      enabled: false,
+      aiEnabled: false,
+      quickPhrases: [],
+      aiSuggestions: [],
+      suggestions: [],
+      items: [],
+      source: 'disabled',
+      cached: false,
+      lang: 'zh',
+      agentId: 'bot-blob',
+      requestId: 'r1',
+      historyId: 'h1',
+    });
+    vi.spyOn(api, 'listPlugins').mockResolvedValue({ ok: true, machines: [] });
+    vi.spyOn(api, 'uploadAttachmentChunk').mockResolvedValue({
+      committedPath: '/tmp/uploaded.png',
+    } as never);
+    vi.spyOn(api, 'sendPrompt').mockResolvedValue({ accepted: true } as never);
+
+    try {
+      const { unmount } = render(<Composer agent={bot} />);
+      const imgFile1 = new File([new Uint8Array([1, 2, 3])], 'a.png', { type: 'image/png' });
+      const vidFile = new File([new Uint8Array([4, 5, 6])], 'clip.mp4', { type: 'video/mp4' });
+
+      const fileInput = document.querySelector('input[type="file"][accept*="image/*"]') as HTMLInputElement;
+      expect(fileInput).toBeTruthy();
+
+      await act(async () => {
+        Object.defineProperty(fileInput, 'files', { value: [imgFile1, vidFile], configurable: true });
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(2));
+
+      // Remove the first (image) attachment -> revokes blob:test-url-1
+      const removeBtns = await screen.findAllByLabelText('Remove attachment');
+      await userEvent.click(removeBtns[0]!);
+      await waitFor(() => expect(revokeSpy).toHaveBeenCalledWith('blob:test-url-1'));
+
+      // Send message with remaining video attachment -> revokes blob:test-url-2
+      await userEvent.click(screen.getByTestId('composer-send-btn'));
+      await waitFor(() => expect(revokeSpy).toHaveBeenCalledWith('blob:test-url-2'));
+
+      // Attach another image and unmount without sending -> revokes blob:test-url-3
+      const imgFile2 = new File([new Uint8Array([7, 8])], 'b.png', { type: 'image/png' });
+      await act(async () => {
+        Object.defineProperty(fileInput, 'files', { value: [imgFile2], configurable: true });
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(3));
+
+      unmount();
+      expect(revokeSpy).toHaveBeenCalledWith('blob:test-url-3');
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
 });

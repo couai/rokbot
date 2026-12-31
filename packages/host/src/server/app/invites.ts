@@ -1,11 +1,30 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { hashPasswordAsync } from '../../auth/passwords.js';
 import { WEB_COOKIE_NAME } from '../../auth/service.js';
 import { badRequest, cookie, HttpError, isHttpsRequest, readJson, sendJson } from '../../util/http.js';
 import { renderInvitePageHtml, resolveInviteToken, type InviteTokenRecord } from '../invite-page.js';
 import type { RequestContext } from './context.js';
 import { resolveWebDistDir } from './static-assets.js';
+
+const MAX_INVITE_TOKENS = 500;
+
+function isInviteDead(inv: InviteTokenRecord, nowMs: number): boolean {
+  if (inv.revokedAtMs) return true;
+  if (inv.expiresAtMs && inv.expiresAtMs <= nowMs) return true;
+  const maxUses = typeof inv.maxUses === 'number' && inv.maxUses > 0 ? inv.maxUses : 1;
+  const uses = typeof inv.uses === 'number' && inv.uses > 0 ? inv.uses : 0;
+  return uses >= maxUses;
+}
+
+async function fileExistsAsync(filePath: string): Promise<boolean> {
+  try {
+    return (await fs.promises.stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
 
 async function handleInviteRedeem(ctx: RequestContext, token: string): Promise<void> {
   const { req, res, services, rateLimiter, publicOrigin } = ctx;
@@ -24,6 +43,18 @@ async function handleInviteRedeem(ctx: RequestContext, token: string): Promise<v
   const rawDeviceName = typeof body.deviceName === 'string' ? body.deviceName.trim() : '';
   const safeDeviceName = (rawDeviceName || 'Web Browser').slice(0, 80);
 
+  // Pre-validate invite and credentials and compute scrypt hash asynchronously BEFORE taking the SQLite write lock
+  const preInvites = services.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
+  const preResolution = resolveInviteToken(preInvites, token);
+  if (!preResolution.ok) {
+    throw new HttpError(preResolution.status, preResolution.message, undefined, {
+      error: preResolution.message,
+      reason: preResolution.reason,
+    });
+  }
+  services.auth.validateNewUserCredentials(username, password);
+  const passwordHash = await hashPasswordAsync(password);
+
   // Atomic check-and-increment + user creation inside a single SQLite transaction (prevents maxUses TOCTOU race)
   const redeemTx = services.db.db.transaction(() => {
     const latestInvites = services.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
@@ -34,16 +65,27 @@ async function handleInviteRedeem(ctx: RequestContext, token: string): Promise<v
         reason: resolution.reason,
       });
     }
-    const createdUser = services.auth.createUser({
+    const createdUser = services.auth.createUserWithHash({
       username,
       displayName: displayName || username,
-      password,
+      passwordHash,
       role: resolution.role,
     });
-    services.db.setJsonScope(
-      'invite_tokens',
-      latestInvites.map((i) => (i.id === resolution.invite.id ? { ...i, uses: (i.uses ?? 0) + 1 } : i)),
-    );
+    const nowMs = Date.now();
+    const updatedInvites = latestInvites
+      .map((i) => (i.id === resolution.invite.id ? { ...i, uses: (i.uses ?? 0) + 1 } : i))
+      .filter((i) => i.id === resolution.invite.id || !isInviteDead(i, nowMs));
+    let cappedInvites = updatedInvites;
+    if (updatedInvites.length > MAX_INVITE_TOKENS) {
+      const head = updatedInvites.slice(0, MAX_INVITE_TOKENS);
+      if (head.some((i) => i.id === resolution.invite.id)) {
+        cappedInvites = head;
+      } else {
+        const redeemed = updatedInvites.find((i) => i.id === resolution.invite.id)!;
+        cappedInvites = [...head.slice(0, MAX_INVITE_TOKENS - 1), redeemed];
+      }
+    }
+    services.db.setJsonScope('invite_tokens', cappedInvites);
     return { user: createdUser, invite: resolution.invite };
   });
   const { user, invite: redeemedInvite } = redeemTx();
@@ -60,7 +102,7 @@ async function handleInviteRedeem(ctx: RequestContext, token: string): Promise<v
   const headers: Record<string, string> = {};
   if (autoLogin) {
     try {
-      const loginRes = services.auth.login(
+      const loginRes = await services.auth.loginAsync(
         {
           username: user.username,
           password,
@@ -164,7 +206,7 @@ export async function handleInviteRoutes(ctx: RequestContext): Promise<boolean> 
     return true;
   }
   const webDist = resolveWebDistDir(ctx);
-  const webClientAvailable = Boolean(webDist && fs.existsSync(path.join(webDist, 'index.html')));
+  const webClientAvailable = Boolean(webDist && (await fileExistsAsync(path.join(webDist, 'index.html'))));
   const html = renderInvitePageHtml({
     token,
     hostName: os.hostname(),

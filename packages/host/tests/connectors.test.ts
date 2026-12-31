@@ -335,11 +335,21 @@ describe('Connectors Engine, Local MCPs, Remote SSE MCP, OAuth Accounts & Permis
   });
 
   it('supports POST /local/connectors/:id/authorize and GET /oauth/callback HTML postMessage + Accept JSON negotiation', async () => {
+    Object.assign(server.oauth as unknown as Record<string, unknown>, {
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ access_token: 'notion-real-tok', refresh_token: 'notion-ref', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+
     const authRes = await fetch(`${server.url}/local/connectors/notion/authorize`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         authorizeUrl: 'https://oauth.example.com/authorize',
+        tokenUrl: 'https://oauth.example.com/token',
         clientId: 'client-notion-123',
         scopes: ['read'],
       }),
@@ -375,6 +385,7 @@ describe('Connectors Engine, Local MCPs, Remote SSE MCP, OAuth Accounts & Permis
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         authorizeUrl: 'https://oauth.example.com/authorize',
+        tokenUrl: 'https://oauth.example.com/token',
         clientId: 'client-notion-123',
       }),
     });

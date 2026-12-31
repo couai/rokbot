@@ -2,12 +2,17 @@ import { EffortLevelSchema, RouteFallbackSchema, type EffortLevel, type ModelRou
 import { HostLocalBoxClient } from '../../../box/host-local-box.js';
 import { cleanAllowedHosts, syncSharedBrowserInContainerBox, syncSharedBrowserOnHost, validateSharedBrowserPayload } from '../../shared-browser-sync.js';
 import { ConnectorsManager } from '../../../connectors/manager.js';
+import { assertCallerCanSetBotToolPermissions } from '../../../connectors/manager/permissions.js';
 import { resolveEffectiveProactiveCallEnabled } from '../../../kernel/proactive.js';
 import { evaluateMemoryWrite } from '../../../kernel/engine/memory-guard.js';
 import { normalizeAvatarStyle, type AgentRecord } from '../../../storage/db.js';
+import { getDecryptedEnvForAgent } from '../../../storage/vault.js';
 import { badRequest, forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
+import { truncateUtf16Safe } from '../../../util/text-safe.js';
 import { inferPersonaArchetype, type LocalRouteContext } from './helpers.js';
 import { readProactiveBotRow, upsertProactiveBotRow } from '../../proactive-bot-helpers.js';
+
+const PROACTIVE_HISTORY_PREVIEW_MAX_CHARS = 512;
 
 export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<boolean> {
   const { req, res, pathname, method, auth, deps } = ctx;
@@ -407,16 +412,30 @@ export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<b
         const body = (await readJson(req, 512 * 1024)) as Record<string, unknown>;
         const content = typeof body.content === 'string' ? body.content : typeof body.memory === 'string' ? body.memory : null;
         if (content === null) throw badRequest('content must be a string');
+        let nextContent = content;
         if (content.trim()) {
-          const verdict = evaluateMemoryWrite({ content, source: 'manual', enforceAntiPoisoning: false });
+          let vaultPlaintexts: string[] = [];
+          try {
+            vaultPlaintexts = getDecryptedEnvForAgent(deps.db, auth.user.id, agentId).plaintexts;
+          } catch {
+            vaultPlaintexts = [];
+          }
+          const verdict = evaluateMemoryWrite({
+            content,
+            source: 'manual',
+            vaultPlaintexts,
+            enforceAntiPoisoning: false,
+          });
           if (!verdict.allowed) {
             sendJson(res, 400, { ok: false, error: verdict.code ?? 'rejected', reason: verdict.reason, hint: verdict.hint });
             return true;
           }
+          nextContent = verdict.sanitizedContent;
         }
-        const saved = deps.db.setAgentMemory(agentId, content);
-        deps.kernel.memoryEngine.reconcileMarkdownToItems('agent', agentId, content, 'manual');
+        const saved = deps.db.setAgentMemory(agentId, nextContent);
+        deps.kernel.memoryEngine.reconcileMarkdownToItems('agent', agentId, nextContent, 'manual');
         deps.db.clearPromptBaselines(agentId);
+        deps.kernel?.invalidateSentPrefixState?.(agentId);
         deps.bus.publish('memory-updated', { agentId, userId: auth.user.id, scope: 'agent', action: 'replace' }, { ownerUserId: auth.user.id, agentId });
         const items = deps.db.listMemoryItems({
           owners: [{ scope: 'agent', ownerId: agentId }],
@@ -481,6 +500,7 @@ export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<b
       const policy = deps.db.setAgentMemoryPolicy(agentId, patch);
       if (patch.sharedMemoryAccess !== undefined) {
         deps.db.clearPromptBaselines(agentId);
+        deps.kernel?.invalidateSentPrefixState?.(agentId);
       }
       deps.bus.publish('memory-updated', { agentId, userId: auth.user.id, scope: 'agent', action: 'policy' }, { ownerUserId: auth.user.id, agentId });
       sendJson(res, 200, { ok: true, agentId, learnEnabled: policy.learnEnabled, policy });
@@ -511,13 +531,12 @@ export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<b
       }
       if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
         const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+        const patch = body as Parameters<ConnectorsManager['setBotToolPermissions']>[1];
+        assertCallerCanSetBotToolPermissions(deps.db, auth.user.role, patch);
         sendJson(
           res,
           200,
-          deps.connectors.setBotToolPermissions(
-            agentId,
-            body as Parameters<ConnectorsManager['setBotToolPermissions']>[1],
-          ),
+          deps.connectors.setBotToolPermissions(agentId, patch),
         );
         return true;
       }
@@ -681,11 +700,12 @@ export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<b
       const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
       const botCfg = readProactiveBotRow(deps.db, agentId, { includeDegradation: false });
       const persona = inferPersonaArchetype(rec, botCfg?.styleOverride !== 'auto' ? botCfg?.styleOverride : undefined);
-      const preview =
+      const rawPreview =
         (typeof body.promptHint === 'string' && body.promptHint.trim()) ||
         (typeof body.hint === 'string' && body.hint.trim()) ||
         (typeof body.prompt === 'string' && body.prompt.trim()) ||
         `Proactive test from ${rec.name}`;
+      const preview = truncateUtf16Safe(rawPreview, PROACTIVE_HISTORY_PREVIEW_MAX_CHARS);
       const decision: 'sent' | 'silent' | 'superseded' = rec.isRunning ? 'superseded' : 'sent';
       const atMs = Date.now();
       const histKey = `proactive_history:${auth.user.id}`;
@@ -702,7 +722,7 @@ export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<b
       });
       deps.db.setJsonScope(histKey, curHist.slice(0, 100));
       if (decision === 'sent') {
-        deps.rpc.internalLocalApplicationRpc('rokbot.proactive.trigger', { agentId, promptHint: preview }, auth);
+        deps.rpc.internalLocalApplicationRpc('rokbot.proactive.trigger', { agentId, promptHint: rawPreview }, auth);
       }
       sendJson(res, 200, { ok: true, agentId, decision, preview, archetype: persona.archetype, atMs });
       return true;

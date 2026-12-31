@@ -157,8 +157,14 @@ fun PairingScreen(
     val usernameBringIntoView = remember { BringIntoViewRequester() }
     val passwordBringIntoView = remember { BringIntoViewRequester() }
 
-    var showPairingForm by remember(state.isPaired, initialHost, initialUsername, forceLoginForm) {
-        mutableStateOf(forceLoginForm || !state.isPaired || !initialHost.isNullOrBlank() || !initialUsername.isNullOrBlank())
+    var showPairingForm by remember(state.isPaired, initialHost, initialUsername, initialPassword, forceLoginForm) {
+        mutableStateOf(
+            forceLoginForm ||
+                !state.isPaired ||
+                !initialHost.isNullOrBlank() ||
+                !initialUsername.isNullOrBlank() ||
+                !initialPassword.isNullOrBlank()
+        )
     }
     var keepPreviousAccount by remember(forceLoginForm) { mutableStateOf(forceLoginForm) }
     var hostInput by remember {
@@ -177,6 +183,23 @@ fun PairingScreen(
     var showPassword by remember { mutableStateOf(false) }
     var useTailcat by remember { mutableStateOf(false) }
     var scannedTailcatLink by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(initialHost, initialUsername, initialPassword) {
+        if (!initialHost.isNullOrBlank()) {
+            hostInput = initialHost
+            if (TailcatManager.looksLikeTailcatInput(initialHost)) {
+                scannedTailcatLink = initialHost
+                useTailcat = true
+            } else {
+                scannedTailcatLink = null
+            }
+        }
+        if (!initialUsername.isNullOrBlank()) {
+            username = initialUsername
+        }
+        if (!initialPassword.isNullOrBlank()) {
+            password = initialPassword
+        }
+    }
     var showQrScanner by remember { mutableStateOf(false) }
     var isPairing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }

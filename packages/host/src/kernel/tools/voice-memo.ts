@@ -282,10 +282,10 @@ export function startVoiceMemoSynthesis(runner: ToolRunnerAccess, params: {
       }
 
       const attDir = path.join(runner.db.agentsDir, params.convId, 'attachments');
-      fs.mkdirSync(attDir, { recursive: true });
+      await fs.promises.mkdir(attDir, { recursive: true });
       const fileName = `${Date.now()}-${uuid().slice(0, 8)}-voice_note.${ext}`;
       const absPath = path.join(attDir, fileName);
-      fs.writeFileSync(absPath, audioBuf);
+      await fs.promises.writeFile(absPath, audioBuf);
 
       runner.db.db
         .prepare(

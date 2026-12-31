@@ -211,6 +211,7 @@ function asFiniteNumber(v: unknown): number | undefined {
 }
 
 const MAX_STDERR_CHARS = 4096;
+const MAX_STDOUT_BUF_CHARS = 16 * 1024 * 1024;
 const DEFAULT_INIT_TIMEOUT_MS = 12_000;
 const DEFAULT_CALL_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_IMAGE_DIM = 1440;
@@ -271,9 +272,35 @@ export class TryCuaDriverClient {
       ...(this.env ? { env: this.env } : {}),
     }) as ChildProcessByStdio<Writable, Readable, Readable>;
 
+    child.stdin?.on('error', () => {});
+
     child.stdout.on('data', (chunk: Buffer | string) => {
       if (this.proc !== child) return;
-      this.stdoutBuf += String(chunk);
+      const text = String(chunk);
+      if (this.stdoutBuf.length + text.length > MAX_STDOUT_BUF_CHARS) {
+        this.proc = null;
+        this.initPromise = null;
+        this.cachedTools = [];
+        this.stdoutBuf = '';
+        this.rejectAllPending(new Error(`cua-driver mcp stdout buffer exceeded ${MAX_STDOUT_BUF_CHARS} bytes`));
+        try {
+          child.stdin.end();
+        } catch {
+          // ignore
+        }
+        try {
+          child.stdout.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.stdoutBuf += text;
       let nl = this.stdoutBuf.indexOf('\n');
       while (nl !== -1) {
         const line = this.stdoutBuf.slice(0, nl).trim();
@@ -359,6 +386,7 @@ export class TryCuaDriverClient {
         this.pending.delete(id);
         reject(new Error(`cua-driver mcp timeout after ${timeoutMs}ms on ${method}`));
       }, timeoutMs);
+      timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
       try {
         const line = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
@@ -406,6 +434,7 @@ export class TryCuaDriverClient {
   private killCurrentChild(): void {
     const child = this.proc;
     this.proc = null;
+    this.stdoutBuf = '';
     if (child) {
       try {
         child.stdin.end();

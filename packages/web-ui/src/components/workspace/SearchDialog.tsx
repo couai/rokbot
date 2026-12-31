@@ -175,10 +175,20 @@ export const SearchDialog: React.FC = () => {
   const [fileResults, setFileResults] = useState<SearchMediaItem[]>([]);
   const [fileCursor, setFileCursor] = useState<string | undefined>(undefined);
   const [allRoutines, setAllRoutines] = useState<RoutineHit[]>([]);
-  const [routinesLoaded, setRoutinesLoaded] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const routinesAbortRef = useRef<AbortController | null>(null);
+  const routinesPromiseRef = useRef<{
+    targetsKey: string;
+    promise: Promise<{ items: RoutineHit[]; allFailed: boolean; aborted: boolean }>;
+  } | null>(null);
+  const routinesCacheRef = useRef<{
+    targetsKey: string;
+    items: RoutineHit[];
+    loaded: boolean;
+  }>({ targetsKey: '', items: [], loaded: false });
+  const lastRetryTickRef = useRef(0);
 
   const agentMap = useMemo(() => {
     const m = new Map<string, AgentSummary>();
@@ -189,6 +199,10 @@ export const SearchDialog: React.FC = () => {
   const visibleAgents = useMemo(
     () => agents.filter((a) => !a.isHiddenFromSidebar),
     [agents],
+  );
+  const visibleAgentsKey = useMemo(
+    () => visibleAgents.map((a) => a.id).join(','),
+    [visibleAgents],
   );
 
   // Instant local Bots & Groups quick-jump filtering (with fuzzy fallback ranking)
@@ -285,42 +299,134 @@ export const SearchDialog: React.FC = () => {
     [query, settingsCtx, lang],
   );
 
-  // Reset cached routines when dialog closes or retry is triggered
+  // Abort and reset cached routines when dialog closes or unmounts
   useEffect(() => {
     if (!open) {
-      setRoutinesLoaded(false);
+      routinesAbortRef.current?.abort();
+      routinesAbortRef.current = null;
+      routinesPromiseRef.current = null;
+      routinesCacheRef.current = { targetsKey: '', items: [], loaded: false };
+      lastRetryTickRef.current = 0;
       setAllRoutines([]);
     }
+    return () => {
+      routinesAbortRef.current?.abort();
+      routinesAbortRef.current = null;
+      routinesPromiseRef.current = null;
+    };
   }, [open]);
 
-  const fetchAllRoutines = useCallback(async (): Promise<{
-    items: RoutineHit[];
-    allFailed: boolean;
-  }> => {
-    if (visibleAgents.length === 0) return { items: [], allFailed: false };
-    const settled = await Promise.allSettled(
-      visibleAgents.map(async (ag) => {
-        const list = await api.getAgentAutomations(ag.id);
-        return (Array.isArray(list) ? list : []).map((r) => ({
-          ...r,
-          agentName: ag.name,
-        }));
-      }),
-    );
-    const items: RoutineHit[] = [];
-    let succeeded = 0;
-    for (const res of settled) {
-      if (res.status === 'fulfilled') {
-        succeeded += 1;
-        items.push(...res.value);
+  const getOrFetchAllRoutines = useCallback(
+    (
+      force = false,
+    ): Promise<{ items: RoutineHit[]; allFailed: boolean; aborted: boolean }> => {
+      if (visibleAgents.length === 0) {
+        return Promise.resolve({ items: [], allFailed: false, aborted: false });
       }
-    }
-    return { items, allFailed: succeeded === 0 };
-  }, [visibleAgents]);
+      if (force) {
+        routinesAbortRef.current?.abort();
+        routinesAbortRef.current = null;
+        routinesPromiseRef.current = null;
+        routinesCacheRef.current = { targetsKey: '', items: [], loaded: false };
+      } else {
+        if (
+          routinesCacheRef.current.loaded &&
+          routinesCacheRef.current.targetsKey === visibleAgentsKey
+        ) {
+          return Promise.resolve({
+            items: routinesCacheRef.current.items,
+            allFailed: false,
+            aborted: false,
+          });
+        }
+        if (
+          routinesPromiseRef.current &&
+          routinesPromiseRef.current.targetsKey === visibleAgentsKey
+        ) {
+          return routinesPromiseRef.current.promise;
+        }
+      }
+
+      if (routinesAbortRef.current) {
+        routinesAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      routinesAbortRef.current = controller;
+      const targets = visibleAgents;
+      const targetsKeySnapshot = visibleAgentsKey;
+      const CONCURRENCY_LIMIT = 4;
+
+      const promise = new Promise<{
+        items: RoutineHit[];
+        allFailed: boolean;
+        aborted: boolean;
+      }>((resolve) => {
+        if (controller.signal.aborted) {
+          resolve({ items: [], allFailed: false, aborted: true });
+          return;
+        }
+        const onAbort = () => {
+          resolve({ items: [], allFailed: false, aborted: true });
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+
+        const items: RoutineHit[] = [];
+        let nextIdx = 0;
+        let succeeded = 0;
+        const workerCount = Math.min(CONCURRENCY_LIMIT, targets.length);
+
+        const runWorker = async () => {
+          while (!controller.signal.aborted) {
+            const idx = nextIdx++;
+            if (idx >= targets.length) break;
+            const ag = targets[idx]!;
+            try {
+              const list = await api.getAgentAutomations(ag.id);
+              if (controller.signal.aborted) break;
+              succeeded += 1;
+              if (Array.isArray(list)) {
+                for (const r of list) {
+                  items.push({ ...r, agentName: ag.name });
+                }
+              }
+            } catch {
+              // ignore individual agent failure
+            }
+          }
+        };
+
+        void Promise.all(Array.from({ length: workerCount }, () => runWorker())).then(() => {
+          controller.signal.removeEventListener('abort', onAbort);
+          if (controller.signal.aborted) {
+            resolve({ items: [], allFailed: false, aborted: true });
+            return;
+          }
+          const allFailed = succeeded === 0;
+          if (!allFailed) {
+            routinesCacheRef.current = {
+              targetsKey: targetsKeySnapshot,
+              items,
+              loaded: true,
+            };
+          }
+          if (routinesPromiseRef.current?.promise === promise) {
+            routinesPromiseRef.current = null;
+          }
+          resolve({ items, allFailed, aborted: false });
+        });
+      });
+
+      routinesPromiseRef.current = { targetsKey: targetsKeySnapshot, promise };
+      return promise;
+    },
+    [visibleAgents, visibleAgentsKey],
+  );
 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    const forceRoutineRetry = retryTick !== lastRetryTickRef.current;
+    lastRetryTickRef.current = retryTick;
     setErrorMsg(null);
     const timer = setTimeout(() => {
       const q = query.trim();
@@ -331,16 +437,15 @@ export const SearchDialog: React.FC = () => {
       }
 
       if (tab === 'routines') {
-        if (routinesLoaded && retryTick === 0) {
-          setLoading(false);
-          return;
-        }
-        setLoading(true);
-        void fetchAllRoutines()
-          .then(({ items, allFailed }) => {
-            if (cancelled) return;
+        const alreadyCached =
+          !forceRoutineRetry &&
+          routinesCacheRef.current.loaded &&
+          routinesCacheRef.current.targetsKey === visibleAgentsKey;
+        if (!alreadyCached) setLoading(true);
+        void getOrFetchAllRoutines(forceRoutineRetry)
+          .then(({ items, allFailed, aborted }) => {
+            if (cancelled || aborted) return;
             setAllRoutines(items);
-            setRoutinesLoaded(true);
             if (allFailed && visibleAgents.length > 0) {
               setErrorMsg(bi('搜索例行任务失败，请重试', 'Failed to load routines, please retry', lang));
             }
@@ -424,9 +529,7 @@ export const SearchDialog: React.FC = () => {
       }
 
       setLoading(true);
-      const routinesPromise = routinesLoaded
-        ? Promise.resolve({ items: allRoutines, allFailed: false })
-        : fetchAllRoutines();
+      const routinesPromise = getOrFetchAllRoutines(forceRoutineRetry);
 
       void Promise.allSettled([
         api.searchMessages({ query: q, limit: 30 }),
@@ -457,11 +560,8 @@ export const SearchDialog: React.FC = () => {
             setFileCursor(undefined);
           }
 
-          if (routineRes.status === 'fulfilled') {
+          if (routineRes.status === 'fulfilled' && !routineRes.value.aborted) {
             setAllRoutines(routineRes.value.items);
-            if (!routineRes.value.allFailed) {
-              setRoutinesLoaded(true);
-            }
           }
         })
         .finally(() => {
@@ -479,10 +579,9 @@ export const SearchDialog: React.FC = () => {
     mediaKind,
     retryTick,
     lang,
-    routinesLoaded,
-    allRoutines,
-    fetchAllRoutines,
+    getOrFetchAllRoutines,
     visibleAgents.length,
+    visibleAgentsKey,
   ]);
 
   const handleLoadMoreMessages = async () => {

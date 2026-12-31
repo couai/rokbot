@@ -1,5 +1,19 @@
 import type { HostDatabase } from '../storage/db.js';
+import { badRequest } from '../util/http.js';
 import type { McpStore } from './store.js';
+
+const VALID_HANDOFF_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export function sanitizeHandoffId(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw badRequest('Invalid handoff_id');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || !VALID_HANDOFF_ID_RE.test(trimmed)) {
+    throw badRequest('Invalid handoff_id format');
+  }
+  return trimmed;
+}
 import {
   assertMcpAgentAccess,
   listAccessibleMcpAgents,
@@ -110,7 +124,8 @@ export function createBuiltinMcpResources(deps: BuiltinMcpResourceDeps): {
         return m?.[1] ? { handoffId: decodeURIComponent(m[1]) } : null;
       },
       read: async (uri, params, auth) => {
-        const handoff = deps.store.getHandoff(auth.user.id, params.handoffId ?? '');
+        const handoffId = sanitizeHandoffId(params.handoffId ?? '');
+        const handoff = deps.store.getHandoff(auth.user.id, handoffId);
         if (handoff?.agentId) {
           assertMcpAgentAccess(auth, deps.db, handoff.agentId);
         }
@@ -150,7 +165,9 @@ export function createBuiltinMcpResources(deps: BuiltinMcpResourceDeps): {
       requiredScope: 'handoff',
       arguments: [{ name: 'handoff_id', description: 'Handoff ID (defaults to latest).', required: false }],
       get: async (args, auth) => {
-        const id = args.handoff_id?.trim() || 'latest';
+        const id = args.handoff_id !== undefined && String(args.handoff_id).trim() !== ''
+          ? sanitizeHandoffId(args.handoff_id)
+          : 'latest';
         const handoff = deps.store.getHandoff(auth.user.id, id);
         if (handoff?.agentId) {
           assertMcpAgentAccess(auth, deps.db, handoff.agentId);
@@ -209,6 +226,10 @@ export function createBuiltinMcpResources(deps: BuiltinMcpResourceDeps): {
         if (args.agent_id?.trim()) {
           assertMcpAgentAccess(auth, deps.db, args.agent_id.trim());
         }
+        const safeHandoffId =
+          args.handoff_id !== undefined && String(args.handoff_id).trim() !== ''
+            ? sanitizeHandoffId(args.handoff_id)
+            : '';
         return {
           description: 'Report progress back to RokBot',
           messages: [
@@ -216,8 +237,8 @@ export function createBuiltinMcpResources(deps: BuiltinMcpResourceDeps): {
               role: 'user',
               content: {
                 type: 'text',
-                text: args.handoff_id
-                  ? `Call rokbot_handoff_complete(handoffId: "${args.handoff_id}", summary: "...", details: "...", artifacts: [...]) to report your final results back to RokBot.`
+                text: safeHandoffId
+                  ? `Call rokbot_handoff_complete(handoffId: "${safeHandoffId}", summary: "...", details: "...", artifacts: [...]) to report your final results back to RokBot.`
                   : `Call rokbot_chat_post(agentId: "${args.agent_id ?? ''}", title: "Progress Report", content: "...", mode: "note") and rokbot_notify if user attention is needed.`,
               },
             },

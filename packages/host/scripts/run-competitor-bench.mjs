@@ -22,5 +22,9 @@ try {
   const { main } = await import(pathToFileURL(path.join(scratch, 'main.mjs')).href);
   process.exitCode = await main(root, scratch, process.argv.slice(2).filter(arg => arg !== '--'));
 } finally {
-  fs.rmSync(scratch, { recursive: true, force: true });
+  try {
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch {
+    // Ignore transient ENOTEMPTY from detached background child clones during scratch cleanup.
+  }
 }

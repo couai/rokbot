@@ -1,4 +1,4 @@
-import type { ContextMode, ModelProvider, ScenarioKey } from '@rokbot/protocol';
+import type { CompactionDefaults, ContextMode, ModelProvider, ScenarioKey } from '@rokbot/protocol';
 import type { ModelVisionCapability } from '../model-catalog.js';
 import type { LlmProvider } from '../providers/types.js';
 
@@ -12,6 +12,8 @@ export interface ResolvedCandidate {
   summaryThresholdTokens: number;
   /** Already the effective mode: `inherit` profiles resolve to the global default here. */
   contextMode?: ContextMode;
+  /** Global defaults already read when resolving this candidate (avoids a duplicate DB read per step). */
+  compactionDefaults?: CompactionDefaults;
   supportsVision?: boolean;
   visionCapability?: ModelVisionCapability;
   inputModalities?: string[];

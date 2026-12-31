@@ -283,10 +283,48 @@ type CachedListing = {
 export const TOOL_LOOKUP_CACHE_LIMIT = 8;
 
 const immutableCatalogByCopy = new WeakMap<readonly ToolSpec[], readonly ToolSpec[]>();
+const filteredCatalogCache = new WeakMap<readonly ToolSpec[], Map<string, readonly ToolSpec[]>>();
+const FILTERED_CATALOG_CACHE_MAX_VARIANTS = 16;
 
 /** Resolve the immutable cached catalog reference backing a slice returned by `ToolLookupCache.get()`. */
 export function unwrapImmutableToolCatalog(tools: readonly ToolSpec[]): readonly ToolSpec[] {
   return immutableCatalogByCopy.get(tools) ?? tools;
+}
+
+/**
+ * Derive and cache a frozen filtered view of an immutable tool catalog keyed by
+ * `(baseCatalog, filterKey)` so downstream WeakMap caches keyed on catalog identity
+ * hit across repeated turns with the same policy filter.
+ */
+export function filterImmutableToolCatalog(
+  tools: readonly ToolSpec[],
+  filterKey: string,
+  predicate: (tool: ToolSpec) => boolean,
+): ToolSpec[] {
+  const baseCatalog = unwrapImmutableToolCatalog(tools);
+  const isBackedByCachedCatalog = baseCatalog !== tools || Object.isFrozen(tools);
+  if (!isBackedByCachedCatalog) {
+    return tools.filter(predicate);
+  }
+  let byFilter = filteredCatalogCache.get(baseCatalog);
+  let filtered = byFilter?.get(filterKey);
+  if (!filtered) {
+    filtered = Object.freeze(baseCatalog.filter(predicate));
+    if (!byFilter) {
+      byFilter = new Map();
+      filteredCatalogCache.set(baseCatalog, byFilter);
+    } else if (byFilter.size >= FILTERED_CATALOG_CACHE_MAX_VARIANTS) {
+      const oldestKey = byFilter.keys().next().value;
+      if (oldestKey !== undefined) byFilter.delete(oldestKey);
+    }
+    byFilter.set(filterKey, filtered);
+  } else if (byFilter && byFilter.size > 1) {
+    byFilter.delete(filterKey);
+    byFilter.set(filterKey, filtered);
+  }
+  const copy = filtered.slice();
+  immutableCatalogByCopy.set(copy, filtered);
+  return copy;
 }
 
 /** One current catalog per caller/conversation/vision scope, owned by one host. */

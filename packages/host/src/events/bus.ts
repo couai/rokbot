@@ -1,11 +1,14 @@
 import type { ServerResponse } from 'node:http';
 import type { HostDatabase, UserRole } from '../storage/db.js';
+import { sendJson } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 
 const MAX_SSE_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
 const MAX_REPLAY_EVENTS = 150;
 const MAX_REPLAY_BYTES = 512 * 1024;
 const MAX_RETIRED_ANCHORS = 4096;
+export const MAX_SSE_STREAMS_PER_USER = 64;
+export const MAX_SSE_STREAMS_GLOBAL = 1024;
 
 export interface BufferedEvent {
   id: string;
@@ -16,10 +19,12 @@ export interface BufferedEvent {
   ownerUserId?: string;
   /** Optional agentId for per-user agent visibility checks. */
   agentId?: string;
+  /** Admin-only events are restricted to subscribers with role === 'admin'. */
+  adminOnly?: boolean;
   createdAtMs: number;
 }
 
-type ReplayAnchor = Pick<BufferedEvent, 'seq' | 'channel' | 'ownerUserId' | 'agentId'>;
+type ReplayAnchor = Pick<BufferedEvent, 'seq' | 'channel' | 'ownerUserId' | 'agentId' | 'adminOnly'>;
 type SseFrame = Pick<BufferedEvent, 'id' | 'channel' | 'payload'>;
 
 function bufferedEventId(): string {
@@ -30,6 +35,20 @@ function bufferedEventId(): string {
 
 function serializeFrame({ id, channel, payload }: SseFrame): string {
   return `id: ${id}\ndata: ${JSON.stringify({ channel, payload })}\n\n`;
+}
+
+function bindCloseOnce(res: ServerResponse, cb: () => void): void {
+  const maybeOnce = (res as unknown as { once?: (event: string, listener: () => void) => unknown }).once;
+  if (typeof maybeOnce === 'function') {
+    maybeOnce.call(res, 'close', cb);
+    return;
+  }
+  let fired = false;
+  res.on('close', () => {
+    if (fired) return;
+    fired = true;
+    cb();
+  });
 }
 
 interface EventSubscriber {
@@ -56,6 +75,7 @@ interface SimpleSseSubscriber {
   id: string;
   res: ServerResponse;
   userId: string;
+  deviceId: string | null;
   timer: NodeJS.Timeout;
 }
 
@@ -69,82 +89,109 @@ export class EventBus {
   private readonly pluginSubscribers = new Set<SimpleSseSubscriber>();
   private readonly notifSettingsSubscribers = new Set<SimpleSseSubscriber>();
   private readonly keepaliveMs: number;
+  private readonly maxStreamsPerUser: number;
+  private readonly maxStreamsGlobal: number;
 
   constructor(
     private readonly db: HostDatabase,
-    opts: { keepaliveMs?: number } = {},
+    opts: { keepaliveMs?: number; maxStreamsPerUser?: number; maxStreamsGlobal?: number } = {},
   ) {
     this.keepaliveMs = opts.keepaliveMs ?? 15_000;
+    this.maxStreamsPerUser = Math.max(1, Math.floor(opts.maxStreamsPerUser ?? MAX_SSE_STREAMS_PER_USER));
+    this.maxStreamsGlobal = Math.max(1, Math.floor(opts.maxStreamsGlobal ?? MAX_SSE_STREAMS_GLOBAL));
+  }
+
+  private closeMatchingSubscribers<T extends { res: ServerResponse; timer: NodeJS.Timeout }>(
+    set: Set<T>,
+    predicate: (sub: T) => boolean,
+  ): void {
+    for (const sub of [...set]) {
+      if (!predicate(sub)) continue;
+      clearInterval(sub.timer);
+      set.delete(sub);
+      try {
+        sub.res.end();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private pruneDeadSubscribers<T extends { res: ServerResponse; timer: NodeJS.Timeout }>(set: Set<T>): void {
+    for (const sub of [...set]) {
+      if (sub.res.destroyed || sub.res.writableEnded) {
+        this.dropSubscriber(set, sub);
+      }
+    }
+  }
+
+  private canAcceptStream(res: ServerResponse, userId: string): boolean {
+    if (res.destroyed || res.writableEnded) return false;
+    this.pruneDeadSubscribers(this.subscribers);
+    this.pruneDeadSubscribers(this.notifSubscribers);
+    this.pruneDeadSubscribers(this.pluginSubscribers);
+    this.pruneDeadSubscribers(this.notifSettingsSubscribers);
+
+    const total =
+      this.subscribers.size +
+      this.notifSubscribers.size +
+      this.pluginSubscribers.size +
+      this.notifSettingsSubscribers.size;
+    if (total >= this.maxStreamsGlobal) {
+      sendJson(res, 429, { error: 'too many concurrent SSE streams' });
+      return false;
+    }
+
+    let userStreams = 0;
+    for (const sub of this.subscribers) if (sub.userId === userId) userStreams += 1;
+    for (const sub of this.notifSubscribers) if (sub.userId === userId) userStreams += 1;
+    for (const sub of this.pluginSubscribers) if (sub.userId === userId) userStreams += 1;
+    for (const sub of this.notifSettingsSubscribers) if (sub.userId === userId) userStreams += 1;
+
+    if (userStreams >= this.maxStreamsPerUser) {
+      sendJson(res, 429, { error: `too many concurrent SSE streams for user (max ${this.maxStreamsPerUser})` });
+      return false;
+    }
+    return true;
   }
 
   closeAll(): void {
-    for (const sub of this.subscribers) {
-      clearInterval(sub.timer);
-      sub.res.end();
-    }
-    this.subscribers.clear();
-    for (const sub of this.notifSubscribers) {
-      clearInterval(sub.timer);
-      sub.res.end();
-    }
-    this.notifSubscribers.clear();
-    for (const sub of this.pluginSubscribers) {
-      clearInterval(sub.timer);
-      sub.res.end();
-    }
-    this.pluginSubscribers.clear();
-    for (const sub of this.notifSettingsSubscribers) {
-      clearInterval(sub.timer);
-      sub.res.end();
-    }
-    this.notifSettingsSubscribers.clear();
+    this.closeMatchingSubscribers(this.subscribers, () => true);
+    this.closeMatchingSubscribers(this.notifSubscribers, () => true);
+    this.closeMatchingSubscribers(this.pluginSubscribers, () => true);
+    this.closeMatchingSubscribers(this.notifSettingsSubscribers, () => true);
   }
 
   disconnectUser(userId: string): void {
-    for (const sub of [...this.subscribers]) {
-      if (sub.userId === userId) {
-        clearInterval(sub.timer);
-        this.subscribers.delete(sub);
-        try {
-          sub.res.end();
-        } catch {
-          // ignore
-        }
-      }
+    this.closeMatchingSubscribers(this.subscribers, (sub) => sub.userId === userId);
+    this.closeMatchingSubscribers(this.notifSubscribers, (sub) => sub.userId === userId);
+    this.closeMatchingSubscribers(this.pluginSubscribers, (sub) => sub.userId === userId);
+    this.closeMatchingSubscribers(this.notifSettingsSubscribers, (sub) => sub.userId === userId);
+  }
+
+  disconnectDevice(deviceId: string): void {
+    if (!deviceId) return;
+    this.closeMatchingSubscribers(this.subscribers, (sub) => sub.deviceId === deviceId);
+    this.closeMatchingSubscribers(this.notifSubscribers, (sub) => sub.deviceId === deviceId);
+    this.closeMatchingSubscribers(this.pluginSubscribers, (sub) => sub.deviceId === deviceId);
+    this.closeMatchingSubscribers(this.notifSettingsSubscribers, (sub) => sub.deviceId === deviceId);
+  }
+
+  disconnectOtherUserDevices(userId: string, keepDeviceId: string | null): void {
+    if (!keepDeviceId) {
+      this.disconnectUser(userId);
+      return;
     }
-    for (const sub of [...this.notifSubscribers]) {
-      if (sub.userId === userId) {
-        clearInterval(sub.timer);
-        this.notifSubscribers.delete(sub);
-        try {
-          sub.res.end();
-        } catch {
-          // ignore
-        }
-      }
-    }
-    for (const sub of [...this.pluginSubscribers]) {
-      if (sub.userId === userId) {
-        clearInterval(sub.timer);
-        this.pluginSubscribers.delete(sub);
-        try {
-          sub.res.end();
-        } catch {
-          // ignore
-        }
-      }
-    }
-    for (const sub of [...this.notifSettingsSubscribers]) {
-      if (sub.userId === userId) {
-        clearInterval(sub.timer);
-        this.notifSettingsSubscribers.delete(sub);
-        try {
-          sub.res.end();
-        } catch {
-          // ignore
-        }
-      }
-    }
+    this.closeMatchingSubscribers(this.subscribers, (sub) => sub.userId === userId && sub.deviceId !== keepDeviceId);
+    this.closeMatchingSubscribers(this.notifSubscribers, (sub) => sub.userId === userId && sub.deviceId !== keepDeviceId);
+    this.closeMatchingSubscribers(
+      this.pluginSubscribers,
+      (sub) => sub.userId === userId && sub.deviceId !== null && sub.deviceId !== keepDeviceId,
+    );
+    this.closeMatchingSubscribers(
+      this.notifSettingsSubscribers,
+      (sub) => sub.userId === userId && sub.deviceId !== null && sub.deviceId !== keepDeviceId,
+    );
   }
 
   hasForegroundClient(userId: string): boolean {
@@ -182,10 +229,10 @@ export class EventBus {
     return ids;
   }
 
-  private rememberAnchor(id: string, { seq, channel, ownerUserId, agentId }: ReplayAnchor): void {
+  private rememberAnchor(id: string, { seq, channel, ownerUserId, agentId, adminOnly }: ReplayAnchor): void {
     // Never retain the superseded transcript payload. Even a single streaming
     // entry or a burst of connections can generate many more IDs than events.
-    this.retiredAnchors.set(id, { seq, channel, ownerUserId, agentId });
+    this.retiredAnchors.set(id, { seq, channel, ownerUserId, agentId, adminOnly });
     if (this.retiredAnchors.size > MAX_RETIRED_ANCHORS) {
       this.retiredAnchors.delete(this.retiredAnchors.keys().next().value!);
     }
@@ -206,7 +253,7 @@ export class EventBus {
   publish(
     channel: string,
     payload: unknown,
-    opts: { ownerUserId?: string; agentId?: string } = {},
+    opts: { ownerUserId?: string; agentId?: string; adminOnly?: boolean } = {},
   ): string {
     // API_CONTRACT §7.2: voice-call-stream is never delivered to devices
     if (channel === 'voice-call-stream') return '';
@@ -219,6 +266,7 @@ export class EventBus {
       payload,
       ownerUserId: opts.ownerUserId,
       agentId: opts.agentId,
+      adminOnly: opts.adminOnly,
       createdAtMs: Date.now(),
     };
     const isStreamingTranscriptUpdate =
@@ -250,10 +298,59 @@ export class EventBus {
       this.appendEvent(evt);
     }
 
+    if (this.subscribers.size === 0) return id;
+
+    let agentOwnerLookupDone = false;
+    let cachedAgentOwner: string | null = null;
+    const resolveAgentOwner = (agentId: string): string | null => {
+      if (!agentOwnerLookupDone) {
+        agentOwnerLookupDone = true;
+        cachedAgentOwner = this.db.getAgentRecord(agentId)?.ownerUserId ?? null;
+      }
+      return cachedAgentOwner;
+    };
+
+    const pObj = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+    const isDynamicAgents = channel === 'agents' && pObj !== null && Boolean(pObj.__dynamicAgents);
+    const needsUserScope =
+      pObj !== null &&
+      !isDynamicAgents &&
+      ((channel === 'model-config' && typeof pObj.changedAgentId === 'string') ||
+        (channel === 'host-settings' &&
+          (Array.isArray(pObj.pinnedAgentIds) || Array.isArray(pObj.sidebarSections))) ||
+        (channel !== 'host-settings' && Array.isArray(pObj.namedBots)));
+    const needsSlimKey =
+      pObj !== null &&
+      !isDynamicAgents &&
+      ((channel === 'agents' && Array.isArray(pObj.agents)) ||
+        (channel === 'agent-upserted' && pObj.agent !== null && typeof pObj.agent === 'object'));
+
+    let sharedFrame: string | undefined;
+    const scopedFrames = isDynamicAgents || needsUserScope || needsSlimKey ? new Map<string, string>() : null;
+
     for (const sub of this.subscribers) {
-      if (!this.canSeeEvent(sub, evt)) continue;
-      const outPayload = this.transformPayloadForSubscriber(sub, channel, payload);
-      this.writeSseFrame(sub.res, { id, channel, payload: outPayload });
+      if (!this.canSeeEvent(sub, evt, resolveAgentOwner)) continue;
+      let frame: string;
+      if (!scopedFrames) {
+        if (sharedFrame === undefined) {
+          sharedFrame = serializeFrame({ id, channel, payload });
+        }
+        frame = sharedFrame;
+      } else {
+        const key = isDynamicAgents
+          ? `${sub.role}:${sub.slimAvatars}:${sub.userId}`
+          : `${needsUserScope ? sub.userId : ''}:${needsSlimKey ? (sub.slimAvatars ? 1 : 0) : ''}`;
+        let cached = scopedFrames.get(key);
+        if (cached === undefined) {
+          const outPayload = this.transformPayloadForSubscriber(sub, channel, payload);
+          cached = serializeFrame({ id, channel, payload: outPayload });
+          scopedFrames.set(key, cached);
+        }
+        frame = cached;
+      }
+      if (!this.writeSseFrame(sub.res, frame)) {
+        this.dropSubscriber(this.subscribers, sub);
+      }
     }
     return id;
   }
@@ -281,7 +378,9 @@ export class EventBus {
         frame = serializeFrame({ id, channel: 'agents', payload });
         frames.set(scope, frame);
       }
-      this.writeSseFrame(sub.res, frame);
+      if (!this.writeSseFrame(sub.res, frame)) {
+        this.dropSubscriber(this.subscribers, sub);
+      }
     }
   }
 
@@ -343,8 +442,11 @@ export class EventBus {
     channelsQuery?: string | null;
     lastEventId?: string | null;
     slimAvatars: boolean;
-  }): void {
+  }): boolean {
     const { res, userId, deviceId = null, role, channelsQuery, lastEventId, slimAvatars } = params;
+    if (!this.canAcceptStream(res, userId)) {
+      return false;
+    }
     const channels =
       channelsQuery && channelsQuery.trim().length > 0
         ? new Set(
@@ -366,7 +468,7 @@ export class EventBus {
       Connection: 'keep-alive',
     });
     if (!this.writeSseFrame(res, 'retry: 1000\n\n')) {
-      return;
+      return false;
     }
 
     const sub: EventSubscriber = {
@@ -384,10 +486,11 @@ export class EventBus {
         this.dropSubscriber(this.subscribers, sub);
       }
     }, this.keepaliveMs);
+    timer.unref?.();
     sub.timer = timer;
     this.subscribers.add(sub);
 
-    res.on('close', () => {
+    bindCloseOnce(res, () => {
       clearInterval(timer);
       this.subscribers.delete(sub);
     });
@@ -397,17 +500,26 @@ export class EventBus {
       const frames = this.replayFrames(sub, after);
       if (frames) {
         for (const frame of frames) {
-          if (!this.writeSseFrame(res, frame)) return;
+          if (!this.writeSseFrame(res, frame)) {
+            this.dropSubscriber(this.subscribers, sub);
+            return false;
+          }
         }
       } else {
         // Unknown, evicted, unauthorized or over budget. Never send a partial replay.
         if (!channels || channels.has('agents')) {
           const payload = this.buildAgentsPayloadForUser(userId, role, slimAvatars);
-          if (!this.writeSseFrame(res, { id: uuid(), channel: 'agents', payload })) return;
+          if (!this.writeSseFrame(res, { id: uuid(), channel: 'agents', payload })) {
+            this.dropSubscriber(this.subscribers, sub);
+            return false;
+          }
         }
         if (!channels || channels.has('tray')) {
           const payload = { trays: this.db.listTrays(userId) };
-          if (!this.writeSseFrame(res, { id: uuid(), channel: 'tray', payload })) return;
+          if (!this.writeSseFrame(res, { id: uuid(), channel: 'tray', payload })) {
+            this.dropSubscriber(this.subscribers, sub);
+            return false;
+          }
         }
       }
     }
@@ -418,8 +530,12 @@ export class EventBus {
       const id = uuid();
       const channel = 'box-disk-pressure';
       this.rememberAnchor(id, { seq: this.currentSeq, channel, ownerUserId: userId });
-      this.writeSseFrame(res, { id, channel, payload: null });
+      if (!this.writeSseFrame(res, { id, channel, payload: null })) {
+        this.dropSubscriber(this.subscribers, sub);
+        return false;
+      }
     }
+    return true;
   }
 
   private replayFrames(sub: EventSubscriber, after: string): string[] | null {
@@ -447,8 +563,11 @@ export class EventBus {
     deviceId: string | null;
     foreground: boolean;
     lastEventId?: string | null;
-  }): void {
+  }): boolean {
     const { res, userId, deviceId, foreground, lastEventId } = params;
+    if (!this.canAcceptStream(res, userId)) {
+      return false;
+    }
     res.setTimeout?.(0);
     res.socket?.setTimeout?.(0);
     res.socket?.setNoDelay?.(true);
@@ -460,7 +579,7 @@ export class EventBus {
       Connection: 'keep-alive',
     });
     if (!this.writeSseFrame(res, 'retry: 1000\n\n')) {
-      return;
+      return false;
     }
 
     if (deviceId && !foreground) {
@@ -484,10 +603,11 @@ export class EventBus {
         this.dropSubscriber(this.notifSubscribers, sub);
       }
     }, this.keepaliveMs);
+    timer.unref?.();
     sub.timer = timer;
     this.notifSubscribers.add(sub);
 
-    res.on('close', () => {
+    bindCloseOnce(res, () => {
       clearInterval(timer);
       this.notifSubscribers.delete(sub);
     });
@@ -536,10 +656,11 @@ export class EventBus {
         };
         if (!this.writeSseFrame(res, `id: ${notif.id}\nevent: notification\ndata: ${JSON.stringify(notif)}\n\n`)) {
           this.dropSubscriber(this.notifSubscribers, sub);
-          return;
+          return false;
         }
       }
     }
+    return true;
   }
 
   subscribeSimpleStream(
@@ -547,7 +668,11 @@ export class EventBus {
     res: ServerResponse,
     userId: string,
     initialPayload?: unknown,
-  ): void {
+    deviceId: string | null = null,
+  ): boolean {
+    if (!this.canAcceptStream(res, userId)) {
+      return false;
+    }
     res.setTimeout?.(0);
     res.socket?.setTimeout?.(0);
     res.socket?.setNoDelay?.(true);
@@ -559,11 +684,11 @@ export class EventBus {
       Connection: 'keep-alive',
     });
     if (!this.writeSseFrame(res, 'retry: 1000\n\n')) {
-      return;
+      return false;
     }
     if (initialPayload !== undefined) {
       if (!this.writeSseFrame(res, `id: ${uuid()}\ndata: ${JSON.stringify(initialPayload)}\n\n`)) {
-        return;
+        return false;
       }
     }
     const set = kind === 'plugins' ? this.pluginSubscribers : this.notifSettingsSubscribers;
@@ -571,6 +696,7 @@ export class EventBus {
       id: uuid(),
       res,
       userId,
+      deviceId,
       timer: undefined as unknown as NodeJS.Timeout,
     };
     const timer = setInterval(() => {
@@ -578,17 +704,28 @@ export class EventBus {
         this.dropSubscriber(set, sub);
       }
     }, this.keepaliveMs);
+    timer.unref?.();
     sub.timer = timer;
     set.add(sub);
-    res.on('close', () => {
+    bindCloseOnce(res, () => {
       clearInterval(timer);
       set.delete(sub);
     });
+    return true;
   }
 
-  private canSeeEvent(sub: EventSubscriber, evt: ReplayAnchor & { payload?: unknown }): boolean {
+  private canSeeEvent(
+    sub: EventSubscriber,
+    evt: ReplayAnchor & { payload?: unknown },
+    resolveAgentOwner?: (agentId: string) => string | null,
+  ): boolean {
     if (sub.channels && !sub.channels.has(evt.channel)) return false;
-    // Fail-closed operational channels: admin-only unless explicitly owned by subscriber
+    if (evt.adminOnly && sub.role !== 'admin') return false;
+    // Fail-closed operational channels: box-updating is strictly admin-only;
+    // other operational channels are admin-only unless explicitly owned by subscriber.
+    if (evt.channel === 'box-updating') {
+      return sub.role === 'admin';
+    }
     if (evt.channel === 'forever-box' || evt.channel === 'desktop-update-command' || evt.channel === 'desktop-update-status') {
       if (evt.ownerUserId) return evt.ownerUserId === sub.userId;
       return sub.role === 'admin';
@@ -598,9 +735,11 @@ export class EventBus {
       return false;
     }
     if (evt.agentId) {
-      const rec = this.db.getAgentRecord(evt.agentId);
+      const ownerUserId = resolveAgentOwner
+        ? resolveAgentOwner(evt.agentId)
+        : (this.db.getAgentRecord(evt.agentId)?.ownerUserId ?? null);
       // Fail-closed: if agent was deleted or belongs to another user, do not leak event
-      if (!rec || rec.ownerUserId !== sub.userId) {
+      if (ownerUserId === null || ownerUserId !== sub.userId) {
         return false;
       }
     }

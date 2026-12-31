@@ -127,20 +127,24 @@ export const ADMIN_UI_PRIMARY_USAGE_JS = `
       return (n / 1000).toFixed(n >= 10000 ? 1 : 2).replace(/\\.?0+$/, '') + 's';
     };
     var fmtSpeedTps = function (item) {
+      var hasServerTps = item.outputTokensPerSec !== undefined;
       var tps = (item.outputTokensPerSec != null && isFinite(Number(item.outputTokensPerSec)) && Number(item.outputTokensPerSec) > 0)
         ? Number(item.outputTokensPerSec)
         : null;
-      if (tps == null) {
+      if (tps == null && !hasServerTps) {
         var outTok = Number(item.output || item.outputTokens || 0);
+        var reasonTok = Number(item.reasoning || item.reasoningTokens || 0);
+        var visibleOut = Math.max(0, (isFinite(outTok) ? outTok : 0) - (isFinite(reasonTok) && reasonTok > 0 ? reasonTok : 0));
         var genMs = (item.generationMs != null && isFinite(Number(item.generationMs)) && Number(item.generationMs) > 0)
           ? Number(item.generationMs)
           : null;
         var durMs = (item.durationMs != null && isFinite(Number(item.durationMs)) && Number(item.durationMs) > 0)
           ? Number(item.durationMs)
           : null;
-        var effMs = (genMs != null && !(genMs <= 1 && durMs != null && durMs > 50)) ? genMs : durMs;
-        if (outTok > 0 && effMs != null && effMs > 0) {
-          tps = Math.round((outTok / (effMs / 1000)) * 10) / 10;
+        var minValidGenMs = durMs != null ? Math.max(50, 0.05 * durMs) : 50;
+        var effMs = (genMs != null && genMs >= minValidGenMs) ? genMs : durMs;
+        if (visibleOut > 0 && effMs != null && effMs > 0) {
+          tps = Math.round((visibleOut / (effMs / 1000)) * 10) / 10;
         }
       }
       if (tps == null || !isFinite(tps) || tps <= 0) return '—';
@@ -324,7 +328,7 @@ export const ADMIN_UI_PRIMARY_USAGE_JS = `
       '</div>' +
       '<div class="table-wrap"><table><thead><tr>' +
       '<th>' + esc(t('时间', 'Time')) + '</th><th>Bot</th><th>' + esc(t('场景', 'Scene')) + '</th><th>' + esc(t('模型', 'Model')) + '</th><th>' + esc(t('服务商', 'Provider')) + '</th>' +
-      '<th>Input</th><th>Output</th><th>' + esc(t('缓存命中率', 'Cache Hit')) + '</th><th>' + esc(t('费用', 'Cost')) + '</th><th>' + esc(t('首字延迟', 'TTFT')) + '</th><th>' + esc(t('Token 速度', 'Speed')) + '</th><th>' + esc(t('耗时', 'Latency')) + '</th><th>' + esc(t('状态', 'Status')) + '</th>' +
+      '<th>Input</th><th>Output</th><th>' + esc(t('缓存命中率', 'Cache Hit')) + '</th><th>' + esc(t('费用', 'Cost')) + '</th><th title="' + esc(t('首次可见输出延迟（不含思考缓冲阶段）', 'Time to first visible output (excludes buffered reasoning)')) + '">' + esc(t('首字延迟', 'TTFT')) + '</th><th>' + esc(t('Token 速度', 'Speed')) + '</th><th>' + esc(t('耗时', 'Latency')) + '</th><th>' + esc(t('状态', 'Status')) + '</th>' +
       '</tr></thead><tbody>' +
       (rowsHtml || '<tr><td colspan="13" style="color:var(--text-muted);text-align:center;padding:24px">' + esc(t('当前筛选条件下暂无用量记录', 'No usage records for the current filter')) + '</td></tr>') +
       '</tbody></table></div>' +

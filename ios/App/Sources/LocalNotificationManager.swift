@@ -434,13 +434,17 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         if response.actionIdentifier == Self.incomingCallAcceptActionId,
            let agentId, !agentId.isEmpty,
            let callId, !callId.isEmpty {
-            let acceptLink = "rokbot-local://agent/\(agentId)?voice=1&incomingCallId=\(callId)&callAction=accept"
+            let acceptLink = "rokbot-local://agent/\(agentId)?voice=1&incomingCallId=\(callId)"
             Task { @MainActor in
+                let verifiedToken = AppSessionViewModel.issueVerifiedIncomingCallAcceptToken(agentId: agentId, callId: callId)
                 self.cancelIncomingCallNotification(callId: callId)
                 NotificationCenter.default.post(
                     name: .rokBotOpenDeepLinkFromNotification,
                     object: nil,
-                    userInfo: ["deepLink": acceptLink]
+                    userInfo: [
+                        "deepLink": acceptLink,
+                        "verifiedIncomingCallToken": verifiedToken,
+                    ]
                 )
             }
             completionHandler()

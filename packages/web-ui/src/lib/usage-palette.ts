@@ -371,18 +371,25 @@ export function formatCacheHitPct(rate: number | null | undefined): string {
 export function resolveRequestOutputTps(item: {
   outputTokensPerSec?: unknown;
   output?: unknown;
+  reasoning?: unknown;
   generationMs?: unknown;
   durationMs?: unknown;
 }): number | null {
-  if (
-    typeof item.outputTokensPerSec === 'number' &&
-    Number.isFinite(item.outputTokensPerSec) &&
-    item.outputTokensPerSec > 0
-  ) {
-    return item.outputTokensPerSec;
+  if (item.outputTokensPerSec !== undefined) {
+    return typeof item.outputTokensPerSec === 'number' &&
+      Number.isFinite(item.outputTokensPerSec) &&
+      item.outputTokensPerSec > 0
+      ? item.outputTokensPerSec
+      : null;
   }
-  const output = Number(item.output ?? 0);
-  if (!Number.isFinite(output) || output <= 0) return null;
+  const rawOutput = Number(item.output ?? 0);
+  const rawReasoning = Number(item.reasoning ?? 0);
+  const visibleOutput = Math.max(
+    0,
+    (Number.isFinite(rawOutput) ? rawOutput : 0) -
+      (Number.isFinite(rawReasoning) && rawReasoning > 0 ? rawReasoning : 0),
+  );
+  if (visibleOutput <= 0) return null;
   const genMs =
     typeof item.generationMs === 'number' && Number.isFinite(item.generationMs) && item.generationMs > 0
       ? item.generationMs
@@ -391,9 +398,10 @@ export function resolveRequestOutputTps(item: {
     typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) && item.durationMs > 0
       ? item.durationMs
       : null;
-  const effMs = genMs !== null && !(genMs <= 1 && durMs !== null && durMs > 50) ? genMs : durMs;
+  const minValidGenMs = durMs !== null ? Math.max(50, 0.05 * durMs) : 50;
+  const effMs = genMs !== null && genMs >= minValidGenMs ? genMs : durMs;
   if (effMs === null || effMs <= 0) return null;
-  return Math.round((output / (effMs / 1000)) * 10) / 10;
+  return Math.round((visibleOutput / (effMs / 1000)) * 10) / 10;
 }
 
 export function formatLatencyMs(ms?: number | null): string {

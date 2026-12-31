@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
-import { assertSafeFetchUrl } from '../util/ssrf.js';
+import {
+  assertSafeFetchAddresses,
+  assertSafeFetchUrl,
+  createPinnedFetch,
+  readBoundedResponseText,
+} from '../util/ssrf.js';
 
 export { assertSafeFetchUrl };
 import type { ConnectorToolDef } from '@rokbot/protocol';
@@ -13,6 +18,21 @@ import type { FetchLike } from '../kernel/providers/types.js';
 const execFileAsync = promisify(execFile);
 
 export const LOCAL_MCP_IDS = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'mcp-fetch']);
+const SKIP_SEARCH_DIRS = new Set(['.git', 'node_modules']);
+const MAX_SEARCH_FILES = 2000;
+const MAX_SEARCH_TOTAL_BYTES = 16 * 1024 * 1024;
+const BLOCKED_FETCH_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'upgrade',
+  'te',
+  'trailer',
+  'proxy-authorization',
+  'proxy-connection',
+]);
 
 export function isLocalMcpId(id: string | null | undefined): boolean {
   return Boolean(id && LOCAL_MCP_IDS.has(id));
@@ -24,7 +44,7 @@ export function getLocalMcpTools(presetId: string): ConnectorToolDef[] {
 
 /* ------------------------ Path Jail (mcp-filesystem) ------------------------ */
 
-export function resolveJailedPath(rootDir: string, userPath: string, forWrite = false): string {
+function validateJailedRelativePath(userPath: string): string {
   if (typeof userPath !== 'string' || userPath.includes('\0')) {
     throw new Error('Invalid path');
   }
@@ -36,6 +56,20 @@ export function resolveJailedPath(rootDir: string, userPath: string, forWrite = 
   if (segments.some((s) => s === '..')) {
     throw new Error(`Path traversal rejected: '..' not allowed (${trimmed})`);
   }
+  return trimmed;
+}
+
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveJailedPath(rootDir: string, userPath: string, forWrite = false): string {
+  const trimmed = validateJailedRelativePath(userPath);
 
   fs.mkdirSync(rootDir, { recursive: true });
   const realRoot = fs.realpathSync(rootDir);
@@ -73,6 +107,46 @@ export function resolveJailedPath(rootDir: string, userPath: string, forWrite = 
   return candidate;
 }
 
+/** Resolve and validate a user path inside `rootDir` using non-blocking fs.promises APIs. */
+export async function resolveJailedPathAsync(rootDir: string, userPath: string, forWrite = false): Promise<string> {
+  const trimmed = validateJailedRelativePath(userPath);
+
+  await fs.promises.mkdir(rootDir, { recursive: true });
+  const realRoot = await fs.promises.realpath(rootDir);
+  const candidate = path.resolve(realRoot, trimmed);
+  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+    throw new Error(`Path escapes jailed rootDir: ${trimmed}`);
+  }
+
+  if (await pathExistsAsync(candidate)) {
+    const realTarget = await fs.promises.realpath(candidate);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      throw new Error(`Symlink escape rejected: ${trimmed}`);
+    }
+    return realTarget;
+  }
+
+  // Walk upward to verify nearest existing ancestor is inside realRoot (catches symlinked parent dirs)
+  let cur = path.dirname(candidate);
+  while (cur && cur.length >= realRoot.length) {
+    if (await pathExistsAsync(cur)) {
+      const realAnc = await fs.promises.realpath(cur);
+      if (realAnc !== realRoot && !realAnc.startsWith(realRoot + path.sep)) {
+        throw new Error(`Symlink parent escape rejected: ${trimmed}`);
+      }
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  if (!forWrite) {
+    throw new Error(`Path not found: ${trimmed}`);
+  }
+  return candidate;
+}
+
 /* ------------------------ SQLite Read-Only Guard ------------------------ */
 
 const READ_ONLY_SQL_RE = /^(select|with|explain|pragma\s+table_info|pragma\s+database_list)\b/i;
@@ -90,11 +164,65 @@ export function assertReadOnlySql(sql: string): string {
   return cleaned;
 }
 
+async function resolveSqliteDbPathAsync(
+  rootDir: string,
+  defaultWorkspaceDir: string,
+  rawDbPath: string,
+  hasExplicitRootDir: boolean,
+): Promise<string> {
+  if (!rawDbPath || rawDbPath.includes('\0')) {
+    throw new Error('Invalid SQLite dbPath');
+  }
+  if (hasExplicitRootDir) {
+    await fs.promises.mkdir(rootDir, { recursive: true });
+    const realRoot = await fs.promises.realpath(rootDir);
+    if (!path.isAbsolute(rawDbPath)) {
+      return resolveJailedPathAsync(realRoot, rawDbPath);
+    }
+    if (!(await pathExistsAsync(rawDbPath))) {
+      throw new Error(`SQLite file not found: ${rawDbPath}`);
+    }
+    const realTarget = await fs.promises.realpath(rawDbPath);
+    if (!realTarget.startsWith(realRoot + path.sep)) {
+      throw new Error(`SQLite dbPath escapes jailed rootDir: ${rawDbPath}`);
+    }
+    return realTarget;
+  }
+
+  if (!path.isAbsolute(rawDbPath)) {
+    return resolveJailedPathAsync(defaultWorkspaceDir, rawDbPath);
+  }
+
+  if (!(await pathExistsAsync(rawDbPath))) {
+    throw new Error(`SQLite file not found: ${rawDbPath}`);
+  }
+  await fs.promises.mkdir(defaultWorkspaceDir, { recursive: true });
+  const realWorkspace = await fs.promises.realpath(defaultWorkspaceDir);
+  const realDataDir = path.dirname(realWorkspace);
+  const realTarget = await fs.promises.realpath(rawDbPath);
+  const baseName = path.basename(realTarget).toLowerCase();
+  if (baseName.startsWith('host.db') || baseName.startsWith('host.sqlite')) {
+    throw new Error('Access to host internal SQLite database is forbidden');
+  }
+  const insideWorkspace = realTarget.startsWith(realWorkspace + path.sep);
+  const directChildOfDataDir = path.dirname(realTarget) === realDataDir;
+  if (!insideWorkspace && !directChildOfDataDir) {
+    throw new Error(`SQLite dbPath escapes allowed root: ${rawDbPath}`);
+  }
+  return realTarget;
+}
+
 /* ---------------------------- Tool Execution ---------------------------- */
 
 export interface LocalMcpExecutionResult {
   output: unknown;
   isError?: boolean;
+}
+
+const SEARCH_YIELD_INTERVAL = 32;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise<void>((r) => setImmediate(r));
 }
 
 export async function executeLocalMcpTool(params: {
@@ -104,62 +232,93 @@ export async function executeLocalMcpTool(params: {
   config: Record<string, unknown>;
   defaultWorkspaceDir: string;
   fetchImpl?: FetchLike;
+  signal?: AbortSignal;
 }): Promise<LocalMcpExecutionResult> {
-  const { presetId, toolName, args, config, defaultWorkspaceDir } = params;
+  const { presetId, toolName, args, config, defaultWorkspaceDir, signal } = params;
+  signal?.throwIfAborted();
   const rootDir =
     typeof config.rootDir === 'string' && config.rootDir.trim()
       ? path.resolve(config.rootDir.trim())
       : defaultWorkspaceDir;
 
   if (presetId === 'mcp-filesystem') {
-    fs.mkdirSync(rootDir, { recursive: true });
+    await fs.promises.mkdir(rootDir, { recursive: true });
+    signal?.throwIfAborted();
     if (toolName === 'fs_list_dir') {
-      const target = resolveJailedPath(rootDir, String(args.path ?? '.'));
-      const entries = fs.readdirSync(target, { withFileTypes: true }).map((d) => {
+      const target = await resolveJailedPathAsync(rootDir, String(args.path ?? '.'));
+      signal?.throwIfAborted();
+      const dirents = await fs.promises.readdir(target, { withFileTypes: true });
+      const entries: { name: string; type: string; size: number }[] = [];
+      for (let i = 0; i < dirents.length; i++) {
+        if (i > 0 && i % SEARCH_YIELD_INTERVAL === 0) {
+          await yieldToEventLoop();
+        }
+        signal?.throwIfAborted();
+        const d = dirents[i]!;
         const full = path.join(target, d.name);
         let size = 0;
         if (d.isFile()) {
           try {
-            size = fs.statSync(full).size;
+            size = (await fs.promises.stat(full)).size;
           } catch {
             size = 0;
           }
         }
-        return {
+        entries.push({
           name: d.name,
           type: d.isDirectory() ? 'dir' : d.isSymbolicLink() ? 'symlink' : 'file',
           size,
-        };
-      });
+        });
+      }
       return { output: { rootDir, path: String(args.path ?? '.'), entries } };
     }
 
     if (toolName === 'fs_read_file') {
-      const target = resolveJailedPath(rootDir, String(args.path ?? ''));
-      const stat = fs.statSync(target);
+      const target = await resolveJailedPathAsync(rootDir, String(args.path ?? ''));
+      signal?.throwIfAborted();
+      const stat = await fs.promises.stat(target);
       if (stat.isDirectory()) throw new Error('Target is a directory');
-      const maxBytes = typeof args.maxBytes === 'number' ? Math.max(1, Math.min(2 * 1024 * 1024, args.maxBytes)) : 512 * 1024;
-      const buf = fs.readFileSync(target);
-      const truncated = buf.length > maxBytes;
-      const slice = truncated ? buf.subarray(0, maxBytes) : buf;
+      const maxBytes =
+        typeof args.maxBytes === 'number' && Number.isFinite(args.maxBytes)
+          ? Math.max(1, Math.min(2 * 1024 * 1024, Math.floor(args.maxBytes)))
+          : 512 * 1024;
+      const toRead = Math.min(stat.size, maxBytes);
+      const buf = Buffer.allocUnsafe(toRead);
+      let bytesRead = 0;
+      if (toRead > 0) {
+        const fh = await fs.promises.open(target, 'r');
+        try {
+          while (bytesRead < toRead) {
+            signal?.throwIfAborted();
+            const { bytesRead: n } = await fh.read(buf, bytesRead, toRead - bytesRead, bytesRead);
+            if (n <= 0) break;
+            bytesRead += n;
+          }
+        } finally {
+          await fh.close();
+        }
+      }
+      const slice = bytesRead < toRead ? buf.subarray(0, bytesRead) : buf;
       return {
         output: {
           path: String(args.path),
           content: slice.toString('utf8'),
-          sizeBytes: buf.length,
-          truncated,
+          sizeBytes: stat.size,
+          truncated: stat.size > maxBytes,
         },
       };
     }
 
     if (toolName === 'fs_write_file') {
-      const target = resolveJailedPath(rootDir, String(args.path ?? ''), true);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const target = await resolveJailedPathAsync(rootDir, String(args.path ?? ''), true);
+      signal?.throwIfAborted();
+      await fs.promises.mkdir(path.dirname(target), { recursive: true });
+      signal?.throwIfAborted();
       const content = String(args.content ?? '');
       if (args.append === true) {
-        fs.appendFileSync(target, content, 'utf8');
+        await fs.promises.appendFile(target, content, 'utf8');
       } else {
-        fs.writeFileSync(target, content, 'utf8');
+        await fs.promises.writeFile(target, content, 'utf8');
       }
       return {
         output: {
@@ -173,50 +332,81 @@ export async function executeLocalMcpTool(params: {
     if (toolName === 'fs_search') {
       const query = String(args.query ?? '').trim().toLowerCase();
       if (!query) throw new Error('fs_search requires non-empty query');
-      const baseDir = resolveJailedPath(rootDir, String(args.path ?? '.'));
+      const baseDir = await resolveJailedPathAsync(rootDir, String(args.path ?? '.'));
+      signal?.throwIfAborted();
       const maxResults = typeof args.maxResults === 'number' ? Math.max(1, Math.min(200, args.maxResults)) : 50;
-      const realRoot = fs.realpathSync(rootDir);
+      const realRoot = await fs.promises.realpath(rootDir);
       const matches: { path: string; line?: number; preview: string }[] = [];
+      let visitedFiles = 0;
+      let totalBytesRead = 0;
+      let capped = false;
+      let steps = 0;
 
-      const walk = (dir: string) => {
-        if (matches.length >= maxResults) return;
-        for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
-          if (matches.length >= maxResults) break;
+      const walk = async (dir: string): Promise<void> => {
+        if (matches.length >= maxResults || capped) return;
+        signal?.throwIfAborted();
+        const dirents = await fs.promises.readdir(dir, { withFileTypes: true });
+        for (const dirent of dirents) {
+          if (matches.length >= maxResults || capped) break;
+          steps += 1;
+          if (steps % SEARCH_YIELD_INTERVAL === 0) {
+            await yieldToEventLoop();
+          }
+          signal?.throwIfAborted();
+          if (dirent.isDirectory() && SKIP_SEARCH_DIRS.has(dirent.name)) {
+            continue;
+          }
           const abs = path.join(dir, dirent.name);
           let realAbs: string;
           try {
-            realAbs = fs.realpathSync(abs);
+            realAbs = await fs.promises.realpath(abs);
           } catch {
             continue;
           }
           if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) continue;
           const rel = path.relative(realRoot, realAbs);
           if (dirent.isDirectory()) {
-            walk(realAbs);
+            await walk(realAbs);
           } else if (dirent.isFile()) {
+            visitedFiles += 1;
+            if (visitedFiles > MAX_SEARCH_FILES) {
+              capped = true;
+              break;
+            }
             if (dirent.name.toLowerCase().includes(query)) {
               matches.push({ path: rel, preview: `Filename match: ${dirent.name}` });
               if (matches.length >= maxResults) break;
             }
             try {
-              const stat = fs.statSync(realAbs);
+              const stat = await fs.promises.stat(realAbs);
               if (stat.size <= 512 * 1024) {
-                const lines = fs.readFileSync(realAbs, 'utf8').split('\n');
+                if (totalBytesRead + stat.size > MAX_SEARCH_TOTAL_BYTES) {
+                  capped = true;
+                  break;
+                }
+                totalBytesRead += stat.size;
+                signal?.throwIfAborted();
+                const content = await fs.promises.readFile(realAbs, 'utf8');
+                signal?.throwIfAborted();
+                const lines = content.split('\n');
                 for (let i = 0; i < lines.length && matches.length < maxResults; i++) {
                   if (lines[i]!.toLowerCase().includes(query)) {
                     matches.push({ path: rel, line: i + 1, preview: lines[i]!.trim().slice(0, 160) });
                   }
                 }
               }
-            } catch {
+            } catch (err) {
+              if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+                throw err;
+              }
               // ignore binary/unreadable files
             }
           }
         }
       };
 
-      walk(baseDir);
-      return { output: { query: args.query, matches } };
+      await walk(baseDir);
+      return { output: { query: args.query, matches, ...(capped ? { truncated: true } : {}) } };
     }
 
     return { output: { error: `Unknown filesystem tool: ${toolName}` }, isError: true };
@@ -228,10 +418,12 @@ export async function executeLocalMcpTool(params: {
         ? path.resolve(config.repoDir.trim())
         : rootDir;
     const runGit = async (gitArgs: string[]) => {
+      signal?.throwIfAborted();
       const { stdout, stderr } = await execFileAsync('git', gitArgs, {
         cwd: repoDir,
         timeout: 10_000,
         maxBuffer: 2 * 1024 * 1024,
+        signal,
       });
       return { stdout, stderr };
     };
@@ -262,8 +454,10 @@ export async function executeLocalMcpTool(params: {
   if (presetId === 'mcp-sqlite') {
     const rawDbPath = typeof config.dbPath === 'string' ? config.dbPath.trim() : '';
     if (!rawDbPath) throw new Error('mcp-sqlite requires config.dbPath');
-    const dbFile = path.isAbsolute(rawDbPath) ? rawDbPath : resolveJailedPath(rootDir, rawDbPath);
-    if (!fs.existsSync(dbFile)) throw new Error(`SQLite file not found: ${dbFile}`);
+    const hasExplicitRootDir = typeof config.rootDir === 'string' && config.rootDir.trim().length > 0;
+    const dbFile = await resolveSqliteDbPathAsync(rootDir, defaultWorkspaceDir, rawDbPath, hasExplicitRootDir);
+    signal?.throwIfAborted();
+    if (!(await pathExistsAsync(dbFile))) throw new Error(`SQLite file not found: ${dbFile}`);
 
     const readOnly = config.readOnly !== false;
     const sqlite = new Database(dbFile, { readonly: readOnly });
@@ -293,27 +487,43 @@ export async function executeLocalMcpTool(params: {
     }
     const rawUrl = String(args.url ?? '').trim();
     const allowLocalhost = config.allowLocalhost === true;
-    const safeUrl = await assertSafeFetchUrl(rawUrl, allowLocalhost);
+    const { url: safeUrl, addresses } = await assertSafeFetchAddresses(rawUrl, allowLocalhost);
+    signal?.throwIfAborted();
     const method = typeof args.method === 'string' ? args.method.toUpperCase() : 'GET';
     if (!['GET', 'POST', 'HEAD'].includes(method)) {
       throw new Error(`Unsupported HTTP method: ${method}`);
     }
-    const fetchFn = params.fetchImpl ?? (globalThis.fetch as FetchLike);
+    const hasCustomFetch = Boolean(params.fetchImpl && params.fetchImpl !== (globalThis.fetch as FetchLike));
+    const fetchFn = hasCustomFetch ? params.fetchImpl! : createPinnedFetch(addresses);
     const headers: Record<string, string> = {};
     if (args.headers && typeof args.headers === 'object' && !Array.isArray(args.headers)) {
       for (const [k, v] of Object.entries(args.headers as Record<string, unknown>)) {
-        if (typeof v === 'string') headers[k] = v;
+        const cleanKey = k.trim();
+        if (!cleanKey || /[\r\n\0:]/.test(cleanKey) || BLOCKED_FETCH_HEADERS.has(cleanKey.toLowerCase())) continue;
+        if (typeof v === 'string') headers[cleanKey] = v.replace(/[\r\n\0]+/g, '');
       }
     }
+    const timeoutSig = AbortSignal.timeout(30_000);
     const resp = await fetchFn(safeUrl.toString(), {
       method,
       headers,
       ...(method === 'POST' && typeof args.body === 'string' ? { body: args.body } : {}),
-      redirect: 'manual',
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig,
     });
-    const text = method === 'HEAD' ? '' : await resp.text();
     const maxLen = 256 * 1024;
-    const body = text.length > maxLen ? text.slice(0, maxLen) : text;
+    let body = '';
+    let truncated = false;
+    if (method === 'HEAD') {
+      void resp.body?.cancel().catch(() => {});
+    } else {
+      const bounded = await readBoundedResponseText(resp, maxLen, {
+        throwOnExceed: false,
+        label: 'mcp-fetch response',
+      });
+      body = bounded.text;
+      truncated = bounded.truncated;
+    }
     return {
       output: {
         ok: resp.ok,
@@ -321,7 +531,7 @@ export async function executeLocalMcpTool(params: {
         statusText: resp.statusText,
         url: safeUrl.toString(),
         body,
-        truncated: text.length > maxLen,
+        truncated,
       },
       isError: !resp.ok,
     };

@@ -6,7 +6,11 @@ import dev.rokbot.app.data.model.ActiveProgressWorkerPreview
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.PendingAction
 import dev.rokbot.app.data.model.SessionProjection
+import dev.rokbot.app.data.model.SessionProjectionBackgroundJob
+import dev.rokbot.app.data.model.SessionProjectionPlan
 import dev.rokbot.app.data.model.SessionProjectionSubagent
+import dev.rokbot.app.data.model.SessionProjectionVerification
+import dev.rokbot.app.data.model.SessionProjectionWorkingState
 import dev.rokbot.app.data.repo.HomeGroupKey
 import dev.rokbot.app.data.repo.NormalizedChatItem
 import dev.rokbot.app.data.repo.TranscriptNormalizer
@@ -16,8 +20,10 @@ import dev.rokbot.app.ui.chat.computeActiveBackgroundTasks
 import dev.rokbot.app.ui.chat.computeNewTailArrivals
 import dev.rokbot.app.ui.chat.extractTrackableVisibleArrivalIds
 import dev.rokbot.app.ui.chat.filterActivePopoverTasks
+import dev.rokbot.app.ui.chat.formatCompactElapsed
 import dev.rokbot.app.ui.chat.humanizeTaskStep
 import dev.rokbot.app.ui.chat.resolveActiveTurnToolName
+import dev.rokbot.app.ui.chat.resolveActivityPopoverState
 import dev.rokbot.app.ui.chat.resolveLivingBotActivityPhrase
 import dev.rokbot.app.ui.chat.resolveTaskCapsulePresentation
 import dev.rokbot.nativeapp.TaskProgressModel
@@ -373,5 +379,77 @@ class MobileRunningCapsuleAndArrivalsTest {
         assertNull(humanizeTaskStep("Working on step 10…", false))
         assertNull(humanizeTaskStep("第 3 步", true))
         assertNull(humanizeTaskStep("Step #3", false))
+    }
+
+    @Test
+    fun `resolveActivityPopoverState drops done subagents, terminal plans, and stale verifications while preserving ACP workers`() {
+        val now = 2_000_000_000L
+        val ap = ActiveProgress(
+            runningWorkers = 2,
+            workersPreview = listOf(
+                ActiveProgressWorkerPreview(
+                    id = "acp-1",
+                    title = "Codex refactor",
+                    activity = "Editing files",
+                    model = "codex-mini",
+                    steps = 4,
+                    startedAtMs = now - 15_000L,
+                    kind = "acp"
+                )
+            )
+        )
+        val projWithStale = SessionProjection(
+            agentId = "bot-1",
+            plan = SessionProjectionPlan(status = "approved", title = "Old plan"),
+            workingState = SessionProjectionWorkingState(
+                verifications = listOf(SessionProjectionVerification(passed = true, atMs = now - 45L * 60_000L))
+            ),
+            activeSubagents = listOf(
+                SessionProjectionSubagent(id = "old-done", prompt = "Old finished", status = "done", startedAtMs = now - 300_000L),
+                SessionProjectionSubagent(id = "old-failed", prompt = "Old failed", status = "failed", startedAtMs = now - 200_000L),
+                SessionProjectionSubagent(id = "live-sub", title = "Fresh audit", prompt = "Fresh audit prompt", status = "running", startedAtMs = now - 10_000L)
+            ),
+            backgroundJobs = listOf(
+                SessionProjectionBackgroundJob(jobId = "j-done", command = "echo done", status = "completed"),
+                SessionProjectionBackgroundJob(jobId = "j-live", command = "pnpm test", status = "running", startedAtMs = now - 8_000L)
+            )
+        )
+        val resolved = resolveActivityPopoverState(ap, projWithStale, isRunning = false, activeToolName = null, nowMs = now, isZh = true)
+        assertEquals(listOf("live-sub", "acp-1"), resolved.workers.map { it.id })
+        assertEquals("Fresh audit", resolved.workers[0].title)
+        assertEquals("acp", resolved.workers[1].kind)
+        assertEquals(listOf("j-live"), resolved.jobs.map { it.jobId })
+        assertFalse(resolved.hasPlan)
+        assertNull(resolved.freshVerificationPassed)
+
+        val projPredatingVerif = projWithStale.copy(
+            plan = SessionProjectionPlan(status = "awaiting_approval", title = "New plan"),
+            workingState = SessionProjectionWorkingState(
+                verifications = listOf(SessionProjectionVerification(passed = true, atMs = now - 120_000L))
+            )
+        )
+        val resolvedPredating = resolveActivityPopoverState(ap, projPredatingVerif, isRunning = false, activeToolName = null, nowMs = now, isZh = true)
+        assertTrue(resolvedPredating.hasPlan)
+        assertTrue(resolvedPredating.needsAttention)
+        assertNull(resolvedPredating.freshVerificationPassed)
+
+        val projFresh = projWithStale.copy(
+            workingState = SessionProjectionWorkingState(
+                verifications = listOf(SessionProjectionVerification(passed = true, atMs = now - 5_000L))
+            )
+        )
+        assertEquals(true, resolveActivityPopoverState(ap, projFresh, false, null, now, true).freshVerificationPassed)
+
+        val projNoTimestamp = projWithStale.copy(
+            workingState = SessionProjectionWorkingState(
+                verifications = listOf(SessionProjectionVerification(passed = true, atMs = null))
+            )
+        )
+        assertEquals(true, resolveActivityPopoverState(ap, projNoTimestamp, false, null, now, true).freshVerificationPassed)
+
+        assertEquals("12s", formatCompactElapsed(12))
+        assertEquals("1m 04s", formatCompactElapsed(64))
+        assertEquals("2m", formatCompactElapsed(120))
+        assertEquals("1h 02m", formatCompactElapsed(3720))
     }
 }

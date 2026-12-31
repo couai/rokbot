@@ -1,10 +1,17 @@
 import os from 'node:os';
 import path from 'node:path';
+import type { ModelRoutingConfig, ScenarioKey } from '@rokbot/protocol';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { getConfiguredMediaCapabilities } from '../../server/external-services.js';
 import type { HostDatabase } from '../../storage/db.js';
-import { hasFileOnlyWorkspace } from '../engine/deferred-tools.js';
-import { GROUP_CHAT_RULES_SECTION, GROUP_CHAT_RULES_SECTION_ZH, HOST_ENV_PRECEDENCE } from './directives.js';
+import { hasCompactWorkspace } from '../engine/deferred-tools.js';
+import { modelSupportsNativeVision } from '../model-catalog.js';
+import {
+  botModelOverrideDirective,
+  GROUP_CHAT_RULES_SECTION,
+  GROUP_CHAT_RULES_SECTION_ZH,
+  HOST_ENV_PRECEDENCE,
+} from './directives.js';
 import { permitsBuiltin, type AssemblePromptParams, type PromptRole, type PromptSection } from './types.js';
 
 interface BotPromptContext {
@@ -12,6 +19,36 @@ interface BotPromptContext {
   isZh: boolean;
   baseContent: string;
   memoryMounts: boolean;
+  modelCfg?: ModelRoutingConfig;
+}
+
+function inferRouteNativeVision(
+  modelCfg: ModelRoutingConfig | null | undefined,
+  speakerId: string,
+  scenario?: ScenarioKey,
+): boolean {
+  const validProfileIds = new Set((modelCfg?.profiles ?? []).map((p) => p.id));
+  const voiceRoute =
+    scenario === 'voiceCall'
+      ? (modelCfg?.botVoiceRoutes?.[speakerId]?.profileId &&
+        validProfileIds.has(modelCfg.botVoiceRoutes[speakerId]!.profileId)
+          ? modelCfg.botVoiceRoutes[speakerId]
+          : modelCfg?.scenarioRoutes?.voiceCall?.profileId &&
+              validProfileIds.has(modelCfg.scenarioRoutes.voiceCall.profileId)
+            ? modelCfg.scenarioRoutes.voiceCall
+            : undefined)
+      : scenario &&
+          modelCfg?.scenarioRoutes?.[scenario]?.profileId &&
+          validProfileIds.has(modelCfg.scenarioRoutes[scenario]!.profileId)
+        ? modelCfg.scenarioRoutes[scenario]
+        : undefined;
+  const route = voiceRoute ?? modelCfg?.botRoutes?.[speakerId] ?? modelCfg?.defaultRoute;
+  if (!route?.profileId) return false;
+  const prof = modelCfg?.profiles?.find((p) => p.id === route.profileId);
+  if (!prof) return false;
+  const prov = modelCfg?.providers?.find((p) => p.id === prof.providerId);
+  if (!prov || prov.baseUrl === 'demo://local') return false;
+  return modelSupportsNativeVision(prof.model);
 }
 
 export function buildBotSections(db: HostDatabase, params: AssemblePromptParams, context: BotPromptContext) {
@@ -29,6 +66,29 @@ export function buildBotSections(db: HostDatabase, params: AssemblePromptParams,
     if (voiceId) profileLines.push(`- Voice preference: ${voiceId}`);
   }
   sections.push({ tier: 'bot', key: 'profile', content: profileLines.join('\n') });
+
+  const modelCfg = context.modelCfg ?? db.getModelConfigRow().config;
+  const botModelLines: string[] = [];
+  const botOverrideNote = botModelOverrideDirective(modelCfg, speaker.id);
+  if (botOverrideNote) botModelLines.push(botOverrideNote);
+  const hasNativeVision =
+    typeof params.modelSupportsVision === 'boolean'
+      ? params.modelSupportsVision
+      : inferRouteNativeVision(modelCfg, speaker.id, params.scenario);
+  if (hasNativeVision) {
+    botModelLines.push(
+      isZh
+        ? '- **原生多模态视觉**：当前模型可直接识别图片与截图，请直接查看，勿调用外部识图/OCR 连接器（除非用户明确要求）。'
+        : '- **Native multimodal vision**: Your active model directly sees user-attached images, screen picks, and tool screenshots in its visual input. Inspect them directly with your built-in vision — do NOT call external image-recognition, vision, 识图, or OCR tools/connectors unless the user explicitly asks for external OCR.',
+    );
+  }
+  if (botModelLines.length > 0) {
+    sections.push({
+      tier: 'bot',
+      key: 'bot_model_identity',
+      content: botModelLines.join('\n\n'),
+    });
+  }
 
   const userRow = db.getUserById(userId);
   if (userRow) {
@@ -71,27 +131,27 @@ export function buildBotSections(db: HostDatabase, params: AssemblePromptParams,
 
   if (role === 'parent' || role === 'automation') {
     const mediaCaps = getConfiguredMediaCapabilities(db.dataDir);
-    const fileOnlyRestricted =
+    const compactWorkspaceRestricted =
       !params.isGroup &&
       Array.isArray(params.permittedTools) &&
       params.permittedTools.length > 0 &&
-      hasFileOnlyWorkspace(params.permittedTools.map((t) => ({ name: t.name, description: '', parameters: {}, source: t.source })));
+      hasCompactWorkspace(params.permittedTools.map((t) => ({ name: t.name, description: '', parameters: {}, source: t.source })));
     const capLines: string[] = [];
-    if (mediaCaps.tts && permitsBuiltin(params, 'SendVoiceNote') && !fileOnlyRestricted) {
+    if (mediaCaps.tts && permitsBuiltin(params, 'SendVoiceNote') && !compactWorkspaceRestricted) {
       capLines.push('- **TTS Voice Notes (`SendVoiceNote`)**: configured and ready — call directly when asked for a voice note / 语音条 / 语音消息.');
     }
     if (params.proactiveCallEnabled && permitsBuiltin(params, 'CallUser')) {
       capLines.push('- **Voice Calls (`CallUser`)**: enabled for this Bot — call `CallUser({ reason?, openingLine?, urgent? })` when the user asks you to call them in chat or when a brief live phone call is genuinely better than text (urgent blocker, time-sensitive reminder, or important confirmation). Avoid spamming; if declined or missed, follow up briefly in text.');
-    } else if (params.sessionCallEnabled && permitsBuiltin(params, 'CallUser') && !fileOnlyRestricted) {
+    } else if (params.sessionCallEnabled && permitsBuiltin(params, 'CallUser') && !compactWorkspaceRestricted) {
       capLines.push('- **Voice Calls (`CallUser`)**: ready in this chat — call `CallUser({ reason?, openingLine?, urgent? })` when the user asks you to call them or a live call fits best.');
     }
-    if (mediaCaps.stt && permitsBuiltin(params, 'TranscribeAudio') && !fileOnlyRestricted) {
+    if (mediaCaps.stt && permitsBuiltin(params, 'TranscribeAudio') && !compactWorkspaceRestricted) {
       capLines.push('- **STT Transcription (`TranscribeAudio`)**: configured and ready — call directly to transcribe audio file attachments.');
     }
-    if (mediaCaps.image && permitsBuiltin(params, 'GenerateImage') && !fileOnlyRestricted) {
+    if (mediaCaps.image && permitsBuiltin(params, 'GenerateImage') && !compactWorkspaceRestricted) {
       capLines.push('- **Image Generation (`GenerateImage`)**: configured and ready.');
     }
-    if (mediaCaps.video && permitsBuiltin(params, 'GenerateVideo') && !fileOnlyRestricted) {
+    if (mediaCaps.video && permitsBuiltin(params, 'GenerateVideo') && !compactWorkspaceRestricted) {
       capLines.push('- **Video Generation (`GenerateVideo`)**: configured and ready.');
     }
     if (capLines.length > 0) {

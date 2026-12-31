@@ -13,6 +13,7 @@ import type {
 import type { PromptAssembler, PromptRole } from '../prompt-assembler.js';
 import type { ChatMessage, ToolSpec } from '../providers/types.js';
 import type { ModelRouter, TurnRouteSnapshot } from '../router.js';
+import type { AutomationRunContext } from '../scheduler/types.js';
 import type { SummaryStreams } from '../summary-streams.js';
 import type { ToolResultCompressor, ToolResultPublisher } from '../tool-results.js';
 import type { ToolRunner } from '../tools.js';
@@ -58,6 +59,8 @@ export interface WorkerParams {
   userId: string;
   prompt: string;
   subagentType: PromptRole;
+  role?: PromptRole;
+  automationRun?: AutomationRunContext;
   maxSteps?: number;
   background: boolean;
   wakeParent?: boolean;
@@ -88,6 +91,7 @@ export interface WorkerParams {
   targetUserEntryId?: string;
   targetUserSeq?: number;
   targetUserPrompt?: string;
+  originRequestIds?: string[];
   /** Seamless main-turn hand-off state (preserves messages, tools, route, and warm KV cache prefix). */
   handoff?: {
     messages: ChatMessage[];

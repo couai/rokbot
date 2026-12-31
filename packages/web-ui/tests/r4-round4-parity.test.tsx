@@ -393,8 +393,10 @@ describe('Round 4 Track B Parity (B1–B4)', () => {
     fireEvent.click(playBtns[1]!);
     expect(pauseStub).toHaveBeenCalled();
 
-    // Unmount clears coordinator entries cleanly
+    // Unmounting the bubble keeps active playback alive; explicit reset/stopAll clears it
     unmount();
+    expect(audioPlaybackCoordinator.getActiveId()).not.toBeNull();
+    audioPlaybackCoordinator.stopAll();
     expect(audioPlaybackCoordinator.getActiveId()).toBeNull();
   });
 

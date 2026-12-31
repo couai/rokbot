@@ -111,3 +111,55 @@ test('runStdioBridge forwards JSON-RPC requests and preserves Mcp-Session-Id', a
     await new Promise((r) => server.close(r));
   }
 });
+
+test('runStdioBridge aborts a hung upstream request with bounded timeout so subsequent requests are not wedged', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let outText = '';
+  output.on('data', (c) => { outText += c.toString('utf8'); });
+
+  let callCount = 0;
+  let seenSignalAborted = false;
+  const fetchImpl = (_url, init) => {
+    callCount += 1;
+    if (callCount === 1) {
+      return new Promise((_resolve, reject) => {
+        assert.ok(init?.signal instanceof AbortSignal);
+        init.signal.addEventListener('abort', () => {
+          seenSignalAborted = true;
+          reject(init.signal.reason || new Error('aborted'));
+        }, { once: true });
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: new Map([['content-type', 'application/json']]),
+      text: async () => JSON.stringify({ jsonrpc: '2.0', id: 2, result: { ok: true } }),
+    });
+  };
+
+  const done = runStdioBridge({
+    mcpUrl: 'http://127.0.0.1:18990/mcp',
+    token: 'rbk_mcp_bridge',
+    input,
+    output,
+    fetchImpl,
+    requestTimeoutMs: 40,
+  });
+
+  input.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call' }) + '\n');
+  input.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
+  input.end();
+
+  await done;
+
+  assert.equal(seenSignalAborted, true);
+  assert.equal(callCount, 2);
+  const lines = outText.trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].id, 1);
+  assert.equal(lines[0].error.code, -32000);
+  assert.equal(lines[1].id, 2);
+  assert.deepEqual(lines[1].result, { ok: true });
+});

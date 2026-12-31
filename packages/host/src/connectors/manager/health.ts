@@ -25,6 +25,21 @@ interface HealthCheckDeps {
   emitConnectorsChanged: (payload: Record<string, unknown>) => void;
 }
 
+function canonicalSortedToolsKey(tools: readonly ConnectorToolDef[]): string {
+  return JSON.stringify(
+    [...tools]
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .map((t) => ({
+        name: t.name,
+        exposedName: t.exposedName ?? null,
+        description: t.description ?? '',
+        readOnlyHint: t.readOnlyHint === true,
+        enabled: t.enabled !== false,
+        inputSchema: t.inputSchema ?? null,
+      })),
+  );
+}
+
 export async function checkConnectorHealth(
   deps: HealthCheckDeps,
   conn: ExtendedInstalledConnector,
@@ -52,9 +67,15 @@ export async function checkConnectorHealth(
         });
       }
       const now = Date.now();
-      deps.db.db
-        .prepare("UPDATE connectors SET tools_json = ?, status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
-        .run(JSON.stringify(tools), now, now, id);
+      if (canonicalSortedToolsKey(tools) !== canonicalSortedToolsKey(conn.tools)) {
+        deps.db.db
+          .prepare("UPDATE connectors SET tools_json = ?, status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+          .run(JSON.stringify(tools), now, now, id);
+      } else {
+        deps.db.db
+          .prepare("UPDATE connectors SET status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+          .run(now, now, id);
+      }
       return {
         connectorId: id,
         ok: true,
@@ -208,9 +229,16 @@ export async function checkConnectorHealth(
         id,
       );
       const now = Date.now();
-      deps.db.db
-        .prepare("UPDATE connectors SET tools_json = ?, status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
-        .run(JSON.stringify(discovered), now, now, id);
+      const toolsChanged = canonicalSortedToolsKey(discovered) !== canonicalSortedToolsKey(conn.tools);
+      if (toolsChanged) {
+        deps.db.db
+          .prepare("UPDATE connectors SET tools_json = ?, status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+          .run(JSON.stringify(discovered), now, now, id);
+      } else {
+        deps.db.db
+          .prepare("UPDATE connectors SET status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+          .run(now, now, id);
+      }
       if (conn.status === 'auth-required') deps.emitConnectorsChanged({ type: 'updated', connectorId: id });
       return {
         connectorId: id,
@@ -235,7 +263,9 @@ export async function checkConnectorHealth(
       if (toolkitSlug) {
         const synced = await deps.composio.listToolkitTools(toolkitSlug, 30);
         if (synced.length > 0) {
-          deps.updateTools(id, synced);
+          if (canonicalSortedToolsKey(synced) !== canonicalSortedToolsKey(conn.tools)) {
+            deps.updateTools(id, synced);
+          }
           toolCount = synced.length;
         }
       }

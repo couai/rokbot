@@ -9,6 +9,8 @@ export interface SseFrame {
 
 // Host replay is capped at 150 events or 100 notifications per stream.
 const MAX_RECENT_EVENT_IDS = 256;
+/** Default hard cap on un-delimited SSE line / frame size in characters (16 MiB). */
+export const DEFAULT_SSE_MAX_BUFFER_CHARS = 16 * 1024 * 1024;
 
 /** A single stream's resume point. IDs are opaque, so an overlap must never rewind it. */
 export class SseReplayCursor {
@@ -56,6 +58,16 @@ export class SseSilenceTimeoutError extends Error {
   }
 }
 
+export class SseBufferLimitError extends Error {
+  readonly limit: number;
+
+  constructor(limit: number) {
+    super(`SSE stream buffer exceeded ${limit} character limit without frame delimiter`);
+    this.name = 'SseBufferLimitError';
+    this.limit = limit;
+  }
+}
+
 export interface SseStreamClientOptions {
   url: string;
   token?: string;
@@ -71,6 +83,7 @@ export interface SseStreamClientOptions {
   headerTimeoutMs?: number;
   silenceTimeoutMs?: number;
   healthyResetMs?: number;
+  maxBufferChars?: number;
   stopOnAuthError?: boolean;
   fetchImpl?: typeof fetch;
   sleepFn?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -336,6 +349,12 @@ export class SseStreamClient {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     const silenceTimeoutMs = this.options.silenceTimeoutMs ?? 45_000;
+    const maxBufferChars =
+      this.options.maxBufferChars !== undefined &&
+      Number.isFinite(this.options.maxBufferChars) &&
+      this.options.maxBufferChars > 0
+        ? Math.floor(this.options.maxBufferChars)
+        : DEFAULT_SSE_MAX_BUFFER_CHARS;
     let buffer = '';
     let endedWithCr = false;
 
@@ -343,8 +362,56 @@ export class SseStreamClient {
     let currentData: string[] = [];
     let currentId: string | undefined;
     let currentRetry: number | undefined;
+    let currentFrameChars = 0;
     let silenceTimer: ReturnType<typeof setTimeout> | null = null;
     let silenceTimedOut = false;
+    let streamDone = false;
+    let streamCanceled = false;
+
+    const cancelReader = () => {
+      if (streamCanceled) return;
+      streamCanceled = true;
+      void reader.cancel().catch(() => {});
+    };
+
+    const readWithAbort = (): Promise<Awaited<ReturnType<typeof reader.read>>> => {
+      if (signal.aborted) {
+        cancelReader();
+        return Promise.resolve({ done: true, value: undefined });
+      }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cancelReader();
+          resolve({ done: true, value: undefined });
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          reader.read().then(
+            (res) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              resolve(res);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        }
+      });
+    };
 
     const resetSilenceTimer = () => {
       if (silenceTimer) clearTimeout(silenceTimer);
@@ -392,14 +459,16 @@ export class SseStreamClient {
       currentData = [];
       currentId = undefined;
       currentRetry = undefined;
+      currentFrameChars = 0;
     };
 
     resetSilenceTimer();
 
     try {
       while (!signal.aborted) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readWithAbort();
         if (done || signal.aborted) {
+          streamDone = done && !signal.aborted;
           break;
         }
         resetSilenceTimer();
@@ -408,26 +477,72 @@ export class SseStreamClient {
         if (!chunk) continue;
         // A CRLF split across reads is one separator, not an empty dispatch
         // between the id and data lines of a single frame.
-        buffer += endedWithCr && chunk.startsWith('\n') ? chunk.slice(1) : chunk;
-        endedWithCr = chunk.endsWith('\r');
+        const incoming = endedWithCr && chunk.charCodeAt(0) === 10 ? chunk.slice(1) : chunk;
+        endedWithCr = chunk.charCodeAt(chunk.length - 1) === 13;
+        if (!incoming) continue;
 
-        let newlineIdx: number;
-        while ((newlineIdx = buffer.search(/\r\n|\r|\n/)) !== -1) {
-          const line = buffer.slice(0, newlineIdx);
-          const sepLen = buffer.slice(newlineIdx).startsWith('\r\n') ? 2 : 1;
-          buffer = buffer.slice(newlineIdx + sepLen);
+        if (buffer.length + incoming.length > maxBufferChars) {
+          const firstNl = incoming.indexOf('\n');
+          const firstCr = incoming.indexOf('\r');
+          const firstEol =
+            firstNl === -1 ? firstCr : firstCr === -1 ? firstNl : firstCr < firstNl ? firstCr : firstNl;
+          if (firstEol === -1 || buffer.length + firstEol > maxBufferChars) {
+            buffer = '';
+            this.attemptController?.abort();
+            throw new SseBufferLimitError(maxBufferChars);
+          }
+        }
+
+        buffer += incoming;
+
+        let cursor = 0;
+        const len = buffer.length;
+        let nextNl = buffer.indexOf('\n', 0);
+        let nextCr = buffer.indexOf('\r', 0);
+
+        while (cursor < len) {
+          if (nextNl !== -1 && nextNl < cursor) {
+            nextNl = buffer.indexOf('\n', cursor);
+          }
+          if (nextCr !== -1 && nextCr < cursor) {
+            nextCr = buffer.indexOf('\r', cursor);
+          }
+          if (nextNl === -1 && nextCr === -1) break;
+
+          const eolIdx =
+            nextNl === -1 ? nextCr : nextCr === -1 ? nextNl : nextCr < nextNl ? nextCr : nextNl;
+          const lineLen = eolIdx - cursor;
+          if (lineLen > maxBufferChars) {
+            buffer = '';
+            this.attemptController?.abort();
+            throw new SseBufferLimitError(maxBufferChars);
+          }
+
+          const line = buffer.slice(cursor, eolIdx);
+          const sepLen =
+            buffer.charCodeAt(eolIdx) === 13 && eolIdx + 1 < len && buffer.charCodeAt(eolIdx + 1) === 10
+              ? 2
+              : 1;
+          cursor = eolIdx + sepLen;
 
           if (line === '') {
             dispatch();
             continue;
           }
-          if (line.startsWith(':')) {
+          if (line.charCodeAt(0) === 58 /* ':' */) {
             continue;
           }
+          currentFrameChars += lineLen;
+          if (currentFrameChars > maxBufferChars) {
+            buffer = '';
+            this.attemptController?.abort();
+            throw new SseBufferLimitError(maxBufferChars);
+          }
+
           const colonIdx = line.indexOf(':');
           const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
           let val = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
-          if (val.startsWith(' ')) {
+          if (val.charCodeAt(0) === 32 /* ' ' */) {
             val = val.slice(1);
           }
 
@@ -441,6 +556,13 @@ export class SseStreamClient {
             currentRetry = Number(val);
           }
         }
+
+        buffer = cursor === 0 ? buffer : cursor >= len ? '' : buffer.slice(cursor);
+        if (buffer.length > maxBufferChars) {
+          buffer = '';
+          this.attemptController?.abort();
+          throw new SseBufferLimitError(maxBufferChars);
+        }
       }
       if (silenceTimedOut) {
         throw new SseSilenceTimeoutError(silenceTimeoutMs);
@@ -450,6 +572,9 @@ export class SseStreamClient {
       if (!signal.aborted && !this.options.replayCursor) dispatch();
     } finally {
       if (silenceTimer) clearTimeout(silenceTimer);
+      if (!streamDone) {
+        cancelReader();
+      }
       reader.releaseLock();
     }
   }

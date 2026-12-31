@@ -3,6 +3,7 @@ import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
 import type { AuthContext } from '../../auth/service.js';
+import { validateSameOriginCookieRequest } from '../../util/http.js';
 import { AGY_REMOTE_MOUNT_PREFIX, AGY_REMOTE_PLUGIN_ID } from './constants.js';
 import { invalidateAgyUpstreamCache, resolveAgyTarget } from './discovery.js';
 import { getMachineCookie, getMachineFromReferer, rewriteHeaderUrl, stripTicketFromPath } from './proxy-request.js';
@@ -28,6 +29,12 @@ export async function handleAgyRemoteUpgrade(
   const authCheck = checkAgyAuth(req, url, authCtx, deps);
   if (!authCheck.ok) {
     socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return true;
+  }
+  const csrfErr = validateSameOriginCookieRequest(req, { isBearerAuth: authCheck.isBearerAuth });
+  if (csrfErr) {
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return true;
   }
@@ -68,6 +75,7 @@ export async function handleAgyRemoteUpgrade(
       headers.referer = rewriteHeaderUrl(req.headers.referer, upstreamUrl);
     }
     delete headers['authorization'];
+    delete headers['cookie'];
     let raw = `${req.method || 'GET'} ${upstreamPath} HTTP/1.1\r\n`;
     for (const [k, v] of Object.entries(headers)) {
       if (v === undefined) continue;

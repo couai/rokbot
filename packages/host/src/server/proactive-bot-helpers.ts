@@ -30,6 +30,11 @@ export function readProactiveBotRow(
     agent?: AgentRecord | null;
     includeDegradation?: boolean;
     history?: Array<{ agentId?: string; decision?: string; atMs?: number }>;
+    proactiveEngine?: ProactiveEngine;
+    preloaded?: {
+      hasOpenTasks?: boolean;
+      lastUserInteractionAtMs?: number;
+    };
   },
 ) {
   const row =
@@ -47,8 +52,12 @@ export function readProactiveBotRow(
   if (opts?.includeDegradation !== false) {
     const ag = opts && 'agent' in opts ? opts.agent ?? null : db.getAgentRecord(agentId);
     if (ag) {
-      const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
-      degradation = new ProactiveEngine(db).getBotDegradationState(
+      const hasOpenTasks =
+        opts?.preloaded?.hasOpenTasks !== undefined
+          ? opts.preloaded.hasOpenTasks
+          : db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
+      const engine = opts?.proactiveEngine ?? new ProactiveEngine(db);
+      degradation = engine.getBotDegradationState(
         agentId,
         ag.ownerUserId,
         cooldownMinutes,
@@ -59,6 +68,9 @@ export function readProactiveBotRow(
           ...(opts?.history ? { history: opts.history } : {}),
           agentCreatedAtMs: ag.createdAtMs,
           configUpdatedAtMs: Number(row.updated_at_ms ?? 0),
+          ...(opts?.preloaded?.lastUserInteractionAtMs !== undefined
+            ? { lastUserInteractionAtMs: opts.preloaded.lastUserInteractionAtMs }
+            : {}),
         },
       );
     }
@@ -96,8 +108,13 @@ export function readProactiveBotRow(
   };
 }
 
-export function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<string, unknown>) {
-  const cur = readProactiveBotRow(db, agentId);
+export function upsertProactiveBotRow(
+  db: HostDatabase,
+  agentId: string,
+  patch: Record<string, unknown>,
+  opts?: { includeDegradation?: boolean },
+) {
+  const cur = readProactiveBotRow(db, agentId, { includeDegradation: false });
   const now = Date.now();
   const mode = patch.mode !== undefined ? mapCanonicalProactiveMode(patch.mode) : (cur?.mode ?? 'inherit');
   const enabled =
@@ -191,6 +208,74 @@ export function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: 
       maxDailyMessages,
       now,
     );
-  return readProactiveBotRow(db, agentId)!;
+  return readProactiveBotRow(
+    db,
+    agentId,
+    opts?.includeDegradation !== undefined ? { includeDegradation: opts.includeDegradation } : undefined,
+  )!;
+}
+
+export function readProactiveBotConfigsForOwner(
+  db: HostDatabase,
+  ownerUserId: string,
+  opts?: {
+    agents?: AgentRecord[];
+    history?: Array<{ agentId?: string; decision?: string; atMs?: number }>;
+  },
+): Record<string, NonNullable<ReturnType<typeof readProactiveBotRow>>> {
+  const agents = opts?.agents ?? db.listOwnedAgentRecords(ownerUserId);
+  const cfgRows = db.db
+    .prepare(
+      `SELECT p.* FROM proactive_configs p
+       INNER JOIN agents a ON a.id = p.agent_id
+       WHERE a.owner_user_id = ?`,
+    )
+    .all(ownerUserId) as Record<string, unknown>[];
+  const cfgByAgent = new Map<string, Record<string, unknown>>();
+  for (const r of cfgRows) cfgByAgent.set(String(r.agent_id), r);
+
+  const configuredAgentIds = agents.filter((ag) => cfgByAgent.has(ag.id)).map((ag) => ag.id);
+  const openTasksAgentSet = new Set<string>();
+  if (configuredAgentIds.length > 0) {
+    const openRows = db.db
+      .prepare(
+        `SELECT t.agent_id, COUNT(*) AS cnt
+         FROM agent_tasks t
+         INNER JOIN agents a ON a.id = t.agent_id
+         WHERE a.owner_user_id = ? AND t.status IN ('in_progress', 'for_review')
+         GROUP BY t.agent_id`,
+      )
+      .all(ownerUserId) as Array<{ agent_id: string; cnt: number }>;
+    for (const r of openRows) {
+      if (Number(r.cnt ?? 0) > 0) openTasksAgentSet.add(String(r.agent_id));
+    }
+  }
+
+  const history =
+    opts?.history ??
+    db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
+      `proactive_history:${ownerUserId}`,
+      [],
+    );
+  const proactiveEngine = new ProactiveEngine(db);
+  const lastUserInteractionByAgent = proactiveEngine.getLastUserInteractionAtMsBatch(configuredAgentIds);
+
+  const botConfigs: Record<string, NonNullable<ReturnType<typeof readProactiveBotRow>>> = {};
+  for (const ag of agents) {
+    const row = cfgByAgent.get(ag.id);
+    if (!row) continue;
+    const cfg = readProactiveBotRow(db, ag.id, {
+      row,
+      agent: ag,
+      history,
+      proactiveEngine,
+      preloaded: {
+        hasOpenTasks: openTasksAgentSet.has(ag.id),
+        lastUserInteractionAtMs: lastUserInteractionByAgent.get(ag.id) ?? 0,
+      },
+    });
+    if (cfg) botConfigs[ag.id] = cfg;
+  }
+  return botConfigs;
 }
 

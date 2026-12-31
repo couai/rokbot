@@ -7,7 +7,11 @@ import { uuid } from '../util/ids.js';
 import { settlePendingDeferredToolCommit, type ChatHistory } from './chat-history.js';
 import { autoCompactionThreshold, type AutoCompactionController } from './compaction.js';
 import type { ContextObservations } from './context-observations.js';
-import { formatUserFacingTurnError, type MemoryExtractionController } from './engine/index.js';
+import {
+  formatUserFacingTurnError,
+  type IdleCompactionScheduler,
+  type MemoryExtractionController,
+} from './engine/index.js';
 import type { GroupTurns } from './group-turns.js';
 import type { Usage } from './providers/types.js';
 import type { ModelRouter } from './router.js';
@@ -32,6 +36,7 @@ interface TurnExecutionDeps {
   lastObservedContext: ContextObservations['lastObservedContext'];
   compactor: AutoCompactionController;
   memoryExtractor: MemoryExtractionController;
+  idleCompaction?: IdleCompactionScheduler;
   summaries: SummaryStreams;
   runBotLoop: (conversation: AgentRecord, speaker: AgentRecord, userId: string, requestId: string,
     turn: TurnGeneration, isGroup: boolean, regeneratedFromEntryId?: string, turnOpts?: TurnOptions) => Promise<Usage>;
@@ -82,6 +87,7 @@ export async function runTurn(
   }
 
   const turnId = turn.id;
+  deps.idleCompaction?.abortAgent(agentId);
   const requestId = (turnOpts?.pendingWorkKey && deps.pendingWorkLedger.requestIdFor(turnOpts.pendingWorkKey))
     || `req-${uuid().slice(0, 12)}`;
   const turnStart = Date.now();
@@ -103,6 +109,7 @@ export async function runTurn(
     requestId,
     steeredEntryIds: [],
     ...(turnOpts?.targetUserSeq ? { targetUserSeq: turnOpts.targetUserSeq } : {}),
+    ...(turnOpts?.role === 'automation' || turnOpts?.proactiveTurn ? { proactive: true } : {}),
     timestampMs: turnStart,
   });
   const turnStartSeq = typeof startedEntry.seq === 'number' ? startedEntry.seq : 0;
@@ -192,8 +199,10 @@ export async function runTurn(
         interrupted: deps.pendingWorkLedger.shuttingDown,
       });
     }
-    turn.finish();
+    turn.beginSettling();
   }
+
+  try {
 
   if (!deps.isAgentAlive(agentId)) return;
   // A fresh conversation or rollback can have removed the entire interrupted turn.
@@ -201,12 +210,14 @@ export async function runTurn(
 
   const latestVisibleBotTs = deps.db.getLatestVisibleBotEntryTimestampMsAfterSeq(agentId, turnStartSeq);
   const latestTurnReply = deps.db.getLatestVisibleBotReplyAfterSeq(agentId, turnStartSeq);
-  let shouldExcludeSilentAutomation = false;
-  if (
+  const isSilentAutomation =
     turnOpts?.role === 'automation' &&
     Boolean(turnOpts?.hiddenPrompt) &&
     !turnOpts?.requireVisibleReply &&
-    !agent.isGroup &&
+    !agent.isGroup;
+  let shouldExcludeSilentAutomation = false;
+  if (
+    isSilentAutomation &&
     status === 'completed' &&
     turnOutcome.allToolsReadOnly === true &&
     deps.db.db?.open
@@ -274,7 +285,10 @@ export async function runTurn(
     }
     shouldExcludeSilentAutomation = !hasDisqualifyingEntry;
   }
-  settlePendingDeferredToolCommit(turnOutcome, shouldExcludeSilentAutomation);
+  settlePendingDeferredToolCommit(
+    turnOutcome,
+    shouldExcludeSilentAutomation || (isSilentAutomation && status !== 'completed'),
+  );
 
   const endMs = Date.now();
   let endedEntry: TolerantTranscriptEntry;
@@ -451,7 +465,8 @@ export async function runTurn(
     }
   }
 
-  if (status === 'completed' && totalUsage.input > 0) {
+  if (status === 'completed' && totalUsage.input > 0 && !turn.signal.aborted) {
+    if (!deps.isAgentAlive(agentId) || deps.pendingWorkLedger.shuttingDown) return;
     const summaryThreshold = autoCompactionThreshold(
       deps.router.resolveCandidates(agentId)[0],
       deps.router.getCompactionDefaults?.(),
@@ -461,19 +476,27 @@ export async function runTurn(
     if (summaryThreshold <= 0 || observed?.summaryThresholdTokens === 0) return;
     const latestInputTokens = observed?.inputTokens || deps.inspectContext(agentId).usedTokens;
     if (!deps.compactor.shouldCompact(agentId, latestInputTokens, summaryThreshold)) return;
-    await deps.memoryExtractor.flushBeforeCompaction(agentId);
-    const cmpRes = await deps.compactor.compactIfNeededAsync({
-      agentId,
-      ownerUserId: agent.ownerUserId,
-      estimatedTokens: latestInputTokens,
-      summaryThresholdTokens: summaryThreshold,
-      useLlm: !deps.isDemoLlmMode(),
-      warmPrefix: deps.isDemoLlmMode() ? undefined : deps.buildWarmCompactionPrefix(agentId),
-      streamSummaryFn: (p) => deps.summaries.streamSummaryText(p),
-    });
-    if (cmpRes.compacted) {
+    deps.idleCompaction?.abortAgent(agentId);
+    const demoMode = deps.isDemoLlmMode();
+    const [, cmpSettled] = await Promise.allSettled([
+      deps.memoryExtractor.flushBeforeCompaction(agentId, { signal: turn.signal }),
+      deps.compactor.compactIfNeededAsync({
+        agentId,
+        ownerUserId: agent.ownerUserId,
+        estimatedTokens: latestInputTokens,
+        summaryThresholdTokens: summaryThreshold,
+        useLlm: !demoMode,
+        signal: turn.signal,
+        warmPrefix: demoMode ? undefined : () => deps.buildWarmCompactionPrefix(agentId),
+        streamSummaryFn: (p) => deps.summaries.streamSummaryText({ ...p, ownerUserId: agent.ownerUserId }),
+      }),
+    ]);
+    if (cmpSettled.status === 'fulfilled' && cmpSettled.value.compacted) {
       deps.lastObservedContext.delete(agentId);
       deps.invalidateSentPrefixState(agentId);
     }
+  }
+  } finally {
+    turn.finish();
   }
 }

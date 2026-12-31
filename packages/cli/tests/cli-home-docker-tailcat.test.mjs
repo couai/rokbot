@@ -115,7 +115,7 @@ process.stdout.write(JSON.stringify({
 });
 
 test('rokbot restart handles docker mode via docker compose stop + up -d', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-docker-restart-'));
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-docker-restart-')));
   const prevPath = process.env.PATH;
   const prevDockerBin = process.env.ROKBOT_DOCKER_BIN;
   try {

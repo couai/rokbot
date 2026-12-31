@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 
 // MARK: - Voice Call & Audio Engine (API_CONTRACT §8)
 
@@ -244,11 +245,16 @@ private final class AudioPipelineBox: @unchecked Sendable {
         self.speakerMixer = speakerMixer
     }
 
-    func stop() {
+    func stop(deactivateSession: Bool = false) {
         engine.inputNode.removeTap(onBus: 0)
         speakerMixer?.removeTap(onBus: 0)
         player?.stop()
         engine.stop()
+#if os(iOS) && !targetEnvironment(simulator)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        }
+#endif
     }
 }
 
@@ -279,10 +285,56 @@ private final class PCMBufferBox: @unchecked Sendable {
     }
 }
 
+final class VoiceCallWebSocketSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    let expectedOrigin: URL?
+
+    init(expectedOrigin: URL?) {
+        self.expectedOrigin = expectedOrigin
+    }
+
+    static func sanitizedRedirectRequest(
+        for task: URLSessionTask,
+        response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        expectedOrigin: URL?
+    ) -> URLRequest? {
+        let fromURL = task.currentRequest?.url ?? response.url ?? task.originalRequest?.url
+        guard let fromURL, let toURL = request.url else { return nil }
+        guard RokBotHTTPClient.urlsMatchWebSocketOrigin(fromURL, toURL) else {
+            return nil
+        }
+        if let expectedOrigin, !RokBotHTTPClient.urlsMatchWebSocketOrigin(toURL, expectedOrigin) {
+            return nil
+        }
+        guard toURL.path == "/local/voice/realtime" else {
+            return nil
+        }
+        return request
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(
+            Self.sanitizedRedirectRequest(
+                for: task,
+                response: response,
+                newRequest: request,
+                expectedOrigin: expectedOrigin
+            )
+        )
+    }
+}
+
 @MainActor
 @Observable
 public final class VoiceCallEngine {
     static let speakerphoneEchoTailMs: Double = 250
+    nonisolated static let maxMP3QueueBytes: Int = 16 * 1024 * 1024
 
     public private(set) var state: VoiceCallState = .idle
     public private(set) var isMuted: Bool = false
@@ -317,7 +369,7 @@ public final class VoiceCallEngine {
     public var hasRecordedCurrentBotTranscript: Bool { recordedAssistantTurnForResponse }
 
     public var isCallActive: Bool {
-        state != .idle && state != .ended
+        state != .idle && state != .ended && state != .error
     }
 
     public var isReadyForTurns: Bool {
@@ -329,13 +381,20 @@ public final class VoiceCallEngine {
     private let userDefaults: UserDefaults
     private var hostId: String = ""
     private var webSocket: URLSessionWebSocketTask?
+    private nonisolated let webSocketSessionBox = OSAllocatedUnfairLock<(session: URLSession?, origin: URL?)>(initialState: (nil, nil))
     private var receiveTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
     private var simulatorLevelTask: Task<Void, Never>?
     private var pendingRemoteEndEnding: String?
     private var pendingRemoteEndReason: String?
     private var pendingRemoteEndTask: Task<Void, Never>?
+    static let maxWSReconnectAttempts = 3
+    private nonisolated static let audioSessionQueue = DispatchQueue(label: "dev.rokbot.voice.audioSession")
     private var callGeneration: Int = 0
+    private var activeVoiceId: String?
+    private var activeSpeed: Double?
+    private var activeIncomingCallId: String?
+    private var wsReconnectAttempt: Int = 0
     private var mp3PlaybackGeneration: Int = 0
     private var isDecodingMP3: Bool = false
     private var lastBotPlaybackEndedAtMs: Double = 0
@@ -344,6 +403,7 @@ public final class VoiceCallEngine {
     private var playerNode: AVAudioPlayerNode?
     private var speakerMixerNode: AVAudioMixerNode?
     private var mp3Queue: [Data] = []
+    private var mp3QueueBytes: Int = 0
     private var chimePlayer: AVAudioPlayer?
     private let observerBag = ObserverBag()
     private let playbackFloatFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
@@ -384,12 +444,29 @@ public final class VoiceCallEngine {
     var mp3DecoderForTesting: ((Data) -> AVAudioPCMBuffer?)?
     var scheduledMP3PCMBufferCountForTesting: Int = 0
     var pendingMP3QueueCountForTesting: Int { mp3Queue.count }
+    var mp3QueueBytesForTesting: Int { mp3QueueBytes }
+    var maxMP3QueueBytesForTesting: Int?
     var scheduledAudioBytesForTesting: Int { scheduledAudioBytesForItem }
+    var wsReconnectAttemptForTesting: Int { wsReconnectAttempt }
+    var wsReconnectDelayNsForTesting: (@Sendable (Int) -> UInt64)?
+    var webSocketReceiveForTesting: ((URLSessionWebSocketTask) async throws -> URLSessionWebSocketTask.Message)?
+    var webSocketCloseCodeForTesting: ((URLSessionWebSocketTask) -> URLSessionWebSocketTask.CloseCode)?
+    var webSocketSessionFactoryForTesting: ((URL?) -> URLSession)?
+    var activeWebSocketSessionForTesting: URLSession? {
+        webSocketSessionBox.withLock { $0.session }
+    }
+    var onAudioSessionConfiguredForTesting: (@Sendable () -> Void)?
+    var onAudioEngineResumedForTesting: (@MainActor () -> Void)?
+    var skipAudioPipelineForTesting: Bool = false
 
     public init(http: RokBotHTTPClient, store: PersistenceStore? = nil, userDefaults: UserDefaults = .standard) {
         self.http = http
         self.store = store
         self.userDefaults = userDefaults
+    }
+
+    deinit {
+        takeWebSocketSession()?.finishTasksAndInvalidate()
     }
 
     public func configure(hostId: String) {
@@ -547,6 +624,7 @@ public final class VoiceCallEngine {
         pendingRemoteEndEnding = nil
         pendingRemoteEndReason = nil
         isAudioInterrupted = false
+        wsReconnectAttempt = 0
         speakerWaveformBins = Array(repeating: 0, count: 12)
         rmsHistory = Array(repeating: 0, count: 18)
         hasUncommittedSpeech = false
@@ -571,6 +649,9 @@ public final class VoiceCallEngine {
                 effectiveSpeed = saved.speed
             }
         }
+        activeVoiceId = effectiveVoiceId
+        activeSpeed = effectiveSpeed
+        activeIncomingCallId = incomingCallId
 
         do {
             let sessionInfo = try await http.createVoiceSession(
@@ -580,15 +661,16 @@ public final class VoiceCallEngine {
                 incomingCallId: incomingCallId
             )
             guard generation == callGeneration else { return }
+            let baseURL = await http.currentBaseURL()
             guard let secret = sessionInfo["clientSecret"]?.text,
                   let wsString = sessionInfo["websocketUrl"]?.text,
-                  let wsURL = resolveWebSocketURL(wsString) else {
+                  let wsURL = Self.validatedWebSocketURL(wsString, baseURL: baseURL) else {
                 throw RokBotError.invalidResponse("Invalid voice session response")
             }
 
             var req = URLRequest(url: wsURL)
             req.setValue("xai-client-secret.\(secret)", forHTTPHeaderField: "Sec-WebSocket-Protocol")
-            let ws = URLSession.shared.webSocketTask(with: req)
+            let ws = currentOrCreateWebSocketSession(expectedOrigin: baseURL).webSocketTask(with: req)
             self.webSocket = ws
             ws.resume()
             sendSessionUpdate(voiceId: effectiveVoiceId, speed: effectiveSpeed, vadEnabled: vadEnabled)
@@ -607,17 +689,22 @@ public final class VoiceCallEngine {
             }
 
             receiveTask = Task { [weak self] in
-                await self?.receiveLoop()
+                await self?.receiveLoop(generation: generation)
             }
         } catch {
-            errorMessage = error.localizedDescription
-            state = .error
+            failCall(error.localizedDescription)
         }
+    }
+
+    private func failCall(_ message: String, ending: String = "error") {
+        _ = stopCall(ending: ending, recordReceipt: false, playChimeSound: false)
+        errorMessage = message
+        state = .error
     }
 
     @discardableResult
     public func stopCall(ending: String = "hung-up", recordReceipt: Bool = false, playChimeSound: Bool = true) -> VoiceCallReceipt? {
-        let wasActive = state != .idle && state != .ended
+        let wasActive = isCallActive
         let endedAgentId = activeAgentId
         let endedCallId = activeCallId
         let startedAt = callStartedAtMs
@@ -646,19 +733,37 @@ public final class VoiceCallEngine {
         webSocket = nil
 
         stopMP3Playback()
+        if !playChimeSound {
+            chimePlayer?.stop()
+            chimePlayer = nil
+        }
+        let deactivateAudioSession = (ending != "restarted")
         if let engine = audioEngine {
             let box = AudioPipelineBox(engine: engine, player: playerNode, speakerMixer: speakerMixerNode)
             audioEngine = nil
             playerNode = nil
             speakerMixerNode = nil
-            Task.detached(priority: .utility) {
-                box.stop()
+            Self.audioSessionQueue.async {
+                box.stop(deactivateSession: deactivateAudioSession)
             }
         } else {
             playerNode?.stop()
             playerNode = nil
             speakerMixerNode = nil
+#if os(iOS) && !targetEnvironment(simulator)
+            if deactivateAudioSession && wasActive {
+                Self.audioSessionQueue.async {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+                }
+            }
+#endif
         }
+        if ending != "restarted" {
+            activeVoiceId = nil
+            activeSpeed = nil
+            activeIncomingCallId = nil
+        }
+        wsReconnectAttempt = 0
         inputLevel = 0
         outputLevel = 0
         speakerWaveformBins = Array(repeating: 0, count: 12)
@@ -1141,21 +1246,46 @@ public final class VoiceCallEngine {
         } else {
             isAudioInterrupted = false
             guard shouldResume, isCallActive else { return }
-            let speaker = isSpeakerOn
-            Task.detached(priority: .userInitiated) {
-                try? Self.configureAudioSessionOffMain(speaker: speaker)
+            let generation = callGeneration
+            Task { @MainActor [weak self] in
+                await self?.resumeFromAudioInterruptionIfNeeded(generation: generation)
             }
-            if let engine = audioEngine, !engine.isRunning {
-                try? engine.start()
-            }
-            playerNode?.play()
         }
     }
 
+    /// Reactivates `AVAudioSession` off-main before resuming `AVAudioEngine` and `AVAudioPlayerNode`.
+    func resumeFromAudioInterruptionIfNeeded(generation: Int? = nil) async {
+        let targetGen = generation ?? callGeneration
+        guard isCallActive, !isAudioInterrupted, callGeneration == targetGen else { return }
+        let route = outputRoute
+        let onSessionConfigured = onAudioSessionConfiguredForTesting
+        await Task.detached(priority: .userInitiated) {
+            Self.audioSessionQueue.sync {
+                try? Self.configureAudioSessionOffMain(route: route)
+                onSessionConfigured?()
+            }
+        }.value
+        guard !Task.isCancelled, callGeneration == targetGen, isCallActive, !isAudioInterrupted else {
+            return
+        }
+        if let engine = audioEngine, !engine.isRunning {
+            try? engine.start()
+        }
+        playerNode?.play()
+        onAudioEngineResumedForTesting?()
+    }
+
     /// Testable entry point for audio route change events.
-    func handleAudioRouteChange(outputsContainSpeaker: Bool) {
-        isSpeakerOn = outputsContainSpeaker
-        outputRoute = outputsContainSpeaker ? .speaker : .earpiece
+    func handleAudioRouteChange(outputsContainSpeaker: Bool, outputsContainBluetooth: Bool = false) {
+        if outputsContainBluetooth {
+            hasBluetoothAudio = true
+            outputRoute = .bluetooth
+            isSpeakerOn = false
+        } else {
+            refreshAvailableAudioRoutes()
+            isSpeakerOn = outputsContainSpeaker
+            outputRoute = outputsContainSpeaker ? .speaker : .earpiece
+        }
         if isCallActive, let engine = audioEngine, !engine.isRunning {
             try? engine.start()
             playerNode?.play()
@@ -1164,11 +1294,118 @@ public final class VoiceCallEngine {
 
     // MARK: - Private Audio + WebSocket
 
-    private func resolveWebSocketURL(_ raw: String) -> URL? {
-        if let url = URL(string: raw), url.scheme == "ws" || url.scheme == "wss" {
-            return url
+    private nonisolated func takeWebSocketSession() -> URLSession? {
+        webSocketSessionBox.withLock { state in
+            let existing = state.session
+            state.session = nil
+            state.origin = nil
+            return existing
         }
-        return nil
+    }
+
+    private func currentOrCreateWebSocketSession(expectedOrigin: URL?) -> URLSession {
+        let (reusable, stale): (URLSession?, URLSession?) = webSocketSessionBox.withLock { state in
+            guard let existing = state.session else { return (nil, nil) }
+            let originMatches: Bool
+            switch (state.origin, expectedOrigin) {
+            case (nil, nil):
+                originMatches = true
+            case let (lhs?, rhs?):
+                originMatches = RokBotHTTPClient.urlsMatchWebSocketOrigin(lhs, rhs)
+            default:
+                originMatches = false
+            }
+            if originMatches {
+                return (existing, nil)
+            }
+            state.session = nil
+            state.origin = nil
+            return (nil, existing)
+        }
+        stale?.finishTasksAndInvalidate()
+        if let reusable {
+            return reusable
+        }
+
+        let created: URLSession
+        if let factory = webSocketSessionFactoryForTesting {
+            created = factory(expectedOrigin)
+        } else {
+            let cfg = URLSessionConfiguration.default
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 0
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.waitsForConnectivity = false
+            created = URLSession(
+                configuration: cfg,
+                delegate: VoiceCallWebSocketSessionDelegate(expectedOrigin: expectedOrigin),
+                delegateQueue: nil
+            )
+        }
+
+        webSocketSessionBox.withLock { state in
+            state.session = created
+            state.origin = expectedOrigin
+        }
+        return created
+    }
+
+    nonisolated static func validatedWebSocketURL(_ raw: String, baseURL: URL?) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let baseURL,
+              let baseScheme = baseURL.scheme?.lowercased(),
+              (baseScheme == "http" || baseScheme == "https"),
+              let baseHost = baseURL.host?.lowercased(), !baseHost.isEmpty,
+              baseURL.user == nil, baseURL.password == nil else {
+            return nil
+        }
+        let expectedWSScheme = (baseScheme == "https") ? "wss" : "ws"
+
+        let candidateURL: URL
+        if trimmed.hasPrefix("/") && !trimmed.hasPrefix("//") {
+            guard let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
+                  var comps = URLComponents(url: resolved, resolvingAgainstBaseURL: false) else {
+                return nil
+            }
+            comps.scheme = expectedWSScheme
+            guard let wsURL = comps.url else { return nil }
+            candidateURL = wsURL
+        } else if let parsed = URL(string: trimmed) {
+            guard let rawScheme = parsed.scheme?.lowercased() else { return nil }
+            if rawScheme == "http" || rawScheme == "https" {
+                guard var comps = URLComponents(url: parsed, resolvingAgainstBaseURL: false) else {
+                    return nil
+                }
+                comps.scheme = (rawScheme == "https") ? "wss" : "ws"
+                guard let wsURL = comps.url else { return nil }
+                candidateURL = wsURL
+            } else {
+                candidateURL = parsed
+            }
+        } else {
+            return nil
+        }
+
+        guard let wsScheme = candidateURL.scheme?.lowercased(),
+              (wsScheme == "ws" || wsScheme == "wss"),
+              wsScheme == expectedWSScheme else {
+            return nil
+        }
+        guard RokBotHTTPClient.urlsMatchWebSocketOrigin(candidateURL, baseURL) else {
+            return nil
+        }
+        guard let comps = URLComponents(url: candidateURL, resolvingAgainstBaseURL: false),
+              comps.path == "/local/voice/realtime",
+              candidateURL.path == "/local/voice/realtime" else {
+            return nil
+        }
+        return candidateURL
+    }
+
+    private func resolveWebSocketURL(_ raw: String) async -> URL? {
+        let baseURL = await http.currentBaseURL()
+        return Self.validatedWebSocketURL(raw, baseURL: baseURL)
     }
 
     private func playChime(_ kind: VoiceCallChimeKind) {
@@ -1206,8 +1443,14 @@ public final class VoiceCallEngine {
         ) { [weak self] _ in
             let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
             let hasSpeaker = outputs.contains { $0.portType == .builtInSpeaker }
+            let hasBluetooth = outputs.contains {
+                $0.portType == .bluetoothHFP || $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE
+            }
             Task { @MainActor [weak self] in
-                self?.handleAudioRouteChange(outputsContainSpeaker: hasSpeaker)
+                self?.handleAudioRouteChange(
+                    outputsContainSpeaker: hasSpeaker,
+                    outputsContainBluetooth: hasBluetooth
+                )
             }
         }
         observerBag.add(routeToken)
@@ -1275,6 +1518,7 @@ public final class VoiceCallEngine {
     }
 
     private func startAudioPipeline(generation: Int, enableMicCapture: Bool = true) async {
+        if skipAudioPipelineForTesting { return }
 #if targetEnvironment(simulator)
         // iOS Simulator CoreAudio HAL hangs/SIGABRTs on AURemoteIO/AVAudioEngine initialization.
         // Keep the realtime WebSocket active and gently animate mic input levels when unmuted.
@@ -1294,7 +1538,7 @@ public final class VoiceCallEngine {
             }
         }
 #else
-        let speaker = isSpeakerOn
+        let route = outputRoute
         let onInputBuffer: @Sendable (Float, Data?) -> Void = { [weak self] rms, pcmData in
             guard let engine = self else { return }
             Task { @MainActor in
@@ -1312,20 +1556,22 @@ public final class VoiceCallEngine {
             }
         }
         let pipeline = await Task.detached(priority: .userInitiated) { () -> AudioPipelineBox? in
-            do {
-                try Self.configureAudioSessionOffMain(speaker: speaker)
-                return try Self.buildAndStartAudioPipeline(
-                    enableMicCapture: enableMicCapture,
-                    onInputBuffer: onInputBuffer,
-                    onSpeakerRMS: onSpeakerRMS
-                )
-            } catch {
-                // Retry playback-only graph if voice-chat mic input setup fails on device.
-                return try? Self.buildAndStartAudioPipeline(
-                    enableMicCapture: false,
-                    onInputBuffer: onInputBuffer,
-                    onSpeakerRMS: onSpeakerRMS
-                )
+            Self.audioSessionQueue.sync {
+                do {
+                    try Self.configureAudioSessionOffMain(route: route)
+                    return try Self.buildAndStartAudioPipeline(
+                        enableMicCapture: enableMicCapture,
+                        onInputBuffer: onInputBuffer,
+                        onSpeakerRMS: onSpeakerRMS
+                    )
+                } catch {
+                    // Retry playback-only graph if voice-chat mic input setup fails on device.
+                    return try? Self.buildAndStartAudioPipeline(
+                        enableMicCapture: false,
+                        onInputBuffer: onInputBuffer,
+                        onSpeakerRMS: onSpeakerRMS
+                    )
+                }
             }
         }.value
 
@@ -1386,50 +1632,145 @@ public final class VoiceCallEngine {
         return AudioPipelineBox(engine: engine, player: player, speakerMixer: speakerMixer)
     }
 
-    private func receiveLoop() async {
-        guard let ws = webSocket else { return }
-        while !Task.isCancelled {
+    private func isTransientWebSocketError(_ error: Error, closeCode: URLSessionWebSocketTask.CloseCode) -> Bool {
+        if state == .ended || state == .idle || pendingRemoteEndEnding != nil {
+            return false
+        }
+        switch closeCode {
+        case .normalClosure, .protocolError, .unsupportedData, .invalidFramePayloadData, .policyViolation, .messageTooBig, .mandatoryExtensionMissing:
+            return false
+        case .goingAway, .noStatusReceived, .abnormalClosure, .internalServerError, .tlsHandshakeFailure:
+            return true
+        case .invalid:
+            if let urlErr = error as? URLError {
+                switch urlErr.code {
+                case .cancelled, .userAuthenticationRequired, .badURL, .unsupportedURL:
+                    return false
+                default:
+                    return true
+                }
+            }
+            return true
+        @unknown default:
+            return true
+        }
+    }
+
+    private func attemptWebSocketReconnect(generation: Int) async -> Bool {
+        guard let agentId = activeAgentId else { return false }
+        while wsReconnectAttempt < Self.maxWSReconnectAttempts {
+            guard !Task.isCancelled, callGeneration == generation, state != .ended, state != .idle else {
+                return false
+            }
+            wsReconnectAttempt += 1
+            let attempt = wsReconnectAttempt
+            let delayNs = wsReconnectDelayNsForTesting?(attempt)
+                ?? UInt64(min(8.0, 0.5 * pow(2.0, Double(attempt - 1))) * 1_000_000_000)
+
+            if let oldWS = webSocket {
+                oldWS.cancel(with: .goingAway, reason: nil)
+                webSocket = nil
+            }
+
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled, callGeneration == generation, state != .ended, state != .idle else {
+                return false
+            }
+
             do {
-                let message = try await ws.receive()
+                let sessionInfo = try await http.createVoiceSession(
+                    agentId: agentId,
+                    voiceId: activeVoiceId,
+                    speed: activeSpeed,
+                    incomingCallId: activeIncomingCallId
+                )
+                guard !Task.isCancelled, callGeneration == generation, state != .ended, state != .idle else {
+                    return false
+                }
+                let baseURL = await http.currentBaseURL()
+                guard let secret = sessionInfo["clientSecret"]?.text,
+                      let wsString = sessionInfo["websocketUrl"]?.text,
+                      let wsURL = Self.validatedWebSocketURL(wsString, baseURL: baseURL) else {
+                    continue
+                }
+                var req = URLRequest(url: wsURL)
+                req.setValue("xai-client-secret.\(secret)", forHTTPHeaderField: "Sec-WebSocket-Protocol")
+                let newWS = currentOrCreateWebSocketSession(expectedOrigin: baseURL).webSocketTask(with: req)
+                self.webSocket = newWS
+                newWS.resume()
+                sendSessionUpdate(
+                    voiceId: activeVoiceId,
+                    speed: activeSpeed,
+                    vadEnabled: vadEnabled,
+                    language: selectedLanguage == "auto" ? nil : selectedLanguage
+                )
+                return true
+            } catch {
+                if error is CancellationError { return false }
+            }
+        }
+        return false
+    }
+
+    private func receiveLoop(generation: Int) async {
+        while !Task.isCancelled && callGeneration == generation {
+            guard let ws = webSocket else { return }
+            do {
+                let message: URLSessionWebSocketTask.Message
+                if let override = webSocketReceiveForTesting {
+                    message = try await override(ws)
+                } else {
+                    message = try await ws.receive()
+                }
+                guard !Task.isCancelled, callGeneration == generation else { return }
+                wsReconnectAttempt = 0
                 switch message {
                 case .string(let text):
                     handleServerJSON(text)
+                    if state == .error || state == .ended || state == .idle {
+                        return
+                    }
                 case .data:
-                    errorMessage = L10n.t("收到非法的二进制音频帧", "Received invalid binary frame")
-                    state = .error
+                    failCall(L10n.t("收到非法的二进制音频帧", "Received invalid binary frame"))
                     return
                 @unknown default:
                     break
                 }
             } catch {
-                if !Task.isCancelled && state != .ended {
-                    if let ending = pendingRemoteEndEnding {
-                        let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0
-                        if !audioStillPlaying {
-                            finalizePendingRemoteEnd(ending: ending, reason: pendingRemoteEndReason)
-                        }
-                        return
-                    }
-                    if ws.closeCode == .normalClosure {
-                        let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0 || state == .botSpeaking
-                        if audioStillPlaying {
-                            pendingRemoteEndEnding = "remote-closed"
-                            pendingRemoteEndReason = nil
-                            pendingRemoteEndTask?.cancel()
-                            let gen = callGeneration
-                            pendingRemoteEndTask = Task { @MainActor [weak self] in
-                                try? await Task.sleep(nanoseconds: 15_000_000_000)
-                                guard let self, !Task.isCancelled, self.callGeneration == gen else { return }
-                                self.finalizePendingRemoteEnd(ending: "remote-closed", reason: nil)
-                            }
-                            return
-                        }
-                        finalizePendingRemoteEnd(ending: "remote-closed", reason: nil)
-                        return
-                    }
-                    errorMessage = error.localizedDescription
-                    state = .error
+                guard !Task.isCancelled, callGeneration == generation, state != .ended, state != .idle else {
+                    return
                 }
+                if let ending = pendingRemoteEndEnding {
+                    let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0
+                    if !audioStillPlaying {
+                        finalizePendingRemoteEnd(ending: ending, reason: pendingRemoteEndReason)
+                    }
+                    return
+                }
+                let closeCode = webSocketCloseCodeForTesting?(ws) ?? ws.closeCode
+                if closeCode == .normalClosure {
+                    let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0 || state == .botSpeaking
+                    if audioStillPlaying {
+                        pendingRemoteEndEnding = "remote-closed"
+                        pendingRemoteEndReason = nil
+                        schedulePendingRemoteEnd(
+                            delayNs: 15_000_000_000,
+                            generation: generation,
+                            ending: "remote-closed",
+                            reason: nil
+                        )
+                        return
+                    }
+                    finalizePendingRemoteEnd(ending: "remote-closed", reason: nil)
+                    return
+                }
+                if isTransientWebSocketError(error, closeCode: closeCode),
+                   await attemptWebSocketReconnect(generation: generation) {
+                    continue
+                }
+                failCall(error.localizedDescription)
                 return
             }
         }
@@ -1488,12 +1829,12 @@ public final class VoiceCallEngine {
             let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0 || state == .botSpeaking
             let safetyWaitMs = max(15_000.0, min(60_000.0, estimatedAudioMs * 1.5 + 5_000.0))
             let delayNs: UInt64 = (waitForPlayback && audioStillPlaying) ? UInt64(safetyWaitMs * 1_000_000) : 350_000_000
-            let gen = callGeneration
-            pendingRemoteEndTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: delayNs)
-                guard let self, !Task.isCancelled, self.callGeneration == gen else { return }
-                self.finalizePendingRemoteEnd(ending: ending, reason: reason)
-            }
+            schedulePendingRemoteEnd(
+                delayNs: delayNs,
+                generation: callGeneration,
+                ending: ending,
+                reason: reason
+            )
         case "conversation.item.input_audio_transcription.delta":
             if let delta = json["delta"]?.string, !delta.isEmpty {
                 userTranscript += delta
@@ -1609,18 +1950,19 @@ public final class VoiceCallEngine {
         case "error":
             let errCode = json["error"]?["code"]?.text ?? json["code"]?.text ?? ""
             let rawMsg = json["error"]?["message"]?.text ?? json["message"]?.text ?? ""
+            let resolvedMsg: String
             if errCode == "voice_llm_failed" {
-                errorMessage = rawMsg.isEmpty
+                resolvedMsg = rawMsg.isEmpty
                     ? L10n.t("语音模型调用失败，请检查模型配置", "Voice model failed. Check model configuration.")
                     : L10n.t("语音模型调用失败：\(rawMsg)", "Voice model failed: \(rawMsg)")
             } else if errCode == "voice_empty_reply" {
-                errorMessage = rawMsg.isEmpty
+                resolvedMsg = rawMsg.isEmpty
                     ? L10n.t("语音模型返回空内容，可尝试降低推理强度或切换更快的通话模型", "Voice model returned an empty reply. Try lowering effort or selecting a faster voice model.")
                     : L10n.t("语音模型返回空内容：\(rawMsg)", "Voice model returned an empty reply: \(rawMsg)")
             } else {
-                errorMessage = rawMsg.isEmpty ? L10n.t("语音通话发生错误", "Voice call error") : rawMsg
+                resolvedMsg = rawMsg.isEmpty ? L10n.t("语音通话发生错误", "Voice call error") : rawMsg
             }
-            state = .error
+            failCall(resolvedMsg)
         default:
             break
         }
@@ -1640,12 +1982,22 @@ public final class VoiceCallEngine {
             state = .listening
         }
         if let ending = pendingRemoteEndEnding {
-            let reason = pendingRemoteEndReason
-            pendingRemoteEndTask?.cancel()
-            let gen = callGeneration
-            pendingRemoteEndTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 350_000_000)
-                guard let self, !Task.isCancelled, self.callGeneration == gen else { return }
+            schedulePendingRemoteEnd(
+                delayNs: 350_000_000,
+                generation: callGeneration,
+                ending: ending,
+                reason: pendingRemoteEndReason
+            )
+        }
+    }
+
+    private func schedulePendingRemoteEnd(delayNs: UInt64, generation: Int, ending: String, reason: String?) {
+        pendingRemoteEndTask?.cancel()
+        pendingRemoteEndTask = Task.detached { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.callGeneration == generation else { return }
                 self.finalizePendingRemoteEnd(ending: ending, reason: reason)
             }
         }
@@ -1657,7 +2009,12 @@ public final class VoiceCallEngine {
 
     private func enqueueMP3ResponseAudio(_ data: Data) {
         guard !data.isEmpty else { return }
+        let maxBytes = maxMP3QueueBytesForTesting ?? Self.maxMP3QueueBytes
+        guard maxBytes > 0, data.count <= maxBytes, mp3QueueBytes + data.count <= maxBytes else {
+            return
+        }
         mp3Queue.append(data)
+        mp3QueueBytes += data.count
         if !isDecodingMP3 && activeMP3DataForTesting == nil {
             playNextMP3FromQueue()
         }
@@ -1677,6 +2034,7 @@ public final class VoiceCallEngine {
             return
         }
         let nextData = mp3Queue.removeFirst()
+        mp3QueueBytes = max(0, mp3QueueBytes - nextData.count)
         if let factory = mp3PlaybackFactoryForTesting {
             activeMP3DataForTesting = nextData
             if !factory(nextData) {
@@ -1719,6 +2077,7 @@ public final class VoiceCallEngine {
 
     private func stopMP3Playback() {
         mp3Queue.removeAll()
+        mp3QueueBytes = 0
         mp3PlaybackGeneration += 1
         isDecodingMP3 = false
         activeMP3DataForTesting = nil
@@ -2097,6 +2456,7 @@ public final class AudioHelper {
     private var streamEndObserver: NSObjectProtocol?
     private var streamFailObserver: NSObjectProtocol?
     private var onStreamFinished: (@MainActor () -> Void)?
+    private var onAudioDataFinished: (@MainActor @Sendable () -> Void)?
     private var tempFileURL: URL?
     private var meterTask: Task<Void, Never>?
     private var recordingStartedAt: Date?
@@ -2297,22 +2657,47 @@ public final class AudioHelper {
         tempFileURL = nil
     }
 
-    public func playAudioData(_ data: Data, label: String? = nil) throws {
+    private func configurePlaybackAudioSession() {
+#if os(iOS) && !targetEnvironment(simulator)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? session.setActive(true)
+#endif
+    }
+
+    public func playAudioData(
+        _ data: Data,
+        label: String? = nil,
+        onFinished: (@MainActor @Sendable () -> Void)? = nil
+    ) throws {
         stopPlayback()
+        configurePlaybackAudioSession()
         let p = try AVAudioPlayer(data: data)
         let bridge = TTSPlayerDelegateBridge()
-        bridge.onFinished = { [weak self] in
+        bridge.onFinished = { [weak self, weak bridge] in
             Task { @MainActor in
-                self?.isPlayingTTS = false
-                self?.isTTSPaused = false
-                self?.ttsLabel = nil
+                guard let self, let bridge, self.playerDelegate === bridge else { return }
+                let cb = self.onAudioDataFinished
+                self.onAudioDataFinished = nil
+                self.player?.delegate = nil
+                self.player = nil
+                self.playerDelegate = nil
+                self.isPlayingTTS = false
+                self.isTTSPaused = false
+                self.ttsLabel = nil
+                cb?()
             }
         }
         p.delegate = bridge
         p.prepareToPlay()
-        p.play()
+        guard p.play() else {
+            p.delegate = nil
+            onFinished?()
+            return
+        }
         player = p
         playerDelegate = bridge
+        onAudioDataFinished = onFinished
         ttsLabel = label
         isTTSPaused = false
         isPlayingTTS = true
@@ -2325,20 +2710,14 @@ public final class AudioHelper {
         onFinished: (@MainActor () -> Void)? = nil
     ) {
         stopPlayback()
-#if os(iOS) && !targetEnvironment(simulator)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-        try? session.setActive(true)
-#endif
+        configurePlaybackAudioSession()
         let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         let p = AVPlayer(playerItem: item)
         let finishHandler: @MainActor () -> Void = { [weak self] in
             guard let self, self.streamPlayer === p else { return }
-            let cb = self.onStreamFinished
             self.stopPlayback()
-            cb?()
         }
         streamEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -2401,9 +2780,12 @@ public final class AudioHelper {
             NotificationCenter.default.removeObserver(obs)
             streamFailObserver = nil
         }
+        let streamCallback = onStreamFinished
+        let audioDataCallback = onAudioDataFinished
+        onStreamFinished = nil
+        onAudioDataFinished = nil
         streamPlayer?.pause()
         streamPlayer = nil
-        onStreamFinished = nil
         player?.delegate = nil
         player?.stop()
         player = nil
@@ -2411,5 +2793,7 @@ public final class AudioHelper {
         isPlayingTTS = false
         isTTSPaused = false
         ttsLabel = nil
+        streamCallback?()
+        audioDataCallback?()
     }
 }

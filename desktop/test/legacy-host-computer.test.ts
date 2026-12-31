@@ -626,6 +626,18 @@ describe('LegacyHostComputerBridge & CuaHostRelay legacy fallback', () => {
     })?.grepResult?.success?.workspaceResults?.[localRoot];
     expect(grRes?.content?.matches?.[0]?.file).toBe(targetFile);
 
+    // ReDoS / unsafe grep regex must be rejected cleanly with grepResult.error
+    host.sendExecFrame({
+      kind: 'exec',
+      requestId: 'gr-redos',
+      serverMessage: { id: 6, grepArgs: { path: localRoot, pattern: '(a+)+$', outputMode: 'content' } },
+    });
+    const grRedosFrames = await host.waitForExecFramesUntilClose('gr-redos');
+    const grRedosErr = (grRedosFrames[0]?.message as {
+      grepResult?: { error?: { error?: string } };
+    })?.grepResult?.error?.error;
+    expect(grRedosErr).toMatch(/unsafe grep regex/i);
+
     // Chunked write + hash + read-chunk
     const payload = Buffer.from('chunked-transfer-verification-payload-0123456789');
     const expectedSha = crypto.createHash('sha256').update(payload).digest('hex');

@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.13 · iOS v0.3.0 (Build 71) · Box / Tailcat v0.3.13</span>
+            <span class="cl-date">2027-01-01</span>
+          </div>
+          <ul>
+            <li><strong>Bot 活动面板重设计、自然引用与语音离屏续播（#747、#748）</strong>：重设计 Web、Android 与 iOS 左下角 Bot 活动面板并过滤过期任务与失效验证摘要；语音条滑出屏幕后继续稳定播放，并将 1:1 <code>replyTo</code> 引用策略调整为克制自然的真人习惯。</li>
+            <li><strong>声明式 HTTP 工具收口、ManageMemory 标签与插件调度（#740、#744、#746）</strong>：将声明式 HTTP 工具统一收口至 <code>tools[].handler.op = 'http.request'</code>（保留 <code>httpActions</code> 兼容别名），支持 <code>parameters</code> / <code>description</code> / <code>readOnlyHint</code> 与 <code>schedule.update</code>，并为 <code>ManageMemory</code> 补齐 <code>tags</code> 参数。</li>
+            <li><strong>性能、稳定与跨端安全全面打磨（#738、#741–#743、#745）</strong>：修复阻塞式 <code>fs open</code> 与 macOS TCC 路径导致的事件循环卡顿、缓冲推理回合用量页 Token 速度失真、内嵌设置 App 目录卡片截断及 iOS 输入框打字乱序与光标跳动；全面加固 KV 前缀稳定性、流式延迟、Box/Tailcat 生命周期、IPC/URL/鉴权与并发竞态。</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.12 · iOS v0.3.0 (Build 70)</span>
             <span class="cl-date">2026-12-31</span>
           </div>

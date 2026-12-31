@@ -30,6 +30,7 @@ interface TrackedAgentState {
 export class IdleCompactionScheduler {
   private readonly cfg: IdleCompactionConfig;
   private readonly states = new Map<string, TrackedAgentState>();
+  private readonly activeControllers = new Map<string, AbortController>();
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -59,7 +60,20 @@ export class IdleCompactionScheduler {
     });
   }
 
+  abortAgent(agentId: string): void {
+    const ac = this.activeControllers.get(agentId);
+    if (ac) {
+      ac.abort(new DOMException('Idle compaction cancelled', 'AbortError'));
+      this.activeControllers.delete(agentId);
+    }
+  }
+
+  getAbortSignal(agentId: string): AbortSignal | undefined {
+    return this.activeControllers.get(agentId)?.signal;
+  }
+
   forgetAgent(agentId: string): void {
+    this.abortAgent(agentId);
     this.states.delete(agentId);
   }
 
@@ -88,19 +102,12 @@ export class IdleCompactionScheduler {
     const pct = (st.estimatedTokens / windowTokens) * 100;
     const grewEnough = st.estimatedTokens - st.lastCompactedTokens >= this.cfg.minGrowthTokens;
     if (pct >= this.cfg.capPercent) return true;
+    const ttlIdleMs = Math.max(this.cfg.idleMs, this.handlers.getMinIdleMs?.(agentId) ?? 0);
+    if (now - st.lastActivityAtMs < ttlIdleMs) return false;
     const configuredThreshold = this.handlers.getSummaryThresholdTokens?.(agentId) ?? 0;
-    if (configuredThreshold > 0 && st.estimatedTokens >= configuredThreshold) {
-      const ttlIdleMs = Math.max(this.cfg.idleMs, this.handlers.getMinIdleMs?.(agentId) ?? 0);
-      return now - st.lastActivityAtMs >= ttlIdleMs;
-    }
-    if (grewEnough && pct >= 55) {
-      const ttlIdleMs = Math.max(this.cfg.idleMs, this.handlers.getMinIdleMs?.(agentId) ?? 0);
-      return now - st.lastActivityAtMs >= ttlIdleMs;
-    }
-    if (this.handlers.hasMicroCompactableBloat?.(agentId)) {
-      const ttlIdleMs = Math.max(this.cfg.idleMs, this.handlers.getMinIdleMs?.(agentId) ?? 0);
-      return now - st.lastActivityAtMs >= ttlIdleMs;
-    }
+    if (configuredThreshold > 0 && st.estimatedTokens >= configuredThreshold) return true;
+    if (grewEnough && pct >= 55) return true;
+    if (this.handlers.hasMicroCompactableBloat?.(agentId)) return true;
     return false;
   }
 
@@ -111,19 +118,30 @@ export class IdleCompactionScheduler {
       st.inFlight = true;
       triggered.push(agentId);
       const tokens = st.estimatedTokens;
+      const ac = new AbortController();
+      this.activeControllers.set(agentId, ac);
       try {
         const ok = await this.handlers.compactAgent(agentId, tokens);
-        if (ok) {
-          st.lastCompactedTokens = 0;
-          st.estimatedTokens = 0;
-          st.lastFailureAtMs = 0;
-        } else {
-          st.lastFailureAtMs = Date.now();
+        if (!ac.signal.aborted) {
+          if (ok) {
+            st.lastCompactedTokens = 0;
+            st.estimatedTokens = 0;
+            st.lastFailureAtMs = 0;
+          } else {
+            st.lastFailureAtMs = Date.now();
+          }
         }
       } catch {
-        st.lastFailureAtMs = Date.now();
+        if (!ac.signal.aborted) {
+          st.lastFailureAtMs = Date.now();
+        }
       } finally {
+        if (this.activeControllers.get(agentId) === ac) {
+          this.activeControllers.delete(agentId);
+        }
         st.inFlight = false;
+        const latest = this.states.get(agentId);
+        if (latest) latest.inFlight = false;
       }
     }
     return triggered;
@@ -143,5 +161,9 @@ export class IdleCompactionScheduler {
       clearInterval(this.timer);
       this.timer = null;
     }
+    for (const ac of this.activeControllers.values()) {
+      ac.abort(new DOMException('Idle compaction stopped', 'AbortError'));
+    }
+    this.activeControllers.clear();
   }
 }

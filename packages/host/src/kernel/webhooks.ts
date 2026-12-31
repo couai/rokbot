@@ -1,8 +1,41 @@
+import type { LookupAddress } from 'node:dns';
+import dns from 'node:dns/promises';
 import type { HostDatabase } from '../storage/db.js';
-import { assertSafeEndpointUrlSync, assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseText,
+  type DnsLookupFn,
+} from '../util/ssrf.js';
 import { uuid } from '../util/ids.js';
 import type { FetchLike } from './providers/types.js';
 import { signWebhookHmac } from './scheduler.js';
+
+const NATIVE_FETCH = globalThis.fetch as unknown as FetchLike;
+const NATIVE_DNS_LOOKUP = dns.lookup;
+const MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
+
+function isCustomFetchImpl(fetchImpl: FetchLike | undefined): boolean {
+  return Boolean(
+    fetchImpl &&
+      fetchImpl !== (globalThis.fetch as unknown as FetchLike) &&
+      fetchImpl !== NATIVE_FETCH,
+  );
+}
+
+function wrapNoRedirectFetch(fetchFn: FetchLike): FetchLike {
+  return async (target, init = {}) => {
+    const res = await fetchFn(target, { ...init, redirect: 'error' });
+    if ((res.status >= 300 && res.status < 400) || res.type === 'opaqueredirect') {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
+}
 
 export const WEBHOOK_EVENT_NAMES = [
   'message.created',
@@ -46,10 +79,17 @@ export async function deliverOutboundWebhook(
   const payloadPreview = JSON.stringify({ event: eventName, payload }).slice(0, 4096);
 
   const allowLocalhost = Boolean(opts?.allowLocalhost);
-  let check: { ok: true; url: URL } | { ok: false; reason: string };
+  const customFetch = isCustomFetchImpl(fetchImpl);
+  const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+  let check: { ok: true; url: URL; addresses: LookupAddress[] } | { ok: false; reason: string };
   try {
-    const safeUrl = await assertSafeFetchUrl(hook.target_url, allowLocalhost, opts?.lookupFn);
-    check = { ok: true, url: safeUrl };
+    if (!customFetch || opts?.lookupFn || isMockedDns) {
+      const safe = await assertSafeFetchAddresses(hook.target_url, allowLocalhost, opts?.lookupFn);
+      check = { ok: true, url: safe.url, addresses: safe.addresses };
+    } else {
+      const safeUrl = assertSafeEndpointUrlSync(hook.target_url, allowLocalhost);
+      check = { ok: true, url: safeUrl, addresses: [] };
+    }
   } catch (err) {
     check = { ok: false, reason: err instanceof Error ? err.message : 'blocked webhook URL' };
   }
@@ -84,7 +124,10 @@ export async function deliverOutboundWebhook(
   let error: string | null = null;
 
   try {
-    const res = await fetchImpl(check.url.toString(), {
+    const transportFetch: FetchLike = customFetch
+      ? wrapNoRedirectFetch(fetchImpl)
+      : (createPinnedFetch(check.addresses, { defaultMethod: 'POST' }) as FetchLike);
+    const res = await transportFetch(check.url.toString(), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -97,6 +140,16 @@ export async function deliverOutboundWebhook(
       redirect: 'error',
       signal: AbortSignal.timeout(5000),
     });
+    if ((res.status >= 300 && res.status < 400) || res.type === 'opaqueredirect') {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    await readBoundedResponseText(res, MAX_WEBHOOK_RESPONSE_BYTES).catch(() => ({
+      text: '',
+      truncated: false,
+    }));
     statusCode = res.status;
     ok = res.ok;
     if (!ok) {

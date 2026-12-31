@@ -237,7 +237,8 @@ function checkAction(runner: ToolRunnerAccess, agentId: string, userId: string, 
 
   const isBoxGui = toolName === 'box_gui_action';
   const guiAction = isBoxGui ? String(args.action ?? '') : '';
-  const isReadOnlyBoxGui = isBoxGui && (guiAction === 'screen' || guiAction === 'windows');
+  const isReadOnlyBoxGui =
+    isBoxGui && !Array.isArray(args?.actions) && (guiAction === 'screen' || guiAction === 'windows');
 
   if (
     BOX_MUTATING_TOOLS.has(toolName) ||

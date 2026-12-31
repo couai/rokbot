@@ -78,20 +78,58 @@ export class GroupTurns {
               author?: { name?: string };
               caption?: unknown;
               file_name?: unknown;
+              fileName?: unknown;
+              name?: unknown;
               file_path?: unknown;
+              filePath?: unknown;
+              path?: unknown;
               mime_type?: unknown;
+              mimeType?: unknown;
               attachments?: unknown;
+              attachment?: unknown;
             };
             const who = msg.author?.name || msg.role || (msg.kind === 'user-attachment' ? 'user' : 'member');
             if (msg.kind === 'user-attachment') {
-              const filePath = typeof msg.file_path === 'string' ? msg.file_path : undefined;
-              const fileName = typeof msg.file_name === 'string' ? msg.file_name : undefined;
-              const mimeType = typeof msg.mime_type === 'string' ? msg.mime_type : undefined;
-              const flatName = fileName || (filePath ? filePath.split(/[/\\]/).pop() : undefined) || mimeType;
-              const nestedArr = Array.isArray(msg.attachments) ? msg.attachments : [];
-              const nestedNames = nestedArr
-                .filter((a): a is { fileName?: unknown; mimeType?: unknown } => Boolean(a && typeof a === 'object'))
-                .map((a) => (typeof a.fileName === 'string' && a.fileName) || (typeof a.mimeType === 'string' && a.mimeType) || 'file')
+              const extractAttLabel = (rec: {
+                fileName?: unknown;
+                file_name?: unknown;
+                name?: unknown;
+                filePath?: unknown;
+                file_path?: unknown;
+                path?: unknown;
+                mimeType?: unknown;
+                mime_type?: unknown;
+              }): string | undefined => {
+                const fn =
+                  (typeof rec.file_name === 'string' && rec.file_name.trim()) ||
+                  (typeof rec.fileName === 'string' && rec.fileName.trim()) ||
+                  (typeof rec.name === 'string' && rec.name.trim()) ||
+                  '';
+                if (fn) return fn;
+                const fp =
+                  (typeof rec.file_path === 'string' && rec.file_path.trim()) ||
+                  (typeof rec.filePath === 'string' && rec.filePath.trim()) ||
+                  (typeof rec.path === 'string' && rec.path.trim()) ||
+                  '';
+                if (fp) {
+                  const base = fp.split(/[/\\]/).pop()?.trim();
+                  if (base) return base;
+                }
+                return (
+                  (typeof rec.mime_type === 'string' && rec.mime_type.trim()) ||
+                  (typeof rec.mimeType === 'string' && rec.mimeType.trim()) ||
+                  undefined
+                );
+              };
+              const flatName = extractAttLabel(msg);
+              const nestedList = Array.isArray(msg.attachments)
+                ? msg.attachments
+                : msg.attachment && typeof msg.attachment === 'object' && !Array.isArray(msg.attachment)
+                  ? [msg.attachment]
+                  : [];
+              const nestedNames = nestedList
+                .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object' && !Array.isArray(a)))
+                .map((a) => extractAttLabel(a) || 'file')
                 .join(', ');
               const names = nestedNames || flatName || 'attachment';
               const cap = typeof msg.caption === 'string' ? msg.caption.trim() : '';
@@ -180,6 +218,7 @@ export class GroupTurns {
 
       const nextWave: typeof currentWave = [];
       const notStarted = new Set(currentWave.map((item) => item.speaker.id));
+      let wavePosts = 0;
       for (const batch of planWaveBatches(currentWave)) {
         if (signal.aborted || totalPosts >= this.deps.groupOrchestrator.maxPostsPerTurn) break;
         const remainingBudget = this.deps.groupOrchestrator.maxPostsPerTurn - totalPosts;
@@ -229,6 +268,7 @@ export class GroupTurns {
           );
           if (speakerPosts.length === 0) continue;
           totalPosts += speakerPosts.length;
+          wavePosts += speakerPosts.length;
 
           const authoredTexts = speakerPosts.map((post) => post.text).filter((t) => !isSilentGroupReply(t));
           const followUps = authoredTexts.length > 0
@@ -242,7 +282,7 @@ export class GroupTurns {
             else nextWave.push({ speaker: nextSpeaker, hop: hop + 1, addressedBy: [speaker.name] });
           }
         }
-        if (!signal.aborted && totalPosts === 0 && !anySucceededInWave && firstWaveError !== undefined && nextWave.length === 0) {
+        if (!signal.aborted && wavePosts === 0 && !anySucceededInWave && firstWaveError !== undefined && nextWave.length === 0) {
           throw firstWaveError;
         }
       }

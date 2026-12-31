@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { BoxdError, type BoxdExecRequest } from '../boxd-types.js';
 import {
   classifyShellCommandSafety,
+  detectMacosTccShellAccess,
   resolveHostSandboxMode,
   sandboxRuntimePath,
   wrapCommandWithOsSandbox,
@@ -72,6 +73,11 @@ interface LaunchContext {
 }
 
 export function prepareExec(ctx: LaunchContext, req: BoxdExecRequest, opts: { managed?: boolean }) {
+  const rawCmd = Array.isArray(req.cmd) ? req.cmd.join(' ') : String(req.cmd ?? '');
+  const tccCheck = detectMacosTccShellAccess(rawCmd);
+  if (tccCheck.blocked) {
+    throw new BoxdError(403, 'path_forbidden', tccCheck.reason ?? 'Blocked macOS TCC-protected path access');
+  }
   const cwd = ctx.resolvePath(req.cwd?.trim() || ctx.cfg.workspaceRoot);
   const argv = Array.isArray(req.cmd)
     ? req.cmd.map(String)

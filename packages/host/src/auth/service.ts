@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomInt, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { HostDatabase, type DeviceRow, type UserRole, type UserRow } from '../storage/db.js';
-import { hashPassword, verifyPassword } from './passwords.js';
+import { hashPassword, verifyPassword, verifyPasswordAsync } from './passwords.js';
 import {
   AGENT_ID_RE,
   TOKEN_RE,
@@ -21,6 +21,12 @@ const SETUP_TOKEN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const SETUP_TOKEN_CANONICAL_RE = /^RBK-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/i;
 const ADMIN_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_PASSWORD_LEN = 8;
+const PAIR_FAILURE_WINDOW_MS = 60_000;
+const MAX_PAIR_FAILURE_ENTRIES = 1024;
+const PAIR_FAILURE_SWEEP_INTERVAL_OPS = 64;
+const PAIR_FAILURE_SWEEP_INTERVAL_MS = 60_000;
+const STEP_UP_CACHE_TTL_MS = 60_000;
+const MAX_STEP_UP_CACHE_ENTRIES = 256;
 
 function generateSetupToken(): string {
   const group = (): string => {
@@ -73,6 +79,8 @@ export interface PairResult {
 
 export class AuthService {
   private readonly pairFailures = new Map<string, { count: number; resetAt: number }>();
+  private pairFailureOps = 0;
+  private lastPairFailureSweepAtMs = 0;
 
   constructor(
     private readonly db: HostDatabase,
@@ -240,18 +248,32 @@ export class AuthService {
     return user;
   }
 
-  createUser(params: {
+  validateNewUserCredentials(usernameRaw: string, password: string): { username: string } {
+    const username = usernameRaw.trim();
+    if (!username || username.length > 64) {
+      throw new HttpError(400, 'username must be 1..64 characters');
+    }
+    if (!password || password.length < MIN_PASSWORD_LEN || password.length > 128) {
+      throw new HttpError(400, `password must be ${MIN_PASSWORD_LEN}..128 characters`);
+    }
+    if (this.db.getUserByUsername(username)) {
+      throw new HttpError(409, 'username already exists');
+    }
+    return { username };
+  }
+
+  createUserWithHash(params: {
     username: string;
     displayName?: string;
-    password: string;
+    passwordHash: string;
     role?: UserRole;
   }): UserRow {
     const username = params.username.trim();
     if (!username || username.length > 64) {
       throw new HttpError(400, 'username must be 1..64 characters');
     }
-    if (!params.password || params.password.length < MIN_PASSWORD_LEN || params.password.length > 128) {
-      throw new HttpError(400, `password must be ${MIN_PASSWORD_LEN}..128 characters`);
+    if (!params.passwordHash) {
+      throw new HttpError(400, 'passwordHash is required');
     }
     if (this.db.getUserByUsername(username)) {
       throw new HttpError(409, 'username already exists');
@@ -262,7 +284,7 @@ export class AuthService {
       username,
       displayName: (params.displayName ?? username).trim() || username,
       role: params.role === 'admin' ? 'admin' : 'member',
-      passwordHash: hashPassword(params.password),
+      passwordHash: params.passwordHash,
       avatarDataUrl: null,
       createdAtMs: now,
       updatedAtMs: now,
@@ -270,6 +292,21 @@ export class AuthService {
     this.db.insertUser(user);
     this.ensureDefaultAgentForUser(user.id);
     return user;
+  }
+
+  createUser(params: {
+    username: string;
+    displayName?: string;
+    password: string;
+    role?: UserRole;
+  }): UserRow {
+    const { username } = this.validateNewUserCredentials(params.username, params.password);
+    return this.createUserWithHash({
+      username,
+      displayName: params.displayName,
+      passwordHash: hashPassword(params.password),
+      role: params.role,
+    });
   }
 
   ensureDefaultAgentForUser(userId: string): void {
@@ -308,22 +345,63 @@ export class AuthService {
     });
   }
 
+  private sweepExpiredPairFailures(now = Date.now()): void {
+    for (const [key, rec] of this.pairFailures) {
+      if (now >= rec.resetAt) {
+        this.pairFailures.delete(key);
+      }
+    }
+    this.lastPairFailureSweepAtMs = now;
+  }
+
+  private maybeSweepPairFailures(now: number): void {
+    this.pairFailureOps += 1;
+    if (
+      this.pairFailureOps % PAIR_FAILURE_SWEEP_INTERVAL_OPS === 0 ||
+      Math.abs(now - this.lastPairFailureSweepAtMs) >= PAIR_FAILURE_SWEEP_INTERVAL_MS ||
+      this.pairFailures.size >= MAX_PAIR_FAILURE_ENTRIES
+    ) {
+      this.sweepExpiredPairFailures(now);
+    }
+  }
+
   private checkPairRateLimit(ip: string): void {
     const limit = this.opts.pairRateLimit ?? 25;
     const now = Date.now();
+    this.maybeSweepPairFailures(now);
     const rec = this.pairFailures.get(ip);
-    if (rec && now < rec.resetAt && rec.count >= limit) {
+    if (!rec) return;
+    if (now >= rec.resetAt) {
+      this.pairFailures.delete(ip);
+      return;
+    }
+    this.pairFailures.delete(ip);
+    this.pairFailures.set(ip, rec);
+    if (rec.count >= limit) {
       throw new HttpError(429, 'too many pairing attempts, try again later');
     }
   }
 
   private recordPairFailure(ip: string): void {
     const now = Date.now();
+    this.maybeSweepPairFailures(now);
     const rec = this.pairFailures.get(ip);
+    let next: { count: number; resetAt: number };
     if (!rec || now >= rec.resetAt) {
-      this.pairFailures.set(ip, { count: 1, resetAt: now + 60_000 });
+      next = { count: 1, resetAt: now + PAIR_FAILURE_WINDOW_MS };
     } else {
       rec.count += 1;
+      next = rec;
+    }
+    this.pairFailures.delete(ip);
+    this.pairFailures.set(ip, next);
+    if (this.pairFailures.size > MAX_PAIR_FAILURE_ENTRIES) {
+      this.sweepExpiredPairFailures(now);
+      while (this.pairFailures.size > MAX_PAIR_FAILURE_ENTRIES) {
+        const oldestKey = this.pairFailures.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.pairFailures.delete(oldestKey);
+      }
     }
   }
 
@@ -331,7 +409,10 @@ export class AuthService {
     return this.login(req, origin, remoteIp);
   }
 
-  login(req: PairRequest, origin: string, remoteIp = '127.0.0.1'): PairResult {
+  private prepareLoginLookup(
+    req: PairRequest,
+    remoteIp: string,
+  ): { user: UserRow | null; password: string; deviceName: string } {
     this.checkPairRateLimit(remoteIp);
 
     if (!this.isInitialized()) {
@@ -360,12 +441,10 @@ export class AuthService {
     const user = usernameTrimmed.length > 0
       ? this.db.getUserByUsername(usernameTrimmed)
       : this.db.getFirstAdminUser();
+    return { user: user ?? null, password, deviceName };
+  }
 
-    if (!user || !verifyPassword(password, user.passwordHash)) {
-      this.recordPairFailure(remoteIp);
-      throw new HttpError(401, 'invalid credentials');
-    }
-
+  private completeLoginForUser(user: UserRow, req: PairRequest, deviceName: string, origin: string): PairResult {
     const rawPlatform = typeof req.platform === 'string' ? req.platform.toLowerCase() : 'desktop';
     const clientKind = typeof req.clientKind === 'string' ? req.clientKind.toLowerCase() : rawPlatform;
     // Per API_CONTRACT §1.2: Android/HarmonyOS clients may send platform="desktop" with clientKind="android"/"harmonyos"
@@ -443,14 +522,47 @@ export class AuthService {
     };
   }
 
+  login(req: PairRequest, origin: string, remoteIp = '127.0.0.1'): PairResult {
+    const { user, password, deviceName } = this.prepareLoginLookup(req, remoteIp);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      this.recordPairFailure(remoteIp);
+      throw new HttpError(401, 'invalid credentials');
+    }
+    return this.completeLoginForUser(user, req, deviceName, origin);
+  }
+
+  async loginAsync(req: PairRequest, origin: string, remoteIp = '127.0.0.1'): Promise<PairResult> {
+    const { user, password, deviceName } = this.prepareLoginLookup(req, remoteIp);
+    if (!user || !(await verifyPasswordAsync(password, user.passwordHash))) {
+      this.recordPairFailure(remoteIp);
+      throw new HttpError(401, 'invalid credentials');
+    }
+    return this.completeLoginForUser(user, req, deviceName, origin);
+  }
+
   /* -------------------------- Request Auth Checks ------------------------- */
 
   private readonly stepUpLimiter = new RateLimiter();
+  private readonly stepUpCacheSecret = randomBytes(32);
+  private readonly stepUpCache = new Map<string, { adminHashesDigest: string; expiresAtMs: number }>();
 
-  hasValidAdminStepUp(req: IncomingMessage, principalKey?: string): boolean {
+  private prepareStepUpCheck(
+    req: IncomingMessage,
+    principalKey?: string,
+  ):
+    | { status: 'absent' | 'blocked' }
+    | { status: 'cached' }
+    | {
+        status: 'verify';
+        pw: string;
+        keys: string[];
+        admins: UserRow[];
+        cacheKey: string;
+        adminHashesDigest: string;
+      } {
     const header = req.headers['x-rokbot-admin-password'];
     const pw = Array.isArray(header) ? header[0] : header;
-    if (!pw || typeof pw !== 'string') return false;
+    if (!pw || typeof pw !== 'string') return { status: 'absent' };
     // Never trust client-controlled X-Forwarded-For for brute-force lockout buckets.
     const remoteIp = req.socket?.remoteAddress || 'unknown';
     const keys: string[] = [`stepup:ip:${remoteIp}`];
@@ -471,20 +583,78 @@ export class AuthService {
           remoteIp,
           outcome: 'blocked',
         });
-        return false;
+        return { status: 'blocked' };
       }
     }
     const admins = this.db.listUsers().filter((u) => u.role === 'admin');
-    const ok = admins.some((a) => verifyPassword(pw, a.passwordHash));
+    const adminHashesDigest = sha256Hex(admins.map((a) => `${a.id}:${a.passwordHash}`).join('\n'));
+    const cacheKey = createHmac('sha256', this.stepUpCacheSecret).update(pw).digest('hex');
+    const now = Date.now();
+    const cached = this.stepUpCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > now && cached.adminHashesDigest === adminHashesDigest) {
+      this.stepUpCache.delete(cacheKey);
+      this.stepUpCache.set(cacheKey, cached);
+      return { status: 'cached' };
+    }
+    if (cached) {
+      this.stepUpCache.delete(cacheKey);
+    }
+    return { status: 'verify', pw, keys, admins, cacheKey, adminHashesDigest };
+  }
+
+  private finalizeStepUpCheck(
+    ok: boolean,
+    keys: string[],
+    cacheKey: string,
+    adminHashesDigest: string,
+  ): boolean {
     if (!ok) {
       for (const key of keys) {
         this.stepUpLimiter.record(key, 15 * 60_000);
       }
+      return false;
     }
-    return ok;
+    const now = Date.now();
+    if (this.stepUpCache.size >= MAX_STEP_UP_CACHE_ENTRIES) {
+      for (const [k, entry] of this.stepUpCache) {
+        if (entry.expiresAtMs <= now) this.stepUpCache.delete(k);
+      }
+      while (this.stepUpCache.size >= MAX_STEP_UP_CACHE_ENTRIES) {
+        const oldestKey = this.stepUpCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.stepUpCache.delete(oldestKey);
+      }
+    }
+    this.stepUpCache.delete(cacheKey);
+    this.stepUpCache.set(cacheKey, { adminHashesDigest, expiresAtMs: now + STEP_UP_CACHE_TTL_MS });
+    return true;
   }
 
-  authenticateDeviceRequest(req: IncomingMessage): AuthContext {
+  hasValidAdminStepUp(req: IncomingMessage, principalKey?: string): boolean {
+    const prep = this.prepareStepUpCheck(req, principalKey);
+    if (prep.status !== 'verify') return prep.status === 'cached';
+    const ok = prep.admins.some((a) => verifyPassword(prep.pw, a.passwordHash));
+    return this.finalizeStepUpCheck(ok, prep.keys, prep.cacheKey, prep.adminHashesDigest);
+  }
+
+  async hasValidAdminStepUpAsync(req: IncomingMessage, principalKey?: string): Promise<boolean> {
+    const prep = this.prepareStepUpCheck(req, principalKey);
+    if (prep.status !== 'verify') return prep.status === 'cached';
+    let ok = false;
+    for (const admin of prep.admins) {
+      if (await verifyPasswordAsync(prep.pw, admin.passwordHash)) {
+        ok = true;
+        break;
+      }
+    }
+    return this.finalizeStepUpCheck(ok, prep.keys, prep.cacheKey, prep.adminHashesDigest);
+  }
+
+  private resolveDeviceAuthBase(req: IncomingMessage): {
+    user: UserRow;
+    device: DeviceRow;
+    via: 'bearer' | 'web-cookie';
+  } {
     const authHeader = req.headers.authorization;
 
     if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
@@ -508,8 +678,7 @@ export class AuthService {
         throw new HttpError(401, 'HarmonyOS device must sign in with username and password');
       }
       this.db.touchDevice(device.id);
-      const hasAdminStepUp = user.role === 'admin' || this.hasValidAdminStepUp(req, `user:${user.id}`);
-      return { user, device, via: 'bearer', hasAdminStepUp };
+      return { user, device, via: 'bearer' };
     }
 
     // Browser cookie auth (`rokbot_web`) + `x-rokbot-web: 1` for non-GET
@@ -539,26 +708,54 @@ export class AuthService {
         throw new HttpError(401, 'HarmonyOS device must sign in with username and password');
       }
       this.db.touchDevice(device.id);
-      const hasAdminStepUp = user.role === 'admin' || this.hasValidAdminStepUp(req, `user:${user.id}`);
-      return { user, device, via: 'web-cookie', hasAdminStepUp };
+      return { user, device, via: 'web-cookie' };
     }
 
     throw new HttpError(401, 'missing authorization');
   }
 
+  authenticateDeviceRequest(req: IncomingMessage): AuthContext {
+    const base = this.resolveDeviceAuthBase(req);
+    const hasAdminStepUp =
+      base.user.role === 'admin' || this.hasValidAdminStepUp(req, `user:${base.user.id}`);
+    return { ...base, hasAdminStepUp };
+  }
+
+  async authenticateDeviceRequestAsync(req: IncomingMessage): Promise<AuthContext> {
+    const base = this.resolveDeviceAuthBase(req);
+    const hasAdminStepUp =
+      base.user.role === 'admin' || (await this.hasValidAdminStepUpAsync(req, `user:${base.user.id}`));
+    return { ...base, hasAdminStepUp };
+  }
+
   /* ---------------------------- Admin Sessions --------------------------- */
 
-  createAdminSession(username: string | undefined, password: string): { sessionId: string; user: UserRow } {
-    const user = username ? this.db.getUserByUsername(username) : this.db.getFirstAdminUser();
-    if (!user || user.role !== 'admin' || !verifyPassword(password, user.passwordHash)) {
-      throw new HttpError(401, 'invalid admin credentials');
-    }
+  private issueAdminSession(user: UserRow): { sessionId: string; user: UserRow } {
     const sessionId = newToken();
     const now = Date.now();
     this.db.db
       .prepare('INSERT INTO admin_sessions (id, user_id, expires_at_ms, created_at_ms) VALUES (?, ?, ?, ?)')
       .run(sha256Hex(sessionId), user.id, now + ADMIN_SESSION_TTL_MS, now);
     return { sessionId, user };
+  }
+
+  createAdminSession(username: string | undefined, password: string): { sessionId: string; user: UserRow } {
+    const user = username ? this.db.getUserByUsername(username) : this.db.getFirstAdminUser();
+    if (!user || user.role !== 'admin' || !verifyPassword(password, user.passwordHash)) {
+      throw new HttpError(401, 'invalid admin credentials');
+    }
+    return this.issueAdminSession(user);
+  }
+
+  async createAdminSessionAsync(
+    username: string | undefined,
+    password: string,
+  ): Promise<{ sessionId: string; user: UserRow }> {
+    const user = username ? this.db.getUserByUsername(username) : this.db.getFirstAdminUser();
+    if (!user || user.role !== 'admin' || !(await verifyPasswordAsync(password, user.passwordHash))) {
+      throw new HttpError(401, 'invalid admin credentials');
+    }
+    return this.issueAdminSession(user);
   }
 
   authenticateAdminSession(req: IncomingMessage, requireCsrf = true): AuthContext {

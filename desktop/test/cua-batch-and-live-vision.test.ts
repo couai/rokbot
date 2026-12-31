@@ -295,7 +295,7 @@ describe('Batch 1: LiveScreenVisionController', () => {
 });
 
 describe('Batch 1: AttachmentStagingManager', () => {
-  it('streams chunks over MessagePort, computes sha256, serves slices, and cleans up', () => {
+  it('streams chunks over MessagePort asynchronously, computes sha256, serves slices, and cleans up', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-stage-test-'));
     try {
       const mgr = new AttachmentStagingManager({ baseDir: dir });
@@ -305,19 +305,51 @@ describe('Batch 1: AttachmentStagingManager', () => {
       sendToMain({ op: 'chunk', seq: 2, bytes: new Uint8Array([6, 7, 8, 9, 10]) });
       sendToMain({ op: 'finish' });
 
-      const done = rendererMessages.find((m) => (m as { op?: string }).op === 'done') as {
-        stageId: string;
-        size: number;
-        sha256: string;
-        filename: string;
-      };
+      const deadline = Date.now() + 2000;
+      let done:
+        | {
+            stageId: string;
+            size: number;
+            sha256: string;
+            filename: string;
+          }
+        | undefined;
+      while (Date.now() < deadline) {
+        done = rendererMessages.find((m) => (m as { op?: string }).op === 'done') as typeof done;
+        if (done) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
       expect(done).toBeTruthy();
-      expect(done.size).toBe(10);
-      expect(done.filename).toBe('video.mp4');
-      expect(done.sha256).toHaveLength(64);
-      expect(Array.from(mgr.readSlice(done.stageId, 3, 4))).toEqual([4, 5, 6, 7]);
-      expect(mgr.release(done.stageId)).toBe(true);
-      expect(() => mgr.readSlice(done.stageId, 0, 2)).toThrow();
+      expect(done!.size).toBe(10);
+      expect(done!.filename).toBe('video.mp4');
+      expect(done!.sha256).toHaveLength(64);
+      expect(Array.from(mgr.readSlice(done!.stageId, 3, 4))).toEqual([4, 5, 6, 7]);
+      expect(mgr.release(done!.stageId)).toBe(true);
+      expect(() => mgr.readSlice(done!.stageId, 0, 2)).toThrow();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts and cleans up staged file when a port exceeds inactivityTimeoutMs', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-stage-idle-'));
+    try {
+      const mgr = new AttachmentStagingManager({ baseDir: dir, inactivityTimeoutMs: 60 });
+      const { mainPort, sendToMain, rendererMessages, isClosed } = createFakePortPair();
+      mgr.openPort(mainPort, { filename: 'slow.bin', mimeType: 'application/octet-stream' });
+      sendToMain({ op: 'chunk', seq: 1, bytes: new Uint8Array([1, 2, 3]) });
+
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && !isClosed()) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(isClosed()).toBe(true);
+      const errMsg = rendererMessages.find((m) => (m as { op?: string }).op === 'error') as
+        | { op: string; message?: string }
+        | undefined;
+      expect(errMsg?.message).toMatch(/inactivity/i);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(fs.readdirSync(dir).filter((f) => f.endsWith('.bin'))).toEqual([]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

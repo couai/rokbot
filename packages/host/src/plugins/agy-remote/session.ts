@@ -78,13 +78,14 @@ export function checkAgyAuth(
   url: URL,
   auth: AuthContext | null,
   deps: AgyRemoteHttpDeps,
-): { ok: true; userId: string; userRole: 'admin' | 'member'; setCookieValue?: string } | { ok: false } {
+): { ok: true; userId: string; userRole: 'admin' | 'member'; isBearerAuth: boolean; setCookieValue?: string } | { ok: false } {
   if (auth) {
     const existingSess = verifyAgySessionCookie(deps.db, req.headers.cookie);
     return {
       ok: true,
       userId: auth.user.id,
       userRole: auth.user.role,
+      isBearerAuth: auth.via === 'bearer',
       setCookieValue:
         existingSess && existingSess.userId === auth.user.id
           ? undefined
@@ -101,6 +102,7 @@ export function checkAgyAuth(
         ok: true,
         userId: verified.userId,
         userRole: user.role,
+        isBearerAuth: false,
         setCookieValue: signSessionCookieValue(deps.db, verified.userId),
       };
     }
@@ -109,7 +111,7 @@ export function checkAgyAuth(
   if (sess) {
     const user = deps.db.getUserById(sess.userId);
     if (!user) return { ok: false };
-    return { ok: true, userId: sess.userId, userRole: user.role };
+    return { ok: true, userId: sess.userId, userRole: user.role, isBearerAuth: false };
   }
   return { ok: false };
 }

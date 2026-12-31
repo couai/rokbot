@@ -64,6 +64,7 @@ describe('atomic prompt admission', () => {
     const { db, kernel, bus } = server;
     const ledger = kernel.pendingWorkLedger;
     ledger.heartbeat();
+    await ledger.drainMirror();
     const mirror = ledger.getMirrorPath()!;
     const before = fs.readFileSync(mirror, 'utf8');
     const draft = `draft:${userId}:main`;

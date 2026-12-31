@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { RokBotCheckbox } from '@/components/common/RokBotCheckbox';
 import { RokBotTimePicker } from '@/components/common/RokBotDateTimePickers';
@@ -68,6 +68,19 @@ import {
   formatShortcutDisplay,
   getBuiltinAppShortcutConflicts,
 } from './ShortcutRecorder';
+
+export function safeHttpUrl(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 interface ComputerShotPreview {
   dataUrl: string;
@@ -239,7 +252,15 @@ export const AutoReviewSettingsPanel: React.FC = () => {
   useEffect(() => {
     const loader = bridge?.exec?.listStandingGrants ?? bridge?.listStandingGrants;
     if (!loader) return;
-    void loader().then((list) => setStandingGrants(Array.isArray(list) ? list : [])).catch(() => undefined);
+    let cancelled = false;
+    void loader()
+      .then((list) => {
+        if (!cancelled) setStandingGrants(Array.isArray(list) ? list : []);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [bridge]);
 
   const handleClearStandingGrants = async () => {
@@ -480,11 +501,15 @@ export const SuggestionsSettingsPanel: React.FC = () => {
   const [aiPromptDraft, setAiPromptDraft] = useState('');
   const [completionPromptDraft, setCompletionPromptDraft] = useState('');
   const [savingPrompts, setSavingPrompts] = useState(false);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
 
   const load = () => {
+    const seq = ++loadSeqRef.current;
     void api
       .getSuggestionsSettings()
       .then((res) => {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setSettings(res);
         setAiPromptDraft(res.aiPrompt ?? '');
         setCompletionPromptDraft(res.completionPrompt ?? '');
@@ -494,9 +519,21 @@ export const SuggestionsSettingsPanel: React.FC = () => {
         setSuggestionsEnabled(res.enabled !== false);
         setRunningChipsEnabled(res.runningChipsEnabled !== false);
       })
-      .catch(() => setSettings(null));
+      .catch(() => {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        setSettings(null);
+      });
   };
-  useEffect(load, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    load();
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleSavePrompts = async (override?: { aiPrompt: string; completionPrompt: string }) => {
     const nextAi = (override ? override.aiPrompt : aiPromptDraft).trim();
@@ -1189,8 +1226,11 @@ export const ProactiveSettingsPanel: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [triggeringId, setTriggeringId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
 
   const loadAll = () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     Promise.all([
@@ -1198,19 +1238,29 @@ export const ProactiveSettingsPanel: React.FC = () => {
       api.getProactiveHistory(20).catch(() => ({ items: [] })),
     ])
       .then(([res, hist]) => {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setDefaults(parseProactiveDefaults(res));
         const rawBots = (res as { bots?: unknown }).bots;
         setBots(Array.isArray(rawBots) ? (rawBots as ProactiveBotItem[]) : []);
         setHistory(Array.isArray(hist?.items) ? hist.items : []);
       })
       .catch((err) => {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setError(err instanceof Error ? err.message : bi('加载主动互动设置失败', 'Failed to load proactive settings', lang));
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        setLoading(false);
+      });
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     loadAll();
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1591,13 +1641,17 @@ export const NativeComputerControlSettingsPanel: React.FC = () => {
   };
 
   useEffect(() => {
+    let cancelled = false;
     if (bridge?.cua?.status) {
-      void bridge.cua.status().then(setCuaStatus).catch(() => undefined);
+      void bridge.cua.status().then((st) => {
+        if (!cancelled) setCuaStatus(st);
+      }).catch(() => undefined);
     }
     if (bridge?.cua?.getEmergencyStopShortcut) {
       void bridge.cua
         .getEmergencyStopShortcut()
         .then((st) => {
+          if (cancelled) return;
           if (typeof st?.shortcut === 'string') {
             setCuaEmergencyStopShortcut(st.shortcut);
           }
@@ -1606,6 +1660,7 @@ export const NativeComputerControlSettingsPanel: React.FC = () => {
         .catch(() => undefined);
     }
     const unsubShortcut = bridge?.cua?.onEmergencyStopShortcutChanged?.((st) => {
+      if (cancelled) return;
       if (typeof st?.shortcut === 'string') {
         setCuaEmergencyStopShortcut(st.shortcut);
       }
@@ -1614,10 +1669,13 @@ export const NativeComputerControlSettingsPanel: React.FC = () => {
     if (!bridge?.cua) {
       void api
         .getComputers()
-        .then((r) => setComputers(r.computers ?? []))
+        .then((r) => {
+          if (!cancelled) setComputers(r.computers ?? []);
+        })
         .catch(() => undefined);
     }
     return () => {
+      cancelled = true;
       unsubShortcut?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2231,20 +2289,38 @@ export const ComputersSettingsPanel: React.FC = () => {
   const [refreshing, setRefreshing] = useState(false);
   const [otherExpanded, setOtherExpanded] = useState(true);
   const [desktopLocalPerm, setDesktopLocalPerm] = useState<LocalToolPermission | null>(null);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
 
   const loadComputers = () => {
+    const seq = ++loadSeqRef.current;
     setRefreshing(true);
     void api
       .getComputers()
       .then((r) => {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setComputers(r.computers ?? []);
       })
       .catch(() => undefined)
-      .finally(() => setRefreshing(false));
+      .finally(() => {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        setRefreshing(false);
+      });
     if (agyRemoteEnabled) {
       void api
         .listAgyMachines()
-        .then((list) => setAgyMachines(list))
+        .then((list) => {
+          if (!mountedRef.current || loadSeqRef.current !== seq) return;
+          setAgyMachines(list);
+        })
         .catch(() => undefined);
     } else {
       setAgyMachines([]);
@@ -2252,8 +2328,14 @@ export const ComputersSettingsPanel: React.FC = () => {
     if (codingWorkbenchEnabled && typeof api.listWorkbenchProxyMachines === 'function') {
       void api
         .listWorkbenchProxyMachines()
-        .then((list) => setWbMachines(list))
-        .catch(() => setWbMachines([]));
+        .then((list) => {
+          if (!mountedRef.current || loadSeqRef.current !== seq) return;
+          setWbMachines(list);
+        })
+        .catch(() => {
+          if (!mountedRef.current || loadSeqRef.current !== seq) return;
+          setWbMachines([]);
+        });
     } else {
       setWbMachines([]);
     }
@@ -2888,10 +2970,15 @@ export const MigrateSettingsPanel: React.FC = () => {
     userMemory: true,
   });
 
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+
   const refreshMigrate = async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const data = await api.getMigrateInfo();
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       const pkgs = Array.isArray((data as { packages?: unknown[] })?.packages)
         ? ((data as { packages: MigratePackageSummary[] }).packages ?? [])
         : [];
@@ -2901,15 +2988,23 @@ export const MigrateSettingsPanel: React.FC = () => {
       setPackages(pkgs);
       setTokens(toks);
     } catch {
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setPackages([]);
       setTokens([]);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     void refreshMigrate();
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
   }, []);
 
   const copyText = (text: string, label: string) => {
@@ -3354,15 +3449,21 @@ export const DiagnosticsSettingsPanel: React.FC = () => {
   const [tailcatBusy, setTailcatBusy] = useState(false);
   const bridge = getDesktopBridge();
 
+  const mountedRef = useRef(true);
   const refreshTailcatStatus = () => {
     if (!bridge?.tailcat?.status) return;
-    void bridge.tailcat.status().then(setTailcatStatus).catch(() => undefined);
+    void bridge.tailcat.status().then((st) => {
+      if (mountedRef.current) setTailcatStatus(st);
+    }).catch(() => undefined);
   };
 
   useEffect(() => {
+    mountedRef.current = true;
+    let cancelled = false;
     void api
       .getHostStatus()
       .then((st) => {
+        if (cancelled) return;
         const stRec = st as Record<string, unknown> | null | undefined;
         const ver =
           typeof st?.hostVersion === 'string'
@@ -3374,6 +3475,11 @@ export const DiagnosticsSettingsPanel: React.FC = () => {
       })
       .catch(() => undefined);
     refreshTailcatStatus();
+    return () => {
+      cancelled = true;
+      mountedRef.current = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge]);
 
   useEffect(() => {
@@ -3747,8 +3853,24 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
   const [hostUpdatingNotice, setHostUpdatingNotice] = useState<string | null>(null);
   const [remoteWebUpdating, setRemoteWebUpdating] = useState(false);
   const [remoteComputerBusyId, setRemoteComputerBusyId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const hostCfgSeqRef = useRef(0);
+  const webManifestSeqRef = useRef(0);
+  const hostUpdateAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      hostCfgSeqRef.current += 1;
+      webManifestSeqRef.current += 1;
+      hostUpdateAbortRef.current?.abort();
+      hostUpdateAbortRef.current = null;
+    };
+  }, []);
 
   const loadHostUpdatesConfig = async () => {
+    const seq = ++hostCfgSeqRef.current;
     if (isMember) {
       setHostCfg(null);
       setHostStatus(null);
@@ -3760,6 +3882,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
     setHostCfgLoading(true);
     try {
       const res = await api.getUpdatesConfig();
+      if (!mountedRef.current || hostCfgSeqRef.current !== seq) return;
       setCanEditHostCfg(Boolean(res.canEdit));
       setHostCfg(res.config);
       setHostStatus(res.status);
@@ -3769,15 +3892,19 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
       if (res.canEdit) {
         try {
           const ov = await api.getUpdatesOverview();
+          if (!mountedRef.current || hostCfgSeqRef.current !== seq) return;
           setAdminOverview(ov);
         } catch {
+          if (!mountedRef.current || hostCfgSeqRef.current !== seq) return;
           setAdminOverview(null);
         }
       }
     } catch {
       // Older host may not support /local/updates/config
     } finally {
-      setHostCfgLoading(false);
+      if (mountedRef.current && hostCfgSeqRef.current === seq) {
+        setHostCfgLoading(false);
+      }
     }
   };
 
@@ -3785,9 +3912,11 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
     if (isMember || hostUpdating) return;
     try {
       const ov = await api.getUpdatesOverview({ refresh: true });
+      if (!mountedRef.current) return;
       setAdminOverview(ov);
       setHostStatus(ov.status);
     } catch (err) {
+      if (!mountedRef.current) return;
       pushToast(err instanceof Error ? err.message : String(err), 'danger');
     }
   };
@@ -3807,10 +3936,15 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
 
   const triggerSeamlessHostUpdate = async () => {
     if (hostUpdating || !adminOverview || !hasAvailableRemoteUpdate(adminOverview.host)) return;
+    hostUpdateAbortRef.current?.abort();
+    const abortController = new AbortController();
+    hostUpdateAbortRef.current = abortController;
+    const { signal } = abortController;
     setHostUpdating(true);
     setHostUpdatingNotice(bi('正在下载并无感更新 Host 服务…', 'Downloading & applying seamless Host update…', lang));
     try {
       const res = await api.applyHostUpdate();
+      if (!mountedRef.current || signal.aborted) return;
       setHostUpdatingNotice(
         bi(
           `Host 已更新至 v${res.version}，正在无感重启恢复连接…`,
@@ -3823,10 +3957,26 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
       const targetVersion = typeof res.version === 'string' ? res.version.trim() : '';
       const requireVersionMatch = Boolean(targetVersion && res.restarting);
       let recovered = false;
-      while (Date.now() - started < 45_000) {
-        await new Promise((r) => setTimeout(r, 1200));
+      while (mountedRef.current && !signal.aborted && Date.now() - started < 45_000) {
+        await new Promise<void>((resolve) => {
+          if (!mountedRef.current || signal.aborted) {
+            resolve();
+            return;
+          }
+          const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, 1200);
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        if (!mountedRef.current || signal.aborted) return;
         try {
           const st = await api.getHostStatus();
+          if (!mountedRef.current || signal.aborted) return;
           if (st?.hostVersion) {
             const reachedTarget =
               !requireVersionMatch || compareSemver(st.hostVersion, targetVersion) >= 0;
@@ -3846,6 +3996,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
           // still restarting (502 / connection reset during handoff is expected)
         }
       }
+      if (!mountedRef.current || signal.aborted) return;
       if (!recovered) {
         setHostUpdatingNotice(
           bi(
@@ -3856,10 +4007,16 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
         );
       }
     } catch (err) {
+      if (!mountedRef.current || signal.aborted) return;
       setHostUpdatingNotice(null);
       pushToast(err instanceof Error ? err.message : String(err), 'danger');
     } finally {
-      setHostUpdating(false);
+      if (hostUpdateAbortRef.current === abortController) {
+        hostUpdateAbortRef.current = null;
+      }
+      if (mountedRef.current && !signal.aborted) {
+        setHostUpdating(false);
+      }
     }
   };
 
@@ -3911,6 +4068,10 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
 
   useEffect(() => {
     void loadHostUpdatesConfig();
+    return () => {
+      hostCfgSeqRef.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [updatesRevision, isMember]);
 
   useEffect(() => {
@@ -4005,17 +4166,33 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
 
   useEffect(() => {
     if (!bridge) return;
-    void bridge.app.info().then((i) => setDesktopVersion(i.version)).catch(() => undefined);
-    void bridge.updater?.getState().then(setUpdateState).catch(() => undefined);
-    void bridge.updater?.getPreferences().then(setUpdatePrefs).catch(() => undefined);
+    let cancelled = false;
+    void bridge.app.info().then((i) => {
+      if (!cancelled) setDesktopVersion(i.version);
+    }).catch(() => undefined);
+    void bridge.updater?.getState().then((st) => {
+      if (!cancelled) setUpdateState(st);
+    }).catch(() => undefined);
+    void bridge.updater?.getPreferences().then((prefs) => {
+      if (!cancelled) setUpdatePrefs(prefs);
+    }).catch(() => undefined);
     const unsub =
-      bridge.updater?.onStateChanged(setUpdateState) ??
-      bridge.app.onUpdateStateChanged?.(setUpdateState);
-    return () => unsub?.();
+      bridge.updater?.onStateChanged((st) => {
+        if (!cancelled) setUpdateState(st);
+      }) ??
+      bridge.app.onUpdateStateChanged?.((st) => {
+        if (!cancelled) setUpdateState(st);
+      });
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
   }, [bridge]);
 
   const checkWebManifest = async (opts: { refresh?: boolean; silent?: boolean } = {}) => {
+    const seq = ++webManifestSeqRef.current;
     const manifest = await api.getUpdatesManifest('web', { refresh: opts.refresh });
+    if (!mountedRef.current || webManifestSeqRef.current !== seq) return;
     const remoteVerRaw =
       manifest && typeof manifest.versionName === 'string'
         ? manifest.versionName.trim()
@@ -4081,7 +4258,10 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
 
   useEffect(() => {
     if (bridge) return;
-    void checkWebManifest({ silent: true });
+    void checkWebManifest({ silent: true }).catch(() => undefined);
+    return () => {
+      webManifestSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge]);
 
@@ -4203,6 +4383,8 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
+  const safeManualDownloadUrl = safeHttpUrl(updateState?.downloadUrl);
+  const safeWebDownloadUrl = safeHttpUrl(webUpdateAvailable?.downloadUrl);
 
   return (
     <div data-testid="settings-panel-about" className="space-y-4">
@@ -4340,9 +4522,9 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
         {updateState?.status === 'error' && updateState.error && (
           <div className="text-xs text-[var(--rok-danger)] flex flex-wrap items-center justify-between gap-2">
             <span>{updateState.error}</span>
-            {updateState.downloadUrl && (
+            {safeManualDownloadUrl && (
               <a
-                href={updateState.downloadUrl}
+                href={safeManualDownloadUrl}
                 target="_blank"
                 rel="noreferrer"
                 className="underline underline-offset-2 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]"
@@ -4377,9 +4559,9 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
               >
                 {bi('仅刷新页面', 'Reload only', lang)}
               </button>
-              {webUpdateAvailable?.downloadUrl && (
+              {safeWebDownloadUrl && (
                 <a
-                  href={webUpdateAvailable.downloadUrl}
+                  href={safeWebDownloadUrl}
                   target="_blank"
                   rel="noreferrer"
                   className="underline underline-offset-2 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]"
@@ -4746,6 +4928,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {(['android', 'ios', 'mac', 'win', 'web'] as const).map((plat) => {
                   const st = hostStatus.platforms[plat];
+                  const safePlatformDownloadUrl = safeHttpUrl(st?.downloadUrl);
                   const label =
                     plat === 'android'
                       ? 'Android'
@@ -4777,9 +4960,9 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                             ? bi(`已同步`, `Synced`, lang)
                             : bi('待同步', 'Not synced', lang)}
                       </div>
-                      {st?.downloadUrl && (
+                      {safePlatformDownloadUrl && (
                         <a
-                          href={st.downloadUrl}
+                          href={safePlatformDownloadUrl}
                           target="_blank"
                           rel="noreferrer"
                           className="inline-flex items-center gap-1 text-[11px] font-medium underline underline-offset-2 text-[var(--rok-text-primary)]"

@@ -2,7 +2,7 @@ import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
 import { badRequest } from '../../util/http.js';
 import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from '../../util/vault-crypto.js';
 import type { FetchLike } from '../providers/types.js';
-import { validateOAuthUrl } from './validation.js';
+import { prepareOAuthOutboundFetch, validateOAuthUrl } from './validation.js';
 
 export class OAuthTransientError extends Error {
   readonly retryable = true;
@@ -70,11 +70,13 @@ export async function exchangeCopilotRuntimeToken(
   exchangeUrl: string,
   githubAccessToken: string,
 ): Promise<{ token: string; expiresAtMs: number; apiBaseUrl?: string }> {
+  const safeFetch = await prepareOAuthOutboundFetch(exchangeUrl, fetchImpl);
   const resp = await fetchWithTransientRetry(
-    fetchImpl,
+    safeFetch,
     exchangeUrl,
     {
       method: 'GET',
+      redirect: 'error',
       headers: {
         Authorization: `token ${githubAccessToken}`,
         Accept: 'application/json',

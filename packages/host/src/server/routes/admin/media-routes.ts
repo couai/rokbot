@@ -2,13 +2,111 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { quickConnectPreset } from '../../../kernel/model-presets.js';
 import type { FetchLike } from '../../../kernel/providers/types.js';
-import { badRequest, readJson, sendJson } from '../../../util/http.js';
+import type { HostDatabase } from '../../../storage/db.js';
+import { badRequest, forbidden, HttpError, readJson, sendJson } from '../../../util/http.js';
 import { clearExternalServiceConfigCache, generateMediaImageDirect, generateMediaVideoDirect, readVoiceConfig, readWebServicesConfig, runWebSearchDirect, synthesizeSpeechDirect, transcribeAudioDirect } from '../../external-services.js';
 import { MEDIA_SECTION_KEYS, type MediaSectionKey, normalizeMediaConfig, promoteMediaConnectionToUnifiedProvider, redactMediaConfig, resolveAllAdminMediaSectionsLive, resolveConnectionForTest, resolveMediaSectionFromModelProvider } from '../../admin-media-config.js';
 import { fetchVoicesForProvider, getMediaProviderDescriptor, getMediaShortcutPreset, getWebSearchProviderDescriptor, MEDIA_SECTION_EXTRA_ENDPOINT_KEY, normalizeWebSearchBaseUrl, resolveImageProviderEntry, resolveMediaProviderId, resolveVideoProviderEntry } from '../../media-provider-registry.js';
 import { resolveActiveProviderCredentials } from '../../../kernel/router.js';
-import { syncMediaFilesFromAdminConfig, testMediaSection } from './media-helpers.js';
+import { syncMediaFilesFromAdminConfig, testMediaSection, writeJsonFileAtomic } from './media-helpers.js';
 import type { AdminRouteContext } from './context.js';
+
+function extractMediaOriginKey(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return `${parsed.protocol}//${parsed.host}`.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function resolveSafeMediaTestConfig(
+  db: HostDatabase,
+  kind: MediaSectionKey,
+  stored: Record<string, unknown>,
+  connectionId: string | undefined,
+  overrideSec: Record<string, unknown>,
+): Record<string, unknown> {
+  const sec = (stored[kind] ?? {}) as Record<string, unknown>;
+  const cid = typeof connectionId === 'string' ? connectionId.trim() : '';
+  const foundConn =
+    cid && Array.isArray(sec.connections)
+      ? sec.connections.find(
+          (c): c is Record<string, unknown> =>
+            Boolean(c && typeof c === 'object' && (c as Record<string, unknown>).id === cid),
+        )
+      : undefined;
+  const baseConn = foundConn ?? sec;
+
+  const hasProvIdProp = Object.prototype.hasOwnProperty.call(overrideSec, 'providerId');
+  const prevProvId = typeof baseConn.providerId === 'string' ? baseConn.providerId.trim() : '';
+  const targetProvId = hasProvIdProp
+    ? (typeof overrideSec.providerId === 'string' ? overrideSec.providerId.trim() : '')
+    : prevProvId;
+  const provChanged = hasProvIdProp && targetProvId !== prevProvId;
+  const linkedProv = targetProvId
+    ? db.getModelConfigRow().config.providers.find((p) => p.id === targetProvId)
+    : undefined;
+
+  const overrideUrls = [overrideSec.endpoint, overrideSec.baseUrl, overrideSec.url]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  const explicitOverrideKey =
+    typeof overrideSec.apiKey === 'string' &&
+    overrideSec.apiKey.trim().length > 0 &&
+    overrideSec.apiKey.trim() !== '••••••••';
+
+  let originMismatch = false;
+  if (overrideUrls.length > 0) {
+    const allowedOrigins = new Set<string>();
+    if (!provChanged) {
+      for (const candidate of [baseConn.endpoint, baseConn.baseUrl, baseConn.url]) {
+        const origin = extractMediaOriginKey(candidate);
+        if (origin) allowedOrigins.add(origin);
+      }
+    }
+    if (linkedProv) {
+      const extraEpKey = MEDIA_SECTION_EXTRA_ENDPOINT_KEY[kind];
+      for (const candidate of [linkedProv.baseUrl, linkedProv.extraEndpoints?.[extraEpKey]]) {
+        const origin = extractMediaOriginKey(candidate);
+        if (origin) allowedOrigins.add(origin);
+      }
+    }
+    for (const u of overrideUrls) {
+      const origin = extractMediaOriginKey(u);
+      if (!origin) {
+        throw badRequest(`Invalid endpoint URL: ${u}`);
+      }
+      if (allowedOrigins.size === 0 || !allowedOrigins.has(origin)) {
+        originMismatch = true;
+      }
+    }
+  }
+
+  const merged = resolveConnectionForTest(db, kind, stored, connectionId, overrideSec);
+  if (originMismatch) {
+    const hasMergedSecrets = Boolean(
+      (typeof merged.apiKey === 'string' && merged.apiKey.trim()) ||
+        (typeof merged.oauthAccountId === 'string' && merged.oauthAccountId.trim()) ||
+        (merged.headers && typeof merged.headers === 'object' && Object.keys(merged.headers).length > 0),
+    );
+    if (!explicitOverrideKey && hasMergedSecrets) {
+      throw badRequest(
+        'Overridden endpoint/baseUrl origin differs from stored connection; refusing to reuse saved credentials',
+      );
+    }
+    delete merged.oauthAccountId;
+    if (overrideSec.headers && typeof overrideSec.headers === 'object' && !Array.isArray(overrideSec.headers)) {
+      merged.headers = overrideSec.headers;
+    } else {
+      delete merged.headers;
+    }
+    if (!explicitOverrideKey) {
+      delete merged.apiKey;
+    }
+  }
+  return merged;
+}
 
 export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<boolean> {
   const { req, res, url, method, sub, deps } = ctx;
@@ -77,15 +175,52 @@ export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<bo
     const linkedProv = reqProviderId
       ? deps.db.getModelConfigRow().config.providers.find((p) => p.id === reqProviderId)
       : undefined;
+    const explicitBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+    const explicitApiKey =
+      typeof body.apiKey === 'string' && body.apiKey.trim() && body.apiKey.trim() !== '••••••••'
+        ? body.apiKey.trim()
+        : '';
+
+    let voiceBaseOriginMismatch = false;
+    if (explicitBaseUrl) {
+      const explicitOrigin = extractMediaOriginKey(explicitBaseUrl);
+      if (!explicitOrigin) {
+        throw badRequest(`Invalid baseUrl: ${explicitBaseUrl}`);
+      }
+      const allowedVoiceOrigins = new Set<string>();
+      if (linkedProv) {
+        for (const candidate of [linkedProv.baseUrl, linkedProv.extraEndpoints?.tts]) {
+          const origin = extractMediaOriginKey(candidate);
+          if (origin) allowedVoiceOrigins.add(origin);
+        }
+      } else {
+        for (const candidate of [ttsStored.baseUrl, ttsStored.endpoint]) {
+          const origin = extractMediaOriginKey(candidate);
+          if (origin) allowedVoiceOrigins.add(origin);
+        }
+      }
+      if (allowedVoiceOrigins.size === 0 || !allowedVoiceOrigins.has(explicitOrigin)) {
+        voiceBaseOriginMismatch = true;
+      }
+    }
+
+    const storedLinkedKey = linkedProv ? resolveActiveProviderCredentials(linkedProv).apiKey : '';
+    const storedTtsKey = typeof ttsStored.apiKey === 'string' ? ttsStored.apiKey.trim() : '';
+    const wouldInheritStoredKey = Boolean(reqProviderId ? storedLinkedKey : storedTtsKey);
+    if (voiceBaseOriginMismatch && !explicitApiKey && wouldInheritStoredKey) {
+      throw badRequest(
+        'Overridden baseUrl origin differs from stored provider; refusing to reuse saved credentials',
+      );
+    }
+
     const baseUrl =
-      (typeof body.baseUrl === 'string' && body.baseUrl.trim()) ||
+      explicitBaseUrl ||
       linkedProv?.baseUrl ||
       (typeof ttsStored.baseUrl === 'string' && ttsStored.baseUrl.trim()) ||
       '';
     const apiKey =
-      (typeof body.apiKey === 'string' && body.apiKey.trim() && body.apiKey.trim() !== '••••••••' ? body.apiKey.trim() : '') ||
-      (linkedProv ? resolveActiveProviderCredentials(linkedProv).apiKey : '') ||
-      (typeof ttsStored.apiKey === 'string' ? ttsStored.apiKey.trim() : '');
+      explicitApiKey ||
+      (voiceBaseOriginMismatch ? '' : storedLinkedKey || (reqProviderId ? '' : storedTtsKey));
     const rawExplicitProv = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
     const providerHint = resolveMediaProviderId(
       rawExplicitProv || (linkedProv ? '' : String(ttsStored.provider || '').trim()),
@@ -124,7 +259,10 @@ export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<bo
         fetchImpl: fetchFn,
       });
     } catch (err) {
-      throw badRequest(err instanceof Error ? err.message : String(err));
+      if (err instanceof HttpError) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/SSRF blocked/i.test(msg)) throw forbidden(msg);
+      throw badRequest(msg);
     }
 
     const cacheKey = reqProviderId || fetchResult.provider || 'default';
@@ -285,7 +423,7 @@ export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<bo
         };
       });
       existingVoice.selection = { enabled: true, candidates };
-      fs.writeFileSync(vp, JSON.stringify(existingVoice, null, 2), 'utf8');
+      writeJsonFileAtomic(vp, existingVoice);
       const reloaded = deps.hotReloadConfig?.('media');
       if (!reloaded) clearExternalServiceConfigCache();
     } catch {
@@ -312,7 +450,7 @@ export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<bo
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const merged = resolveConnectionForTest(
+    const merged = resolveSafeMediaTestConfig(
       deps.db,
       'tts',
       stored,
@@ -398,7 +536,7 @@ export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<bo
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedStt = resolveConnectionForTest(
+    const mergedStt = resolveSafeMediaTestConfig(
       deps.db,
       'stt',
       stored,
@@ -529,7 +667,7 @@ export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<bo
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedImg = resolveConnectionForTest(
+    const mergedImg = resolveSafeMediaTestConfig(
       deps.db,
       'imageGen',
       stored,
@@ -592,7 +730,7 @@ export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<bo
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedVid = resolveConnectionForTest(
+    const mergedVid = resolveSafeMediaTestConfig(
       deps.db,
       'videoGen',
       stored,
@@ -659,7 +797,7 @@ export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<bo
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedWs = resolveConnectionForTest(
+    const mergedWs = resolveSafeMediaTestConfig(
       deps.db,
       'webSearch',
       stored,
@@ -729,7 +867,7 @@ export async function handleAdminMediaRoutes(ctx: AdminRouteContext): Promise<bo
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedSec = resolveConnectionForTest(
+    const mergedSec = resolveSafeMediaTestConfig(
       deps.db,
       kind,
       stored,

@@ -6,7 +6,7 @@ import type { Duplex } from 'node:stream';
 import type { AuthContext } from '../auth/service.js';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
-import { isHttpsRequest } from '../util/http.js';
+import { HttpError, isHttpsRequest, validateSameOriginCookieRequest } from '../util/http.js';
 import { isAllowedUpstreamUrl as isAllowedUpstreamUrlImpl } from './agy-remote-client.js';
 import {
   AgyTunnelHub,
@@ -25,6 +25,7 @@ export const CODING_WORKBENCH_SESSION_COOKIE = 'rokbot_wb_session';
 export const CODING_WORKBENCH_MACHINE_COOKIE = 'rokbot_wb_machine';
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_WORKBENCH_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 export interface CodingWorkbenchRuntimeContext {
   tunnelHub: AgyTunnelHub;
@@ -181,8 +182,9 @@ function readReqBodyBuffer(req: IncomingMessage, maxBytes = 40 * 1024 * 1024): P
     req.on('data', (c: Buffer) => {
       total += c.length;
       if (total > maxBytes) {
-        req.destroy(new Error('Request body too large'));
-        reject(new Error('Request body too large'));
+        const err = new HttpError(413, 'Request body too large');
+        req.destroy(err);
+        reject(err);
         return;
       }
       chunks.push(c);
@@ -341,6 +343,7 @@ export async function proxyWorkbenchJson<T = Record<string, unknown>>(
       headers,
       body: payload,
       timeoutMs,
+      maxBufferedBytes: MAX_WORKBENCH_BUFFERED_BYTES,
     });
     const text = resp.body.toString('utf8');
     let parsed: unknown = {};
@@ -355,6 +358,7 @@ export async function proxyWorkbenchJson<T = Record<string, unknown>>(
   return new Promise((resolve, reject) => {
     const u = new URL(reqPath, target.url);
     const mod = u.protocol === 'https:' ? https : http;
+    let settled = false;
     const req = mod.request(
       {
         hostname: u.hostname,
@@ -365,9 +369,32 @@ export async function proxyWorkbenchJson<T = Record<string, unknown>>(
         timeout: timeoutMs,
       },
       (res) => {
+        const declared = Number(res.headers['content-length'] ?? '0');
+        if (Number.isFinite(declared) && declared > MAX_WORKBENCH_BUFFERED_BYTES) {
+          settled = true;
+          res.destroy();
+          req.destroy();
+          reject(new Error('Workbench upstream response too large'));
+          return;
+        }
         const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
+        let total = 0;
+        res.on('data', (c: Buffer) => {
+          if (settled) return;
+          total += c.length;
+          if (total > MAX_WORKBENCH_BUFFERED_BYTES) {
+            settled = true;
+            chunks.length = 0;
+            res.destroy();
+            req.destroy();
+            reject(new Error('Workbench upstream response too large'));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
+          if (settled) return;
+          settled = true;
           const text = Buffer.concat(chunks).toString('utf8');
           let parsed: unknown = {};
           try {
@@ -377,10 +404,19 @@ export async function proxyWorkbenchJson<T = Record<string, unknown>>(
           }
           resolve({ status: res.statusCode ?? 0, data: parsed as T });
         });
+        res.on('error', (err) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        });
       },
     );
     req.on('timeout', () => req.destroy(new Error('Workbench upstream timeout')));
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
     if (payload) req.write(payload);
     req.end();
   });
@@ -465,13 +501,14 @@ function checkWorkbenchAuth(
   url: URL,
   auth: AuthContext | null,
   deps: CodingWorkbenchHttpDeps,
-): { ok: true; userId: string; userRole: 'admin' | 'member'; setCookieValue?: string } | { ok: false } {
+): { ok: true; userId: string; userRole: 'admin' | 'member'; isBearerAuth: boolean; setCookieValue?: string } | { ok: false } {
   if (auth) {
     const existing = verifyWorkbenchSessionCookie(deps.db, req.headers.cookie);
     return {
       ok: true,
       userId: auth.user.id,
       userRole: auth.user.role,
+      isBearerAuth: auth.via === 'bearer',
       setCookieValue:
         existing && existing.userId === auth.user.id ? undefined : signSessionCookieValue(deps.db, auth.user.id),
     };
@@ -486,6 +523,7 @@ function checkWorkbenchAuth(
         ok: true,
         userId: verified.userId,
         userRole: user.role,
+        isBearerAuth: false,
         setCookieValue: signSessionCookieValue(deps.db, verified.userId),
       };
     }
@@ -494,7 +532,7 @@ function checkWorkbenchAuth(
   if (sess) {
     const user = deps.db.getUserById(sess.userId);
     if (!user) return { ok: false };
-    return { ok: true, userId: sess.userId, userRole: user.role };
+    return { ok: true, userId: sess.userId, userRole: user.role, isBearerAuth: false };
   }
   return { ok: false };
 }
@@ -532,6 +570,16 @@ export async function handleCodingWorkbenchHttp(
       res.end(JSON.stringify({ ok: false, error: 'authentication required for coding-workbench' }));
     }
     return true;
+  }
+
+  const method = (req.method ?? 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const csrfErr = validateSameOriginCookieRequest(req, { isBearerAuth: authCheck.isBearerAuth });
+    if (csrfErr) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: csrfErr }));
+      return true;
+    }
   }
 
   const cookiesToSet: string[] = [];
@@ -614,6 +662,7 @@ export async function handleCodingWorkbenchHttp(
         body: body.length > 0 ? body : undefined,
         signal: ac.signal,
         streamTo: res,
+        maxBufferedBytes: MAX_WORKBENCH_BUFFERED_BYTES,
         sanitizeStreamHeaders: (_status, hdrs) => {
           const out: Record<string, string | string[]> = { ...hdrs };
           delete out['x-frame-options'];
@@ -651,39 +700,92 @@ export async function handleCodingWorkbenchHttp(
   // Direct HTTP upstream proxy (admin-configured upstreamUrl)
   const u = new URL(upstreamPath, (target as Extract<WorkbenchResolvedTarget, { kind: 'http' }>).url);
   const mod = u.protocol === 'https:' ? https : http;
-  const pReq = mod.request(
-    {
-      hostname: u.hostname,
-      port: u.port || (u.protocol === 'https:' ? 443 : 80),
-      path: u.pathname + u.search,
-      method: req.method ?? 'GET',
-      headers: fwdHeaders,
-    },
-    (pRes) => {
-      const outHeaders: Record<string, string | string[]> = {};
-      for (const [k, v] of Object.entries(pRes.headers)) {
-        if (v === undefined || k.toLowerCase() === 'x-frame-options') continue;
-        outHeaders[k] = v;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    let upstreamRes: http.IncomingMessage | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const cleanupUpstream = () => {
+      if (upstreamRes && !upstreamRes.destroyed) upstreamRes.destroy();
+      if (!pReq.destroyed) pReq.destroy();
+    };
+    const pReq = mod.request(
+      {
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        method: req.method ?? 'GET',
+        headers: fwdHeaders,
+      },
+      (pRes) => {
+        upstreamRes = pRes;
+        const outHeaders: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(pRes.headers)) {
+          if (v === undefined || k.toLowerCase() === 'x-frame-options') continue;
+          outHeaders[k] = v;
+        }
+        if (cookiesToSet.length > 0) {
+          const prev = outHeaders['set-cookie']
+            ? Array.isArray(outHeaders['set-cookie'])
+              ? outHeaders['set-cookie']
+              : [outHeaders['set-cookie']]
+            : [];
+          outHeaders['set-cookie'] = [...prev, ...cookiesToSet];
+        }
+        const ct = String(pRes.headers['content-type'] ?? '').toLowerCase();
+        if (ct.includes('text/event-stream')) {
+          outHeaders['cache-control'] = 'no-cache, no-transform';
+          outHeaders['x-accel-buffering'] = 'no';
+          res.setTimeout?.(0);
+        }
+        if (!res.headersSent) {
+          res.writeHead(pRes.statusCode ?? 200, outHeaders);
+          if (ct.includes('text/event-stream')) res.flushHeaders?.();
+        }
+        pRes.pipe(res);
+        pRes.on('end', finish);
+        pRes.on('close', finish);
+        pRes.on('error', (err) => {
+          cleanupUpstream();
+          if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, error: err.message }));
+          } else if (!res.writableEnded) {
+            res.destroy(err);
+          }
+          finish();
+        });
+      },
+    );
+    pReq.on('error', (err) => {
+      cleanupUpstream();
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      } else if (!res.writableEnded) {
+        res.destroy(err);
       }
-      if (cookiesToSet.length > 0) {
-        const prev = outHeaders['set-cookie']
-          ? Array.isArray(outHeaders['set-cookie'])
-            ? outHeaders['set-cookie']
-            : [outHeaders['set-cookie']]
-          : [];
-        outHeaders['set-cookie'] = [...prev, ...cookiesToSet];
+      finish();
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        cleanupUpstream();
       }
-      res.writeHead(pRes.statusCode ?? 200, outHeaders);
-      pRes.pipe(res);
-    },
-  );
-  pReq.on('error', (err) => {
-    if (!res.headersSent) {
-      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: false, error: err.message }));
-    }
+      finish();
+    });
+    res.on('error', () => {
+      cleanupUpstream();
+      finish();
+    });
+    req.on('error', () => {
+      cleanupUpstream();
+      finish();
+    });
+    req.pipe(pReq);
   });
-  req.pipe(pReq);
   return true;
 }
 
@@ -705,6 +807,12 @@ export function handleCodingWorkbenchUpgrade(
   const authCheck = checkWorkbenchAuth(req, url, auth, deps);
   if (!authCheck.ok) {
     socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return true;
+  }
+  const csrfErr = validateSameOriginCookieRequest(req, { isBearerAuth: authCheck.isBearerAuth });
+  if (csrfErr) {
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return true;
   }

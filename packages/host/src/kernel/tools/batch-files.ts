@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { HostLocalBoxClient, type BoxClientLike } from '../../box/host-local-box.js';
+import { withPathMutationLocks } from '../../box/local/files.js';
 import { detectHostSecretScanCommand, resolveHostSandboxMode } from '../../box/os-sandbox.js';
 import { isBoxVisionImageExtension, isRichDocumentExtension } from '../../util/doc-extract.js';
 import { getDecryptedEnvForAgent } from '../../storage/vault.js';
@@ -158,27 +160,77 @@ const GLOB_SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', '.next']);
 const MAX_GLOB_DIRS = 64;
 const MAX_GLOB_ENTRIES = 2000;
 const GLOB_YIELD_INTERVAL = 16;
+const MAX_GLOB_WILDCARDS = 12;
 
-function globPatternToRegExp(glob: string): RegExp {
-  let out = '^';
-  for (let i = 0; i < glob.length; i++) {
-    const ch = glob[i]!;
-    if (ch === '*') {
-      if (glob[i + 1] === '*') {
-        if (glob[i + 2] === '/') {
-          out += '(?:[^/]+/)*';
-          i += 2;
-        } else {
-          out += '.*';
-          i += 1;
-        }
-      } else {
-        out += '[^/]*';
-      }
-    } else if (ch === '?') {
-      out += '[^/]';
+function normalizeGlobPattern(glob: string): string {
+  return glob
+    .replace(/\*{3,}/g, '**')
+    .replace(/(^|\/)\*\*(?:\/\*\*)+(?=\/|$)/g, '$1**');
+}
+
+export function globPatternToRegExp(glob: string): RegExp {
+  const collapsed = normalizeGlobPattern(glob);
+  const segs = collapsed.split('/');
+  let wildcardCount = 0;
+  for (const seg of segs) {
+    if (seg === '**') {
+      wildcardCount += 1;
     } else {
-      out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const normSeg = seg.replace(/\*{2,}/g, '*');
+      for (let i = 0; i < normSeg.length; i++) {
+        if (normSeg[i] === '*' || normSeg[i] === '?') wildcardCount += 1;
+      }
+    }
+    if (wildcardCount > MAX_GLOB_WILDCARDS) {
+      throw new BatchError('Glob pattern exceeds maximum wildcard limit');
+    }
+  }
+
+  let nextGroup = 1;
+  const chunkToRe = (chunk: string) => {
+    let out = '';
+    for (const ch of chunk) {
+      if (ch === '?') out += '[^/]';
+      else out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+    return out;
+  };
+  const compileSegment = (seg: string) => {
+    const norm = seg.replace(/\*{2,}/g, '*');
+    const parts = norm.split('*');
+    if (parts.length === 1) return chunkToRe(parts[0]!);
+    let out = chunkToRe(parts[0]!);
+    for (let i = 1; i < parts.length - 1; i++) {
+      const g = nextGroup++;
+      out += `(?=([^/]*?${chunkToRe(parts[i]!)}))\\${g}`;
+    }
+    out += `[^/]*${chunkToRe(parts[parts.length - 1]!)}`;
+    return out;
+  };
+
+  let out = '^';
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    const isLast = i === segs.length - 1;
+    if (seg === '**') {
+      if (isLast) {
+        out += '(?:[^/]+/)*[^/]*';
+      } else {
+        const nextDS = segs.indexOf('**', i + 1);
+        if (nextDS !== -1) {
+          const g = nextGroup++;
+          let mid = '';
+          for (let j = i + 1; j < nextDS; j++) {
+            mid += compileSegment(segs[j]!) + '/';
+          }
+          out += `(?=((?:[^/]+/)*?${mid}))\\${g}`;
+          i = nextDS - 1;
+        } else {
+          out += '(?:[^/]+/)*';
+        }
+      }
+    } else {
+      out += compileSegment(seg) + (isLast ? '' : '/');
     }
   }
   out += '$';
@@ -234,11 +286,12 @@ async function expandWorkspaceGlob(
   const firstGlobIdx = parts.findIndex((seg) => READ_FILES_GLOB_RE.test(seg));
   const prefixParts = firstGlobIdx > 0 ? parts.slice(0, firstGlobIdx) : [];
   const subSegments = firstGlobIdx >= 0 ? parts.slice(firstGlobIdx) : parts;
-  const subPattern = subSegments.join('/');
+  const subPattern = normalizeGlobPattern(subSegments.join('/'));
   const re = globPatternToRegExp(subPattern);
-  const recursive = subPattern.includes('**');
-  const segmentRes = !recursive ? subSegments.map(globPatternToRegExp) : null;
-  const maxDepth = recursive ? 8 : Math.max(1, subSegments.length);
+  const normalizedSegments = subPattern.split('/');
+  const recursive = normalizedSegments.includes('**');
+  const segmentRes = !recursive ? normalizedSegments.map(globPatternToRegExp) : null;
+  const maxDepth = recursive ? 8 : Math.max(1, normalizedSegments.length);
   const startRel = prefixParts.join('/');
   const matches: string[] = [];
   const queue: Array<{ rel: string; depth: number }> = [{ rel: startRel, depth: 0 }];
@@ -397,6 +450,32 @@ async function readFiles({ runner, client, agent, secrets, opts }: Context, path
     ...(depthTruncated ? { depthTruncated: true } : {}),
     ...(globListErrors > 0 ? { listErrors: globListErrors } : {}),
   };
+  const prefetchedTargets = new Map<number, { target: string; readPromise: Promise<FileState> }>();
+  for (let i = 0; i < names.length; i++) {
+    const item = names[i]!;
+    if (!item.error && item.name) {
+      try {
+        const target = workspacePath(client, item.name);
+        prefetchedTargets.set(i, { target, readPromise: readState(client, target, READ_BYTES) });
+      } catch {
+        // Error will be handled deterministically in the assembly loop below.
+      }
+    }
+  }
+  const settledReads = await Promise.allSettled(
+    [...prefetchedTargets.entries()].map(async ([i, entry]) => ({ i, state: await entry.readPromise })),
+  );
+  const readResults = new Map<number, PromiseSettledResult<FileState>>();
+  let idx = 0;
+  for (const [i] of prefetchedTargets) {
+    const settled = settledReads[idx++]!;
+    readResults.set(
+      i,
+      settled.status === 'fulfilled'
+        ? { status: 'fulfilled', value: settled.value.state }
+        : { status: 'rejected', reason: settled.reason },
+    );
+  }
   let usedBytes = Buffer.byteLength(JSON.stringify(baseEnvelope));
   const files: Array<Record<string, unknown>> = [];
   for (let i = 0; i < names.length; i++) {
@@ -408,8 +487,16 @@ async function readFiles({ runner, client, agent, secrets, opts }: Context, path
     try {
       if (item.error) throw new BatchError(item.error);
       if (!name) throw new BatchError('Invalid or sensitive file path');
-      const target = workspacePath(client, name);
-      const state = await readState(client, target, READ_BYTES);
+      const prefetched = prefetchedTargets.get(i);
+      const target = prefetched?.target ?? workspacePath(client, name);
+      const settled = readResults.get(i);
+      let state: FileState;
+      if (settled) {
+        if (settled.status === 'rejected') throw settled.reason;
+        state = settled.value;
+      } else {
+        state = await readState(client, target, READ_BYTES);
+      }
       if (!state.data) throw new BatchError('File not found');
       const content = safeContent(state.data, secrets, name);
       const okEntry = { path: name, ok: true, content, bytes: state.data.length, truncated: false };
@@ -457,6 +544,7 @@ interface StagedFile {
   path: string;
   target: string;
   before: FileState;
+  beforeStat?: fs.BigIntStats;
   text: string;
   after: Buffer;
   sha256: string;
@@ -464,18 +552,138 @@ interface StagedFile {
   removeParents?: () => void;
 }
 
+const OPTIONAL_EDIT_FIELDS = new Set(['content', 'oldString', 'newString', 'replaceAll']);
+
+async function statExact(target: string): Promise<fs.BigIntStats | undefined> {
+  try {
+    return await fs.promises.lstat(target, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw err;
+  }
+}
+
+function statsEqual(a: fs.BigIntStats | undefined, b: fs.BigIntStats | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.mode === b.mode &&
+    a.nlink === b.nlink &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs
+  );
+}
+
+async function verifyBeforeWrite(client: HostLocalBoxClient, file: StagedFile): Promise<void> {
+  const currentStat = await statExact(file.target);
+  if (!file.before.existed) {
+    if (currentStat) {
+      throw new BatchError('Target file was created externally before write', 'CONFLICT');
+    }
+    try {
+      if (client.resolveWorkspaceFile(file.target) !== file.target) {
+        throw new BatchError('Workspace path changed before write', 'CONFLICT');
+      }
+    } catch (err) {
+      if (err instanceof BatchError) throw err;
+      throw new BatchError('Workspace path changed before write', 'CONFLICT');
+    }
+    return;
+  }
+
+  if (!currentStat) {
+    throw new BatchError('Target file was deleted externally before write', 'CONFLICT');
+  }
+  if (!currentStat.isFile() || currentStat.nlink > 1n) {
+    throw new BatchError('Target file type changed externally before write', 'CONFLICT');
+  }
+  if (statsEqual(currentStat, file.beforeStat)) {
+    return;
+  }
+  const expectedSize = BigInt(file.before.data?.length ?? -1);
+  if (currentStat.size !== expectedSize) {
+    throw new BatchError('Target file was modified externally before write', 'CONFLICT');
+  }
+  // Same-size metadata change (e.g. touch or same-length overwrite): verify content digest.
+  const current = await readState(client, file.target, EDIT_BYTES);
+  if (!current.existed || current.sha256 !== file.before.sha256) {
+    throw new BatchError('Target file was modified externally before write', 'CONFLICT');
+  }
+  file.beforeStat = currentStat;
+}
+
+async function readInitialSnapshot(
+  client: HostLocalBoxClient,
+  target: string,
+): Promise<{ before: FileState; beforeStat: fs.BigIntStats | undefined }> {
+  const statBefore = await statExact(target);
+  const before = await readState(client, target, EDIT_BYTES);
+  const statAfter = await statExact(target);
+  if (!statsEqual(statBefore, statAfter)) {
+    throw new BatchError('File changed concurrently while staging edits', 'CONFLICT');
+  }
+  return { before, beforeStat: statAfter };
+}
+
 async function stageEdits({ runner, client, agent, secrets, opts }: Context, edits: unknown[]) {
   const { fsGuard } = runner.getHooks();
   if (!fsGuard) throw new BatchError('File observation guard is unavailable');
-  const staged = new Map<string, StagedFile>();
+
+  type ParsedEdit =
+    | { ok: true; index: number; expectedSha256: unknown; edit: Record<string, unknown>; name: string; target: string }
+    | { ok: false; error: unknown };
+
+  const parsedEdits: ParsedEdit[] = [];
+  const uniqueTargets: string[] = [];
+  const seenTargets = new Set<string>();
   for (const [i, raw] of edits.entries()) {
     opts?.signal?.throwIfAborted();
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new BatchError('Invalid edit');
-    const { expectedSha256, ...edit } = raw as Record<string, unknown>;
-    const name = checkedName(edit.path, secrets);
-    const target = workspacePath(client, name);
+    try {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new BatchError('Invalid edit');
+      const { expectedSha256, ...rawEdit } = raw as Record<string, unknown>;
+      const edit: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(rawEdit)) {
+        if (OPTIONAL_EDIT_FIELDS.has(key) && (value === undefined || value === null)) continue;
+        edit[key] = value;
+      }
+      const name = checkedName(edit.path, secrets);
+      const target = workspacePath(client, name);
+      parsedEdits.push({ ok: true, index: i, expectedSha256, edit, name, target });
+      if (!seenTargets.has(target)) {
+        seenTargets.add(target);
+        uniqueTargets.push(target);
+      }
+    } catch (error) {
+      parsedEdits.push({ ok: false, error });
+      break;
+    }
+  }
+
+  const settledSnapshots = await Promise.allSettled(
+    uniqueTargets.map((target) => readInitialSnapshot(client, target)),
+  );
+  const initialSnapshots = new Map<string, PromiseSettledResult<{ before: FileState; beforeStat: fs.BigIntStats | undefined }>>();
+  for (let idx = 0; idx < uniqueTargets.length; idx++) {
+    initialSnapshots.set(uniqueTargets[idx]!, settledSnapshots[idx]!);
+  }
+
+  const staged = new Map<string, StagedFile>();
+  for (const item of parsedEdits) {
+    opts?.signal?.throwIfAborted();
+    if (!item.ok) throw item.error;
+    const { index: i, expectedSha256, edit, name, target } = item;
     const previous = staged.get(target);
-    const before = previous?.before ?? await readState(client, target, EDIT_BYTES);
+    let before = previous?.before;
+    let beforeStat = previous?.beforeStat;
+    if (!before) {
+      const settled = initialSnapshots.get(target)!;
+      if (settled.status === 'rejected') throw settled.reason;
+      before = settled.value.before;
+      beforeStat = settled.value.beforeStat;
+    }
     // Single and batch reads both observe the canonical Host path. An older
     // alias must never override that observation (even within the same ms).
     const check = fsGuard.checkWriteAllowed(agent, target, before, { expectedSha256 });
@@ -486,10 +694,12 @@ async function stageEdits({ runner, client, agent, secrets, opts }: Context, edi
     const original = previous?.text ?? (before.data && safeContent(before.data, secrets, name));
     let text: string;
     const hasReplaceAll = typeof edit.replaceAll === 'boolean';
-    if (typeof edit.content === 'string' && !hasReplaceAll && Object.keys(edit).length === 2) {
+    const keyCount = Object.keys(edit).length;
+    if (typeof edit.content === 'string' &&
+        ((edit.replaceAll === undefined && keyCount === 2) || (edit.replaceAll === false && keyCount === 3))) {
       text = edit.content;
     } else if (typeof edit.oldString === 'string' && edit.oldString && typeof edit.newString === 'string' &&
-               Object.keys(edit).length === (hasReplaceAll ? 4 : 3)) {
+               keyCount === (hasReplaceAll ? 4 : 3)) {
       if (original === undefined) throw new BatchError(`edits[${i}]: Cannot replace text in a missing file`);
       const index = original.indexOf(edit.oldString);
       if (index < 0) throw new BatchError(`edits[${i}]: oldString not found. Match exact text after prior edits.`);
@@ -517,17 +727,24 @@ async function stageEdits({ runner, client, agent, secrets, opts }: Context, edi
     assertSafeText(text, secrets);
     const after = Buffer.from(text);
     if (after.toString('utf8') !== text) throw new BatchError('Invalid UTF-8 edit');
-    staged.set(target, { path: name, target, before, text, after, sha256: sha256Buffer(after) });
+    staged.set(target, { path: name, target, before, beforeStat, text, after, sha256: sha256Buffer(after) });
   }
   return [...staged.values()];
 }
 
-async function writeFile(client: HostLocalBoxClient, target: string, data: Buffer) {
-  await client.writeFileChunk({
+async function writeFile(
+  client: HostLocalBoxClient,
+  target: string,
+  data: Buffer,
+  expectedSha = sha256Buffer(data),
+) {
+  const res = await client.writeFileChunk({
     path: target, data: data.toString('base64'), offset: 0, truncate: true, mkdirs: false, final: true, workspaceOnly: true,
   });
-  const result = await readState(client, target, EDIT_BYTES);
-  if (!result.data?.equals(data)) throw new BatchError('Write verification failed');
+  if ((typeof res.written === 'number' && res.written !== data.length) ||
+      (typeof res.sha256 === 'string' && res.sha256.toLowerCase() !== expectedSha)) {
+    throw new BatchError('Write verification failed');
+  }
 }
 
 async function restore(client: HostLocalBoxClient, file: StagedFile, partial: boolean) {
@@ -540,7 +757,7 @@ async function restore(client: HostLocalBoxClient, file: StagedFile, partial: bo
     throw new BatchError('Concurrent change during rollback');
   }
   if (file.before.data) {
-    await writeFile(client, file.target, file.before.data);
+    await writeFile(client, file.target, file.before.data, file.before.sha256);
   } else {
     await client.removeFile(file.target, false, true);
   }
@@ -557,11 +774,13 @@ async function applyEdits(ctx: Context, edits: unknown[]): Promise<ToolExecution
   }
   const staged = await stageEdits(ctx, edits);
   const requestId = opts?.requestId || `batch-${uuid()}`;
+  return withPathMutationLocks(staged.map((file) => `canon:${file.target}`), async (): Promise<ToolExecutionResult> => {
   const attempted: StagedFile[] = [];
   let writing: StagedFile | undefined;
   try {
     for (const file of staged) {
       opts?.signal?.throwIfAborted();
+      await verifyBeforeWrite(client, file);
       const snapshot = await capturePreWriteSnapshot(runner.db, client, {
         agentId: agent, requestId, filePath: file.target, workspaceOnly: true, afterSha256: file.sha256, preReadState: file.before,
       });
@@ -569,15 +788,14 @@ async function applyEdits(ctx: Context, edits: unknown[]): Promise<ToolExecution
       file.snapshotId = snapshot.id;
     }
     for (const file of staged) {
-      const current = await readState(client, file.target, EDIT_BYTES);
-      if (current.sha256 !== file.before.sha256) throw new BatchError('File changed before commit', 'CONFLICT');
       opts?.signal?.throwIfAborted();
+      await verifyBeforeWrite(client, file);
       attempted.push(file);
       writing = file;
       if (!file.before.existed) {
         file.removeParents = client.createWorkspaceParents(file.target);
       }
-      await writeFile(client, file.target, file.after);
+      await writeFile(client, file.target, file.after, file.sha256);
       writing = undefined;
       opts?.signal?.throwIfAborted();
     }
@@ -599,7 +817,14 @@ async function applyEdits(ctx: Context, edits: unknown[]): Promise<ToolExecution
     try { if (redundant.length) runner.db.deleteTurnFileSnapshots(agent, redundant); }
     catch { cleanupFailed = true; }
     return {
-      output: { ok: false, error: failure(err), rolledBack, rollbackFailed, ...(cleanupFailed ? { cleanupFailed } : {}) },
+      output: {
+        ok: false,
+        error: failure(err),
+        ...(err instanceof BatchError && err.code ? { code: err.code } : {}),
+        rolledBack,
+        rollbackFailed,
+        ...(cleanupFailed ? { cleanupFailed } : {}),
+      },
       isError: true,
     };
   }
@@ -610,6 +835,7 @@ async function applyEdits(ctx: Context, edits: unknown[]): Promise<ToolExecution
     return { path, bytes: after.length, sha256 };
   });
   return { output: { ok: true, files } };
+  });
 }
 
 export async function executeBatchFiles(
@@ -622,7 +848,12 @@ export async function executeBatchFiles(
     if (!Array.isArray(items) || !items.length || items.length > MAX_FILES) {
       throw new BatchError('Expected 1–10 files');
     }
-    const { plaintexts } = getDecryptedEnvForAgent(runner.db, userId, agent);
+    const hasVaultSecrets = Boolean(
+      runner.db.db
+        .prepare("SELECT 1 FROM vault_secrets WHERE user_id = ? AND (scope = 'global' OR agent_id = ?) LIMIT 1")
+        .get(userId, agent),
+    );
+    const plaintexts = hasVaultSecrets ? getDecryptedEnvForAgent(runner.db, userId, agent).plaintexts : [];
     const ctx = { runner, client, agent, opts, secrets: plaintexts };
     return toolName === 'box_read_files' ? await readFiles(ctx, items) : await applyEdits(ctx, items);
   } catch (err) {

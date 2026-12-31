@@ -7,6 +7,31 @@ export interface DiffHunkLine {
   text: string;
 }
 
+const MAX_MYERS_EDIT_DISTANCE = 2000;
+
+function fallbackPrefixSuffixDiff(a: string[], b: string[]): DiffHunkLine[] {
+  const n = a.length;
+  const m = b.length;
+  const out: DiffHunkLine[] = [];
+  let commonPrefix = 0;
+  while (commonPrefix < n && commonPrefix < m && a[commonPrefix] === b[commonPrefix]) {
+    commonPrefix++;
+  }
+  let commonSuffix = 0;
+  while (
+    commonSuffix < n - commonPrefix &&
+    commonSuffix < m - commonPrefix &&
+    a[n - 1 - commonSuffix] === b[m - 1 - commonSuffix]
+  ) {
+    commonSuffix++;
+  }
+  for (let i = 0; i < commonPrefix; i++) out.push({ type: 'context', text: a[i]! });
+  for (let i = commonPrefix; i < n - commonSuffix; i++) out.push({ type: 'del', text: a[i]! });
+  for (let j = commonPrefix; j < m - commonSuffix; j++) out.push({ type: 'add', text: b[j]! });
+  for (let i = n - commonSuffix; i < n; i++) out.push({ type: 'context', text: a[i]! });
+  return out;
+}
+
 /** Computes Myers shortest edit script ops (`' '='|' '+'|'-'`) between line arrays `a` and `b`. */
 function myersDiffOps(a: string[], b: string[]): DiffHunkLine[] {
   const n = a.length;
@@ -17,37 +42,21 @@ function myersDiffOps(a: string[], b: string[]): DiffHunkLine[] {
 
   // Bound DP table on huge pathological inputs (>8000 combined lines)
   if (n + m > 8000) {
-    const out: DiffHunkLine[] = [];
-    const commonPrefix = (() => {
-      let k = 0;
-      while (k < n && k < m && a[k] === b[k]) k++;
-      return k;
-    })();
-    let commonSuffix = 0;
-    while (
-      commonSuffix < n - commonPrefix &&
-      commonSuffix < m - commonPrefix &&
-      a[n - 1 - commonSuffix] === b[m - 1 - commonSuffix]
-    ) {
-      commonSuffix++;
-    }
-    for (let i = 0; i < commonPrefix; i++) out.push({ type: 'context', text: a[i]! });
-    for (let i = commonPrefix; i < n - commonSuffix; i++) out.push({ type: 'del', text: a[i]! });
-    for (let j = commonPrefix; j < m - commonSuffix; j++) out.push({ type: 'add', text: b[j]! });
-    for (let i = n - commonSuffix; i < n; i++) out.push({ type: 'context', text: a[i]! });
-    return out;
+    return fallbackPrefixSuffixDiff(a, b);
   }
 
   const max = n + m;
+  const maxD = Math.min(max, MAX_MYERS_EDIT_DISTANCE);
   const offset = max;
   const v = new Int32Array(2 * max + 1);
   v.fill(-1);
   v[offset + 1] = 0;
   const trace: Int32Array[] = [];
 
-  let foundD = max;
-  outer: for (let d = 0; d <= max; d++) {
-    trace.push(v.slice());
+  let foundD = -1;
+  outer: for (let d = 0; d <= maxD; d++) {
+    // Store only the active [-d, +d] diagonal window so trace grows quadratically in d, not d * (n + m)
+    trace.push(v.subarray(offset - d, offset + d + 1).slice());
     for (let k = -d; k <= d; k += 2) {
       const kIdx = offset + k;
       let x: number;
@@ -69,17 +78,29 @@ function myersDiffOps(a: string[], b: string[]): DiffHunkLine[] {
     }
   }
 
+  if (foundD < 0) {
+    return fallbackPrefixSuffixDiff(a, b);
+  }
+
   const rev: DiffHunkLine[] = [];
   let x = n;
   let y = m;
   for (let d = foundD; d >= 0; d--) {
+    if (d === 0) {
+      while (x > 0 && y > 0) {
+        rev.push({ type: 'context', text: a[x - 1]! });
+        x--;
+        y--;
+      }
+      break;
+    }
     const prevV = trace[d]!;
     const k = x - y;
     const prevK =
-      k === -d || (k !== d && prevV[offset + k - 1]! < prevV[offset + k + 1]!)
+      k === -d || (k !== d && prevV[d + k - 1]! < prevV[d + k + 1]!)
         ? k + 1
         : k - 1;
-    const prevX = prevV[offset + prevK]!;
+    const prevX = prevV[d + prevK]!;
     const prevY = prevX - prevK;
 
     while (x > prevX && y > prevY) {
@@ -87,12 +108,10 @@ function myersDiffOps(a: string[], b: string[]): DiffHunkLine[] {
       x--;
       y--;
     }
-    if (d > 0) {
-      if (x > prevX) {
-        rev.push({ type: 'del', text: a[x - 1]! });
-      } else if (y > prevY) {
-        rev.push({ type: 'add', text: b[y - 1]! });
-      }
+    if (x > prevX) {
+      rev.push({ type: 'del', text: a[x - 1]! });
+    } else if (y > prevY) {
+      rev.push({ type: 'add', text: b[y - 1]! });
     }
     x = prevX;
     y = prevY;

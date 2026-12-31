@@ -1,8 +1,170 @@
-import http from 'node:http';
+import http, { type IncomingHttpHeaders } from 'node:http';
 import type { OAuthAccountSummary } from '@rokbot/protocol';
 import type { HostDatabase } from '../../storage/db.js';
 import { SESSION_TTL_MS, type CompleteModelOAuthInput, type ModelOAuthManagerOptions } from './session-context.js';
 import { escapeHtml, sanitizeOAuthErrorMessage } from './validation.js';
+
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+const APP_SHELL_ORIGIN_RE = /^(?:capacitor:\/\/localhost|ionic:\/\/localhost|rokbot-app:\/\/app)(?::\d+)?$/i;
+
+export function parseNormalizedOAuthOrigin(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '*' || trimmed === 'null') return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  const proto = parsed.protocol.toLowerCase();
+  if (proto === 'http:' || proto === 'https:') {
+    if (!parsed.hostname) return null;
+    return parsed.origin.toLowerCase();
+  }
+  if (proto === 'capacitor:' || proto === 'ionic:' || proto === 'rokbot-app:') {
+    if (!parsed.host) return null;
+    return `${proto}//${parsed.host.toLowerCase()}`;
+  }
+  return null;
+}
+
+export function collectConfiguredTrustedUiOrigins(db?: HostDatabase): Set<string> {
+  const out = new Set<string>();
+  try {
+    const globalSettings = db?.getJsonScope<Record<string, unknown>>('global', {}) ?? {};
+    const webOrigin = parseNormalizedOAuthOrigin(globalSettings.webOrigin);
+    if (webOrigin) out.add(webOrigin);
+    if (Array.isArray(globalSettings.corsAllowedOrigins)) {
+      for (const item of globalSettings.corsAllowedOrigins) {
+        const norm = parseNormalizedOAuthOrigin(item);
+        if (norm) out.add(norm);
+      }
+    }
+  } catch {
+    // ignore settings read errors
+  }
+  const envCors = (process.env.ROKBOT_CORS_ORIGINS ?? '').split(',');
+  for (const item of envCors) {
+    const norm = parseNormalizedOAuthOrigin(item);
+    if (norm) out.add(norm);
+  }
+  const publicUrl = parseNormalizedOAuthOrigin(process.env.ROKBOT_PUBLIC_URL);
+  if (publicUrl) out.add(publicUrl);
+  return out;
+}
+
+function addLoopbackSibling(origins: Set<string>, origin: string): void {
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+    const host = u.hostname.toLowerCase();
+    const portSuffix = u.port ? `:${u.port}` : '';
+    if (host === '127.0.0.1') {
+      origins.add(`${u.protocol}//localhost${portSuffix}`);
+    } else if (host === 'localhost') {
+      origins.add(`${u.protocol}//127.0.0.1${portSuffix}`);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function resolveAllowedOAuthOpenerOrigins(opts: {
+  db?: HostDatabase;
+  requestOrigin?: string | null;
+  publicOrigin?: string | null;
+  reqHeaders?: IncomingHttpHeaders;
+  queryOrigin?: string | null;
+  stateRedirectUri?: string | null;
+}): string[] {
+  const hostOrigins = new Set<string>();
+  for (const candidate of [opts.requestOrigin, opts.publicOrigin]) {
+    const norm = parseNormalizedOAuthOrigin(candidate);
+    if (norm) {
+      hostOrigins.add(norm);
+      addLoopbackSibling(hostOrigins, norm);
+    }
+  }
+
+  const configured = collectConfiguredTrustedUiOrigins(opts.db);
+  const allowed = new Set<string>([...hostOrigins, ...configured]);
+
+  const headerOrigin = typeof opts.reqHeaders?.origin === 'string' ? opts.reqHeaders.origin : undefined;
+  const headerReferer = typeof opts.reqHeaders?.referer === 'string' ? opts.reqHeaders.referer : undefined;
+  const candidates = [opts.queryOrigin, headerOrigin, headerReferer, opts.stateRedirectUri];
+
+  for (const rawCandidate of candidates) {
+    const norm = parseNormalizedOAuthOrigin(rawCandidate);
+    if (!norm) continue;
+    if (
+      hostOrigins.has(norm) ||
+      configured.has(norm) ||
+      LOOPBACK_ORIGIN_RE.test(norm) ||
+      APP_SHELL_ORIGIN_RE.test(norm)
+    ) {
+      allowed.add(norm);
+      addLoopbackSibling(allowed, norm);
+    }
+  }
+
+  return [...allowed];
+}
+
+export function buildOAuthPostMessageScript(opts: {
+  payloadJs: string;
+  allowedOrigins: readonly string[];
+  deepLinkJs?: string;
+  autoDeepLink?: boolean;
+}): string {
+  const safeAllowedJs = JSON.stringify([...opts.allowedOrigins])
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026');
+  const dlLine = opts.deepLinkJs
+    ? `
+      var dl = ${opts.deepLinkJs};
+      if (!hasOpener && ${opts.autoDeepLink ? 'true' : 'false'} && dl) {
+        try {
+          setTimeout(function () { window.location.href = dl; }, 120);
+        } catch (e) {}
+      }`
+    : '';
+  return `(function () {
+      var hasOpener = false;
+      var targets = [];
+      var addTarget = function (origin) {
+        if (typeof origin === 'string' && origin && origin !== 'null' && origin !== '*' && targets.indexOf(origin) === -1) {
+          targets.push(origin);
+        }
+      };
+      try {
+        if (window.location && window.location.origin) {
+          addTarget(window.location.origin);
+        }
+      } catch (e) {}
+      try {
+        if (window.opener && window.opener.location && window.opener.location.origin) {
+          addTarget(window.opener.location.origin);
+        }
+      } catch (e) {}
+      var allowed = ${safeAllowedJs};
+      for (var i = 0; i < allowed.length; i++) {
+        addTarget(allowed[i]);
+      }
+      try {
+        if (window.opener && typeof window.opener.postMessage === 'function') {
+          hasOpener = true;
+          for (var j = 0; j < targets.length; j++) {
+            try {
+              window.opener.postMessage(${opts.payloadJs}, targets[j]);
+            } catch (e2) {}
+          }
+        }
+      } catch (e) {}${dlLine}
+    })();`;
+}
 
 export class OAuthLoopbackListeners {
   private readonly loopbackListeners = new Map<
@@ -53,7 +215,22 @@ export class OAuthLoopbackListeners {
     const normalizedPath = expectedPath.replace(/\/+$/, '') || '/';
     return await new Promise<boolean>((resolve) => {
       const server = http.createServer(async (req, res) => {
-        const reqUrl = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+        let reqUrl: URL;
+        try {
+          const reqHost =
+            typeof req.headers.host === 'string' && req.headers.host.trim()
+              ? req.headers.host.trim()
+              : `127.0.0.1:${port}`;
+          reqUrl = new URL(req.url ?? '/', `http://${reqHost}`);
+        } catch {
+          res.writeHead(400, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end('Bad request');
+          return;
+        }
         const reqPath = reqUrl.pathname.replace(/\/+$/, '') || '/';
         if (reqPath !== normalizedPath && reqPath !== '/oauth/callback' && reqPath !== '/callback' && reqPath !== '/auth/callback') {
           res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -62,6 +239,24 @@ export class OAuthLoopbackListeners {
         }
         const state = reqUrl.searchParams.get('state') ?? '';
         const code = reqUrl.searchParams.get('code') ?? '';
+        let stateRedirectUri: string | null = null;
+        if (state) {
+          try {
+            const row = this.db.db
+              .prepare('SELECT redirect_uri FROM model_oauth_sessions WHERE state = ?')
+              .get(state) as { redirect_uri: string | null } | undefined;
+            stateRedirectUri = row?.redirect_uri ?? null;
+          } catch {
+            // ignore DB lookup error
+          }
+        }
+        const allowedOpenerOrigins = resolveAllowedOAuthOpenerOrigins({
+          db: this.db,
+          requestOrigin: reqUrl.origin,
+          reqHeaders: req.headers,
+          queryOrigin: reqUrl.searchParams.get('origin') ?? reqUrl.searchParams.get('openerOrigin'),
+          stateRedirectUri,
+        });
         const renderHtml = (statusCode: number, ok: boolean, title: string, detail: string) => {
           const safeTitle = escapeHtml(title);
           const safeDetail = escapeHtml(detail);
@@ -73,6 +268,10 @@ export class OAuthLoopbackListeners {
             .replace(/</g, '\\u003c')
             .replace(/>/g, '\\u003e')
             .replace(/&/g, '\\u0026');
+          const scriptBody = buildOAuthPostMessageScript({
+            payloadJs: payload,
+            allowedOrigins: allowedOpenerOrigins,
+          });
           res.writeHead(statusCode, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store',
@@ -88,7 +287,7 @@ h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#6E6E73;margin:0 0 18px;
 button{border:0;background:#141414;color:#FFF;padding:9px 18px;border-radius:999px;font-size:13px;font-weight:600;cursor:pointer}
 </style></head>
 <body><div class="card"><div class="badge">${ok ? 'Connected' : 'Authorization Failed'}</div><h1>${safeTitle}</h1><p>${safeDetail}</p><button type="button" onclick="window.close()">Close Window</button></div>
-<script>(function(){try{if(window.opener&&typeof window.opener.postMessage==='function'){window.opener.postMessage(${payload},'*');}}catch(e){}})();</script>
+<script>${scriptBody}</script>
 </body></html>`);
         };
 

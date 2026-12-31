@@ -28,7 +28,7 @@ export function sanitizeAcpChildEnv(
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(sanitized)) {
     if (v === undefined) continue;
-    if (EXPLICIT_BLOCKED_ENV_KEYS.has(k) || SCRUBBED_OVERRIDE_KEY_RE.test(k)) continue;
+    if (EXPLICIT_BLOCKED_ENV_KEYS.has(k.toUpperCase()) || SCRUBBED_OVERRIDE_KEY_RE.test(k)) continue;
     out[k] = v;
   }
   if (process.platform !== 'win32') {
@@ -104,7 +104,7 @@ export function resolveAcpProfileEnv(params: {
 
   if (params.profileEnv && typeof params.profileEnv === 'object') {
     for (const [k, rawVal] of Object.entries(params.profileEnv)) {
-      if (!k || EXPLICIT_BLOCKED_ENV_KEYS.has(k) || SCRUBBED_OVERRIDE_KEY_RE.test(k)) continue;
+      if (!k || EXPLICIT_BLOCKED_ENV_KEYS.has(k.toUpperCase()) || SCRUBBED_OVERRIDE_KEY_RE.test(k)) continue;
       const valStr = String(rawVal ?? '');
       const resolved = valStr.replace(VAULT_REF_RE, (_full, refName: string) => {
         const map = loadCallerVault();
@@ -122,7 +122,7 @@ export function resolveAcpProfileEnv(params: {
   if (params.confined) {
     env.PATH = sandboxRuntimePath(env.PATH);
     for (const key of Object.keys(env)) {
-      if (/^(?:DYLD_|LD_|GCONV_PATH$|GLIBC_TUNABLES$)/.test(key)) delete env[key];
+      if (/^(?:DYLD_|LD_|GCONV_PATH$|GLIBC_TUNABLES$)/i.test(key)) delete env[key];
     }
   }
 
@@ -132,19 +132,71 @@ export function resolveAcpProfileEnv(params: {
   return { env, plaintexts, scrubOutput };
 }
 
-export function resolveAcpBlockedPaths(hostDataDir?: string): string[] {
-  if (!hostDataDir) return [];
-  const names = [
-    'host.db',
-    'host.db-wal',
-    'host.db-shm',
-    'host.sqlite',
-    'host.sqlite-wal',
-    'host.sqlite-shm',
-    '.vault-key',
-    'vault.key',
-  ];
-  return [...new Set(names.map((n) => resolveLongestExistingRealPath(path.join(hostDataDir, n))))];
+export interface ResolveAcpBlockedPathsOptions {
+  agentsDir?: string;
+  currentAgentId?: string;
+}
+
+const HOST_BLOCKED_FILENAMES = [
+  'host.db',
+  'host.db-wal',
+  'host.db-shm',
+  'host.sqlite',
+  'host.sqlite-wal',
+  'host.sqlite-shm',
+  '.vault-key',
+  'vault.key',
+  'auth.json',
+  'host-setup-token',
+  'coding-workbench.json',
+  'pending-work-handoff.json',
+  'prompt-catalog.json',
+  'prompt-settings.json',
+  'model-observations.jsonl',
+];
+
+const HOST_BLOCKED_SUBDIRS = [
+  'vault',
+  'sessions',
+  'boxes',
+  'uploads',
+  'shared-browser',
+  'user-memory',
+  'connectors',
+  'connector-plugins',
+  'plugins',
+  'magpie-plugins',
+  'backups',
+  'imports',
+  'migrate',
+  'tool-spills',
+  'voice-cache',
+  'link-preview-cache',
+  'thumb-cache',
+];
+
+export function resolveAcpBlockedPaths(
+  hostDataDir?: string,
+  opts?: ResolveAcpBlockedPathsOptions,
+): string[] {
+  const blocked = new Set<string>();
+  if (hostDataDir) {
+    for (const n of [...HOST_BLOCKED_FILENAMES, ...HOST_BLOCKED_SUBDIRS]) {
+      blocked.add(resolveLongestExistingRealPath(path.join(hostDataDir, n)));
+    }
+  }
+  const agentsDir = opts?.agentsDir ?? (hostDataDir ? path.join(hostDataDir, 'agents') : undefined);
+  if (agentsDir && opts?.currentAgentId && fs.existsSync(agentsDir)) {
+    try {
+      for (const entry of fs.readdirSync(agentsDir, { withFileTypes: true })) {
+        if (!entry.name || entry.name === opts.currentAgentId) continue;
+        blocked.add(resolveLongestExistingRealPath(path.join(agentsDir, entry.name)));
+      }
+    } catch {
+      // ignore unreadable agentsDir
+    }
+  }
+  return [...blocked];
 }
 
 export function isPathInsideRoots(candidate: string, roots: readonly string[]): boolean {
@@ -188,9 +240,62 @@ export function assertAcpPathAllowed(
   return realCand;
 }
 
-function quoteWinCmdArg(arg: string): string {
-  if (!/[\s"&|<>^()]/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
+const WIN_CMD_UNSAFE_RE = /[\0\r\n%!"]/;
+
+export function quoteWinCmdArg(arg: string): string {
+  if (WIN_CMD_UNSAFE_RE.test(arg)) {
+    throw new Error('Unsafe argument character for Windows cmd.exe shim');
+  }
+  if (arg === '') return '""';
+  if (!/[\s&|<>^();,=]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)$/, '$1$1')}"`;
+}
+
+/**
+ * Resolves standard npm/pnpm/yarn `.cmd` Node.js shims directly to `[nodeExe, scriptPath]`
+ * so Windows spawns avoid `cmd.exe /c` altogether when a shim target can be verified safely.
+ */
+export function resolveWinCmdShim(executable: string): { command: string; prefixArgs: string[] } | null {
+  if (!/\.cmd$/i.test(executable)) return null;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(executable);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size > 32 * 1024) return null;
+  let content: string;
+  try {
+    content = fs.readFileSync(executable, 'utf8');
+  } catch {
+    return null;
+  }
+  // Match standard npm/pnpm/yarn invocation line: "<prog>"  "%dp0%\path\to\cli.js" %*
+  const match = /"(%_prog%|%~dp0\\node\.exe|%dp0%\\node\.exe|%basedir%\\node\.exe|node(?:\.exe)?)"\s+"(?:%~dp0|%dp0%|%basedir%)\\([^"\r\n%]+\.(?:js|mjs|cjs))"\s+%\*|node\s+"(?:%~dp0|%dp0%|%basedir%)\\([^"\r\n%]+\.(?:js|mjs|cjs))"\s+%\*/i.exec(
+    content,
+  );
+  const rawRel = match?.[2] ?? match?.[3];
+  if (!rawRel) return null;
+  const rel = rawRel.replace(/\\/g, path.sep);
+  const shimDir = path.dirname(executable);
+  const scriptPath = path.resolve(shimDir, rel);
+  try {
+    if (!fs.statSync(scriptPath).isFile()) return null;
+  } catch {
+    return null;
+  }
+  const siblingNode = path.join(shimDir, 'node.exe');
+  let command: string;
+  try {
+    command = fs.statSync(siblingNode).isFile()
+      ? siblingNode
+      : /^node(?:\.exe)?$/i.test(path.basename(process.execPath))
+        ? process.execPath
+        : 'node';
+  } catch {
+    command = /^node(?:\.exe)?$/i.test(path.basename(process.execPath)) ? process.execPath : 'node';
+  }
+  return { command, prefixArgs: [scriptPath] };
 }
 
 export function expandAcpHomePath(raw: string): string {
@@ -216,10 +321,17 @@ export function prepareAcpSpawnCommand(
   let cmd = executable;
   let cmdArgs = [...args];
 
-  // Quote Windows .cmd/.bat shims cleanly without exposing arbitrary shell syntax
+  // Prefer resolving Node.js `.cmd` shims directly to avoid `cmd.exe /c`, falling back
+  // to strictly quoted `cmd.exe /d /s /c` only for opaque batch shims.
   if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(cmd)) {
-    cmdArgs = ['/d', '/s', '/c', [quoteWinCmdArg(cmd), ...cmdArgs.map(quoteWinCmdArg)].join(' ')];
-    cmd = process.env.ComSpec || 'cmd.exe';
+    const directShim = resolveWinCmdShim(cmd);
+    if (directShim) {
+      cmd = directShim.command;
+      cmdArgs = [...directShim.prefixArgs, ...cmdArgs];
+    } else {
+      cmdArgs = ['/d', '/s', '/c', [quoteWinCmdArg(cmd), ...cmdArgs.map(quoteWinCmdArg)].join(' ')];
+      cmd = process.env.ComSpec || 'cmd.exe';
+    }
   }
 
   if (opts.sandbox === 'none') {

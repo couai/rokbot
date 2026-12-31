@@ -128,6 +128,22 @@ export class TailcatManager {
   private wakeProbeInFlight: Promise<boolean> | null = null;
   private forwardStartedAtMs = 0;
   private unhealthyNotifiedForProc = false;
+  private forwardGeneration = 0;
+  private pendingForward: {
+    link: string;
+    generation: number;
+    promise: Promise<string | null>;
+  } | null = null;
+  private transitionChain: Promise<void> = Promise.resolve();
+
+  private enqueueTransition<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.transitionChain.then(fn, fn);
+    this.transitionChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   constructor(options: TailcatOptions) {
     this.explicitBinaryPath = options.binaryPath?.trim() || undefined;
@@ -236,13 +252,15 @@ export class TailcatManager {
     this.resolvedBinaryPath = this.locateBinary();
     this.available = Boolean(this.resolvedBinaryPath);
     if (!this.enabled) {
-      await this.stopProcessOnly();
+      ++this.forwardGeneration;
+      await this.enqueueTransition(() => this.stopProcessOnly());
       this.state = 'disabled';
       this.emitStatus();
       return this.state;
     }
     if (!this.available) {
-      await this.stopProcessOnly();
+      ++this.forwardGeneration;
+      await this.enqueueTransition(() => this.stopProcessOnly());
       this.state = 'unavailable';
       this.emitStatus();
       return this.state;
@@ -265,7 +283,10 @@ export class TailcatManager {
         clearTimeout(this.restartTimer);
         this.restartTimer = null;
       }
-      await this.stopProcessOnly();
+      ++this.forwardGeneration;
+      this.pendingForward = null;
+      this.resolveReadyWaiters(null);
+      await this.enqueueTransition(() => this.stopProcessOnly());
       this.state = 'disabled';
       this.lastError = undefined;
       this.emitStatus();
@@ -287,7 +308,10 @@ export class TailcatManager {
         clearTimeout(this.restartTimer);
         this.restartTimer = null;
       }
-      await this.stopProcessOnly();
+      ++this.forwardGeneration;
+      this.pendingForward = null;
+      this.resolveReadyWaiters(null);
+      await this.enqueueTransition(() => this.stopProcessOnly());
       this.lastError = undefined;
       this.state = !this.enabled ? 'disabled' : !this.available ? 'unavailable' : 'standby';
       this.emitStatus();
@@ -307,6 +331,21 @@ export class TailcatManager {
     if (this.activeLink === normalized && this.proc && (this.state === 'running' || this.state === 'starting')) {
       return this.getStatus();
     }
+    const waitMs = opts?.waitForReadyMs ?? 2_500;
+    if (this.enabled && this.available && this.pendingForward && this.pendingForward.link === normalized) {
+      if (waitMs > 0) {
+        let timer: NodeJS.Timeout | null = null;
+        await Promise.race([
+          this.pendingForward.promise.catch(() => null),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, waitMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+      return this.getStatus();
+    }
     this.activeLink = normalized;
     if (!this.enabled) {
       this.state = 'disabled';
@@ -322,7 +361,6 @@ export class TailcatManager {
       this.emitStatus();
       return this.getStatus();
     }
-    const waitMs = opts?.waitForReadyMs ?? 2_500;
     await this.startForward(normalized, waitMs);
     return this.getStatus();
   }
@@ -460,190 +498,219 @@ export class TailcatManager {
 
   async startForward(link: string, waitForReadyMs = 12_000): Promise<string | null> {
     const normalized = normalizeTailcatLink(link);
+    const myGen = ++this.forwardGeneration;
     this.activeLink = normalized;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
     this.resolveReadyWaiters(null);
-    await this.stopProcessOnly();
 
-    const binary = this.resolvedBinaryPath ?? this.locateBinary();
-    if (!binary) {
-      this.available = false;
-      this.state = 'unavailable';
-      this.emitStatus();
-      return null;
-    }
-    this.resolvedBinaryPath = binary;
-    this.available = true;
-    await fs.mkdir(this.stateDir, { recursive: true, mode: 0o700 });
-    const identity = await this.loadIdentity();
-
-    this.state = 'starting';
-    this.lastError = undefined;
-    this.tunnelPath = null;
-    this.localUrl = null;
-    this.forwardStartedAtMs = Date.now();
-    this.unhealthyNotifiedForProc = false;
-    this.emitStatus();
-
-    const child = spawn(binary, [], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    this.proc = child;
-
-    const rl = readline.createInterface({ input: child.stdout });
-    let stderrBuf = '';
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-512);
-    });
-
-    const configPayload: Record<string, unknown> = {
-      mode: 'forward',
-      link: normalized,
-      ...(identity !== undefined ? { identity } : {}),
-    };
-    child.stdin.on('error', (err) => {
-      if (this.proc === child) {
-        this.lastError = err.message;
-        this.state = 'error';
-        this.emitStatus();
-        this.resolveReadyWaiters(null);
+    const forwardPromise = (async (): Promise<string | null> => {
+      const readyPromise = await this.enqueueTransition(async (): Promise<Promise<string | null> | null> => {
+      if (myGen !== this.forwardGeneration || !this.enabled || this.activeLink !== normalized) {
+        return null;
       }
-    });
-    child.stdin.write(`${JSON.stringify(configPayload)}\n`);
+      await this.stopProcessOnly();
+      if (myGen !== this.forwardGeneration || !this.enabled || this.activeLink !== normalized) {
+        return null;
+      }
 
-    const readyPromise = waitForReadyMs > 0
-      ? new Promise<string | null>((resolve) => {
-          const timer = setTimeout(() => {
-            this.readyWaiters.delete(onDone);
-            resolve(this.state === 'running' ? this.localUrl : null);
-          }, waitForReadyMs);
-          timer.unref?.();
-          const onDone = (url: string | null) => {
-            clearTimeout(timer);
-            resolve(url);
-          };
-          this.readyWaiters.add(onDone);
-        })
-      : Promise.resolve<string | null>(null);
+      const binary = this.resolvedBinaryPath ?? this.locateBinary();
+      if (!binary) {
+        this.available = false;
+        this.state = 'unavailable';
+        this.emitStatus();
+        return null;
+      }
+      this.resolvedBinaryPath = binary;
+      this.available = true;
+      await fs.mkdir(this.stateDir, { recursive: true, mode: 0o700 });
+      const identity = await this.loadIdentity();
+      if (myGen !== this.forwardGeneration || !this.enabled || this.activeLink !== normalized) {
+        return null;
+      }
 
-    rl.on('line', (line) => {
-      if (this.proc !== child) return;
-      if (line.length > 65536) return;
-      try {
-        const msg = JSON.parse(line) as {
-          ready?: boolean;
-          identity?: unknown;
-          error?: string;
-          status?: { state?: string; path?: string; localURL?: string; error?: string };
-        };
-        if (msg.error) {
-          this.lastError = String(msg.error);
+      this.state = 'starting';
+      this.lastError = undefined;
+      this.tunnelPath = null;
+      this.localUrl = null;
+      this.forwardStartedAtMs = Date.now();
+      this.unhealthyNotifiedForProc = false;
+      this.emitStatus();
+
+      const child = spawn(binary, [], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      this.proc = child;
+
+      const rl = readline.createInterface({ input: child.stdout });
+      let stderrBuf = '';
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-512);
+      });
+
+      const configPayload: Record<string, unknown> = {
+        mode: 'forward',
+        link: normalized,
+        ...(identity !== undefined ? { identity } : {}),
+      };
+      child.stdin.on('error', (err) => {
+        if (this.proc === child) {
+          this.lastError = err.message;
           this.state = 'error';
           this.emitStatus();
           this.resolveReadyWaiters(null);
-          this.notifyUnhealthyOnce(child, this.lastError);
-          return;
         }
-        if (msg.ready) {
-          if (msg.identity !== undefined) {
-            void this.saveIdentity(msg.identity).catch(() => undefined);
-          }
-          if (msg.status?.localURL) {
-            this.localUrl = msg.status.localURL;
-          }
-          this.tunnelPath = normalizeTunnelPath(msg.status?.path);
-          const helperState = msg.status?.state;
-          if (helperState === 'ready' || helperState === 'running' || helperState === undefined) {
-            this.promoteToRunning(child);
-          } else {
-            this.state = 'starting';
+      });
+      child.stdin.write(`${JSON.stringify(configPayload)}\n`);
+
+      const innerReadyPromise = waitForReadyMs > 0
+        ? new Promise<string | null>((resolve) => {
+            const timer = setTimeout(() => {
+              this.readyWaiters.delete(onDone);
+              resolve(this.state === 'running' ? this.localUrl : null);
+            }, waitForReadyMs);
+            timer.unref?.();
+            const onDone = (url: string | null) => {
+              clearTimeout(timer);
+              resolve(url);
+            };
+            this.readyWaiters.add(onDone);
+          })
+        : Promise.resolve<string | null>(null);
+
+      rl.on('line', (line) => {
+        if (this.proc !== child) return;
+        if (line.length > 65536) return;
+        try {
+          const msg = JSON.parse(line) as {
+            ready?: boolean;
+            identity?: unknown;
+            error?: string;
+            status?: { state?: string; path?: string; localURL?: string; error?: string };
+          };
+          if (msg.error) {
+            this.lastError = String(msg.error);
+            this.state = 'error';
             this.emitStatus();
-            if (this.localUrl) {
-              void this.probeStartupHealth(
-                child,
-                this.localUrl,
-                Math.min(Math.max(waitForReadyMs, 3_500), 6_000),
-              );
+            this.resolveReadyWaiters(null);
+            this.notifyUnhealthyOnce(child, this.lastError);
+            return;
+          }
+          if (msg.ready) {
+            if (msg.identity !== undefined) {
+              void this.saveIdentity(msg.identity).catch(() => undefined);
             }
-          }
-        } else if (msg.status) {
-          if (msg.status.localURL) this.localUrl = msg.status.localURL;
-          if ('path' in msg.status) {
-            this.tunnelPath = normalizeTunnelPath(msg.status.path);
-          }
-          const helperState = msg.status.state;
-          if (helperState === 'ready' || helperState === 'running') {
-            this.promoteToRunning(child);
-          } else if (helperState === 'connecting') {
-            if (this.state === 'running') {
+            if (msg.status?.localURL) {
+              this.localUrl = msg.status.localURL;
+            }
+            this.tunnelPath = normalizeTunnelPath(msg.status?.path);
+            const helperState = msg.status?.state;
+            if (helperState === 'ready' || helperState === 'running' || helperState === undefined) {
+              this.promoteToRunning(child);
+            } else {
               this.state = 'starting';
-              this.tunnelPath = null;
-              if (msg.status.error) this.lastError = msg.status.error;
               this.emitStatus();
-              this.notifyUnhealthyOnce(child, msg.status.error || 'Tailcat peer disconnected');
-            } else if (this.state === 'starting' || this.state === 'error') {
-              if (msg.status.error || Date.now() - this.forwardStartedAtMs >= 12_000) {
-                this.lastError = msg.status.error || 'Tailcat peer unreachable';
-                this.state = 'error';
-                this.emitStatus();
-                this.resolveReadyWaiters(null);
-                this.notifyUnhealthyOnce(child, this.lastError);
+              if (this.localUrl) {
+                void this.probeStartupHealth(
+                  child,
+                  this.localUrl,
+                  Math.min(Math.max(waitForReadyMs, 3_500), 6_000),
+                );
               }
             }
-          } else {
-            if (msg.status.error) this.lastError = msg.status.error;
-            this.emitStatus();
+          } else if (msg.status) {
+            if (msg.status.localURL) this.localUrl = msg.status.localURL;
+            if ('path' in msg.status) {
+              this.tunnelPath = normalizeTunnelPath(msg.status.path);
+            }
+            const helperState = msg.status.state;
+            if (helperState === 'ready' || helperState === 'running') {
+              this.promoteToRunning(child);
+            } else if (helperState === 'connecting') {
+              if (this.state === 'running') {
+                this.state = 'starting';
+                this.tunnelPath = null;
+                if (msg.status.error) this.lastError = msg.status.error;
+                this.emitStatus();
+                this.notifyUnhealthyOnce(child, msg.status.error || 'Tailcat peer disconnected');
+              } else if (this.state === 'starting' || this.state === 'error') {
+                if (msg.status.error || Date.now() - this.forwardStartedAtMs >= 12_000) {
+                  this.lastError = msg.status.error || 'Tailcat peer unreachable';
+                  this.state = 'error';
+                  this.emitStatus();
+                  this.resolveReadyWaiters(null);
+                  this.notifyUnhealthyOnce(child, this.lastError);
+                }
+              }
+            } else {
+              if (msg.status.error) this.lastError = msg.status.error;
+              this.emitStatus();
+            }
           }
+        } catch {
+          // ignore non-JSON debug line
         }
-      } catch {
-        // ignore non-JSON debug line
-      }
-    });
+      });
 
-    child.once('error', (err) => {
-      rl.close();
-      if (this.proc === child) {
+      child.once('error', (err) => {
+        rl.close();
+        if (this.proc === child) {
+          this.proc = null;
+          this.localUrl = null;
+          this.lastError = err.message;
+          this.state = 'error';
+          this.emitStatus();
+          this.resolveReadyWaiters(null);
+        }
+      });
+
+      child.once('exit', (code) => {
+        rl.close();
+        if (this.proc !== child) return;
         this.proc = null;
         this.localUrl = null;
-        this.lastError = err.message;
+        this.resolveReadyWaiters(null);
+        if (!this.enabled || !this.activeLink) {
+          this.state = this.enabled ? 'standby' : 'disabled';
+          this.emitStatus();
+          return;
+        }
+        this.lastError = stderrBuf.trim() || (code ? `Tailcat exited (${code})` : undefined);
         this.state = 'error';
         this.emitStatus();
-        this.resolveReadyWaiters(null);
-      }
-    });
+        const delayMs = Math.min(30_000, 1000 * 2 ** Math.min(5, this.restartFailures++));
+        this.restartTimer = setTimeout(() => {
+          this.restartTimer = null;
+          if (this.enabled && this.activeLink) {
+            void this.startForward(this.activeLink).catch(() => undefined);
+          }
+        }, delayMs);
+        this.restartTimer.unref?.();
+      });
 
-    child.once('exit', (code) => {
-      rl.close();
-      if (this.proc !== child) return;
-      this.proc = null;
-      this.localUrl = null;
-      this.resolveReadyWaiters(null);
-      if (!this.enabled || !this.activeLink) {
-        this.state = this.enabled ? 'standby' : 'disabled';
-        this.emitStatus();
-        return;
-      }
-      this.lastError = stderrBuf.trim() || (code ? `Tailcat exited (${code})` : undefined);
-      this.state = 'error';
-      this.emitStatus();
-      const delayMs = Math.min(30_000, 1000 * 2 ** Math.min(5, this.restartFailures++));
-      this.restartTimer = setTimeout(() => {
-        this.restartTimer = null;
-        if (this.enabled && this.activeLink) {
-          void this.startForward(this.activeLink).catch(() => undefined);
-        }
-      }, delayMs);
-      this.restartTimer.unref?.();
-    });
+      return innerReadyPromise;
+      });
 
-    return await readyPromise;
+      if (!readyPromise) return null;
+      return await readyPromise;
+    })();
+
+    const pendingEntry = { link: normalized, generation: myGen, promise: forwardPromise };
+    this.pendingForward = pendingEntry;
+    try {
+      return await forwardPromise;
+    } finally {
+      if (this.pendingForward === pendingEntry) {
+        this.pendingForward = null;
+      }
+    }
   }
 
   private async stopProcessOnly(): Promise<void> {
+    this.resolveReadyWaiters(null);
     const child = this.proc;
     this.proc = null;
     this.localUrl = null;
@@ -685,7 +752,10 @@ export class TailcatManager {
       this.restartTimer = null;
     }
     this.activeLink = null;
-    await this.stopProcessOnly();
+    ++this.forwardGeneration;
+    this.pendingForward = null;
+    this.resolveReadyWaiters(null);
+    await this.enqueueTransition(() => this.stopProcessOnly());
     this.state = this.enabled ? (this.available ? 'standby' : 'unavailable') : 'disabled';
     this.emitStatus();
   }

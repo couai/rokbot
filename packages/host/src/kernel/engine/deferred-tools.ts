@@ -90,12 +90,63 @@ export const isCoreWorkspaceTool = (t: ToolSpec) =>
   builtin(t) && t.name.startsWith('box_') && CORE_ALWAYS_ON_TOOLS.has(t.name);
 
 export const WORKSPACE_EDIT_TOOLS: readonly string[] = ['box_apply_edits', 'box_apply_patch', 'box_edit_file', 'box_write_file'];
+const WORKSPACE_EDIT_TOOL_SET: ReadonlySet<string> = new Set(WORKSPACE_EDIT_TOOLS);
+
+export const WORKSPACE_READ_TOOLS: readonly string[] = [
+  'box_read_file',
+  'box_read_files',
+  'box_list_files',
+  'box_glob',
+  'box_grep',
+];
+const WORKSPACE_READ_FILE_SET: ReadonlySet<string> = new Set(['box_read_file', 'box_read_files']);
+const WORKSPACE_SEARCH_TOOL_SET: ReadonlySet<string> = new Set(['box_list_files', 'box_glob', 'box_grep']);
+
+function classifyWorkspaceCapabilities(tools: readonly ToolSpec[]): {
+  hasReadFile: boolean;
+  hasSearch: boolean;
+  hasEdit: boolean;
+  hasShellOrGui: boolean;
+} {
+  let hasReadFile = false;
+  let hasSearch = false;
+  let hasEdit = false;
+  let hasShellOrGui = false;
+  for (const t of tools) {
+    if (t.source === 'computer') {
+      hasShellOrGui = true;
+      continue;
+    }
+    if (!builtin(t)) continue;
+    if (t.name === 'box_exec' || t.name === 'await_shell' || t.name === 'box_gui_action') {
+      hasShellOrGui = true;
+    } else if (WORKSPACE_EDIT_TOOL_SET.has(t.name)) {
+      hasEdit = true;
+    } else if (WORKSPACE_READ_FILE_SET.has(t.name)) {
+      hasReadFile = true;
+    } else if (WORKSPACE_SEARCH_TOOL_SET.has(t.name)) {
+      hasSearch = true;
+    }
+  }
+  return { hasReadFile, hasSearch, hasEdit, hasShellOrGui };
+}
 
 /** Use resolved capabilities, never the user's wording or an external namesake. */
 export function hasFileOnlyWorkspace(tools: readonly ToolSpec[]): boolean {
-  return tools.some(t => builtin(t) && WORKSPACE_EDIT_TOOLS.includes(t.name)) &&
-    !tools.some(t => t.source === 'computer' || (builtin(t) &&
-      (t.name === 'box_exec' || t.name === 'await_shell' || t.name === 'box_gui_action')));
+  const { hasEdit, hasShellOrGui } = classifyWorkspaceCapabilities(tools);
+  return hasEdit && !hasShellOrGui;
+}
+
+/** True when a workspace exposes read + search file tools without edit, shell, or GUI access. */
+export function hasReadOnlyWorkspace(tools: readonly ToolSpec[]): boolean {
+  const { hasReadFile, hasSearch, hasEdit, hasShellOrGui } = classifyWorkspaceCapabilities(tools);
+  return hasReadFile && hasSearch && !hasEdit && !hasShellOrGui;
+}
+
+/** True for both file-only (read-write) and read-only codebase workspaces without shell or GUI access. */
+export function hasCompactWorkspace(tools: readonly ToolSpec[]): boolean {
+  const { hasReadFile, hasSearch, hasEdit, hasShellOrGui } = classifyWorkspaceCapabilities(tools);
+  return (hasEdit || (hasReadFile && hasSearch)) && !hasShellOrGui;
 }
 
 /**
@@ -186,15 +237,24 @@ export interface DeferredToolCatalogEntry {
 
 export interface PartitionedToolsResult {
   activeTools: ToolSpec[];
+  /** Number of canonical base tools before any session-activated tail tools. */
+  baseToolCount: number;
   deferredTools: ToolSpec[];
   deferredCatalog: DeferredToolCatalogEntry[];
   deferredActive: boolean;
 }
 
+const WHITESPACE_RUN_RE = /\s+/g;
+const SENTENCE_BOUNDARY_RE = /(?<=[.!?。！？])\s+/;
+const BRACKETED_GROUP_RE = /^\[([^\]]+)\]/;
+const CAMEL_SPLIT_RE = /([a-z])([A-Z])/g;
+const NON_WORD_RE = /[^\p{L}\p{N}]+/u;
+const SINGULAR_RE = /^([a-z]{3,})s$/;
+
 function summarizeDescription(raw: string): string {
-  const cleaned = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  const cleaned = String(raw ?? '').replace(WHITESPACE_RUN_RE, ' ').trim();
   if (!cleaned) return '';
-  const firstSentence = cleaned.split(/(?<=[.!?。！？])\s+/)[0] ?? cleaned;
+  const firstSentence = cleaned.split(SENTENCE_BOUNDARY_RE)[0] ?? cleaned;
   return firstSentence.length > 96 ? `${firstSentence.slice(0, 95)}…` : firstSentence;
 }
 
@@ -242,8 +302,10 @@ export function partitionDeferredTools(
     const filtered = hideHeavyTools
       ? allTools.filter((t) => !HEAVY_ORCHESTRATION_TOOLS.has(t.name) || activatedNames.has(t.name))
       : allTools;
+    const activeTools = [...filtered].sort(compareToolNames);
     return {
-      activeTools: [...filtered].sort(compareToolNames),
+      activeTools,
+      baseToolCount: activeTools.length,
       deferredTools: [],
       deferredCatalog: [],
       deferredActive: false,
@@ -253,14 +315,41 @@ export function partitionDeferredTools(
   const aboveThreshold = allTools.length > threshold;
   // Keep Task and DispatchWorkerTask active, deferring spawn_subagent.
   const deferredLauncher = 'spawn_subagent';
+  // Single pass over allTools to resolve workspace & discovery capabilities.
+  let hasBoxExec = false;
+  let hasToolSearch = false;
+  let hasWorkspaceEdit = false;
+  let hasWorkspaceReadFile = false;
+  let hasWorkspaceSearch = false;
+  let hasShellOrGui = false;
+  for (const t of allTools) {
+    if (t.source === 'computer') {
+      hasShellOrGui = true;
+      continue;
+    }
+    if (!builtin(t)) continue;
+    if (t.name === 'box_exec') {
+      hasBoxExec = true;
+      hasShellOrGui = true;
+    } else if (t.name === 'await_shell' || t.name === 'box_gui_action') {
+      hasShellOrGui = true;
+    } else if (t.name === 'ToolSearch') {
+      hasToolSearch = true;
+    } else if (WORKSPACE_EDIT_TOOL_SET.has(t.name)) {
+      hasWorkspaceEdit = true;
+    } else if (WORKSPACE_READ_FILE_SET.has(t.name)) {
+      hasWorkspaceReadFile = true;
+    } else if (WORKSPACE_SEARCH_TOOL_SET.has(t.name)) {
+      hasWorkspaceSearch = true;
+    }
+  }
   // Host shells can auto-promote a long-running command. Offer its read-only
   // result consumer alongside the producer, just as we do for spilled output.
-  const offerJobReader = opts.managedShell && allTools.some(t => t.name === 'box_exec' && builtin(t));
+  const offerJobReader = Boolean(opts.managedShell && hasBoxExec);
   // Base this on stable Host capabilities, never the wording of the latest
   // prompt. Keep direct calls and explicit discovery available.
-  const hasToolSearch = allTools.some(t => t.name === 'ToolSearch' && builtin(t));
   const restrictedWorkspace = aboveThreshold && hasToolSearch && opts.managedShell &&
-    opts.isGroup === false && hasFileOnlyWorkspace(allTools);
+    opts.isGroup === false && (hasWorkspaceEdit || (hasWorkspaceReadFile && hasWorkspaceSearch)) && !hasShellOrGui;
   const activeTools: ToolSpec[] = [];
   const additions = new Map<string, ToolSpec>();
   const deferredTools: ToolSpec[] = [];
@@ -291,14 +380,16 @@ export function partitionDeferredTools(
       deferredTools.push(tool);
     }
   }
+  const baseToolCount = activeTools.length;
   sessionToolOrder(activeTools, activatedNames, additions);
-  deferredTools.sort((a, b) => a.name.localeCompare(b.name));
+  deferredTools.sort(compareToolNames);
   const deferredCatalog = deferredTools.map((t) => ({
     name: t.name,
     summary: summarizeDescription(t.description),
   }));
   return {
     activeTools,
+    baseToolCount,
     deferredTools,
     deferredCatalog,
     deferredActive: deferredTools.length > 0,
@@ -306,7 +397,7 @@ export function partitionDeferredTools(
 }
 
 function extractBracketedGroup(text: string | undefined): string | null {
-  const match = /^\[([^\]]+)\]/.exec(String(text ?? '').trim());
+  const match = BRACKETED_GROUP_RE.exec(String(text ?? '').trim());
   const label = match?.[1]?.trim();
   return label ? label : null;
 }
@@ -321,17 +412,18 @@ const BUILTIN_GROUP_PATTERNS: ReadonlyArray<{ group: string; pattern: RegExp }> 
   { group: 'Media & Documents', pattern: /^(?:GenerateImage|GenerateVideo|SendVoiceNote|TranscribeAudio|ListAttachments|doc_extract_text)$/ },
   { group: 'Web', pattern: /^(?:WebSearch|WebFetch)$/ },
   { group: 'Group chat', pattern: GROUP_TOOLS },
-  { group: 'Notes', pattern: /^(?:ListNotes|ReadNote|SearchNotes|DeleteNote)$/ },
+  { group: 'Notes', pattern: /^(?:ListNotes|ReadNote|WriteNote|SearchNotes|DeleteNote)$/ },
   { group: 'Memory', pattern: MEMORY_TOOLS },
   { group: 'Tasks', pattern: /^(?:List|Create|Update)TrackedTasks$/ },
-  { group: 'Files & Shell', pattern: /^(?:box_(?:send_file|apply_patch|mkdir)|await_shell|ListTurnFileChanges|RollbackTurnFiles)$/ },
+  { group: 'Files & Workspace', pattern: /^(?:box_(?:send_file|apply_patch|mkdir)|ListTurnFileChanges|RollbackTurnFiles)$/ },
+  { group: 'Shell', pattern: /^(?:await_shell|box_exec)$/ },
   {
     group: 'Routines & Scheduling',
-    pattern: /^(?:(?:List|Create|Update|Delete|Inspect)Routines?$|(?:Create|Update|Delete)Routine$|SetRoutineEnabled$|InspectRoutineSchedule$|proactive_schedule_hint$)/,
+    pattern: /^(?:(?:List|Create|Update|Delete|Inspect)Routines?$|SetRoutineEnabled$|InspectRoutineSchedule$|proactive_schedule_hint$)/,
   },
   {
     group: 'Agents, Skills & Plugins',
-    pattern: /^(?:(?:Create|Update|Delete)Agent$|Update(?:Profile|Avatar)$|(?:Update|Delete|Propose)Skill(?:Update)?$|ListPlugins$|ManagePlugin$|request_connector_auth$|HostSystemInfo$)/,
+    pattern: /^(?:(?:List|Create|Update|Delete)Agents?$|message_agent$|Update(?:Profile|Avatar)$|(?:Update|Delete|Propose)Skill(?:Update)?$|ListPlugins$|ManagePlugin$|request_connector_auth$|HostSystemInfo$)/,
   },
   {
     group: 'Orchestration & Jobs',
@@ -351,7 +443,8 @@ const BUILTIN_KEYWORD_GROUP_BOOSTS: ReadonlyArray<{ groups: readonly string[]; p
   { groups: ['External ACP Agents'], pattern: /^(?:acp|claude|codex|gemini|opencode|agy|external)$/ },
   { groups: ['Canvas'], pattern: /^(?:canvas|dashboard)$/ },
   { groups: ['Forms & Rendering'], pattern: /^(?:widget|form|forms|rendering)$/ },
-  { groups: ['Files & Shell'], pattern: /^(?:shell|rollback|patch)$/ },
+  { groups: ['Shell'], pattern: /^(?:shell)$/ },
+  { groups: ['Files & Workspace'], pattern: /^(?:rollback|patch)$/ },
   { groups: ['Routines & Scheduling'], pattern: /^(?:routine|routines|cron|schedule|reminder)$/ },
   { groups: ['Agents, Skills & Plugins'], pattern: /^(?:plugin|plugins|skill|skills|agent|agents|profile|avatar)$/ },
   { groups: ['Orchestration & Jobs'], pattern: /^(?:plan|goal|workflow|ralph|job|jobs|worker|background)$/ },
@@ -397,9 +490,9 @@ export function formatDeferredToolCatalog(catalog: readonly DeferredToolCatalogE
 
   const lines = [
     `## Additional tools (${catalog.length} on demand)`,
-    'Load extras via `ToolSearch({names})` or `ToolSearch({query})` before calling.',
+    'Only load extras via `ToolSearch({names})` or `ToolSearch({query})` before calling when active tools cannot complete the task.',
   ];
-  const sortedGroups = [...grouped.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const sortedGroups = [...grouped.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   for (const [group, entries] of sortedGroups) {
     const sample = entries.slice(0, 6).map(e => `\`${e.name}\``).join(' ');
     lines.push(entries.length <= 6
@@ -428,18 +521,71 @@ export function formatDeferredToolCatalog(catalog: readonly DeferredToolCatalogE
   return lines.join('\n');
 }
 
+const NON_SHELL_QUERY_RE = /^(?:workflows?|ralph|loops?|workers?|subagents?|agents?|routines?|plans?|goals?|teams?|tracked|tasks?|notes?|plugins?|memory|canvas|browsers?|oasis|desktop|cua|triggers?|attachments?|images?|videos?|audio|voice|calls?|widgets?|forms?|cards?|pdfs?|vault|groups?|git|skills?|mcp|jobs?|acp|patch|files?|folders?|dirs?)$/i;
+const SHELL_QUERY_RE = /^(?:shell|bash|zsh|sh|terminal|cmd|commands?|exec|execute|process|cli|powershell|box_exec|await_shell|box_shell|run_shell|run_command|box_run_command)$/i;
+
+/**
+ * Identify searches whose primary intent is local shell/command execution so
+ * environments without shell tools never fall back to worker or job schemas.
+ */
+export function isShellCommandSearchQuery(
+  rawQuery: string,
+  allToolNames?: ReadonlySet<string>,
+): boolean {
+  const query = String(rawQuery ?? '').trim().toLowerCase();
+  if (!query) return false;
+  if (/^(?:run|shell|bash|terminal|exec)$/.test(query)) return true;
+  const tokens = query.split(/[\s,._:/-]+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const identifiers = query.split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
+  for (const ident of identifiers) {
+    if (allToolNames?.has(ident) && ident !== 'box_exec' && ident !== 'await_shell') {
+      return false;
+    }
+  }
+  let sawShellToken = false;
+  for (const tok of tokens) {
+    if (NON_SHELL_QUERY_RE.test(tok)) return false;
+    if (SHELL_QUERY_RE.test(tok)) sawShellToken = true;
+  }
+  if (sawShellToken) return true;
+  return tokens[0] === 'run' && tokens.some((tok) => /^(?:node|tests?|script|scripts|code|suite)$/.test(tok));
+}
+
+const RESTRICTED_ADMIN_AGENT_TOOLS: ReadonlySet<string> = new Set([
+  'CreateAgent',
+  'UpdateAgent',
+  'DeleteAgent',
+]);
+
+function allowsHeavyOrAdminCandidate(toolName: string, tokens: readonly string[], identifiers: ReadonlySet<string>): boolean {
+  if (identifiers.has(toolName.toLowerCase())) return true;
+  if (HEAVY_ORCHESTRATION_TOOLS.has(toolName)) {
+    return tokens.some((t) => /^(?:plans?|goals?|ralph|loops?|teams?|workflows?|jobs?|background|orchestrat\w*)$/.test(t));
+  }
+  if (RESTRICTED_ADMIN_AGENT_TOOLS.has(toolName)) {
+    return tokens.some((t) => /^(?:create|update|delete|new|remove)$/.test(t));
+  }
+  return true;
+}
+
 export function searchDeferredTools(
   allTools: readonly ToolSpec[],
   params: { query?: string; names?: string[]; limit?: number; activeNames?: ReadonlySet<string> },
 ): ToolSpec[] {
   const defaultLimit = Array.isArray(params.names) && params.names.length > 5 ? Math.min(12, params.names.length) : 5;
   const limit = Math.max(1, Math.min(12, Math.floor(params.limit ?? defaultLimit)));
-  const byName = new Map(allTools.map((t) => [t.name, t]));
+  const byName = new Map<string, ToolSpec>();
+  const lowerMap = new Map<string, ToolSpec>();
+  for (const t of allTools) {
+    byName.set(t.name, t);
+    lowerMap.set(t.name.toLowerCase(), t);
+  }
   const picked: ToolSpec[] = [];
   const seen = new Set<string>();
 
-  const lowerMap = new Map(allTools.map((t) => [t.name.toLowerCase(), t]));
   const pickNames = (names: string[]) => {
+    if (picked.length >= limit) return;
     for (const rawName of names) {
       const name = String(rawName ?? '').trim();
       if (!name) continue;
@@ -452,21 +598,28 @@ export function searchDeferredTools(
       }
       if (!found) {
         const suffix = `] ${name}`;
-        const matchesByDesc = allTools.filter((t) => {
+        let uniqueMatch: ToolSpec | undefined;
+        let ambiguous = false;
+        for (const t of allTools) {
           const desc = String(t.description ?? '');
           const idx = desc.indexOf(suffix);
-          if (idx < 0) return false;
-          const after = desc.slice(idx + suffix.length);
-          return after === '' || after.startsWith(':');
-        });
-        if (matchesByDesc.length === 1) {
-          found = matchesByDesc[0];
+          if (idx < 0) continue;
+          const end = idx + suffix.length;
+          if (end !== desc.length && desc.charCodeAt(end) !== 58 /* ':' */) continue;
+          if (uniqueMatch) {
+            ambiguous = true;
+            break;
+          }
+          uniqueMatch = t;
+        }
+        if (!ambiguous && uniqueMatch) {
+          found = uniqueMatch;
         }
       }
       if (found && !seen.has(found.name)) {
         seen.add(found.name);
         picked.push(found);
-        if (picked.length === limit) break;
+        if (picked.length >= limit) break;
       }
     }
   };
@@ -490,7 +643,7 @@ export function searchDeferredTools(
   const query = rawQuery.toLowerCase();
   const tokens = [...new Set(query.split(/[\s,._:/-]+/).filter(Boolean))];
   const identifiers = new Set(query.split(/[^\p{L}\p{N}_-]+/u).filter(Boolean));
-  const singular = (term: string) => term.replace(/^([a-z]{3,})s$/, '$1');
+  const singular = (term: string) => term.replace(SINGULAR_RE, '$1');
   const keywords = [...new Set(tokens.map(singular))];
   // A workspace operation already in the request beats incidental mentions
   // in other tools' prose (e.g. a job reader that can grep its output).
@@ -513,16 +666,20 @@ export function searchDeferredTools(
       }
     }
   }
-  const commandQuery = /^(?:run|shell|bash|terminal|exec)$/.test(query);
+  const allToolNamesLower = new Set(allTools.map((t) => t.name.toLowerCase()));
+  const commandQuery = isShellCommandSearchQuery(query, allToolNamesLower);
   const singleWord = /^[a-z0-9]+$/.test(query);
   const scored: Array<{ tool: ToolSpec; score: number }> = [];
   for (const tool of allTools) {
     if (seen.has(tool.name)) continue;
     if (tool.name === 'ToolSearch') continue;
-    // Command lookups shouldn't promote job administration, workflows or
-    // unrelated file tools just because they mention "shell" or "run".
+    // Command lookups shouldn't promote job administration, workflows, workers
+    // or unrelated file tools just because they mention "shell" or "run".
     if (commandQuery && (!tool.source || tool.source === 'builtin')) {
       if (tool.name === 'box_exec' || tool.name === 'await_shell') scored.push({ tool, score: 100 });
+      continue;
+    }
+    if (!allowsHeavyOrAdminCandidate(tool.name, tokens, identifiers)) {
       continue;
     }
     const nameLower = tool.name.toLowerCase();
@@ -547,8 +704,13 @@ export function searchDeferredTools(
         !(groupLower && query.includes(groupLower)) && builtinGroupLower !== query;
     if (needsWords) {
       const terms = new Set(`${tool.name} ${tool.description} ${keys}`
-        .replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u).map(singular));
-      if (keywords.filter(token => terms.has(token)).length < Math.min(2, keywords.length)) continue;
+        .replace(CAMEL_SPLIT_RE, '$1 $2').toLowerCase().split(NON_WORD_RE).map(singular));
+      const minMatches = Math.min(2, keywords.length);
+      let hits = 0;
+      for (const token of keywords) {
+        if (terms.has(token) && ++hits >= minMatches) break;
+      }
+      if (hits < minMatches) continue;
     }
 
     let score = 0;
@@ -576,7 +738,7 @@ export function searchDeferredTools(
     }
     if (score > 0) scored.push({ tool, score });
   }
-  scored.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+  scored.sort((a, b) => b.score - a.score || compareToolNames(a.tool, b.tool));
   for (const item of scored) {
     if (picked.length >= limit) break;
     picked.push(item.tool);

@@ -263,26 +263,47 @@ export async function capToolResultContentAsync(raw: unknown, opts: ToolResultCa
   // The spill is already on disk and in hand; re-running the local cap would hand the store a
   // second save of the same payload.
   if (!conclusion) return opts.spillStore.formatPreview(text, rec);
-  return formatCompressedResult(raw, text, rec, conclusion, Boolean(opts.isError));
+  const isError = Boolean(opts.isError);
+  const compressed = formatCompressedResult(raw, text, rec, conclusion, isError);
+  try {
+    opts.spillStore.saveCompressedPreview(opts.agentId, rec.spillId, compressed, isError);
+  } catch {
+    // Best-effort sidecar persistence; never fail live turn output.
+  }
+  return compressed;
 }
 
 export interface HistoricalToolStubOptions extends SpillLookupOptions { isError?: boolean }
 
 /** Replays a tool result from an earlier turn. Only output the live loop already persisted in
- * the spill store is replaced by a pointer; everything else — 1–16 KB results that never spilled
- * and command results, which already answered with a sub-2 KB digest — replays the live preview
- * byte-for-byte, so a warm prefix cache is never rewritten and no payload is silently lost. */
+ * the spill store is replaced by a pointer; everything else — 1–16 KB results that never spilled,
+ * command digests (sub-2 KB), and workspace read/search digests (<= 4 KB with sha256/range) —
+ * replays the live preview byte-for-byte, so a warm prefix cache is never rewritten and no
+ * metadata or payload is silently lost. */
 export function formatHistoricalToolStub(raw: unknown, opts: HistoricalToolStubOptions = {}): string {
   const view = serializeToolResult(opts.toolName, raw);
-  // Stubbing a digest that is already small saves little context but still rewrites the prefix.
-  const rec = !isCommandToolName(opts.toolName) && view.bytes > spillThreshold(opts.toolName, view.rows)
+  const isAlreadyDigest =
+    isCommandToolName(opts.toolName) ||
+    Boolean(view.rows) ||
+    Boolean(workspaceReadSpill(opts.toolName, raw));
+  // Stubbing a digest that is already small saves little context while stripping metadata
+  // (such as sha256/range) and rewriting the warm KV prefix.
+  const rec = !isAlreadyDigest && view.bytes > spillThreshold(opts.toolName, view.rows)
     ? findReplayedSpill(spillTextFor(opts.toolName, raw, view).text, opts)
     : undefined;
-  // Nothing was persisted, so there is no spill to point at: replay the live preview instead of
-  // dropping payload the model may still need.
+  // Nothing was persisted, or the live loop already emitted a compact digest: replay the live
+  // preview byte-for-byte instead of dropping metadata or payload the model may still need.
   if (!rec) {
     const { spillStore, agentId, toolName } = opts;
     return capToolResultContent(raw, { spillStore, agentId, toolName, replay: true });
+  }
+  if (opts.spillStore && opts.agentId) {
+    try {
+      const compressed = opts.spillStore.findCompressedPreview(opts.agentId, rec.spillId, Boolean(opts.isError));
+      if (compressed) return compressed;
+    } catch {
+      // Fall back to the standard omitted stub if the sidecar cannot be read.
+    }
   }
   const facts: string[] = [];
   const exitCode = readNumberField(raw, 'exitCode');

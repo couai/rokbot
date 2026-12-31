@@ -2,6 +2,10 @@ import { newToken } from '../../util/ids.js';
 import type { BoxdEndpoint, ScreenSeatMode, VncViewerRecord } from './types.js';
 
 const VNC_TICKET_TTL_MS = 30 * 60 * 1000; // Fixed 30m absolute expiry (no infinite sliding extension)
+const VNC_TICKET_REUSE_MIN_TTL_MS = 15 * 60 * 1000;
+const MAX_VNC_TICKETS = 1024;
+export const MAX_VNC_VIEWERS = 512;
+export const VNC_VIEWER_TTL_MS = 12 * 60 * 60 * 1000; // Safety TTL for orphaned viewer entries
 
 interface VncTicketEntry {
   agentId: string;
@@ -66,16 +70,43 @@ export class VncSessions {
     vncToken = '1',
     binding?: { deviceId?: string; userId?: string; boxId?: string },
   ): string {
-    this.pruneExpiredVncTickets();
+    const now = Date.now();
+    this.pruneExpiredVncTickets(now);
+    const deviceId = binding?.deviceId || undefined;
+    const userId = binding?.userId || undefined;
+    const boxId = binding?.boxId || undefined;
+
+    for (const [existingTicket, entry] of this.vncTickets) {
+      if (
+        entry.agentId === agentId &&
+        entry.slot === slot &&
+        entry.token === vncToken &&
+        entry.deviceId === deviceId &&
+        entry.userId === userId &&
+        entry.boxId === boxId &&
+        entry.expiresAtMs - now > VNC_TICKET_REUSE_MIN_TTL_MS
+      ) {
+        this.vncTickets.delete(existingTicket);
+        this.vncTickets.set(existingTicket, entry);
+        return existingTicket;
+      }
+    }
+
+    while (this.vncTickets.size >= MAX_VNC_TICKETS) {
+      const oldestKey = this.vncTickets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.vncTickets.delete(oldestKey);
+    }
+
     const ticket = newToken();
     this.vncTickets.set(ticket, {
       agentId,
       slot,
       token: vncToken,
-      ...(binding?.deviceId ? { deviceId: binding.deviceId } : {}),
-      ...(binding?.userId ? { userId: binding.userId } : {}),
-      ...(binding?.boxId ? { boxId: binding.boxId } : {}),
-      expiresAtMs: Date.now() + VNC_TICKET_TTL_MS,
+      ...(deviceId ? { deviceId } : {}),
+      ...(userId ? { userId } : {}),
+      ...(boxId ? { boxId } : {}),
+      expiresAtMs: now + VNC_TICKET_TTL_MS,
     });
     return ticket;
   }
@@ -92,6 +123,8 @@ export class VncSessions {
       this.vncTickets.delete(ticket);
       return null;
     }
+    this.vncTickets.delete(ticket);
+    this.vncTickets.set(ticket, entry);
     return {
       agentId: entry.agentId,
       slot: entry.slot,
@@ -124,7 +157,23 @@ export class VncSessions {
     return removed;
   }
 
+  private pruneExpiredVncViewers(now = Date.now()): void {
+    for (const [id, rec] of this.vncViewers) {
+      if (now - rec.connectedAtMs >= VNC_VIEWER_TTL_MS) {
+        this.vncViewers.delete(id);
+      }
+    }
+  }
+
   registerVncViewer(rec: VncViewerRecord): void {
+    const now = Date.now();
+    this.pruneExpiredVncViewers(now);
+    this.vncViewers.delete(rec.id);
+    while (this.vncViewers.size >= MAX_VNC_VIEWERS) {
+      const oldestKey = this.vncViewers.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.vncViewers.delete(oldestKey);
+    }
     this.vncViewers.set(rec.id, rec);
   }
 
@@ -133,7 +182,22 @@ export class VncSessions {
   }
 
   listVncViewers(): VncViewerRecord[] {
+    this.pruneExpiredVncViewers();
     return [...this.vncViewers.values()];
+  }
+
+  cleanupAgent(agentId: string): void {
+    for (const [ticket, entry] of this.vncTickets) {
+      if (entry.agentId === agentId) {
+        this.vncTickets.delete(ticket);
+      }
+    }
+    for (const [id, rec] of this.vncViewers) {
+      if (rec.agentId === agentId) {
+        this.vncViewers.delete(id);
+      }
+    }
+    this.screenSeats.delete(agentId);
   }
 
   getScreenSeat(agentId: string): ScreenSeatMode {

@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.13 · iOS v0.3.0 (Build 71) · Box / Tailcat v0.3.13</span>
+            <span class="cl-date">2027-01-01</span>
+          </div>
+          <ul>
+            <li><strong>Bot Activity Panel Redesign, Natural Quoting &amp; Off-Screen Voice Playback (#747, #748)</strong>: Redesigns the bottom-left bot activity panel across Web, Android, and iOS while filtering stale tasks and outdated verification summaries; persists voice memo playback across off-screen scrolling and makes 1:1 <code>replyTo</code> quotes natural like human chat.</li>
+            <li><strong>Declarative HTTP Tools, ManageMemory Tags &amp; Schedule Updates (#740, #744, #746)</strong>: Unifies declarative HTTP tools under <code>tools[].handler.op = 'http.request'</code> (preserving <code>httpActions</code> compatibility), adds <code>parameters</code> / <code>description</code> / <code>readOnlyHint</code> and <code>schedule.update</code>, and adds <code>tags</code> support to <code>ManageMemory</code>.</li>
+            <li><strong>Performance, Stability &amp; Cross-Platform Hardening (#738, #741–#743, #745)</strong>: Fixes blocking <code>fs open</code> and macOS TCC event-loop stalls, buffered reasoning usage token speed distortion, embedded settings app catalog card truncation, and iOS composer text scrambling and caret jumps; hardens KV prefix stability, streaming latency, Box/Tailcat lifecycles, IPC/URL/auth checks, and concurrency races.</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.12 · iOS v0.3.0 (Build 70)</span>
             <span class="cl-date">2026-12-31</span>
           </div>

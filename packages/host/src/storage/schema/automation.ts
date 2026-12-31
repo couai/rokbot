@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS automations (
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_automations_enabled_next_run ON automations(enabled, next_run_at_ms);
+CREATE INDEX IF NOT EXISTS idx_automations_agent_created ON automations(agent_id, created_at_ms);
 
 CREATE TABLE IF NOT EXISTS skills (
   id TEXT PRIMARY KEY,
@@ -30,6 +32,8 @@ CREATE TABLE IF NOT EXISTS skills (
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_skills_agent_updated ON skills(agent_id, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_skills_published ON skills(published);
 
 CREATE TABLE IF NOT EXISTS connectors (
   id TEXT PRIMARY KEY,
@@ -92,6 +96,7 @@ CREATE TABLE IF NOT EXISTS token_usage_events (
 );
 CREATE INDEX IF NOT EXISTS idx_token_usage_events_created ON token_usage_events(created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_token_usage_events_user_created ON token_usage_events(user_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_provider_created ON token_usage_events(provider_id, created_at_ms);
 
 CREATE TABLE IF NOT EXISTS skill_revisions (
   id TEXT PRIMARY KEY,
@@ -146,6 +151,7 @@ CREATE TABLE IF NOT EXISTS auto_approve_audit (
   decided_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_auto_approve_audit_time ON auto_approve_audit(decided_at_ms);
+CREATE INDEX IF NOT EXISTS idx_auto_approve_audit_agent_time ON auto_approve_audit(agent_id, decided_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS proactive_configs (
   agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
@@ -183,6 +189,7 @@ CREATE TABLE IF NOT EXISTS skill_reviews (
 );
 
 CREATE INDEX IF NOT EXISTS idx_skill_reviews_agent ON skill_reviews(agent_id, status, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_skill_reviews_skill_status ON skill_reviews(skill_id, status);
 
 CREATE TABLE IF NOT EXISTS automation_runs (
   id TEXT PRIMARY KEY,

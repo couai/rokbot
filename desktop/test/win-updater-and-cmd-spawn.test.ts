@@ -191,7 +191,7 @@ describe('Windows in-app ZIP updater fallback & VBS hardening', () => {
     expect(exitCompleted).toBe(true);
   });
 
-  it('hardens buildWindowsSilentZipUpdateVbs against Nothing namespace, non-.zip paths, and tailcat file locks', () => {
+  it('hardens buildWindowsSilentZipUpdateVbs with synchronous PowerShell extraction, Authenticode check, robocopy exit check, and tailcat termination', () => {
     const vbs = buildWindowsSilentZipUpdateVbs({
       parentPid: 4242,
       stagedZipPath: 'C:\\Users\\test\\staged-0.4.0.zip',
@@ -202,13 +202,18 @@ describe('Windows in-app ZIP updater fallback & VBS hardening', () => {
     });
 
     expect(vbs).toContain('staged-0.4.0.zip');
-    expect(vbs).toContain('If Not srcNs Is Nothing Then Set srcItems = srcNs.Items');
-    expect(vbs).toContain('If Not srcItems Is Nothing And Not dstFolder Is Nothing Then');
-    expect(vbs).toContain('If srcItems.Count > 0 Then');
+    expect(vbs).not.toMatch(/^On Error Resume Next\r?$/m);
+    expect(vbs).not.toContain('Shell.Application');
+    expect(vbs).not.toContain('CopyHere');
+    expect(vbs).toContain('[System.IO.Compression.ZipFile]::ExtractToDirectory');
+    expect(vbs).toContain('Expand-Archive -LiteralPath $env:ROKBOT_ZIP -DestinationPath $env:ROKBOT_EXTRACT -Force');
+    expect(vbs).toContain('Get-AuthenticodeSignature');
+    expect(vbs).toContain('if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }');
+    expect(vbs).toContain('If psExit = 0 Then');
     expect(vbs).toContain('TerminateInstallTailcat');
     expect(vbs).toContain('\\rokbot-tailcat.exe');
     expect(vbs).toContain('LCase(fso.GetExtensionName(stagedPath)) <> "zip"');
-    for (const banned of ['cmd.exe', 'tasklist', 'find /I', 'ping ', 'powershell']) {
+    for (const banned of ['cmd.exe', 'tasklist', 'find /I', 'ping ']) {
       expect(vbs.toLowerCase()).not.toContain(banned.toLowerCase());
     }
   });

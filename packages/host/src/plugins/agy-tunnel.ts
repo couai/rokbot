@@ -43,6 +43,8 @@ interface PendingHttpEntry {
   status: number;
   headers: Record<string, string | string[]>;
   chunks: Buffer[];
+  bufferedBytes: number;
+  maxBufferedBytes: number;
   streaming: boolean;
   res?: ServerResponse;
   onChunk?: (chunk: Buffer) => void;
@@ -57,10 +59,13 @@ interface PendingWsEntry {
   clientWs: WebSocket;
   opened: boolean;
   pendingOut: Array<{ data: Buffer; isBinary: boolean }>;
+  pendingOutBytes: number;
   heartbeatTimer?: ReturnType<typeof setInterval>;
 }
 
 const LONG_LIVED_STREAM_TIMEOUT_MS = 12 * 60 * 60 * 1000;
+export const DEFAULT_TUNNEL_MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+const MAX_WS_PENDING_OUT_BYTES = 16 * 1024 * 1024;
 
 function headerValueToString(val: string | string[] | undefined): string {
   if (Array.isArray(val)) return val.join(', ').toLowerCase();
@@ -112,6 +117,7 @@ export interface AgyTunnelHttpOptions {
   headers: Record<string, string | string[] | undefined>;
   body?: Buffer;
   timeoutMs?: number;
+  maxBufferedBytes?: number;
   signal?: AbortSignal;
   streamTo?: ServerResponse;
   onResponse?: (status: number, headers: Record<string, string | string[]>) => void;
@@ -387,6 +393,17 @@ export class AgyTunnelHub {
       entry.status = typeof msg.status === 'number' ? msg.status : 200;
       entry.headers = (msg.headers && typeof msg.headers === 'object' ? msg.headers : {}) as Record<string, string | string[]>;
       entry.onResponseStart?.(entry.status, entry.headers);
+      if (!entry.streaming && !entry.onChunk) {
+        const rawCl = entry.headers['content-length'] ?? entry.headers['Content-Length'];
+        const declaredLen = Number(Array.isArray(rawCl) ? rawCl[0] : rawCl ?? '0');
+        if (Number.isFinite(declaredLen) && declaredLen > entry.maxBufferedBytes) {
+          clearTimeout(entry.timer);
+          session.pendingHttp.delete(reqId);
+          entry.chunks.length = 0;
+          sendJsonFrame(session.ws, { type: 'http_abort', reqId });
+          entry.reject(new Error(`AGY tunnel buffered response exceeded ${entry.maxBufferedBytes} bytes`));
+        }
+      }
       return;
     }
 
@@ -402,6 +419,15 @@ export class AgyTunnelHub {
       } else if (entry.streaming && entry.res && !entry.res.destroyed) {
         entry.res.write(chunk);
       } else {
+        entry.bufferedBytes += chunk.length;
+        if (entry.bufferedBytes > entry.maxBufferedBytes) {
+          clearTimeout(entry.timer);
+          session.pendingHttp.delete(reqId);
+          entry.chunks.length = 0;
+          sendJsonFrame(session.ws, { type: 'http_abort', reqId });
+          entry.reject(new Error(`AGY tunnel buffered response exceeded ${entry.maxBufferedBytes} bytes`));
+          return;
+        }
         entry.chunks.push(chunk);
       }
       return;
@@ -441,6 +467,7 @@ export class AgyTunnelHub {
         });
       }
       entry.pendingOut = [];
+      entry.pendingOutBytes = 0;
       return;
     }
 
@@ -536,6 +563,9 @@ export class AgyTunnelHub {
     if (session.ws.readyState !== session.ws.OPEN) {
       throw new Error('AGY desktop tunnel is offline');
     }
+    if (opts.streamTo && (opts.streamTo.destroyed || opts.streamTo.writableEnded)) {
+      return { status: 499, headers: {}, body: Buffer.alloc(0) };
+    }
     const reqId = `hr-${crypto.randomUUID().slice(0, 12)}`;
     let activeTimeoutMs = isLongLivedStreamRequest(opts.path, opts.headers)
       ? LONG_LIVED_STREAM_TIMEOUT_MS
@@ -545,9 +575,30 @@ export class AgyTunnelHub {
     let capturedHeaders: Record<string, string | string[]> = {};
     let buffered: Buffer[] = [];
     let streamed = false;
+    let streamClosed = false;
 
-    await new Promise<void>((resolve, reject) => {
+    await new Promise<void>((rawResolve, rawReject) => {
       let entry!: PendingHttpEntry;
+      let onAbort: (() => void) | undefined;
+      let onStreamClose: (() => void) | undefined;
+      const cleanupListeners = () => {
+        if (opts.signal && onAbort) {
+          opts.signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+        if (opts.streamTo && onStreamClose) {
+          opts.streamTo.removeListener('close', onStreamClose);
+          onStreamClose = undefined;
+        }
+      };
+      const resolve = () => {
+        cleanupListeners();
+        rawResolve();
+      };
+      const reject = (err: Error) => {
+        cleanupListeners();
+        rawReject(err);
+      };
       const armTimer = () => {
         if (entry?.timer) clearTimeout(entry.timer);
         const t = setTimeout(() => {
@@ -565,6 +616,8 @@ export class AgyTunnelHub {
         status: 200,
         headers: {},
         chunks: buffered,
+        bufferedBytes: 0,
+        maxBufferedBytes: opts.maxBufferedBytes ?? DEFAULT_TUNNEL_MAX_BUFFERED_BYTES,
         streaming: false,
         res: opts.streamTo,
         onChunk: opts.onChunk,
@@ -572,6 +625,7 @@ export class AgyTunnelHub {
           armTimer();
         },
         onResponseStart: (status, headers) => {
+          if (streamClosed || opts.streamTo?.destroyed) return;
           capturedStatus = status;
           capturedHeaders = headers;
           opts.onResponse?.(status, headers);
@@ -623,7 +677,7 @@ export class AgyTunnelHub {
       }
 
       if (opts.signal) {
-        const onAbort = () => {
+        onAbort = () => {
           if (session.pendingHttp.has(reqId)) {
             clearTimeout(entry.timer);
             session.pendingHttp.delete(reqId);
@@ -635,16 +689,22 @@ export class AgyTunnelHub {
       }
 
       if (opts.streamTo) {
-        opts.streamTo.once('close', () => {
+        onStreamClose = () => {
+          streamClosed = true;
           if (session.pendingHttp.has(reqId)) {
             clearTimeout(entry.timer);
             session.pendingHttp.delete(reqId);
             sendJsonFrame(session.ws, { type: 'http_abort', reqId });
             resolve();
           }
-        });
+        };
+        opts.streamTo.once('close', onStreamClose);
       }
     });
+
+    if (opts.streamTo && (streamClosed || opts.streamTo.destroyed || opts.streamTo.writableEnded)) {
+      return { status: capturedStatus, headers: capturedHeaders, body: Buffer.alloc(0) };
+    }
 
     if (streamed && opts.streamTo) {
       if (!opts.streamTo.writableEnded) opts.streamTo.end();
@@ -654,6 +714,9 @@ export class AgyTunnelHub {
     const body = Buffer.concat(buffered);
     if (opts.streamTo) {
       const rewritten = opts.rewriteResponse ? opts.rewriteResponse(capturedStatus, capturedHeaders, body) : { headers: capturedHeaders, body };
+      if (streamClosed || opts.streamTo.destroyed || opts.streamTo.writableEnded) {
+        return { status: capturedStatus, headers: capturedHeaders, body: Buffer.alloc(0) };
+      }
       if (!opts.streamTo.headersSent) {
         opts.streamTo.writeHead(capturedStatus, rewritten.headers);
       }
@@ -682,7 +745,7 @@ export class AgyTunnelHub {
         }
       }, 20_000);
       heartbeatTimer.unref?.();
-      const entry: PendingWsEntry = { clientWs, opened: false, pendingOut: [], heartbeatTimer };
+      const entry: PendingWsEntry = { clientWs, opened: false, pendingOut: [], pendingOutBytes: 0, heartbeatTimer };
       session.pendingWs.set(wsId, entry);
 
       const clearEntryHeartbeat = () => {
@@ -694,7 +757,10 @@ export class AgyTunnelHub {
 
       const cleanHeaders: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(req.headers)) {
-        if (v !== undefined) cleanHeaders[k.toLowerCase()] = v;
+        if (v === undefined) continue;
+        const lower = k.toLowerCase();
+        if (lower === 'cookie' || lower === 'authorization') continue;
+        cleanHeaders[lower] = v;
       }
       sendJsonFrame(session.ws, {
         type: 'ws_open',
@@ -710,6 +776,21 @@ export class AgyTunnelHub {
             ? Buffer.concat(data)
             : Buffer.from(data);
         if (!entry.opened) {
+          entry.pendingOutBytes += buf.length;
+          if (entry.pendingOutBytes > MAX_WS_PENDING_OUT_BYTES) {
+            entry.pendingOut = [];
+            entry.pendingOutBytes = 0;
+            clearEntryHeartbeat();
+            if (session.pendingWs.delete(wsId)) {
+              sendJsonFrame(session.ws, { type: 'ws_close', wsId, code: 1009, reason: 'pending queue too large' });
+            }
+            try {
+              clientWs.close(1009, 'Pending message queue too large');
+            } catch {
+              // ignore
+            }
+            return;
+          }
           entry.pendingOut.push({ data: buf, isBinary });
           return;
         }
@@ -813,28 +894,112 @@ interface ActiveForwardEntry {
   lastUsedMs: number;
 }
 
+export const DEFAULT_TAILCAT_FORWARDER_IDLE_TTL_MS = 10 * 60 * 1000;
+export const DEFAULT_TAILCAT_FORWARDER_MAX_ENTRIES = 16;
+
 export class AgyTailcatForwarder {
   private readonly stateDir: string;
   private readonly explicitBinaryPath?: string;
   private readonly getRelayConfig?: () => AgyTailcatRelayConfig;
+  private readonly idleTtlMs: number;
+  private readonly maxEntries: number;
   private readonly entries = new Map<string, ActiveForwardEntry>();
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(opts: { stateDir?: string; binaryPath?: string; getRelayConfig?: () => AgyTailcatRelayConfig } = {}) {
+  constructor(
+    opts: {
+      stateDir?: string;
+      binaryPath?: string;
+      getRelayConfig?: () => AgyTailcatRelayConfig;
+      idleTtlMs?: number;
+      maxEntries?: number;
+    } = {},
+  ) {
     this.stateDir = opts.stateDir ?? path.join(os.tmpdir(), 'rokbot-agy-tailcat-fwd');
     this.explicitBinaryPath = opts.binaryPath;
     this.getRelayConfig = opts.getRelayConfig;
+    this.idleTtlMs =
+      typeof opts.idleTtlMs === 'number' && Number.isFinite(opts.idleTtlMs) && opts.idleTtlMs > 0
+        ? opts.idleTtlMs
+        : DEFAULT_TAILCAT_FORWARDER_IDLE_TTL_MS;
+    this.maxEntries =
+      typeof opts.maxEntries === 'number' && Number.isInteger(opts.maxEntries) && opts.maxEntries > 0
+        ? opts.maxEntries
+        : DEFAULT_TAILCAT_FORWARDER_MAX_ENTRIES;
+  }
+
+  get size(): number {
+    return this.entries.size;
   }
 
   isAvailable(): boolean {
     return Boolean(locateTailcatBinary(this.explicitBinaryPath));
   }
 
+  private closeEntry(key: string, entry: ActiveForwardEntry): void {
+    if (this.entries.get(key) === entry) {
+      this.entries.delete(key);
+    }
+    try {
+      entry.proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+
+  private ensureSweepTimer(): void {
+    if (this.sweepTimer || this.entries.size === 0) return;
+    const intervalMs = Math.max(25, Math.min(60_000, Math.floor(this.idleTtlMs / 2)));
+    const timer = setInterval(() => {
+      this.sweepIdle();
+    }, intervalMs);
+    timer.unref?.();
+    this.sweepTimer = timer;
+  }
+
+  private stopSweepTimerIfEmpty(): void {
+    if (this.entries.size === 0 && this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+  }
+
+  /** Close and evict expired idle or exited forwarder processes. */
+  sweepIdle(now = Date.now()): number {
+    let evicted = 0;
+    for (const [key, entry] of [...this.entries.entries()]) {
+      const dead = entry.proc.exitCode !== null || entry.proc.killed;
+      const idle = now - entry.lastUsedMs >= this.idleTtlMs;
+      if (dead || idle) {
+        this.closeEntry(key, entry);
+        evicted += 1;
+      }
+    }
+    this.stopSweepTimerIfEmpty();
+    return evicted;
+  }
+
+  private evictLruForCapacity(reserveSlots = 1): void {
+    const limit = Math.max(0, this.maxEntries - reserveSlots);
+    while (this.entries.size > limit) {
+      const oldest = this.entries.entries().next().value as [string, ActiveForwardEntry] | undefined;
+      if (!oldest) break;
+      this.closeEntry(oldest[0], oldest[1]);
+    }
+    this.stopSweepTimerIfEmpty();
+  }
+
   async resolve(link: string, waitForReadyMs = 4_500): Promise<string | null> {
     if (!isTailcatLink(link)) return null;
     const normalized = link.trim();
+    const now = Date.now();
+    this.sweepIdle(now);
+
     const existing = this.entries.get(normalized);
     if (existing && existing.proc.exitCode === null && !existing.proc.killed) {
-      existing.lastUsedMs = Date.now();
+      existing.lastUsedMs = now;
+      this.entries.delete(normalized);
+      this.entries.set(normalized, existing);
       if (existing.ready && existing.localUrl) return existing.localUrl;
       return await existing.readyPromise;
     }
@@ -852,6 +1017,8 @@ export class AgyTailcatForwarder {
       identity = undefined;
     }
 
+    this.evictLruForCapacity(1);
+
     const proc = spawn(binary, [], {
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
@@ -859,12 +1026,17 @@ export class AgyTailcatForwarder {
     const rl = readline.createInterface({ input: proc.stdout });
 
     let entry!: ActiveForwardEntry;
+    let settled = false;
     let settle!: (url: string | null) => void;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
     const readyPromise = new Promise<string | null>((resolve) => {
-      const timer = setTimeout(() => resolve(entry?.localUrl ?? null), waitForReadyMs);
-      timer.unref?.();
       settle = (url) => {
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
         resolve(url);
       };
     });
@@ -879,6 +1051,24 @@ export class AgyTailcatForwarder {
       lastUsedMs: Date.now(),
     };
     this.entries.set(normalized, entry);
+    this.ensureSweepTimer();
+
+    const failAndCleanup = () => {
+      rl.close();
+      this.closeEntry(normalized, entry);
+      this.stopSweepTimerIfEmpty();
+      settle(null);
+    };
+
+    timeoutTimer = setTimeout(() => {
+      timeoutTimer = null;
+      if (entry.ready && entry.localUrl) {
+        settle(entry.localUrl);
+        return;
+      }
+      failAndCleanup();
+    }, waitForReadyMs);
+    timeoutTimer.unref?.();
 
     const relayCfg = this.getRelayConfig?.() ?? {};
     const relay = typeof relayCfg.relay === 'string' ? relayCfg.relay.trim() : '';
@@ -890,7 +1080,7 @@ export class AgyTailcatForwarder {
       ...(relay ? { relay } : {}),
       ...(derpMapURL ? { derpMapURL } : {}),
     };
-    proc.stdin.on('error', () => settle(null));
+    proc.stdin.on('error', () => failAndCleanup());
     proc.stdin.write(`${JSON.stringify(cfg)}\n`);
 
     rl.on('line', (line) => {
@@ -903,7 +1093,7 @@ export class AgyTailcatForwarder {
           status?: { localURL?: string; listening?: boolean; path?: string };
         };
         if (msg.error) {
-          settle(null);
+          failAndCleanup();
           return;
         }
         if (typeof msg.status?.path === 'string' && msg.status.path.trim()) {
@@ -916,7 +1106,12 @@ export class AgyTailcatForwarder {
           const url = msg.status?.localURL?.replace(/\/+$/, '') || null;
           entry.localUrl = url;
           entry.ready = Boolean(url);
-          settle(url);
+          entry.lastUsedMs = Date.now();
+          if (url) {
+            settle(url);
+          } else {
+            failAndCleanup();
+          }
         }
       } catch {
         // ignore non-JSON debug line
@@ -927,27 +1122,24 @@ export class AgyTailcatForwarder {
       rl.close();
       if (this.entries.get(normalized) === entry) {
         this.entries.delete(normalized);
+        this.stopSweepTimerIfEmpty();
       }
       settle(null);
     });
     proc.once('error', () => {
-      rl.close();
-      if (this.entries.get(normalized) === entry) {
-        this.entries.delete(normalized);
-      }
-      settle(null);
+      failAndCleanup();
     });
 
     return await readyPromise;
   }
 
   closeAll(): void {
-    for (const entry of this.entries.values()) {
-      try {
-        entry.proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+    for (const [key, entry] of [...this.entries.entries()]) {
+      this.closeEntry(key, entry);
     }
     this.entries.clear();
   }

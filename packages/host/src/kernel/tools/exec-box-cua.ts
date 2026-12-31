@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HOST_LOCAL_COMPUTER_ID } from '../../box/host-cua-driver.js';
 import type { HostScreenshotOutput } from '../../box/host-os-drivers.js';
+import { assertNotProtectedHostPath, isSubPathOrSame } from '../../box/local/paths.js';
 import { HostLocalBoxClient } from '../../box/host-local-box.js';
+import { MAX_CHUNK_BYTES, withPathMutationLock, withPathMutationLocks } from '../../box/local/files.js';
 import { detectHostSecretScanCommand } from '../../box/os-sandbox.js';
 import { getDecryptedEnvForAgent } from '../../storage/vault.js';
 import { mimeForFilename, readImageDimensions } from '../../server/attachments.js';
@@ -16,6 +18,31 @@ import { executeBatchFiles } from './batch-files.js';
 import { saveScreenAttachment } from './box-gui.js';
 import { BOX_UNCONFIGURED_MSG, BOX_DISABLED_MSG } from './policy.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
+
+const MAX_SEND_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_SEND_FILE_PAGES = 100;
+const MAX_BOX_READ_CHUNK_BYTES = MAX_CHUNK_BYTES;
+const FORBIDDEN_HIDDEN_SEG_RE = /^(?:\.env(?:\..*)?|\.ssh|\.aws|\.npmrc|\.vault-key|\.netrc|vault\.key|host\.db.*|host\.sqlite.*)$/i;
+const FORBIDDEN_GREP_GLOB_RE = /(?:^|[\/,{*?!])(?:\.env|\.ssh|\.aws|\.npmrc|\.vault-key|\.netrc)(?:$|[\/,}*?.!])/i;
+const BOX_GREP_EXCLUDE_FILES = ['.env*', '.npmrc', '.netrc', '.vault-key'];
+const BOX_GREP_EXCLUDE_DIRS = ['.ssh', '.aws'];
+
+export function hasForbiddenHiddenSegment(targetPath: string): boolean {
+  const normalized = targetPath.replace(/\\/g, '/');
+  return (
+    normalized.split('/').some((seg) => FORBIDDEN_HIDDEN_SEG_RE.test(seg)) ||
+    detectHostSecretScanCommand(`cat ${normalized}`).blocked
+  );
+}
+
+function isForbiddenGrepGlob(glob: string): boolean {
+  const normalized = glob.replace(/\\/g, '/');
+  return (
+    normalized.split('/').some((seg) => FORBIDDEN_HIDDEN_SEG_RE.test(seg)) ||
+    FORBIDDEN_GREP_GLOB_RE.test(normalized) ||
+    detectHostSecretScanCommand(`cat ${normalized}`).blocked
+  );
+}
 
 export async function execBoxCuaTool(
   runner: ToolRunnerAccess,
@@ -169,17 +196,18 @@ export async function execBoxCuaTool(
     const safeName = requestedName.replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]/g, '_') || 'attachment.bin';
     const mime = mimeForFilename(safeName);
     const inlineImagePreviewLimit = 32 * 1024 * 1024;
+    opts?.signal?.throwIfAborted();
     const attDir = path.join(runner.db.agentsDir, convId, 'attachments');
-    fs.mkdirSync(attDir, { recursive: true });
+    await fs.promises.mkdir(attDir, { recursive: true });
     const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`);
     let sizeBytes = 0;
     let fileSha256 = '';
 
     try {
       const agentStorageRoot = path.resolve(runner.db.agentsDir, convId);
-      const realAgentStorageRoot = fs.existsSync(agentStorageRoot) ? fs.realpathSync(agentStorageRoot) : agentStorageRoot;
+      const realAgentStorageRoot = await fs.promises.realpath(agentStorageRoot).catch(() => agentStorageRoot);
       const agentsRoot = path.resolve(runner.db.agentsDir);
-      const realAgentsRoot = fs.existsSync(agentsRoot) ? fs.realpathSync(agentsRoot) : agentsRoot;
+      const realAgentsRoot = await fs.promises.realpath(agentsRoot).catch(() => agentsRoot);
       const resolvedLocal = path.resolve(rawPath);
       const inCurrentAgentStorage =
         resolvedLocal.startsWith(agentStorageRoot + path.sep) ||
@@ -187,29 +215,62 @@ export async function execBoxCuaTool(
       const inAnyAgentStorage =
         resolvedLocal.startsWith(agentsRoot + path.sep) ||
         resolvedLocal.startsWith(realAgentsRoot + path.sep);
-      if (inCurrentAgentStorage && fs.existsSync(resolvedLocal)) {
-        const lst = fs.lstatSync(resolvedLocal);
-        if (lst.isSymbolicLink() || !lst.isFile()) {
+      const localLstat = inCurrentAgentStorage
+        ? await fs.promises.lstat(resolvedLocal).catch(() => null)
+        : null;
+      if (inCurrentAgentStorage && localLstat) {
+        if (localLstat.isSymbolicLink() || !localLstat.isFile()) {
           return { output: { error: 'symlinks and non-regular files are forbidden in send_file' }, isError: true };
         }
-        const realLocal = fs.realpathSync(resolvedLocal);
+        if (localLstat.size > MAX_SEND_FILE_BYTES) {
+          return {
+            output: { error: `File exceeds maximum send_file size (${localLstat.size} bytes > ${MAX_SEND_FILE_BYTES} bytes)` },
+            isError: true,
+          };
+        }
+        const realLocal = await fs.promises.realpath(resolvedLocal);
         if (!realLocal.startsWith(realAgentStorageRoot + path.sep)) {
           return { output: { error: 'resolved path escapes current agent storage' }, isError: true };
         }
-        const stat = fs.statSync(resolvedLocal);
+        opts?.signal?.throwIfAborted();
+        const stat = await fs.promises.lstat(resolvedLocal);
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          return { output: { error: 'symlinks and non-regular files are forbidden in send_file' }, isError: true };
+        }
+        if (stat.size > MAX_SEND_FILE_BYTES) {
+          return {
+            output: { error: `File exceeds maximum send_file size (${stat.size} bytes > ${MAX_SEND_FILE_BYTES} bytes)` },
+            isError: true,
+          };
+        }
         sizeBytes = stat.size;
-        fs.copyFileSync(resolvedLocal, absPath);
+        await fs.promises.copyFile(resolvedLocal, absPath);
+        opts?.signal?.throwIfAborted();
         const hash = createHash('sha256');
         const buf = Buffer.allocUnsafe(1024 * 1024);
-        const fd = fs.openSync(absPath, 'r');
+        const fh = await fs.promises.open(
+          absPath,
+          fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+        );
+        let pos = 0;
         try {
-          while (true) {
-            const n = fs.readSync(fd, buf, 0, buf.length, null);
-            if (n <= 0) break;
-            hash.update(n === buf.length ? buf : buf.subarray(0, n));
+          const opened = await fh.stat();
+          if (!opened.isFile()) {
+            return { output: { error: 'symlinks and non-regular files are forbidden in send_file' }, isError: true };
           }
+          while (true) {
+            opts?.signal?.throwIfAborted();
+            const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+            if (bytesRead <= 0) break;
+            pos += bytesRead;
+            if (pos > MAX_SEND_FILE_BYTES) {
+              throw new Error(`File exceeds maximum send_file size (> ${MAX_SEND_FILE_BYTES} bytes)`);
+            }
+            hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+          }
+          sizeBytes = pos;
         } finally {
-          fs.closeSync(fd);
+          await fh.close().catch(() => {});
         }
         fileSha256 = hash.digest('hex');
       } else if (inAnyAgentStorage) {
@@ -224,15 +285,40 @@ export async function execBoxCuaTool(
         }
         const readForSend = await runner.withBoxClientRetry(boxAgentId, userId, async (client) => {
           const hash = createHash('sha256');
-          const fd = fs.openSync(absPath, 'w');
+          const fh = await fs.promises.open(absPath, 'w');
           let offset = 0;
           let totalRead = 0;
+          let pages = 0;
           try {
             while (true) {
+              opts?.signal?.throwIfAborted();
+              if (pages >= MAX_SEND_FILE_PAGES) {
+                throw new Error(`Box file exceeds maximum send_file page limit (${MAX_SEND_FILE_PAGES} pages)`);
+              }
               const res = await client.readFileChunk(rawPath, offset, 1048576);
+              pages += 1;
+              opts?.signal?.throwIfAborted();
+              if (typeof res.size === 'number' && res.size > MAX_SEND_FILE_BYTES) {
+                throw new Error(`Box file exceeds maximum send_file size (${res.size} bytes > ${MAX_SEND_FILE_BYTES} bytes)`);
+              }
               const chunk = Buffer.from(res.data ?? '', 'base64');
+              if (totalRead + chunk.length > MAX_SEND_FILE_BYTES) {
+                throw new Error(`Box file exceeds maximum send_file size (> ${MAX_SEND_FILE_BYTES} bytes)`);
+              }
               if (chunk.length > 0) {
-                fs.writeSync(fd, chunk, 0, chunk.length, offset);
+                let written = 0;
+                while (written < chunk.length) {
+                  const { bytesWritten } = await fh.write(
+                    chunk,
+                    written,
+                    chunk.length - written,
+                    offset + written,
+                  );
+                  if (bytesWritten <= 0) {
+                    throw new Error('Failed to write attachment chunk to disk');
+                  }
+                  written += bytesWritten;
+                }
                 hash.update(chunk);
                 totalRead += chunk.length;
                 offset += chunk.length;
@@ -240,17 +326,20 @@ export async function execBoxCuaTool(
               if (res.eof || chunk.length === 0 || (res.size > 0 && offset >= res.size)) {
                 break;
               }
+              if (pages >= MAX_SEND_FILE_PAGES) {
+                throw new Error(`Box file exceeds maximum send_file page limit (${MAX_SEND_FILE_PAGES} pages)`);
+              }
             }
           } catch (err) {
-            fs.closeSync(fd);
-            fs.rmSync(absPath, { force: true });
+            await fh.close().catch(() => {});
+            await fs.promises.rm(absPath, { force: true }).catch(() => {});
             throw err;
           }
-          fs.closeSync(fd);
+          await fh.close().catch(() => {});
           return { sizeBytes: totalRead, sha256: hash.digest('hex') };
         });
         if (readForSend.missing) {
-          fs.rmSync(absPath, { force: true });
+          await fs.promises.rm(absPath, { force: true }).catch(() => {});
           return { output: { error: BOX_UNCONFIGURED_MSG }, isError: true };
         }
         sizeBytes = readForSend.value.sizeBytes;
@@ -258,26 +347,29 @@ export async function execBoxCuaTool(
       }
 
       if (mime.startsWith('image/') && sizeBytes <= inlineImagePreviewLimit) {
-        const fileBuf = fs.readFileSync(absPath);
-        fs.rmSync(absPath, { force: true });
-        const dims = readImageDimensions(fileBuf);
-        const width = dims?.width ?? 0;
-        const height = dims?.height ?? 0;
-        const att = await runner.saveImageAttachment(convId, userId, safeName, fileBuf, mime, width, height, caption);
-        return {
-          output: {
-            ok: true,
-            path: att.path,
-            fileName: att.fileName,
-            mimeType: att.mimeType,
-            width: att.width,
-            height: att.height,
-            sizeBytes: att.sizeBytes,
-            sentToChat: true,
-          },
-          skipImageVisionFeedback: true,
-          imageAttachment: att,
-        };
+        const st = await fs.promises.stat(absPath);
+        if (st.size <= inlineImagePreviewLimit) {
+          const fileBuf = await fs.promises.readFile(absPath);
+          await fs.promises.rm(absPath, { force: true }).catch(() => {});
+          const dims = readImageDimensions(fileBuf);
+          const width = dims?.width ?? 0;
+          const height = dims?.height ?? 0;
+          const att = await runner.saveImageAttachment(convId, userId, safeName, fileBuf, mime, width, height, caption);
+          return {
+            output: {
+              ok: true,
+              path: att.path,
+              fileName: att.fileName,
+              mimeType: att.mimeType,
+              width: att.width,
+              height: att.height,
+              sizeBytes: att.sizeBytes,
+              sentToChat: true,
+            },
+            skipImageVisionFeedback: true,
+            imageAttachment: att,
+          };
+        }
       }
 
       runner.db.db
@@ -323,7 +415,10 @@ export async function execBoxCuaTool(
         },
       };
     } catch (err) {
-      fs.rmSync(absPath, { force: true });
+      await fs.promises.rm(absPath, { force: true }).catch(() => {});
+      if (opts?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw err;
+      }
       return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
     }
   }
@@ -361,8 +456,9 @@ export async function execBoxCuaTool(
         const fileKey = (name: string) => client instanceof HostLocalBoxClient ? client.resolvePath(name) : name;
         if (toolName === 'box_read_file') {
           const filePath = String(args.path ?? '');
-          const offset = typeof args.offset === 'number' ? Math.max(0, Math.floor(args.offset)) : 0;
-          const length = typeof args.length === 'number' ? Math.max(1, Math.floor(args.length)) : 1048576;
+          const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? Math.max(0, Math.floor(args.offset)) : 0;
+          const rawLength = typeof args.length === 'number' && !Number.isNaN(args.length) ? Math.floor(args.length) : 1048576;
+          const length = Math.max(1, Math.min(MAX_BOX_READ_CHUNK_BYTES, rawLength));
           const res = await client.readFileChunk(filePath, offset, length);
           const ext = path.extname(filePath).toLowerCase();
           const isImageExt = isBoxVisionImageExtension(ext);
@@ -447,35 +543,37 @@ export async function execBoxCuaTool(
           const content = String(args.content ?? '');
           const mkdirs = args.mkdirs !== false;
           const force = args.force === true;
-          const preState = await readCurrentFileState(client, filePath, 2 * 1024 * 1024);
           const key = fileKey(filePath);
-          const check = (hooks.fsGuard ?? new FileObservationGuard()).checkWriteAllowed(
-            boxAgentId, key, preState, { force, expectedSha256: args.expectedSha256 },
-          );
-          if (!check.ok) return { output: { ok: false, code: check.code, error: check.error }, isError: true };
-          const nextBuf = Buffer.from(content, 'utf8');
-          const afterSha256 = sha256Buffer(nextBuf);
-          if (opts?.requestId) {
-            await capturePreWriteSnapshot(runner.db, client, {
-              agentId: boxAgentId,
-              requestId: opts.requestId,
-              filePath,
-              afterSha256,
-              preReadState: preState,
+          return withPathMutationLock(`canon:${key}`, async (): Promise<ToolExecutionResult> => {
+            const preState = await readCurrentFileState(client, filePath, 2 * 1024 * 1024);
+            const check = (hooks.fsGuard ?? new FileObservationGuard()).checkWriteAllowed(
+              boxAgentId, key, preState, { force, expectedSha256: args.expectedSha256 },
+            );
+            if (!check.ok) return { output: { ok: false, code: check.code, error: check.error }, isError: true };
+            const nextBuf = Buffer.from(content, 'utf8');
+            const afterSha256 = sha256Buffer(nextBuf);
+            if (opts?.requestId) {
+              await capturePreWriteSnapshot(runner.db, client, {
+                agentId: boxAgentId,
+                requestId: opts.requestId,
+                filePath,
+                afterSha256,
+                preReadState: preState,
+              });
+            }
+            const res = await client.writeFileChunk({
+              path: filePath,
+              offset: 0,
+              data: nextBuf.toString('base64'),
+              truncate: true,
+              mkdirs,
+              final: true,
             });
-          }
-          const res = await client.writeFileChunk({
-            path: filePath,
-            offset: 0,
-            data: nextBuf.toString('base64'),
-            truncate: true,
-            mkdirs,
-            final: true,
+            for (const name of new Set([key, filePath])) {
+              hooks.fsGuard?.observe(boxAgentId, name, { sha256: afterSha256, size: nextBuf.byteLength });
+            }
+            return { output: res };
           });
-          for (const name of new Set([key, filePath])) {
-            hooks.fsGuard?.observe(boxAgentId, name, { sha256: afterSha256, size: nextBuf.byteLength });
-          }
-          return { output: res };
         }
 
         if (toolName === 'box_edit_file') {
@@ -487,64 +585,66 @@ export async function execBoxCuaTool(
           if (!filePath || !oldString) {
             return { output: { error: 'path and non-empty oldString are required' }, isError: true };
           }
-          const readRes = await client.readFileChunk(filePath, 0, 4 * 1024 * 1024);
-          if (!readRes.eof) {
-            return {
-              output: { error: `File exceeds 4 MiB edit limit (${readRes.size ?? 'unknown'} bytes): ${filePath}` },
-              isError: true,
-            };
-          }
-          const preBuf = Buffer.from(readRes.data, 'base64');
-          const preSha = readRes.sha256 || sha256Buffer(preBuf);
           const key = fileKey(filePath);
-          const check = (hooks.fsGuard ?? new FileObservationGuard()).checkWriteAllowed(
-            boxAgentId, key, { existed: true, sha256: preSha }, { force, expectedSha256: args.expectedSha256 },
-          );
-          if (!check.ok) return { output: { ok: false, code: check.code, error: check.error }, isError: true };
-          const original = preBuf.toString('utf8');
-          const occurrences = original.split(oldString).length - 1;
-          if (occurrences === 0) {
-            return { output: { error: `oldString not found in ${filePath}. Match exact text including whitespace.` }, isError: true };
-          }
-          if (!replaceAll && occurrences > 1) {
-            return {
-              output: { error: `oldString matched ${occurrences} times in ${filePath}; provide more context or set replaceAll=true` },
-              isError: true,
-            };
-          }
-          const updated = replaceAll
-            ? original.split(oldString).join(newString)
-            : original.replace(oldString, () => newString);
-          const nextBuf = Buffer.from(updated, 'utf8');
-          const afterSha256 = sha256Buffer(nextBuf);
-          if (opts?.requestId) {
-            await capturePreWriteSnapshot(runner.db, client, {
-              agentId: boxAgentId,
-              requestId: opts.requestId,
-              filePath,
-              afterSha256,
-              preReadState: { existed: true, data: preBuf, sha256: preSha, eof: true },
-            });
-          }
-          await client.writeFileChunk({
-            path: filePath,
-            offset: 0,
-            data: nextBuf.toString('base64'),
-            truncate: true,
-            mkdirs: false,
-            final: true,
-          });
-          for (const name of new Set([key, filePath])) {
-            hooks.fsGuard?.observe(boxAgentId, name, { sha256: afterSha256, size: nextBuf.byteLength });
-          }
-          return {
-            output: {
-              ok: true,
+          return withPathMutationLock(`canon:${key}`, async (): Promise<ToolExecutionResult> => {
+            const readRes = await client.readFileChunk(filePath, 0, 4 * 1024 * 1024);
+            if (!readRes.eof) {
+              return {
+                output: { error: `File exceeds 4 MiB edit limit (${readRes.size ?? 'unknown'} bytes): ${filePath}` },
+                isError: true,
+              };
+            }
+            const preBuf = Buffer.from(readRes.data, 'base64');
+            const preSha = readRes.sha256 || sha256Buffer(preBuf);
+            const check = (hooks.fsGuard ?? new FileObservationGuard()).checkWriteAllowed(
+              boxAgentId, key, { existed: true, sha256: preSha }, { force, expectedSha256: args.expectedSha256 },
+            );
+            if (!check.ok) return { output: { ok: false, code: check.code, error: check.error }, isError: true };
+            const original = preBuf.toString('utf8');
+            const occurrences = original.split(oldString).length - 1;
+            if (occurrences === 0) {
+              return { output: { error: `oldString not found in ${filePath}. Match exact text including whitespace.` }, isError: true };
+            }
+            if (!replaceAll && occurrences > 1) {
+              return {
+                output: { error: `oldString matched ${occurrences} times in ${filePath}; provide more context or set replaceAll=true` },
+                isError: true,
+              };
+            }
+            const updated = replaceAll
+              ? original.split(oldString).join(newString)
+              : original.replace(oldString, () => newString);
+            const nextBuf = Buffer.from(updated, 'utf8');
+            const afterSha256 = sha256Buffer(nextBuf);
+            if (opts?.requestId) {
+              await capturePreWriteSnapshot(runner.db, client, {
+                agentId: boxAgentId,
+                requestId: opts.requestId,
+                filePath,
+                afterSha256,
+                preReadState: { existed: true, data: preBuf, sha256: preSha, eof: true },
+              });
+            }
+            await client.writeFileChunk({
               path: filePath,
-              replacements: replaceAll ? occurrences : 1,
-              sha256: afterSha256,
-            },
-          };
+              offset: 0,
+              data: nextBuf.toString('base64'),
+              truncate: true,
+              mkdirs: false,
+              final: true,
+            });
+            for (const name of new Set([key, filePath])) {
+              hooks.fsGuard?.observe(boxAgentId, name, { sha256: afterSha256, size: nextBuf.byteLength });
+            }
+            return {
+              output: {
+                ok: true,
+                path: filePath,
+                replacements: replaceAll ? occurrences : 1,
+                sha256: afterSha256,
+              },
+            };
+          });
         }
 
         if (toolName === 'box_apply_patch') {
@@ -552,6 +652,15 @@ export async function execBoxCuaTool(
           if (rawEdits.length === 0) {
             return { output: { ok: false, error: 'edits must be a non-empty array' }, isError: true };
           }
+          const lockKeys: string[] = [];
+          for (let i = 0; i < rawEdits.length; i++) {
+            const p = String(rawEdits[i]?.path ?? '').trim();
+            if (!p) {
+              return { output: { ok: false, error: `edits[${i}].path is required` }, isError: true };
+            }
+            lockKeys.push(`canon:${fileKey(p)}`);
+          }
+          return withPathMutationLocks(lockKeys, async (): Promise<ToolExecutionResult> => {
           // Validate each ordered edit against the staged text. Check every
           // explicit digest against the same on-disk preimage, then write once.
           const guard = hooks.fsGuard ?? new FileObservationGuard();
@@ -689,6 +798,7 @@ export async function execBoxCuaTool(
               })),
             },
           };
+          });
         }
 
         if (toolName === 'box_glob') {
@@ -697,15 +807,31 @@ export async function execBoxCuaTool(
           if (pattern.split(/[\\/]+/).includes('..') || rawBasePath.split(/[\\/]+/).includes('..')) {
             return { output: { error: 'path traversal forbidden in box_glob' }, isError: true };
           }
-          const basePath =
-            client instanceof HostLocalBoxClient ? client.resolvePath(rawBasePath) : rawBasePath;
+          const isLocal = client instanceof HostLocalBoxClient;
+          const basePath = isLocal ? client.resolvePath(rawBasePath) : rawBasePath;
           const maxResults =
             typeof args.maxResults === 'number' ? Math.max(1, Math.min(500, Math.floor(args.maxResults))) : 100;
           if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
+
+          if (isLocal) {
+            const { matches, truncated } = await globLocalWorkspace(
+              client,
+              basePath,
+              pattern,
+              maxResults,
+              opts?.signal,
+            );
+            return {
+              output: { ok: true, path: basePath, pattern, matches, truncated },
+            };
+          }
+
           const py =
             'import sys, pathlib, json; r = pathlib.Path(sys.argv[1]).resolve(); pat = sys.argv[2]; lim = int(sys.argv[3]); ' +
-            'out = [];\n' +
+            'skip = {".git", "node_modules", "dist", ".next"}; out = [];\n' +
             'for p in sorted(r.glob(pat)):\n' +
+            '    if any(part in skip for part in p.relative_to(r).parts[:-1]):\n' +
+            '        continue\n' +
             '    rp = p.resolve()\n' +
             '    if rp == r or str(rp).startswith(str(r) + "/"):\n' +
             '        out.append(str(p))\n' +
@@ -735,9 +861,18 @@ export async function execBoxCuaTool(
         if (toolName === 'box_grep') {
           const pattern = String(args.pattern ?? '');
           const rawSearchPath = String(args.path ?? '/workspace').trim() || '/workspace';
-          const searchPath =
-            client instanceof HostLocalBoxClient ? client.resolvePath(rawSearchPath) : rawSearchPath;
           const glob = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : '';
+          if (rawSearchPath.split(/[\\/]+/).includes('..') || glob.split(/[\\/]+/).includes('..')) {
+            return { output: { error: 'path traversal forbidden in box_grep' }, isError: true };
+          }
+          if (hasForbiddenHiddenSegment(rawSearchPath) || (glob && isForbiddenGrepGlob(glob))) {
+            return { output: { error: 'access to credential or forbidden path is blocked in box_grep' }, isError: true };
+          }
+          const isLocal = client instanceof HostLocalBoxClient;
+          const searchPath = isLocal ? client.resolvePath(rawSearchPath) : rawSearchPath;
+          if (hasForbiddenHiddenSegment(searchPath)) {
+            return { output: { error: 'access to credential or forbidden path is blocked in box_grep' }, isError: true };
+          }
           const filesOnly = args.filesOnly === true;
           const caseInsensitive = args.caseInsensitive === true;
           const contextLines =
@@ -751,10 +886,58 @@ export async function execBoxCuaTool(
             const cmd = filesOnly ? (useNullSep ? ['grep', '-rlE', '--null'] : ['grep', '-rlE']) : ['grep', '-rnE'];
             if (caseInsensitive) cmd.push('-i');
             if (!filesOnly && contextLines > 0) cmd.push('-C', String(contextLines));
+            // Keep --include before --exclude/--exclude-dir so broad globs like `*` cannot override secret exclusions on BSD grep.
             if (glob) cmd.push(`--include=${glob}`);
+            for (const exclFile of BOX_GREP_EXCLUDE_FILES) {
+              cmd.push(`--exclude=${exclFile}`);
+            }
+            for (const exclDir of BOX_GREP_EXCLUDE_DIRS) {
+              cmd.push(`--exclude-dir=${exclDir}`);
+            }
+            if (isLocal) {
+              for (const skipDir of BOX_GLOB_SKIP_DIRS) {
+                cmd.push(`--exclude-dir=${skipDir}`);
+              }
+            }
             cmd.push('--', pattern, searchPath);
             return cmd;
           };
+          const secretCheck = detectHostSecretScanCommand(buildCmd(false).join(' '));
+          if (secretCheck.blocked) {
+            return {
+              output: { ok: false, blocked: true, error: secretCheck.reason },
+              isError: true,
+            };
+          }
+          const { plaintexts } = getDecryptedEnvForAgent(runner.db, userId, boxAgentId);
+          if (isLocal) {
+            const localOutcome = await grepLocalWorkspace(client, {
+              pattern,
+              searchPath,
+              glob,
+              filesOnly,
+              caseInsensitive,
+              contextLines,
+              maxResults,
+              plaintexts,
+              signal: opts?.signal,
+            });
+            if (localOutcome.status === 'error') {
+              return { output: { error: localOutcome.error }, isError: true };
+            }
+            if (localOutcome.status === 'ok') {
+              return {
+                output: {
+                  ok: true,
+                  pattern,
+                  path: searchPath,
+                  matches: localOutcome.matches,
+                  truncated: localOutcome.truncated,
+                },
+              };
+            }
+            // localOutcome.status === 'fallback': fall through to client.exec for unsupported regex/glob syntax.
+          }
           let usedNullSep = filesOnly;
           let res = await client.exec({ cmd: buildCmd(usedNullSep), timeoutMs: 15_000 });
           if (filesOnly && res.exitCode >= 2) {
@@ -764,7 +947,7 @@ export async function execBoxCuaTool(
           if (res.exitCode !== 0 && res.exitCode !== 1) {
             const rawStderr = res.stderrBase64 ? Buffer.from(res.stderr, 'base64').toString('utf8') : res.stderr;
             const rawStdout = res.stdoutBase64 ? Buffer.from(res.stdout, 'base64').toString('utf8') : res.stdout;
-            return { output: { error: rawStderr || rawStdout || 'box_grep failed' }, isError: true };
+            return { output: { error: scrubSecrets(rawStderr || rawStdout || 'box_grep failed', plaintexts) }, isError: true };
           }
           let lines: string[];
           if (filesOnly && usedNullSep && res.stdoutBase64) {
@@ -790,13 +973,21 @@ export async function execBoxCuaTool(
             }
             lines = parts.filter(Boolean);
           }
+          const filteredLines = lines.filter((line) => {
+            if (filesOnly) return !hasForbiddenHiddenSegment(line);
+            const match = /^(.*?)(?::\d+:|-\d+-)/.exec(line);
+            return !match?.[1] || !hasForbiddenHiddenSegment(match[1]);
+          });
+          const scrubbedMatches = filteredLines
+            .slice(0, maxResults)
+            .map((line) => scrubSecrets(line, plaintexts));
           return {
             output: {
               ok: true,
               pattern,
               path: searchPath,
-              matches: lines.slice(0, maxResults),
-              truncated: lines.length > maxResults || res.truncated === true,
+              matches: scrubbedMatches,
+              truncated: filteredLines.length > maxResults || res.truncated === true,
             },
           };
         }
@@ -1101,4 +1292,593 @@ export async function execBoxCuaTool(
   }
 
   return null;
+}
+
+const BOX_GLOB_SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', '.next']);
+
+function globPatternToRegExp(glob: string): RegExp {
+  let out = '^';
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i]!;
+    if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        if (glob[i + 2] === '/') {
+          out += '(?:[^/]+/)*';
+          i += 2;
+        } else {
+          out += '.*';
+          i += 1;
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else if (ch === '[') {
+      const closeIdx = glob.indexOf(']', i + 1);
+      const slashIdx = glob.indexOf('/', i + 1);
+      if (closeIdx > i + 1 && (slashIdx === -1 || closeIdx < slashIdx)) {
+        let body = glob.slice(i + 1, closeIdx);
+        if (body.startsWith('!')) {
+          body = `^${body.slice(1)}`;
+        }
+        out += `[${body.replace(/\\/g, '\\\\')}]`;
+        i = closeIdx;
+      } else {
+        out += '\\[';
+      }
+    } else {
+      out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  out += '$';
+  return new RegExp(out, 'u');
+}
+
+async function globLocalWorkspace(
+  client: HostLocalBoxClient,
+  basePath: string,
+  pattern: string,
+  maxResults: number,
+  signal?: AbortSignal,
+): Promise<{ matches: string[]; truncated: boolean }> {
+  const dirsOnly = pattern.endsWith('/');
+  const normPattern = pattern.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!normPattern) {
+    return { matches: [], truncated: false };
+  }
+
+  const baseStat = await fs.promises.stat(basePath).catch(() => null);
+  if (!baseStat?.isDirectory()) {
+    return { matches: [], truncated: false };
+  }
+  const baseReal = await fs.promises.realpath(basePath).catch(() => basePath);
+
+  const parts = normPattern.split('/');
+  const firstDoubleStar = parts.findIndex((p) => p.includes('**'));
+  const maxDepth = firstDoubleStar >= 0 ? Infinity : parts.length;
+  const prefixParts = firstDoubleStar >= 0 ? parts.slice(0, firstDoubleStar) : parts.slice(0, -1);
+  const segmentRes = prefixParts.map(globPatternToRegExp);
+  const re = globPatternToRegExp(normPattern);
+
+  const matches: string[] = [];
+  const visitedRealDirs = new Set<string>([baseReal]);
+  let visitedDirs = 0;
+
+  const walk = async (dirAbs: string, dirReal: string, dirRel: string, depth: number): Promise<void> => {
+    if (signal?.aborted || matches.length > maxResults) return;
+    visitedDirs += 1;
+    if (visitedDirs % 32 === 0) {
+      await new Promise<void>((r) => setImmediate(r));
+      if (signal?.aborted || matches.length > maxResults) return;
+    }
+
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    for (const entry of entries) {
+      if (signal?.aborted || matches.length > maxResults) break;
+      const fullAbs = path.join(dirAbs, entry.name);
+      const childRel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
+
+      let isDir = false;
+      let childRealDir: string | undefined;
+
+      if (entry.isSymbolicLink()) {
+        let realTarget: string;
+        let targetStat: fs.Stats;
+        try {
+          realTarget = await fs.promises.realpath(fullAbs);
+          targetStat = await fs.promises.stat(realTarget);
+        } catch {
+          continue;
+        }
+        if (!isSubPathOrSame(realTarget, baseReal)) {
+          continue;
+        }
+        try {
+          client.resolvePath(fullAbs);
+        } catch {
+          continue;
+        }
+        isDir = targetStat.isDirectory();
+        if (isDir) {
+          if (BOX_GLOB_SKIP_DIRS.has(entry.name)) continue;
+          childRealDir = realTarget;
+        }
+        if (re.test(childRel) && (!dirsOnly || isDir)) {
+          matches.push(fullAbs);
+          if (matches.length > maxResults) break;
+        }
+      } else {
+        isDir = entry.isDirectory();
+        if (isDir && BOX_GLOB_SKIP_DIRS.has(entry.name)) {
+          continue;
+        }
+        if (isDir) {
+          childRealDir = path.join(dirReal, entry.name);
+        }
+        if (re.test(childRel) && (!dirsOnly || isDir)) {
+          try {
+            client.resolvePath(fullAbs);
+            matches.push(fullAbs);
+            if (matches.length > maxResults) break;
+          } catch {
+            // Skip protected or forbidden paths
+          }
+        }
+      }
+
+      if (isDir && depth + 1 < maxDepth && childRealDir) {
+        if (depth < segmentRes.length && !segmentRes[depth]!.test(entry.name)) {
+          continue;
+        }
+        if (visitedRealDirs.has(childRealDir)) {
+          continue;
+        }
+        if (!entry.isSymbolicLink()) {
+          try {
+            client.resolvePath(fullAbs);
+          } catch {
+            continue;
+          }
+        }
+        visitedRealDirs.add(childRealDir);
+        await walk(fullAbs, childRealDir, childRel, depth + 1);
+      }
+    }
+  };
+
+  await walk(basePath, baseReal, '', 0);
+  const truncated = matches.length > maxResults;
+  const sliced = matches.slice(0, maxResults).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return { matches: sliced, truncated };
+}
+
+const MAX_LOCAL_GREP_FILE_BYTES = 8 * 1024 * 1024;
+const LOCAL_GREP_FILE_BATCH_SIZE = 8;
+const BOX_GREP_SKIP_DIRS = new Set([...BOX_GLOB_SKIP_DIRS, ...BOX_GREP_EXCLUDE_DIRS]);
+const BOX_GREP_EXCLUDE_FILE_RES = BOX_GREP_EXCLUDE_FILES.map(globPatternToRegExp);
+
+interface GitIgnoreRule {
+  negated: boolean;
+  dirOnly: boolean;
+  matchFullRel: boolean;
+  baseRel: string;
+  ancestorPrefix?: string;
+  regex: RegExp;
+}
+
+function expandSimpleGlobBraces(glob: string): string[] | null {
+  const openIdx = glob.indexOf('{');
+  if (openIdx === -1) return [glob];
+  const closeIdx = glob.indexOf('}', openIdx + 1);
+  if (closeIdx === -1) return null;
+  // Fall back to external grep for multiple/nested brace groups or extglobs.
+  if (glob.indexOf('{', openIdx + 1) !== -1 || glob.indexOf('}', closeIdx + 1) !== -1) {
+    return null;
+  }
+  const prefix = glob.slice(0, openIdx);
+  const suffix = glob.slice(closeIdx + 1);
+  const body = glob.slice(openIdx + 1, closeIdx);
+  const alts = body.split(',');
+  if (alts.length === 0 || alts.some((a) => a.length === 0)) return null;
+  return alts.map((alt) => `${prefix}${alt}${suffix}`);
+}
+
+function compileGrepGlobFilter(
+  glob: string,
+): ((relPath: string, fileName: string) => boolean) | null {
+  if (!glob) return () => true;
+  if (glob.includes('\\') || /[@+?!*]\(/.test(glob)) return null;
+  const expanded = expandSimpleGlobBraces(glob);
+  if (!expanded) return null;
+  const matchers = expanded.map((rawPat) => {
+    const norm = rawPat.replace(/\\/g, '/').replace(/^\.\//, '');
+    const matchPath = norm.includes('/');
+    const re = globPatternToRegExp(norm);
+    return (relPath: string, fileName: string) => re.test(matchPath ? relPath : fileName);
+  });
+  return (relPath: string, fileName: string) => matchers.some((fn) => fn(relPath, fileName));
+}
+
+function compileLocalGrepRegex(
+  pattern: string,
+  caseInsensitive: boolean,
+): { regex?: RegExp; unsupported?: boolean; error?: string } {
+  // POSIX bracket classes like [[:digit:]] differ from JS RegExp; delegate to external grep.
+  if (/\[:[a-z]+:\]/i.test(pattern)) {
+    return { unsupported: true };
+  }
+  try {
+    return { regex: new RegExp(pattern, caseInsensitive ? 'iu' : 'u') };
+  } catch {
+    try {
+      return { regex: new RegExp(pattern, caseInsensitive ? 'i' : '') };
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+}
+
+function parseGitIgnoreContent(content: string, baseRel: string): GitIgnoreRule[] {
+  const rules: GitIgnoreRule[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    // Strip unescaped trailing spaces while keeping `\ `.
+    let line = rawLine.replace(/(?<!\\) +$/, '');
+    if (!line || (line.startsWith('#') && !rawLine.startsWith('\\#'))) continue;
+    let negated = false;
+    if (line.startsWith('!') && !rawLine.startsWith('\\!')) {
+      negated = true;
+      line = line.slice(1);
+    }
+    if (!line) continue;
+    if (line.startsWith('\\#') || line.startsWith('\\!')) {
+      line = line.slice(1);
+    }
+    let dirOnly = false;
+    if (line.endsWith('/') && !line.endsWith('\\/')) {
+      dirOnly = true;
+      line = line.slice(0, -1);
+    }
+    if (!line) continue;
+    const anchored = line.startsWith('/');
+    if (anchored) line = line.slice(1);
+    const hasInternalSlash = line.includes('/');
+    const matchFullRel = anchored || hasInternalSlash;
+    const pat = line.replace(/\\(.)/g, '$1');
+    const regex = globPatternToRegExp(pat);
+    rules.push({ negated, dirOnly, matchFullRel, baseRel, regex });
+  }
+  return rules;
+}
+
+function isExcludedByGitIgnore(
+  childRel: string,
+  entryName: string,
+  isDir: boolean,
+  rules: readonly GitIgnoreRule[],
+): boolean {
+  let ignored = false;
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i]!;
+    if (rule.dirOnly && !isDir) continue;
+    let target: string;
+    if (!rule.matchFullRel) {
+      target = entryName;
+    } else if (rule.ancestorPrefix !== undefined) {
+      target = rule.ancestorPrefix ? `${rule.ancestorPrefix}/${childRel}` : childRel;
+    } else if (!rule.baseRel) {
+      target = childRel;
+    } else if (childRel.startsWith(rule.baseRel + '/')) {
+      target = childRel.slice(rule.baseRel.length + 1);
+    } else {
+      continue;
+    }
+    if (rule.regex.test(target)) {
+      ignored = !rule.negated;
+    }
+  }
+  return ignored;
+}
+
+function isExcludedSecretFile(fileName: string, fullAbs: string): boolean {
+  if (hasForbiddenHiddenSegment(fileName) || hasForbiddenHiddenSegment(fullAbs)) return true;
+  return BOX_GREP_EXCLUDE_FILE_RES.some((re) => re.test(fileName));
+}
+
+async function readGitIgnoreFileNoFollow(filePath: string): Promise<string | null> {
+  let fh: fs.promises.FileHandle | undefined;
+  try {
+    fh = await fs.promises.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const st = await fh.stat();
+    if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) return null;
+    const buf = await fh.readFile();
+    return buf.toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+async function grepLocalFile(
+  filePath: string,
+  regex: RegExp,
+  opts: { filesOnly: boolean; contextLines: number; remainingBudget: number; signal?: AbortSignal },
+): Promise<string[]> {
+  if (opts.signal?.aborted || opts.remainingBudget <= 0) return [];
+  let fh: fs.promises.FileHandle | undefined;
+  try {
+    fh = await fs.promises.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const st = await fh.stat();
+    if (!st.isFile() || st.size === 0 || st.size > MAX_LOCAL_GREP_FILE_BYTES) return [];
+    const buf = await fh.readFile();
+    if (opts.signal?.aborted) return [];
+    const probeLen = Math.min(buf.length, 8192);
+    if (buf.subarray(0, probeLen).includes(0)) return [];
+    const text = buf.toString('utf8');
+    const lines = text.split('\n');
+    if (lines.length > 0 && lines[lines.length - 1] === '') {
+      lines.pop();
+    }
+    if (opts.filesOnly) {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!.endsWith('\r') ? lines[i]!.slice(0, -1) : lines[i]!;
+        if (regex.test(line)) {
+          return [filePath];
+        }
+      }
+      return [];
+    }
+
+    const out: string[] = [];
+    const ctx = opts.contextLines;
+    if (ctx === 0) {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!.endsWith('\r') ? lines[i]!.slice(0, -1) : lines[i]!;
+        if (regex.test(line)) {
+          out.push(`${filePath}:${i + 1}:${line}`);
+          if (out.length >= opts.remainingBudget) break;
+        }
+      }
+      return out;
+    }
+
+    let lastEmitted = -1;
+    let pendingAfterUntil = -1;
+    for (let i = 0; i < lines.length && out.length < opts.remainingBudget; i++) {
+      const line = lines[i]!.endsWith('\r') ? lines[i]!.slice(0, -1) : lines[i]!;
+      if (regex.test(line)) {
+        const beforeStart = Math.max(lastEmitted + 1, i - ctx);
+        for (let b = beforeStart; b < i && out.length < opts.remainingBudget; b++) {
+          const bLine = lines[b]!.endsWith('\r') ? lines[b]!.slice(0, -1) : lines[b]!;
+          out.push(`${filePath}-${b + 1}-${bLine}`);
+          lastEmitted = b;
+        }
+        if (out.length < opts.remainingBudget) {
+          out.push(`${filePath}:${i + 1}:${line}`);
+          lastEmitted = i;
+        }
+        pendingAfterUntil = Math.min(lines.length - 1, i + ctx);
+      } else if (i <= pendingAfterUntil) {
+        if (i > lastEmitted) {
+          out.push(`${filePath}-${i + 1}-${line}`);
+          lastEmitted = i;
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+async function grepLocalWorkspace(
+  client: HostLocalBoxClient,
+  opts: {
+    pattern: string;
+    searchPath: string;
+    glob: string;
+    filesOnly: boolean;
+    caseInsensitive: boolean;
+    contextLines: number;
+    maxResults: number;
+    plaintexts: readonly string[];
+    signal?: AbortSignal;
+  },
+): Promise<
+  | { status: 'ok'; matches: string[]; truncated: boolean }
+  | { status: 'error'; error: string }
+  | { status: 'fallback' }
+> {
+  const globFilter = compileGrepGlobFilter(opts.glob);
+  if (!globFilter) return { status: 'fallback' };
+  const compiled = compileLocalGrepRegex(opts.pattern, opts.caseInsensitive);
+  if (compiled.unsupported) return { status: 'fallback' };
+  if (!compiled.regex) {
+    return { status: 'error', error: scrubSecrets(compiled.error || 'Invalid regex pattern', opts.plaintexts) };
+  }
+  const regex = compiled.regex;
+
+  let rootLstat: fs.Stats;
+  try {
+    rootLstat = await fs.promises.lstat(opts.searchPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const msg =
+      code === 'ENOENT' || code === 'ENOTDIR'
+        ? `grep: ${opts.searchPath}: No such file or directory`
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    return { status: 'error', error: scrubSecrets(msg, opts.plaintexts) };
+  }
+  if (rootLstat.isSymbolicLink()) {
+    return { status: 'error', error: 'symlinks are forbidden in box_grep' };
+  }
+
+  if (rootLstat.isFile()) {
+    const baseName = path.basename(opts.searchPath);
+    if (isExcludedSecretFile(baseName, opts.searchPath) || !globFilter(baseName, baseName)) {
+      return { status: 'ok', matches: [], truncated: false };
+    }
+    const rawMatches = await grepLocalFile(opts.searchPath, regex, {
+      filesOnly: opts.filesOnly,
+      contextLines: opts.contextLines,
+      remainingBudget: opts.maxResults + 1,
+      signal: opts.signal,
+    });
+    const truncated = rawMatches.length > opts.maxResults;
+    return {
+      status: 'ok',
+      matches: rawMatches.slice(0, opts.maxResults).map((line) => scrubSecrets(line, opts.plaintexts)),
+      truncated,
+    };
+  }
+
+  if (!rootLstat.isDirectory()) {
+    return { status: 'ok', matches: [], truncated: false };
+  }
+
+  const baseReal = await fs.promises.realpath(opts.searchPath).catch(() => opts.searchPath);
+  try {
+    client.resolvePath(baseReal);
+    assertNotProtectedHostPath(baseReal);
+  } catch (err) {
+    return { status: 'error', error: scrubSecrets(err instanceof Error ? err.message : String(err), opts.plaintexts) };
+  }
+
+  // Load ancestor .gitignore rules between workspaceRealRoot and baseReal if searching a subdirectory.
+  const initialRules: GitIgnoreRule[] = [];
+  if (isSubPathOrSame(baseReal, client.workspaceRealRoot) && baseReal !== client.workspaceRealRoot) {
+    const relFromWs = path.relative(client.workspaceRealRoot, baseReal);
+    const segments = relFromWs.split(path.sep).filter(Boolean);
+    let curDir = client.workspaceRealRoot;
+    for (let i = 0; i < segments.length; i++) {
+      const content = await readGitIgnoreFileNoFollow(path.join(curDir, '.gitignore'));
+      if (content) {
+        const ancestorPrefix = segments.slice(i).join('/');
+        for (const r of parseGitIgnoreContent(content, '')) {
+          initialRules.push(r.matchFullRel ? { ...r, ancestorPrefix } : r);
+        }
+      }
+      curDir = path.join(curDir, segments[i]!);
+    }
+  }
+
+  const matches: string[] = [];
+  const visitedRealDirs = new Set<string>([baseReal]);
+  let visitedDirs = 0;
+
+  const walk = async (
+    dirAbs: string,
+    dirReal: string,
+    dirRel: string,
+    parentRules: readonly GitIgnoreRule[],
+  ): Promise<void> => {
+    if (opts.signal?.aborted || matches.length > opts.maxResults) return;
+    visitedDirs += 1;
+    if (visitedDirs % 32 === 0) {
+      await new Promise<void>((r) => setImmediate(r));
+      if (opts.signal?.aborted || matches.length > opts.maxResults) return;
+    }
+
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    let activeRules = parentRules;
+    const giEntry = entries.find((e) => e.name === '.gitignore' && !e.isSymbolicLink() && e.isFile());
+    if (giEntry) {
+      const giContent = await readGitIgnoreFileNoFollow(path.join(dirAbs, '.gitignore'));
+      if (giContent) {
+        const parsed = parseGitIgnoreContent(giContent, dirRel);
+        if (parsed.length > 0) {
+          activeRules = [...parentRules, ...parsed];
+        }
+      }
+    }
+
+    const subdirs: Array<{ fullAbs: string; childReal: string; childRel: string }> = [];
+    const candidateFiles: string[] = [];
+
+    for (const entry of entries) {
+      if (opts.signal?.aborted || matches.length > opts.maxResults) break;
+      // Mirror `grep -r`: never traverse symlinks during recursive walk.
+      if (entry.isSymbolicLink()) continue;
+      const fullAbs = path.join(dirAbs, entry.name);
+      const childRel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
+
+      if (entry.isDirectory()) {
+        if (BOX_GREP_SKIP_DIRS.has(entry.name) || hasForbiddenHiddenSegment(entry.name)) continue;
+        if (isExcludedByGitIgnore(childRel, entry.name, true, activeRules)) continue;
+        try {
+          const resolvedDir = client.resolvePath(fullAbs);
+          if (!isSubPathOrSame(resolvedDir, baseReal) || visitedRealDirs.has(resolvedDir)) continue;
+          visitedRealDirs.add(resolvedDir);
+          subdirs.push({ fullAbs, childReal: resolvedDir, childRel });
+        } catch {
+          // Skip protected or out-of-jail directory
+        }
+      } else if (entry.isFile()) {
+        if (isExcludedSecretFile(entry.name, fullAbs)) continue;
+        if (isExcludedByGitIgnore(childRel, entry.name, false, activeRules)) continue;
+        if (!globFilter(childRel, entry.name)) continue;
+        try {
+          const resolvedFile = client.resolvePath(fullAbs);
+          if (!isSubPathOrSame(resolvedFile, baseReal)) continue;
+          candidateFiles.push(fullAbs);
+        } catch {
+          // Skip protected or out-of-jail file
+        }
+      }
+    }
+
+    for (let i = 0; i < candidateFiles.length && matches.length <= opts.maxResults; i += LOCAL_GREP_FILE_BATCH_SIZE) {
+      if (opts.signal?.aborted) break;
+      const batch = candidateFiles.slice(i, i + LOCAL_GREP_FILE_BATCH_SIZE);
+      const remainingBudget = opts.maxResults + 1 - matches.length;
+      const batchResults = await Promise.all(
+        batch.map((filePath) =>
+          grepLocalFile(filePath, regex, {
+            filesOnly: opts.filesOnly,
+            contextLines: opts.contextLines,
+            remainingBudget,
+            signal: opts.signal,
+          }),
+        ),
+      );
+      for (const fileMatches of batchResults) {
+        for (const m of fileMatches) {
+          matches.push(m);
+          if (matches.length > opts.maxResults) break;
+        }
+        if (matches.length > opts.maxResults) break;
+      }
+    }
+
+    for (const sub of subdirs) {
+      if (opts.signal?.aborted || matches.length > opts.maxResults) break;
+      await walk(sub.fullAbs, sub.childReal, sub.childRel, activeRules);
+    }
+  };
+
+  await walk(opts.searchPath, baseReal, '', initialRules);
+  const truncated = matches.length > opts.maxResults;
+  const sliced = matches
+    .slice(0, opts.maxResults)
+    .map((line) => scrubSecrets(line, opts.plaintexts));
+  return { status: 'ok', matches: sliced, truncated };
 }

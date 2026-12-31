@@ -80,7 +80,10 @@ export function createHandoffModule(deps: BuiltinMcpToolDeps): McpModule {
               auth.tokenName ||
               'mcp-client';
             const extId = typeof args.externalSessionId === 'string' ? args.externalSessionId.trim() : undefined;
-            handoff = deps.store.claimHandoff(auth.user.id, handoff.id, claimedBy, extId) ?? handoff;
+            handoff =
+              deps.store.claimHandoff(auth.user.id, handoff.id, claimedBy, extId) ??
+              deps.store.getHandoff(auth.user.id, handoff.id) ??
+              handoff;
           }
           return jsonTextResult({ ok: true, handoff });
         },
@@ -128,6 +131,14 @@ export function createHandoffModule(deps: BuiltinMcpToolDeps): McpModule {
               completedBy: auth.clientKind || auth.tokenName,
             },
           });
+          if (!completed) {
+            const latest = deps.store.getHandoff(auth.user.id, existing.id);
+            return errorTextResult(
+              latest
+                ? `Handoff "${existing.id}" cannot be completed (status: ${latest.status})`
+                : `Handoff not found: ${existing.id}`,
+            );
+          }
 
           let entryId: string | null = null;
           if (args.postToChat !== false) {

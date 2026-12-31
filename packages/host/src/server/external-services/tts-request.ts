@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { AGENT_PLAN_BASE, AGENT_PLAN_TTS } from '../../kernel/provider-catalog.js';
 import type { FetchLike } from '../../kernel/providers/types.js';
-import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
+import type { DnsLookupFn } from '../../util/ssrf.js';
 import {
   deriveMediaEndpointForProvider,
   getMediaProviderDescriptor,
@@ -14,7 +14,12 @@ import {
   type ExternalOAuthResolver,
   type VoiceFileConfig,
 } from './config.js';
-import { readErrorSnippet } from './http.js';
+import {
+  createSafeExternalFetch,
+  executeExternalFetchWithRetry,
+  readErrorSnippet,
+  resolveOAuthWithSignal,
+} from './http.js';
 
 export type TtsStreamFormat = 'wav' | 'pcm' | 'mp3';
 
@@ -168,33 +173,7 @@ function resolveVoiceTarget(
 
 const TTS_RATE_LIMIT_RETRY_DELAYS_MS = [1200, 2500];
 const TTS_MAX_RETRY_AFTER_MS = 4000;
-
-function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  if (signal?.aborted) {
-    return Promise.reject(signal.reason ?? new Error('Request aborted'));
-  }
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal?.reason ?? new Error('Request aborted'));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-function parseRetryAfterMs(headers: Headers | undefined, fallbackMs: number): number {
-  const raw = headers?.get?.('retry-after');
-  const sec = raw ? Number(raw.trim()) : NaN;
-  if (Number.isFinite(sec) && sec > 0) {
-    return Math.min(TTS_MAX_RETRY_AFTER_MS, Math.round(sec * 1000));
-  }
-  return fallbackMs;
-}
+const MAX_VOLCENGINE_LINE_BYTES = 8 * 1024 * 1024;
 
 interface TtsBodyOptions {
   overrideVoice?: string | null;
@@ -203,6 +182,7 @@ interface TtsBodyOptions {
 
 export interface ResolvedTtsRequestParams {
   fetchFn: FetchLike;
+  secondaryFetchFn: FetchLike;
   targetEndpoint: string;
   headers: Record<string, string>;
   signal: AbortSignal;
@@ -224,30 +204,6 @@ export interface ResolvedTtsRequestParams {
   resolveRequest: (format: TtsStreamFormat) => { url: string; headers: Record<string, string> };
 }
 
-async function resolveOAuthWithSignal(
-  resolver: ExternalOAuthResolver,
-  accountId: string,
-  signal: AbortSignal,
-) {
-  if (signal.aborted) {
-    throw signal.reason ?? new Error('Request aborted');
-  }
-  const oauthPromise = Promise.resolve(resolver(accountId));
-  let onAbort: (() => void) | undefined;
-  try {
-    return await Promise.race([
-      oauthPromise,
-      new Promise<never>((_resolve, reject) => {
-        onAbort = () => reject(signal.reason ?? new Error('Request aborted'));
-        signal.addEventListener('abort', onAbort, { once: true });
-      }),
-    ]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-    oauthPromise.catch(() => {});
-  }
-}
-
 export async function resolveTtsRequestParams(
   cfg: VoiceFileConfig,
   opts: {
@@ -257,6 +213,7 @@ export async function resolveTtsRequestParams(
     stream?: boolean;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
+    lookupFn?: DnsLookupFn;
     resolveOAuthToken?: ExternalOAuthResolver;
     dataDir?: string;
   },
@@ -277,7 +234,16 @@ export async function resolveTtsRequestParams(
   const timeoutSig = AbortSignal.timeout(timeoutMs);
   const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
 
-  const fetchFn: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+  const fetchFn = createSafeExternalFetch({
+    fetchImpl: opts.fetchImpl,
+    allowLocalhost: true,
+    lookupFn: opts.lookupFn,
+  });
+  const secondaryFetchFn = createSafeExternalFetch({
+    fetchImpl: opts.fetchImpl,
+    allowLocalhost: false,
+    lookupFn: opts.lookupFn,
+  });
   let apiKey = opts.dataDir
     ? resolveTtsApiKey(opts.dataDir, cfg)
     : typeof cfg.tts?.apiKey === 'string'
@@ -489,6 +455,7 @@ export async function resolveTtsRequestParams(
     ok: true,
     params: {
       fetchFn,
+      secondaryFetchFn,
       targetEndpoint,
       headers,
       signal,
@@ -516,29 +483,26 @@ async function fetchTtsWith429Retry(
   params: ResolvedTtsRequestParams,
   format: TtsStreamFormat,
   bodyOpts?: TtsBodyOptions,
+  retryOpts?: { retryOn5xx?: boolean },
 ): Promise<Response> {
   const reqTarget = params.resolveRequest(format);
-  let resp: Response | null = null;
-  for (let attempt = 0; attempt <= TTS_RATE_LIMIT_RETRY_DELAYS_MS.length; attempt += 1) {
-    resp = await fetchWithTransientRetry(
-      params.fetchFn,
-      reqTarget.url,
-      {
+  return await executeExternalFetchWithRetry(
+    () =>
+      params.fetchFn(reqTarget.url, {
         method: 'POST',
         headers: reqTarget.headers,
         body: params.makeBody(format, bodyOpts),
         signal: params.signal,
-      },
-      { delaysMs: [350, 1000], signal: params.signal },
-    );
-    if (resp.status !== 429 || attempt >= TTS_RATE_LIMIT_RETRY_DELAYS_MS.length || params.signal.aborted) {
-      return resp;
-    }
-    const waitMs = parseRetryAfterMs(resp.headers, TTS_RATE_LIMIT_RETRY_DELAYS_MS[attempt]!);
-    await resp.body?.cancel().catch(() => {});
-    await sleepAbortable(waitMs, params.signal);
-  }
-  return resp!;
+      }),
+    {
+      signal: params.signal,
+      delaysMs: [350, 1000],
+      retryOn5xx: Boolean(retryOpts?.retryOn5xx),
+      retryOn429: true,
+      rateLimitDelaysMs: TTS_RATE_LIMIT_RETRY_DELAYS_MS,
+      maxRetryAfterMs: TTS_MAX_RETRY_AFTER_MS,
+    },
+  );
 }
 
 // OpenSpeech sends newline-delimited JSON, independent of HTTP chunk boundaries.
@@ -551,6 +515,9 @@ function decodeVolcengineAudio(resp: Response, format: TtsStreamFormat): Respons
   const audio = resp.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       pending += decoder.decode(chunk, { stream: true });
+      if (pending.length > MAX_VOLCENGINE_LINE_BYTES) {
+        throw new Error('OpenSpeech packet exceeds maximum size');
+      }
       const lines = pending.split('\n');
       pending = lines.pop()!;
       for (const line of lines) {
@@ -587,8 +554,9 @@ function decodeVolcengineAudio(resp: Response, format: TtsStreamFormat): Respons
 export async function fetchTtsWithSmartFallback(
   params: ResolvedTtsRequestParams,
   format: TtsStreamFormat,
+  opts?: { retryOn5xx?: boolean },
 ): Promise<{ resp: Response; detail: string; usedVoice: string }> {
-  let resp = await fetchTtsWith429Retry(params, format);
+  let resp = await fetchTtsWith429Retry(params, format, undefined, opts);
   if (resp.ok) {
     if (params.isVolcengine) resp = decodeVolcengineAudio(resp, format);
     return { resp, detail: '', usedVoice: params.resolvedVoice };
@@ -604,7 +572,7 @@ export async function fetchTtsWithSmartFallback(
     !params.signal.aborted
   ) {
     await resp.body?.cancel().catch(() => {});
-    resp = await fetchTtsWith429Retry(params, format, { overrideVoice: params.defaultFishRefFallback });
+    resp = await fetchTtsWith429Retry(params, format, { overrideVoice: params.defaultFishRefFallback }, opts);
     if (resp.ok) {
       return { resp, detail: '', usedVoice: params.defaultFishRefFallback ?? '' };
     }
@@ -615,7 +583,7 @@ export async function fetchTtsWithSmartFallback(
     // 1. If non-default speed was sent, retry without speed first (e.g. :free tier rejecting speed param).
     if (params.speed !== 1) {
       await resp.body?.cancel().catch(() => {});
-      resp = await fetchTtsWith429Retry(params, format, { includeSpeed: false });
+      resp = await fetchTtsWith429Retry(params, format, { includeSpeed: false }, opts);
       if (resp.ok) {
         return { resp, detail: '', usedVoice };
       }
@@ -629,7 +597,7 @@ export async function fetchTtsWithSmartFallback(
         resp = await fetchTtsWith429Retry(params, format, {
           overrideVoice: params.defaultOpenRouterVoiceFallback,
           includeSpeed: false,
-        });
+        }, opts);
         if (resp.ok) {
           return { resp, detail: '', usedVoice: params.defaultOpenRouterVoiceFallback };
         }
@@ -641,7 +609,7 @@ export async function fetchTtsWithSmartFallback(
         resp = await fetchTtsWith429Retry(params, format, {
           overrideVoice: null,
           includeSpeed: false,
-        });
+        }, opts);
         if (resp.ok) {
           return { resp, detail: '', usedVoice: '' };
         }

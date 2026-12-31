@@ -1,10 +1,17 @@
 import { createHmac } from 'node:crypto';
-import { assertSafeFetchUrl } from '../../connectors/local-mcp.js';
 import type { FetchLike } from '../../kernel/providers/types.js';
 import type { HostDatabase } from '../../storage/db.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
 import { uuid } from '../../util/ids.js';
+import {
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseText,
+} from '../../util/ssrf.js';
 import type { InstalledPluginRecord } from '../types.js';
+
+const NATIVE_FETCH = globalThis.fetch as unknown as FetchLike;
+const MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
 
 export type WebhookResult = {
   ok: boolean;
@@ -92,7 +99,7 @@ export async function fireWebhook(
 
   const allowLocalhost = Boolean(isAdmin && plugin.config.allowLocalhost);
   try {
-    const parsed = await assertSafeFetchUrl(targetUrl, allowLocalhost);
+    const { url: parsed, addresses } = await assertSafeFetchAddresses(targetUrl, allowLocalhost);
     const bodyStr = JSON.stringify({
       event: eventName,
       agentId,
@@ -110,9 +117,15 @@ export async function fireWebhook(
       headers['x-rokbot-signature-256'] = `sha256=${sig}`;
     }
 
+    const activeFetch = getFetchImpl();
+    const isCustomOrMockedFetch = activeFetch !== NATIVE_FETCH;
+    const transportFetch: FetchLike = !isCustomOrMockedFetch
+      ? (createPinnedFetch(addresses, { defaultMethod: 'POST' }) as FetchLike)
+      : activeFetch;
+
     const started = Date.now();
     const resp = await fetchWithTransientRetry(
-      getFetchImpl(),
+      transportFetch,
       parsed.toString(),
       {
         method: 'POST',
@@ -123,7 +136,16 @@ export async function fireWebhook(
       },
       { delaysMs: [350] },
     );
-    const text = await resp.text();
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${resp.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    const { text } = await readBoundedResponseText(resp, MAX_WEBHOOK_RESPONSE_BYTES).catch(() => ({
+      text: '',
+      truncated: false,
+    }));
     const latencyMs = Date.now() - started;
 
     if (dbHook) {

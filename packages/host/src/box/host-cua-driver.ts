@@ -218,7 +218,7 @@ export function normalizeHostCuaAction(rawAction: string): string {
 
 export interface HostCuaExecutorOptions {
   osDriver?: HostOsDriver;
-  execFn?: (req: BoxdExecRequest) => Promise<BoxdExecResult>;
+  execFn?: (req: BoxdExecRequest, signal?: AbortSignal) => Promise<BoxdExecResult>;
 }
 
 /** In-process only. These options never come from action JSON or go to a paired desktop. */
@@ -229,7 +229,7 @@ export interface HostCuaExecutionOptions {
 
 export class HostCuaExecutor {
   readonly osDriver: HostOsDriver;
-  private readonly execFn?: (req: BoxdExecRequest) => Promise<BoxdExecResult>;
+  private readonly execFn?: (req: BoxdExecRequest, signal?: AbortSignal) => Promise<BoxdExecResult>;
   private displayCache?: { expiresAt: number; displays: Promise<HostDisplayInfo[]> };
   private readonly screenHashes = new Map<string, string>();
   private emergencyStopped = false;
@@ -260,16 +260,21 @@ export class HostCuaExecutor {
     this.emergencyStopped = false;
   }
 
-  private getDisplays(): Promise<HostDisplayInfo[]> {
+  private getDisplays(signal?: AbortSignal): Promise<HostDisplayInfo[]> {
     const now = Date.now();
-    if (this.displayCache && now < this.displayCache.expiresAt) return this.displayCache.displays;
-    // Share in-flight enumeration as well as the short-lived result.
-    const displays = this.osDriver.getDisplays().catch((error) => {
-      if (this.displayCache?.displays === displays) this.displayCache = undefined;
-      throw error;
-    });
-    this.displayCache = { expiresAt: now + DISPLAY_CACHE_TTL_MS, displays };
-    return displays;
+    let displaysPromise: Promise<HostDisplayInfo[]>;
+    if (this.displayCache && now < this.displayCache.expiresAt) {
+      displaysPromise = this.displayCache.displays;
+    } else {
+      // Share in-flight enumeration as well as the short-lived result.
+      const displays = this.osDriver.getDisplays().catch((error) => {
+        if (this.displayCache?.displays === displays) this.displayCache = undefined;
+        throw error;
+      });
+      this.displayCache = { expiresAt: now + DISPLAY_CACHE_TTL_MS, displays };
+      displaysPromise = displays;
+    }
+    return signal ? raceWithAbort(displaysPromise, signal, 'CUA displays') : displaysPromise;
   }
 
   private screenPayload(shot: HostScreenshotOutput, ifNoneMatchHash: unknown, onFrame?: HostCuaExecutionOptions['onFrame']) {
@@ -301,8 +306,9 @@ export class HostCuaExecutor {
   private async resolveDisplay(
     displayId?: string,
     cachedDisplays?: HostDisplayInfo[],
+    signal?: AbortSignal,
   ): Promise<HostDisplayInfo | null> {
-    const displays = cachedDisplays ?? (await this.getDisplays());
+    const displays = cachedDisplays ?? (await this.getDisplays(signal));
     if (displays.length === 0) return null;
     return (
       (displayId ? displays.find((d) => d.id === displayId || d.name === displayId) : undefined) ??
@@ -317,15 +323,16 @@ export class HostCuaExecutor {
     coordinateSpace?: unknown,
     displayId?: string,
     cachedDisplays?: HostDisplayInfo[],
+    signal?: AbortSignal,
   ): Promise<{ x: number; y: number }> {
     const rawX = Number(x);
     const rawY = Number(y);
     if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
       throw new Error(`Invalid coordinates (${String(x)}, ${String(y)})`);
     }
-    const displays = cachedDisplays ?? (await this.getDisplays());
+    const displays = cachedDisplays ?? (await this.getDisplays(signal));
     if (coordinateSpace === 'normalized') {
-      const disp = await this.resolveDisplay(displayId, displays);
+      const disp = await this.resolveDisplay(displayId, displays, signal);
       if (disp) {
         const clampedX = Math.max(0, Math.min(999, rawX));
         const clampedY = Math.max(0, Math.min(999, rawY));
@@ -422,22 +429,22 @@ export class HostCuaExecutor {
 
     switch (action) {
       case 'cua_displays': {
-        const displays = await this.getDisplays();
+        const displays = await this.getDisplays(signal);
         return { displays };
       }
 
       case 'cua_permissions': {
-        const permissions = await this.osDriver.getPermissions();
+        const permissions = await raceWithAbort(this.osDriver.getPermissions(), signal, 'CUA permissions');
         return { permissions };
       }
 
       case 'cua_active_window': {
-        const window = await this.osDriver.getActiveWindow();
+        const window = await raceWithAbort(this.osDriver.getActiveWindow(), signal, 'CUA active window');
         return { window, data: { window } };
       }
 
       case 'cua_list_windows': {
-        const windows = await this.osDriver.listWindows();
+        const windows = await raceWithAbort(this.osDriver.listWindows(), signal, 'CUA list windows');
         return { windows };
       }
 
@@ -448,7 +455,11 @@ export class HostCuaExecutor {
         if (!windowId && !appName && !title) {
           throw new Error('focus_window requires windowId, appName, or title');
         }
-        const focused = await this.osDriver.focusWindow({ windowId, appName, title });
+        const focused = await raceWithAbort(
+          this.osDriver.focusWindow({ windowId, appName, title }),
+          signal,
+          'CUA focus window',
+        );
         return { focused };
       }
 
@@ -461,7 +472,11 @@ export class HostCuaExecutor {
         if (!appName && !appPath) {
           throw new Error('launch_app requires appName or path');
         }
-        return await this.osDriver.launchApp({ appName, path: appPath, args: launchArgs });
+        return await raceWithAbort(
+          this.osDriver.launchApp({ appName, path: appPath, args: launchArgs }),
+          signal,
+          'CUA launch app',
+        );
       }
 
       case 'cua_screenshot': {
@@ -469,7 +484,12 @@ export class HostCuaExecutor {
           typeof args.scale === 'number' && Number.isFinite(args.scale) && args.scale > 0 && args.scale <= 1
             ? args.scale
             : 1;
-        return this.screenPayload(await this.osDriver.screenshot({ ...screenOptions(args), scale }), args.ifNoneMatchHash, onFrame);
+        const shot = await raceWithAbort(
+          this.osDriver.screenshot({ ...screenOptions(args), scale }),
+          signal,
+          'CUA screenshot',
+        );
+        return this.screenPayload(shot, args.ifNoneMatchHash, onFrame);
       }
 
       case 'cua_ui_tree': {
@@ -481,19 +501,23 @@ export class HostCuaExecutor {
           typeof args.maxNodes === 'number' && Number.isFinite(args.maxNodes)
             ? Math.min(500, Math.max(10, Math.round(args.maxNodes)))
             : 120;
-        return await this.osDriver.getUiTree({ maxDepth, maxNodes });
+        return await raceWithAbort(this.osDriver.getUiTree({ maxDepth, maxNodes }), signal, 'CUA UI tree');
       }
 
       case 'cua_observe': {
         const [displays, shot, activeWindow, uiTree] = await Promise.all([
-          cachedDisplays ?? this.getDisplays(),
-          this.osDriver.screenshot(screenOptions(args)),
-          this.osDriver.getActiveWindow().catch(() => {
+          cachedDisplays ? Promise.resolve(cachedDisplays) : this.getDisplays(signal),
+          raceWithAbort(this.osDriver.screenshot(screenOptions(args)), signal, 'CUA observe screenshot'),
+          raceWithAbort(this.osDriver.getActiveWindow(), signal, 'CUA observe active window').catch((err) => {
+            if (signal.aborted) throw err;
             this.displayCache = undefined;
             return null;
           }),
           args.includeUiTree === true
-            ? this.dispatch('cua_ui_tree', args, signal).catch(() => ({ appName: '', windowTitle: '', nodes: [] }))
+            ? this.dispatch('cua_ui_tree', args, signal).catch((err) => {
+                if (signal.aborted) throw err;
+                return { appName: '', windowTitle: '', nodes: [] };
+              })
             : undefined,
         ]);
         return {
@@ -512,8 +536,8 @@ export class HostCuaExecutor {
           typeof args.quality === 'number' && Number.isFinite(args.quality)
             ? Math.min(100, Math.max(10, Math.round(args.quality)))
             : 90;
-        const displays = await this.getDisplays();
-        const disp = await this.resolveDisplay(displayId, displays);
+        const displays = await this.getDisplays(signal);
+        const disp = await this.resolveDisplay(displayId, displays, signal);
         const fullW = disp?.width ?? 1440;
         const fullH = disp?.height ?? 900;
         const dispX = disp?.x ?? 0;
@@ -549,14 +573,22 @@ export class HostCuaExecutor {
             ? Math.min(2560, Math.max(64, Math.round(args.targetWidth)))
             : Math.min(2048, Math.max(cropW, 1024));
 
-        const fullShot = await this.osDriver.screenshot({ displayId, format, quality, scale: 1 });
+        const fullShot = await raceWithAbort(
+          this.osDriver.screenshot({ displayId, format, quality, scale: 1 }),
+          signal,
+          'CUA zoom screenshot',
+        );
         const cropped = this.osDriver.cropAndScaleImage
-          ? await this.osDriver.cropAndScaleImage(
-              fullShot.bytes,
-              fullShot.contentType,
-              { x: cropX, y: cropY, width: cropW, height: cropH },
-              { width: fullShot.logicalWidth, height: fullShot.logicalHeight },
-              { targetWidth, format, quality },
+          ? await raceWithAbort(
+              this.osDriver.cropAndScaleImage(
+                fullShot.bytes,
+                fullShot.contentType,
+                { x: cropX, y: cropY, width: cropW, height: cropH },
+                { width: fullShot.logicalWidth, height: fullShot.logicalHeight },
+                { targetWidth, format, quality },
+              ),
+              signal,
+              'CUA zoom crop',
             )
           : {
               bytes: fullShot.bytes,
@@ -582,13 +614,17 @@ export class HostCuaExecutor {
 
       case 'cua_ax_press': {
         const res = this.osDriver.axPress
-          ? await this.osDriver.axPress({
-              pid: typeof args.pid === 'number' ? args.pid : undefined,
-              role: typeof args.role === 'string' ? args.role : undefined,
-              title: typeof args.title === 'string' ? args.title : undefined,
-              x: typeof args.x === 'number' ? args.x : undefined,
-              y: typeof args.y === 'number' ? args.y : undefined,
-            })
+          ? await raceWithAbort(
+              this.osDriver.axPress({
+                pid: typeof args.pid === 'number' ? args.pid : undefined,
+                role: typeof args.role === 'string' ? args.role : undefined,
+                title: typeof args.title === 'string' ? args.title : undefined,
+                x: typeof args.x === 'number' ? args.x : undefined,
+                y: typeof args.y === 'number' ? args.y : undefined,
+              }),
+              signal,
+              'CUA axPress',
+            )
           : { ok: false, fallbackRequired: true, detail: 'AXPress unavailable' };
         if (res.ok) return { ...res, method: 'ax-press' };
         if (args.fallbackToClick !== false && typeof args.x === 'number' && typeof args.y === 'number') {
@@ -596,8 +632,13 @@ export class HostCuaExecutor {
             args.x, args.y, args.coordinateSpace,
             typeof args.displayId === 'string' ? args.displayId : undefined,
             cachedDisplays,
+            signal,
           );
-          await this.osDriver.executeInput({ type: 'mouseClick', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+          await raceWithAbort(
+            this.osDriver.executeInput({ type: 'mouseClick', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }),
+            signal,
+            'CUA axPress click fallback',
+          );
           return { ok: true, pressed: false, method: 'click-fallback', x: pt.x, y: pt.y, detail: res.detail };
         }
         return { ok: false, fallbackRequired: res.fallbackRequired !== false, detail: res.detail };
@@ -624,7 +665,7 @@ export class HostCuaExecutor {
           typeof args.settleMs === 'number' && Number.isFinite(args.settleMs)
             ? Math.min(3000, Math.max(0, Math.round(args.settleMs)))
             : undefined;
-        const batchDisplays = cachedDisplays ?? (await this.getDisplays());
+        const batchDisplays = cachedDisplays ?? (await this.getDisplays(signal));
         const stepResults: Array<{ index: number; ok: boolean; [key: string]: unknown }> = [];
         let stoppedReason: 'completed' | 'no_visible_change' | 'step_error' | 'aborted' = 'completed';
         let stoppedAtStep: number | undefined;
@@ -759,7 +800,7 @@ export class HostCuaExecutor {
         const displayId = options.displayId ?? lastDisplayId;
         const finalShot = after && displayId === lastDisplayId
           ? after
-          : await this.osDriver.screenshot({ ...options, displayId });
+          : await raceWithAbort(this.osDriver.screenshot({ ...options, displayId }), signal, 'CUA final screenshot');
         if (signal.aborted) return { ...summary, ok: false, stoppedReason: 'aborted', stoppedAtStep: rawSteps.length - 1 };
         return { ...summary, ...this.screenPayload(finalShot, args.ifNoneMatchHash, onFrame) };
       }
@@ -771,8 +812,9 @@ export class HostCuaExecutor {
           args.coordinateSpace,
           typeof args.displayId === 'string' ? args.displayId : undefined,
           cachedDisplays,
+          signal,
         );
-        await this.osDriver.executeInput({ type: 'mouseMove', x, y });
+        await raceWithAbort(this.osDriver.executeInput({ type: 'mouseMove', x, y }), signal, 'CUA mouseMove');
         return { x, y };
       }
 
@@ -783,8 +825,13 @@ export class HostCuaExecutor {
           args.coordinateSpace,
           typeof args.displayId === 'string' ? args.displayId : undefined,
           cachedDisplays,
+          signal,
         );
-        await this.osDriver.executeInput({ type: 'mouseClick', x, y, button: 'left', clickCount: 2 });
+        await raceWithAbort(
+          this.osDriver.executeInput({ type: 'mouseClick', x, y, button: 'left', clickCount: 2 }),
+          signal,
+          'CUA doubleClick',
+        );
         return { x, y, button: 'left', clickCount: 2 };
       }
 
@@ -795,8 +842,13 @@ export class HostCuaExecutor {
           args.coordinateSpace,
           typeof args.displayId === 'string' ? args.displayId : undefined,
           cachedDisplays,
+          signal,
         );
-        await this.osDriver.executeInput({ type: 'mouseClick', x, y, button: 'right', clickCount: 1 });
+        await raceWithAbort(
+          this.osDriver.executeInput({ type: 'mouseClick', x, y, button: 'right', clickCount: 1 }),
+          signal,
+          'CUA rightClick',
+        );
         return { x, y, button: 'right', clickCount: 1 };
       }
 
@@ -807,34 +859,43 @@ export class HostCuaExecutor {
           args.coordinateSpace,
           typeof args.displayId === 'string' ? args.displayId : undefined,
           cachedDisplays,
+          signal,
         );
         const button =
           args.button === 'right' ? 'right' : args.button === 'middle' ? 'middle' : 'left';
         const clickCountRaw = Number(args.clickCount ?? 1);
         const clickCount: 1 | 2 | 3 = clickCountRaw >= 3 ? 3 : clickCountRaw === 2 ? 2 : 1;
-        await this.osDriver.executeInput({ type: 'mouseClick', x, y, button, clickCount });
+        await raceWithAbort(
+          this.osDriver.executeInput({ type: 'mouseClick', x, y, button, clickCount }),
+          signal,
+          'CUA click',
+        );
         return { x, y, button, clickCount };
       }
 
       case 'cua_drag': {
-        const displays = cachedDisplays ?? (await this.getDisplays());
+        const displays = cachedDisplays ?? (await this.getDisplays(signal));
         const dispId = typeof args.displayId === 'string' ? args.displayId : undefined;
-        const from = await this.resolveCoordinates(args.fromX, args.fromY, args.coordinateSpace, dispId, displays);
-        const to = await this.resolveCoordinates(args.toX, args.toY, args.coordinateSpace, dispId, displays);
+        const from = await this.resolveCoordinates(args.fromX, args.fromY, args.coordinateSpace, dispId, displays, signal);
+        const to = await this.resolveCoordinates(args.toX, args.toY, args.coordinateSpace, dispId, displays, signal);
         const button = args.button === 'right' ? 'right' : 'left';
         const durationMs =
           typeof args.durationMs === 'number' && Number.isFinite(args.durationMs)
             ? Math.min(5000, Math.max(0, Math.round(args.durationMs)))
             : 250;
-        await this.osDriver.executeInput({
-          type: 'mouseDrag',
-          fromX: from.x,
-          fromY: from.y,
-          toX: to.x,
-          toY: to.y,
-          button,
-          durationMs,
-        });
+        await raceWithAbort(
+          this.osDriver.executeInput({
+            type: 'mouseDrag',
+            fromX: from.x,
+            fromY: from.y,
+            toX: to.x,
+            toY: to.y,
+            button,
+            durationMs,
+          }),
+          signal,
+          'CUA drag',
+        );
         return { fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, button, durationMs };
       }
 
@@ -845,9 +906,14 @@ export class HostCuaExecutor {
           args.coordinateSpace,
           typeof args.displayId === 'string' ? args.displayId : undefined,
           cachedDisplays,
+          signal,
         );
         const { deltaX, deltaY } = resolveScrollDeltas(args);
-        await this.osDriver.executeInput({ type: 'mouseScroll', x, y, deltaX, deltaY });
+        await raceWithAbort(
+          this.osDriver.executeInput({ type: 'mouseScroll', x, y, deltaX, deltaY }),
+          signal,
+          'CUA scroll',
+        );
         return { x, y, deltaX, deltaY };
       }
 
@@ -861,7 +927,11 @@ export class HostCuaExecutor {
           typeof args.delayMs === 'number' && Number.isFinite(args.delayMs)
             ? Math.min(200, Math.max(0, Math.round(args.delayMs)))
             : 0;
-        const res = await this.osDriver.executeInput({ type: 'typeText', text, delayMs });
+        const res = await raceWithAbort(
+          this.osDriver.executeInput({ type: 'typeText', text, delayMs }),
+          signal,
+          'CUA typeText',
+        );
         return { typedLength: text.length, ...(res.method ? { method: res.method } : {}) };
       }
 
@@ -876,15 +946,19 @@ export class HostCuaExecutor {
           keys = [...mods, args.key.trim()];
         }
         assertSafeHotkey(keys, args.allowDangerous === true);
-        await this.osDriver.executeInput(
-          { type: 'hotkey', keys },
-          { allowDangerous: args.allowDangerous === true },
+        await raceWithAbort(
+          this.osDriver.executeInput(
+            { type: 'hotkey', keys },
+            { allowDangerous: args.allowDangerous === true },
+          ),
+          signal,
+          'CUA hotkey',
         );
         return { keys };
       }
 
       case 'cua_clipboard_read': {
-        return await this.osDriver.clipboardGet();
+        return await raceWithAbort(this.osDriver.clipboardGet(), signal, 'CUA clipboardGet');
       }
 
       case 'cua_clipboard_write': {
@@ -892,7 +966,7 @@ export class HostCuaExecutor {
         if (text.length > MAX_TEXT_LENGTH * 10) {
           throw new Error('Clipboard text exceeds safety limit');
         }
-        await this.osDriver.clipboardSet(text);
+        await raceWithAbort(this.osDriver.clipboardSet(text), signal, 'CUA clipboardSet');
         return { length: text.length };
       }
 
@@ -911,12 +985,19 @@ export class HostCuaExecutor {
         const cmdArgs = Array.isArray(args.args)
           ? args.args.filter((a): a is string => typeof a === 'string')
           : undefined;
-        const res = await this.execFn({
-          cmd: cmdArgs && cmdArgs.length > 0 ? [command, ...cmdArgs] : command,
-          cwd: typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined,
-          timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
-          maxOutputBytes: typeof args.maxOutputBytes === 'number' ? args.maxOutputBytes : undefined,
-        });
+        const res = await raceWithAbort(
+          this.execFn(
+            {
+              cmd: cmdArgs && cmdArgs.length > 0 ? [command, ...cmdArgs] : command,
+              cwd: typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined,
+              timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+              maxOutputBytes: typeof args.maxOutputBytes === 'number' ? args.maxOutputBytes : undefined,
+            },
+            signal,
+          ),
+          signal,
+          'CUA localExec',
+        );
         const data = {
           exitCode: res.exitCode,
           stdout: res.stdout,
@@ -946,7 +1027,11 @@ export class HostCuaExecutor {
           typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
             ? Math.min(120_000, Math.max(1_000, Math.round(args.timeoutMs)))
             : undefined;
-        const res = await this.osDriver.callTryCuaDriver(subTool, subArgs, { timeoutMs, signal });
+        const res = await raceWithAbort(
+          this.osDriver.callTryCuaDriver(subTool, subArgs, { timeoutMs, signal }),
+          signal,
+          'CUA driver call',
+        );
         return {
           ok: res.ok,
           engine: 'trycua-driver',

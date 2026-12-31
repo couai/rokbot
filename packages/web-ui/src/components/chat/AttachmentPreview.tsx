@@ -658,10 +658,101 @@ export const AudioNowPlayingModal: React.FC<{
 };
 
 function base64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
-  const bin = atob(b64);
+  const clean = b64.includes(',') ? b64.split(',').pop() || '' : b64;
+  const bin = atob(clean);
   const bytes = new Uint8Array(new ArrayBuffer(bin.length));
   for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
   return bytes;
+}
+
+export function isPdfMagicHeader(bytes: Uint8Array): boolean {
+  let start = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    start = 3;
+  }
+  const limit = Math.min(bytes.length, start + 16);
+  while (start < limit && (bytes[start] === 0x20 || bytes[start] === 0x09 || bytes[start] === 0x0a || bytes[start] === 0x0d)) {
+    start += 1;
+  }
+  return (
+    bytes.length >= start + 5 &&
+    bytes[start] === 0x25 && // %
+    bytes[start + 1] === 0x50 && // P
+    bytes[start + 2] === 0x44 && // D
+    bytes[start + 3] === 0x46 && // F
+    bytes[start + 4] === 0x2d // -
+  );
+}
+
+export function createPdfBlobUrlFromBytes(bytes: Uint8Array<ArrayBuffer>): string {
+  if (typeof URL.createObjectURL !== 'function') return '';
+  const blob = new Blob([bytes], { type: 'application/pdf' });
+  return URL.createObjectURL(blob);
+}
+
+export function createPdfBlobUrlFromBase64(b64: string): string {
+  return createPdfBlobUrlFromBytes(base64ToUint8Array(b64));
+}
+
+const UNSAFE_PDF_MIME_TYPES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'text/xml',
+  'application/xml',
+]);
+
+export async function fetchVerifiedPdfBlobUrl(
+  url: string,
+  options?: { signal?: AbortSignal; invalidPdfMessage?: string },
+): Promise<string> {
+  const trimmed = url.trim();
+  if (!trimmed) {
+    throw new Error(options?.invalidPdfMessage ?? 'PDF source unavailable');
+  }
+  if (trimmed.startsWith('data:')) {
+    const match = /^data:([^;,]+)?(;base64)?,(.*)$/is.exec(trimmed);
+    if (!match) {
+      throw new Error(options?.invalidPdfMessage ?? 'Invalid PDF data URL');
+    }
+    const mime = (match[1] ?? '').trim().toLowerCase();
+    if (mime && mime !== 'application/pdf') {
+      throw new Error(options?.invalidPdfMessage ?? `Unexpected PDF MIME type: ${mime}`);
+    }
+    const isBase64 = Boolean(match[2]);
+    const payload = match[3] ?? '';
+    let bytes: Uint8Array<ArrayBuffer>;
+    if (isBase64) {
+      bytes = base64ToUint8Array(payload);
+    } else {
+      const encoded = new TextEncoder().encode(decodeURIComponent(payload));
+      bytes = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+      bytes.set(encoded);
+    }
+    if (!mime && !isPdfMagicHeader(bytes)) {
+      throw new Error(options?.invalidPdfMessage ?? 'Response is not a valid PDF document');
+    }
+    const blobUrl = createPdfBlobUrlFromBytes(bytes);
+    if (!blobUrl) throw new Error(options?.invalidPdfMessage ?? 'Blob URL creation unavailable');
+    return blobUrl;
+  }
+
+  const resp = await fetch(trimmed, { credentials: 'include', signal: options?.signal });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const ct = (resp.headers?.get?.('content-type') || '').split(';')[0]?.trim().toLowerCase() ?? '';
+  if (UNSAFE_PDF_MIME_TYPES.has(ct)) {
+    throw new Error(options?.invalidPdfMessage ?? `Refusing unsafe MIME type for PDF: ${ct}`);
+  }
+  const buf = await resp.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  if (ct !== 'application/pdf' && !isPdfMagicHeader(bytes)) {
+    throw new Error(options?.invalidPdfMessage ?? 'Response is not a valid PDF document');
+  }
+  const blobUrl = createPdfBlobUrlFromBytes(bytes);
+  if (!blobUrl) throw new Error(options?.invalidPdfMessage ?? 'Blob URL creation unavailable');
+  return blobUrl;
 }
 
 export const DocumentPreviewModal: React.FC<{
@@ -692,6 +783,7 @@ export const DocumentPreviewModal: React.FC<{
     if (!open) return;
     let cancelled = false;
     let createdBlobUrl: string | null = null;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     setLoading(true);
     setError(null);
     setTextContent('');
@@ -700,13 +792,9 @@ export const DocumentPreviewModal: React.FC<{
     setCopied(false);
 
     const makePdfBlobUrl = (bytes: Uint8Array<ArrayBuffer>): string => {
-      if (typeof URL.createObjectURL === 'function') {
-        const blob = new Blob([bytes], { type: 'application/pdf' });
-        const url = URL.createObjectURL(blob);
-        createdBlobUrl = url;
-        return url;
-      }
-      return streamUrl || '';
+      const url = createPdfBlobUrlFromBytes(bytes);
+      if (url) createdBlobUrl = url;
+      return url;
     };
 
     const load = async () => {
@@ -725,35 +813,41 @@ export const DocumentPreviewModal: React.FC<{
           }
         }
         if (streamUrl) {
+          let fetchErr: unknown = null;
           try {
-            const resp = await fetch(streamUrl, { credentials: 'include' });
-            if (resp.ok) {
-              const bytes = new Uint8Array(await resp.arrayBuffer());
-              const url = makePdfBlobUrl(bytes);
-              if (!cancelled) {
-                setPdfBlobUrl(url);
-                setLoading(false);
-              }
+            const url = await fetchVerifiedPdfBlobUrl(streamUrl, {
+              signal: controller?.signal,
+              invalidPdfMessage: bi('响应内容不是有效的 PDF 文档', 'Response is not a valid PDF document', lang),
+            });
+            if (cancelled) {
+              if (url && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
               return;
             }
-          } catch {
-            // fall through to chunk fallback or streamUrl directly
+            createdBlobUrl = url;
+            setPdfBlobUrl(url);
+            setLoading(false);
+            return;
+          } catch (err) {
+            fetchErr = err;
           }
           if (path) {
             try {
               const chunkUrl = await loadAttachmentBlobUrlViaChunks(agentId, path, 'application/pdf');
               if (chunkUrl && !cancelled) {
-                createdBlobUrl = chunkUrl;
                 setPdfBlobUrl(chunkUrl);
                 setLoading(false);
                 return;
               }
             } catch {
-              // fall through to raw streamUrl
+              // fall through to error state (never render raw streamUrl directly)
             }
           }
           if (!cancelled) {
-            setPdfBlobUrl(streamUrl);
+            setError(
+              fetchErr instanceof Error
+                ? fetchErr.message
+                : bi('无法预览 PDF', 'PDF preview unavailable', lang),
+            );
             setLoading(false);
           }
           return;
@@ -762,7 +856,6 @@ export const DocumentPreviewModal: React.FC<{
           try {
             const chunkUrl = await loadAttachmentBlobUrlViaChunks(agentId, path, 'application/pdf');
             if (chunkUrl && !cancelled) {
-              createdBlobUrl = chunkUrl;
               setPdfBlobUrl(chunkUrl);
               setLoading(false);
               return;
@@ -839,6 +932,7 @@ export const DocumentPreviewModal: React.FC<{
     void load();
     return () => {
       cancelled = true;
+      controller?.abort();
       if (createdBlobUrl && typeof URL.revokeObjectURL === 'function') {
         URL.revokeObjectURL(createdBlobUrl);
       }
@@ -1010,6 +1104,13 @@ export const DocumentPreviewModal: React.FC<{
           loading ? (
             <div className="py-12 flex justify-center text-[var(--rok-text-muted)]">
               <Loader2 className="w-5 h-5 animate-spin" />
+            </div>
+          ) : error ? (
+            <div
+              data-testid="doc-preview-pdf-error"
+              className="p-4 rounded-[12px] bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] text-[13px]"
+            >
+              {error}
             </div>
           ) : pdfBlobUrl ? (
             <iframe

@@ -1,3 +1,4 @@
+import type Database from 'better-sqlite3';
 import type { AutoApproveAuditEntry, AutoApproveRule, BotToolPermissions, ToolPermissionLevel } from '@rokbot/protocol';
 import {
   isValidMachinePermissionKey,
@@ -7,7 +8,218 @@ import {
 } from '../../storage/db.js';
 import { HttpError } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
-import { safeJson } from './records.js';
+import { HOST_ONLY_CONNECTOR_IDS, isHostOnlyConnectorMeta, isHostOnlyConnectorRow, safeJson } from './records.js';
+import {
+  BOX_BROWSER_TOOLS,
+  BOX_DISABLED_TOOLS,
+  BOX_GUI_TOOLS,
+  BOX_MUTATING_TOOLS,
+  BOX_POLICY_EXTRA_TOOLS,
+  BOX_READ_ONLY_TOOLS,
+  BOX_VNC_TOOLS,
+} from '../../kernel/tools/policy.js';
+import { isAnyComputerControlToolName } from '../../kernel/computer-tools.js';
+
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const PERMISSION_RANK: Record<ToolPermissionLevel, number> = {
+  deny: 0,
+  ask: 1,
+  allow: 2,
+};
+const PRIVILEGED_CONNECTOR_IDS = new Set(['box', 'computer', 'cua-driver']);
+const PRIVILEGED_KERNEL_TOOL_PREFIXES = ['box_', 'acp_', 'cua_', 'computer_', 'oasis_', 'plg_cua_driver_'];
+const PRIVILEGED_KERNEL_TOOLS_LOWER = new Set(
+  [
+    'await_shell',
+    'edit_files_batch',
+    'local_exec',
+    'send_file',
+    'computer_driver',
+    ...BOX_MUTATING_TOOLS,
+    ...BOX_READ_ONLY_TOOLS,
+    ...BOX_POLICY_EXTRA_TOOLS,
+    ...BOX_DISABLED_TOOLS,
+    ...BOX_GUI_TOOLS,
+    ...BOX_VNC_TOOLS,
+    ...BOX_BROWSER_TOOLS,
+  ].map((t) => t.toLowerCase()),
+);
+
+const isPlainObj = (val: unknown): val is Record<string, unknown> =>
+  Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+
+const isValidLevel = (v: unknown): v is ToolPermissionLevel =>
+  v === 'allow' || v === 'ask' || v === 'deny';
+
+function stripConnPrefixLower(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  return lower.startsWith('conn_') ? lower.slice(5) : lower;
+}
+
+export function isPrivilegedConnectorIdForMember(db: HostDatabase, rawConnectorId: string): boolean {
+  const trimmed = rawConnectorId.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  const bare = stripConnPrefixLower(trimmed);
+  if (PRIVILEGED_CONNECTOR_IDS.has(bare)) return true;
+  if (isHostOnlyConnectorMeta({ id: bare }) || isHostOnlyConnectorMeta({ id: trimmed })) return true;
+
+  const cache = getPermissionsCache(db.db);
+  syncCacheDataVersion(db.db, cache);
+  if (cache.connTriggersActive) {
+    const cached = cache.privilegedConnectors.get(lower);
+    if (cached !== undefined) return cached;
+  }
+
+  const candidates = bare === lower ? [trimmed] : [trimmed, trimmed.slice(5)];
+  let privileged = false;
+  for (const cid of candidates) {
+    let row = db.db
+      .prepare('SELECT id, catalog_id, kind, category, owner_user_id, shared_with_members FROM connectors WHERE id = ? LIMIT 1')
+      .get(cid) as Record<string, unknown> | undefined;
+    if (!row) {
+      row = db.db
+        .prepare('SELECT id, catalog_id, kind, category, owner_user_id, shared_with_members FROM connectors WHERE lower(id) = lower(?) LIMIT 1')
+        .get(cid) as Record<string, unknown> | undefined;
+    }
+    if (row) {
+      if (isHostOnlyConnectorRow(row) || (row.owner_user_id == null && !row.shared_with_members)) {
+        privileged = true;
+        break;
+      }
+    }
+  }
+  if (cache.connTriggersActive && !db.db.inTransaction) {
+    if (cache.privilegedConnectors.size >= 1024) {
+      cache.privilegedConnectors.clear();
+    }
+    cache.privilegedConnectors.set(lower, privileged);
+  }
+  return privileged;
+}
+
+export function isPrivilegedKernelToolName(rawToolName: string): boolean {
+  const trimmed = rawToolName.trim();
+  if (!trimmed) return false;
+  const colonAsDunder = trimmed.includes(':') ? trimmed.replace(/:/g, '__') : trimmed;
+  const candidates = colonAsDunder === trimmed ? [trimmed] : [trimmed, colonAsDunder];
+
+  for (const candidate of candidates) {
+    const lower = candidate.toLowerCase();
+    if (
+      PRIVILEGED_KERNEL_TOOLS_LOWER.has(lower) ||
+      isAnyComputerControlToolName(candidate) ||
+      isAnyComputerControlToolName(lower) ||
+      PRIVILEGED_KERNEL_TOOL_PREFIXES.some((prefix) => lower.startsWith(prefix))
+    ) {
+      return true;
+    }
+    const sepIdx = candidate.indexOf('__');
+    if (sepIdx > 0) {
+      const prefix = stripConnPrefixLower(candidate.slice(0, sepIdx));
+      if (PRIVILEGED_CONNECTOR_IDS.has(prefix) || HOST_ONLY_CONNECTOR_IDS.has(prefix)) {
+        return true;
+      }
+      const tail = candidate.slice(sepIdx + 2);
+      const tailLower = tail.toLowerCase();
+      if (
+        PRIVILEGED_KERNEL_TOOLS_LOWER.has(tailLower) ||
+        isAnyComputerControlToolName(tail) ||
+        isAnyComputerControlToolName(tailLower) ||
+        PRIVILEGED_KERNEL_TOOL_PREFIXES.some((prefix) => tailLower.startsWith(prefix))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isPrivilegedToolForMember(db: HostDatabase, rawToolName: string): boolean {
+  if (isPrivilegedKernelToolName(rawToolName)) return true;
+  const trimmed = rawToolName.trim();
+  if (!trimmed) return false;
+  const colonAsDunder = trimmed.includes(':') ? trimmed.replace(/:/g, '__') : trimmed;
+  const candidates = colonAsDunder === trimmed ? [trimmed] : [trimmed, colonAsDunder];
+  for (const candidate of candidates) {
+    const sepIdx = candidate.indexOf('__');
+    if (sepIdx > 0) {
+      const prefix = candidate.slice(0, sepIdx).trim();
+      if (prefix && !DANGEROUS_KEYS.has(prefix) && isPrivilegedConnectorIdForMember(db, prefix)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Fail-closed authorization guard for non-admin callers mutating per-bot tool permissions.
+ * Members may tighten permissions ('ask'/'deny'/'inherit') or toggle safe non-privileged MCP
+ * connectors/tools, but may never grant 'allow' to defaultLevel, restricted/host-only
+ * connectors, or local/box/shell/CUA/ACP kernel tools.
+ */
+export function assertCallerCanSetBotToolPermissions(
+  db: HostDatabase,
+  role: 'admin' | 'member',
+  patch: BotToolPermissionsPatch,
+): void {
+  if (role === 'admin') return;
+  if (!isPlainObj(patch)) {
+    throw new HttpError(400, 'tool permissions patch must be a plain object');
+  }
+  if (patch.tools !== undefined && !isPlainObj(patch.tools)) {
+    throw new HttpError(400, 'tools must be a plain object');
+  }
+  if (patch.connectors !== undefined && !isPlainObj(patch.connectors)) {
+    throw new HttpError(400, 'connectors must be a plain object');
+  }
+
+  if (patch.defaultLevel === 'allow') {
+    throw new HttpError(403, 'Admin permission required to set bot default tool permission to allow');
+  }
+
+  if (patch.connectors) {
+    for (const [rawKey, rawVal] of Object.entries(patch.connectors)) {
+      if (DANGEROUS_KEYS.has(rawKey)) continue;
+      const key = rawKey.trim();
+      if (!key || DANGEROUS_KEYS.has(key)) continue;
+      if (rawVal === 'allow' && isPrivilegedConnectorIdForMember(db, key)) {
+        throw new HttpError(403, `Admin permission required to allow restricted connector "${key}"`);
+      }
+    }
+  }
+
+  if (patch.tools) {
+    for (const [rawKey, rawVal] of Object.entries(patch.tools)) {
+      if (DANGEROUS_KEYS.has(rawKey)) continue;
+      const key = rawKey.trim();
+      if (!key || DANGEROUS_KEYS.has(key)) continue;
+      if (rawVal === 'allow' && isPrivilegedToolForMember(db, key)) {
+        throw new HttpError(403, `Admin permission required to allow privileged tool "${key}"`);
+      }
+    }
+  }
+
+  if (patch.permission === 'allow') {
+    const rawToolName = typeof patch.toolName === 'string' ? patch.toolName.trim() : '';
+    const cid =
+      typeof patch.connectorId === 'string' && patch.connectorId.trim()
+        ? patch.connectorId.trim()
+        : typeof patch.serverId === 'string' && patch.serverId.trim()
+          ? patch.serverId.trim()
+          : '';
+    if (cid && !DANGEROUS_KEYS.has(cid) && isPrivilegedConnectorIdForMember(db, cid)) {
+      throw new HttpError(403, `Admin permission required to allow restricted connector "${cid}"`);
+    }
+    if (rawToolName) {
+      const normalizedTool = rawToolName.includes(':') ? rawToolName.replace(/:/g, '__') : rawToolName;
+      if (!DANGEROUS_KEYS.has(normalizedTool) && isPrivilegedToolForMember(db, normalizedTool)) {
+        throw new HttpError(403, `Admin permission required to allow privileged tool "${rawToolName}"`);
+      }
+    }
+  }
+}
 
 export type BotToolPermissionsPatch = {
   defaultLevel?: ToolPermissionLevel;
@@ -43,38 +255,175 @@ export type ToolPermissionRequest = {
   requestId?: string;
 };
 
+type StoredAutoApproveRule = AutoApproveRule & { ownerUserId: string | null };
+
+interface PermissionsCache {
+  triggersAttempted: boolean;
+  rulesTriggersActive: boolean;
+  botTriggersActive: boolean;
+  connTriggersActive: boolean;
+  dataVersion: number;
+  rules: StoredAutoApproveRule[] | null;
+  botPermissions: Map<string, { exists: boolean; permissions: BotToolPermissions }>;
+  privilegedConnectors: Map<string, boolean>;
+}
+
+const permissionsCaches = new WeakMap<Database.Database, PermissionsCache>();
+
+function getDbDataVersion(db: Database.Database | undefined | null): number {
+  if (!db) return 0;
+  try {
+    if (typeof db.pragma === 'function') {
+      const v = db.pragma('data_version', { simple: true });
+      return typeof v === 'number' ? v : Number(v ?? 0);
+    }
+    const row = db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined;
+    return Number(row?.data_version ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+function syncCacheDataVersion(db: Database.Database, cache: PermissionsCache): void {
+  const ver = getDbDataVersion(db);
+  if (ver !== cache.dataVersion) {
+    cache.dataVersion = ver;
+    cache.rules = null;
+    cache.botPermissions.clear();
+    cache.privilegedConnectors.clear();
+  }
+}
+
+function getPermissionsCache(db: Database.Database): PermissionsCache {
+  let cache = permissionsCaches.get(db);
+  if (!cache) {
+    cache = {
+      triggersAttempted: false,
+      rulesTriggersActive: false,
+      botTriggersActive: false,
+      connTriggersActive: false,
+      dataVersion: getDbDataVersion(db),
+      rules: null,
+      botPermissions: new Map(),
+      privilegedConnectors: new Map(),
+    };
+    permissionsCaches.set(db, cache);
+  }
+  if (!cache.triggersAttempted) {
+    cache.triggersAttempted = true;
+    const sqlite = db as Partial<Pick<Database.Database, 'function' | 'exec'>>;
+    if (typeof sqlite.function === 'function' && typeof sqlite.exec === 'function') {
+      try {
+        sqlite.function('__rokbot_perm_rules_inv', () => {
+          cache!.rules = null;
+          return 0;
+        });
+        sqlite.exec(`
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_perm_rules_ins AFTER INSERT ON auto_approve_rules
+          BEGIN SELECT __rokbot_perm_rules_inv(); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_perm_rules_upd AFTER UPDATE ON auto_approve_rules
+          BEGIN SELECT __rokbot_perm_rules_inv(); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_perm_rules_del AFTER DELETE ON auto_approve_rules
+          BEGIN SELECT __rokbot_perm_rules_inv(); END;
+        `);
+        cache.rulesTriggersActive = true;
+      } catch {
+        cache.rulesTriggersActive = false;
+      }
+      try {
+        sqlite.function('__rokbot_perm_bot_inv', () => {
+          cache!.botPermissions.clear();
+          return 0;
+        });
+        sqlite.exec(`
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_perm_bot_ins AFTER INSERT ON bot_tool_permissions
+          BEGIN SELECT __rokbot_perm_bot_inv(); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_perm_bot_upd AFTER UPDATE ON bot_tool_permissions
+          BEGIN SELECT __rokbot_perm_bot_inv(); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_perm_bot_del AFTER DELETE ON bot_tool_permissions
+          BEGIN SELECT __rokbot_perm_bot_inv(); END;
+        `);
+        cache.botTriggersActive = true;
+      } catch {
+        cache.botTriggersActive = false;
+      }
+      try {
+        sqlite.function('__rokbot_perm_conn_inv', () => {
+          cache!.privilegedConnectors.clear();
+          return 0;
+        });
+        sqlite.exec(`
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_perm_conn_ins AFTER INSERT ON connectors
+          BEGIN SELECT __rokbot_perm_conn_inv(); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_perm_conn_upd AFTER UPDATE ON connectors
+          BEGIN SELECT __rokbot_perm_conn_inv(); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_perm_conn_del AFTER DELETE ON connectors
+          BEGIN SELECT __rokbot_perm_conn_inv(); END;
+        `);
+        cache.connTriggersActive = true;
+      } catch {
+        cache.connTriggersActive = false;
+      }
+    }
+  }
+  return cache;
+}
+
 /** Per-bot permissions, scoped auto-approve policy and the resulting audit trail. */
 export class ConnectorPermissions {
   constructor(private readonly db: HostDatabase) {}
 
-  getBotToolPermissions(agentId: string): BotToolPermissions {
+  private readBotToolPermissionsRow(agentId: string): { exists: boolean; permissions: BotToolPermissions } {
+    const cache = getPermissionsCache(this.db.db);
+    syncCacheDataVersion(this.db.db, cache);
+    if (cache.botTriggersActive) {
+      const cached = cache.botPermissions.get(agentId);
+      if (cached) return cached;
+    }
+
     const r = this.db.db
       .prepare('SELECT * FROM bot_tool_permissions WHERE agent_id = ?')
       .get(agentId) as Record<string, unknown> | undefined;
-    if (!r) {
-      return {
-        agentId,
-        defaultLevel: 'ask',
-        tools: {},
-        connectors: {},
-      };
+    const entry: { exists: boolean; permissions: BotToolPermissions } = !r
+      ? {
+          exists: false,
+          permissions: {
+            agentId,
+            defaultLevel: 'ask',
+            tools: {},
+            connectors: {},
+          },
+        }
+      : {
+          exists: true,
+          permissions: {
+            agentId,
+            defaultLevel: (String(r.default_level || 'ask') as ToolPermissionLevel),
+            tools: safeJson<Record<string, ToolPermissionLevel>>(r.tools_json, {}),
+            connectors: safeJson<Record<string, ToolPermissionLevel>>(r.connectors_json, {}),
+            updatedAtMs: Number(r.updated_at_ms),
+          },
+        };
+
+    if (cache.botTriggersActive && !this.db.db.inTransaction) {
+      if (cache.botPermissions.size >= 1024) {
+        cache.botPermissions.clear();
+      }
+      cache.botPermissions.set(agentId, entry);
     }
+    return entry;
+  }
+
+  getBotToolPermissions(agentId: string): BotToolPermissions {
+    const { permissions } = this.readBotToolPermissionsRow(agentId);
     return {
-      agentId,
-      defaultLevel: (String(r.default_level || 'ask') as ToolPermissionLevel),
-      tools: safeJson<Record<string, ToolPermissionLevel>>(r.tools_json, {}),
-      connectors: safeJson<Record<string, ToolPermissionLevel>>(r.connectors_json, {}),
-      updatedAtMs: Number(r.updated_at_ms),
+      ...permissions,
+      tools: { ...permissions.tools },
+      connectors: { ...permissions.connectors },
     };
   }
 
   setBotToolPermissions(agentId: string, patch: BotToolPermissionsPatch): BotToolPermissions {
-    const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-    const isPlainObj = (val: unknown): val is Record<string, unknown> =>
-      Boolean(val) && typeof val === 'object' && !Array.isArray(val);
-    const isValidLevel = (v: unknown): v is ToolPermissionLevel =>
-      v === 'allow' || v === 'ask' || v === 'deny';
-
     const cur = this.getBotToolPermissions(agentId);
     const nextDefault = patch.defaultLevel ?? cur.defaultLevel;
     if (!isValidLevel(nextDefault)) {
@@ -160,29 +509,20 @@ export class ConnectorPermissions {
            updated_at_ms = excluded.updated_at_ms`,
       )
       .run(agentId, nextDefault, JSON.stringify(nextTools), JSON.stringify(nextConnectors), now);
+    getPermissionsCache(this.db.db).botPermissions.delete(agentId);
     return this.getBotToolPermissions(agentId);
   }
 
-  listAutoApproveRules(opts?: { userId?: string; role?: 'admin' | 'member'; includeAll?: boolean }): (AutoApproveRule & { ownerUserId?: string | null })[] {
-    let rows: Record<string, unknown>[];
-    if (opts?.includeAll || !opts?.userId) {
-      rows = this.db.db
-        .prepare('SELECT * FROM auto_approve_rules ORDER BY priority DESC, created_at_ms ASC')
-        .all() as Record<string, unknown>[];
-    } else if (opts.role === 'admin') {
-      rows = this.db.db
-        .prepare(
-          'SELECT * FROM auto_approve_rules WHERE owner_user_id IS NULL OR owner_user_id = ? ORDER BY priority DESC, created_at_ms ASC',
-        )
-        .all(opts.userId) as Record<string, unknown>[];
-    } else {
-      rows = this.db.db
-        .prepare(
-          "SELECT * FROM auto_approve_rules WHERE owner_user_id = ? OR (owner_user_id IS NULL AND action = 'block') ORDER BY priority DESC, created_at_ms ASC",
-        )
-        .all(opts.userId) as Record<string, unknown>[];
+  private readAllAutoApproveRules(): StoredAutoApproveRule[] {
+    const cache = getPermissionsCache(this.db.db);
+    syncCacheDataVersion(this.db.db, cache);
+    if (cache.rulesTriggersActive && cache.rules) {
+      return cache.rules;
     }
-    return rows.map((r) => ({
+    const rows = this.db.db
+      .prepare('SELECT * FROM auto_approve_rules ORDER BY priority DESC, created_at_ms ASC')
+      .all() as Record<string, unknown>[];
+    const mapped: StoredAutoApproveRule[] = rows.map((r) => ({
       id: String(r.id),
       name: String(r.name),
       enabled: Boolean(r.enabled),
@@ -195,6 +535,28 @@ export class ConnectorPermissions {
       updatedAtMs: Number(r.updated_at_ms),
       ownerUserId: r.owner_user_id ? String(r.owner_user_id) : null,
     }));
+    if (cache.rulesTriggersActive && !this.db.db.inTransaction) {
+      cache.rules = mapped;
+    }
+    return mapped;
+  }
+
+  private filterScopedAutoApproveRules(
+    all: readonly StoredAutoApproveRule[],
+    opts?: { userId?: string; role?: 'admin' | 'member'; includeAll?: boolean },
+  ): StoredAutoApproveRule[] {
+    if (opts?.includeAll || !opts?.userId) {
+      return [...all];
+    }
+    if (opts.role === 'admin') {
+      return all.filter((r) => r.ownerUserId === null || r.ownerUserId === opts.userId);
+    }
+    return all.filter((r) => r.ownerUserId === opts.userId || (r.ownerUserId === null && r.action === 'block'));
+  }
+
+  listAutoApproveRules(opts?: { userId?: string; role?: 'admin' | 'member'; includeAll?: boolean }): (AutoApproveRule & { ownerUserId?: string | null })[] {
+    const filtered = this.filterScopedAutoApproveRules(this.readAllAutoApproveRules(), opts);
+    return structuredClone(filtered);
   }
 
   createAutoApproveRule(input: CreateAutoApproveRuleInput): AutoApproveRule {
@@ -219,11 +581,12 @@ export class ConnectorPermissions {
         now,
         now,
       );
-    return this.listAutoApproveRules({ includeAll: true }).find((r) => r.id === id)!;
+    getPermissionsCache(this.db.db).rules = null;
+    return structuredClone(this.readAllAutoApproveRules().find((r) => r.id === id)!);
   }
 
   updateAutoApproveRule(id: string, patch: AutoApproveRulePatch): AutoApproveRule {
-    const cur = this.listAutoApproveRules().find((r) => r.id === id);
+    const cur = this.readAllAutoApproveRules().find((r) => r.id === id);
     if (!cur) throw new HttpError(404, `rule not found: ${id}`);
     const now = Date.now();
     this.db.db
@@ -243,11 +606,15 @@ export class ConnectorPermissions {
         now,
         id,
       );
-    return this.listAutoApproveRules().find((r) => r.id === id)!;
+    getPermissionsCache(this.db.db).rules = null;
+    return structuredClone(this.readAllAutoApproveRules().find((r) => r.id === id)!);
   }
 
   deleteAutoApproveRule(id: string): boolean {
     const res = this.db.db.prepare('DELETE FROM auto_approve_rules WHERE id = ?').run(id);
+    if (res.changes > 0) {
+      getPermissionsCache(this.db.db).rules = null;
+    }
     return res.changes > 0;
   }
 
@@ -295,14 +662,48 @@ export class ConnectorPermissions {
   resolveToolPermission(params: ToolPermissionRequest): { decision: ToolPermissionLevel; ruleId: string | null; reason: string } {
     const { agentId, userId, toolName, toolAliases, connectorId, computerId, args, requestId } = params;
     const cmdText = args ? JSON.stringify(args) : '';
-    const botPerms = this.getBotToolPermissions(agentId);
+    const { exists: hasBotRow, permissions: botPerms } = this.readBotToolPermissionsRow(agentId);
     const rawTool = toolName.includes('__') ? toolName.split('__').slice(1).join('__') : toolName;
     const candidateToolNames = [...new Set([toolName, rawTool, ...(toolAliases ?? [])].filter(Boolean))];
     const searchHaystack = `${candidateToolNames.join(' ')} ${connectorId ?? ''} ${cmdText}`.toLowerCase();
     const userRow = this.db.getUserById(userId);
     const userRole: 'admin' | 'member' = userRow?.role === 'admin' ? 'admin' : 'member';
     const settings = this.db.getHostSettings(userId);
-    const rules = this.listAutoApproveRules({ userId, role: userRole }).filter((r) => r.enabled);
+
+    const isPrivilegedLocalScope =
+      isPrivilegedKernelToolName(toolName) ||
+      (toolAliases ? toolAliases.some((a) => isPrivilegedKernelToolName(a)) : false) ||
+      (connectorId ? isPrivilegedConnectorIdForMember(this.db, connectorId) : false);
+
+    let isNonAdminSubject = userRole !== 'admin';
+    if (!isNonAdminSubject && isPrivilegedLocalScope) {
+      const ownerId = this.db.getAgentRecord(agentId)?.ownerUserId;
+      if (ownerId && ownerId !== userId) {
+        isNonAdminSubject = this.db.getUserById(ownerId)?.role !== 'admin';
+      }
+    }
+
+    const effectiveLocalPerm = resolveLocalToolPermission(settings, computerId);
+    const localCeiling: ToolPermissionLevel =
+      effectiveLocalPerm === 'always' ? 'allow' : effectiveLocalPerm === 'never' ? 'deny' : 'ask';
+    const finalize = (
+      decision: ToolPermissionLevel,
+      ruleId: string | null,
+      reason: string,
+    ): { decision: ToolPermissionLevel; ruleId: string | null; reason: string } => {
+      if (isNonAdminSubject && isPrivilegedLocalScope && PERMISSION_RANK[decision] > PERMISSION_RANK[localCeiling]) {
+        const clampedReason = `${reason}; clamped by host localToolPermission (${effectiveLocalPerm})`;
+        this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: localCeiling, reason: clampedReason });
+        return { decision: localCeiling, ruleId, reason: clampedReason };
+      }
+      this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision, reason });
+      return { decision, ruleId, reason };
+    };
+
+    const rules = this.filterScopedAutoApproveRules(this.readAllAutoApproveRules(), {
+      userId,
+      role: userRole,
+    }).filter((r) => r.enabled);
     const ruleMatches = (rule: AutoApproveRule) => {
       if (rule.agentIds && rule.agentIds.length > 0 && !rule.agentIds.includes(agentId)) return false;
       if (
@@ -319,18 +720,13 @@ export class ConnectorPermissions {
     // 1. Host-global admin BLOCK rules ALWAYS take highest precedence (cannot be overridden by member bot perms)
     for (const rule of rules) {
       if (rule.ownerUserId == null && rule.action === 'block' && ruleMatches(rule)) {
-        const reason = `Blocked by host policy rule "${rule.name}"`;
-        this.recordAudit({ agentId, requestId, ruleId: rule.id, toolName, command: cmdText, decision: 'deny', reason });
-        return { decision: 'deny', ruleId: rule.id, reason };
+        return finalize('deny', rule.id, `Blocked by host policy rule "${rule.name}"`);
       }
     }
-    const globalSettings = this.db.getJsonScope<{ autoReviewInstructions?: { isEnabled?: boolean; blockInstructions?: string[] } }>('global', {});
-    const globalAuto = globalSettings?.autoReviewInstructions;
+    const globalAuto = settings.autoReviewInstructions;
     if (globalAuto?.isEnabled && Array.isArray(globalAuto.blockInstructions)) {
       if (globalAuto.blockInstructions.some((b) => typeof b === 'string' && b.trim() && searchHaystack.includes(b.toLowerCase()))) {
-        const reason = 'Blocked by host global autoReviewInstructions';
-        this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: 'deny', reason });
-        return { decision: 'deny', ruleId: null, reason };
+        return finalize('deny', null, 'Blocked by host global autoReviewInstructions');
       }
     }
 
@@ -349,9 +745,7 @@ export class ConnectorPermissions {
       }
     }
     if (explicitTool) {
-      const reason = `Bot tool override (${explicitTool})`;
-      this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: explicitTool, reason });
-      return { decision: explicitTool, ruleId: null, reason };
+      return finalize(explicitTool, null, `Bot tool override (${explicitTool})`);
     }
 
     // 3. Explicit per-bot connector override (supports native 'computer' with legacy 'cua-driver' fallback)
@@ -361,9 +755,7 @@ export class ConnectorPermissions {
         (connectorId === 'computer' ? botPerms.connectors['cua-driver'] : undefined) ??
         (connectorId === 'cua-driver' ? botPerms.connectors['computer'] : undefined);
       if (dec) {
-        const reason = `Bot connector override (${connectorId}: ${dec})`;
-        this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: dec, reason });
-        return { decision: dec, ruleId: null, reason };
+        return finalize(dec, null, `Bot connector override (${connectorId}: ${dec})`);
       }
     }
 
@@ -371,17 +763,7 @@ export class ConnectorPermissions {
     for (const rule of rules) {
       if (ruleMatches(rule)) {
         const mapped: ToolPermissionLevel = rule.action === 'block' ? 'deny' : rule.action;
-        const reason = `Matched auto-approve rule "${rule.name}"`;
-        this.recordAudit({
-          agentId,
-          requestId,
-          ruleId: rule.id,
-          toolName,
-          command: cmdText,
-          decision: mapped,
-          reason,
-        });
-        return { decision: mapped, ruleId: rule.id, reason };
+        return finalize(mapped, rule.id, `Matched auto-approve rule "${rule.name}"`);
       }
     }
 
@@ -391,14 +773,10 @@ export class ConnectorPermissions {
       const blockList = Array.isArray(auto.blockInstructions) ? auto.blockInstructions : [];
       const allowList = Array.isArray(auto.allowInstructions) ? auto.allowInstructions : [];
       if (blockList.some((b) => searchHaystack.includes(b.toLowerCase()))) {
-        const reason = 'Blocked by autoReviewInstructions';
-        this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: 'deny', reason });
-        return { decision: 'deny', ruleId: null, reason };
+        return finalize('deny', null, 'Blocked by autoReviewInstructions');
       }
       if (allowList.some((a) => searchHaystack.includes(a.toLowerCase()))) {
-        const reason = 'Allowed by autoReviewInstructions';
-        this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: 'allow', reason });
-        return { decision: 'allow', ruleId: null, reason };
+        return finalize('allow', null, 'Allowed by autoReviewInstructions');
       }
     }
 
@@ -413,15 +791,9 @@ export class ConnectorPermissions {
     if (explicitMachinePerm) {
       const mapped: ToolPermissionLevel =
         explicitMachinePerm === 'always' ? 'allow' : explicitMachinePerm === 'never' ? 'deny' : 'ask';
-      const reason = `Per-computer permission (${cleanComputerId}: ${mapped})`;
-      this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: mapped, reason });
-      return { decision: mapped, ruleId: null, reason };
+      return finalize(mapped, null, `Per-computer permission (${cleanComputerId}: ${mapped})`);
     }
 
-    const hasBotRow = Boolean(
-      this.db.db.prepare('SELECT agent_id FROM bot_tool_permissions WHERE agent_id = ?').get(agentId),
-    );
-    const effectiveLocalPerm = resolveLocalToolPermission(settings, computerId);
     const fallback: ToolPermissionLevel = hasBotRow
       ? botPerms.defaultLevel
       : effectiveLocalPerm === 'always'
@@ -430,8 +802,6 @@ export class ConnectorPermissions {
           ? 'deny'
           : 'ask';
 
-    const reason = hasBotRow ? `Bot default permission (${fallback})` : `Host default permission (${fallback})`;
-    this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: fallback, reason });
-    return { decision: fallback, ruleId: null, reason };
+    return finalize(fallback, null, hasBotRow ? `Bot default permission (${fallback})` : `Host default permission (${fallback})`);
   }
 }

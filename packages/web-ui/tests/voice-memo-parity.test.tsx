@@ -494,6 +494,7 @@ describe('VoiceMemo Android parity (Desktop/Web UI)', () => {
     expect(audio.currentTime).toBeCloseTo(targetTok.startFraction * 10, 4);
     expect(speakSpy).not.toHaveBeenCalled();
     unmount();
+    audioPlaybackCoordinator.stopAll();
 
     // 3. Auto-play-next advancing into a pending memo (no audioStatus) waits without calling speechSynthesis
     playCalls.length = 0;
@@ -699,6 +700,7 @@ describe('VoiceMemo Android parity (Desktop/Web UI)', () => {
     );
     await waitFor(() => expect(playCalls).toEqual(['/audio/auto-1.mp3']));
     unmountAuto();
+    audioPlaybackCoordinator.stopAll();
 
     // 4. Another memo currently playing -> newly finished memo does NOT interrupt, plays after active ends
     playCalls.length = 0;
@@ -755,6 +757,7 @@ describe('VoiceMemo Android parity (Desktop/Web UI)', () => {
     });
     await waitFor(() => expect(playCalls).toEqual(['/audio/current.mp3', '/audio/queued-synth.mp3']));
     unmountBusy();
+    audioPlaybackCoordinator.stopAll();
 
     // 5. Two synthesizing memos finish in the same commit -> only first claims immediately, second plays on ended
     playCalls.length = 0;
@@ -806,6 +809,7 @@ describe('VoiceMemo Android parity (Desktop/Web UI)', () => {
     });
     await waitFor(() => expect(playCalls).toEqual(['/audio/dual-1.mp3', '/audio/dual-2.mp3']));
     unmountDual();
+    audioPlaybackCoordinator.stopAll();
 
     // 6. Explicit user cancel suppresses auto-play when synthesis finishes
     playCalls.length = 0;
@@ -856,5 +860,196 @@ describe('VoiceMemo Android parity (Desktop/Web UI)', () => {
       />,
     );
     expect(playCalls).toEqual([]);
+  });
+
+  it('keeps audio playing when scrolled off-screen (unmounted) and restores state on remount', () => {
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockImplementation(function (this: HTMLMediaElement) {
+        Object.defineProperty(this, 'paused', { value: false, configurable: true });
+        this.dispatchEvent(new Event('play'));
+        return Promise.resolve();
+      });
+    const pauseSpy = vi
+      .spyOn(HTMLMediaElement.prototype, 'pause')
+      .mockImplementation(function (this: HTMLMediaElement) {
+        Object.defineProperty(this, 'paused', { value: true, configurable: true });
+        this.dispatchEvent(new Event('pause'));
+      });
+
+    const { unmount } = render(
+      <AudioWaveformBubble
+        playbackId="bot-1:e-scroll:0"
+        agentId="bot-1"
+        src="/audio/long-memo.mp3"
+        name="long-memo.mp3"
+        voiceMemo
+        durationMs={12_000}
+        lang="en"
+      />,
+    );
+
+    const audio = document.querySelector('audio')!;
+    Object.defineProperty(audio, 'paused', { value: true, configurable: true });
+    Object.defineProperty(audio, 'duration', { value: 12, configurable: true });
+    fireEvent.loadedMetadata(audio);
+
+    fireEvent.click(screen.getByTestId('audio-waveform-speed-btn'));
+    expect(screen.getByTestId('audio-waveform-speed-btn')).toHaveTextContent('1.5×');
+    fireEvent.click(screen.getByTestId('audio-waveform-play-btn'));
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(audioPlaybackCoordinator.getActiveId()).toBe('bot-1:e-scroll:0');
+
+    // Simulate Virtuoso unmounting the row while scrolling up
+    unmount();
+    expect(pauseSpy).not.toHaveBeenCalled();
+    expect(document.querySelector('audio')).toBe(audio);
+    expect(audioPlaybackCoordinator.getActiveId()).toBe('bot-1:e-scroll:0');
+
+    // Audio continues advancing while unmounted
+    Object.defineProperty(audio, 'currentTime', { value: 5, configurable: true });
+    act(() => {
+      audio.dispatchEvent(new Event('timeupdate'));
+    });
+
+    // Remounting when user scrolls back down restores Pause button, countdown (7s remaining), and 1.5x speed
+    render(
+      <AudioWaveformBubble
+        playbackId="bot-1:e-scroll:0"
+        agentId="bot-1"
+        src="/audio/long-memo.mp3"
+        name="long-memo.mp3"
+        voiceMemo
+        durationMs={12_000}
+        lang="en"
+      />,
+    );
+    expect(screen.getByTestId('audio-waveform-play-btn')).toHaveAttribute('aria-label', 'Pause');
+    expect(screen.getByTestId('audio-waveform-timer')).toHaveTextContent('0:07');
+    expect(screen.getByTestId('audio-waveform-speed-btn')).toHaveTextContent('1.5×');
+
+    // Clicking Pause pauses the persistent audio element
+    fireEvent.click(screen.getByTestId('audio-waveform-play-btn'));
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(audioPlaybackCoordinator.getActiveId()).toBeNull();
+  });
+
+  it('pauses and cleans up an off-screen playing memo when another bubble starts playing', () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function (this: HTMLMediaElement) {
+      Object.defineProperty(this, 'paused', { value: false, configurable: true });
+      this.dispatchEvent(new Event('play'));
+      return Promise.resolve();
+    });
+    const pauseSpy = vi
+      .spyOn(HTMLMediaElement.prototype, 'pause')
+      .mockImplementation(function (this: HTMLMediaElement) {
+        Object.defineProperty(this, 'paused', { value: true, configurable: true });
+        this.dispatchEvent(new Event('pause'));
+      });
+
+    const first = render(
+      <AudioWaveformBubble
+        playbackId="bot-1:m1:0"
+        agentId="bot-1"
+        src="/audio/m1.mp3"
+        name="m1.mp3"
+        voiceMemo
+        lang="en"
+      />,
+    );
+    const audio1 = document.querySelector('audio')!;
+    Object.defineProperty(audio1, 'paused', { value: true, configurable: true });
+    fireEvent.click(screen.getByTestId('audio-waveform-play-btn'));
+    first.unmount();
+
+    // Render and start second memo while first is off-screen
+    render(
+      <AudioWaveformBubble
+        playbackId="bot-1:m2:0"
+        agentId="bot-1"
+        src="/audio/m2.mp3"
+        name="m2.mp3"
+        voiceMemo
+        lang="en"
+      />,
+    );
+    const audio2 = document.querySelector('audio[src="/audio/m2.mp3"]')!;
+    Object.defineProperty(audio2, 'paused', { value: true, configurable: true });
+    fireEvent.click(screen.getByTestId('audio-waveform-play-btn'));
+
+    expect(pauseSpy).toHaveBeenCalled();
+    expect(document.querySelector('audio[src="/audio/m1.mp3"]')).toBeNull();
+    expect(audioPlaybackCoordinator.getActiveId()).toBe('bot-1:m2:0');
+  });
+
+  it('auto-advances through playlist and starts waiting-for-synthesis memos while both are off-screen', async () => {
+    const playCalls: string[] = [];
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function (this: HTMLMediaElement) {
+      playCalls.push(this.getAttribute('src') ?? '');
+      Object.defineProperty(this, 'paused', { value: false, configurable: true });
+      this.dispatchEvent(new Event('play'));
+      return Promise.resolve();
+    });
+
+    audioPlaybackCoordinator.setAutoAdvanceEnabled(true);
+    audioPlaybackCoordinator.updatePlaylist('bot-1', [
+      { id: 'bot-1:p1:0', agentId: 'bot-1', src: '/audio/p1.mp3', sortOrder: 100 },
+      { id: 'bot-1:p2:0', agentId: 'bot-1', src: '/audio/p2.mp3', sortOrder: 200 },
+    ]);
+
+    const { unmount } = render(
+      <AudioWaveformBubble
+        playbackId="bot-1:p1:0"
+        agentId="bot-1"
+        src="/audio/p1.mp3"
+        name="p1.mp3"
+        voiceMemo
+        sortOrder={100}
+        lang="en"
+      />,
+    );
+    const audio1 = document.querySelector('audio[src="/audio/p1.mp3"]')!;
+    Object.defineProperty(audio1, 'paused', { value: true, configurable: true });
+    fireEvent.click(screen.getByTestId('audio-waveform-play-btn'));
+    unmount();
+
+    // p1 finishes while both p1 and p2 are unmounted -> p2 starts directly in audio host
+    act(() => {
+      Object.defineProperty(audio1, 'paused', { value: true, configurable: true });
+      audio1.dispatchEvent(new Event('ended'));
+    });
+
+    expect(playCalls).toEqual(['/audio/p1.mp3', '/audio/p2.mp3']);
+    expect(audioPlaybackCoordinator.getActiveId()).toBe('bot-1:p2:0');
+    audioPlaybackCoordinator.stopAll();
+
+    // Waiting-for-synthesis memo unmounted before src arrives -> starts when playlist delivers finalized src
+    playCalls.length = 0;
+    audioPlaybackCoordinator.updatePlaylist('bot-1', [
+      { id: 'bot-1:w1:0', agentId: 'bot-1', src: '', audioStatus: 'synthesizing', sortOrder: 300 },
+    ]);
+    const waiting = render(
+      <AudioWaveformBubble
+        playbackId="bot-1:w1:0"
+        agentId="bot-1"
+        src=""
+        audioStatus="synthesizing"
+        name="w1.mp3"
+        voiceMemo
+        sortOrder={300}
+        lang="en"
+      />,
+    );
+    fireEvent.click(screen.getByTestId('audio-waveform-play-btn'));
+    waiting.unmount();
+    expect(audioPlaybackCoordinator.getActiveId()).toBe('bot-1:w1:0');
+
+    act(() => {
+      audioPlaybackCoordinator.updatePlaylist('bot-1', [
+        { id: 'bot-1:w1:0', agentId: 'bot-1', src: '/audio/w1-ready.mp3', audioStatus: 'ready', sortOrder: 300 },
+      ]);
+    });
+
+    await waitFor(() => expect(playCalls).toEqual(['/audio/w1-ready.mp3']));
   });
 });

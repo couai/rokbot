@@ -104,6 +104,23 @@ export function openToolJournal(db: Database.Database) {
   const prune = db.prepare(PRUNE);
   const clear = db.prepare("DELETE FROM tool_execution_journal WHERE conversation_id = ? AND status = 'completed'");
 
+  function parseResultJson(
+    conversationId: string,
+    turnId: string,
+    toolCallId: string,
+    raw: string | null,
+  ): unknown {
+    if (raw === null) return undefined;
+    try {
+      return JSON.parse(raw);
+    } catch (cause) {
+      throw new Error(
+        `Invalid tool journal result_json for ${conversationId}/${turnId}/${toolCallId}`,
+        { cause },
+      );
+    }
+  }
+
   function get(conversationId: string, turnId: string, toolCallId: string): ToolJournalRecord | undefined {
     const row = select.get(conversationId, turnId, toolCallId) as Row | undefined;
     if (!row) return undefined;
@@ -112,7 +129,7 @@ export function openToolJournal(db: Database.Database) {
       fingerprint: row.fingerprint, state: row.status, startedAtMs: row.created_at_ms,
       ...(row.status === 'completed' ? {
         completedAtMs: row.updated_at_ms,
-        result: row.result_json === null ? undefined : JSON.parse(row.result_json),
+        result: parseResultJson(conversationId, turnId, toolCallId, row.result_json),
       } : {}),
     };
   }

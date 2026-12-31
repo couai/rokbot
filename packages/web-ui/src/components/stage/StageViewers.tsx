@@ -18,11 +18,16 @@ import {
 import type { CanvasMetadata } from '@rokbot/protocol';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
+import { getSafeHttpUrl, getSafeStageFrameUrl } from '@/lib/url-safety';
 import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore, type StageItem } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { MarkdownContent, renderMermaidSvgMarkup } from '@/components/chat/MarkdownContent';
-import { buildSandboxedHtmlSrcDoc as buildInteractiveCanvasSrcDoc } from '@/components/chat/AttachmentPreview';
+import {
+  buildSandboxedHtmlSrcDoc as buildInteractiveCanvasSrcDoc,
+  createPdfBlobUrlFromBase64,
+  fetchVerifiedPdfBlobUrl,
+} from '@/components/chat/AttachmentPreview';
 
 function base64ToUint8Array(base64: string): Uint8Array {
   const clean = base64.includes(',') ? base64.split(',').pop() || '' : base64;
@@ -220,8 +225,81 @@ export const StageViewerPane: React.FC<{
   const [fetchedCanvasHtml, setFetchedCanvasHtml] = useState<string | null>(null);
   const [canvasLoading, setCanvasLoading] = useState(false);
   const [copiedPublicUrl, setCopiedPublicUrl] = useState(false);
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string>('');
+  const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (item.kind !== 'pdf') {
+      setPdfBlobUrl('');
+      setPdfLoading(false);
+      setPdfError(null);
+      return;
+    }
+
+    let cancelled = false;
+    let createdBlobUrl: string | null = null;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    setPdfBlobUrl('');
+    setPdfError(null);
+
+    if (item.base64) {
+      setPdfLoading(true);
+      try {
+        const blobUrl = createPdfBlobUrlFromBase64(item.base64);
+        if (!blobUrl) {
+          setPdfError(bi('无法预览 PDF', 'PDF preview unavailable', lang));
+        } else {
+          createdBlobUrl = blobUrl;
+          setPdfBlobUrl(blobUrl);
+        }
+      } catch (err) {
+        setPdfError(err instanceof Error ? err.message : bi('无法预览 PDF', 'PDF preview unavailable', lang));
+      } finally {
+        setPdfLoading(false);
+      }
+    } else if (item.url) {
+      setPdfLoading(true);
+      void fetchVerifiedPdfBlobUrl(item.url, {
+        signal: controller?.signal,
+        invalidPdfMessage: bi('响应内容不是有效的 PDF 文档', 'Response is not a valid PDF document', lang),
+      })
+        .then((blobUrl) => {
+          if (cancelled) {
+            if (blobUrl && typeof URL.revokeObjectURL === 'function') {
+              URL.revokeObjectURL(blobUrl);
+            }
+            return;
+          }
+          createdBlobUrl = blobUrl;
+          setPdfBlobUrl(blobUrl);
+          setPdfLoading(false);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setPdfError(
+            err instanceof Error
+              ? err.message
+              : bi('无法预览 PDF', 'PDF preview unavailable', lang),
+          );
+          setPdfLoading(false);
+        });
+    } else {
+      setPdfLoading(false);
+    }
+
+    return () => {
+      cancelled = true;
+      controller?.abort();
+      if (createdBlobUrl && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(createdBlobUrl);
+      }
+    };
+  }, [item.kind, item.url, item.base64, lang]);
 
   const stageCanvasId = useMemo(() => extractStageCanvasId(item), [item]);
+  const safeLinkUrl = getSafeHttpUrl(item.url);
+  const safeFrameUrl = getSafeStageFrameUrl(item.url);
 
   const refreshStageCanvas = useCallback(async () => {
     if (!stageCanvasId) return;
@@ -430,9 +508,9 @@ export const StageViewerPane: React.FC<{
               <span>{showSource ? bi('预览', 'Preview', lang) : bi('源码', 'Source', lang)}</span>
             </button>
           )}
-          {item.url && (
+          {safeLinkUrl && (
             <a
-              href={item.url}
+              href={safeLinkUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="w-7 h-7 rounded-full hover:bg-[var(--rok-bg-surface-2)] flex items-center justify-center text-[var(--rok-text-secondary)]"
@@ -567,10 +645,25 @@ export const StageViewerPane: React.FC<{
 
         {item.kind === 'pdf' && (
           <div data-testid="stage-pdf-viewer" className="h-[460px] rounded-[12px] overflow-hidden border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)]">
-            {item.url || item.base64 ? (
+            {pdfLoading ? (
+              <div
+                data-testid="stage-pdf-loading"
+                className="h-full flex items-center justify-center text-[13px] text-[var(--rok-text-muted)]"
+              >
+                {bi('正在加载 PDF…', 'Loading PDF…', lang)}
+              </div>
+            ) : pdfError ? (
+              <div
+                data-testid="stage-pdf-error"
+                className="h-full flex items-center justify-center px-4 text-center text-[13px] text-[var(--rok-danger)]"
+              >
+                {pdfError}
+              </div>
+            ) : pdfBlobUrl ? (
               <iframe
+                data-testid="stage-pdf-iframe"
                 title={item.title}
-                src={item.url || `data:application/pdf;base64,${item.base64}`}
+                src={pdfBlobUrl}
                 className="w-full h-full border-0"
               />
             ) : (
@@ -619,9 +712,9 @@ export const StageViewerPane: React.FC<{
                 );
               }
               const themedSrc =
-                stageCanvasId || resolvedCanvasHtml !== null || !item.url
+                stageCanvasId || resolvedCanvasHtml !== null || !safeFrameUrl
                   ? undefined
-                  : `${item.url}${item.url.includes('?') ? '&' : '?'}theme=${stageTheme}`;
+                  : `${safeFrameUrl}${safeFrameUrl.includes('?') ? '&' : '?'}theme=${stageTheme}`;
               return (
                 <iframe
                   key={`${reloadNonce}-${stageTheme}`}
@@ -680,16 +773,23 @@ export const StageViewerPane: React.FC<{
 
         {(item.kind === 'code' || item.kind === 'file' || item.kind === 'link') && (
           <div data-testid="stage-code-viewer" className="rounded-[12px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] p-3 space-y-2">
-            {item.url && (
+            {safeLinkUrl ? (
               <a
-                href={item.url}
+                href={safeLinkUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-[13px] text-[var(--rok-blue-accent)] underline break-all block"
               >
                 {item.url}
               </a>
-            )}
+            ) : item.url ? (
+              <span
+                data-testid="stage-unsafe-url-fallback"
+                className="text-[13px] text-[var(--rok-text-muted)] break-all block"
+              >
+                {item.url}
+              </span>
+            ) : null}
             {item.content && (
               <pre className="text-[12px] font-mono whitespace-pre-wrap break-all">
                 {item.content}

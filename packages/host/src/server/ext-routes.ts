@@ -14,6 +14,7 @@ import { readInboundWebhookHeaders, resolveInboundWebhookHeaders } from '../kern
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound, readJson, sendJson } from '../util/http.js';
 import { newToken, uuid } from '../util/ids.js';
+import { assertSafeEndpointUrlSync } from '../util/ssrf.js';
 import type { HotReloadResult, HotReloadScope } from './hot-reload.js';
 
 export interface ExtRouteDeps {
@@ -66,17 +67,15 @@ function assertWebhookAccess(deps: ExtRouteDeps, auth: AuthContext, row: Record<
   }
 }
 
-function validateHttpUrlFormat(rawUrl: string): string {
-  let parsed: URL;
+function assertValidWebhookTargetUrl(rawUrl: string, allowLocalhost: boolean): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
   try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw badRequest('invalid targetUrl');
+    assertSafeEndpointUrlSync(trimmed, allowLocalhost);
+    return trimmed;
+  } catch (err) {
+    throw badRequest(err instanceof Error ? err.message : 'invalid targetUrl');
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw badRequest('targetUrl must use http or https');
-  }
-  return rawUrl;
 }
 
 function normalizeEventsInput(raw: unknown): string[] {
@@ -153,6 +152,9 @@ export async function handleExtRoutes(
     }
     deps.auth.assertAgentAccess(auth, agentId);
 
+    if (body.targetUrl !== undefined && body.targetUrl !== null && typeof body.targetUrl !== 'string') {
+      throw badRequest('targetUrl must be a string');
+    }
     const rawTargetUrl = typeof body.targetUrl === 'string' ? body.targetUrl.trim() : '';
     const direction =
       typeof body.direction === 'string' && body.direction.trim()
@@ -166,7 +168,8 @@ export async function handleExtRoutes(
     if (direction === 'outbound' && !rawTargetUrl) {
       throw badRequest('targetUrl is required for outbound webhooks');
     }
-    const targetUrl = rawTargetUrl ? validateHttpUrlFormat(rawTargetUrl) : '';
+    const allowLocalhost = auth.user.role === 'admin' || auth.hasAdminStepUp;
+    const targetUrl = rawTargetUrl ? assertValidWebhookTargetUrl(rawTargetUrl, allowLocalhost) : '';
     const events = normalizeEventsInput(body.events);
     const enabled = body.enabled !== false ? 1 : 0;
     const { inboundTokenHeader, inboundSignatureHeader } = resolveInboundWebhookHeaders(body);
@@ -352,10 +355,14 @@ export async function handleExtRoutes(
       const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
       const nextName =
         typeof body.name === 'string' && body.name.trim() ? body.name.trim() : String(cur.name);
+      if (body.targetUrl !== undefined && body.targetUrl !== null && typeof body.targetUrl !== 'string') {
+        throw badRequest('targetUrl must be a string');
+      }
+      const allowLocalhost = auth.user.role === 'admin' || auth.hasAdminStepUp;
       const nextTargetUrl =
         typeof body.targetUrl === 'string'
           ? body.targetUrl.trim()
-            ? validateHttpUrlFormat(body.targetUrl.trim())
+            ? assertValidWebhookTargetUrl(body.targetUrl.trim(), allowLocalhost)
             : ''
           : String(cur.target_url ?? '');
       const nextDirection =

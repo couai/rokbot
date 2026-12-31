@@ -1,65 +1,160 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { badRequest, forbidden, notFound } from '../../util/http.js';
+import { badRequest, forbidden, HttpError, notFound, sendJson } from '../../util/http.js';
 import { computeFileEtag, resolveScaledImageThumbnail, serveRangeFile } from '../attachments.js';
 import type { RequestContext } from './context.js';
-import { matchesIfNoneMatch } from './static-assets.js';
+import { BoundedStaticFileCache, matchesIfNoneMatch } from './static-assets.js';
 
-export function serveAvatar(ctx: RequestContext, encodedId: string): void {
-  const { req, res, url, method, services } = ctx;
-  let agentId: string;
+const MAX_AVATAR_CACHE_ENTRIES = 256;
+const MAX_AVATAR_CACHE_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_AVATAR_CACHE_FILE_BYTES = 2 * 1024 * 1024;
+const avatarFileCache = new BoundedStaticFileCache(
+  MAX_AVATAR_CACHE_ENTRIES,
+  MAX_AVATAR_CACHE_TOTAL_BYTES,
+  MAX_AVATAR_CACHE_FILE_BYTES,
+);
+
+async function statFile(absPath: string): Promise<fs.Stats | null> {
   try {
-    agentId = decodeURIComponent(encodedId);
+    const st = await fs.promises.stat(absPath);
+    return st.isFile() ? st : null;
   } catch {
-    throw badRequest('invalid avatar id');
+    return null;
   }
-  const rec = services.db.getAgentRecord(agentId);
-  if (!rec || !rec.avatarPath) {
-    throw notFound('avatar not found');
+}
+
+async function lstatAvatarFile(absPath: string): Promise<fs.Stats | null> {
+  try {
+    const st = await fs.promises.lstat(absPath);
+    return st.isFile() ? st : null;
+  } catch {
+    return null;
   }
-  const sigParam = url.searchParams.get('sig');
-  const verParam = url.searchParams.get('v') ?? String(rec.avatarVersion);
-  let authorizedAvatar = services.db.verifyAvatarSig(agentId, verParam, sigParam);
-  if (!authorizedAvatar) {
+}
+
+async function readAvatarNoFollow(absPath: string, expectedStat: fs.Stats): Promise<Buffer | null> {
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') {
+      return null;
+    }
+    throw err;
+  }
+  try {
+    const fst = await handle.stat();
+    if (!fst.isFile() || fst.dev !== expectedStat.dev || fst.ino !== expectedStat.ino) {
+      return null;
+    }
+    return await handle.readFile();
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+export async function serveAvatar(ctx: RequestContext, encodedId: string): Promise<void> {
+  const { req, res, url, method, services } = ctx;
+  try {
+    let agentId: string;
     try {
-      const devAuth = services.auth.authenticateDeviceRequest(req);
-      authorizedAvatar =
-        rec.ownerUserId === devAuth.user.id || devAuth.user.role === 'admin';
+      agentId = decodeURIComponent(encodedId);
     } catch {
+      throw badRequest('invalid avatar id');
+    }
+    const rec = services.db.getAgentRecord(agentId);
+    if (!rec || !rec.avatarPath) {
+      throw notFound('avatar not found');
+    }
+    const sigParam = url.searchParams.get('sig');
+    const verParam = url.searchParams.get('v') ?? String(rec.avatarVersion);
+    let authorizedAvatar = services.db.verifyAvatarSig(agentId, verParam, sigParam);
+    if (!authorizedAvatar) {
       try {
-        const admAuth = services.auth.authenticateAdminSession(req, false);
-        authorizedAvatar = admAuth.user.role === 'admin';
+        const devAuth = await services.auth.authenticateDeviceRequestAsync(req);
+        authorizedAvatar =
+          rec.ownerUserId === devAuth.user.id || devAuth.user.role === 'admin';
       } catch {
-        authorizedAvatar = false;
+        try {
+          const admAuth = services.auth.authenticateAdminSession(req, false);
+          authorizedAvatar = admAuth.user.role === 'admin';
+        } catch {
+          authorizedAvatar = false;
+        }
       }
     }
-  }
-  if (!authorizedAvatar) {
-    throw notFound('avatar not found');
-  }
-  const resolvedRoot = path.resolve(services.db.agentsDir) + path.sep;
-  const resolvedPath = path.resolve(rec.avatarPath);
-  if (!resolvedPath.startsWith(resolvedRoot) || !fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
-    throw notFound('avatar not found');
-  }
-  const etag = `"av-${rec.avatarVersion}"`;
-  if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
-    res.writeHead(304, {
+    if (!authorizedAvatar) {
+      throw notFound('avatar not found');
+    }
+    const resolvedRoot = path.resolve(services.db.agentsDir) + path.sep;
+    const resolvedPath = path.resolve(rec.avatarPath);
+    if (!resolvedPath.startsWith(resolvedRoot)) {
+      throw notFound('avatar not found');
+    }
+    const st = await lstatAvatarFile(resolvedPath);
+    if (!st) {
+      avatarFileCache.delete(resolvedPath);
+      throw notFound('avatar not found');
+    }
+    try {
+      const [realRoot, realPath] = await Promise.all([
+        fs.promises.realpath(services.db.agentsDir),
+        fs.promises.realpath(resolvedPath),
+      ]);
+      if (!realPath.startsWith(realRoot + path.sep)) {
+        avatarFileCache.delete(resolvedPath);
+        throw notFound('avatar not found');
+      }
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      avatarFileCache.delete(resolvedPath);
+      throw notFound('avatar not found');
+    }
+    const etag = `"av-${rec.avatarVersion}"`;
+    if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+      if (!res.headersSent && !res.writableEnded) {
+        res.writeHead(304, {
+          'Cache-Control': 'private, max-age=3600',
+          ETag: etag,
+        });
+        res.end();
+      }
+      return;
+    }
+
+    const cached = avatarFileCache.get(resolvedPath, st.mtimeMs, st.size);
+    let buf: Buffer;
+    if (cached?.buf) {
+      buf = cached.buf;
+    } else {
+      const readBuf = await readAvatarNoFollow(resolvedPath, st);
+      if (!readBuf) {
+        avatarFileCache.delete(resolvedPath);
+        throw notFound('avatar not found');
+      }
+      buf = readBuf;
+      avatarFileCache.set(resolvedPath, st.mtimeMs, st.size, etag, buf);
+    }
+
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Content-Length': buf.length,
       'Cache-Control': 'private, max-age=3600',
       ETag: etag,
     });
-    res.end();
-    return;
+    res.end(method === 'HEAD' ? undefined : buf);
+  } catch (err) {
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
+    if (err instanceof HttpError) {
+      sendJson(res, err.status, err.body ?? { error: err.message }, err.headers);
+    } else {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, { error: msg });
+    }
   }
-  const buf = fs.readFileSync(resolvedPath);
-  res.writeHead(200, {
-    'Content-Type': 'image/png',
-    'Content-Length': buf.length,
-    'Cache-Control': 'private, max-age=3600',
-    ETag: etag,
-  });
-  res.end(method === 'HEAD' ? undefined : buf);
 }
 
 export async function serveTicketedMedia(ctx: RequestContext, streamTicket: string): Promise<void> {
@@ -80,20 +175,19 @@ export async function serveTicketedMedia(ctx: RequestContext, streamTicket: stri
   if (!expected || gotBuf.length !== expBuf.length || !timingSafeEqual(gotBuf, expBuf)) {
     throw forbidden('invalid audio stream ticket');
   }
-  const file = services.attachments.resolveAttachmentFile(agentId, rawPath);
+  const file = await services.attachments.resolveAttachmentFileAsync(agentId, rawPath);
   const download = url.searchParams.get('download') === '1' || url.searchParams.get('disposition') === 'attachment';
-  const st = fs.statSync(file.absPath);
   let servePath = file.absPath;
   let serveSize = file.size;
   let serveType = file.contentType;
-  let serveEtag = computeFileEtag(file.absPath, file.size, st.mtimeMs);
+  let serveEtag = computeFileEtag(file.absPath, file.size, file.mtimeMs);
   const maxW = Number(url.searchParams.get('w'));
   const qVal = Number(url.searchParams.get('q'));
   if (!download && Number.isFinite(maxW) && maxW >= 128 && file.contentType.startsWith('image/')) {
     const thumb = await resolveScaledImageThumbnail({
       absPath: file.absPath,
       size: file.size,
-      mtimeMs: st.mtimeMs,
+      mtimeMs: file.mtimeMs,
       contentType: file.contentType,
       maxWidth: maxW,
       quality: Number.isFinite(qVal) ? qVal : undefined,
@@ -173,8 +267,7 @@ export async function serveVoiceMemoStream(
   if (!rawPath) {
     throw notFound('voice memo audio not available');
   }
-  const file = deps.attachments.resolveAttachmentFile(deps.agentId, rawPath);
-  const st = fs.statSync(file.absPath);
+  const file = await deps.attachments.resolveAttachmentFileAsync(deps.agentId, rawPath);
   serveRangeFile(req, res, {
     absPath: file.absPath,
     size: file.size,
@@ -182,7 +275,7 @@ export async function serveVoiceMemoStream(
     name: file.name,
     disposition: 'inline',
     cacheControl: 'private, max-age=86400, immutable',
-    etag: computeFileEtag(file.absPath, file.size, st.mtimeMs),
+    etag: computeFileEtag(file.absPath, file.size, file.mtimeMs),
   });
 }
 
@@ -200,10 +293,13 @@ export async function serveStreamTicket(
     throw forbidden('invalid or expired audio stream ticket');
   }
   if (entry.kind === 'file') {
-    if (!fs.existsSync(entry.absPath)) {
+    if (entry.readyPromise) {
+      await entry.readyPromise.catch(() => {});
+    }
+    const st = await statFile(entry.absPath);
+    if (!st) {
       throw notFound('cached audio file not found');
     }
-    const st = fs.statSync(entry.absPath);
     serveRangeFile(req, res, {
       absPath: entry.absPath,
       size: st.size,

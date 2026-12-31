@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { buildCodexOAuthHeaders, classifyModelModality } from '../../kernel/model-catalog.js';
 import type { FetchLike } from '../../kernel/providers/types.js';
-import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
+import type { DnsLookupFn } from '../../util/ssrf.js';
 import {
   detectMediaProviderKind,
   getMediaProviderDescriptor,
@@ -15,7 +15,20 @@ import {
   type ExternalOAuthResolver,
   type MediaProviderConfig,
 } from './config.js';
-import { readErrorSnippet } from './http.js';
+import {
+  computeCandidateAttemptTimeoutMs,
+  createSafeExternalFetch,
+  executeExternalFetchWithRetry,
+  readBoundedExternalBuffer,
+  readBoundedExternalJson,
+  readBoundedExternalText,
+  readErrorSnippet,
+  resolveOAuthWithSignal,
+} from './http.js';
+
+const MAX_IMAGE_JSON_BYTES = 32 * 1024 * 1024;
+const MAX_IMAGE_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_CODEX_SSE_BYTES = 32 * 1024 * 1024;
 
 export async function generateMediaImageDirect(opts: {
   provider: MediaProviderConfig;
@@ -26,8 +39,11 @@ export async function generateMediaImageDirect(opts: {
   timeoutMs?: number;
   signal?: AbortSignal;
   fetchImpl?: FetchLike;
+  lookupFn?: DnsLookupFn;
   resolveOAuthToken?: ExternalOAuthResolver;
   dataDir?: string;
+  retryOn5xx?: boolean;
+  retryOn429?: boolean;
 }): Promise<
   | { ok: true; buffer: Buffer; mimeType: string; model: string; providerId: string }
   | { ok: false; error: string; status?: number }
@@ -37,9 +53,21 @@ export async function generateMediaImageDirect(opts: {
   if (!base) {
     return { ok: false, error: 'Image generation base URL is not configured' };
   }
-  const fetchFn: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+  const primaryFetch = createSafeExternalFetch({
+    fetchImpl: opts.fetchImpl,
+    allowLocalhost: true,
+    lookupFn: opts.lookupFn,
+  });
+  const secondaryFetch = createSafeExternalFetch({
+    fetchImpl: opts.fetchImpl,
+    allowLocalhost: false,
+    lookupFn: opts.lookupFn,
+  });
   const timeoutSig = AbortSignal.timeout(opts.timeoutMs ?? 60_000);
   const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
+  if (signal.aborted) {
+    return { ok: false, error: 'Request aborted' };
+  }
 
   let authToken = provider.apiKey?.trim() || '';
   let chatgptAccountId: string | null = null;
@@ -52,13 +80,20 @@ export async function generateMediaImageDirect(opts: {
       return { ok: false, error: 'OAuth token resolver unavailable' };
     }
     try {
-      const resolved = await oauthResolver(provider.oauthAccountId);
+      const resolved = await resolveOAuthWithSignal(oauthResolver, provider.oauthAccountId, signal);
       authToken = resolved.token;
       chatgptAccountId = resolved.chatgptAccountId ?? null;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'OAuth token resolution failed' };
     }
   }
+
+  const primaryRetryOpts = {
+    delaysMs: [350, 1000],
+    signal,
+    retryOn5xx: Boolean(opts.retryOn5xx),
+    retryOn429: opts.retryOn429 ?? true,
+  };
 
   const effectiveImageAdapter =
     provider.adapter ||
@@ -79,44 +114,44 @@ export async function generateMediaImageDirect(opts: {
             ? '1:1'
             : undefined;
     try {
-      const resp = await fetchWithTransientRetry(
-        fetchFn,
-        `${cleanOrBase}/chat/completions`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...orHeaders,
-            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-            ...(provider.headers ?? {}),
-          },
-          body: JSON.stringify({
-            ...(opts.parameters ?? {}),
-            model: opts.model,
-            messages: [{ role: 'user', content: opts.prompt }],
-            modalities: ['image', 'text'],
-            ...(aspectRatio ? { image_config: { aspect_ratio: aspectRatio } } : {}),
+      const resp = await executeExternalFetchWithRetry(
+        () =>
+          primaryFetch(`${cleanOrBase}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...orHeaders,
+              ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+              ...(provider.headers ?? {}),
+            },
+            body: JSON.stringify({
+              ...(opts.parameters ?? {}),
+              model: opts.model,
+              messages: [{ role: 'user', content: opts.prompt }],
+              modalities: ['image', 'text'],
+              ...(aspectRatio ? { image_config: { aspect_ratio: aspectRatio } } : {}),
+            }),
+            signal,
           }),
-          signal,
-        },
-        { delaysMs: [350, 1000], signal },
+        primaryRetryOpts,
       );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
+        await resp.body?.cancel?.().catch(() => {});
         return {
           ok: false,
           status: resp.status,
           error: detail ? `OpenRouter Image HTTP ${resp.status}: ${detail}` : `OpenRouter Image HTTP ${resp.status}`,
         };
       }
-      const json = (await resp.json()) as {
+      const json = await readBoundedExternalJson<{
         choices?: Array<{
           message?: {
             images?: Array<{ url?: string; image_url?: { url?: string } }>;
             content?: Array<{ type?: string; image_url?: { url?: string } }> | string;
           };
         }>;
-      };
+      }>(resp, MAX_IMAGE_JSON_BYTES, 'OpenRouter Image response');
       const msg = json.choices?.[0]?.message;
       let imgUrl =
         msg?.images?.[0]?.image_url?.url?.trim() ||
@@ -143,16 +178,15 @@ export async function generateMediaImageDirect(opts: {
         }
       }
       if (/^https?:\/\//i.test(imgUrl)) {
-        const imgRes = await fetchWithTransientRetry(
-          fetchFn,
-          imgUrl,
-          { method: 'GET', signal },
-          { delaysMs: [350, 1000], signal, retryOn5xx: true },
+        const imgRes = await executeExternalFetchWithRetry(
+          () => secondaryFetch(imgUrl, { method: 'GET', signal }),
+          { delaysMs: [350, 1000], signal, retryOn5xx: true, retryOn429: true },
         );
         if (!imgRes.ok) {
+          await imgRes.body?.cancel?.().catch(() => {});
           return { ok: false, status: imgRes.status, error: `Failed to download OpenRouter image (HTTP ${imgRes.status})` };
         }
-        const buffer = Buffer.from(await imgRes.arrayBuffer());
+        const buffer = await readBoundedExternalBuffer(imgRes, MAX_IMAGE_DOWNLOAD_BYTES, 'OpenRouter image download');
         if (buffer.length > 0) {
           const ct = (imgRes.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
           return {
@@ -218,29 +252,33 @@ export async function generateMediaImageDirect(opts: {
     };
 
     const sendCodexImageRequest = async (responsesModel: string, includeToolModel: boolean) =>
-      await fetchWithTransientRetry(
-        fetchFn,
-        `${base}/responses`,
-        {
-          method: 'POST',
-          headers: buildCodexHeaders(authToken, chatgptAccountId),
-          body: JSON.stringify({
-            model: responsesModel,
-            store: false,
-            stream: true,
-            instructions: 'Generate the requested image using the image_generation tool.',
-            input: [{ role: 'user', content: opts.prompt }],
-            tools: [
-              {
-                type: 'image_generation',
-                ...(includeToolModel && imageToolModel ? { model: imageToolModel } : {}),
-                ...(opts.size ? { size: opts.size } : {}),
-              },
-            ],
+      await executeExternalFetchWithRetry(
+        () =>
+          primaryFetch(`${base}/responses`, {
+            method: 'POST',
+            headers: buildCodexHeaders(authToken, chatgptAccountId),
+            body: JSON.stringify({
+              model: responsesModel,
+              store: false,
+              stream: true,
+              instructions: 'Generate the requested image using the image_generation tool.',
+              input: [{ role: 'user', content: opts.prompt }],
+              tools: [
+                {
+                  type: 'image_generation',
+                  ...(includeToolModel && imageToolModel ? { model: imageToolModel } : {}),
+                  ...(opts.size ? { size: opts.size } : {}),
+                },
+              ],
+            }),
+            signal,
           }),
+        {
+          delaysMs: [350],
           signal,
+          retryOn5xx: Boolean(opts.retryOn5xx),
+          retryOn429: opts.retryOn429 ?? true,
         },
-        { delaysMs: [350], signal },
       );
 
     try {
@@ -251,19 +289,25 @@ export async function generateMediaImageDirect(opts: {
       if (resp.status === 401 && oauthResolver && provider.oauthAccountId && !signal.aborted) {
         await resp.body?.cancel?.().catch(() => {});
         try {
-          const refreshed = await oauthResolver(provider.oauthAccountId, { forceRefresh: true });
+          const refreshed = await resolveOAuthWithSignal(oauthResolver, provider.oauthAccountId, signal, {
+            forceRefresh: true,
+          });
           if (refreshed.token) {
             authToken = refreshed.token;
             chatgptAccountId = refreshed.chatgptAccountId ?? chatgptAccountId;
             resp = await sendCodexImageRequest(curResponsesModel, includeToolModel);
           }
-        } catch {
+        } catch (err) {
+          if (signal.aborted) {
+            return { ok: false, error: err instanceof Error ? err.message : 'Request aborted' };
+          }
           // keep original 401 response
         }
       }
 
       if (resp.status === 400 && !signal.aborted) {
         const detail400 = await readErrorSnippet(resp);
+        await resp.body?.cancel?.().catch(() => {});
         if (includeToolModel && /model/i.test(detail400) && /tool|unknown|unrecognized|unsupported|extra_forbidden/i.test(detail400)) {
           includeToolModel = false;
           resp = await sendCodexImageRequest(curResponsesModel, false);
@@ -286,6 +330,7 @@ export async function generateMediaImageDirect(opts: {
 
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
+        await resp.body?.cancel?.().catch(() => {});
         return { ok: false, status: resp.status, error: detail ? `Image HTTP ${resp.status}: ${detail}` : `Image HTTP ${resp.status}` };
       }
 
@@ -319,28 +364,28 @@ export async function generateMediaImageDirect(opts: {
       : { n: 1, ...(opts.size ? { size: opts.size } : {}) }),
   };
   try {
-    const resp = await fetchWithTransientRetry(
-      fetchFn,
-      endpoint,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-          ...(provider.headers ?? {}),
-        },
-        body: JSON.stringify(bodyObj),
-        signal,
-      },
-      { delaysMs: [350, 1000], signal },
+    const resp = await executeExternalFetchWithRetry(
+      () =>
+        primaryFetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+            ...(provider.headers ?? {}),
+          },
+          body: JSON.stringify(bodyObj),
+          signal,
+        }),
+      primaryRetryOpts,
     );
     if (!resp.ok) {
       const detail = await readErrorSnippet(resp);
+      await resp.body?.cancel?.().catch(() => {});
       return { ok: false, status: resp.status, error: detail ? `Image HTTP ${resp.status}: ${detail}` : `Image HTTP ${resp.status}` };
     }
-    const json = (await resp.json()) as {
+    const json = await readBoundedExternalJson<{
       data?: Array<{ b64_json?: string; url?: string; error?: { message?: string } }>;
-    };
+    }>(resp, MAX_IMAGE_JSON_BYTES, 'Image API response');
     const first = Array.isArray(json?.data) ? json.data[0] : undefined;
     if (!first) {
       return { ok: false, error: 'Image API returned empty data array' };
@@ -354,19 +399,19 @@ export async function generateMediaImageDirect(opts: {
       }
     }
     if (typeof first.url === 'string' && first.url.trim()) {
-      const imgRes = await fetchWithTransientRetry(
-        fetchFn,
-        first.url.trim(),
-        { method: 'GET', signal },
-        { delaysMs: [350, 1000], signal, retryOn5xx: true },
+      const imgRes = await executeExternalFetchWithRetry(
+        () => secondaryFetch(first.url!.trim(), { method: 'GET', signal }),
+        { delaysMs: [350, 1000], signal, retryOn5xx: true, retryOn429: true },
       );
       if (imgRes.ok) {
-        const buffer = Buffer.from(await imgRes.arrayBuffer());
+        const buffer = await readBoundedExternalBuffer(imgRes, MAX_IMAGE_DOWNLOAD_BYTES, 'Image download');
         if (buffer.length > 0) {
           const ct = (imgRes.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
           const mimeType = ct.startsWith('image/') ? ct : detectImageMime(buffer);
           return { ok: true, buffer, mimeType, model: opts.model, providerId: provider.id };
         }
+      } else {
+        await imgRes.body?.cancel?.().catch(() => {});
       }
       return { ok: false, status: imgRes.status, error: `Failed to download image URL (HTTP ${imgRes.status})` };
     }
@@ -384,6 +429,7 @@ export async function generateMediaImageWithResult(
     timeoutMs?: number;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
+    lookupFn?: DnsLookupFn;
     resolveOAuthToken?: ExternalOAuthResolver;
   },
 ): Promise<
@@ -431,12 +477,12 @@ export async function generateMediaImageWithResult(
     if (!provider) continue;
     if (opts.signal?.aborted) break;
     const remainingMs = deadlineMs - Date.now();
-    if (remainingMs <= 1000) break;
-    const remainingCandidates = ordered.length - i;
-    const attemptTimeoutMs =
-      remainingCandidates <= 1
-        ? Math.min(90_000, remainingMs)
-        : Math.min(75_000, Math.max(25_000, Math.floor(remainingMs * 0.7)));
+    if (remainingMs <= (i > 0 ? 1000 : 0)) break;
+    const attemptTimeoutMs = computeCandidateAttemptTimeoutMs(remainingMs, ordered.length - i, {
+      maxSingleMs: 90_000,
+      maxMultiMs: 75_000,
+      minMultiMs: 25_000,
+    });
     const res = await generateMediaImageDirect({
       provider,
       model: model.model,
@@ -446,8 +492,11 @@ export async function generateMediaImageWithResult(
       timeoutMs: attemptTimeoutMs,
       signal: opts.signal,
       fetchImpl: opts.fetchImpl,
+      lookupFn: opts.lookupFn,
       resolveOAuthToken: opts.resolveOAuthToken,
       dataDir,
+      retryOn5xx: i === ordered.length - 1,
+      retryOn429: i === ordered.length - 1,
     });
     if (res.ok) {
       return { ok: true, buffer: res.buffer, mimeType: res.mimeType, model: res.model, providerId: res.providerId };
@@ -541,7 +590,7 @@ async function readCodexImageSseStream(
   };
 
   if (!resp.body || typeof resp.body.getReader !== 'function') {
-    const sseText = await resp.text();
+    const sseText = await readBoundedExternalText(resp, MAX_CODEX_SSE_BYTES, 'Codex SSE stream');
     for (const line of sseText.split(/\r?\n/)) {
       handleLine(line);
       if (shouldStop) break;
@@ -556,11 +605,17 @@ async function readCodexImageSseStream(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  let totalBytes = 0;
   try {
     while (!shouldStop && !signal.aborted) {
       const { value, done } = await reader.read();
       if (done) break;
       if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_CODEX_SSE_BYTES) {
+          shouldStop = true;
+          throw new Error(`Codex SSE stream exceeds maximum size (${MAX_CODEX_SSE_BYTES} bytes)`);
+        }
         buffer += decoder.decode(value, { stream: true });
         let nlIdx = buffer.indexOf('\n');
         while (nlIdx !== -1) {
@@ -602,8 +657,10 @@ export async function generateMediaImage(
   opts: {
     prompt: string;
     size?: string;
+    timeoutMs?: number;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
+    lookupFn?: DnsLookupFn;
     resolveOAuthToken?: ExternalOAuthResolver;
   },
 ): Promise<{ buffer: Buffer; mimeType: string; model: string; providerId: string } | null> {

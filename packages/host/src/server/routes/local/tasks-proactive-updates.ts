@@ -8,13 +8,52 @@ import { hasHarmonyDevice, recentHarmonyRuns } from '../../../storage/harmony-ru
 import { badRequest, forbidden, HttpError, notFound, readBody, readJson, sendJson } from '../../../util/http.js';
 import { newToken, uuid } from '../../../util/ids.js';
 
-import { executeMigrationImport, parseMigrationPayload, type ParsedMigrationPackage } from '../../migrate.js';
+import {
+  executeMigrationImport,
+  MAX_MIGRATION_PACKAGES,
+  MAX_MIGRATION_TOTAL_BYTES,
+  MAX_MIGRATION_UPLOAD_BYTES,
+  parseMigrationPayload,
+  type ParsedMigrationPackage,
+} from '../../migrate.js';
 import { HOST_VERSION } from '../../rpc.js';
 
 import { migrateUploadLimiter, inferPersonaArchetype, isWithinQuietHours, type LocalRouteContext } from './helpers.js';
 import { DEFAULT_PROACTIVE_DEFAULTS, mapCanonicalProactiveMode, readProactiveBotRow, upsertProactiveBotRow } from '../../proactive-bot-helpers.js';
 
 const SPEEDTEST_TEMPLATE_CHUNK = randomBytes(64 * 1024);
+const MAX_ACTIVE_MIGRATE_TOKENS = 50;
+
+function isMigrationTokenDead(tok: Record<string, unknown>, nowMs: number): boolean {
+  if (tok.active === false || tok.revokedAt) return true;
+  const exp = typeof tok.expiresAt === 'number' ? tok.expiresAt : Number(tok.expiresAt ?? 0);
+  return Number.isFinite(exp) && exp > 0 && exp <= nowMs;
+}
+
+function isMigrationPackageExpired(pkg: ParsedMigrationPackage, nowMs: number): boolean {
+  const rec = pkg as unknown as { expiresAt?: unknown; expiresAtMs?: unknown };
+  const exp =
+    typeof rec.expiresAt === 'number'
+      ? rec.expiresAt
+      : typeof rec.expiresAtMs === 'number'
+        ? rec.expiresAtMs
+        : 0;
+  return Number.isFinite(exp) && exp > 0 && exp <= nowMs;
+}
+
+function getMigrateScopeByteLength(
+  db: LocalRouteContext['deps']['db'],
+  scope: string,
+  parsedFallback: unknown,
+): number {
+  const row = db.db
+    .prepare('SELECT LENGTH(CAST(settings_json AS BLOB)) AS bytes FROM host_settings WHERE scope = ?')
+    .get(scope) as { bytes?: unknown } | undefined;
+  if (row && typeof row.bytes === 'number' && Number.isFinite(row.bytes)) {
+    return row.bytes;
+  }
+  return Buffer.byteLength(JSON.stringify(parsedFallback), 'utf8');
+}
 
 function buildSpeedtestPayload(bytes: number): Buffer {
   if (bytes <= SPEEDTEST_TEMPLATE_CHUNK.length) {
@@ -210,6 +249,14 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
     }
 
     const proactiveEngine = new ProactiveEngine(deps.db);
+    const agentsWithSent = agents
+      .filter((ag) => (sentByAgent.get(ag.id)?.length ?? 0) > 0)
+      .map((ag) => ag.id);
+    const lastUserInteractionByAgent = (
+      proactiveEngine as unknown as {
+        getLastUserInteractionAtMsBatch(agentIds: string[]): Map<string, number>;
+      }
+    ).getLastUserInteractionAtMsBatch(agentsWithSent);
     const startOfTodayMs = new Date().setHours(0, 0, 0, 0);
     const botsMap: Record<string, Record<string, unknown>> = {};
     const botsList = agents.map((ag) => {
@@ -264,7 +311,7 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
       const unansweredCount =
         sentTimes && sentTimes.length > 0
           ? (() => {
-              const lastUserAtMs = proactiveEngine.getLastUserInteractionAtMs(ag.id);
+              const lastUserAtMs = lastUserInteractionByAgent.get(ag.id) ?? 0;
               return sentTimes.filter((t) => t > lastUserAtMs).length;
             })()
           : 0;
@@ -431,6 +478,7 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
 
   if (pathname === '/local/updates/fetch' && (method === 'GET' || method === 'HEAD')) {
     if (!deps.updates) throw new HttpError(503, 'updates service unavailable');
+    if (auth.user.role !== 'admin') throw forbidden('admin role required to proxy update downloads');
     const targetUrl = url.searchParams.get('url') ?? '';
     await deps.updates.proxyDownload(req, res, targetUrl);
     return true;
@@ -578,9 +626,20 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
 
   if (pathname === '/local/migrate/tokens' && method === 'POST') {
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    const tokens = deps.db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${auth.user.id}`, []);
-    const id = `mig-${newToken()}`;
+    const tokenScope = `migrate_tokens:${auth.user.id}`;
+    const rawTokens = deps.db.getJsonScope<Record<string, unknown>[]>(tokenScope, []);
     const now = Date.now();
+    const activeTokens = rawTokens.filter((t) => !isMigrationTokenDead(t, now));
+    if (activeTokens.length >= MAX_ACTIVE_MIGRATE_TOKENS) {
+      if (activeTokens.length !== rawTokens.length) {
+        deps.db.setJsonScope(tokenScope, activeTokens);
+      }
+      throw new HttpError(
+        429,
+        `maximum active migration tokens (${MAX_ACTIVE_MIGRATE_TOKENS}) reached; revoke unused tokens first`,
+      );
+    }
+    const id = `mig-${newToken()}`;
     const scope = typeof body.scope === 'string' ? body.scope : 'single';
     const prompt = `Export your ${scope} RokBot memory, skills, and routines to ${origin}/local/migrate/upload/${id}`;
     const tokenObj = {
@@ -594,8 +653,8 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
       revokedAt: null,
       prompt,
     };
-    tokens.unshift(tokenObj);
-    deps.db.setJsonScope(`migrate_tokens:${auth.user.id}`, tokens);
+    activeTokens.unshift(tokenObj);
+    deps.db.setJsonScope(tokenScope, activeTokens);
     sendJson(res, 201, { ok: true, token: tokenObj, prompt });
     return true;
   }
@@ -613,9 +672,13 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
   const migTokDel = /^\/local\/migrate\/tokens\/([^/]+)$/.exec(pathname);
   if (migTokDel && method === 'DELETE') {
     const tid = decodeURIComponent(migTokDel[1]!);
-    const tokens = deps.db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${auth.user.id}`, []);
-    const next = tokens.map((t) => (t.id === tid ? { ...t, active: false, revokedAt: Date.now() } : t));
-    deps.db.setJsonScope(`migrate_tokens:${auth.user.id}`, next);
+    const now = Date.now();
+    const tokenScope = `migrate_tokens:${auth.user.id}`;
+    const tokens = deps.db.getJsonScope<Record<string, unknown>[]>(tokenScope, []);
+    const next = tokens
+      .filter((t) => t.id === tid || !isMigrationTokenDead(t, now))
+      .map((t) => (t.id === tid ? { ...t, active: false, revokedAt: now } : t));
+    deps.db.setJsonScope(tokenScope, next);
     sendJson(res, 200, { ok: true });
     return true;
   }
@@ -625,16 +688,40 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
     const ip = req.socket?.remoteAddress || 'unknown';
     migrateUploadLimiter.consumeOrThrow(`mig-up:${auth.user.id}:${ip}`, 10, 60_000, 'migration upload rate limit exceeded');
     const tokenId = decodeURIComponent(migUploadMatch[1]!);
-    const tokens = deps.db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${auth.user.id}`, []);
+    const now = Date.now();
+    const tokenScope = `migrate_tokens:${auth.user.id}`;
+    const tokens = deps.db.getJsonScope<Record<string, unknown>[]>(tokenScope, []);
     const tok = tokens.find((t) => t.id === tokenId);
-    if (!tok || tok.active === false || (typeof tok.expiresAt === 'number' && tok.expiresAt <= Date.now())) {
+    if (!tok || isMigrationTokenDead(tok, now)) {
+      const pruned = tokens.filter((t) => !isMigrationTokenDead(t, now));
+      if (pruned.length !== tokens.length) {
+        deps.db.setJsonScope(tokenScope, pruned);
+      }
       throw notFound('invalid or expired migration token');
     }
-    const existingPackages = deps.db.getJsonScope<ParsedMigrationPackage[]>(`migrate_packages:${auth.user.id}`, []);
-    if (existingPackages.length >= 20) {
-      throw badRequest('maximum stored migration packages (20) reached; delete old packages first');
+    const packagesScope = `migrate_packages:${auth.user.id}`;
+    const rawPackages = deps.db.getJsonScope<ParsedMigrationPackage[]>(packagesScope, []);
+    const existingPackages = rawPackages.filter((p) => !isMigrationPackageExpired(p, now));
+    if (existingPackages.length !== rawPackages.length) {
+      deps.db.setJsonScope(packagesScope, existingPackages);
     }
-    const rawBuf = await readBody(req, 32 * 1024 * 1024);
+    if (existingPackages.length >= MAX_MIGRATION_PACKAGES) {
+      throw badRequest(`maximum stored migration packages (${MAX_MIGRATION_PACKAGES}) reached; delete old packages first`);
+    }
+    const existingBytes = getMigrateScopeByteLength(deps.db, packagesScope, existingPackages);
+    if (existingBytes >= MAX_MIGRATION_TOTAL_BYTES) {
+      throw new HttpError(413, 'migration storage byte quota exceeded');
+    }
+    const declaredContentLength = Number(req.headers['content-length'] ?? '0');
+    if (
+      Number.isFinite(declaredContentLength) &&
+      declaredContentLength > 0 &&
+      declaredContentLength <= MAX_MIGRATION_UPLOAD_BYTES &&
+      existingBytes + declaredContentLength > MAX_MIGRATION_TOTAL_BYTES
+    ) {
+      throw new HttpError(413, 'migration storage byte quota exceeded');
+    }
+    const rawBuf = await readBody(req, MAX_MIGRATION_UPLOAD_BYTES);
     const pkg = parseMigrationPayload(
       rawBuf,
       String(req.headers['content-type'] ?? ''),
@@ -642,11 +729,31 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
       String(tok.scope ?? 'single'),
       String(tok.label ?? 'Uploaded Migration Package'),
     );
-    const packages = [pkg, ...existingPackages].slice(0, 20);
-    deps.db.setJsonScope(`migrate_packages:${auth.user.id}`, packages);
+    const pkgBytes = Buffer.byteLength(JSON.stringify(pkg), 'utf8');
+
+    // Re-read after async readBody so concurrent uploads cannot bypass count or byte quotas.
+    const latestNow = Date.now();
+    const latestRawPackages = deps.db.getJsonScope<ParsedMigrationPackage[]>(packagesScope, []);
+    const latestPackages = latestRawPackages.filter((p) => !isMigrationPackageExpired(p, latestNow));
+    if (latestPackages.length >= MAX_MIGRATION_PACKAGES) {
+      throw badRequest(`maximum stored migration packages (${MAX_MIGRATION_PACKAGES}) reached; delete old packages first`);
+    }
+    const latestBytes =
+      latestPackages.length === latestRawPackages.length
+        ? getMigrateScopeByteLength(deps.db, packagesScope, latestPackages)
+        : Buffer.byteLength(JSON.stringify(latestPackages), 'utf8');
+    if (latestBytes + pkgBytes > MAX_MIGRATION_TOTAL_BYTES) {
+      throw new HttpError(413, 'migration storage byte quota exceeded');
+    }
+
+    const packages = [pkg, ...latestPackages].slice(0, MAX_MIGRATION_PACKAGES);
+    deps.db.setJsonScope(packagesScope, packages);
+    const latestTokens = deps.db.getJsonScope<Record<string, unknown>[]>(tokenScope, []);
     deps.db.setJsonScope(
-      `migrate_tokens:${auth.user.id}`,
-      tokens.map((t) => (t.id === tokenId ? { ...t, uploads: Number(t.uploads ?? 0) + 1 } : t)),
+      tokenScope,
+      latestTokens
+        .filter((t) => !isMigrationTokenDead(t, latestNow))
+        .map((t) => (t.id === tokenId ? { ...t, uploads: Number(t.uploads ?? 0) + 1 } : t)),
     );
     sendJson(res, 201, { ok: true, package: pkg });
     return true;

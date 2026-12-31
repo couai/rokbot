@@ -162,6 +162,7 @@ export function parseZipBuffer(
   const results: ZipParsedEntry[] = [];
   let cursor = cdOffset;
   let declaredTotal = 0;
+  let actualTotalInflated = 0;
 
   for (let i = 0; i < entryCount; i++) {
     if (cursor + 46 > zipBuf.length || zipBuf.readUInt32LE(cursor) !== 0x02014b50) {
@@ -207,17 +208,43 @@ export function parseZipBuffer(
         if (dataEnd > zipBuf.length) {
           throw new Error(`truncated ZIP entry ${safeName}`);
         }
+        const remaining = maxTotal - actualTotalInflated;
+        if (remaining < 0) {
+          throw new Error('ZIP uncompressed size limit exceeded');
+        }
         const compSlice = zipBuf.subarray(dataStart, dataEnd);
         let rawOut: Buffer;
         if (method === 0) {
+          if (compSlice.length > maxEntry) {
+            throw new Error(`decompressed ZIP entry exceeds limit (${safeName})`);
+          }
+          if (compSlice.length > remaining) {
+            throw new Error('ZIP uncompressed size limit exceeded');
+          }
           rawOut = Buffer.from(compSlice);
         } else if (method === 8) {
-          rawOut = zlib.inflateRawSync(compSlice, { maxOutputLength: maxEntry });
+          // Enforce cumulative cap during inflation so spoofed uncompressedSize=0 bombs abort early
+          const entryCap = Math.max(1, Math.min(maxEntry, remaining + 1));
+          try {
+            rawOut = zlib.inflateRawSync(compSlice, { maxOutputLength: entryCap });
+          } catch (err) {
+            if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE') {
+              if (remaining + 1 <= maxEntry) {
+                throw new Error('ZIP uncompressed size limit exceeded');
+              }
+              throw new Error(`decompressed ZIP entry exceeds limit (${safeName})`);
+            }
+            throw err;
+          }
         } else {
           throw new Error(`unsupported ZIP compression method ${method} for ${safeName}`);
         }
         if (rawOut.length > maxEntry) {
           throw new Error(`decompressed ZIP entry exceeds limit (${safeName})`);
+        }
+        actualTotalInflated += rawOut.length;
+        if (actualTotalInflated > maxTotal) {
+          throw new Error('ZIP uncompressed size limit exceeded');
         }
         return rawOut;
       },

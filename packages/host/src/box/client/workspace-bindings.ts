@@ -443,12 +443,25 @@ export class WorkspaceBindings {
   clearBotBinding(botId: string): { botId: string; executionBoxId: null; workspaceDir: null } {
     const safeBotId = validateBotId(botId);
     const state = this.registry.readRegistryState();
-    delete state.botBindings[safeBotId];
-    delete state.botWorkspaceDirs[safeBotId];
-    delete state.botAllowedRoots[safeBotId];
-    this.sessionAllowedRoots.delete(safeBotId);
-    this.registry.writeRegistryState(state);
-    this.runtime.releaseAllHostClients();
+    const hadWorkspaceOverride =
+      Object.prototype.hasOwnProperty.call(state.botWorkspaceDirs, safeBotId) ||
+      Object.prototype.hasOwnProperty.call(state.botAllowedRoots, safeBotId);
+    const hadAny =
+      hadWorkspaceOverride ||
+      Object.prototype.hasOwnProperty.call(state.botBindings, safeBotId) ||
+      this.sessionAllowedRoots.has(safeBotId);
+    if (hadAny) {
+      delete state.botBindings[safeBotId];
+      delete state.botWorkspaceDirs[safeBotId];
+      delete state.botAllowedRoots[safeBotId];
+      this.sessionAllowedRoots.delete(safeBotId);
+      this.registry.writeRegistryState(state);
+    }
+    if (hadWorkspaceOverride) {
+      this.runtime.releaseAllHostClients();
+    } else {
+      this.runtime.releaseHostClient(safeBotId);
+    }
     this.registry.invalidateAgentBoxRow(safeBotId);
     return { botId: safeBotId, executionBoxId: null, workspaceDir: null };
   }

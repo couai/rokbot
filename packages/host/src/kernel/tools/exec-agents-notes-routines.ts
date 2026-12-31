@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { extractSendMessageRelayText, type SendMessageRelayAttachment } from '../../storage/repos/transcript.js';
+import { HttpError } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import { isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID } from '../prompt-assembler.js';
 import { isValidCron } from '../scheduler.js';
+import { findAutomation } from '../scheduler/automations.js';
 import { validateWorkspaceDirArg, normalizeWorkspaceDirArg } from './policy.js';
 import { isToolDeniedByRolePolicy } from './role-policy.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
@@ -149,17 +151,51 @@ export async function execAgentsNotesRoutinesTool(
     const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
     let bytes: Buffer | null = null;
     const agentRoot = path.resolve(runner.db.agentsDir, convId);
-    const resolvedLocal = path.resolve(rawPath);
-    if (fs.existsSync(resolvedLocal)) {
-      const lst = fs.lstatSync(resolvedLocal);
-      const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
-      const realLocal = !lst.isSymbolicLink() && lst.isFile() ? fs.realpathSync(resolvedLocal) : '';
+    const resolvedLocal = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(agentRoot, rawPath);
+    let lst: fs.Stats | null = null;
+    try {
+      lst = await fs.promises.lstat(resolvedLocal);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
+    }
+    if (lst && !lst.isSymbolicLink() && lst.isFile()) {
+      const realRoot = await fs.promises.realpath(agentRoot).catch(() => agentRoot);
+      const realLocal = await fs.promises.realpath(resolvedLocal);
       if (realLocal && realLocal.startsWith(realRoot + path.sep)) {
-        bytes = fs.readFileSync(realLocal);
+        if (lst.size === 0 || lst.size > MAX_AVATAR_BYTES) {
+          return { output: { error: `Avatar image must be between 1 and ${MAX_AVATAR_BYTES} bytes` }, isError: true };
+        }
+        const nofollowFlag = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+        let fh: fs.promises.FileHandle | null = null;
+        try {
+          fh = await fs.promises.open(realLocal, fs.constants.O_RDONLY | nofollowFlag);
+          const fst = await fh.stat();
+          if (!fst.isFile()) {
+            return { output: { error: 'Avatar path must be a regular file' }, isError: true };
+          }
+          if (fst.size === 0 || fst.size > MAX_AVATAR_BYTES) {
+            return { output: { error: `Avatar image must be between 1 and ${MAX_AVATAR_BYTES} bytes` }, isError: true };
+          }
+          bytes = await fh.readFile();
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'ELOOP') {
+            return { output: { error: 'Avatar path must be a regular file' }, isError: true };
+          }
+          if (code !== 'ENOENT') {
+            throw err;
+          }
+        } finally {
+          await fh?.close();
+        }
       }
     }
     if (!bytes) {
-      const readAvatar = await runner.withBoxClientRetry(convId, userId, (client) =>
+      const boxAgentId = convId !== agentId && Boolean(runner.db.getAgentRecord(convId)?.isGroup) ? agentId : convId;
+      const readAvatar = await runner.withBoxClientRetry(boxAgentId, userId, (client) =>
         client.readFileChunk(rawPath, 0, MAX_AVATAR_BYTES + 1),
       );
       if (readAvatar.missing) {
@@ -414,8 +450,8 @@ export async function execAgentsNotesRoutinesTool(
       toolName === 'SetRoutineEnabled' ||
       toolName === 'CreateRoutine' ||
       toolName === 'UpdateRoutine') &&
-    opts?.automationRun &&
-    isToolDeniedByRolePolicy(toolName, 'automation', opts.automationRun, args)
+    (opts?.role === 'automation' || opts?.automationRun) &&
+    isToolDeniedByRolePolicy(toolName, opts?.role, opts?.automationRun, args)
   ) {
     return {
       output: { error: 'Tool not available in automation runs', blockedByRolePolicy: true },
@@ -429,8 +465,14 @@ export async function execAgentsNotesRoutinesTool(
     if (!hooks.scheduler) {
       return { output: { error: 'Scheduler not configured' }, isError: true };
     }
+    if (findAutomation(runner.db, agentId, id)?.trigger_type === 'plugin') {
+      return { output: { ok: false, error: 'Routine not found' }, isError: true };
+    }
     const deleted = hooks.scheduler.deleteAutomation(agentId, id);
-    return { output: { ok: deleted, deleted, id }, isError: !deleted };
+    if (!deleted) {
+      return { output: { ok: false, error: 'Routine not found' }, isError: true };
+    }
+    return { output: { ok: true, deleted: true, id } };
   }
 
   if (toolName === 'SetRoutineEnabled') {
@@ -439,7 +481,21 @@ export async function execAgentsNotesRoutinesTool(
     if (!hooks.scheduler) {
       return { output: { error: 'Scheduler not configured' }, isError: true };
     }
-    const updated = hooks.scheduler.updateAutomation(agentId, id, { enabled: Boolean(args.enabled) });
+    if (findAutomation(runner.db, agentId, id)?.trigger_type === 'plugin') {
+      return { output: { ok: false, error: 'Routine not found' }, isError: true };
+    }
+    let updated: ReturnType<NonNullable<typeof hooks.scheduler>['updateAutomation']> = null;
+    try {
+      updated = hooks.scheduler.updateAutomation(agentId, id, { enabled: Boolean(args.enabled) });
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 404) {
+        return { output: { ok: false, error: 'Routine not found' }, isError: true };
+      }
+      throw err;
+    }
+    if (!updated) {
+      return { output: { ok: false, error: 'Routine not found' }, isError: true };
+    }
     return { output: { ok: true, routine: updated } };
   }
 
@@ -447,7 +503,9 @@ export async function execAgentsNotesRoutinesTool(
     const targetId = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : '';
     const list = hooks.scheduler
       ? hooks.scheduler.listForAgent(agentId)
-      : (runner.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(agentId) as Array<Record<string, unknown>>);
+      : (runner.db.db
+          .prepare("SELECT * FROM automations WHERE agent_id = ? AND (trigger_type IS NULL OR trigger_type <> 'plugin')")
+          .all(agentId) as Array<Record<string, unknown>>);
     const filtered = targetId
       ? list.filter((r) => String((r as { id?: unknown }).id ?? '') === targetId)
       : list;
@@ -498,7 +556,9 @@ export async function execAgentsNotesRoutinesTool(
     if (hooks.scheduler) {
       return { output: { routines: hooks.scheduler.listForAgent(agentId) } };
     }
-    const rows = runner.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(agentId);
+    const rows = runner.db.db
+      .prepare("SELECT * FROM automations WHERE agent_id = ? AND (trigger_type IS NULL OR trigger_type <> 'plugin')")
+      .all(agentId);
     return { output: { routines: rows } };
   }
 
@@ -587,15 +647,29 @@ export async function execAgentsNotesRoutinesTool(
     if (triggerType !== 'webhook' && cron && !isValidCron(cron)) {
       return { output: { error: 'invalid cron expression' }, isError: true };
     }
-    const updated = hooks.scheduler.updateAutomation(agentId, id, {
-      name: typeof args.name === 'string' ? args.name : undefined,
-      triggerType,
-      cron,
-      timeZone,
-      unattendedPolicy,
-      prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
-      enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
-    });
+    if (findAutomation(runner.db, agentId, id)?.trigger_type === 'plugin') {
+      return { output: { ok: false, error: 'Routine not found' }, isError: true };
+    }
+    let updated: ReturnType<NonNullable<typeof hooks.scheduler>['updateAutomation']> = null;
+    try {
+      updated = hooks.scheduler.updateAutomation(agentId, id, {
+        name: typeof args.name === 'string' ? args.name : undefined,
+        triggerType,
+        cron,
+        timeZone,
+        unattendedPolicy,
+        prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
+        enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
+      });
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 404) {
+        return { output: { ok: false, error: 'Routine not found' }, isError: true };
+      }
+      throw err;
+    }
+    if (!updated) {
+      return { output: { ok: false, error: 'Routine not found' }, isError: true };
+    }
     return { output: { ok: true, routine: updated } };
   }
 

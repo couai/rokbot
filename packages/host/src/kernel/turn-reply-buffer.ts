@@ -16,6 +16,7 @@ export interface ReplyDraft {
   entryId: string | null;
   seq: number | null;
   timestampMs: number | null;
+  replyTo?: string;
   finalizedText?: string;
 }
 
@@ -52,7 +53,7 @@ export function createReplyBuffer(
     (Boolean(options.isHiddenTurn) && Boolean(options.hasRecentVisibleReply?.())) ||
     (delivery.explicitDeliveries > 0 && !delivery.workAfterDelivery);
   let firstTokenMs: number | null = null;
-  let markedComposing = false;
+  let markedComposing = Boolean(draft.entryId);
   let lastSseAtMs = 0;
   let lastDbAtMs = 0;
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -85,7 +86,7 @@ export function createReplyBuffer(
     flushTimer = undefined;
     if (stepSignal.aborted || !draft.entryId || !draft.text.length) return;
     const now = Date.now();
-    const update = entry(draft.entryId, 'update', true, draft.timestampMs ?? now);
+    const update = entry(draft.entryId, 'update', true, draft.timestampMs ?? now, draft.replyTo);
     const persist = now - lastDbAtMs >= STREAM_DB_PERSIST_INTERVAL_MS;
     const out = persist
       ? db.updateTranscriptEntry(agentId, update, {
@@ -109,9 +110,9 @@ export function createReplyBuffer(
   }
 
   function setComposing(composing: boolean) {
+    if (markedComposing === composing) return;
     markedComposing = composing;
-    db.updateAgentFields(agentId, { isComposingMessage: composing });
-    const rec = db.getAgentRecord(agentId);
+    const rec = db.updateAgentFields(agentId, { isComposingMessage: composing });
     if (rec) bus.publish('agent-upserted', { agent: db.toAgentSummary(rec) }, audience);
   }
 
@@ -134,22 +135,27 @@ export function createReplyBuffer(
     noteToken();
     draft.timestampMs ??= Date.now();
     if (!live) {
-      delivery.recordStreamingVisible();
       if (!markedComposing && !quietOnboarding) setComposing(true);
       return;
     }
     draft.text = stripLeadingBlankOrInvisible(draft.text);
     draft.entryId = `reply-${uuid().slice(0, 12)}`;
     const replyTo = options.defaultReplyTo?.();
+    draft.replyTo = replyTo && replyTo !== draft.entryId ? replyTo : undefined;
     const created = db.appendTranscriptEntry(
       agentId,
-      entry(draft.entryId, 'append', true, draft.timestampMs, replyTo && replyTo !== draft.entryId ? replyTo : undefined),
+      entry(draft.entryId, 'append', true, draft.timestampMs, draft.replyTo),
     );
     draft.seq = created.seq ?? null;
     lastSseAtMs = lastDbAtMs = Date.now();
-    delivery.recordStreamingVisible();
-    db.updateAgentFields(agentId, { isComposingMessage: true });
+    delivery.recordStreamingVisible?.();
+    // Emit the first visible SSE frame immediately after persisting the transcript row;
+    // isComposingMessage is only a DB/recovery state here and must not block TTFT.
     bus.publish('transcript', { type: 'appended', agentId, entry: created }, audience);
+    if (!markedComposing) {
+      markedComposing = true;
+      db.updateAgentFields(agentId, { isComposingMessage: true });
+    }
   }
 
   function remove() {
@@ -161,6 +167,8 @@ export function createReplyBuffer(
     }
     draft.text = '';
     draft.finalizedText = undefined;
+    delivery.clearStreamingVisible?.();
+    draft.replyTo = undefined;
     if (!removedId) return;
     draft.entryId = null;
     draft.seq = null;
@@ -175,15 +183,19 @@ export function createReplyBuffer(
     if (draft.entryId && draft.finalizedText === draft.text) return;
     const isInitialVisible = draft.finalizedText === undefined;
     if (draft.entryId) {
-      const done = db.updateTranscriptEntry(agentId, entry(draft.entryId, 'update', false, draft.timestampMs ?? Date.now()));
+      const done = db.updateTranscriptEntry(
+        agentId,
+        entry(draft.entryId, 'update', false, draft.timestampMs ?? Date.now(), draft.replyTo),
+      );
       bus.publish('transcript', { type: 'updated', agentId, entry: done }, audience);
       if (isInitialVisible && hasVisibleText(draft.text)) delivery.recordVisibleReply();
     } else {
       draft.entryId = `reply-${uuid().slice(0, 12)}`;
       const replyTo = options.defaultReplyTo?.();
+      draft.replyTo = replyTo && replyTo !== draft.entryId ? replyTo : undefined;
       const done = db.appendTranscriptEntry(
         agentId,
-        entry(draft.entryId, 'append', false, draft.timestampMs ?? Date.now(), replyTo && replyTo !== draft.entryId ? replyTo : undefined),
+        entry(draft.entryId, 'append', false, draft.timestampMs ?? Date.now(), draft.replyTo),
       );
       bus.publish('transcript', { type: 'appended', agentId, entry: done }, audience);
       delivery.recordVisibleReply();
@@ -200,7 +212,7 @@ export function createReplyBuffer(
       if (markedComposing) setComposing(false);
       return;
     }
-    if (options.streamingRepliesEnabled || quietOnboarding || suppressLive || draft.entryId) return;
+    if (quietOnboarding || suppressLive || draft.entryId) return;
     if (
       !hasVisibleText(draft.text) ||
       isSilentSentinelText(draft.text, { afterSend, silenceAllowed: options.isSilenceAllowedTurn }) ||
@@ -220,7 +232,7 @@ export function createReplyBuffer(
     draft, noteToken, append, remove, finalize, flushPreTool, cancelTimer,
     get firstTokenMs() { return firstTokenMs; },
     clearComposing() {
-      if (markedComposing || draft.entryId) setComposing(false);
+      if (markedComposing) setComposing(false);
     },
   };
 }

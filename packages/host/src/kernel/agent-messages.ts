@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { ScenarioKey } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
@@ -22,7 +23,7 @@ interface AgentMessagesDeps {
   db: Pick<HostDatabase,
     'getAgentRecord' | 'listAgentRecordsForUser' | 'getTranscriptTail' | 'getGroupMemberIds' |
     'appendTranscriptEntry' | 'updateAgentFields' | 'toAgentSummary'> &
-    Partial<Pick<HostDatabase, 'recordSecurityAudit'>>;
+    Partial<Pick<HostDatabase, 'db' | 'recordSecurityAudit'>>;
   bus: Pick<EventBus, 'publish' | 'hasForegroundClient'>;
   turns: Pick<TurnLifecycle, 'current'>;
   router?: Pick<ModelRouter, 'resolveCandidates' | 'resolveReviewRoute'>;
@@ -45,6 +46,14 @@ const MAX_AWAIT_TIMEOUT_MS = 300_000;
 const LATE_RESULT_MAX_WAIT_MS = 10 * 60_000;
 const INTERNAL_DUP_WINDOW_MS = 10_000;
 const INTERNAL_DUP_PRUNE_MS = 60_000;
+const MAX_INTERNAL_DISPATCH_ENTRIES = 1024;
+const MAX_RESET_GENERATION_ENTRIES = 1024;
+
+function hashInternalDispatchKey(senderId: string, targetId: string, text: string): string {
+  return createHash('sha256')
+    .update(`${senderId.length}:${senderId}\0${targetId.length}:${targetId}\0${text}`)
+    .digest('hex');
+}
 
 function clampAwaitTimeoutMs(raw?: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_AWAIT_TIMEOUT_MS;
@@ -72,7 +81,7 @@ function extractEntryText(entry: TolerantTranscriptEntry): string | null {
 
 /** Deliver a peer message in a shared group, to private transcripts, or via an internal silent task channel. */
 export class AgentMessages {
-  private readonly recentInternalDispatches = new Map<string, number>();
+  private readonly recentInternalDispatches = new Map<string, { ts: number; senderId: string; targetId: string }>();
   private readonly resetGenerations = new Map<string, number>();
   private readonly activeSyncVisibleAwaits = new Map<string, number>();
   private readonly pendingVisibleContinuations = new Map<string, number>();
@@ -87,11 +96,29 @@ export class AgentMessages {
     this.stopController.abort();
   }
 
-  invalidateAgent(agentId: string): void {
-    this.resetGenerations.set(agentId, this.getGeneration(agentId) + 1);
-    for (const key of this.recentInternalDispatches.keys()) {
-      const [senderId, targetId] = key.split('\0');
-      if (senderId === agentId || targetId === agentId) {
+  invalidateAgent(agentId: string, opts?: { deleted?: boolean }): void {
+    const isDeleted = opts?.deleted === true || !this.deps.db.getAgentRecord(agentId);
+    if (isDeleted) {
+      this.resetGenerations.delete(agentId);
+    } else {
+      const nextGen = this.getGeneration(agentId) + 1;
+      this.resetGenerations.delete(agentId);
+      this.resetGenerations.set(agentId, nextGen);
+      if (this.resetGenerations.size > MAX_RESET_GENERATION_ENTRIES) {
+        for (const id of this.resetGenerations.keys()) {
+          if (id !== agentId && !this.deps.db.getAgentRecord(id)) {
+            this.resetGenerations.delete(id);
+          }
+        }
+        while (this.resetGenerations.size > MAX_RESET_GENERATION_ENTRIES) {
+          const oldest = this.resetGenerations.keys().next().value;
+          if (oldest === undefined) break;
+          this.resetGenerations.delete(oldest);
+        }
+      }
+    }
+    for (const [key, entry] of this.recentInternalDispatches) {
+      if (entry.senderId === agentId || entry.targetId === agentId) {
         this.recentInternalDispatches.delete(key);
       }
     }
@@ -116,19 +143,33 @@ export class AgentMessages {
     return target;
   }
 
-  private hasRecentInternalDuplicate(senderId: string, targetId: string, text: string, now: number): boolean {
-    for (const [k, ts] of this.recentInternalDispatches) {
-      if (now - ts >= INTERNAL_DUP_PRUNE_MS) {
+  private pruneExpiredInternalDispatches(now: number): void {
+    for (const [k, entry] of this.recentInternalDispatches) {
+      if (now - entry.ts >= INTERNAL_DUP_PRUNE_MS) {
         this.recentInternalDispatches.delete(k);
       }
     }
-    const key = `${senderId}\0${targetId}\0${text}`;
+  }
+
+  private hasRecentInternalDuplicate(senderId: string, targetId: string, text: string, now: number): boolean {
+    this.pruneExpiredInternalDispatches(now);
+    const key = hashInternalDispatchKey(senderId, targetId, text);
     const prev = this.recentInternalDispatches.get(key);
-    return prev !== undefined && now - prev < INTERNAL_DUP_WINDOW_MS;
+    return prev !== undefined && now - prev.ts < INTERNAL_DUP_WINDOW_MS;
   }
 
   private recordInternalDispatch(senderId: string, targetId: string, text: string, now: number): void {
-    this.recentInternalDispatches.set(`${senderId}\0${targetId}\0${text}`, now);
+    this.pruneExpiredInternalDispatches(now);
+    const key = hashInternalDispatchKey(senderId, targetId, text);
+    if (this.recentInternalDispatches.has(key)) {
+      this.recentInternalDispatches.delete(key);
+    }
+    while (this.recentInternalDispatches.size >= MAX_INTERNAL_DISPATCH_ENTRIES) {
+      const oldest = this.recentInternalDispatches.keys().next().value;
+      if (oldest === undefined) break;
+      this.recentInternalDispatches.delete(oldest);
+    }
+    this.recentInternalDispatches.set(key, { ts: now, senderId, targetId });
   }
 
   private recordInternalExchangeEntry(
@@ -316,38 +357,67 @@ export class AgentMessages {
     const fromAgent = { id: sender.id, name: sender.name, kind: 'agent' as const };
     const toAgent = { id: target.id, name: target.name, kind: 'agent' as const };
 
-    const senderEntry = this.deps.db.appendTranscriptEntry(sender.id, {
-      kind: 'message',
-      id: `msg-${uuid().slice(0, 12)}`,
-      role: 'assistant',
-      content: text,
-      toAgent,
-      isStreaming: false,
-      timestampMs: now,
-    });
-    const updatedSender = this.deps.db.updateAgentFields(sender.id, { lastActivityAtMs: now });
-    this.deps.bus.publish('transcript', { type: 'appended', agentId: sender.id, entry: senderEntry }, { ownerUserId: sender.ownerUserId, agentId: sender.id });
-    if (updatedSender) {
-      this.deps.bus.publish('agent-upserted', { activeAgentId: sender.id, agent: this.deps.db.toAgentSummary(updatedSender, false) }, { ownerUserId: updatedSender.ownerUserId, agentId: sender.id });
-    }
-
-    const recipientEntry = this.deps.db.appendTranscriptEntry(target.id, {
-      kind: 'message',
-      id: `msg-${uuid().slice(0, 12)}`,
-      role: 'assistant',
-      content: text,
-      fromAgent,
-      isStreaming: false,
-      timestampMs: now,
-    });
     const syncAwaitActive = (this.activeSyncVisibleAwaits.get(`${target.id}\0${sender.id}`) ?? 0) > 0;
     const shouldDispatch = params.dispatchTurn !== false && !syncAwaitActive;
     const activeForegroundView = Boolean(target.isActive && this.deps.bus.hasForegroundClient(target.ownerUserId));
     const markTargetUnreadNow = !shouldDispatch && !activeForegroundView;
-    const updatedTarget = this.deps.db.updateAgentFields(target.id, {
-      lastActivityAtMs: now,
-      ...(markTargetUnreadNow ? { hasUnread: true, unreadCount: target.unreadCount + 1 } : {}),
-    });
+
+    const writeDbChanges = () => {
+      const senderEntry = this.deps.db.appendTranscriptEntry(sender.id, {
+        kind: 'message',
+        id: `msg-${uuid().slice(0, 12)}`,
+        role: 'assistant',
+        content: text,
+        toAgent,
+        isStreaming: false,
+        timestampMs: now,
+      });
+      const recipientEntry = this.deps.db.appendTranscriptEntry(target.id, {
+        kind: 'message',
+        id: `msg-${uuid().slice(0, 12)}`,
+        role: 'assistant',
+        content: text,
+        fromAgent,
+        isStreaming: false,
+        timestampMs: now,
+      });
+      let updatedSender: AgentRecord | null = null;
+      let updatedTarget: AgentRecord | null = null;
+      if (this.deps.db.db) {
+        this.deps.db.db
+          .prepare('UPDATE agents SET last_activity_at_ms = ?, updated_at_ms = ? WHERE id = ?')
+          .run(now, now, sender.id);
+        updatedSender = this.deps.db.getAgentRecord(sender.id);
+        if (markTargetUnreadNow) {
+          this.deps.db.db
+            .prepare(
+              'UPDATE agents SET last_activity_at_ms = ?, has_unread = 1, unread_count = unread_count + 1, updated_at_ms = ? WHERE id = ?',
+            )
+            .run(now, now, target.id);
+        } else {
+          this.deps.db.db
+            .prepare('UPDATE agents SET last_activity_at_ms = ?, updated_at_ms = ? WHERE id = ?')
+            .run(now, now, target.id);
+        }
+        updatedTarget = this.deps.db.getAgentRecord(target.id);
+      } else {
+        updatedSender = this.deps.db.updateAgentFields(sender.id, { lastActivityAtMs: now });
+        updatedTarget = this.deps.db.updateAgentFields(target.id, {
+          lastActivityAtMs: now,
+          ...(markTargetUnreadNow ? { hasUnread: true, unreadCount: target.unreadCount + 1 } : {}),
+        });
+      }
+      return { senderEntry, recipientEntry, updatedSender, updatedTarget };
+    };
+
+    const { senderEntry, recipientEntry, updatedSender, updatedTarget } = this.deps.db.db
+      ? this.deps.db.db.transaction(writeDbChanges)()
+      : writeDbChanges();
+
+    this.deps.bus.publish('transcript', { type: 'appended', agentId: sender.id, entry: senderEntry }, { ownerUserId: sender.ownerUserId, agentId: sender.id });
+    if (updatedSender) {
+      this.deps.bus.publish('agent-upserted', { activeAgentId: sender.id, agent: this.deps.db.toAgentSummary(updatedSender, false) }, { ownerUserId: updatedSender.ownerUserId, agentId: sender.id });
+    }
     this.deps.bus.publish('transcript', { type: 'appended', agentId: target.id, entry: recipientEntry }, { ownerUserId: target.ownerUserId, agentId: target.id });
     if (updatedTarget) {
       this.deps.bus.publish('agent-upserted', { activeAgentId: target.id, agent: this.deps.db.toAgentSummary(updatedTarget, false) }, { ownerUserId: updatedTarget.ownerUserId, agentId: target.id });
@@ -613,7 +683,12 @@ export class AgentMessages {
     if (raced === ABORTED) {
       if (live && live.status === 'running') {
         this.deps.workerActivity?.backgroundWakeSkip.delete(handle.record.id);
-      } else if (!skippedReleasedOnAbort && !this.stopped && this.getGeneration(callerConvId) === callerGen) {
+      } else if (
+        !skippedReleasedOnAbort &&
+        !this.stopped &&
+        this.getGeneration(callerConvId) === callerGen &&
+        this.deps.db.getAgentRecord(callerConvId)
+      ) {
         // settle() consumed backgroundWakeSkip on the same tick before onAbort ran; deliver once.
         const settled = await handle.promise;
         recordReplyOnce(settled);
@@ -874,7 +949,9 @@ export class AgentMessages {
     if (
       this.stopped ||
       this.getGeneration(ctx.callerConvId) !== ctx.callerGen ||
-      this.getGeneration(ctx.targetId) !== ctx.targetGen
+      this.getGeneration(ctx.targetId) !== ctx.targetGen ||
+      !this.deps.db.getAgentRecord(ctx.callerConvId) ||
+      !this.deps.db.getAgentRecord(ctx.targetId)
     ) {
       return;
     }
@@ -952,25 +1029,29 @@ export class AgentMessages {
     }
 
     // Otherwise scan targetId strictly between recipientEntryId and the next incoming peer dispatch.
-    const targetEntries = this.deps.db.getTranscriptTail(targetId, undefined, 50).entries;
-    const startIdx = recipientEntryId
+    let targetEntries = this.deps.db.getTranscriptTail(targetId, undefined, 50).entries;
+    let startIdx = recipientEntryId
       ? targetEntries.findIndex((e) => e.id === recipientEntryId)
       : -1;
+    if (recipientEntryId && startIdx < 0 && targetEntries.length === 50) {
+      targetEntries = this.deps.db.getTranscriptTail(targetId, undefined, 500).entries;
+      startIdx = targetEntries.findIndex((e) => e.id === recipientEntryId);
+    }
     const slice = startIdx >= 0 ? targetEntries.slice(startIdx + 1) : targetEntries;
 
     let bestText: string | null = null;
     let bestError: string | null = null;
     for (const entry of slice) {
       if (isInternalPeerEntry(entry)) continue;
+      const ts = typeof entry.timestampMs === 'number' ? entry.timestampMs : 0;
       if (entry.kind === 'message') {
         const msg = entry as { fromAgent?: unknown; timestampMs?: number };
         if (msg.fromAgent) {
           // A subsequent incoming peer message marks the start of another request.
-          if (startIdx >= 0) break;
+          if (startIdx >= 0 || ts >= startedAtMs) break;
           continue;
         }
       }
-      const ts = typeof entry.timestampMs === 'number' ? entry.timestampMs : 0;
       if (startIdx < 0 && ts < startedAtMs) continue;
       if (entry.kind === 'error') {
         const errRec = entry as { message?: unknown; error?: unknown };

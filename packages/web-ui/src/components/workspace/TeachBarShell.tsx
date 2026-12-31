@@ -56,6 +56,16 @@ export const TeachBarShell: React.FC = () => {
     void getDesktopBridge()?.teach?.sendBarAction(action);
   };
 
+  const endDrag = () => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    void getDesktopBridge()?.teach?.dragBarEnd();
+  };
+
   return (
     <div
       data-testid="teach-bar-shell"
@@ -85,15 +95,8 @@ export const TeachBarShell: React.FC = () => {
             getDesktopBridge()?.teach?.dragBarMove();
           });
         }}
-        onPointerUp={() => {
-          if (!draggingRef.current) return;
-          draggingRef.current = false;
-          if (rafRef.current !== null) {
-            cancelAnimationFrame(rafRef.current);
-            rafRef.current = null;
-          }
-          void getDesktopBridge()?.teach?.dragBarEnd();
-        }}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
         className="pointer-events-auto flex items-center gap-2 pl-2 pr-2.5 py-1.5 rounded-full bg-[#18181B]/95 border border-white/15 text-white shadow-xl cursor-grab active:cursor-grabbing"
       >
         <GripVertical className="w-3.5 h-3.5 text-white/40 shrink-0" />

@@ -10,9 +10,14 @@
  * - Generic single-label chat classifier fallback
  */
 
+import { assertSafeEndpointUrlSync, readBoundedResponseText } from '../../util/ssrf.js';
 import { classifyModelModality } from '../model-catalog.js';
+import { redactApiKey } from './model-errors.js';
 import { joinUrl } from './sse-lines.js';
 import { ProviderError, type FetchLike, type LlmProvider } from './types.js';
+
+const MAX_DECISION_ERROR_BYTES = 64 * 1024;
+const MAX_DECISION_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 export type DecisionProviderKind =
   | 'google-decision'
@@ -521,6 +526,110 @@ function buildNoulOrChoiceQuestion(req: DecisionRequest): Record<string, unknown
   };
 }
 
+/**
+ * Validates the target decision URLs, executes a non-redirecting JSON POST,
+ * bounds response/error reads, and redacts API keys from any thrown error.
+ */
+async function postDecisionJson(opts: {
+  fetchFn: FetchLike;
+  url: string;
+  endpointUrl?: string;
+  headers: Record<string, string>;
+  body: unknown;
+  signal: AbortSignal;
+  providerId: string;
+  apiKey?: string;
+  errorPrefix: string;
+}): Promise<unknown> {
+  if (opts.endpointUrl?.trim()) {
+    assertSafeEndpointUrlSync(opts.endpointUrl.trim(), true);
+  }
+  assertSafeEndpointUrlSync(opts.url, true);
+
+  let resp: Response;
+  try {
+    resp = await opts.fetchFn(opts.url, {
+      method: 'POST',
+      headers: opts.headers,
+      body: JSON.stringify(opts.body),
+      signal: opts.signal,
+      redirect: 'error',
+    });
+  } catch (err) {
+    if (err instanceof ProviderError) {
+      if (opts.apiKey && opts.apiKey.length >= 8 && err.message.includes(opts.apiKey)) {
+        throw new ProviderError(
+          redactApiKey(err.message, opts.apiKey),
+          err.status,
+          err.retryable,
+          err.providerId,
+          err.details,
+        );
+      }
+      throw err;
+    }
+    if (err instanceof Error) {
+      if (opts.apiKey && opts.apiKey.length >= 8 && err.message.includes(opts.apiKey)) {
+        throw new Error(redactApiKey(err.message, opts.apiKey), { cause: err });
+      }
+      throw err;
+    }
+    throw new Error(redactApiKey(String(err), opts.apiKey));
+  }
+
+  if (resp.status >= 300 && resp.status < 400) {
+    await resp.body?.cancel?.().catch(() => {});
+    throw new ProviderError(
+      redactApiKey(`${opts.errorPrefix}: unexpected redirect (HTTP ${resp.status})`, opts.apiKey),
+      resp.status,
+      false,
+      opts.providerId,
+    );
+  }
+
+  if (!resp.ok) {
+    const { text: errText } = await readBoundedResponseText(resp, MAX_DECISION_ERROR_BYTES).catch(() => ({
+      text: '',
+      truncated: false,
+    }));
+    const safeErr = redactApiKey(errText, opts.apiKey).slice(0, 300);
+    throw new ProviderError(
+      redactApiKey(`${opts.errorPrefix} (HTTP ${resp.status}): ${safeErr}`, opts.apiKey),
+      resp.status,
+      resp.status >= 500 || resp.status === 429,
+      opts.providerId,
+    );
+  }
+
+  let text: string;
+  try {
+    ({ text } = await readBoundedResponseText(resp, MAX_DECISION_RESPONSE_BYTES, {
+      throwOnExceed: true,
+      label: `${opts.errorPrefix} response`,
+    }));
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new ProviderError(
+      redactApiKey(`${opts.errorPrefix}: ${rawMsg}`, opts.apiKey),
+      502,
+      false,
+      opts.providerId,
+    );
+  }
+
+  try {
+    return JSON.parse(text) as unknown;
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new ProviderError(
+      redactApiKey(`${opts.errorPrefix} returned invalid JSON: ${rawMsg}`, opts.apiKey),
+      502,
+      false,
+      opts.providerId,
+    );
+  }
+}
+
 export function createGoogleDecisionProvider(
   cfg: {
     id: string;
@@ -575,22 +684,17 @@ export function createGoogleDecisionProvider(
               },
             };
 
-        const resp = await fetchFn(url, {
-          method: 'POST',
+        const json = await postDecisionJson({
+          fetchFn,
+          url,
+          endpointUrl: cfg.endpointUrl,
           headers,
-          body: JSON.stringify(body),
+          body,
           signal,
+          providerId: cfg.id,
+          apiKey: cfg.apiKey,
+          errorPrefix: 'Google Decisions failed',
         });
-        if (!resp.ok) {
-          const errText = await resp.text().catch(() => '');
-          throw new ProviderError(
-            `Google Decisions failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
-            resp.status,
-            resp.status >= 500 || resp.status === 429,
-            cfg.id,
-          );
-        }
-        const json = (await resp.json()) as unknown;
         const extracted = extractDecisionsApiTextAndScore(json, req.candidates);
         const label = matchDecisionLabel(extracted.text, req.candidates);
         const usage = extractDecisionUsage(json);
@@ -647,26 +751,21 @@ export function createOpenAiDecisionProvider(
           cands.length >= 2
             ? { name: 'decision', type: 'choice', instructions, choices: cands }
             : { name: 'decision', type: 'predicate', instructions };
-        const resp = await fetchFn(url, {
-          method: 'POST',
+        const json = await postDecisionJson({
+          fetchFn,
+          url,
+          endpointUrl: cfg.endpointUrl,
           headers,
-          body: JSON.stringify({
+          body: {
             model: cfg.model,
             input: req.input,
             questions: [question],
-          }),
+          },
           signal,
+          providerId: cfg.id,
+          apiKey: cfg.apiKey,
+          errorPrefix: 'OpenAI Decisions failed',
         });
-        if (!resp.ok) {
-          const errText = await resp.text().catch(() => '');
-          throw new ProviderError(
-            `OpenAI Decisions failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
-            resp.status,
-            resp.status >= 500 || resp.status === 429,
-            cfg.id,
-          );
-        }
-        const json = (await resp.json()) as unknown;
         const extracted = extractDecisionsApiTextAndScore(json, req.candidates);
         const label = matchDecisionLabel(extracted.text, req.candidates);
         const usage = extractDecisionUsage(json);
@@ -717,28 +816,23 @@ export function createSystemOneDecisionProvider(
         if (cfg.apiKey) {
           headers.Authorization = `Bearer ${cfg.apiKey}`;
         }
-        const resp = await fetchFn(url, {
-          method: 'POST',
+        const json = await postDecisionJson({
+          fetchFn,
+          url,
+          endpointUrl: cfg.endpointUrl,
           headers,
-          body: JSON.stringify({
+          body: {
             model: cfg.model,
             state: req.input,
             questions: {
               decision: buildNoulOrChoiceQuestion(req),
             },
-          }),
+          },
           signal,
+          providerId: cfg.id,
+          apiKey: cfg.apiKey,
+          errorPrefix: 'System-One Decisions failed',
         });
-        if (!resp.ok) {
-          const errText = await resp.text().catch(() => '');
-          throw new ProviderError(
-            `System-One Decisions failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
-            resp.status,
-            resp.status >= 500 || resp.status === 429,
-            cfg.id,
-          );
-        }
-        const json = (await resp.json()) as unknown;
         const extracted = extractDecisionsApiTextAndScore(json, req.candidates);
         const label = matchDecisionLabel(extracted.text, req.candidates);
         const usage = extractDecisionUsage(json);
@@ -798,22 +892,17 @@ export function createOpenAiModerationProvider(
         if (cfg.apiKey) {
           headers.Authorization = `Bearer ${cfg.apiKey}`;
         }
-        const resp = await fetchFn(url, {
-          method: 'POST',
+        const json = (await postDecisionJson({
+          fetchFn,
+          url,
+          endpointUrl: cfg.endpointUrl,
           headers,
-          body: JSON.stringify({ model: cfg.model, input: req.input }),
+          body: { model: cfg.model, input: req.input },
           signal,
-        });
-        if (!resp.ok) {
-          const errText = await resp.text().catch(() => '');
-          throw new ProviderError(
-            `OpenAI moderation failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
-            resp.status,
-            resp.status >= 500 || resp.status === 429,
-            cfg.id,
-          );
-        }
-        const json = (await resp.json()) as {
+          providerId: cfg.id,
+          apiKey: cfg.apiKey,
+          errorPrefix: 'OpenAI moderation failed',
+        })) as {
           results?: Array<{ flagged?: boolean; category_scores?: Record<string, unknown> }>;
         };
         const first = Array.isArray(json?.results) ? json.results[0] : undefined;
@@ -893,27 +982,22 @@ export function createRerankDecisionProvider(
           headers.Authorization = `Bearer ${cfg.apiKey}`;
         }
         const query = [req.instruction?.trim(), req.input].filter(Boolean).join('\n\n');
-        const resp = await fetchFn(url, {
-          method: 'POST',
+        const json = (await postDecisionJson({
+          fetchFn,
+          url,
+          endpointUrl: cfg.endpointUrl,
           headers,
-          body: JSON.stringify({
+          body: {
             model: cfg.model,
             query,
             documents: [...candidates],
             top_n: candidates.length,
-          }),
+          },
           signal,
-        });
-        if (!resp.ok) {
-          const errText = await resp.text().catch(() => '');
-          throw new ProviderError(
-            `Rerank decision failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
-            resp.status,
-            resp.status >= 500 || resp.status === 429,
-            cfg.id,
-          );
-        }
-        const json = (await resp.json()) as {
+          providerId: cfg.id,
+          apiKey: cfg.apiKey,
+          errorPrefix: 'Rerank decision failed',
+        })) as {
           results?: Array<{ index?: unknown; relevance_score?: unknown; score?: unknown }>;
         };
         const results = Array.isArray(json?.results) ? json.results : [];

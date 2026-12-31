@@ -96,6 +96,8 @@ export interface StreamRequest {
   tools?: ToolSpec[];
   /** The Host has already ordered the canonical base and the session's discovery tail. */
   toolOrder?: 'session';
+  /** Number of canonical base tools before any session-activated tail tools. */
+  baseToolCount?: number;
   /** "default" or a provider-specific effort string such as "low" | "medium" | "high". */
   effort?: string;
   maxOutputTokens?: number;

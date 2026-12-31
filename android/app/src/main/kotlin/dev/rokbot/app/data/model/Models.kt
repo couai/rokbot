@@ -2765,7 +2765,8 @@ data class SessionProjectionGoal(
 
 @Serializable
 data class SessionProjectionVerification(
-    val passed: Boolean = false
+    val passed: Boolean = false,
+    val atMs: Long? = null
 )
 
 @Serializable
@@ -2777,6 +2778,7 @@ data class SessionProjectionWorkingState(
 @Serializable
 data class SessionProjectionSubagent(
     val id: String = "",
+    val title: String? = null,
     val prompt: String? = null,
     val status: String? = null,
     val model: String? = null,

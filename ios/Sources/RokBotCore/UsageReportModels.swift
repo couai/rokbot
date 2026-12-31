@@ -163,6 +163,7 @@ public struct UsageRequestItemV2: Sendable, Equatable, Identifiable {
     public var durationMs: Int64?
     public var ttftMs: Int64?
     public var generationMs: Int64?
+    public var hasOutputTokensPerSec: Bool = false
     public var outputTokensPerSec: Double?
     public var totalTokensPerSec: Double?
     public var cacheHitRate: Double?
@@ -177,24 +178,24 @@ public struct UsageRequestItemV2: Sendable, Equatable, Identifiable {
     }
 
     public var effectiveOutputTokensPerSec: Double? {
-        if let outputTokensPerSec, outputTokensPerSec.isFinite, outputTokensPerSec > 0 {
-            return outputTokensPerSec
+        if hasOutputTokensPerSec {
+            if let outputTokensPerSec, outputTokensPerSec.isFinite, outputTokensPerSec > 0 {
+                return outputTokensPerSec
+            }
+            return nil
         }
-        guard output > 0 else { return nil }
+        let visibleOutput = max(0, output - max(0, reasoning))
+        guard visibleOutput > 0 else { return nil }
+        let durMs: Int64? = (durationMs != nil && durationMs! > 0) ? durationMs : nil
+        let minValidGenMs = durMs != nil ? max(50.0, 0.05 * Double(durMs!)) : 50.0
         let effMs: Int64?
         if let gen = generationMs, gen > 0 {
-            if gen <= 1, let dur = durationMs, dur > 50 {
-                effMs = dur
-            } else {
-                effMs = gen
-            }
-        } else if let dur = durationMs, dur > 0 {
-            effMs = dur
+            effMs = Double(gen) < minValidGenMs ? durMs : gen
         } else {
-            effMs = nil
+            effMs = durMs
         }
         guard let effMs, effMs > 0 else { return nil }
-        return (Double(output) / (Double(effMs) / 1000.0) * 10.0).rounded() / 10.0
+        return (Double(visibleOutput) / (Double(effMs) / 1000.0) * 10.0).rounded() / 10.0
     }
 }
 
@@ -458,6 +459,7 @@ public enum UsageReportV2Parser {
                         durationMs: numOf(o, "durationMs").map { Int64($0.rounded()) },
                         ttftMs: numOf(o, "ttftMs").map { Int64($0.rounded()) },
                         generationMs: numOf(o, "generationMs").map { Int64($0.rounded()) },
+                        hasOutputTokensPerSec: o["outputTokensPerSec"] != nil,
                         outputTokensPerSec: numOf(o, "outputTokensPerSec"),
                         totalTokensPerSec: numOf(o, "totalTokensPerSec"),
                         cacheHitRate: numOf(o, "cacheHitRate"),

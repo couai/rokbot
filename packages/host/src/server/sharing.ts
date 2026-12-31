@@ -13,6 +13,12 @@ import { buildZipBuffer, parseZipBuffer, type ZipInputEntry } from '../util/zip.
  *   and imports it as a new bot owned by the authenticated user.
  */
 
+const MAX_SHARE_IMPORT_SKILLS = 100;
+const MAX_SHARE_IMPORT_SKILL_BYTES = 256 * 1024;
+const MAX_SHARE_IMPORT_MESSAGES = 2000;
+const MAX_SHARE_IMPORT_MESSAGE_BYTES = 256 * 1024;
+const MAX_SHARE_IMPORT_MEMORY_BYTES = 1024 * 1024;
+
 export async function handleShareRoutes(
   req: IncomingMessage,
   res: ServerResponse,
@@ -113,58 +119,44 @@ export async function handleShareRoutes(
     const entries = parseZipBuffer(zipBuf);
     const metaEntry = entries.find((e) => e.name === 'bot.json');
     if (!metaEntry) throw notFound('bot.json missing in bundle');
-    const meta = JSON.parse(metaEntry.readBuffer().toString('utf8')) as Record<string, unknown>;
-    const newId = `shr-${uuid().slice(0, 10)}`;
-    const now = Date.now();
-    db.insertAgent({
-      id: newId,
-      ownerUserId: auth.user.id,
-      name: typeof meta.name === 'string' && meta.name.trim() ? meta.name.trim() : 'Shared Bot',
-      title: typeof meta.title === 'string' ? meta.title : '',
-      description: typeof meta.description === 'string' ? meta.description : '',
-      instructions: typeof meta.instructions === 'string' ? meta.instructions : '',
-      role: 'assistant',
-      avatarPath: null,
-      avatarVersion: 1,
-      avatarShape: typeof meta.avatarShape === 'string' ? meta.avatarShape : 'circle',
-      avatarColor: typeof meta.avatarColor === 'string' ? meta.avatarColor : 'blue',
-      avatarStyle: normalizeAvatarStyle(typeof meta.avatarStyle === 'string' ? meta.avatarStyle : undefined),
-      isActive: false,
-      isRunning: false,
-      isComposingMessage: false,
-      hasUnread: false,
-      unreadCount: 0,
-      lastViewedAtMs: now,
-      lastActivityAtMs: now,
-      awaitingUserResponse: null,
-      activeProgress: null,
-      notificationsEnabled: true,
-      notifyOnUpdatesEnabled: true,
-      isHiddenFromSidebar: false,
-      origin: 'share-import',
-      isGroup: false,
-      voice: {},
-      createdAtMs: now,
-      updatedAtMs: now,
-    });
+    let meta: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(metaEntry.readBuffer().toString('utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('invalid bot.json');
+      }
+      meta = parsed as Record<string, unknown>;
+    } catch {
+      throw badRequest('invalid bot.json in bundle');
+    }
 
     const memEntry = entries.find((e) => e.name === 'memory.md');
+    let memoryContent: string | null = null;
     if (memEntry) {
       const mem = memEntry.readBuffer().toString('utf8');
-      if (mem.trim()) db.setAgentMemory(newId, mem);
+      if (Buffer.byteLength(mem, 'utf8') > MAX_SHARE_IMPORT_MEMORY_BYTES) {
+        throw badRequest(`memory.md exceeds ${MAX_SHARE_IMPORT_MEMORY_BYTES} bytes`);
+      }
+      if (mem.trim()) memoryContent = mem;
     }
 
-    let skillsImported = 0;
-    for (const sk of entries.filter((e) => e.name.startsWith('skills/') && e.name.endsWith('.md'))) {
-      db.db
-        .prepare(
-          'INSERT INTO skills (id, agent_id, name, description, content, published, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
-        )
-        .run(`sk-${uuid().slice(0, 10)}`, newId, sk.name.slice(7, -3), '', sk.readBuffer().toString('utf8'), now, now);
-      skillsImported += 1;
+    const skillEntries = entries.filter((e) => e.name.startsWith('skills/') && e.name.endsWith('.md'));
+    if (skillEntries.length > MAX_SHARE_IMPORT_SKILLS) {
+      throw badRequest(`too many skills in bundle (max ${MAX_SHARE_IMPORT_SKILLS})`);
+    }
+    const parsedSkills: Array<{ name: string; content: string }> = [];
+    for (const sk of skillEntries) {
+      const content = sk.readBuffer().toString('utf8');
+      if (Buffer.byteLength(content, 'utf8') > MAX_SHARE_IMPORT_SKILL_BYTES) {
+        throw badRequest(`skill ${sk.name} exceeds ${MAX_SHARE_IMPORT_SKILL_BYTES} bytes`);
+      }
+      parsedSkills.push({
+        name: sk.name.slice(7, -3) || 'Skill',
+        content,
+      });
     }
 
-    let messagesImported = 0;
+    const parsedMessages: Array<{ role: 'user' | 'assistant'; content: string; timestampMs?: number }> = [];
     const txEntry = entries.find((e) => e.name === 'transcript.jsonl');
     if (txEntry) {
       for (const line of txEntry.readBuffer().toString('utf8').split('\n')) {
@@ -172,22 +164,89 @@ export async function handleShareRoutes(
         try {
           const row = JSON.parse(line) as { role?: string; content?: string; timestampMs?: number };
           if (typeof row.content === 'string') {
-            db.appendTranscriptEntry(newId, {
-              id: uuid(),
-              kind: 'message',
+            if (parsedMessages.length >= MAX_SHARE_IMPORT_MESSAGES) {
+              throw badRequest(`too many transcript messages in bundle (max ${MAX_SHARE_IMPORT_MESSAGES})`);
+            }
+            if (Buffer.byteLength(row.content, 'utf8') > MAX_SHARE_IMPORT_MESSAGE_BYTES) {
+              throw badRequest(`transcript message exceeds ${MAX_SHARE_IMPORT_MESSAGE_BYTES} bytes`);
+            }
+            parsedMessages.push({
               role: row.role === 'user' ? 'user' : 'assistant',
               content: row.content,
-              timestampMs: typeof row.timestampMs === 'number' ? row.timestampMs : now,
+              timestampMs: typeof row.timestampMs === 'number' ? row.timestampMs : undefined,
             });
-            messagesImported += 1;
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof Error && err.name === 'HttpError') throw err;
           // ignore malformed line
         }
       }
     }
 
-    sendJson(res, 201, { ok: true, agentId: newId, skillsImported, messagesImported });
+    const newId = `shr-${uuid().slice(0, 10)}`;
+    const now = Date.now();
+    const runImportTx = db.db.transaction(() => {
+      db.insertAgent({
+        id: newId,
+        ownerUserId: auth.user.id,
+        name: typeof meta.name === 'string' && meta.name.trim() ? meta.name.trim() : 'Shared Bot',
+        title: typeof meta.title === 'string' ? meta.title : '',
+        description: typeof meta.description === 'string' ? meta.description : '',
+        instructions: typeof meta.instructions === 'string' ? meta.instructions : '',
+        role: 'assistant',
+        avatarPath: null,
+        avatarVersion: 1,
+        avatarShape: typeof meta.avatarShape === 'string' ? meta.avatarShape : 'circle',
+        avatarColor: typeof meta.avatarColor === 'string' ? meta.avatarColor : 'blue',
+        avatarStyle: normalizeAvatarStyle(typeof meta.avatarStyle === 'string' ? meta.avatarStyle : undefined),
+        isActive: false,
+        isRunning: false,
+        isComposingMessage: false,
+        hasUnread: false,
+        unreadCount: 0,
+        lastViewedAtMs: now,
+        lastActivityAtMs: now,
+        awaitingUserResponse: null,
+        activeProgress: null,
+        notificationsEnabled: true,
+        notifyOnUpdatesEnabled: true,
+        isHiddenFromSidebar: false,
+        origin: 'share-import',
+        isGroup: false,
+        voice: {},
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+
+      const insertSkillStmt = db.db.prepare(
+        'INSERT INTO skills (id, agent_id, name, description, content, published, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
+      );
+      for (const sk of parsedSkills) {
+        insertSkillStmt.run(`sk-${uuid().slice(0, 10)}`, newId, sk.name, '', sk.content, now, now);
+      }
+
+      for (const msg of parsedMessages) {
+        db.appendTranscriptEntry(newId, {
+          id: uuid(),
+          kind: 'message',
+          role: msg.role,
+          content: msg.content,
+          timestampMs: msg.timestampMs ?? now,
+        });
+      }
+
+      if (memoryContent !== null) {
+        db.setAgentMemory(newId, memoryContent);
+      }
+    });
+    runImportTx();
+
+    sendJson(res, 201, {
+      ok: true,
+      agentId: newId,
+      skillsImported: parsedSkills.length,
+      messagesImported: parsedMessages.length,
+    });
     return true;
   }
 

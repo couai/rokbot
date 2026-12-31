@@ -7,12 +7,15 @@ import { effectiveScopeForQuery, extractHitsFromArray } from './recall.js';
 import { safeJsonRequest, type FetchFn } from './transport.js';
 import type { ExternalMemoryHit, ExternalMemoryProviderAdapter } from './types.js';
 
+const BLOCKED_DOT_PATH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function getByDotPath(obj: unknown, dotPath?: string): unknown {
   if (!dotPath) return obj;
   let cur: unknown = obj;
   for (const part of dotPath.split('.')) {
     if (!part) continue;
-    if (cur && typeof cur === 'object' && part in (cur as Record<string, unknown>)) {
+    if (BLOCKED_DOT_PATH_KEYS.has(part)) return undefined;
+    if (cur && typeof cur === 'object' && Object.prototype.hasOwnProperty.call(cur, part)) {
       cur = (cur as Record<string, unknown>)[part];
     } else {
       return undefined;
@@ -21,14 +24,20 @@ function getByDotPath(obj: unknown, dotPath?: string): unknown {
   return cur;
 }
 
+function interpolatePathTemplate(pathTemplate: string, vars: Record<string, unknown>): string {
+  return pathTemplate.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_m, k: string) =>
+    Object.prototype.hasOwnProperty.call(vars, k) ? encodeURIComponent(String(vars[k] ?? '')) : '',
+  );
+}
+
 function interpolateTemplate(value: unknown, vars: Record<string, unknown>): unknown {
   if (typeof value === 'string') {
     const exactMatch = /^\{\{([a-zA-Z0-9_]+)\}\}$/.exec(value.trim());
-    if (exactMatch?.[1] && exactMatch[1] in vars) {
+    if (exactMatch?.[1] && Object.prototype.hasOwnProperty.call(vars, exactMatch[1])) {
       return vars[exactMatch[1]];
     }
     return value.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_m, k: string) =>
-      k in vars ? String(vars[k] ?? '') : '',
+      Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k] ?? '') : '',
     );
   }
   if (Array.isArray(value)) {
@@ -100,7 +109,7 @@ export class ManifestPluginMemoryAdapter implements ExternalMemoryProviderAdapte
   }
 
   private buildUrl(ep: PluginMemoryProviderEndpointDef, vars: Record<string, unknown>): string {
-    const rawPath = String(interpolateTemplate(ep.path, vars));
+    const rawPath = interpolatePathTemplate(ep.path, vars);
     const full = /^https?:\/\//i.test(rawPath)
       ? rawPath
       : `${this.baseUrl}${rawPath.startsWith('/') ? '' : '/'}${rawPath}`;

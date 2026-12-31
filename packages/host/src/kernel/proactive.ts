@@ -442,26 +442,47 @@ export class ProactiveEngine {
   }
 
   getLastUserInteractionAtMs(agentId: string): number {
-    const readTs = (sql: string): number => {
-      const row = this.db.db.prepare(sql).get(agentId) as { ts?: number | null } | undefined;
-      return typeof row?.ts === 'number' && Number.isFinite(row.ts) ? row.ts : 0;
-    };
-    const msgTs = readTs(
+    if (typeof agentId !== 'string' || agentId.length === 0) return 0;
+    return this.getLastUserInteractionAtMsBatch([agentId]).get(agentId) ?? 0;
+  }
+
+  getLastUserInteractionAtMsBatch(agentIds: string[]): Map<string, number> {
+    const result = new Map<string, number>();
+    const unique = Array.from(new Set(agentIds.filter((id) => typeof id === 'string' && id.length > 0)));
+    for (const id of unique) result.set(id, 0);
+    if (unique.length === 0) return result;
+
+    // Query each kind individually with ORDER BY seq DESC LIMIT 1 so SQLite satisfies
+    // each lookup from idx_transcript_agent_branched_kind_seq without window scans.
+    const msgStmt = this.db.db.prepare(
       `SELECT timestamp_ms AS ts FROM transcript_entries
        WHERE agent_id = ? AND branched = 0 AND kind = 'message' AND payload_json LIKE '%"role":"user"%'
        ORDER BY seq DESC LIMIT 1`,
     );
-    const attTs = readTs(
+    const attStmt = this.db.db.prepare(
       `SELECT timestamp_ms AS ts FROM transcript_entries
        WHERE agent_id = ? AND branched = 0 AND kind = 'user-attachment'
        ORDER BY seq DESC LIMIT 1`,
     );
-    const voiceTs = readTs(
+    const voiceStmt = this.db.db.prepare(
       `SELECT timestamp_ms AS ts FROM transcript_entries
        WHERE agent_id = ? AND branched = 0 AND kind = 'voice-call'
        ORDER BY seq DESC LIMIT 1`,
     );
-    return Math.max(msgTs, attTs, voiceTs);
+    const readTs = (stmt: ReturnType<typeof this.db.db.prepare>, agentId: string): number => {
+      const row = stmt.get(agentId) as { ts?: number | null } | undefined;
+      return typeof row?.ts === 'number' && Number.isFinite(row.ts) ? row.ts : 0;
+    };
+
+    for (const agentId of unique) {
+      const ts = Math.max(
+        readTs(msgStmt, agentId),
+        readTs(attStmt, agentId),
+        readTs(voiceStmt, agentId),
+      );
+      result.set(agentId, ts);
+    }
+    return result;
   }
 
   getBotDegradationState(
@@ -475,9 +496,13 @@ export class ProactiveEngine {
       history?: Array<{ agentId?: string; decision?: string; atMs?: number }>;
       agentCreatedAtMs?: number;
       configUpdatedAtMs?: number;
+      lastUserInteractionAtMs?: number;
     },
   ): ProactiveDegradationState {
-    const lastUserInteractionAtMs = this.getLastUserInteractionAtMs(agentId);
+    const lastUserInteractionAtMs =
+      preloaded?.lastUserInteractionAtMs !== undefined
+        ? preloaded.lastUserInteractionAtMs
+        : this.getLastUserInteractionAtMs(agentId);
     const history =
       preloaded?.history ??
       this.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
@@ -571,6 +596,10 @@ export class ProactiveEngine {
     const rows = this.db.db
       .prepare('SELECT * FROM proactive_configs WHERE enabled = 1')
       .all() as Array<Record<string, unknown>>;
+    if (rows.length === 0) return 0;
+    const lastUserInteractionByAgent = this.getLastUserInteractionAtMsBatch(
+      rows.map((r) => String(r.agent_id)),
+    );
     let triggered = 0;
     const historyByOwner = new Map<string, Array<{ agentId?: string; decision?: string; atMs?: number; [k: string]: unknown }>>();
     const getOwnerHistory = (ownerUserId: string) => {
@@ -636,6 +665,7 @@ export class ProactiveEngine {
 
       const baseCooldownMin = Math.max(5, Number(r.cooldown_minutes ?? 60));
       const baseEffectiveCooldownMin = Math.max(5, Math.round(baseCooldownMin * persona.cadenceFactor));
+      const lastUserInteractionAtMs = lastUserInteractionByAgent.get(agentId) ?? 0;
       const degradation =
         defaults.inactivityDegrade === false
           ? {
@@ -643,7 +673,7 @@ export class ProactiveEngine {
               unansweredCount: 0,
               backoffMultiplier: 1,
               effectiveCooldownMin: baseEffectiveCooldownMin,
-              lastUserInteractionAtMs: this.getLastUserInteractionAtMs(agentId),
+              lastUserInteractionAtMs,
               daysSinceUserInteraction: 0,
             }
           : this.getBotDegradationState(
@@ -657,6 +687,7 @@ export class ProactiveEngine {
                 history: ownerHistory,
                 agentCreatedAtMs: ag.createdAtMs,
                 configUpdatedAtMs: Number(r.updated_at_ms ?? 0),
+                lastUserInteractionAtMs,
               },
             );
 
@@ -760,13 +791,15 @@ export class ProactiveEngine {
         }
       }
 
-      this.db.db.prepare('UPDATE proactive_configs SET last_sent_at_ms = ? WHERE agent_id = ?').run(nowMs, agentId);
-      recordOwnerHistory(ag.ownerUserId, { agentId, decision: 'sent', archetype: persona.archetype, atMs: nowMs });
       try {
         await onTrigger(agentId, ag.ownerUserId, prompt);
+        if (this.db.db.open) {
+          this.db.db.prepare('UPDATE proactive_configs SET last_sent_at_ms = ? WHERE agent_id = ?').run(nowMs, agentId);
+          recordOwnerHistory(ag.ownerUserId, { agentId, decision: 'sent', archetype: persona.archetype, atMs: nowMs });
+        }
         triggered += 1;
       } catch {
-        // non-fatal
+        // non-fatal: leave last_sent_at_ms and sent history untouched so failed triggers do not suppress the window
       }
     }
     return triggered;

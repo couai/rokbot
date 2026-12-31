@@ -66,6 +66,7 @@ const META_TTL_MS = 60_000;
 const HIERARCHY_TTL_MS = 10 * 60_000;
 const DEFAULT_SUBTASK_SETTLE_MS = 8_000;
 const DEFAULT_OPTIMISTIC_START_GRACE_MS = 20_000;
+export const MAX_AGY_SSE_BUFFER_CHARS = 1024 * 1024;
 
 function extractTrajectoryWorkspace(trajInfo: Record<string, unknown> | undefined): string {
   if (!trajInfo || typeof trajInfo !== 'object') return '';
@@ -104,6 +105,7 @@ export class AgyRemoteEventBridge {
   private readonly pollIntervalMs: number;
   private readonly subtaskSettleMs: number;
   private readonly optimisticStartGraceMs: number;
+  private readonly maxSseBufferChars: number;
   private readonly onAgentWorkChanged?: (agentId: string) => void;
   private readonly now: () => number;
   private readonly initializedTargets = new Set<string>();
@@ -129,6 +131,7 @@ export class AgyRemoteEventBridge {
       pollIntervalMs?: number;
       subtaskSettleMs?: number;
       optimisticStartGraceMs?: number;
+      maxSseBufferChars?: number;
       onAgentWorkChanged?: (agentId: string) => void;
       now?: () => number;
     },
@@ -136,6 +139,7 @@ export class AgyRemoteEventBridge {
     this.pollIntervalMs = Math.max(100, opts?.pollIntervalMs ?? 5_000);
     this.subtaskSettleMs = Math.max(0, opts?.subtaskSettleMs ?? DEFAULT_SUBTASK_SETTLE_MS);
     this.optimisticStartGraceMs = Math.max(0, opts?.optimisticStartGraceMs ?? DEFAULT_OPTIMISTIC_START_GRACE_MS);
+    this.maxSseBufferChars = Math.max(1024, opts?.maxSseBufferChars ?? MAX_AGY_SSE_BUFFER_CHARS);
     this.onAgentWorkChanged = opts?.onAgentWorkChanged;
     this.now = opts?.now ?? (() => Date.now());
     if (this.runtime) {
@@ -1194,12 +1198,36 @@ export class AgyRemoteEventBridge {
   }
 
   private createSseChunkHandler(target: AgyBridgeTarget): (chunk: string | Buffer) => void {
+    const maxChars = this.maxSseBufferChars;
     let buf = '';
     let eventName = '';
+    let discardingLongLine = false;
     return (chunk: string | Buffer) => {
-      buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const piece = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (discardingLongLine) {
+        const nl = piece.indexOf('\n');
+        if (nl < 0) return;
+        buf = piece.slice(nl + 1);
+        discardingLongLine = false;
+        eventName = '';
+      } else if (buf.length + piece.length > maxChars && !piece.includes('\n')) {
+        buf = '';
+        eventName = '';
+        discardingLongLine = true;
+        this.warnThrottled(`sse-cap:${target.key}`, `SSE buffer exceeded ${maxChars} chars; dropping oversized line`);
+        return;
+      } else {
+        buf += piece;
+      }
+
       let idx: number;
       while ((idx = buf.indexOf('\n')) >= 0) {
+        if (idx > maxChars) {
+          buf = buf.slice(idx + 1);
+          eventName = '';
+          this.warnThrottled(`sse-cap:${target.key}`, `SSE line exceeded ${maxChars} chars; dropping line`);
+          continue;
+        }
         const line = buf.slice(0, idx).replace(/\r$/, '');
         buf = buf.slice(idx + 1);
         if (!line) {
@@ -1219,6 +1247,13 @@ export class AgyRemoteEventBridge {
             );
           }
         }
+      }
+
+      if (buf.length > maxChars) {
+        buf = '';
+        eventName = '';
+        discardingLongLine = true;
+        this.warnThrottled(`sse-cap:${target.key}`, `SSE buffer exceeded ${maxChars} chars; dropping oversized line`);
       }
     };
   }

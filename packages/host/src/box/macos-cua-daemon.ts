@@ -9,6 +9,8 @@ interface PendingCall {
   timer: ReturnType<typeof setTimeout>;
 }
 
+const MAX_STDOUT_BUF_CHARS = 16 * 1024 * 1024;
+
 /**
  * Persistent stdio JSON-line client for the native macOS `rokbot-cua-helper daemon`.
  * Eliminates per-action process cold start (~200-450ms -> <10ms).
@@ -43,11 +45,50 @@ export class MacOsCuaDaemonClient {
     const child = spawn(this.helperPath, ['daemon'], {
       stdio: ['pipe', 'pipe', 'ignore'],
     });
+    child.stdin?.on('error', () => {});
     child.unref?.();
     this.stdoutBuf = '';
 
+    let tornDown = false;
+    const teardown = (reason: string) => {
+      if (tornDown) return;
+      tornDown = true;
+      if (this.child !== child) return;
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+      }
+      this.child = null;
+      this.stdoutBuf = '';
+      for (const [id, entry] of this.pending.entries()) {
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(new Error(reason));
+      }
+    };
+
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
+      if (this.child !== child) return;
+      if (this.stdoutBuf.length + chunk.length > MAX_STDOUT_BUF_CHARS) {
+        teardown(`macOS CUA daemon stdout buffer exceeded ${MAX_STDOUT_BUF_CHARS} bytes`);
+        try {
+          child.stdin.end();
+        } catch {
+          // ignore
+        }
+        try {
+          child.stdout.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        return;
+      }
       this.stdoutBuf += chunk;
       let nl = this.stdoutBuf.indexOf('\n');
       while (nl !== -1) {
@@ -70,17 +111,6 @@ export class MacOsCuaDaemonClient {
       }
       if (this.pending.size === 0) this.resetIdleTimer();
     });
-
-    const teardown = (reason: string) => {
-      if (this.child === child) {
-        this.child = null;
-      }
-      for (const [id, entry] of this.pending.entries()) {
-        clearTimeout(entry.timer);
-        this.pending.delete(id);
-        entry.reject(new Error(reason));
-      }
-    };
 
     child.once('error', (err) => teardown(`macOS CUA daemon error: ${err.message}`));
     child.once('close', (code) => teardown(`macOS CUA daemon exited (${code ?? 'null'})`));
@@ -133,6 +163,7 @@ export class MacOsCuaDaemonClient {
     }
     const child = this.child;
     this.child = null;
+    this.stdoutBuf = '';
     if (child) {
       try {
         child.stdin.end();

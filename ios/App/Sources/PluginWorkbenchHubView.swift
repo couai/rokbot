@@ -411,9 +411,13 @@ struct PluginWorkbenchHubView: View {
     }
 
     @MainActor
-    private func resolveTabURL(tab: PluginRuntimeWorkbenchTab, subPath: String? = nil) async -> URL? {
+    private func resolveTabURL(tab: PluginRuntimeWorkbenchTab, subPath: String? = nil, includeTicket: Bool = true) async -> URL? {
         let basePath = subPath ?? tab.resolvedBasePath
-        let ticketInfo = try? await session.http.issuePluginUiTicket(pluginId: tab.pluginId)
+        let ticketInfo: (ticket: String, url: String)? = if includeTicket {
+            try? await session.http.issuePluginUiTicket(pluginId: tab.pluginId)
+        } else {
+            nil
+        }
         let rawPath = (subPath == nil && ticketInfo?.url.isEmpty == false) ? ticketInfo!.url : basePath
         guard let abs = await session.http.resolveAbsoluteURL(pathOrUrl: rawPath),
               var comps = URLComponents(url: abs, resolvingAgainstBaseURL: false) else {
@@ -435,7 +439,11 @@ struct PluginWorkbenchHubView: View {
         if let prompt = session.workbenchLaunchParams?.prompt, !prompt.isEmpty {
             setQuery("prompt", prompt)
         }
-        if let ticket = ticketInfo?.ticket, !ticket.isEmpty { setQuery("ticket", ticket) }
+        if includeTicket, let ticket = ticketInfo?.ticket, !ticket.isEmpty {
+            setQuery("ticket", ticket)
+        } else {
+            items.removeAll { $0.name.lowercased() == "ticket" }
+        }
         if subPath == nil, let cid = session.workbenchLaunchParams?.conversationId, !cid.isEmpty {
             if !comps.path.contains("/c/") {
                 comps.path = "\(comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/c/\(cid)"
@@ -446,13 +454,14 @@ struct PluginWorkbenchHubView: View {
             setQuery("project", pid)
         }
         comps.queryItems = items.isEmpty ? nil : items
-        return comps.url ?? abs
+        let built = comps.url ?? abs
+        return includeTicket ? built : WebViewURLPolicy.externalSanitizedURL(built)
     }
 
     @MainActor
     private func openExternal(tab: PluginRuntimeWorkbenchTab) async {
-        if let url = await resolveTabURL(tab: tab) {
-            openURL(url)
+        if let url = await resolveTabURL(tab: tab, includeTicket: false) {
+            openURL(WebViewURLPolicy.externalSanitizedURL(url))
         }
     }
 
@@ -656,6 +665,18 @@ private struct KeepAliveWorkbenchWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             parent.onLoaded()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+        ) {
+            let allowed = WebViewURLPolicy.isAllowedNavigation(
+                url: navigationAction.request.url,
+                pairedOrigin: loadedURL ?? parent.url
+            )
+            decisionHandler(allowed ? .allow : .cancel)
         }
 
         func pushTheme(to webView: WKWebView) {

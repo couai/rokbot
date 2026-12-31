@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { BoxdError } from '../boxd-types.js';
 import type { HostIsolatedParentGuard, HostLocalBoxConfig } from './types.js';
@@ -13,6 +14,83 @@ const ALWAYS_DENIED_PREFIXES = [
   '/etc/sudoers.d',
   '/run/boxd',
 ];
+
+export const MACOS_TCC_LIBRARY_SUBPATHS = [
+  'Containers',
+  'Group Containers',
+  'Daemon Containers',
+  'Mail',
+  'Messages',
+  'Safari',
+  'Calendars',
+  'Contacts',
+  'Reminders',
+  'HomeKit',
+  'Cookies',
+  'Accounts',
+  'PersonalizationPortrait',
+  'Suggestions',
+  'Metadata/CoreSpotlight',
+  'Application Support/com.apple.TCC',
+  'Application Support/AddressBook',
+  'Application Support/CallHistoryDB',
+  'Application Support/MobileSync',
+  'Application Support/CloudDocs',
+] as const;
+
+const MACOS_SYSTEM_TCC_PREFIX = '/library/application support/com.apple.tcc';
+
+function normalizePosixLower(targetPath: string): string {
+  const posix = path.resolve(targetPath).replace(/\\/g, '/').replace(/\/+/g, '/');
+  let lower = posix.toLowerCase();
+  if (lower === '/system/volumes/data') {
+    lower = '/';
+  } else if (lower.startsWith('/system/volumes/data/')) {
+    lower = lower.slice('/system/volumes/data'.length);
+  }
+  if (lower.startsWith('/private/')) {
+    lower = lower.slice('/private'.length);
+  }
+  return lower.length > 1 && lower.endsWith('/') ? lower.slice(0, -1) : lower;
+}
+
+/**
+ * Returns the matched macOS TCC-protected subpath label (e.g. `Library/Containers`)
+ * when accessing `targetPath` on Darwin could trigger a kernel-blocking TCC prompt
+ * (`kTCCServiceSystemPolicyAppData`, Mail, Messages, TCC.db, etc.).
+ */
+export function isMacosTccProtectedPath(
+  targetPath: string,
+  opts?: { platform?: NodeJS.Platform; allowMacosAppData?: boolean },
+): string | null {
+  if ((opts?.platform ?? process.platform) !== 'darwin') return null;
+  if (opts?.allowMacosAppData ?? process.env.ROKBOT_ALLOW_MACOS_APP_DATA === '1') return null;
+  if (!targetPath || typeof targetPath !== 'string') return null;
+
+  const lower = normalizePosixLower(targetPath);
+  if (lower === MACOS_SYSTEM_TCC_PREFIX || lower.startsWith(`${MACOS_SYSTEM_TCC_PREFIX}/`)) {
+    return '/Library/Application Support/com.apple.TCC';
+  }
+  const userMatch = /^\/users\/[^/]+\/library(?:\/(.*))?$/.exec(lower);
+  if (!userMatch) return null;
+  const rel = userMatch[1] ?? '';
+  if (!rel) return null;
+  for (const sub of MACOS_TCC_LIBRARY_SUBPATHS) {
+    const subLower = sub.toLowerCase();
+    if (rel === subLower || rel.startsWith(`${subLower}/`)) {
+      return `Library/${sub}`;
+    }
+  }
+  return null;
+}
+
+export function getMacosTccProtectedPathsForHome(homeDir = os.homedir()): string[] {
+  const libDir = path.join(path.resolve(homeDir), 'Library');
+  return [
+    ...MACOS_TCC_LIBRARY_SUBPATHS.map((sub) => path.join(libDir, sub)),
+    '/Library/Application Support/com.apple.TCC',
+  ];
+}
 
 export function isSubPathOrSame(candidate: string, root: string): boolean {
   const normCand = path.resolve(candidate);
@@ -48,7 +126,45 @@ export function resolveLongestExistingRealPath(targetPath: string): string {
   }
 }
 
-export function assertNotProtectedHostPath(resolvedPath: string, blockedPaths: readonly string[] = []): void {
+function isMissingFsEntry(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+export async function resolveLongestExistingRealPathAsync(targetPath: string): Promise<string> {
+  const abs = path.resolve(targetPath);
+  const parts: string[] = [];
+  let cur = abs;
+  while (true) {
+    let st: fs.Stats | null = null;
+    try {
+      st = await fs.promises.lstat(cur);
+    } catch (err) {
+      if (!isMissingFsEntry(err)) {
+        throw new BoxdError(403, 'path_forbidden', 'Access denied to unresolved filesystem entry');
+      }
+    }
+    if (st) {
+      try {
+        // fs.promises.realpath has no .native variant in Node.
+        const real = await fs.promises.realpath(cur);
+        return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+      } catch {
+        throw new BoxdError(403, 'path_forbidden', 'Access denied to unresolved filesystem entry');
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs;
+    parts.push(path.basename(cur));
+    cur = parent;
+  }
+}
+
+export function assertNotProtectedHostPath(
+  resolvedPath: string,
+  blockedPaths: readonly string[] = [],
+  opts?: { platform?: NodeJS.Platform; allowMacosAppData?: boolean },
+): void {
   const abs = path.resolve(resolvedPath);
   if (process.platform !== 'win32') {
     for (const prefix of ALWAYS_DENIED_PREFIXES) {
@@ -65,6 +181,14 @@ export function assertNotProtectedHostPath(resolvedPath: string, blockedPaths: r
         }
       }
     }
+  }
+  const tccMatch = isMacosTccProtectedPath(abs, opts);
+  if (tccMatch) {
+    throw new BoxdError(
+      403,
+      'path_forbidden',
+      `Access denied to macOS TCC-protected path (${tccMatch}): accessing this path can trigger a blocking macOS permission dialog and freeze the Host. Set ROKBOT_ALLOW_MACOS_APP_DATA=1 only if Full Disk Access is granted.`,
+    );
   }
   for (const blocked of blockedPaths) {
     if (isSubPathOrSame(abs, blocked)) {
@@ -165,6 +289,44 @@ export function resolveWorkspaceFile(
   return target;
 }
 
+type CheckPathAsync = (candidate: string, original: string) => Promise<string>;
+
+export async function resolveWorkspaceFileAsync(
+  cfg: HostLocalBoxConfig,
+  root: string,
+  checkPathAsync: CheckPathAsync,
+  input: string,
+  openedStat?: fs.Stats,
+): Promise<string> {
+  const name = input.replace(/\\/g, '/');
+  let target: string;
+  if (path.isAbsolute(name) && isSubPathOrSame(name, cfg.workspaceRoot)) {
+    target = path.resolve(root, path.relative(cfg.workspaceRoot, name));
+  } else if (name.startsWith('/workspace/')) {
+    target = path.resolve(root, name.slice('/workspace/'.length));
+  } else {
+    target = path.resolve(root, name);
+  }
+  if (!isSubPathOrSame(target, root) || target === root || (await checkPathAsync(target, input)) !== target) {
+    throw new BoxdError(403, 'path_forbidden', 'Expected a workspace file without symlinks');
+  }
+  let st: fs.Stats | null = null;
+  try {
+    st = await fs.promises.lstat(target);
+  } catch (err) {
+    if (!isMissingFsEntry(err)) throw err;
+  }
+  if (st && (!st.isFile() || st.nlink > 1)) {
+    throw new BoxdError(403, 'path_forbidden', 'Expected a regular workspace file without links');
+  }
+  if (openedStat !== undefined) {
+    if (!st || openedStat.nlink !== 1 || openedStat.dev !== st.dev || openedStat.ino !== st.ino) {
+      throw new BoxdError(403, 'path_forbidden', 'Workspace file changed while opening');
+    }
+  }
+  return target;
+}
+
 export function createWorkspaceParents(target: string, checkPath: CheckPath): (() => void) | undefined {
   const parent = path.dirname(target);
   const first = fs.mkdirSync(parent, { recursive: true });
@@ -256,8 +418,9 @@ export function probePathAccess(
   let resolved = '';
   try {
     const candidate = resolveCandidatePath(cfg, allowedRoots, inputPath);
-    resolved = resolveLongestExistingRealPath(candidate);
+    // Deny protected paths before touching the filesystem so macOS TCC paths never block in lstat/realpath.
     assertNotProtectedHostPath(candidate, blockedPaths);
+    resolved = resolveLongestExistingRealPath(candidate);
     assertNotProtectedHostPath(resolved, blockedPaths);
     if (cfg.fullFs || !rootDenialReason(resolved, isolatedParentGuards, allowedRoots)) {
       return { allowed: true, promptable: false, folder: '', resolved };

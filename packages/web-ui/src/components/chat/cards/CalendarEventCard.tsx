@@ -15,6 +15,20 @@ export interface CalendarEventCardData {
   notes?: string;
 }
 
+function getSafeCalendarUrl(rawUrl: string | undefined): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:' && proto !== 'mailto:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export const CalendarEventCard: React.FC<{
   title?: string;
   subtitle?: string;
@@ -23,6 +37,7 @@ export const CalendarEventCard: React.FC<{
   const eventTitle = data.title || title || 'Calendar Event';
   const timeText = data.timeRange || [data.start, data.end].filter(Boolean).join(' – ') || subtitle || '';
   const attendees = Array.isArray(data.attendees) ? data.attendees : [];
+  const safeMeetingUrl = getSafeCalendarUrl(data.meetingUrl);
 
   return (
     <div
@@ -60,9 +75,9 @@ export const CalendarEventCard: React.FC<{
         </div>
       )}
 
-      {data.meetingUrl && (
+      {safeMeetingUrl && (
         <a
-          href={data.meetingUrl}
+          href={safeMeetingUrl}
           target="_blank"
           rel="noopener noreferrer"
           className="inline-flex items-center gap-1.5 h-7 px-3 rounded-full bg-[var(--rok-blue-accent)]/12 text-[var(--rok-blue-accent)] text-[12px] font-semibold"

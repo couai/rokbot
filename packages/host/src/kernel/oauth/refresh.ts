@@ -12,7 +12,7 @@ import {
   OAuthTransientError,
   parseTokenResponse,
 } from './tokens.js';
-import { sanitizeOAuthErrorMessage } from './validation.js';
+import { prepareOAuthOutboundFetch, sanitizeOAuthErrorMessage } from './validation.js';
 
 const REFRESH_MARGIN_MS = 60 * 1000;
 
@@ -141,6 +141,7 @@ export class OAuthTokenRefresh {
       const clientId = row.client_id ? String(row.client_id) : '';
       const clientSecret = decryptBlobJson(this.db.dataDir, row.client_secret_enc as string | null);
 
+      const safeFetch = await prepareOAuthOutboundFetch(tokenUrl, this.fetchImpl);
       let resp: Response;
       if (tpl.usesJsonTokenExchange) {
         const jsonBody: Record<string, unknown> = {
@@ -150,10 +151,11 @@ export class OAuthTokenRefresh {
           ...(clientSecret ? { client_secret: clientSecret } : {}),
         };
         resp = await fetchWithTransientRetry(
-          this.fetchImpl,
+          safeFetch,
           tokenUrl,
           {
             method: 'POST',
+            redirect: 'error',
             headers: {
               'Content-Type': 'application/json',
               Accept: 'application/json',
@@ -171,10 +173,11 @@ export class OAuthTokenRefresh {
         if (clientId) form.set('client_id', clientId);
         if (clientSecret) form.set('client_secret', clientSecret);
         resp = await fetchWithTransientRetry(
-          this.fetchImpl,
+          safeFetch,
           tokenUrl,
           {
             method: 'POST',
+            redirect: 'error',
             headers: {
               'Content-Type': 'application/x-www-form-urlencoded',
               Accept: 'application/json',

@@ -16,10 +16,29 @@ import {
   type StreamRequest,
 } from '../providers/types.js';
 import { resolveActiveProviderCredentials, type ProviderRuntime } from '../router-credentials.js';
+import { partitionCandidatesByCooldown, sidecarCooldownKey } from './candidates.js';
 import { acquireProviderSlot, applyUserQuota, releaseSlot } from './quota.js';
 import type { ResolvedCandidate, RouteState, RoutingLogEntry, TurnRouteSnapshot } from './types.js';
 
 export const MAX_ROUTE_COOLDOWN_MS = 5 * 60 * 1000;
+
+const candidateAdaptationDigest = new WeakMap<object, string>();
+
+/** Deterministic digest of route adaptation flags that alter wire payload shape. */
+export function formatAdaptationDigest(adaptation: ProviderAdaptationState | undefined): string {
+  if (!adaptation) return '';
+  const flags: string[] = [];
+  if (adaptation.stripReasoning) flags.push('sr');
+  if (adaptation.useMaxCompletionTokens) flags.push('mct');
+  if (adaptation.toolImagesAsMessage) flags.push('tim');
+  const dropped = adaptation.dropped.size > 0 ? [...adaptation.dropped].sort().join(',') : '';
+  if (flags.length === 0 && !dropped) return '';
+  return `${flags.join(',')}|${dropped}`;
+}
+
+export function getCandidateAdaptationDigest(candidate: object): string | undefined {
+  return candidateAdaptationDigest.get(candidate);
+}
 
 interface StreamContext extends RouteState {
   db: HostDatabase;
@@ -55,6 +74,18 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function recordSidecarCooldown(
+  ctx: Pick<RouteState, 'providerCooldownUntil' | 'routeCooldownUntil'>,
+  cand: Pick<ResolvedCandidate, 'providerId' | 'profileId'>,
+  untilMs: number,
+  includeProvider: boolean,
+): void {
+  ctx.routeCooldownUntil.set(sidecarCooldownKey(cand.profileId), untilMs);
+  if (includeProvider) {
+    ctx.providerCooldownUntil.set(sidecarCooldownKey(cand.providerId), untilMs);
+  }
+}
+
 export async function* streamWithFallback(
   ctx: StreamContext,
   resolved: ResolvedCandidate[],
@@ -64,17 +95,22 @@ export async function* streamWithFallback(
   selectMessagesForProvider?: (maxImages?: number) => StreamRequest['messages'],
   routeSnapshot?: TurnRouteSnapshot,
 ): AsyncGenerator<{ event: StreamEvent; candidate: ResolvedCandidate }, void, void> {
+  const isSidecar = req.metadata?.sidecar === true;
   const userQuota = applyUserQuota(ctx.db, ctx.activeUserRequests, agentId, resolved);
   const { ownerUserId, acquiredUserSlot } = userQuota;
-  let { candidates } = userQuota;
+  let candidates = isSidecar
+    ? partitionCandidatesByCooldown(userQuota.candidates, ctx, Date.now(), { sidecar: true })
+    : userQuota.candidates;
   let acquiredProviderId: string | null = null;
 
   const pinKey = `${agentId}:${scenario ?? 'chat'}`;
   // Removing this identity on reset also fences a late completion for a
   // deleted agent, even if a new stream has since reused the same key.
-  const users = ctx.routePinUsers.get(pinKey) ?? { active: 0 };
-  users.active++;
-  ctx.routePinUsers.set(pinKey, users);
+  const users = isSidecar ? null : (ctx.routePinUsers.get(pinKey) ?? { active: 0 });
+  if (users) {
+    users.active++;
+    ctx.routePinUsers.set(pinKey, users);
+  }
   let lastError: unknown;
 
   try {
@@ -88,12 +124,16 @@ export async function* streamWithFallback(
       acquiredProviderId = slot;
       let emittedVisibleOutput = false;
       let yieldedSpeculativeTool = false;
+      let yieldedPreVisibleReasoning = false;
+      let sawPreVisibleSignal = false;
       let strippedParams = false;
       let retriedOAuth = false;
       let transientRetries = 0;
-      const resetSpeculative = () => {
-        if (!yieldedSpeculativeTool) return;
+      const resetPreVisibleAttempt = () => {
+        if (!yieldedSpeculativeTool && !yieldedPreVisibleReasoning && !sawPreVisibleSignal) return;
         yieldedSpeculativeTool = false;
+        yieldedPreVisibleReasoning = false;
+        sawPreVisibleSignal = false;
         req.onSpeculativeToolsReset?.();
       };
       const retryDelays = ctx.opts.transientRetryDelaysMs ?? [350, 1000];
@@ -160,15 +200,38 @@ export async function* streamWithFallback(
             }
             return out;
           })();
-          // Buffer hidden pre-visible events (reasoning, signature, usage) until first text/tool-call/done
-          // so retries/fallbacks never leak duplicate reasoning or double-counted usage downstream.
+          // Buffer hidden pre-visible usage events until first text/tool-call/done
+          // so retries/fallbacks never double-count usage downstream. Reasoning and
+          // reasoning-signature stream immediately so first-signal progress and live
+          // loop detection run without waiting for text/done; pre-visible retry or
+          // failover resets tentative reasoning via onSpeculativeToolsReset.
           const bufferedEvents: StreamEvent[] = [];
           const targetEffort = strippedParams ? 'default' : (req.effort ?? cand.effort);
+          let emittedCandidate: ResolvedCandidate | undefined;
+          const resolveEmittedCandidate = (): ResolvedCandidate => {
+            if (!emittedCandidate) {
+              if (adaptation) {
+                emittedCandidate = { ...cand };
+                candidateAdaptationDigest.set(emittedCandidate, formatAdaptationDigest(adaptation));
+              } else {
+                emittedCandidate = cand;
+              }
+            }
+            return emittedCandidate;
+          };
           for await (const event of activeProvider.stream({
             ...req,
             messages: effectiveMessages,
             model: cand.model,
             effort: targetEffort,
+            ...(req.onToolCallStart
+              ? {
+                  onToolCallStart: (name?: string) => {
+                    sawPreVisibleSignal = true;
+                    req.onToolCallStart!(name);
+                  },
+                }
+              : {}),
             ...(strippedParams ? { temperature: undefined } : {}),
             ...(cand.efforts ? { efforts: cand.efforts } : {}),
             ...(adaptation ? { providerAdaptation: adaptation } : {}),
@@ -177,44 +240,60 @@ export async function* streamWithFallback(
             promptCache: req.promptCache ?? true,
             statelessReasoning: req.statelessReasoning ?? true,
           })) {
+            const candidateOut = resolveEmittedCandidate();
             if (!emittedVisibleOutput) {
-              if (event.type === 'text' || event.type === 'done' || (event.type === 'tool-call' && !req.onSpeculativeToolsReset)) {
+              if (
+                event.type === 'text' ||
+                (event.type === 'done' && event.stopReason !== 'error') ||
+                (event.type === 'tool-call' && !req.onSpeculativeToolsReset)
+              ) {
                 emittedVisibleOutput = true;
                 yieldedSpeculativeTool = false;
+                yieldedPreVisibleReasoning = false;
+                sawPreVisibleSignal = false;
                 for (const prevEv of bufferedEvents) {
-                  yield { event: prevEv, candidate: cand };
+                  yield { event: prevEv, candidate: candidateOut };
                 }
                 bufferedEvents.length = 0;
-                yield { event, candidate: cand };
+                yield { event, candidate: candidateOut };
               } else if (event.type === 'tool-call') {
                 // Tool calls before text/done remain speculative prefetches until text delivery or stream completion.
                 yieldedSpeculativeTool = true;
-                yield { event, candidate: cand };
+                yield { event, candidate: candidateOut };
+              } else if (event.type === 'reasoning' || event.type === 'reasoning-signature') {
+                yieldedPreVisibleReasoning = true;
+                yield { event, candidate: candidateOut };
               } else if (event.type === 'discard-prefix-as-reasoning') {
                 // No visible text has been forwarded yet during pre-visible buffering.
               } else {
                 bufferedEvents.push(event);
               }
             } else {
-              yield { event, candidate: cand };
+              yield { event, candidate: candidateOut };
             }
           }
           if (bufferedEvents.length > 0) {
+            const candidateOut = resolveEmittedCandidate();
             for (const prevEv of bufferedEvents) {
-              yield { event: prevEv, candidate: cand };
+              yield { event: prevEv, candidate: candidateOut };
             }
             bufferedEvents.length = 0;
           }
-          ctx.providerCooldownUntil.delete(cand.providerId);
-          ctx.routeCooldownUntil.delete(cand.profileId);
-          if (req.metadata?.sidecar !== true && ctx.routePinUsers.get(pinKey) === users) {
-            ctx.pinnedCandidate.delete(pinKey);
-            ctx.pinnedCandidate.set(pinKey, {
-              profileId: cand.profileId,
-              primaryProfileId:
-                routeSnapshot?.orderedItems[0]?.profileId ?? candidates[0]?.profileId ?? cand.profileId,
-              expiresAtMs: Date.now() + 5 * 60_000,
-            });
+          if (isSidecar) {
+            ctx.providerCooldownUntil.delete(sidecarCooldownKey(cand.providerId));
+            ctx.routeCooldownUntil.delete(sidecarCooldownKey(cand.profileId));
+          } else {
+            ctx.providerCooldownUntil.delete(cand.providerId);
+            ctx.routeCooldownUntil.delete(cand.profileId);
+            if (users && ctx.routePinUsers.get(pinKey) === users) {
+              ctx.pinnedCandidate.delete(pinKey);
+              ctx.pinnedCandidate.set(pinKey, {
+                profileId: cand.profileId,
+                primaryProfileId:
+                  routeSnapshot?.orderedItems[0]?.profileId ?? candidates[0]?.profileId ?? cand.profileId,
+                expiresAtMs: Date.now() + 5 * 60_000,
+              });
+            }
           }
           ctx.recordLog({
             atMs: Date.now(),
@@ -258,7 +337,7 @@ export async function* streamWithFallback(
                 agentId,
                 metadata: req.metadata,
               });
-              resetSpeculative();
+              resetPreVisibleAttempt();
               continue attemptLoop;
             } catch (refreshErr) {
               lastError = refreshErr;
@@ -273,7 +352,7 @@ export async function* streamWithFallback(
             !/reasoning\.summary/i.test(errMsg)
           ) {
             strippedParams = true;
-            resetSpeculative();
+            resetPreVisibleAttempt();
             continue attemptLoop;
           }
 
@@ -327,7 +406,7 @@ export async function* streamWithFallback(
                 }
               }
               if (!req.signal?.aborted) {
-                resetSpeculative();
+                resetPreVisibleAttempt();
                 continue attemptLoop;
               }
             }
@@ -354,12 +433,22 @@ export async function* streamWithFallback(
               retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0
                 ? Math.min(retryAfter, MAX_ROUTE_COOLDOWN_MS)
                 : 15_000;
-            ctx.routeCooldownUntil.set(cand.profileId, now + waitMs);
-            ctx.providerCooldownUntil.set(cand.providerId, now + waitMs);
+            if (isSidecar) {
+              recordSidecarCooldown(ctx, cand, now + waitMs, true);
+            } else {
+              ctx.routeCooldownUntil.set(cand.profileId, now + waitMs);
+              ctx.providerCooldownUntil.set(cand.providerId, now + waitMs);
+            }
           } else if (status !== null && status >= 500) {
-            ctx.routeCooldownUntil.set(cand.profileId, now + 15_000);
+            if (isSidecar) {
+              recordSidecarCooldown(ctx, cand, now + 15_000, false);
+            } else {
+              ctx.routeCooldownUntil.set(cand.profileId, now + 15_000);
+            }
           } else if (status === 401 || status === 402 || status === 403) {
             ctx.providerCooldownUntil.set(cand.providerId, now + 60_000);
+          } else if (isSidecar && status === null && err instanceof ProviderError && err.retryable) {
+            recordSidecarCooldown(ctx, cand, now + 15_000, false);
           }
 
           ctx.recordLog({
@@ -385,7 +474,7 @@ export async function* streamWithFallback(
             const backoffMs = Math.min(150, 30 * 2 ** i);
             await sleepAbortable(backoffMs, req.signal);
             if (!req.signal?.aborted) {
-              resetSpeculative();
+              resetPreVisibleAttempt();
               break attemptLoop;
             }
           }
@@ -400,7 +489,7 @@ export async function* streamWithFallback(
 
     if (lastError) throw lastError;
   } finally {
-    if (--users.active === 0 && ctx.routePinUsers.get(pinKey) === users) ctx.routePinUsers.delete(pinKey);
+    if (users && --users.active === 0 && ctx.routePinUsers.get(pinKey) === users) ctx.routePinUsers.delete(pinKey);
     ctx.trimRoutePins();
     if (acquiredProviderId) releaseSlot(ctx.activeProviderRequests, acquiredProviderId);
     if (acquiredUserSlot && ownerUserId) releaseSlot(ctx.activeUserRequests, ownerUserId);

@@ -77,7 +77,7 @@ export class ContextMaintenance {
       conversationAgentId: agentId,
       userId: agent?.ownerUserId,
     });
-    const activated = this.deps.history.getEffectiveActivatedTools(agentId);
+    const activated = this.deps.history.getEffectiveActivatedTools(agentId, undefined, { includeBgControls: false });
     const options = agent
       ? this.deps.history.getDeferredPartitionOptions(agentId, agent, false)
       : { enabled: process.env.ROKBOT_DEFERRED_TOOLS !== '0', hideHeavyTools: false };
@@ -180,7 +180,8 @@ export class ContextMaintenance {
         conversationTokens += tok;
         cat = 'conversation';
       } else if (e.kind === 'user-attachment') {
-        const mime = String((e as { mimeType?: string; attachment?: { mimeType?: string } }).mimeType ?? (e as { attachment?: { mimeType?: string } }).attachment?.mimeType ?? '');
+        const uAtt = e as { mimeType?: unknown; mime_type?: unknown; attachment?: { mimeType?: unknown; mime_type?: unknown } };
+        const mime = String(uAtt.mimeType ?? uAtt.mime_type ?? uAtt.attachment?.mimeType ?? uAtt.attachment?.mime_type ?? '');
         if (mime.startsWith('image/')) tok += 1024;
         conversationTokens += tok;
         cat = 'conversation';

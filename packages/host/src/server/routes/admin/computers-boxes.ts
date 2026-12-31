@@ -1,8 +1,32 @@
 import os from 'node:os';
 import { InstaboxClient, InstaboxError, onboardInstabox, validateInstaboxApiKey, validateInstaboxBaseUrl } from '../../../box/instabox.js';
 import { assertNoPersistedApiKey, redactBoxSecrets } from '../../../box/registry.js';
-import { forbidden, notFound, readJson, sendJson } from '../../../util/http.js';
+import { badRequest, forbidden, notFound, readJson, sendJson } from '../../../util/http.js';
 import type { AdminRouteContext } from './context.js';
+
+function isLoopbackInstaboxUrl(rawUrl?: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '::1' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function shouldAllowInsecureInstabox(rawAllow: unknown, rawBaseUrl?: string): boolean {
+  if (rawAllow !== true) return false;
+  if (isLoopbackInstaboxUrl(rawBaseUrl)) return true;
+  return (
+    process.env.NODE_ENV === 'test' ||
+    process.env.ROKBOT_ALLOW_INSECURE_INSTABOX === '1'
+  );
+}
 
 export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): Promise<boolean> {
   const { req, res, method, sub, auth, deps } = ctx;
@@ -74,11 +98,18 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
     const compId = decodeURIComponent(adminCuaMatch[1]!);
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const action = String(body.action ?? body.command ?? 'screenshot');
+    let timeoutMs = 15_000;
+    if (body.timeoutMs !== undefined) {
+      if (typeof body.timeoutMs !== 'number' || !Number.isFinite(body.timeoutMs)) {
+        throw badRequest('timeoutMs must be a finite number');
+      }
+      timeoutMs = Math.max(1_000, Math.min(120_000, Math.floor(body.timeoutMs)));
+    }
     const result = await deps.cuaRelay.dispatchCommand(
       compId,
       action,
       body,
-      typeof body.timeoutMs === 'number' ? body.timeoutMs : 15_000,
+      timeoutMs,
       { role: 'admin' },
     );
     sendJson(res, 200, result);
@@ -146,14 +177,15 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
     const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
     try {
       const apiKey = validateInstaboxApiKey(body.apiKey);
-      const baseUrl =
-        typeof body.baseUrl === 'string' && body.baseUrl.trim()
-          ? validateInstaboxBaseUrl(body.baseUrl.trim(), body.allowInsecureForTest === true)
-          : undefined;
+      const rawBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : undefined;
+      const allowInsecureForTest = shouldAllowInsecureInstabox(body.allowInsecureForTest, rawBaseUrl);
+      const baseUrl = rawBaseUrl
+        ? validateInstaboxBaseUrl(rawBaseUrl, allowInsecureForTest)
+        : undefined;
       const client = new InstaboxClient({
         apiKey,
         baseUrl,
-        allowInsecureForTest: body.allowInsecureForTest === true,
+        allowInsecureForTest,
         fetchImpl: deps.boxManager.getFetchImpl(),
       });
       const machines = await client.listMachines();
@@ -178,11 +210,16 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
     try {
       // API key stays strictly in memory for the duration of this request.
       const apiKey = validateInstaboxApiKey(body.apiKey);
+      const rawBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : undefined;
+      const allowInsecureForTest = shouldAllowInsecureInstabox(body.allowInsecureForTest, rawBaseUrl);
+      const baseUrl = rawBaseUrl
+        ? validateInstaboxBaseUrl(rawBaseUrl, allowInsecureForTest)
+        : undefined;
       const specRaw = body.spec && typeof body.spec === 'object' ? (body.spec as Record<string, unknown>) : undefined;
       const result = await onboardInstabox(
         {
           apiKey,
-          baseUrl: typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : undefined,
+          baseUrl,
           name: typeof body.name === 'string' ? body.name.trim() : undefined,
           machineId: typeof body.machineId === 'string' ? body.machineId.trim() : undefined,
           snapshotId: typeof body.snapshotId === 'string' ? body.snapshotId.trim() : undefined,
@@ -204,7 +241,7 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
           verifyHealth: body.verifyHealth !== false,
           healthAttempts: body.healthAttempts !== undefined ? Number(body.healthAttempts) : undefined,
           healthRetryDelayMs: body.healthRetryDelayMs !== undefined ? Number(body.healthRetryDelayMs) : undefined,
-          allowInsecureForTest: body.allowInsecureForTest === true,
+          allowInsecureForTest,
         },
         { fetchImpl: deps.boxManager.getFetchImpl() },
       );

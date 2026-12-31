@@ -3,6 +3,8 @@ import type { Readable, Writable } from 'node:stream';
 
 type WorkerChild = ChildProcessByStdio<Writable, Readable, null>;
 
+const MAX_STDOUT_BUF_CHARS = 16 * 1024 * 1024;
+
 interface PendingCall {
   resolve: (value: Record<string, unknown>) => void;
   reject: (err: Error) => void;
@@ -249,12 +251,14 @@ export class WindowsCuaWorkerClient {
   private stdoutBuf = '';
   private nextId = 1;
   private readyPromise: Promise<void> | null = null;
+  private abortReady: ((err: Error) => void) | null = null;
   private readonly pending = new Map<number, PendingCall>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly psBin = 'powershell',
     private readonly idleMs = 180_000,
+    private readonly spawnImpl: typeof spawn = spawn,
   ) {}
 
   private resetIdleTimer(): void {
@@ -268,13 +272,17 @@ export class WindowsCuaWorkerClient {
 
   private async ensureStarted(): Promise<WorkerChild> {
     if (this.child && !this.child.killed && this.child.exitCode === null && this.readyPromise) {
+      const existingChild = this.child;
       await this.readyPromise;
+      if (!this.child || this.child !== existingChild || this.child.killed || this.child.exitCode !== null) {
+        throw new Error('Windows CUA worker disposed during startup');
+      }
       return this.child;
     }
-    const child = spawn(this.psBin, ['-NoProfile', '-NonInteractive', '-Command', '-'], {
+    const child = this.spawnImpl(this.psBin, ['-NoProfile', '-NonInteractive', '-Command', '-'], {
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
-    });
+    }) as WorkerChild;
     child.stdin.on('error', () => {});
     child.unref?.();
     this.stdoutBuf = '';
@@ -287,17 +295,63 @@ export class WindowsCuaWorkerClient {
       markReadyFail = rej;
     });
     let readySettled = false;
-    const bootTimer = setTimeout(() => {
+    const failReady = (err: Error) => {
+      clearTimeout(bootTimer);
       if (!readySettled) {
         readySettled = true;
-        markReadyFail(new Error('Windows CUA worker bootstrap timed out'));
-        this.dispose();
+        if (this.abortReady === failReady) this.abortReady = null;
+        markReadyFail(err);
       }
+    };
+    const bootTimer = setTimeout(() => {
+      failReady(new Error('Windows CUA worker bootstrap timed out'));
+      this.dispose();
     }, 20_000);
     bootTimer.unref?.();
+    this.abortReady = failReady;
+
+    let tornDown = false;
+    const teardown = (reason: string) => {
+      if (tornDown) return;
+      tornDown = true;
+      failReady(new Error(reason));
+      if (this.child !== child) return;
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+      }
+      this.child = null;
+      this.readyPromise = null;
+      this.stdoutBuf = '';
+      for (const [id, entry] of this.pending.entries()) {
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(new Error(reason));
+      }
+    };
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
+      if (this.child !== child) return;
+      if (this.stdoutBuf.length + chunk.length > MAX_STDOUT_BUF_CHARS) {
+        teardown(`Windows CUA worker stdout buffer exceeded ${MAX_STDOUT_BUF_CHARS} bytes`);
+        try {
+          child.stdin.end();
+        } catch {
+          // ignore
+        }
+        try {
+          child.stdout.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        return;
+      }
       this.stdoutBuf += chunk;
       let nl = this.stdoutBuf.indexOf('\n');
       while (nl !== -1) {
@@ -310,6 +364,7 @@ export class WindowsCuaWorkerClient {
           if (parsed.ready === true && !readySettled) {
             readySettled = true;
             clearTimeout(bootTimer);
+            if (this.abortReady === failReady) this.abortReady = null;
             markReady();
             continue;
           }
@@ -327,28 +382,14 @@ export class WindowsCuaWorkerClient {
       if (this.pending.size === 0) this.resetIdleTimer();
     });
 
-    const teardown = (reason: string) => {
-      clearTimeout(bootTimer);
-      if (!readySettled) {
-        readySettled = true;
-        markReadyFail(new Error(reason));
-      }
-      if (this.child === child) {
-        this.child = null;
-        this.readyPromise = null;
-      }
-      for (const [id, entry] of this.pending.entries()) {
-        clearTimeout(entry.timer);
-        this.pending.delete(id);
-        entry.reject(new Error(reason));
-      }
-    };
-
     child.once('error', (err) => teardown(`Windows CUA worker error: ${err.message}`));
     child.once('close', (code) => teardown(`Windows CUA worker exited (${code ?? 'null'})`));
 
     child.stdin.write(WINDOWS_WORKER_BOOTSTRAP + '\n', 'utf8');
     await this.readyPromise;
+    if (this.child !== child || !this.child || this.child.killed || this.child.exitCode !== null) {
+      throw new Error('Windows CUA worker disposed during startup');
+    }
     this.resetIdleTimer();
     return child;
   }
@@ -385,9 +426,12 @@ export class WindowsCuaWorkerClient {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+    const abortReady = this.abortReady;
+    this.abortReady = null;
     const child = this.child;
     this.child = null;
     this.readyPromise = null;
+    this.stdoutBuf = '';
     if (child) {
       try {
         child.stdin.end();
@@ -400,6 +444,7 @@ export class WindowsCuaWorkerClient {
         // ignore
       }
     }
+    abortReady?.(new Error('Windows CUA worker disposed'));
     for (const [id, entry] of this.pending.entries()) {
       clearTimeout(entry.timer);
       this.pending.delete(id);

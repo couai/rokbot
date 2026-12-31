@@ -79,8 +79,10 @@ export function buildByteExactForkMessages(params: {
   taskPrompt: string;
   worktreeNotice?: string;
   initialImages?: { mimeType: string; base64: string }[];
+  cloneMessage?: (msg: ChatMessage) => ChatMessage;
 }): ChatMessage[] {
-  const cloned: ChatMessage[] = params.parentMessages.map((m) => ({ ...m }));
+  const clone = params.cloneMessage ?? ((m: ChatMessage) => ({ ...m }));
+  const cloned: ChatMessage[] = params.parentMessages.map(clone);
 
   // Collect any unmatched tool_call IDs in the trailing assistant turn
   const answeredIds = new Set<string>();
@@ -122,6 +124,7 @@ export function buildByteExactForkMessages(params: {
 
   cloned.push({
     role: 'user',
+    turnContinuation: true,
     content: `[Forked subagent task — you inherit the parent conversation above. Complete ONLY this focused subtask directly and return a concise result. Do not spawn further subagents.]${notice}\n\n${params.taskPrompt}`,
     ...(imgs ? { images: imgs } : {}),
   });

@@ -46,6 +46,8 @@ const SWIPE_COMMIT_PX = 60;
 const SWIPE_COMMIT_VEL = 0.35;
 const DISMISS_COMMIT_PX = 96;
 const ANIM_EASE = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
+const MAX_RESOLVED_IMAGE_CACHE = 12;
+const EMPTY_LIGHTBOX_AGENTS: import('@rokbot/protocol').AgentSummary[] = [];
 
 function inferImageMime(filename: string, src?: string, headerMime?: string | null): string {
   if (src?.startsWith('data:')) {
@@ -328,7 +330,7 @@ export const LightboxModal: React.FC = () => {
   const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
   const lang = useSessionStore((s) => s.lang);
 
-  const [index, setIndex] = useState(0);
+  const [index, setIndex] = useState(() => lightbox?.index ?? 0);
   const [scale, setScale] = useState(MIN_SCALE);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [animatedTransform, setAnimatedTransform] = useState(false);
@@ -356,7 +358,7 @@ export const LightboxModal: React.FC = () => {
   const [videoFillMode, setVideoFillMode] = useState<'contain' | 'wide'>('contain');
   const [videoSettingsOpen, setVideoSettingsOpen] = useState(false);
   const [mediaMenu, setMediaMenu] = useState<{ x: number; y: number } | null>(null);
-  const agents = useRosterStore((s) => s.agents);
+  const agents = useRosterStore((s) => (lightbox ? s.agents : EMPTY_LIGHTBOX_AGENTS));
   const forwardTargets = useMemo(
     () => agents.filter((a) => !a.isHiddenFromSidebar && !a.isGroup),
     [agents],
@@ -674,43 +676,146 @@ export const LightboxModal: React.FC = () => {
 
   const requestedKeysRef = useRef<Set<string>>(new Set());
   const videoFallbackTriedRef = useRef<Set<string>>(new Set());
+  const createdBlobUrlsRef = useRef<Set<string>>(new Set());
+  const resolvedOrderRef = useRef<string[]>([]);
+  const lightboxSessionRef = useRef(0);
+  const resolvedMapRef = useRef<Record<string, string>>({});
+  resolvedMapRef.current = resolvedMap;
+  const lightboxRef = useRef(lightbox);
+  lightboxRef.current = lightbox;
   const [videoFallbackLoading, setVideoFallbackLoading] = useState(false);
+
+  const revokeUnusedLightboxBlobs = useCallback(
+    (candidates: Iterable<string>, activeImages: LightboxImageItem[] = []) => {
+      if (typeof URL.revokeObjectURL !== 'function') return;
+      const inUse = new Set<string>(Object.values(resolvedMapRef.current));
+      for (const img of activeImages) {
+        if (img.src) inUse.add(img.src);
+      }
+      for (const url of new Set(candidates)) {
+        if (url.startsWith('blob:') && !inUse.has(url)) {
+          URL.revokeObjectURL(url);
+        }
+      }
+    },
+    [],
+  );
+
+  const upsertResolvedEntry = useCallback(
+    (key: string, value: string, protectedKeys: Set<string>) => {
+      setResolvedMap((prev) => {
+        const order = resolvedOrderRef.current.filter((k) => k !== key && k in prev);
+        order.push(key);
+        const next: Record<string, string> = { ...prev, [key]: value };
+        const evictedUrls: string[] = [];
+        while (order.length > MAX_RESOLVED_IMAGE_CACHE) {
+          const evictIdx = order.findIndex((k) => k !== key && !protectedKeys.has(k));
+          if (evictIdx < 0) break;
+          const [evictKey] = order.splice(evictIdx, 1);
+          if (evictKey) {
+            const oldUrl = next[evictKey];
+            delete next[evictKey];
+            requestedKeysRef.current.delete(evictKey);
+            if (oldUrl && oldUrl.startsWith('blob:') && createdBlobUrlsRef.current.has(oldUrl)) {
+              createdBlobUrlsRef.current.delete(oldUrl);
+              evictedUrls.push(oldUrl);
+            }
+          }
+        }
+        resolvedOrderRef.current = order;
+        resolvedMapRef.current = next;
+        if (evictedUrls.length > 0) {
+          revokeUnusedLightboxBlobs(evictedUrls, lightboxRef.current?.images ?? []);
+        }
+        return next;
+      });
+    },
+    [revokeUnusedLightboxBlobs],
+  );
+
+  useEffect(() => {
+    lightboxSessionRef.current += 1;
+    requestedKeysRef.current.clear();
+    videoFallbackTriedRef.current.clear();
+    resolvedOrderRef.current = [];
+    setVideoFallbackLoading(false);
+    const toRevoke = Array.from(createdBlobUrlsRef.current);
+    createdBlobUrlsRef.current.clear();
+    resolvedMapRef.current = {};
+    setResolvedMap({});
+    revokeUnusedLightboxBlobs(toRevoke, lightbox?.images ?? []);
+  }, [lightbox, revokeUnusedLightboxBlobs]);
+
+  useEffect(() => {
+    return () => {
+      lightboxSessionRef.current += 1;
+      const toRevoke = Array.from(createdBlobUrlsRef.current);
+      createdBlobUrlsRef.current.clear();
+      resolvedOrderRef.current = [];
+      resolvedMapRef.current = {};
+      revokeUnusedLightboxBlobs(toRevoke, []);
+    };
+  }, [revokeUnusedLightboxBlobs]);
 
   useEffect(() => {
     if (!lightbox || lightbox.images.length === 0) return;
     let cancelled = false;
-    for (const item of lightbox.images) {
-      if (!item.path || item.src?.startsWith('data:')) continue;
+    const sessionId = lightboxSessionRef.current;
+    const len = lightbox.images.length;
+    const targetIndices = new Set<number>([currentIdx]);
+    if (len > 1) {
+      targetIndices.add((currentIdx - 1 + len) % len);
+      targetIndices.add((currentIdx + 1) % len);
+    }
+    const protectedKeys = new Set<string>();
+    for (const idx of targetIndices) {
+      const it = lightbox.images[idx];
+      if (it) protectedKeys.add(`${it.id}:${it.path ?? it.src}`);
+    }
+    const startedKeys: string[] = [];
+    for (const idx of targetIndices) {
+      const item = lightbox.images[idx];
+      if (!item || !item.path || item.src?.startsWith('data:')) continue;
       const isVid = item.kind === 'video' || /\.(mp4|mov|webm|mkv|avi|m4v|ogv)(\?.*)?$/i.test(item.name ?? '');
       if (isVid) continue;
       const key = `${item.id}:${item.path}`;
+      if (resolvedMapRef.current[key]) {
+        const order = resolvedOrderRef.current.filter((k) => k !== key);
+        order.push(key);
+        resolvedOrderRef.current = order;
+        continue;
+      }
       if (requestedKeysRef.current.has(key)) continue;
       requestedKeysRef.current.add(key);
+      startedKeys.push(key);
       void (item.agentId
         ? api.readAttachmentImage(item.path, item.agentId)
         : api.readAttachmentImage(item.path)
       )
         .then((res) => {
-          if (!cancelled && res?.dataUrl) {
-            setResolvedMap((prev) => (prev[key] ? prev : { ...prev, [key]: res.dataUrl }));
+          if (cancelled || sessionId !== lightboxSessionRef.current) return;
+          if (res?.dataUrl) {
+            upsertResolvedEntry(key, res.dataUrl, protectedKeys);
           }
         })
         .catch(() => {
-          if (!cancelled && item.path) {
-            const aid = item.agentId || selectedAgentId || '';
-            const streamPath = aid
-              ? `/local/attachments/stream?agentId=${encodeURIComponent(aid)}&path=${encodeURIComponent(item.path)}`
-              : item.path;
-            setResolvedMap((prev) =>
-              prev[key] ? prev : { ...prev, [key]: api.transport.assetUrl(streamPath) },
-            );
-          }
+          if (cancelled || sessionId !== lightboxSessionRef.current || !item.path) return;
+          const aid = item.agentId || selectedAgentId || '';
+          const streamPath = aid
+            ? `/local/attachments/stream?agentId=${encodeURIComponent(aid)}&path=${encodeURIComponent(item.path)}`
+            : item.path;
+          upsertResolvedEntry(key, api.transport.assetUrl(streamPath), protectedKeys);
         });
     }
     return () => {
       cancelled = true;
+      for (const k of startedKeys) {
+        if (!resolvedMapRef.current[k]) {
+          requestedKeysRef.current.delete(k);
+        }
+      }
     };
-  }, [lightbox]);
+  }, [lightbox, currentIdx, selectedAgentId, upsertResolvedEntry]);
 
   const minimapRect = useMemo(() => {
     if (isVideo || scale <= MIN_SCALE) return null;
@@ -804,7 +909,13 @@ export const LightboxModal: React.FC = () => {
           const br = await fetch(blobUrl);
           const buf = new Uint8Array(await br.arrayBuffer());
           await api.transport.saveFile(current.name, buf, 'video/mp4');
-          URL.revokeObjectURL(blobUrl);
+          const stillReferenced =
+            Object.values(resolvedMapRef.current).includes(blobUrl) ||
+            createdBlobUrlsRef.current.has(blobUrl) ||
+            lightboxRef.current?.images.some((item) => item.src === blobUrl);
+          if (!stillReferenced && blobUrl.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
+            URL.revokeObjectURL(blobUrl);
+          }
         } else {
           throw new Error(`HTTP ${resp?.status ?? 0}`);
         }
@@ -1561,15 +1672,27 @@ export const LightboxModal: React.FC = () => {
                 ) {
                   return;
                 }
-                videoFallbackTriedRef.current.add(currentKey);
+                const sessionId = lightboxSessionRef.current;
+                const reqKey = currentKey;
+                videoFallbackTriedRef.current.add(reqKey);
                 setVideoFallbackLoading(true);
                 void loadAttachmentBlobUrlViaChunks(current.agentId, current.path)
                   .then((blobUrl) => {
-                    if (blobUrl) {
-                      setResolvedMap((prev) => ({ ...prev, [currentKey]: blobUrl }));
+                    if (!blobUrl) return;
+                    if (sessionId !== lightboxSessionRef.current || !lightboxRef.current) {
+                      revokeUnusedLightboxBlobs([blobUrl], lightboxRef.current?.images ?? []);
+                      return;
                     }
+                    if (blobUrl.startsWith('blob:')) {
+                      createdBlobUrlsRef.current.add(blobUrl);
+                    }
+                    upsertResolvedEntry(reqKey, blobUrl, new Set([reqKey]));
                   })
-                  .finally(() => setVideoFallbackLoading(false));
+                  .finally(() => {
+                    if (sessionId === lightboxSessionRef.current) {
+                      setVideoFallbackLoading(false);
+                    }
+                  });
               }}
               onClick={(e) => e.stopPropagation()}
               onDoubleClick={(e) => {

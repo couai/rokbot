@@ -246,7 +246,87 @@ export const inFlightSuggestionPromises = new Map<
   string,
   Promise<{ aiSuggestions: string[]; source: 'model' | 'fallback' }>
 >();
-export const passwordFailureTracker = new Map<string, { count: number; resetAtMs: number }>();
+export const MAX_PASSWORD_FAILURE_TRACKER_ENTRIES = 1024;
+export const PASSWORD_FAILURE_WINDOW_MS = 15 * 60_000;
+const PASSWORD_FAILURE_SWEEP_INTERVAL_OPS = 64;
+const PASSWORD_FAILURE_SWEEP_INTERVAL_MS = 60_000;
+
+export interface PasswordFailureRecord {
+  count: number;
+  resetAtMs: number;
+}
+
+export const passwordFailureTracker = new Map<string, PasswordFailureRecord>();
+let passwordFailureOps = 0;
+let lastPasswordFailureSweepAtMs = 0;
+
+/** Delete all expired entries from `passwordFailureTracker`. */
+export function sweepExpiredPasswordFailures(now = Date.now()): number {
+  let removed = 0;
+  for (const [key, rec] of passwordFailureTracker) {
+    if (rec.resetAtMs <= now) {
+      passwordFailureTracker.delete(key);
+      removed += 1;
+    }
+  }
+  lastPasswordFailureSweepAtMs = now;
+  return removed;
+}
+
+function maybeSweepPasswordFailures(now: number): void {
+  passwordFailureOps += 1;
+  if (
+    passwordFailureOps % PASSWORD_FAILURE_SWEEP_INTERVAL_OPS === 0 ||
+    Math.abs(now - lastPasswordFailureSweepAtMs) >= PASSWORD_FAILURE_SWEEP_INTERVAL_MS ||
+    passwordFailureTracker.size >= MAX_PASSWORD_FAILURE_TRACKER_ENTRIES
+  ) {
+    sweepExpiredPasswordFailures(now);
+  }
+}
+
+/** Look up an active password failure record, expiring stale entries and refreshing LRU order. */
+export function getPasswordFailureRecord(key: string, now = Date.now()): PasswordFailureRecord | undefined {
+  maybeSweepPasswordFailures(now);
+  const rec = passwordFailureTracker.get(key);
+  if (!rec) return undefined;
+  if (rec.resetAtMs <= now) {
+    passwordFailureTracker.delete(key);
+    return undefined;
+  }
+  passwordFailureTracker.delete(key);
+  passwordFailureTracker.set(key, rec);
+  return rec;
+}
+
+/** Record a failed password attempt with periodic expiration sweep and bounded LRU eviction. */
+export function recordPasswordFailure(
+  key: string,
+  now = Date.now(),
+  windowMs = PASSWORD_FAILURE_WINDOW_MS,
+): PasswordFailureRecord {
+  maybeSweepPasswordFailures(now);
+  const existing = passwordFailureTracker.get(key);
+  let next: PasswordFailureRecord;
+  if (!existing || existing.resetAtMs <= now) {
+    next = { count: 1, resetAtMs: now + windowMs };
+  } else {
+    existing.count += 1;
+    next = existing;
+  }
+  if (passwordFailureTracker.has(key)) {
+    passwordFailureTracker.delete(key);
+  }
+  passwordFailureTracker.set(key, next);
+  if (passwordFailureTracker.size > MAX_PASSWORD_FAILURE_TRACKER_ENTRIES) {
+    sweepExpiredPasswordFailures(now);
+    while (passwordFailureTracker.size > MAX_PASSWORD_FAILURE_TRACKER_ENTRIES) {
+      const oldestKey = passwordFailureTracker.keys().next().value;
+      if (oldestKey === undefined) break;
+      passwordFailureTracker.delete(oldestKey);
+    }
+  }
+  return next;
+}
 
 export function sanitizeUserVoiceText(raw: string): string {
   const cleaned = raw

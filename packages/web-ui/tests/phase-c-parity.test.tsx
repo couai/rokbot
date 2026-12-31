@@ -836,6 +836,7 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, event: 'copySelection', text: 'copied remote text' },
           }),
         );
@@ -897,6 +898,7 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: {
               rokbotVnc: 1,
               phase: 'reconnecting',
@@ -916,6 +918,7 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'reconnected', connected: true },
           }),
         );

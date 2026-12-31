@@ -7,7 +7,12 @@ import { validateRegistryUrl } from '../plugins/hot-plug.js';
 import type { PluginConnectorDef } from '../plugins/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest } from '../util/http.js';
-import { assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
+import {
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseText,
+  type DnsLookupFn,
+} from '../util/ssrf.js';
 import type { CatalogEntry, DeclarativeHttpActionDef } from './catalog.js';
 
 const RESERVED_CONNECTOR_IDS = new Set([
@@ -43,7 +48,7 @@ export interface LoadedConnectorPack {
   error?: string;
 }
 
-import { validateDeclarativeHttpActions } from './http-actions.js';
+import { synthesizeHttpActionTools, validateDeclarativeHttpActions } from './http-actions.js';
 
 const VALID_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 
@@ -65,7 +70,11 @@ function toCatalogEntry(
     : endpointUrl
       ? 'mcp-http'
       : 'app';
-  const defaultTools: ConnectorToolDef[] = (raw.defaultTools ?? []).map((t) => ({
+  let httpActions: Record<string, DeclarativeHttpActionDef> | undefined;
+  if (raw.httpActions && typeof raw.httpActions === 'object') {
+    httpActions = validateDeclarativeHttpActions(raw.httpActions, { fieldPrefix: `connector.${id}.httpActions` });
+  }
+  const explicitDefaultTools: ConnectorToolDef[] = (raw.defaultTools ?? []).map((t) => ({
     name: t.name,
     connectorId: id,
     description: t.description ?? '',
@@ -73,11 +82,11 @@ function toCatalogEntry(
     enabled: true,
     inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
   }));
-
-  let httpActions: Record<string, DeclarativeHttpActionDef> | undefined;
-  if (raw.httpActions && typeof raw.httpActions === 'object') {
-    httpActions = validateDeclarativeHttpActions(raw.httpActions, { fieldPrefix: `connector.${id}.httpActions` });
-  }
+  const explicitToolNames = new Set(explicitDefaultTools.map((t) => t.name));
+  const synthesizedTools = httpActions
+    ? synthesizeHttpActionTools(id, httpActions).filter((t) => !explicitToolNames.has(t.name))
+    : [];
+  const defaultTools: ConnectorToolDef[] = [...explicitDefaultTools, ...synthesizedTools];
 
   return {
     id,
@@ -193,6 +202,7 @@ export class ConnectorPluginRegistry {
   private watchTimer: NodeJS.Timeout | null = null;
   private onChanged?: (evt: { type: 'reloaded'; revision: number; count: number }) => void;
   private readonly fetchImpl: FetchLike;
+  private readonly hasCustomFetch: boolean;
   private readonly lookupFn?: DnsLookupFn;
   private readonly allowLocalHttp: boolean;
 
@@ -206,6 +216,7 @@ export class ConnectorPluginRegistry {
     } = {},
   ) {
     this.pluginsDir = path.join(this.db.dataDir, 'connector-plugins');
+    this.hasCustomFetch = Boolean(opts.fetchImpl && opts.fetchImpl !== (globalThis.fetch as FetchLike));
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as FetchLike);
     this.lookupFn = opts.lookupFn;
     this.allowLocalHttp = opts.allowLocalHttp === true;
@@ -342,16 +353,25 @@ export class ConnectorPluginRegistry {
     let rawDoc: unknown = input.manifest;
     if (!rawDoc && input.bundleUrl) {
       const validUrl = validateRegistryUrl(input.bundleUrl, this.allowLocalHttp);
-      await assertSafeFetchUrl(validUrl, this.allowLocalHttp, this.lookupFn);
-      const resp = await this.fetchImpl(validUrl, {
+      const { url: safeUrl, addresses } = await assertSafeFetchAddresses(validUrl, this.allowLocalHttp, this.lookupFn);
+      const fetchFn = this.hasCustomFetch ? this.fetchImpl : createPinnedFetch(addresses);
+      const resp = await fetchFn(safeUrl.toString(), {
         headers: { Accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
       });
       if (!resp.ok) {
+        void resp.body?.cancel().catch(() => {});
         throw badRequest(`Failed to fetch connector pack (HTTP ${resp.status})`);
       }
-      const rawText = await resp.text();
-      if (Buffer.byteLength(rawText, 'utf8') > 512 * 1024) {
-        throw badRequest('Connector pack exceeds 512 KiB limit');
+      let rawText: string;
+      try {
+        ({ text: rawText } = await readBoundedResponseText(resp, 512 * 1024, {
+          throwOnExceed: true,
+          label: 'Connector pack',
+        }));
+      } catch (err) {
+        throw badRequest(err instanceof Error ? err.message : 'Connector pack exceeds 512 KiB limit');
       }
       if (input.sha256?.trim()) {
         const digest = createHash('sha256').update(rawText).digest('hex').toLowerCase();

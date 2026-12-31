@@ -5,6 +5,10 @@ import type { ModelOAuthManager } from '../oauth-providers.js';
 import { parseTimestampMs } from './normalize.js';
 import type { MagpieAuthMethodInfo, MagpieAuthPrompt, RawPluginHookBundle } from './types.js';
 
+export const PENDING_SESSION_TTL_MS = 20 * 60 * 1000;
+export const TERMINAL_SESSION_TTL_MS = 5 * 60 * 1000;
+export const MAX_PENDING_SESSIONS = 128;
+
 export interface PendingAuthSession {
   sessionId: string;
   providerId: string;
@@ -19,6 +23,66 @@ export interface PendingAuthSession {
   abortController: AbortController;
   callbackFn: (code?: string, ctx?: { signal: AbortSignal }) => Promise<Record<string, unknown>>;
   createdAtMs: number;
+  finishedAtMs?: number;
+}
+
+function expirePendingSession(s: PendingAuthSession, nowMs: number, reason: string): void {
+  if (s.status === 'pending') {
+    s.status = 'cancelled';
+    s.error = s.error ?? reason;
+    s.finishedAtMs = nowMs;
+    try {
+      s.abortController.abort();
+    } catch {
+      // ignore abort errors during session cleanup
+    }
+  }
+}
+
+export function prunePendingSessions(
+  pendingSessions: Map<string, PendingAuthSession>,
+  nowMs = Date.now(),
+  maxSize = MAX_PENDING_SESSIONS,
+): void {
+  for (const [id, s] of pendingSessions) {
+    if (s.status === 'pending') {
+      if (nowMs - s.createdAtMs >= PENDING_SESSION_TTL_MS) {
+        expirePendingSession(s, nowMs, 'Authorization session expired');
+        pendingSessions.delete(id);
+      }
+    } else {
+      const finishedAt = s.finishedAtMs ?? s.createdAtMs;
+      if (nowMs - finishedAt >= TERMINAL_SESSION_TTL_MS) {
+        pendingSessions.delete(id);
+      }
+    }
+  }
+  if (pendingSessions.size <= maxSize) return;
+
+  // Prefer evicting terminal sessions before active pending sessions.
+  for (const [id, s] of pendingSessions) {
+    if (pendingSessions.size <= maxSize) return;
+    if (s.status !== 'pending') {
+      pendingSessions.delete(id);
+    }
+  }
+  for (const [id, s] of pendingSessions) {
+    if (pendingSessions.size <= maxSize) return;
+    expirePendingSession(s, nowMs, 'Authorization session evicted due to capacity limit');
+    pendingSessions.delete(id);
+  }
+}
+
+export function cancelAuthSessionsForPackage(
+  pendingSessions: Map<string, PendingAuthSession>,
+  packageName: string,
+): void {
+  const nowMs = Date.now();
+  for (const [id, s] of pendingSessions) {
+    if (s.packageName !== packageName) continue;
+    expirePendingSession(s, nowMs, 'Plugin disabled or uninstalled');
+    pendingSessions.delete(id);
+  }
 }
 
 export function authMethodsFor(bundle: RawPluginHookBundle): MagpieAuthMethodInfo[] {
@@ -134,6 +198,9 @@ export function startPendingAuth(
     throw badRequest('Plugin authorize() did not return a callback function');
   }
 
+  const nowMs = Date.now();
+  prunePendingSessions(ctx.pendingSessions, nowMs, MAX_PENDING_SESSIONS - 1);
+
   const sessionId = `mps_${uuid().slice(0, 16)}`;
   const session: PendingAuthSession = {
     sessionId,
@@ -148,7 +215,7 @@ export function startPendingAuth(
     linkedProviderId: null,
     abortController,
     callbackFn,
-    createdAtMs: Date.now(),
+    createdAtMs: nowMs,
   };
   ctx.pendingSessions.set(sessionId, session);
 
@@ -160,16 +227,20 @@ export function startPendingAuth(
         if (!cbRes || cbRes.type !== 'success') {
           session.status = 'error';
           session.error = String(cbRes?.error || 'Authorization failed');
+          session.finishedAtMs = Date.now();
           return;
         }
         const finalized = await ctx.finalizeAuthSuccess(bundle, cbRes);
+        if (session.status !== 'pending') return;
         session.account = finalized.account;
         session.linkedProviderId = finalized.linkedProviderId;
         session.status = 'completed';
+        session.finishedAtMs = Date.now();
       } catch (err) {
         if (session.status === 'pending') {
           session.status = 'error';
           session.error = err instanceof Error ? err.message : String(err);
+          session.finishedAtMs = Date.now();
         }
       }
     })();
@@ -186,6 +257,7 @@ export function startPendingAuth(
 }
 
 export function getAuthSession(pendingSessions: Map<string, PendingAuthSession>, sessionId: string): Record<string, unknown> {
+  prunePendingSessions(pendingSessions);
   const s = pendingSessions.get(sessionId);
   if (!s) throw notFound(`Magpie auth session not found: ${sessionId}`);
   return {
@@ -203,6 +275,7 @@ export function getAuthSession(pendingSessions: Map<string, PendingAuthSession>,
 }
 
 export async function completeAuth(ctx: AuthContext, sessionId: string, code: string): Promise<Record<string, unknown>> {
+  prunePendingSessions(ctx.pendingSessions);
   const s = ctx.pendingSessions.get(sessionId);
   if (!s) throw notFound(`Magpie auth session not found: ${sessionId}`);
   if (s.status === 'completed') {
@@ -219,16 +292,19 @@ export async function completeAuth(ctx: AuthContext, sessionId: string, code: st
     if (!cbRes || cbRes.type !== 'success') {
       s.status = 'error';
       s.error = String(cbRes?.error || 'Authorization failed');
+      s.finishedAtMs = Date.now();
       throw badRequest(s.error);
     }
     const finalized = await ctx.finalizeAuthSuccess(bundle, cbRes);
     s.account = finalized.account;
     s.linkedProviderId = finalized.linkedProviderId;
     s.status = 'completed';
+    s.finishedAtMs = Date.now();
     return completedAuthResult(finalized);
   } catch (err) {
     s.status = 'error';
     s.error = err instanceof Error ? err.message : String(err);
+    s.finishedAtMs = Date.now();
     throw err;
   }
 }
@@ -237,6 +313,7 @@ export function cancelAuthSession(pendingSessions: Map<string, PendingAuthSessio
   const s = pendingSessions.get(sessionId);
   if (s) {
     s.status = 'cancelled';
+    s.finishedAtMs = Date.now();
     s.abortController.abort();
     pendingSessions.delete(sessionId);
   }

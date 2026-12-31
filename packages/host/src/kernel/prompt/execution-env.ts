@@ -39,15 +39,16 @@ function adaptHostCodingGuidance(base: string, env: ExecutionPromptEnv, zh: bool
   if (allows('box_apply_edits')) hints.push(zh ? '同一文件多处或跨文件用一次 `box_apply_edits`。'
     : 'Group edits in one `box_apply_edits`, even within one file.');
   if (allows('box_edit_file')) hints.push(zh ? '单处用 `box_edit_file`。' : 'Use `box_edit_file` for one edit.');
+  const hasExec = allows('box_exec') || allows('await_shell');
   if (WORKSPACE_EDIT_TOOLS.some(allows)) {
     hints.push(
       zh
-        ? '修改前一次读清完整上下文与调用方，保持改动聚焦最小且风格一致，保留无关注释与文档字符串；跨模块修改核对类型、导入、异步竞态、资源清理与边界/异常路径，先在本地充分验证再收尾，勿重复读取已确认的改动，简述结果并按需贴代码。'
-        : 'Read full surrounding blocks and call sites before editing so changes apply cleanly in one pass. ' +
-          'Keep edits minimal, focused, and idiomatically typed while preserving unrelated comments and docstrings; ' +
-          'reconcile imports, shared helpers, state invariants, cancellation, concurrency, streaming protocols, and resource cleanup across affected files before concluding. ' +
-          'Verify boundary, empty, malformed, oversized, binary, encoding, and error fallback paths with focused tests after your final edit rather than stopping after a partial pass or repeating stale reads. ' +
-          'Skip redundant rereads. Summarize edits unless asked for code.',
+        ? hasExec
+          ? '修改前先读清上下文与调用方以一次改准，保持改动聚焦最小并保留无关注释与文档字符串；核对导入、类型与边界后运行定向测试验证，勿重复读取已确认的改动，简述改动并按需贴代码。'
+          : '修改前先读清上下文与调用方以一次改准，保持改动聚焦最小并保留无关注释与文档字符串；核对导入、类型与边界，勿重复读取已确认的改动，简述改动并按需贴代码。'
+        : hasExec
+          ? 'Read surrounding blocks and call sites before editing so changes apply cleanly in one pass. Keep edits minimal, preserve unrelated comments and docstrings, reconcile imports and invariants, and run focused tests after your final edit. Skip redundant rereads. Summarize edits unless asked for code.'
+          : 'Read surrounding blocks and call sites before editing so changes apply cleanly in one pass. Keep edits minimal, preserve unrelated comments and docstrings, and reconcile imports and invariants. Skip redundant rereads. Summarize edits unless asked for code.',
     );
   }
   const heading = zh ? '## 7. 代码修改' : '## 7. Code changes';
@@ -161,13 +162,18 @@ export function adaptBasePromptForExecutionEnv(
       outZh = outZh.replace(/\n- \*\*云电脑与精确改码\*\*：[^\n]*/, '');
       outZh = adaptHostCodingGuidance(outZh, env, true);
       outZh = outZh.replace(/对内叫 box，对用户叫“我的电脑”。/, '');
-      outZh = outZh.replace('云电脑 shell/浏览器/桌面', '已授权的宿主机工具');
+      const allowsShellZh = permitsBuiltin(env, 'box_exec') || permitsBuiltin(env, 'await_shell');
+      outZh = outZh.replace(
+        '云电脑 shell/浏览器/桌面',
+        allowsShellZh || env?.boxGuiAvailable || env?.cuaAvailable ? '已授权的宿主机工具' : '当前活跃工具',
+      );
       outZh = replaceMarkdownSection(
         outZh,
         /^## 5\.\s*云电脑与本地执行$/m,
         [
           '## 5. 宿主机直接执行环境（`boxMode=host`）',
           `- 无独立 Docker/Linux 容器，直接运行于 **${platformLabel}**，${workspace}。`,
+          ...(!allowsShellZh ? ['- **Shell 执行已禁用**：本地工具、按需工具与子代理均无 bash/cmd/进程执行能力。'] : []),
           '- 禁止假定容器路径、容器 Chromium CDP 或容器 Office 套件存在；避免破坏性系统命令，严禁碰 Host 认证/数据库/Vault。',
           '- 交付工作区文件必须调用 `send_file(path, caption)`。',
           boxGuiHint || guiNoteZh,
@@ -302,9 +308,10 @@ export function adaptBasePromptForExecutionEnv(
       / Internally your workspace computer is the box; to the user call it "my computer"\./,
       '',
     );
+    const allowsShell = permitsBuiltin(env, 'box_exec') || permitsBuiltin(env, 'await_shell');
     out = out.replace(
       /cloud computer shell\/browser\/desktop/,
-      'permitted Host tools',
+      allowsShell || env?.boxGuiAvailable || env?.cuaAvailable ? 'permitted Host tools' : 'active Host file tools',
     );
     out = replaceMarkdownSection(
       out,
@@ -312,6 +319,7 @@ export function adaptBasePromptForExecutionEnv(
       [
         '## 5. Host execution environment (`boxMode=host`)',
         `- Direct ${platformLabel}. NO separate Docker/Linux Box container, stealth daemons or bundled Office.`,
+        ...(!allowsShell ? ['- **Shell execution disabled**: no bash/cmd/process tool exists locally, in on-demand discovery, or via workers.'] : []),
         '- Respect allowed paths. No destructive system commands or Host auth/database/vault access.',
         boxGuiHint || guiNote,
         vncNote,

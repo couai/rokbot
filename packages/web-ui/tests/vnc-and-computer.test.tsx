@@ -478,7 +478,7 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       useUiStore.getState().openComputerModal('bot-1', { initialInteractive: false });
       render(<CloudComputerModal />);
 
-      await screen.findByTestId('novnc-iframe');
+      const iframe = (await screen.findByTestId('novnc-iframe')) as HTMLIFrameElement;
       expect(screen.getByTestId('computer-connecting-overlay')).toBeInTheDocument();
       expect(screen.getByTestId('computer-connecting-overlay')).toHaveTextContent('正在连接远程桌面…');
       expect(screen.queryByTestId('computer-hold-frame-overlay')).not.toBeInTheDocument();
@@ -487,6 +487,7 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'disconnected', connected: false },
           }),
         );
@@ -497,6 +498,7 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'connected', connected: true },
           }),
         );
@@ -508,6 +510,7 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'disconnected', connected: false },
           }),
         );
@@ -568,12 +571,14 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(0);
       });
-      expect(screen.getByTestId('novnc-iframe')).toBeInTheDocument();
+      const iframe = screen.getByTestId('novnc-iframe') as HTMLIFrameElement;
+      expect(iframe).toBeInTheDocument();
       expect(screen.getByTestId('computer-connecting-overlay')).toBeInTheDocument();
 
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'disconnected', connected: false },
           }),
         );
@@ -591,6 +596,7 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'disconnected', connected: false },
           }),
         );
@@ -633,12 +639,13 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       useUiStore.getState().openComputerModal('bot-phase-norm', { initialInteractive: false });
       render(<CloudComputerModal />);
 
-      await screen.findByTestId('novnc-iframe');
+      const iframe = (await screen.findByTestId('novnc-iframe')) as HTMLIFrameElement;
       expect(screen.getByTestId('computer-connecting-overlay')).toBeInTheDocument();
 
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'disconnected', connected: true },
           }),
         );
@@ -671,10 +678,11 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       useUiStore.getState().openComputerModal('bot-tab-switch', { initialInteractive: false });
       render(<CloudComputerModal />);
 
-      const iframeBefore = await screen.findByTestId('novnc-iframe');
+      const iframeBefore = (await screen.findByTestId('novnc-iframe')) as HTMLIFrameElement;
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframeBefore.contentWindow,
             data: { rokbotVnc: 1, phase: 'connected', connected: true },
           }),
         );

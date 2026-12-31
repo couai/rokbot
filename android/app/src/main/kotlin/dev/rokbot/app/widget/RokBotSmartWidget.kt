@@ -164,6 +164,9 @@ class RokBotSmartWidget : GlanceAppWidget() {
                     action = Intent.ACTION_VIEW
                     data = Uri.parse(uriString)
                     putExtra(RokBotStatusWidgetProvider.EXTRA_START_VOICE_CALL, startVoice)
+                    if (startVoice) {
+                        dev.rokbot.nativeapp.NotificationService.stampInternalCallIntent(context, this, null)
+                    }
                 } else {
                     action = Intent.ACTION_MAIN
                 }

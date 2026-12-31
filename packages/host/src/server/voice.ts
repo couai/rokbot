@@ -84,10 +84,21 @@ export function extractSpeakableSegments(
   return { ready, rest: chunker.getRemainder() };
 }
 
+const voiceGatewayByDb = new WeakMap<HostDatabase, VoiceGateway>();
+const voiceGatewayByBus = new WeakMap<EventBus, VoiceGateway>();
+
+export function getVoiceGatewayForDb(db: HostDatabase): VoiceGateway | undefined {
+  return voiceGatewayByDb.get(db);
+}
+
+export function getVoiceGatewayForBus(bus: EventBus): VoiceGateway | undefined {
+  return voiceGatewayByBus.get(bus);
+}
+
 export class VoiceGateway {
   private readonly pending = new Map<string, PendingVoiceSession>();
   private readonly activeCallsByAgent = new Map<string, ActiveAgentCall>();
-  private readonly sockets = new VoiceSockets(this.pending, this.activeCallsByAgent);
+  private readonly sockets: VoiceSockets;
   private readonly incomingCalls: IncomingVoiceCalls;
   private readonly receipts: VoiceCallReceipts;
   private readonly replay: VoiceReplay;
@@ -103,6 +114,11 @@ export class VoiceGateway {
     private readonly fetchImpl?: FetchLike,
     push?: PushDispatcher,
   ) {
+    voiceGatewayByDb.set(db, this);
+    if (bus) {
+      voiceGatewayByBus.set(bus, this);
+    }
+    this.sockets = new VoiceSockets(this.pending, this.activeCallsByAgent, db);
     this.replay = new VoiceReplay(db, fetchImpl);
     this.receipts = new VoiceCallReceipts(
       db, this.activeCallsByAgent, (...args) => this.cacheTurnWav(...args), bus,
@@ -484,6 +500,14 @@ export class VoiceGateway {
     }
 
     return { ok: false, error: 'No active voice call for this bot' };
+  }
+
+  disconnectDevice(deviceId: string): void {
+    this.sockets.disconnectDevice(deviceId);
+  }
+
+  disconnectUser(userId: string): void {
+    this.sockets.disconnectUser(userId);
   }
 
   closeAll(): void {

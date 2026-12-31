@@ -1,5 +1,5 @@
 
-import { isEntryDeletable } from '@rokbot/protocol';
+import { isEntryDeletable, type TolerantTranscriptEntry } from '@rokbot/protocol';
 
 import { isUserVoiceHabitCandidate } from '../../../kernel/kernel.js';
 import { stripThinkTagBlocks } from '../../../kernel/providers/think-tag-filter.js';
@@ -664,9 +664,27 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     if (ids.length < 1 || ids.length > 500) {
       throw badRequest('ids must contain 1..500 entries');
     }
+    const uniqueIds = Array.from(new Set(ids));
+    const entryById = new Map<string, TolerantTranscriptEntry>();
+    const CHUNK_SIZE = 250;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = deps.db.db
+        .prepare(`SELECT id, payload_json FROM transcript_entries WHERE agent_id = ? AND id IN (${placeholders})`)
+        .all(agentId, ...chunk) as Array<{ id: string; payload_json: string }>;
+      for (const r of rows) {
+        try {
+          const parsed = JSON.parse(r.payload_json) as TolerantTranscriptEntry | null;
+          if (parsed) entryById.set(r.id, parsed);
+        } catch {
+          // ignore malformed payload_json
+        }
+      }
+    }
     const allowedIds: string[] = [];
-    for (const id of ids) {
-      const entry = deps.db.getTranscriptEntry(agentId, id);
+    for (const id of uniqueIds) {
+      const entry = entryById.get(id);
       if (entry && isEntryDeletable(entry)) allowedIds.push(id);
     }
     const deletedIds = deps.db.deleteTranscriptEntries(agentId, allowedIds);

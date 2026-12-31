@@ -25,15 +25,16 @@ export function getAgentWorkflows({ deps, method, args, auth }: RpcCall): unknow
 export function createAgentWorkflow({ deps, method, args, auth }: RpcCall): unknown {
   const id = str(args, 'id', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, id);
-  const name = optStr(args, 'name', method) ?? 'Workflow';
-  const content = optStr(args, 'content', method) ?? '';
+  const name = optStr(args, 'name', method, { min: 1, max: 120 }) ?? 'Workflow';
+  const description = optStr(args, 'description', method, { max: 1000 }) ?? '';
+  const content = optStr(args, 'content', method, { max: 32000 }) ?? '';
   const wfId = uuid();
   const now = Date.now();
   deps.db.db
     .prepare(
       'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)',
     )
-    .run(wfId, id, name, '', content, auth.user.id, now, now);
+    .run(wfId, id, name, description, content, auth.user.id, now, now);
   deps.bus.publish('workflows', { agentId: id }, { ownerUserId: auth.user.id, agentId: id });
   return { id: wfId, name, publishedByCurrentUser: true };
 }
@@ -53,9 +54,9 @@ export function updateAgentWorkflow({ deps, method, args, auth }: RpcCall): unkn
   } else if (auth.user.role !== 'admin') {
     throw forbidden('admin role required to update global workflow');
   }
-  const name = optStr(args, 'name', method) ?? String(cur.name);
-  const content = optStr(args, 'content', method) ?? String(cur.content ?? '');
-  const description = optStr(args, 'description', method) ?? String(cur.description ?? '');
+  const name = optStr(args, 'name', method, { min: 1, max: 120 }) ?? String(cur.name);
+  const content = optStr(args, 'content', method, { max: 32000 }) ?? String(cur.content ?? '');
+  const description = optStr(args, 'description', method, { max: 1000 }) ?? String(cur.description ?? '');
   deps.db.db
     .prepare('UPDATE skills SET name = ?, description = ?, content = ?, updated_at_ms = ? WHERE id = ?')
     .run(name, description, content, Date.now(), wfId);
@@ -96,7 +97,7 @@ export function runAgentWorkflow({ deps, method, args, auth }: RpcCall): unknown
   } else if (!wf.agent_id && !wf.published && auth.user.role !== 'admin') {
     throw forbidden('access denied to unpublished global workflow');
   }
-  const inputText = optStr(args, 'input', method) ?? '';
+  const inputText = optStr(args, 'input', method, { max: 32000 }) ?? '';
   const prompt = `Execute workflow "${wf.name}":\n\n${wf.content}${inputText ? `\n\nInput:\n${inputText}` : ''}`;
   return deps.kernel.sendPrompt({
     agentId: id,
@@ -132,8 +133,8 @@ export function skillsCatalog({ deps, auth }: RpcCall): unknown {
             `SELECT s.id, s.name, s.description, s.published
                      FROM skills s
                      LEFT JOIN agents a ON a.id = s.agent_id
-                     WHERE s.published = 1 OR a.owner_user_id = ?`,
+                     WHERE s.published = 1 OR a.owner_user_id = ? OR (s.agent_id IS NULL AND s.published_by_user_id = ?)`,
           )
-          .all(auth.user.id);
+          .all(auth.user.id, auth.user.id);
   return { items: rows };
 }

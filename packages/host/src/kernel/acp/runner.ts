@@ -20,7 +20,7 @@ import {
   DEFAULT_ACP_IDLE_TTL_MS,
   isProfileAllowedForCaller,
 } from './registry.js';
-import { assertAcpPathAllowed, isPathInsideRoots, resolveAcpBlockedPaths } from './sandbox.js';
+import { assertAcpPathAllowed, expandAcpHomePath, isPathInsideRoots, resolveAcpBlockedPaths } from './sandbox.js';
 import type {
   AcpAgentProfile,
   AcpMcpInjectionConfig,
@@ -33,6 +33,88 @@ import type {
 
 const MAX_IDLE_POOL_SIZE = 8;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_ACP_RESULT_TEXT_BYTES = 2 * 1024 * 1024;
+export const MAX_ACP_THOUGHT_TEXT_BYTES = 2 * 1024 * 1024;
+export const MAX_ACP_TOOL_CALLS = 500;
+export const MAX_ACP_TOOL_CALLS_JSON_BYTES = 2 * 1024 * 1024;
+const ACP_TRUNCATION_MARKER = '[...earlier ACP output truncated...]\n';
+
+function sliceUtf8Tail(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return '';
+  if (text.length * 3 <= maxBytes) return text;
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return text;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString('utf8');
+}
+
+export function boundAcpText(text: string, maxBytes = MAX_ACP_RESULT_TEXT_BYTES): string {
+  if (maxBytes <= 0 || !text) return '';
+  if (text.length * 3 <= maxBytes) return text;
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const markerBytes = Buffer.byteLength(ACP_TRUNCATION_MARKER, 'utf8');
+  if (maxBytes <= markerBytes) {
+    return sliceUtf8Tail(text, maxBytes);
+  }
+  const body = text.startsWith(ACP_TRUNCATION_MARKER) ? text.slice(ACP_TRUNCATION_MARKER.length) : text;
+  return `${ACP_TRUNCATION_MARKER}${sliceUtf8Tail(body, maxBytes - markerBytes)}`;
+}
+
+function appendBoundedAcpText(existing: string, delta: string, maxBytes: number): string {
+  if (!delta) return existing;
+  if ((existing.length + delta.length) * 3 <= maxBytes) {
+    return existing + delta;
+  }
+  const markerBytes = Buffer.byteLength(ACP_TRUNCATION_MARKER, 'utf8');
+  const budget = maxBytes > markerBytes ? maxBytes - markerBytes : maxBytes;
+  const deltaBytes = Buffer.byteLength(delta, 'utf8');
+  if (deltaBytes >= budget) {
+    return boundAcpText(delta, maxBytes);
+  }
+  const combined = existing + delta;
+  if (Buffer.byteLength(combined, 'utf8') <= maxBytes) {
+    return combined;
+  }
+  // Keep a small headroom below maxBytes so small streaming deltas don't re-slice 2 MiB on every chunk.
+  const targetBodyBytes = Math.max(deltaBytes, Math.floor(budget * 0.85));
+  const rawBody = combined.startsWith(ACP_TRUNCATION_MARKER)
+    ? combined.slice(ACP_TRUNCATION_MARKER.length)
+    : combined;
+  const tail = sliceUtf8Tail(rawBody, targetBodyBytes);
+  return maxBytes > markerBytes ? `${ACP_TRUNCATION_MARKER}${tail}` : tail;
+}
+
+export function capAcpToolCalls(
+  toolCalls: AcpToolCallState[],
+  maxEntries = MAX_ACP_TOOL_CALLS,
+  maxJsonBytes = MAX_ACP_TOOL_CALLS_JSON_BYTES,
+): AcpToolCallState[] {
+  const capped = toolCalls.length > maxEntries ? toolCalls.slice(-maxEntries) : [...toolCalls];
+  let serialized = JSON.stringify(capped);
+  if (Buffer.byteLength(serialized, 'utf8') <= maxJsonBytes) {
+    return capped;
+  }
+  for (let i = 0; i < capped.length && Buffer.byteLength(serialized, 'utf8') > maxJsonBytes; i++) {
+    const tc = capped[i]!;
+    if (tc.rawOutput !== undefined || tc.text !== undefined || tc.changes !== undefined) {
+      capped[i] = {
+        ...tc,
+        ...(tc.rawOutput !== undefined ? { rawOutput: '[truncated]' } : {}),
+        ...(tc.text !== undefined ? { text: tc.text.slice(0, 512) } : {}),
+        ...(tc.changes !== undefined ? { changes: undefined } : {}),
+      };
+      serialized = JSON.stringify(capped);
+    }
+  }
+  while (capped.length > 1 && Buffer.byteLength(serialized, 'utf8') > maxJsonBytes) {
+    capped.shift();
+    serialized = JSON.stringify(capped);
+  }
+  return capped;
+}
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -128,7 +210,7 @@ interface ActiveRunEntry {
   conversationAgentId: string;
   ownerUserId: string;
   profileId: string;
-  conn: AcpAgentConnection;
+  conn: AcpAgentConnection | null;
   abort: AbortController;
   startedAtMs: number;
   lastActivity: string;
@@ -270,14 +352,36 @@ export class AcpKernelRunner {
 
   private resolveRunCwd(profile: AcpAgentProfile, agentId: string, requestedCwd?: string): string {
     const defaultAgentWorkspace = path.join(this.db.agentsDir, agentId, 'workspace');
-    const candidate = requestedCwd?.trim() || profile.allowedCwds?.[0] || defaultAgentWorkspace;
+    const expandedAllowed = (profile.allowedCwds ?? []).map((r) => expandAcpHomePath(r)).filter(Boolean);
+    const trimmedRequested = requestedCwd?.trim() ? expandAcpHomePath(requestedCwd.trim()) : '';
+    const candidate = trimmedRequested || expandedAllowed[0] || defaultAgentWorkspace;
     const resolved = path.resolve(candidate);
-    const blocked = resolveAcpBlockedPaths(this.db.dataDir);
-    assertNotProtectedHostPath(resolveLongestExistingRealPath(resolved), blocked);
-    if (profile.allowedCwds && profile.allowedCwds.length > 0) {
-      if (!isPathInsideRoots(resolved, profile.allowedCwds)) {
+    const realResolved = resolveLongestExistingRealPath(resolved);
+    const blocked = resolveAcpBlockedPaths(this.db.dataDir, {
+      agentsDir: this.db.agentsDir,
+      currentAgentId: agentId,
+    });
+    assertNotProtectedHostPath(realResolved, blocked);
+
+    const realAgentsDir = resolveLongestExistingRealPath(this.db.agentsDir);
+    const realCurrentAgentDir = resolveLongestExistingRealPath(path.join(this.db.agentsDir, agentId));
+    if (
+      isPathInsideRoots(realResolved, [realAgentsDir]) &&
+      !isPathInsideRoots(realResolved, [realCurrentAgentDir])
+    ) {
+      throw new Error(`Requested cwd "${requestedCwd ?? candidate}" is outside current agent directory`);
+    }
+
+    if (blocked.some((b) => isPathInsideRoots(b, [realResolved]))) {
+      throw new Error(`Requested cwd "${requestedCwd ?? candidate}" overlaps protected Host data`);
+    }
+
+    if (expandedAllowed.length > 0) {
+      if (!isPathInsideRoots(resolved, expandedAllowed)) {
         throw new Error(`Requested cwd "${requestedCwd ?? candidate}" is outside profile allowedCwds`);
       }
+    } else if (!isPathInsideRoots(resolved, [defaultAgentWorkspace])) {
+      throw new Error(`Requested cwd "${requestedCwd ?? candidate}" is outside default agent workspace`);
     }
     fs.mkdirSync(resolved, { recursive: true });
     return resolved;
@@ -294,8 +398,12 @@ export class AcpKernelRunner {
     const blocks: SharedAcpContentBlock[] = [{ type: 'text', text: params.prompt }];
     if (params.images && params.images.length > 0) {
       const attachmentsDir = path.join(this.db.agentsDir, params.agentId, 'attachments');
-      const allowedRoots = [params.cwd, ...(params.profile.allowedCwds ?? []), attachmentsDir].filter(Boolean);
-      const blocked = resolveAcpBlockedPaths(this.db.dataDir);
+      const expandedAllowed = (params.profile.allowedCwds ?? []).map((r) => expandAcpHomePath(r)).filter(Boolean);
+      const allowedRoots = [params.cwd, ...expandedAllowed, attachmentsDir].filter(Boolean);
+      const blocked = resolveAcpBlockedPaths(this.db.dataDir, {
+        agentsDir: this.db.agentsDir,
+        currentAgentId: params.agentId,
+      });
       for (const rawPath of params.images) {
         const clean = rawPath.trim();
         if (!clean) continue;
@@ -328,9 +436,11 @@ export class AcpKernelRunner {
   }
 
   private parkConnection(runId: string, entry: ActiveRunEntry, profile: AcpAgentProfile, cwd: string, sessionId: string | null): void {
+    const conn = entry.conn;
+    if (!conn) return;
     const ttlMs = profile.idleTtlMs === undefined ? DEFAULT_ACP_IDLE_TTL_MS : profile.idleTtlMs;
-    if (!ttlMs || ttlMs <= 0 || !entry.conn.isAlive) {
-      entry.conn.close();
+    if (!ttlMs || ttlMs <= 0 || !conn.isAlive) {
+      conn.close();
       return;
     }
     this.evictPoolEntry(runId);
@@ -345,7 +455,7 @@ export class AcpKernelRunner {
     timer.unref?.();
     this.idlePool.set(runId, {
       runId,
-      conn: entry.conn,
+      conn,
       profileId: profile.id,
       agentId: entry.agentId,
       ownerUserId: entry.ownerUserId,
@@ -354,6 +464,12 @@ export class AcpKernelRunner {
       lastUsedAtMs: Date.now(),
       timer,
     });
+  }
+
+  private releaseActiveEntry(entry: ActiveRunEntry): void {
+    if (this.active.get(entry.runId) === entry) {
+      this.active.delete(entry.runId);
+    }
   }
 
   private takePooledConnection(runId: string, profileId: string, cwd: string): AcpAgentConnection | null {
@@ -384,7 +500,14 @@ export class AcpKernelRunner {
     }
   }
 
+  private capRecordForStorage(rec: AcpRunRecord): void {
+    rec.resultText = boundAcpText(rec.resultText, MAX_ACP_RESULT_TEXT_BYTES);
+    rec.thoughtText = boundAcpText(rec.thoughtText, MAX_ACP_THOUGHT_TEXT_BYTES);
+    rec.toolCalls = capAcpToolCalls(rec.toolCalls, MAX_ACP_TOOL_CALLS, MAX_ACP_TOOL_CALLS_JSON_BYTES);
+  }
+
   private insertRun(rec: AcpRunRecord): void {
+    this.capRecordForStorage(rec);
     this.db.db
       .prepare(
         `INSERT INTO acp_runs (
@@ -419,6 +542,7 @@ export class AcpKernelRunner {
   }
 
   private updateRun(rec: AcpRunRecord): void {
+    this.capRecordForStorage(rec);
     rec.updatedAtMs = Date.now();
     this.db.db
       .prepare(
@@ -467,7 +591,7 @@ export class AcpKernelRunner {
     const allowOnce = pickOption(req.options, ['allow_once', 'allow_always']) ?? { optionId: 'allow_once' };
     const allowAlways = pickOption(req.options, ['allow_always', 'allow_once']) ?? allowOnce;
     const rejectOnce = pickOption(req.options, ['reject_once', 'reject_always']);
-    const rawInputSummary = summarizeAcpRawInput(req, (t) => entry.conn.scrub(t));
+    const rawInputSummary = summarizeAcpRawInput(req, (t) => entry.conn?.scrub(t) ?? t);
     const effectiveCommand = req.command || req.filePath || rawInputSummary || req.detail || req.title;
     const effectiveSubtitle =
       rawInputSummary && !req.detail.includes(rawInputSummary) && !req.command
@@ -576,12 +700,12 @@ export class AcpKernelRunner {
 
   private applyUpdate(rec: AcpRunRecord, entry: ActiveRunEntry, update: SharedAcpSessionUpdate): void {
     if (update.type === 'agent_message_chunk') {
-      rec.resultText += update.text;
+      rec.resultText = appendBoundedAcpText(rec.resultText, update.text, MAX_ACP_RESULT_TEXT_BYTES);
       entry.lastActivity = 'Streaming response';
       return;
     }
     if (update.type === 'agent_thought_chunk') {
-      rec.thoughtText += update.text;
+      rec.thoughtText = appendBoundedAcpText(rec.thoughtText, update.text, MAX_ACP_THOUGHT_TEXT_BYTES);
       entry.lastActivity = 'Thinking';
       return;
     }
@@ -593,6 +717,9 @@ export class AcpKernelRunner {
         rec.toolCalls[idx] = { ...prev, ...update.toolCall };
       } else {
         rec.toolCalls.push(update.toolCall);
+        if (rec.toolCalls.length > MAX_ACP_TOOL_CALLS) {
+          rec.toolCalls.splice(0, rec.toolCalls.length - MAX_ACP_TOOL_CALLS);
+        }
         entry.toolCallCount += 1;
       }
       entry.recentTools = rec.toolCalls.slice(-5);
@@ -723,6 +850,10 @@ export class AcpKernelRunner {
     signal?: AbortSignal;
   }): Promise<AcpRunRecord> {
     const { entry, rec, profile } = params;
+    const conn = entry.conn;
+    if (!conn) {
+      throw new Error(`ACP connection not initialized for run ${entry.runId}`);
+    }
     const onCallerAbort = () => {
       if (!entry.abort.signal.aborted) entry.abort.abort(params.signal?.reason);
     };
@@ -733,25 +864,25 @@ export class AcpKernelRunner {
     let keepAliveInPool = false;
     try {
       if (!params.reusedFromPool) {
-        await entry.conn.start();
-        const sid = await entry.conn.ensureSession(rec.cwd, params.sessionId ?? rec.sessionId ?? undefined);
+        await conn.start();
+        const sid = await conn.ensureSession(rec.cwd, params.sessionId ?? rec.sessionId ?? undefined);
         rec.sessionId = sid;
       }
       const targetMode = params.mode ?? (!params.reusedFromPool ? profile.defaultMode : undefined);
       if (targetMode) {
-        await entry.conn.setMode(targetMode).catch(() => {});
+        await conn.setMode(targetMode).catch(() => {});
       }
       const targetModel = params.model ?? (!params.reusedFromPool ? profile.defaultModel : undefined);
       if (targetModel) {
-        await entry.conn.setModel(targetModel).catch(() => {});
+        await conn.setModel(targetModel).catch(() => {});
       }
-      rec.mode = entry.conn.currentModeId ?? targetMode ?? rec.mode;
-      rec.model = entry.conn.currentModelId ?? targetModel ?? rec.model;
+      rec.mode = conn.currentModeId ?? targetMode ?? rec.mode;
+      rec.model = conn.currentModelId ?? targetModel ?? rec.model;
       entry.mode = rec.mode ?? undefined;
       entry.model = rec.model ?? undefined;
       this.updateRun(rec);
 
-      const promptRes = await entry.conn.promptTurn(params.promptBlocks, {
+      const promptRes = await conn.promptTurn(params.promptBlocks, {
         signal: entry.abort.signal,
         timeoutMs: params.timeoutMs ?? profile.timeoutMs ?? 600_000,
         ...(entry.currentTurnContext.requestId ? { meta: { requestId: entry.currentTurnContext.requestId } } : {}),
@@ -767,26 +898,26 @@ export class AcpKernelRunner {
         keepAliveInPool = true;
       }
       rec.endedAtMs = Date.now();
-      this.scrubRecord(rec, entry.conn);
+      this.scrubRecord(rec, conn);
       this.updateRun(rec);
       this.recordUsage(rec, profile);
       return rec;
     } catch (err) {
       rec.status = entry.abort.signal.aborted ? 'cancelled' : 'failed';
-      rec.error = entry.conn.scrub(err instanceof Error ? err.message : String(err));
+      rec.error = conn.scrub(err instanceof Error ? err.message : String(err));
       rec.endedAtMs = Date.now();
-      this.scrubRecord(rec, entry.conn);
+      this.scrubRecord(rec, conn);
       this.updateRun(rec);
       this.recordUsage(rec, profile);
       return rec;
     } finally {
       params.signal?.removeEventListener('abort', onCallerAbort);
-      if (keepAliveInPool && entry.conn.isAlive) {
+      if (keepAliveInPool && conn.isAlive) {
         this.parkConnection(entry.runId, entry, profile, rec.cwd, rec.sessionId);
       } else {
-        entry.conn.close();
+        conn.close();
       }
-      this.active.delete(entry.runId);
+      this.releaseActiveEntry(entry);
       this.scheduleProgressNotify(entry.agentId, true);
     }
   }
@@ -833,13 +964,21 @@ export class AcpKernelRunner {
     };
     this.insertRun(rec);
 
+    let resolveSettled!: (record: AcpRunRecord) => void;
+    let rejectSettled!: (err: unknown) => void;
+    const settledPromise = new Promise<AcpRunRecord>((res, rej) => {
+      resolveSettled = res;
+      rejectSettled = rej;
+    });
+    settledPromise.catch(() => {});
+
     const entry: ActiveRunEntry = {
       runId,
       agentId: input.agentId,
       conversationAgentId: input.conversationAgentId,
       ownerUserId: input.userId,
       profileId: profile.id,
-      conn: null as unknown as AcpAgentConnection,
+      conn: null,
       abort: new AbortController(),
       startedAtMs: now,
       lastActivity: `Starting ${profile.name}`,
@@ -848,6 +987,7 @@ export class AcpKernelRunner {
       mode: rec.mode ?? undefined,
       recentTools: [],
       background: Boolean(input.background),
+      promise: settledPromise,
       currentTurnContext: {
         automationRun: input.automationRun,
         approvalExpiredFallback: input.approvalExpiredFallback,
@@ -855,8 +995,35 @@ export class AcpKernelRunner {
         userId: input.userId,
       },
     };
-    entry.conn = await this.createConnection(entry, profile, cwd, rec);
     this.active.set(runId, entry);
+
+    try {
+      entry.conn = await this.createConnection(entry, profile, cwd, rec);
+      if (entry.abort.signal.aborted) {
+        entry.conn.close();
+        entry.conn = null;
+        rec.status = 'cancelled';
+        rec.error = rec.error ?? 'Cancelled';
+        rec.endedAtMs = Date.now();
+        this.updateRun(rec);
+        this.releaseActiveEntry(entry);
+        this.scheduleProgressNotify(entry.agentId, true);
+        resolveSettled(rec);
+        return rec;
+      }
+    } catch (err) {
+      entry.conn?.close();
+      entry.conn = null;
+      rec.status = entry.abort.signal.aborted ? 'cancelled' : 'failed';
+      rec.error = err instanceof Error ? err.message : String(err);
+      rec.endedAtMs = Date.now();
+      this.updateRun(rec);
+      this.releaseActiveEntry(entry);
+      this.scheduleProgressNotify(entry.agentId, true);
+      rejectSettled(err);
+      throw err;
+    }
+
     this.scheduleProgressNotify(entry.agentId, true);
 
     const work = this.executePromptOnEntry({
@@ -870,7 +1037,16 @@ export class AcpKernelRunner {
       sessionId: input.sessionId,
       reusedFromPool: false,
       signal: input.signal,
-    });
+    }).then(
+      (done) => {
+        resolveSettled(done);
+        return done;
+      },
+      (err) => {
+        rejectSettled(err);
+        throw err;
+      },
+    );
     entry.promise = work;
 
     if (input.background) return rec;
@@ -878,12 +1054,26 @@ export class AcpKernelRunner {
   }
 
   async send(input: AcpRunnerSendInput): Promise<AcpRunRecord> {
-    const existing = this.getRunRow(input.runId);
+    let existing = this.getRunRow(input.runId);
     if (!existing) throw new Error(`ACP run not found: ${input.runId}`);
     this.assertRunOwnership(existing, input.agentId, input.userId);
+
+    const activeEntry = this.active.get(existing.id);
+    if (activeEntry) {
+      if (activeEntry.abort.signal.aborted && activeEntry.promise) {
+        await activeEntry.promise.catch(() => {});
+        if (this.active.has(existing.id)) {
+          throw new Error(`ACP run "${existing.id}" is still running; wait for completion or cancel first`);
+        }
+        existing = this.getRunRow(input.runId) ?? existing;
+      } else {
+        throw new Error(`ACP run "${existing.id}" is still running; wait for completion or cancel first`);
+      }
+    }
     if (this.active.has(existing.id)) {
       throw new Error(`ACP run "${existing.id}" is still running; wait for completion or cancel first`);
     }
+
     const profile = this.registry.getProfile(existing.profileId);
     const role = this.callerRole(input.userId);
     if (!profile || !isProfileAllowedForCaller(profile, { role, agentId: input.agentId })) {
@@ -898,14 +1088,14 @@ export class AcpKernelRunner {
       images: input.images,
       resourceLinks: input.resourceLinks,
     });
-    const prevResult = existing.resultText;
-    existing.status = 'running';
-    existing.error = null;
-    existing.endedAtMs = null;
-    existing.resultText = '';
-    existing.thoughtText = '';
-    existing.prompt = input.prompt;
-    this.updateRun(existing);
+
+    let resolveSettled!: (record: AcpRunRecord) => void;
+    let rejectSettled!: (err: unknown) => void;
+    const settledPromise = new Promise<AcpRunRecord>((res, rej) => {
+      resolveSettled = res;
+      rejectSettled = rej;
+    });
+    settledPromise.catch(() => {});
 
     const entry: ActiveRunEntry = {
       runId: existing.id,
@@ -913,7 +1103,7 @@ export class AcpKernelRunner {
       conversationAgentId: existing.conversationAgentId,
       ownerUserId: existing.ownerUserId,
       profileId: profile.id,
-      conn: null as unknown as AcpAgentConnection,
+      conn: null,
       abort: new AbortController(),
       startedAtMs: Date.now(),
       lastActivity: `Resuming ${profile.name}`,
@@ -923,6 +1113,7 @@ export class AcpKernelRunner {
       plan: existing.plan ?? undefined,
       recentTools: existing.toolCalls.slice(-5),
       background: false,
+      promise: settledPromise,
       currentTurnContext: {
         automationRun: input.automationRun,
         approvalExpiredFallback: input.approvalExpiredFallback,
@@ -930,15 +1121,49 @@ export class AcpKernelRunner {
         userId: input.userId,
       },
     };
-    const pooled = this.takePooledConnection(existing.id, profile.id, cwd);
-    const reusedFromPool = Boolean(pooled);
-    if (pooled) {
-      this.attachCallbacks(pooled, entry, profile, existing);
-      entry.conn = pooled;
-    } else {
-      entry.conn = await this.createConnection(entry, profile, cwd, existing);
-    }
+    // Synchronously reserve in `this.active` before any `await` or DB write.
     this.active.set(existing.id, entry);
+
+    let reusedFromPool = false;
+    const prevResult = existing.resultText;
+    try {
+      const pooled = this.takePooledConnection(existing.id, profile.id, cwd);
+      reusedFromPool = Boolean(pooled);
+      if (pooled) {
+        this.attachCallbacks(pooled, entry, profile, existing);
+        entry.conn = pooled;
+      } else {
+        entry.conn = await this.createConnection(entry, profile, cwd, existing);
+      }
+      if (entry.abort.signal.aborted) {
+        entry.conn?.close();
+        entry.conn = null;
+        existing.status = 'cancelled';
+        existing.error = existing.error ?? 'Cancelled';
+        existing.endedAtMs = Date.now();
+        this.updateRun(existing);
+        this.releaseActiveEntry(entry);
+        this.scheduleProgressNotify(entry.agentId, true);
+        resolveSettled(existing);
+        return existing;
+      }
+
+      existing.status = 'running';
+      existing.error = null;
+      existing.endedAtMs = null;
+      existing.resultText = '';
+      existing.thoughtText = '';
+      existing.prompt = input.prompt;
+      this.updateRun(existing);
+    } catch (err) {
+      entry.conn?.close();
+      entry.conn = null;
+      this.releaseActiveEntry(entry);
+      this.scheduleProgressNotify(entry.agentId, true);
+      rejectSettled(err);
+      throw err;
+    }
+
     this.scheduleProgressNotify(entry.agentId, true);
 
     const updated = await this.executePromptOnEntry({
@@ -956,6 +1181,7 @@ export class AcpKernelRunner {
     if (!updated.resultText && prevResult && updated.status === 'failed') {
       updated.resultText = prevResult;
     }
+    resolveSettled(updated);
     return updated;
   }
 
@@ -1012,11 +1238,10 @@ export class AcpKernelRunner {
     const active = this.active.get(params.runId);
     if (active) {
       active.abort.abort(new Error(params.reason ?? 'Cancelled by caller'));
-      active.conn.cancel();
-      active.conn.close();
-      this.active.delete(params.runId);
+      active.conn?.cancel();
+      active.conn?.close();
     }
-    if (rec.status === 'running') {
+    if (rec.status === 'running' || active) {
       rec.status = 'cancelled';
       rec.error = params.reason ?? 'Cancelled';
       rec.endedAtMs = Date.now();
@@ -1030,7 +1255,7 @@ export class AcpKernelRunner {
     const now = Date.now();
     const out: LiveWorkerSummary[] = [];
     for (const e of this.active.values()) {
-      if (e.agentId !== agentId) continue;
+      if (e.agentId !== agentId || e.abort.signal.aborted) continue;
       out.push({
         kind: 'acp',
         workId: e.runId,
@@ -1071,9 +1296,11 @@ export class AcpKernelRunner {
     const pending: Promise<unknown>[] = [];
     for (const [id, entry] of [...this.active.entries()]) {
       entry.abort.abort(new Error('Host shutting down'));
-      entry.conn.cancel();
-      entry.conn.close();
-      this.active.delete(id);
+      entry.conn?.cancel();
+      entry.conn?.close();
+      if (this.active.get(id) === entry) {
+        this.active.delete(id);
+      }
       if (entry.promise) pending.push(entry.promise.catch(() => {}));
     }
     if (pending.length > 0) {

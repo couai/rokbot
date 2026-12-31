@@ -275,8 +275,7 @@ public class PushManager {
     }
 
     public void onUnifiedPushEndpoint(String endpoint, String token) {
-        if (!"unifiedpush".equals(Storage.getPushProvider(mContext))) return;
-        if (!Storage.getOrCreateUnifiedPushInstance(mContext).equals(token)) return;
+        if (!UnifiedPushReceiver.isAuthorizedUnifiedPushBroadcast(mContext, token)) return;
         cancelUnifiedPushTimeout();
         Storage.setUnifiedPushEndpoint(mContext, endpoint);
         Storage.setRegistrationError(mContext, null);
@@ -287,7 +286,7 @@ public class PushManager {
     }
 
     public void onUnifiedPushUnregistered(String token) {
-        if (!Storage.getOrCreateUnifiedPushInstance(mContext).equals(token)) return;
+        if (!UnifiedPushReceiver.isAuthorizedUnifiedPushBroadcast(mContext, token)) return;
         cancelUnifiedPushTimeout();
         Storage.setUnifiedPushEndpoint(mContext, "");
         Storage.setPushProvider(mContext, "none");
@@ -295,6 +294,7 @@ public class PushManager {
     }
 
     public void onUnifiedPushFailed(String message) {
+        if (!"unifiedpush".equals(Storage.getPushProvider(mContext))) return;
         cancelUnifiedPushTimeout();
         String reason = (message != null && !message.isEmpty()) ? message : "UnifiedPush registration failed";
         Storage.setRegistrationError(mContext, reason);

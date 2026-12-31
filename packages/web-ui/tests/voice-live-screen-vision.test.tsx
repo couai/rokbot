@@ -175,4 +175,148 @@ describe('VoiceCallOverlay live screen vision pull & clear', () => {
       expect(offUpdate?.session?.screenVisionEnabled).toBe(false);
     });
   });
+
+  it('resets reconnectAttempt on healthy ws.onopen so >3 separate drops across one call recover, while consecutive drops still fail', async () => {
+    vi.useFakeTimers();
+    try {
+      render(<VoiceCallOverlay />);
+
+      // Flush initial createVoiceSession microtasks + ws.onopen
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      expect(FakeWebSocket.instances).toHaveLength(1);
+
+      // Simulate 4 separate drop-and-recover cycles across a single call (> VOICE_MAX_REDIAL_ATTEMPTS = 3)
+      for (let drop = 1; drop <= 4; drop += 1) {
+        const currentWs = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+        await act(async () => {
+          currentWs.emitServer({ type: 'session.created', session: { callId: 'vcall-test-1' } });
+          currentWs.readyState = 3;
+          currentWs.onclose?.({ code: 1006, reason: `drop-${drop}` });
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(1500);
+          for (let j = 0; j < 6; j += 1) {
+            await Promise.resolve();
+          }
+        });
+        expect(FakeWebSocket.instances).toHaveLength(drop + 1);
+      }
+
+      // Now simulate 4 consecutive failures WITHOUT ws.onopen succeeding
+      const origCtor = globalThis.WebSocket;
+      class FailingWebSocket extends FakeWebSocket {
+        constructor(url: string, protocols?: string[]) {
+          super(url, protocols);
+          this.onopen = null;
+          queueMicrotask(() => {
+            this.readyState = 3;
+            this.onclose?.({ code: 1006, reason: 'consecutive-fail' });
+          });
+        }
+      }
+
+      // Drop the healthy WS first (attempt 0 -> 1)
+      const lastHealthy = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+      (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
+        FailingWebSocket as unknown as typeof WebSocket;
+
+      await act(async () => {
+        lastHealthy.readyState = 3;
+        lastHealthy.onclose?.({ code: 1006, reason: 'drop-before-outage' });
+      });
+
+      // Attempts 1, 2, 3 fail without onopen -> 4th drop enters 'failed'
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(10_000);
+          for (let j = 0; j < 6; j += 1) {
+            await Promise.resolve();
+          }
+        });
+      }
+
+      expect(screen.getByTestId('voice-call-error-banner')).toBeInTheDocument();
+      (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = origCtor;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cleans up hidden <video> and getDisplayMedia tracks when video.play() rejects or component unmounts mid-setup', async () => {
+    const origMediaDevices = navigator.mediaDevices;
+    const origCreateElement = document.createElement.bind(document);
+
+    try {
+      // Case A: video.play() rejects -> no leaked <video> in document.body and track.stop() is called
+      const trackStopA = vi.fn();
+      const getDisplayMediaA = vi.fn().mockResolvedValue({
+        getTracks: () => [{ stop: trackStopA }],
+        getVideoTracks: () => [{ stop: trackStopA, addEventListener: vi.fn() }],
+      });
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getDisplayMedia: getDisplayMediaA },
+      });
+
+      const createdVideos: HTMLVideoElement[] = [];
+      const createElementSpy = vi
+        .spyOn(document, 'createElement')
+        .mockImplementation(((tagName: string, opts?: ElementCreationOptions) => {
+          const el = origCreateElement(tagName, opts);
+          if (tagName.toLowerCase() === 'video') {
+            const vid = el as HTMLVideoElement;
+            vid.play = vi.fn().mockRejectedValue(new Error('NotAllowedError'));
+            createdVideos.push(vid);
+          }
+          return el;
+        }) as typeof document.createElement);
+
+      const { unmount } = render(<VoiceCallOverlay />);
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+      const visionBtn = await screen.findByTestId('voice-call-vision-btn');
+      fireEvent.click(visionBtn);
+
+      await waitFor(() => expect(trackStopA).toHaveBeenCalledTimes(1));
+      expect(createdVideos).toHaveLength(1);
+      expect(document.body.contains(createdVideos[0]!)).toBe(false);
+
+      // Case B: component unmounts while getDisplayMedia is still pending
+      let resolveDisplay!: (stream: unknown) => void;
+      const trackStopB = vi.fn();
+      const pendingDisplayPromise = new Promise((resolve) => {
+        resolveDisplay = resolve;
+      });
+      const getDisplayMediaB = vi.fn().mockReturnValue(pendingDisplayPromise);
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getDisplayMedia: getDisplayMediaB },
+      });
+
+      fireEvent.click(visionBtn);
+      await waitFor(() => expect(getDisplayMediaB).toHaveBeenCalledTimes(1));
+      unmount();
+
+      await act(async () => {
+        resolveDisplay({
+          getTracks: () => [{ stop: trackStopB }],
+          getVideoTracks: () => [{ stop: trackStopB, addEventListener: vi.fn() }],
+        });
+        await Promise.resolve();
+      });
+
+      expect(trackStopB).toHaveBeenCalledTimes(1);
+      expect(createdVideos).toHaveLength(1);
+      createElementSpy.mockRestore();
+    } finally {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: origMediaDevices,
+      });
+    }
+  });
 });

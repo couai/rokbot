@@ -107,6 +107,88 @@ export interface HostServerOptions {
 
 export type { HotReloadResult, HotReloadScope } from './hot-reload.js';
 
+export const ACP_TOKEN_CACHE_MAX_ENTRIES = 256;
+export const ACP_TOKEN_REFRESH_MARGIN_MS = 60 * 60 * 1000;
+
+export interface ScopedAcpTokenEntry {
+  tokenId: string;
+  token: string;
+  expiresAtMs: number;
+}
+
+/**
+ * Bounded LRU cache for per-(userId, agentId) ACP MCP tokens that verifies
+ * expiry (with proactive 1h rotation) and DB revocation before reuse.
+ */
+export class ScopedAcpTokenCache {
+  private readonly cache = new Map<string, ScopedAcpTokenEntry>();
+
+  constructor(
+    private readonly db: HostDatabase,
+    private readonly store: RokBotMcpServer['store'],
+    private readonly maxEntries = ACP_TOKEN_CACHE_MAX_ENTRIES,
+    private readonly refreshMarginMs = ACP_TOKEN_REFRESH_MARGIN_MS,
+  ) {}
+
+  get size(): number {
+    return this.cache.size;
+  }
+
+  private isTokenActive(tokenId: string, userId: string, now: number): boolean {
+    try {
+      const row = this.db.db
+        .prepare('SELECT revoked_at_ms, expires_at_ms FROM mcp_tokens WHERE id = ? AND user_id = ?')
+        .get(tokenId, userId) as { revoked_at_ms: number | null; expires_at_ms: number | null } | undefined;
+      if (!row || row.revoked_at_ms != null) return false;
+      if (row.expires_at_ms != null && Number(row.expires_at_ms) - now <= this.refreshMarginMs) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getOrCreate(userId: string, agentId: string): string {
+    const cacheKey = `${userId}\0${agentId}`;
+    const now = Date.now();
+    const cached = this.cache.get(cacheKey);
+    if (cached) {
+      const notExpiringSoon = cached.expiresAtMs - now > this.refreshMarginMs;
+      if (notExpiringSoon && this.isTokenActive(cached.tokenId, userId, now)) {
+        this.cache.delete(cacheKey);
+        this.cache.set(cacheKey, cached);
+        return cached.token;
+      }
+      this.cache.delete(cacheKey);
+    }
+
+    // Never mint or reuse an admin token for a member user's Bot.
+    const created = this.store.createToken(userId, {
+      name: `ACP Kernel (${agentId})`,
+      clientKind: 'acp',
+      allowedAgentIds: [agentId],
+      expiresInDays: 1,
+    });
+    const expiresAtMs =
+      typeof created.record.expiresAtMs === 'number' && Number.isFinite(created.record.expiresAtMs)
+        ? created.record.expiresAtMs
+        : now + 24 * 60 * 60 * 1000;
+
+    while (this.cache.size >= Math.max(1, this.maxEntries)) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.cache.delete(oldestKey);
+    }
+    this.cache.set(cacheKey, {
+      tokenId: created.record.id,
+      token: created.token,
+      expiresAtMs,
+    });
+    return created.token;
+  }
+}
+
 export class HostServer {
   readonly db: HostDatabase;
   readonly auth: AuthService;
@@ -429,7 +511,12 @@ export class HostServer {
       bus: this.bus,
       wakeBot: async (agentId, ownerUserId, prompt) => {
         try {
-          await this.kernel.runHiddenTurn(agentId, ownerUserId, prompt, { role: 'parent', proactiveTurn: true });
+          const cleanOwnerId = typeof ownerUserId === 'string' ? ownerUserId.trim() : '';
+          const user = cleanOwnerId ? this.db.getUserById(cleanOwnerId) : null;
+          if (!user || !this.db.canUserAccessAgent(user.id, user.role, agentId)) {
+            return { ok: false, reason: 'access_denied' };
+          }
+          await this.kernel.runHiddenTurn(agentId, user.id, prompt, { role: 'parent', proactiveTurn: true });
           return { ok: true };
         } catch (err) {
           return { ok: false, reason: err instanceof Error ? err.message : String(err) };
@@ -458,7 +545,8 @@ export class HostServer {
         conversationId: convId,
       };
     });
-    const pluginEngine = getPluginEngine(this.db, { bus: this.bus });
+    const pluginEngine = getPluginEngine(this.db, { bus: this.bus, fetchImpl: opts.fetchImpl });
+    pluginEngine.attachConnectorsManager(this.connectors);
     this.mcp = new RokBotMcpServer({
       db: this.db,
       bus: this.bus,
@@ -498,22 +586,10 @@ export class HostServer {
     this.kernel.setMcpQuestionResolutionHook((askId, resolution) => {
       this.mcp.store.resolveQuestion(askId, resolution);
     });
-    const scopedAcpTokens = new Map<string, string>();
+    const scopedAcpTokens = new ScopedAcpTokenCache(this.db, this.mcp.store);
     this.kernel.acpRunner.setMcpConfigProvider(async (userId, agentId) => {
       if (!this.port) return null;
-      const cacheKey = `${userId}\0${agentId}`;
-      let token = scopedAcpTokens.get(cacheKey);
-      if (!token) {
-        // Never mint or reuse an admin token for a member user's Bot.
-        const created = this.mcp.store.createToken(userId, {
-          name: `ACP Kernel (${agentId})`,
-          clientKind: 'acp',
-          allowedAgentIds: [agentId],
-          expiresInDays: 1,
-        });
-        token = created.token;
-        scopedAcpTokens.set(cacheKey, token);
-      }
+      const token = scopedAcpTokens.getOrCreate(userId, agentId);
       return {
         url: `http://127.0.0.1:${this.port}/mcp`,
         token,
@@ -521,10 +597,24 @@ export class HostServer {
       };
     });
     pluginEngine.attachMcpStore(this.mcp.store);
-    let cachedHostAcpToken: string | null = null;
+    let cachedHostAcpToken: { tokenId: string; token: string } | null = null;
     this.workbenchRuntime = createCodingWorkbenchRuntimeContext(opts.dataDir, {
       getMcpInjectionConfig: async () => {
         if (!this.port) return null;
+        if (cachedHostAcpToken) {
+          const row = this.db.db
+            .prepare('SELECT revoked_at_ms, expires_at_ms FROM mcp_tokens WHERE id = ?')
+            .get(cachedHostAcpToken.tokenId) as
+            | { revoked_at_ms: number | null; expires_at_ms: number | null }
+            | undefined;
+          if (
+            !row ||
+            row.revoked_at_ms != null ||
+            (row.expires_at_ms != null && Number(row.expires_at_ms) - Date.now() <= ACP_TOKEN_REFRESH_MARGIN_MS)
+          ) {
+            cachedHostAcpToken = null;
+          }
+        }
         if (!cachedHostAcpToken) {
           const admin = this.db.getFirstAdminUser();
           if (!admin) return null;
@@ -532,11 +622,11 @@ export class HostServer {
             name: 'Host Coding Workbench (ACP Auto-Inject)',
             clientKind: 'acp',
           });
-          cachedHostAcpToken = created.token;
+          cachedHostAcpToken = { tokenId: created.record.id, token: created.token };
         }
         return {
           url: `http://127.0.0.1:${this.port}/mcp`,
-          token: cachedHostAcpToken,
+          token: cachedHostAcpToken.token,
           name: 'rokbot',
         };
       },

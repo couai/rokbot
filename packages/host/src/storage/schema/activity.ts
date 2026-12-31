@@ -84,4 +84,6 @@ CREATE TABLE IF NOT EXISTS activity_inbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_activity_inbox_user ON activity_inbox(user_id, created_at_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_activity_inbox_agent ON activity_inbox(agent_id, created_at_ms DESC);`;
+CREATE INDEX IF NOT EXISTS idx_activity_inbox_agent ON activity_inbox(agent_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_inbox_unresolved_approvals ON activity_inbox(agent_id, created_at_ms)
+  WHERE kind = 'approval-needed' AND status != 'resolved';`;

@@ -433,7 +433,8 @@ export async function handlePluginRoutes(
         ? (body.config as Record<string, unknown>)
         : undefined;
     const enabled = body.enabled !== undefined ? Boolean(body.enabled) : true;
-    const plugin = engine.createCustomPlugin({ manifest: rawManifest, config, enabled });
+    const allowBuiltinOverride = body.allowBuiltinOverride === true;
+    const plugin = engine.createCustomPlugin({ manifest: rawManifest, config, enabled, allowBuiltinOverride });
     sendJson(res, 200, { ok: true, id: plugin.id, plugin });
     return true;
   }
@@ -654,22 +655,35 @@ export async function handlePluginRoutes(
     if (!declaredEvents.includes(eventName) && !declaredEvents.includes('*')) {
       throw forbidden(`event "${eventName}" is not declared in plugin "${pluginId}" manifest.events`);
     }
-    const reqAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
-    if (reqAgentId) {
-      if (!deps.auth) throw forbidden('authorization service unavailable');
-      deps.auth.assertAgentAccess(auth, reqAgentId);
-    }
-    const trig = engine.getTriggerEngine();
-    if (!trig) throw badRequest('plugin trigger engine unavailable');
     const data =
       body.data && typeof body.data === 'object' && !Array.isArray(body.data)
         ? (body.data as Record<string, unknown>)
         : {};
+    const topAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    const dataAgentId = typeof data.agentId === 'string' && data.agentId.trim() ? data.agentId.trim() : undefined;
+    const reqAgentId = topAgentId ?? dataAgentId;
+    if (reqAgentId) {
+      if (!deps.auth) throw forbidden('authorization service unavailable');
+      deps.auth.assertAgentAccess(auth, reqAgentId);
+    }
+    if (dataAgentId && dataAgentId !== reqAgentId) {
+      if (!deps.auth) throw forbidden('authorization service unavailable');
+      deps.auth.assertAgentAccess(auth, dataAgentId);
+    }
+    const trig = engine.getTriggerEngine();
+    if (!trig) throw badRequest('plugin trigger engine unavailable');
+    const sanitizedData = reqAgentId
+      ? { ...data, agentId: reqAgentId }
+      : (() => {
+          const copy = { ...data };
+          delete copy.agentId;
+          return copy;
+        })();
     const out = await trig.handleEvent({
       pluginId,
       event: eventName,
       ownerUserId: auth.user.id,
-      data: reqAgentId ? { ...data, agentId: reqAgentId } : data,
+      data: sanitizedData,
     });
     sendJson(res, 200, { ...out, pluginId, event: eventName });
     return true;

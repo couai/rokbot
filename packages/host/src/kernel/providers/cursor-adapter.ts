@@ -5,14 +5,18 @@
 
 import type { SyncedModelEntry } from '@rokbot/protocol';
 import { badRequest } from '../../util/http.js';
+import { readBoundedResponseText } from '../../util/ssrf.js';
 import { extractModelFamily, inferModelContextWindow, inferModelDisplayName } from '../model-catalog.js';
 import { CursorAuthPlugin, type CursorAuthPluginInstance } from './cursor-bridge/index.mjs';
+import { redactApiKey } from './model-errors.js';
 import { EFFORTS, resolveModelCapabilities } from './model-policy.js';
 import type { FetchLike } from './types.js';
 
 export const CURSOR_API_BASE = 'https://api2.cursor.sh';
 export const CURSOR_WEBSITE = 'https://cursor.com';
 const CONNECT_UA = 'connect-es/1.6.1';
+const MAX_CURSOR_ERROR_BYTES = 64 * 1024;
+const MAX_CURSOR_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 let pluginSingletonPromise: Promise<CursorAuthPluginInstance> | null = null;
 
@@ -84,12 +88,30 @@ async function cursorUnaryPost(
       headers: cursorConnectHeaders(accessToken),
       body: JSON.stringify(body),
       signal: ctrl.signal,
+      redirect: 'error',
     });
-    const text = await res.text();
-    if (!res.ok) {
-      throw new Error(`Cursor ${path} HTTP ${res.status}: ${text.slice(0, 180)}`);
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`Cursor ${path} unexpected redirect (HTTP ${res.status})`);
     }
+    if (!res.ok) {
+      const { text: errText } = await readBoundedResponseText(res, MAX_CURSOR_ERROR_BYTES).catch(() => ({
+        text: '',
+        truncated: false,
+      }));
+      const safeErr = redactApiKey(errText, accessToken).slice(0, 180);
+      throw new Error(redactApiKey(`Cursor ${path} HTTP ${res.status}: ${safeErr}`, accessToken));
+    }
+    const { text } = await readBoundedResponseText(res, MAX_CURSOR_RESPONSE_BYTES, {
+      throwOnExceed: true,
+      label: `Cursor ${path} response`,
+    });
     return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch (err) {
+    if (err instanceof Error && accessToken.length >= 8 && err.message.includes(accessToken)) {
+      throw new Error(redactApiKey(err.message, accessToken), { cause: err });
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -149,8 +171,26 @@ export async function exchangeCursorApiKey(
       },
       body: '{}',
       signal: ctrl.signal,
+      redirect: 'error',
     });
-    const text = await res.text();
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw badRequest(`Cursor API key exchange unexpected redirect (${res.status})`);
+    }
+    if (!res.ok) {
+      const { text: errText } = await readBoundedResponseText(res, MAX_CURSOR_ERROR_BYTES).catch(() => ({
+        text: '',
+        truncated: false,
+      }));
+      const safeErr = redactApiKey(errText, key);
+      throw badRequest(
+        redactApiKey(`Cursor API key exchange failed (${res.status}): ${(safeErr || 'missing accessToken').slice(0, 180)}`, key),
+      );
+    }
+    const { text } = await readBoundedResponseText(res, MAX_CURSOR_RESPONSE_BYTES, {
+      throwOnExceed: true,
+      label: 'Cursor API key exchange response',
+    });
     let json: Record<string, unknown> = {};
     try {
       json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
@@ -158,12 +198,18 @@ export async function exchangeCursorApiKey(
       json = {};
     }
     const accessToken = typeof json.accessToken === 'string' ? json.accessToken.trim() : '';
-    if (!res.ok || !accessToken) {
+    if (!accessToken) {
+      const safeText = redactApiKey(text, key);
       throw badRequest(
-        `Cursor API key exchange failed (${res.status}): ${(text || 'missing accessToken').slice(0, 180)}`,
+        redactApiKey(`Cursor API key exchange failed (${res.status}): ${(safeText || 'missing accessToken').slice(0, 180)}`, key),
       );
     }
     return { accessToken, expiresAtMs: decodeJwtExpiryMs(accessToken) };
+  } catch (err) {
+    if (err instanceof Error && key.length >= 8 && err.message.includes(key)) {
+      throw badRequest(redactApiKey(err.message, key));
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }

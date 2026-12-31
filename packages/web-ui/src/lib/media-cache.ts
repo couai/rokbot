@@ -29,9 +29,25 @@ function safeCacheUrl(key: string, scope = activeMediaScope): string {
   return `https://rokbot-media-cache.local/${encodeURIComponent(scope)}/${encodeURIComponent(key)}`;
 }
 
+function revokeBlobUrlIfUnused(url: string | undefined): void {
+  if (!url || !url.startsWith('blob:')) return;
+  if (typeof URL.revokeObjectURL !== 'function') return;
+  for (const activeUrl of memUrlCache.values()) {
+    if (activeUrl === url) return;
+  }
+  URL.revokeObjectURL(url);
+}
+
+function revokeUnusedBlobUrls(urls: Iterable<string>): void {
+  for (const url of new Set(urls)) {
+    revokeBlobUrlIfUnused(url);
+  }
+}
+
 export function setActiveMediaCacheScope(scope: string | null | undefined): void {
   const next = scope && scope.trim() ? scope.trim() : 'default';
   if (next === activeMediaScope) return;
+  const oldUrls = Array.from(memUrlCache.values());
   activeMediaScope = next;
   memUrlCache.clear();
   loadedSrcCache.clear();
@@ -41,6 +57,7 @@ export function setActiveMediaCacheScope(scope: string | null | undefined): void
     clearTimeout(persistDimsTimer);
     persistDimsTimer = null;
   }
+  revokeUnusedBlobUrls(oldUrls);
 }
 
 export function getActiveMediaCacheScope(): string {
@@ -150,19 +167,35 @@ export function appendThumbnailWidthParam(url: string, maxWidth = 720): string {
 
 export function getMemoryMediaUrl(key: string): string | null {
   if (!key) return null;
-  return memUrlCache.get(scopedMediaKey(key)) ?? null;
+  const sk = scopedMediaKey(key);
+  const hit = memUrlCache.get(sk) ?? null;
+  if (hit !== null) {
+    memUrlCache.delete(sk);
+    memUrlCache.set(sk, hit);
+  }
+  return hit;
 }
 
 export function setMemoryMediaUrl(key: string, url: string): void {
   if (!key || !url) return;
   const sk = scopedMediaKey(key);
-  if (memUrlCache.has(sk)) memUrlCache.delete(sk);
+  const prevUrl = memUrlCache.get(sk);
+  if (prevUrl !== undefined) memUrlCache.delete(sk);
+  const evictedUrls: string[] = [];
   while (memUrlCache.size >= MAX_MEMORY_ENTRIES) {
     const oldest = memUrlCache.keys().next().value;
     if (oldest === undefined) break;
+    const oldestUrl = memUrlCache.get(oldest);
     memUrlCache.delete(oldest);
+    if (oldestUrl) evictedUrls.push(oldestUrl);
   }
   memUrlCache.set(sk, url);
+  if (prevUrl && prevUrl !== url) {
+    revokeBlobUrlIfUnused(prevUrl);
+  }
+  if (evictedUrls.length > 0) {
+    revokeUnusedBlobUrls(evictedUrls);
+  }
 }
 
 function hasCacheApi(): boolean {
@@ -180,6 +213,8 @@ export async function readCachedMediaBlobUrl(key: string): Promise<string | null
     if (!resp) return null;
     const blob = await resp.blob();
     if (!blob || blob.size === 0) return null;
+    const raceHit = getMemoryMediaUrl(key);
+    if (raceHit) return raceHit;
     const objectUrl = URL.createObjectURL(blob);
     setMemoryMediaUrl(key, objectUrl);
     return objectUrl;
@@ -216,11 +251,24 @@ export async function writeCachedMediaDataUrl(key: string, dataUrl: string): Pro
 
 export async function clearMediaCacheForScope(scope = activeMediaScope): Promise<void> {
   const target = scope && scope.trim() ? scope.trim() : 'default';
+  const removedUrls: string[] = [];
   if (target === activeMediaScope) {
+    removedUrls.push(...memUrlCache.values());
     memUrlCache.clear();
     loadedSrcCache.clear();
     dimsCache.clear();
     dimsCacheLoaded = false;
+  } else {
+    const keyPrefix = `${target}::`;
+    for (const [k, v] of memUrlCache.entries()) {
+      if (k.startsWith(keyPrefix)) {
+        memUrlCache.delete(k);
+        removedUrls.push(v);
+      }
+    }
+  }
+  if (removedUrls.length > 0) {
+    revokeUnusedBlobUrls(removedUrls);
   }
   if (typeof localStorage !== 'undefined') {
     try {
@@ -243,9 +291,11 @@ export async function clearMediaCacheForScope(scope = activeMediaScope): Promise
 }
 
 export function clearMemoryMediaCacheForTest(): void {
+  const oldUrls = Array.from(memUrlCache.values());
   memUrlCache.clear();
   loadedSrcCache.clear();
   dimsCache.clear();
   dimsCacheLoaded = false;
   activeMediaScope = 'default';
+  revokeUnusedBlobUrls(oldUrls);
 }

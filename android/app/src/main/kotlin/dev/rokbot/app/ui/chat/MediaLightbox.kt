@@ -393,6 +393,10 @@ private suspend fun resolveHttpImageToCache(
         val outFile = File(context.cacheDir, "viewer_http_$key.img")
         if (outFile.exists() && outFile.length() > 0L) {
             if (isVideo || isValidImageFile(outFile)) {
+                val now = System.currentTimeMillis()
+                if (now - outFile.lastModified() > 60_000L) {
+                    runCatching { outFile.setLastModified(now) }
+                }
                 return@runCatching outFile
             }
             outFile.delete()
@@ -435,6 +439,8 @@ private suspend fun resolveHttpImageToCache(
                 tmp.copyTo(outFile, overwrite = true)
                 tmp.delete()
             }
+            runCatching { outFile.setLastModified(System.currentTimeMillis()) }
+            prunePreviewAndViewerCache(context.cacheDir)
             outFile
         }
     }.getOrNull()
@@ -455,9 +461,13 @@ private suspend fun readMediaBytesFromLoadableSource(
             if (agentId.isNotBlank() && path.isNotBlank()) {
                 val safeKey = ImageViewerMath.sourceKey(src)
                 val tmp = File(context.cacheDir, "viewer_chunk_$safeKey.bin")
-                val mime = RokBotApp.instance.apiService.downloadAttachmentChunksToFile(agentId, path, tmp)
-                if (mime != null && tmp.exists() && tmp.length() > 0L) {
-                    return@runCatching tmp.readBytes().takeIf { it.isNotEmpty() }
+                try {
+                    val mime = RokBotApp.instance.apiService.downloadAttachmentChunksToFile(agentId, path, tmp)
+                    if (mime != null && tmp.exists() && tmp.length() > 0L) {
+                        return@runCatching tmp.readBytes().takeIf { it.isNotEmpty() }
+                    }
+                } finally {
+                    runCatching { tmp.delete() }
                 }
             }
             return@runCatching null

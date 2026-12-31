@@ -2,6 +2,7 @@ import {
   cancelPluginSchedule,
   insertPluginSchedule,
   listPluginSchedules,
+  updatePluginSchedule,
 } from '../kernel/scheduler/automations.js';
 import type { HostDatabase } from '../storage/db.js';
 import type { PluginTriggerEngine } from './triggers.js';
@@ -14,7 +15,7 @@ import {
 } from './types.js';
 
 export const SCHEDULE_READ_OPS = new Set<string>(['schedule.list']);
-export const SCHEDULE_WRITE_OPS = new Set<string>(['schedule.create', 'schedule.cancel']);
+export const SCHEDULE_WRITE_OPS = new Set<string>(['schedule.create', 'schedule.update', 'schedule.cancel']);
 
 export function parseScheduleRunAtMs(args: Record<string, unknown>, handler: PluginDeclarativeScheduleHandler): number | undefined {
   const runAtKey = handler.runAtField ?? 'runAtMs';
@@ -194,6 +195,82 @@ export function executeDeclarativeScheduleHandler(params: {
           cron: created.cron || null,
           nextRunAtMs: created.nextRunAtMs,
           isOneShot: created.isOneShot,
+        },
+      };
+    }
+
+    if (op === 'schedule.update') {
+      const idKey = handler.idField ?? 'id';
+      const scheduleId = String(args[idKey] ?? args.scheduleId ?? args.id ?? '').trim();
+      if (!scheduleId) {
+        return {
+          output: { ok: false, code: 'INVALID_ID', error: 'schedule id is required' },
+          isError: true,
+          code: 'INVALID_ID',
+        };
+      }
+      const nameKey = handler.nameField ?? 'title';
+      const rawName = args[nameKey] ?? args.name ?? args.title;
+      const nextName = rawName !== undefined ? String(rawName).trim() : undefined;
+      if (rawName !== undefined && !nextName) {
+        return {
+          output: { ok: false, code: 'INVALID_NAME', error: 'schedule name/title cannot be empty' },
+          isError: true,
+          code: 'INVALID_NAME',
+        };
+      }
+      const cronKey = handler.cronField ?? 'cron';
+      const cron = args[cronKey] !== undefined ? String(args[cronKey]).trim() : undefined;
+      const runAtMs = parseScheduleRunAtMs(args, handler);
+      const tzKey = handler.timeZoneField ?? 'timeZone';
+      const timeZone = args[tzKey] !== undefined ? String(args[tzKey]).trim() || null : undefined;
+      const enabled = typeof args.enabled === 'boolean' ? args.enabled : undefined;
+
+      const payloadPatch: Record<string, unknown> = {};
+      if (handler.payloadFields && handler.payloadFields.length > 0) {
+        for (const f of handler.payloadFields) {
+          if (args[f] !== undefined) payloadPatch[f] = args[f];
+        }
+      } else {
+        for (const [k, v] of Object.entries(args)) {
+          if (v !== undefined && k !== idKey && k !== 'id' && k !== 'scheduleId') {
+            payloadPatch[k] = v;
+          }
+        }
+      }
+      if (typeof args.message === 'string') {
+        payloadPatch.message = args.message;
+      }
+
+      const updated = updatePluginSchedule(db, {
+        pluginId: plugin.id,
+        ownerUserId: userId,
+        scheduleId,
+        ...(nextName !== undefined ? { name: nextName } : {}),
+        ...(cron !== undefined ? { cron } : {}),
+        ...(runAtMs !== undefined ? { runAtMs } : {}),
+        ...(timeZone !== undefined ? { timeZone } : {}),
+        ...(enabled !== undefined ? { enabled } : {}),
+        payload: payloadPatch,
+      });
+      if (!updated) {
+        return {
+          output: { ok: false, code: 'NOT_FOUND', error: `schedule not found: ${scheduleId}` },
+          isError: true,
+          code: 'NOT_FOUND',
+        };
+      }
+      return {
+        output: {
+          ok: true,
+          id: updated.id,
+          scheduleId: updated.id,
+          name: updated.name,
+          agentId: updated.agentId,
+          cron: updated.cron || null,
+          nextRunAtMs: updated.nextRunAtMs,
+          isOneShot: updated.isOneShot,
+          enabled: updated.enabled,
         },
       };
     }

@@ -235,7 +235,9 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
       expect(closure.role).toBe('tool');
       expect(closure.toolCallId).toBe('tc_2');
       expect(closure.content).toBe(FORK_PLACEHOLDER_RESULT);
-      expect(forkMessages[forkMessages.length - 1]!.role).toBe('user');
+      const forkTail = forkMessages[forkMessages.length - 1]!;
+      expect(forkTail.role).toBe('user');
+      expect(forkTail.role === 'user' ? forkTail.turnContinuation : false).toBe(true);
 
       const parity = verifyForkPrefixParity({
         parentMessages,

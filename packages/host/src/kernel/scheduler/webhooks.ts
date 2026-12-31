@@ -1,7 +1,16 @@
 import { randomBytes } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
+import dns from 'node:dns/promises';
 import type { HostDatabase } from '../../storage/db.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
 import { uuid } from '../../util/ids.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  type DnsLookupFn,
+} from '../../util/ssrf.js';
+import type { FetchLike } from '../providers/types.js';
 import type { AutomationTriggerPayloadContext, AutomationWebhookCredentialResult } from './types.js';
 import {
   readInboundWebhookHeaders,
@@ -12,7 +21,23 @@ import {
   type InboundWebhookHeaders,
 } from './webhook-headers.js';
 
+const NATIVE_FETCH = globalThis.fetch as unknown as FetchLike;
+const NATIVE_DNS_LOOKUP = dns.lookup;
+
 const MAX_WEBHOOK_PAYLOAD_BYTES = 16 * 1024;
+
+function wrapNoRedirectFetch(fetchFn: FetchLike): FetchLike {
+  return async (target, init = {}) => {
+    const res = await fetchFn(target, { ...init, redirect: 'error' });
+    if ((res.status >= 300 && res.status < 400) || res.type === 'opaqueredirect') {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
+}
 
 interface WebhookMetadata extends InboundWebhookHeaders {
   targetUrl: string;
@@ -65,16 +90,24 @@ export function ensureInboundWebhookRow(
     .get(automationId, agentId) as { webhook_id?: string | null } | undefined;
   if (auto?.webhook_id) {
     const byId = db.db
-      .prepare('SELECT id, secret FROM webhooks WHERE id = ?')
-      .get(auto.webhook_id) as { id: string; secret: string } | undefined;
-    if (byId) return byId;
+      .prepare('SELECT id, secret, enabled FROM webhooks WHERE id = ?')
+      .get(auto.webhook_id) as { id: string; secret: string; enabled: number } | undefined;
+    if (byId) {
+      if (!byId.enabled) {
+        db.db.prepare('UPDATE webhooks SET enabled = 1 WHERE id = ?').run(byId.id);
+      }
+      return { id: byId.id, secret: byId.secret };
+    }
   }
   const byAuto = db.db
-    .prepare('SELECT id, secret FROM webhooks WHERE automation_id = ?')
-    .get(automationId) as { id: string; secret: string } | undefined;
+    .prepare('SELECT id, secret, enabled FROM webhooks WHERE automation_id = ?')
+    .get(automationId) as { id: string; secret: string; enabled: number } | undefined;
   if (byAuto) {
+    if (!byAuto.enabled) {
+      db.db.prepare('UPDATE webhooks SET enabled = 1 WHERE id = ?').run(byAuto.id);
+    }
     db.db.prepare('UPDATE automations SET webhook_id = ? WHERE id = ?').run(byAuto.id, automationId);
-    return byAuto;
+    return { id: byAuto.id, secret: byAuto.secret };
   }
 
   const now = Date.now();
@@ -144,20 +177,13 @@ export function updateWebhookConfig(
   hook: { id: string; secret: string },
   current: WebhookMetadata,
   patch: WebhookConfigPatch,
+  opts?: { allowLocalhost?: boolean },
 ): AutomationWebhookCredentialResult {
   let nextTargetUrl = current.targetUrl;
   if (patch.targetUrl !== undefined) {
     const trimmed = patch.targetUrl.trim();
     if (trimmed) {
-      let parsed: URL;
-      try {
-        parsed = new URL(trimmed);
-      } catch {
-        throw new Error('targetUrl must be a valid http(s) URL');
-      }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        throw new Error('targetUrl must use http:// or https://');
-      }
+      assertSafeEndpointUrlSync(trimmed, Boolean(opts?.allowLocalhost));
     }
     nextTargetUrl = trimmed;
   }
@@ -180,11 +206,24 @@ export function updateWebhookConfig(
   });
 }
 
-export function prepareOutboundWebhook(db: HostDatabase, webhookId: string, eventName: string, payload: unknown) {
+export function prepareOutboundWebhook(
+  db: HostDatabase,
+  webhookId: string,
+  eventName: string,
+  payload: unknown,
+  opts?: { allowLocalhost?: boolean; lookupFn?: DnsLookupFn; fetchImpl?: FetchLike },
+) {
   const row = db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(webhookId) as
     | Record<string, unknown>
     | undefined;
   if (!row || !row.enabled || !row.target_url) return null;
+  const targetUrl = String(row.target_url);
+  const hookOwnerId = row.owner_user_id
+    ? String(row.owner_user_id)
+    : row.agent_id
+      ? db.getAgentRecord(String(row.agent_id))?.ownerUserId
+      : undefined;
+  const allowLocalhost = opts?.allowLocalhost ?? (hookOwnerId ? db.getUserById(hookOwnerId)?.role === 'admin' : false);
   const body = JSON.stringify({ event: eventName, payload, timestampMs: Date.now() });
   const sig = signWebhookHmac(String(row.secret), body);
   let customHeaders: Record<string, string> = {};
@@ -196,22 +235,48 @@ export function prepareOutboundWebhook(db: HostDatabase, webhookId: string, even
     }
   }
   // Keep request preparation outside the delivery error handler.
-  return () => fetchWithTransientRetry(
-    globalThis.fetch,
-    String(row.target_url),
-    {
-      method: 'POST',
-      headers: {
-        ...customHeaders,
-        'Content-Type': 'application/json',
-        'x-rokbot-signature-256': `sha256=${sig}`,
+  return async () => {
+    const activeFetch = opts?.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    const isCustomOrMockedFetch = activeFetch !== NATIVE_FETCH;
+    const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+    let safeUrl: URL;
+    let resolvedAddresses: LookupAddress[] = [];
+    if (!isCustomOrMockedFetch || opts?.lookupFn || isMockedDns) {
+      const checked = await assertSafeFetchAddresses(targetUrl, allowLocalhost, opts?.lookupFn);
+      safeUrl = checked.url;
+      resolvedAddresses = checked.addresses;
+    } else {
+      safeUrl = assertSafeEndpointUrlSync(targetUrl, allowLocalhost);
+    }
+
+    const transportFetch: FetchLike = isCustomOrMockedFetch
+      ? wrapNoRedirectFetch(activeFetch)
+      : (createPinnedFetch(resolvedAddresses, { defaultMethod: 'POST' }) as FetchLike);
+
+    const res = await fetchWithTransientRetry(
+      transportFetch,
+      safeUrl.toString(),
+      {
+        method: 'POST',
+        headers: {
+          ...customHeaders,
+          'Content-Type': 'application/json',
+          'x-rokbot-signature-256': `sha256=${sig}`,
+        },
+        body,
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
       },
-      body,
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-    },
-    { delaysMs: [350] },
-  );
+      { delaysMs: [350] },
+    );
+    if ((res.status >= 300 && res.status < 400) || res.type === 'opaqueredirect') {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
 }
 
 export function recordWebhookDelivery(db: HostDatabase, webhookId: string, status: number): void {

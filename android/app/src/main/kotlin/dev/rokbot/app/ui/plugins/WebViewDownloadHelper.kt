@@ -32,7 +32,7 @@ import java.util.concurrent.Executors
  */
 object WebViewDownloadHelper {
     private const val JS_BRIDGE_NAME = "RokBotWebDownload"
-    private const val MAX_DOWNLOAD_BYTES = 512L * 1024L * 1024L
+    internal const val MAX_DOWNLOAD_BYTES = 512L * 1024L * 1024L
     private const val MAX_REDIRECTS = 5
     private val ioExecutor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -76,6 +76,7 @@ object WebViewDownloadHelper {
         if (gatewayOriginUrl.isNullOrBlank()) return false
         val target = runCatching { URI(downloadUrl) }.getOrNull() ?: return false
         val origin = runCatching { URI(gatewayOriginUrl) }.getOrNull() ?: return false
+        if (target.rawUserInfo != null || origin.rawUserInfo != null) return false
         val tScheme = target.scheme?.lowercase(Locale.US) ?: return false
         val oScheme = origin.scheme?.lowercase(Locale.US) ?: return false
         if (tScheme != oScheme || (tScheme != "http" && tScheme != "https")) return false
@@ -93,21 +94,34 @@ object WebViewDownloadHelper {
         return stripped.ifBlank { "download-${System.currentTimeMillis()}" }.take(140)
     }
 
+    fun syncJsBridge(
+        context: Context,
+        webView: WebView,
+        isZh: Boolean,
+        enabled: Boolean
+    ) {
+        val appCtx = context.applicationContext
+        runCatching {
+            webView.removeJavascriptInterface(JS_BRIDGE_NAME)
+            if (enabled) {
+                webView.addJavascriptInterface(
+                    BlobDownloadBridge(appCtx, isZh),
+                    JS_BRIDGE_NAME
+                )
+            }
+        }
+    }
+
     fun attach(
         context: Context,
         webView: WebView,
         gatewayUrlProvider: () -> String?,
         authTokenProvider: () -> String?,
-        isZh: Boolean
+        isZh: Boolean,
+        enableJsBridge: Boolean = true
     ) {
         val appCtx = context.applicationContext
-        runCatching {
-            webView.removeJavascriptInterface(JS_BRIDGE_NAME)
-            webView.addJavascriptInterface(
-                BlobDownloadBridge(appCtx, isZh),
-                JS_BRIDGE_NAME
-            )
-        }
+        syncJsBridge(appCtx, webView, isZh, enableJsBridge)
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             if (url.isNullOrBlank()) return@setDownloadListener
             val safeMime = mimeType?.trim()?.takeIf { it.isNotEmpty() } ?: "application/octet-stream"
@@ -194,6 +208,53 @@ object WebViewDownloadHelper {
         runCatching { webView.evaluateJavascript(js, null) }
     }
 
+    internal fun estimateBase64DecodedBytes(payload: String, maxBytes: Long = MAX_DOWNLOAD_BYTES): Long {
+        val len = payload.length
+        // Reject grossly oversized encoded strings (even with whitespace) before scanning.
+        if (len.toLong() > maxBytes.saturatingMultiply(2L) + 16L) {
+            return maxBytes + 1L
+        }
+        var nonWs = 0L
+        var trailingPadding = 0
+        for (i in 0 until len) {
+            val c = payload[i]
+            if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue
+            nonWs += 1L
+        }
+        if (nonWs == 0L) return 0L
+        var idx = len - 1
+        while (idx >= 0 && trailingPadding < 2) {
+            val c = payload[idx]
+            idx -= 1
+            if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue
+            if (c == '=') {
+                trailingPadding += 1
+            } else {
+                break
+            }
+        }
+        val decoded = (nonWs * 3L) / 4L - trailingPadding
+        return decoded.coerceAtLeast(0L)
+    }
+
+    private fun Long.saturatingMultiply(factor: Long): Long {
+        if (this <= 0L || factor <= 0L) return 0L
+        return if (this > Long.MAX_VALUE / factor) Long.MAX_VALUE else this * factor
+    }
+
+    internal fun isDataUrlWithinLimit(dataUrl: String, maxBytes: Long = MAX_DOWNLOAD_BYTES): Boolean {
+        val comma = dataUrl.indexOf(',')
+        if (comma <= 5) return false
+        val header = dataUrl.substring(5, comma)
+        val payload = dataUrl.substring(comma + 1)
+        val isBase64 = header.contains(";base64", ignoreCase = true)
+        return if (isBase64) {
+            estimateBase64DecodedBytes(payload, maxBytes) <= maxBytes
+        } else {
+            payload.length.toLong() <= maxBytes.saturatingMultiply(3L)
+        }
+    }
+
     private fun saveDataUrl(
         context: Context,
         dataUrl: String,
@@ -204,6 +265,9 @@ object WebViewDownloadHelper {
         try {
             val comma = dataUrl.indexOf(',')
             if (comma <= 5) throw IllegalArgumentException("Invalid data URL")
+            if (!isDataUrlWithinLimit(dataUrl, MAX_DOWNLOAD_BYTES)) {
+                throw IllegalArgumentException("Data URL exceeds size limit")
+            }
             val header = dataUrl.substring(5, comma)
             val payload = dataUrl.substring(comma + 1)
             val mime = header.substringBefore(';').takeIf { it.contains('/') } ?: fallbackMime
@@ -212,6 +276,9 @@ object WebViewDownloadHelper {
                 Base64.decode(payload, Base64.DEFAULT)
             } else {
                 URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
+            }
+            if (bytes.size.toLong() > MAX_DOWNLOAD_BYTES) {
+                throw IllegalArgumentException("Data URL exceeds size limit")
             }
             val finalName = if (fallbackName.startsWith("download-") && mime != fallbackMime) {
                 val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime.lowercase(Locale.US))
@@ -417,6 +484,10 @@ object WebViewDownloadHelper {
         @JavascriptInterface
         fun saveBase64(dataUrl: String?, fileName: String?, mimeType: String?) {
             if (dataUrl.isNullOrBlank()) return
+            if (!isDataUrlWithinLimit(dataUrl, MAX_DOWNLOAD_BYTES)) {
+                toast(context, if (isZh) "下载失败" else "Download failed")
+                return
+            }
             val name = fileName?.takeIf { it.isNotBlank() } ?: "download-${System.currentTimeMillis()}"
             val mime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
             ioExecutor.execute { saveDataUrl(context, dataUrl, name, mime, isZh) }

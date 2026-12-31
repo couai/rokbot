@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { EventBus } from '../events/bus.js';
 import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
@@ -21,6 +22,8 @@ import {
 
 const HANDOFF_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MCP_TOKEN_PREFIX = 'rbk_mcp_';
+const MCP_TOKEN_TOUCH_THROTTLE_MS = 60_000;
+const MAX_TOKEN_TOUCH_CACHE = 1024;
 const OFF_CHAT_PREFIXES = ['voice:', 'meeting:', 'meeting-request:'];
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
@@ -82,8 +85,11 @@ function extractEntryText(entry: TolerantTranscriptEntry): { role: 'user' | 'ass
 
 export class McpStore {
   private readonly questionWaiters = new Map<string, Set<(rec: McpUserQuestionRecord) => void>>();
+  private readonly lastTokenTouchAtMs = new Map<string, number>();
 
-  constructor(private readonly db: HostDatabase) {}
+  constructor(private readonly db: HostDatabase, private readonly bus?: EventBus) {
+    this.expireOrphanedQuestions();
+  }
 
   /* -------------------------------- Tokens -------------------------------- */
 
@@ -165,10 +171,24 @@ export class McpStore {
   }
 
   revokeToken(userId: string, tokenId: string): boolean {
+    this.lastTokenTouchAtMs.delete(tokenId);
     const res = this.db.db
       .prepare('UPDATE mcp_tokens SET revoked_at_ms = ? WHERE id = ? AND user_id = ? AND revoked_at_ms IS NULL')
       .run(Date.now(), tokenId, userId);
     return res.changes > 0;
+  }
+
+  revokeAllTokensForUser(userId: string): string[] {
+    const rows = this.db.db
+      .prepare('SELECT id FROM mcp_tokens WHERE user_id = ? AND revoked_at_ms IS NULL')
+      .all(userId) as Array<{ id: string }>;
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => String(r.id));
+    for (const id of ids) this.lastTokenTouchAtMs.delete(id);
+    this.db.db
+      .prepare('UPDATE mcp_tokens SET revoked_at_ms = ? WHERE user_id = ? AND revoked_at_ms IS NULL')
+      .run(Date.now(), userId);
+    return ids;
   }
 
   authenticateBearer(rawToken: string): McpAuthContext | null {
@@ -185,10 +205,22 @@ export class McpStore {
       if (row.expires_at_ms != null && Number(row.expires_at_ms) <= now) return null;
       const user = this.db.getUserById(String(row.user_id));
       if (!user) return null;
-      try {
-        this.db.db.prepare('UPDATE mcp_tokens SET last_used_at_ms = ? WHERE id = ?').run(now, String(row.id));
-      } catch {
-        // non-fatal
+      const tokenId = String(row.id);
+      const prevTouch =
+        this.lastTokenTouchAtMs.get(tokenId) ??
+        (row.last_used_at_ms == null ? 0 : Number(row.last_used_at_ms));
+      if (!Number.isFinite(prevTouch) || now - prevTouch >= MCP_TOKEN_TOUCH_THROTTLE_MS) {
+        try {
+          this.db.db.prepare('UPDATE mcp_tokens SET last_used_at_ms = ? WHERE id = ?').run(now, tokenId);
+          if (this.lastTokenTouchAtMs.size >= MAX_TOKEN_TOUCH_CACHE && !this.lastTokenTouchAtMs.has(tokenId)) {
+            const oldest = this.lastTokenTouchAtMs.keys().next().value;
+            if (oldest !== undefined) this.lastTokenTouchAtMs.delete(oldest);
+          }
+          this.lastTokenTouchAtMs.delete(tokenId);
+          this.lastTokenTouchAtMs.set(tokenId, now);
+        } catch {
+          // non-fatal
+        }
       }
       const tokenRec = this.mapTokenRow(row);
       return {
@@ -207,6 +239,13 @@ export class McpStore {
     if (!device) return null;
     const user = this.db.getUserById(device.userId);
     if (!user) return null;
+    if (
+      user.role === 'admin' &&
+      !device.adminTrusted &&
+      (device.platform === 'harmonyos' || device.clientKind === 'harmonyos')
+    ) {
+      return null;
+    }
     this.db.touchDevice(device.id);
     const scopes = new Set<McpScope>(
       user.role === 'admin'
@@ -486,18 +525,20 @@ export class McpStore {
     claimedBy: string,
     externalSessionId?: string | null,
   ): McpHandoffRecord | null {
-    const existing = this.getHandoff(userId, handoffId);
-    if (!existing) return null;
-    if (existing.status === 'completed' || existing.status === 'cancelled') return existing;
-    const now = Date.now();
-    this.db.db
-      .prepare(
-        `UPDATE mcp_handoffs
-         SET status = 'claimed', claimed_by = ?, external_session_id = COALESCE(?, external_session_id), updated_at_ms = ?
-         WHERE id = ? AND user_id = ?`,
-      )
-      .run(claimedBy.slice(0, 120), externalSessionId ?? null, now, existing.id, userId);
-    return this.getHandoff(userId, existing.id);
+    return this.db.db.transaction(() => {
+      const existing = this.getHandoff(userId, handoffId);
+      if (!existing) return null;
+      const now = Date.now();
+      const res = this.db.db
+        .prepare(
+          `UPDATE mcp_handoffs
+           SET status = 'claimed', claimed_by = ?, external_session_id = COALESCE(?, external_session_id), updated_at_ms = ?
+           WHERE id = ? AND user_id = ? AND status IN ('pending')`,
+        )
+        .run(claimedBy.slice(0, 120), externalSessionId ?? null, now, existing.id, userId);
+      if (res.changes <= 0) return null;
+      return this.getHandoff(userId, existing.id);
+    })();
   }
 
   completeHandoff(
@@ -505,23 +546,26 @@ export class McpStore {
     handoffId: string,
     params: { summary: string; result?: Record<string, unknown> },
   ): McpHandoffRecord | null {
-    const existing = this.getHandoff(userId, handoffId);
-    if (!existing) return null;
-    const now = Date.now();
-    this.db.db
-      .prepare(
-        `UPDATE mcp_handoffs
-         SET status = 'completed', result_summary = ?, result_json = ?, updated_at_ms = ?
-         WHERE id = ? AND user_id = ?`,
-      )
-      .run(
-        params.summary.slice(0, 4000),
-        params.result ? JSON.stringify(params.result) : null,
-        now,
-        existing.id,
-        userId,
-      );
-    return this.getHandoff(userId, existing.id);
+    return this.db.db.transaction(() => {
+      const existing = this.getHandoff(userId, handoffId);
+      if (!existing) return null;
+      const now = Date.now();
+      const res = this.db.db
+        .prepare(
+          `UPDATE mcp_handoffs
+           SET status = 'completed', result_summary = ?, result_json = ?, updated_at_ms = ?
+           WHERE id = ? AND user_id = ? AND status IN ('pending', 'claimed')`,
+        )
+        .run(
+          params.summary.slice(0, 4000),
+          params.result ? JSON.stringify(params.result) : null,
+          now,
+          existing.id,
+          userId,
+        );
+      if (res.changes <= 0) return null;
+      return this.getHandoff(userId, existing.id);
+    })();
   }
 
   deleteHandoff(userId: string, handoffId: string): boolean {
@@ -591,6 +635,65 @@ export class McpStore {
     return row ? this.mapQuestionRow(row) : null;
   }
 
+  private clearAwaitingForQuestion(agentId: string, entryId: string, now = Date.now()): void {
+    try {
+      const entry = this.db.getTranscriptEntry(agentId, entryId);
+      if (entry && entry.kind === 'send-message') {
+        const prevRes = (entry as { formResolution?: { status?: string } | null }).formResolution;
+        if (!prevRes) {
+          const updatedEntry = this.db.updateTranscriptEntry(agentId, {
+            ...entry,
+            formResolution: { status: 'expired', expiredAtMs: now },
+          });
+          const agForEvt = this.db.getAgentRecord(agentId);
+          this.bus?.publish(
+            'transcript',
+            { type: 'updated', agentId, entry: updatedEntry },
+            { ownerUserId: agForEvt?.ownerUserId, agentId },
+          );
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+    try {
+      const agent = this.db.getAgentRecord(agentId);
+      const awaiting = (agent?.awaitingUserResponse ?? null) as { entryId?: unknown } | null;
+      if (agent && awaiting && awaiting.entryId === entryId) {
+        const updatedAgent = this.db.updateAgentFields(agentId, { awaitingUserResponse: null });
+        if (updatedAgent) {
+          this.bus?.publish(
+            'agent-upserted',
+            { activeAgentId: agentId, agent: this.db.toAgentSummary(updatedAgent, false) },
+            { ownerUserId: updatedAgent.ownerUserId, agentId },
+          );
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  expireOrphanedQuestions(): number {
+    let rows: Array<{ id: string; agent_id: string; entry_id: string }> = [];
+    try {
+      rows = this.db.db
+        .prepare("SELECT id, agent_id, entry_id FROM mcp_user_questions WHERE status = 'pending'")
+        .all() as Array<{ id: string; agent_id: string; entry_id: string }>;
+    } catch {
+      return 0;
+    }
+    if (rows.length === 0) return 0;
+    const now = Date.now();
+    const res = this.db.db
+      .prepare("UPDATE mcp_user_questions SET status = 'expired', answered_at_ms = ? WHERE status = 'pending'")
+      .run(now);
+    for (const r of rows) {
+      this.clearAwaitingForQuestion(String(r.agent_id), String(r.entry_id), now);
+    }
+    return res.changes;
+  }
+
   resolveQuestion(
     askId: string,
     resolution: { status: 'answered' | 'dismissed' | 'expired'; values?: Record<string, unknown> },
@@ -599,12 +702,15 @@ export class McpStore {
       .prepare('SELECT * FROM mcp_user_questions WHERE id = ?')
       .get(askId) as Record<string, unknown> | undefined;
     if (!existing) return null;
+    if (String(existing.status ?? '') !== 'pending') {
+      return this.mapQuestionRow(existing);
+    }
     const now = Date.now();
-    this.db.db
+    const res = this.db.db
       .prepare(
         `UPDATE mcp_user_questions
          SET status = ?, answer_json = ?, answered_at_ms = ?
-         WHERE id = ?`,
+         WHERE id = ? AND status = 'pending'`,
       )
       .run(
         resolution.status,
@@ -616,14 +722,19 @@ export class McpStore {
       .prepare('SELECT * FROM mcp_user_questions WHERE id = ?')
       .get(askId) as Record<string, unknown>;
     const updated = this.mapQuestionRow(updatedRow);
-    const waiters = this.questionWaiters.get(askId);
-    if (waiters) {
-      this.questionWaiters.delete(askId);
-      for (const fn of waiters) {
-        try {
-          fn(updated);
-        } catch {
-          // ignore waiter error
+    if (res.changes > 0 && resolution.status === 'expired') {
+      this.clearAwaitingForQuestion(updated.agentId, updated.entryId, now);
+    }
+    if (res.changes > 0) {
+      const waiters = this.questionWaiters.get(askId);
+      if (waiters) {
+        this.questionWaiters.delete(askId);
+        for (const fn of waiters) {
+          try {
+            fn(updated);
+          } catch {
+            // ignore waiter error
+          }
         }
       }
     }
@@ -639,6 +750,9 @@ export class McpStore {
     const current = this.getQuestion(userId, askId);
     if (!current || current.status !== 'pending') {
       return Promise.resolve(current);
+    }
+    if (signal?.aborted) {
+      return Promise.resolve(this.resolveQuestion(askId, { status: 'expired' }) ?? this.getQuestion(userId, askId));
     }
     if (timeoutMs <= 0) {
       return Promise.resolve(current);
@@ -658,10 +772,11 @@ export class McpStore {
         resolve(rec);
       };
       const onResolve = (rec: McpUserQuestionRecord) => done(rec);
-      const onAbort = () => done(this.getQuestion(userId, askId));
-      const timer = setTimeout(() => {
-        done(this.getQuestion(userId, askId));
-      }, timeoutMs);
+      const expireAndResolve = () => {
+        const expired = this.resolveQuestion(askId, { status: 'expired' });
+        done(expired ?? this.getQuestion(userId, askId));
+      };
+      const timer = setTimeout(expireAndResolve, timeoutMs);
       timer.unref?.();
       let set = this.questionWaiters.get(askId);
       if (!set) {
@@ -669,6 +784,7 @@ export class McpStore {
         this.questionWaiters.set(askId, set);
       }
       set.add(onResolve);
+      const onAbort = () => expireAndResolve();
       if (signal) {
         if (signal.aborted) {
           onAbort();

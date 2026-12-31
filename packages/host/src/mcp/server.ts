@@ -6,7 +6,7 @@ import type { PushDispatcher } from '../notifications/push.js';
 import type { AttachmentService } from '../server/attachments.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, HttpError, notFound, readJson, sendJson } from '../util/http.js';
-import { uuid } from '../util/ids.js';
+import { sha256Hex, uuid } from '../util/ids.js';
 import {
   buildToolSnippet,
   detectLocalMcpClients,
@@ -34,6 +34,9 @@ import {
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const;
 const VALID_TOOL_IDS = new Set<string>(MCP_TOOL_DEFINITIONS.map((d) => d.id));
+const MAX_MCP_POST_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_MCP_JSONRPC_BATCH_SIZE = 32;
+const MAX_MCP_SSE_STREAMS_PER_USER = 8;
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -65,6 +68,40 @@ export interface RokBotMcpServerOptions {
   }>;
 }
 
+interface McpSessionEntry {
+  userId: string;
+  tokenId: string | null;
+  bearerHash: string;
+  createdAtMs: number;
+  lastSeenAtMs: number;
+}
+
+interface McpSseStreamEntry {
+  res: ServerResponse;
+  tokenId: string | null;
+  bearerHash: string;
+  sessionId?: string;
+  close: () => void;
+}
+
+interface McpActiveRequestEntry {
+  userId: string;
+  tokenId: string | null;
+  bearerHash: string;
+  abortController: AbortController;
+}
+
+const mcpServerByDb = new WeakMap<HostDatabase, RokBotMcpServer>();
+const mcpServerByBus = new WeakMap<EventBus, RokBotMcpServer>();
+
+export function getMcpServerForDb(db: HostDatabase): RokBotMcpServer | undefined {
+  return mcpServerByDb.get(db);
+}
+
+export function getMcpServerForBus(bus: EventBus): RokBotMcpServer | undefined {
+  return mcpServerByBus.get(bus);
+}
+
 export class RokBotMcpServer {
   readonly store: McpStore;
   private readonly modules: McpModule[] = [];
@@ -72,12 +109,16 @@ export class RokBotMcpServer {
   private readonly resources = new Map<string, McpResourceDefinition>();
   private readonly resourceTemplates: McpResourceTemplateDefinition[] = [];
   private readonly prompts = new Map<string, McpPromptDefinition>();
-  private readonly sessions = new Map<string, { userId: string; createdAtMs: number; lastSeenAtMs: number }>();
+  private readonly sessions = new Map<string, McpSessionEntry>();
+  private readonly activeSseStreams = new Map<string, Set<McpSseStreamEntry>>();
+  private readonly activeRequests = new Set<McpActiveRequestEntry>();
   private readonly hostVersion: string;
 
   constructor(private readonly opts: RokBotMcpServerOptions) {
     this.hostVersion = opts.hostVersion;
-    this.store = new McpStore(opts.db);
+    this.store = new McpStore(opts.db, opts.bus);
+    mcpServerByDb.set(opts.db, this);
+    mcpServerByBus.set(opts.bus, this);
 
     const builtins = createBuiltinMcpModules({
       db: opts.db,
@@ -132,6 +173,91 @@ export class RokBotMcpServer {
     };
   }
 
+  disconnectTokens(tokenIds: Iterable<string>): number {
+    const idSet = new Set<string>();
+    for (const id of tokenIds) {
+      if (id) idSet.add(id);
+    }
+    if (idSet.size === 0) return 0;
+
+    let disconnected = 0;
+    for (const [sid, session] of this.sessions) {
+      if (session.tokenId && idSet.has(session.tokenId)) {
+        this.sessions.delete(sid);
+        disconnected += 1;
+      }
+    }
+    for (const streamSet of this.activeSseStreams.values()) {
+      for (const entry of [...streamSet]) {
+        if (entry.tokenId && idSet.has(entry.tokenId)) {
+          entry.close();
+          disconnected += 1;
+        }
+      }
+    }
+    for (const reqEntry of [...this.activeRequests]) {
+      if (reqEntry.tokenId && idSet.has(reqEntry.tokenId)) {
+        reqEntry.abortController.abort();
+      }
+    }
+    return disconnected;
+  }
+
+  disconnectTokenHashes(hashes: Iterable<string>): number {
+    const hashSet = new Set<string>();
+    for (const h of hashes) {
+      if (h) hashSet.add(h);
+    }
+    if (hashSet.size === 0) return 0;
+
+    let disconnected = 0;
+    for (const [sid, session] of this.sessions) {
+      if (hashSet.has(session.bearerHash)) {
+        this.sessions.delete(sid);
+        disconnected += 1;
+      }
+    }
+    for (const streamSet of this.activeSseStreams.values()) {
+      for (const entry of [...streamSet]) {
+        if (hashSet.has(entry.bearerHash)) {
+          entry.close();
+          disconnected += 1;
+        }
+      }
+    }
+    for (const reqEntry of [...this.activeRequests]) {
+      if (hashSet.has(reqEntry.bearerHash)) {
+        reqEntry.abortController.abort();
+      }
+    }
+    return disconnected;
+  }
+
+  disconnectUser(userId: string): number {
+    if (!userId) return 0;
+    let disconnected = 0;
+    for (const [sid, session] of this.sessions) {
+      if (session.userId === userId) {
+        this.sessions.delete(sid);
+        disconnected += 1;
+      }
+    }
+    const streamSet = this.activeSseStreams.get(userId);
+    if (streamSet) {
+      for (const entry of [...streamSet]) {
+        entry.close();
+        disconnected += 1;
+      }
+      this.activeSseStreams.delete(userId);
+    }
+    for (const reqEntry of [...this.activeRequests]) {
+      if (reqEntry.userId === userId) {
+        reqEntry.abortController.abort();
+      }
+    }
+    return disconnected;
+  }
+
   private extractBearerToken(req: IncomingMessage): string | null {
     const authHdr = Array.isArray(req.headers.authorization) ? req.headers.authorization[0] : req.headers.authorization;
     if (typeof authHdr === 'string' && /^Bearer\s+/i.test(authHdr)) {
@@ -161,7 +287,7 @@ export class RokBotMcpServer {
 
     const token = this.extractBearerToken(req);
     const auth = token ? this.store.authenticateBearer(token) : null;
-    if (!auth) {
+    if (!auth || !token) {
       res.writeHead(401, {
         'Content-Type': 'application/json; charset=utf-8',
         'WWW-Authenticate': 'Bearer realm="RokBot MCP"',
@@ -176,6 +302,7 @@ export class RokBotMcpServer {
       );
       return;
     }
+    const bearerHash = sha256Hex(token);
 
     const incomingSessionId = Array.isArray(req.headers['mcp-session-id'])
       ? req.headers['mcp-session-id'][0]
@@ -196,7 +323,26 @@ export class RokBotMcpServer {
     }
 
     if (method === 'GET') {
+      if (incomingSessionId) {
+        const existing = this.sessions.get(incomingSessionId);
+        if (existing && existing.userId !== auth.user.id) {
+          sendJson(res, 403, { error: 'Forbidden: session belongs to another user' });
+          return;
+        }
+      }
+      const userStreams = this.activeSseStreams.get(auth.user.id);
+      if (userStreams && userStreams.size >= MAX_MCP_SSE_STREAMS_PER_USER) {
+        sendJson(res, 429, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32000, message: `Too many concurrent MCP SSE streams (max ${MAX_MCP_SSE_STREAMS_PER_USER})` },
+        });
+        return;
+      }
       // Streamable HTTP SSE channel (keepalive notifications)
+      const streamSet = userStreams ?? new Set<McpSseStreamEntry>();
+      if (!userStreams) this.activeSseStreams.set(auth.user.id, streamSet);
+
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -212,7 +358,32 @@ export class RokBotMcpServer {
         }
       }, 25_000);
       timer.unref?.();
-      req.on('close', () => clearInterval(timer));
+      let streamEntry!: McpSseStreamEntry;
+      const cleanup = () => {
+        clearInterval(timer);
+        const current = this.activeSseStreams.get(auth.user.id);
+        if (current) {
+          current.delete(streamEntry);
+          if (current.size === 0) this.activeSseStreams.delete(auth.user.id);
+        }
+      };
+      streamEntry = {
+        res,
+        tokenId: auth.tokenId,
+        bearerHash,
+        sessionId: incomingSessionId?.trim() || undefined,
+        close: () => {
+          cleanup();
+          try {
+            res.end();
+          } catch {
+            // ignore
+          }
+        },
+      };
+      streamSet.add(streamEntry);
+      req.once('close', cleanup);
+      res.once('close', cleanup);
       return;
     }
 
@@ -223,9 +394,10 @@ export class RokBotMcpServer {
 
     let body: unknown;
     try {
-      body = await readJson(req, 10 * 1024 * 1024);
+      body = await readJson(req, MAX_MCP_POST_BODY_BYTES);
     } catch (err) {
-      sendJson(res, 400, {
+      const status = err instanceof HttpError && err.status === 413 ? 413 : 400;
+      sendJson(res, status, {
         jsonrpc: '2.0',
         id: null,
         error: { code: -32700, message: err instanceof Error ? err.message : 'Invalid JSON' },
@@ -233,15 +405,54 @@ export class RokBotMcpServer {
       return;
     }
 
+    if (!body || typeof body !== 'object') {
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid JSON-RPC request body' },
+      });
+      return;
+    }
+
+    if (Array.isArray(body)) {
+      if (body.length === 0 || body.length > MAX_MCP_JSONRPC_BATCH_SIZE) {
+        sendJson(res, 400, {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32600,
+            message:
+              body.length === 0
+                ? 'Invalid Request: empty JSON-RPC batch'
+                : `Invalid Request: JSON-RPC batch size exceeds maximum (${MAX_MCP_JSONRPC_BATCH_SIZE})`,
+          },
+        });
+        return;
+      }
+    }
+
     const abortController = new AbortController();
     const onClose = () => abortController.abort();
+    const activeReqEntry: McpActiveRequestEntry = {
+      userId: auth.user.id,
+      tokenId: auth.tokenId,
+      bearerHash,
+      abortController,
+    };
+    this.activeRequests.add(activeReqEntry);
     res.once('close', onClose);
 
     try {
       let responseSessionId: string | undefined = incomingSessionId?.trim() || undefined;
       if (responseSessionId) {
         const s = this.sessions.get(responseSessionId);
-        if (s) s.lastSeenAtMs = Date.now();
+        if (s) {
+          if (s.userId !== auth.user.id) {
+            sendJson(res, 403, { error: 'Forbidden: session belongs to another user' });
+            return;
+          }
+          s.lastSeenAtMs = Date.now();
+        }
       }
 
       const messages: JsonRpcRequest[] = Array.isArray(body) ? (body as JsonRpcRequest[]) : [body as JsonRpcRequest];
@@ -274,6 +485,8 @@ export class RokBotMcpServer {
           responseSessionId = `rbk-sess-${uuid()}`;
           this.sessions.set(responseSessionId, {
             userId: auth.user.id,
+            tokenId: auth.tokenId,
+            bearerHash,
             createdAtMs: now,
             lastSeenAtMs: now,
           });
@@ -298,6 +511,7 @@ export class RokBotMcpServer {
       const payload = Array.isArray(body) ? responses : responses[0];
       sendJson(res, 200, payload, headers);
     } finally {
+      this.activeRequests.delete(activeReqEntry);
       res.off('close', onClose);
     }
   }
@@ -533,6 +747,7 @@ export class RokBotMcpServer {
       const id = decodeURIComponent(tokenDelMatch[1]!);
       const ok = this.store.revokeToken(auth.user.id, id);
       if (!ok) throw notFound(`MCP token not found: ${id}`);
+      this.disconnectTokens([id]);
       sendJson(res, 200, { ok: true, id });
       return true;
     }

@@ -81,11 +81,21 @@ export function computeUnreadBadgeCount(): number {
 let lastBadgeCount: number | null = null;
 let lastDocTitle: string | null = null;
 const ROSTER_STREAM_SYNC_THROTTLE_MS = 400;
+const RECONNECT_RECOVERY_COOLDOWN_MS = 1_500;
 const pendingRosterSyncs = new Map<
   string,
   { entry: Parameters<typeof syncRosterFromTranscriptEntry>[1]; isViewed: boolean }
 >();
 const rosterSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearPendingRosterSync(agentId: string): void {
+  const timer = rosterSyncTimers.get(agentId);
+  if (timer) {
+    clearTimeout(timer);
+    rosterSyncTimers.delete(agentId);
+  }
+  pendingRosterSyncs.delete(agentId);
+}
 
 function flushRosterSync(agentId: string): void {
   const timer = rosterSyncTimers.get(agentId);
@@ -101,6 +111,10 @@ function flushRosterSync(agentId: string): void {
       eventType: 'updated',
     });
   }
+}
+
+export function getPendingRosterSyncCountForTests(): number {
+  return rosterSyncTimers.size + pendingRosterSyncs.size;
 }
 
 function clearPendingRosterSyncs(): void {
@@ -141,7 +155,29 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
   let hasOpenedOnce = Boolean(opts?.isReconnect);
   let wasClosed = Boolean(opts?.isReconnect);
   let disposed = false;
+  let lastReconnectRecoveryAt: number | null = null;
+  let lastResumeRefreshAt: number | null = null;
   const streamStartedAtMs = Date.now();
+
+  const runReconnectRecovery = () => {
+    const now = Date.now();
+    if (
+      lastReconnectRecoveryAt !== null &&
+      now - lastReconnectRecoveryAt < RECONNECT_RECOVERY_COOLDOWN_MS
+    ) {
+      return;
+    }
+    lastReconnectRecoveryAt = now;
+    lastResumeRefreshAt = now;
+    void useRosterStore.getState().loadAgents();
+    void useSessionStore.getState().loadModelSummary();
+    void useSessionStore.getState().loadActivityInbox().catch(() => undefined);
+    const selected = useRosterStore.getState().selectedAgentId;
+    if (selected) {
+      void useChatStore.getState().refreshTail(selected);
+    }
+    void useOutboxStore.getState().retryAllOnReconnect();
+  };
 
   const unsub = api.transport.subscribeEvents({
     onConnection: (status) => {
@@ -202,14 +238,7 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
       }
       if (status.state === 'open' && wasClosed) {
         wasClosed = false;
-        void useRosterStore.getState().loadAgents();
-        void useSessionStore.getState().loadModelSummary();
-        void useSessionStore.getState().loadActivityInbox().catch(() => undefined);
-        const selected = useRosterStore.getState().selectedAgentId;
-        if (selected) {
-          void useChatStore.getState().refreshTail(selected);
-        }
-        void useOutboxStore.getState().retryAllOnReconnect();
+        runReconnectRecovery();
       } else if (status.state === 'closed' || isRetry || (status.state === 'connecting' && hasOpenedOnce)) {
         wasClosed = true;
       }
@@ -426,6 +455,7 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
           break;
         }
         case 'agent-deleted': {
+          clearPendingRosterSync(env.payload.id);
           useRosterStore.getState().removeAgent(env.payload.id);
           syncUnreadBadge();
           break;
@@ -446,12 +476,7 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
               p.entry.kind === 'turn-started' ||
               p.entry.kind === 'turn-ended';
             if (isImmediateKind) {
-              const existingTimer = rosterSyncTimers.get(p.agentId);
-              if (existingTimer) {
-                clearTimeout(existingTimer);
-                rosterSyncTimers.delete(p.agentId);
-              }
-              pendingRosterSyncs.delete(p.agentId);
+              clearPendingRosterSync(p.agentId);
               syncRosterFromTranscriptEntry(p.agentId, p.entry, {
                 isViewed: viewed,
                 eventType: p.type,
@@ -799,27 +824,29 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
   const bridge = getDesktopBridge();
   if (bridge?.power?.onResume) {
     resumeUnsub = bridge.power.onResume(() => {
-      void useRosterStore.getState().loadAgents();
-      const selected = useRosterStore.getState().selectedAgentId;
-      if (selected) {
-        void useChatStore.getState().refreshTail(selected);
-      }
-      void useOutboxStore.getState().retryAllOnReconnect();
+      runReconnectRecovery();
     });
   }
 
   let wasHiddenOrBlurred = false;
   let hiddenOrBlurredAtMs = 0;
-  let lastResumeRefreshAt = 0;
   const triggerResumeTailRefresh = (selectedId: string | null, awayMs: number) => {
     const now = Date.now();
-    if (now - lastResumeRefreshAt < 1500) return;
+    if (
+      lastResumeRefreshAt !== null &&
+      now - lastResumeRefreshAt < RECONNECT_RECOVERY_COOLDOWN_MS
+    ) {
+      return;
+    }
     lastResumeRefreshAt = now;
     if (selectedId) {
       void useChatStore.getState().refreshTail(selectedId);
     }
     if (awayMs >= 5_000 || useSessionStore.getState().connectionState !== 'open') {
+      lastReconnectRecoveryAt = now;
       void useRosterStore.getState().loadAgents();
+      void useSessionStore.getState().loadModelSummary();
+      void useSessionStore.getState().loadActivityInbox().catch(() => undefined);
       void useOutboxStore.getState().retryAllOnReconnect();
     }
   };

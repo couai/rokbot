@@ -4,9 +4,12 @@ import {
   type ExecutedToolOutcome, type SubagentExecutionContext, type ToolBatchStepResult,
 } from '../engine/index.js';
 import type { ChatMessage, ToolCall } from '../providers/types.js';
+import type { PromptRole } from '../prompt/types.js';
 import { capToolResultContentAsync, journaledToolResult } from '../tool-results.js';
 import type { ToolExecutionResult } from '../tools.js';
+import { isToolDeniedByRolePolicy } from '../tools/role-policy.js';
 import type { VisionFrame } from '../turn-attachments.js';
+import { resolveCatchUpReplyTarget } from '../turn-kickoff.js';
 import { authorizeWorkerTool, speculativeArgs } from './authorization.js';
 import type { WorkerContext } from './context.js';
 import type { WorkerSession } from './lifecycle.js';
@@ -23,28 +26,51 @@ export function createWorkerToolStep(
   const tools = context.refreshTools();
   const journalTurnId = `${ctx.subagentId}:step-${stepIndex}`;
   const scopeAgentId = params.peerDelegation ? speaker.id : conv.id;
+  const effectiveRole: PromptRole | undefined =
+    params.role === 'automation' || params.subagentType === 'automation'
+      ? 'automation'
+      : params.role;
   const toolOptions = {
     conversationAgentId: scopeAgentId,
+    requestId: ctx.subagentId,
     ...(params.peerDelegation ? { disableBackgroundShell: true } : {}),
     ...(session.activeWorktree?.worktreePath ? { isolatedWorktree: true } : {}),
+    ...(effectiveRole ? { role: effectiveRole } : {}),
+    ...(params.automationRun ? { automationRun: params.automationRun } : {}),
     sessionTools: tools, excludedTools, hostApproved: true, signal: ctx.signal,
     modelSupportsVision: context.modelSupportsVision,
   };
   const subVisionFrames: VisionFrame[] = [];
   const prefetcher = new StreamingToolPrefetcher<ToolExecutionResult>({
     maxConcurrency: 8,
-    isReadOnly: (tc) => !excludedTools.has(tc.name) &&
+    isReadOnly: (tc) =>
+      !excludedTools.has(tc.name) &&
+      !isToolDeniedByRolePolicy(tc.name, effectiveRole, params.automationRun, tc.arguments) &&
       deps.tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId: params.userId }),
   });
   const discardAll = () => prefetcher.discardAll();
 
   function executeApproved(tc: ToolCall, args: ToolCall['arguments']) {
-    return deps.tools.execute(speaker.id, params.userId, tc.name, args, toolOptions);
+    const defaultReplyTo =
+      !conv.isGroup && !params.peerDelegation && params.targetUserEntryId && params.targetUserSeq
+        ? resolveCatchUpReplyTarget(deps.db, conv.id, params.targetUserEntryId, params.targetUserSeq, {
+            currentRequestId: ctx.subagentId,
+            originRequestIds: params.originRequestIds,
+          })
+        : undefined;
+    return deps.tools.execute(
+      speaker.id,
+      params.userId,
+      tc.name,
+      args,
+      defaultReplyTo ? { ...toolOptions, defaultReplyTo } : toolOptions,
+    );
   }
 
   function prefetch(tc: ToolCall) {
     const args = speculativeArgs(session, tc, excludedTools);
     if (!args) return;
+    if (isToolDeniedByRolePolicy(tc.name, effectiveRole, params.automationRun, args)) return;
     const review = deps.tools.checkAutoReview(speaker.id, params.userId, tc.name, args);
     const allowed = !review.required && !review.blocked && !ctx.signal.aborted;
     prefetcher.maybePrefetch(tc, allowed, () => executeApproved(tc, args));
@@ -52,7 +78,11 @@ export function createWorkerToolStep(
 
   function isConcurrentSafe(tc: ToolCall): boolean {
     const args = speculativeArgs(session, tc, excludedTools);
-    if (!args || !deps.tools.isReadOnlyTool(speaker.id, tc.name, args, { userId: params.userId })) {
+    if (
+      !args ||
+      isToolDeniedByRolePolicy(tc.name, effectiveRole, params.automationRun, args) ||
+      !deps.tools.isReadOnlyTool(speaker.id, tc.name, args, { userId: params.userId })
+    ) {
       return false;
     }
     const review = deps.tools.checkAutoReview(speaker.id, params.userId, tc.name, args);

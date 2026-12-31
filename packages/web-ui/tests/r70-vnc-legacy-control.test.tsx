@@ -112,6 +112,7 @@ describe('Round 70: CloudComputerModal legacy unbridged fallback & viewOnly race
       await act(async () => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
           }),
         );
@@ -159,6 +160,7 @@ describe('Round 70: CloudComputerModal legacy unbridged fallback & viewOnly race
       await act(async () => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
           }),
         );
@@ -177,6 +179,7 @@ describe('Round 70: CloudComputerModal legacy unbridged fallback & viewOnly race
       await act(async () => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            source: iframe.contentWindow,
             data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
           }),
         );

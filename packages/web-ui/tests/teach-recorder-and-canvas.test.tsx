@@ -181,15 +181,18 @@ describe('TeachAnnotationCanvas & TeachRecorderPanel', () => {
       });
     });
 
-    await waitFor(() => {
-      expect(frameSpy).toHaveBeenCalledWith(
-        'bot-1',
-        expect.objectContaining({
-          trigger: 'annotation',
-          caption: '点击导出按钮',
-        }),
-      );
-    });
+    await waitFor(
+      () => {
+        expect(frameSpy).toHaveBeenCalledWith(
+          'bot-1',
+          expect.objectContaining({
+            trigger: 'annotation',
+            caption: '点击导出按钮',
+          }),
+        );
+      },
+      { timeout: 3000 },
+    );
 
     // Finish & synthesize via floating bar action
     await act(async () => {

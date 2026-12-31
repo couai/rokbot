@@ -55,10 +55,24 @@ export type AgyResolvedTarget =
       tailcatLink: string | null;
     };
 
-let cachedUpstream: { key: string; url: string; exp: number } | null = null;
+interface CachedUpstreamEntry {
+  key: string;
+  url: string;
+  exp: number;
+  epoch: number;
+}
 
-export function invalidateAgyUpstreamCache(): void {
-  cachedUpstream = null;
+let globalCacheEpoch = 0;
+let unscopedCachedUpstream: CachedUpstreamEntry | null = null;
+const scopedCachedUpstreams = new WeakMap<object, CachedUpstreamEntry>();
+
+export function invalidateAgyUpstreamCache(scope?: object): void {
+  if (scope) {
+    scopedCachedUpstreams.delete(scope);
+    return;
+  }
+  unscopedCachedUpstream = null;
+  globalCacheEpoch += 1;
 }
 
 export function createAgyRuntimeContext(opts?: {
@@ -136,7 +150,7 @@ export async function resolveAgyTarget(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
-  opts?: { allowMachineFallback?: boolean; preferDirectHttp?: boolean; userRole?: 'admin' | 'member' },
+  opts?: { allowMachineFallback?: boolean; preferDirectHttp?: boolean; userRole?: 'admin' | 'member'; cacheScope?: object },
 ): Promise<AgyResolvedTarget | null> {
   const userRole: 'admin' | 'member' = opts?.userRole ?? (userId ? 'member' : 'admin');
   const isAdmin = userRole === 'admin';
@@ -208,11 +222,14 @@ export async function resolveAgyTarget(
   }
 
   // Tier 4: Legacy standalone proxy fallback (127.0.0.1:55999 / host.docker.internal:55999)
-  const legacyUrl = await resolveAgyUpstreamUrl(config);
+  const legacyUrl = await resolveAgyUpstreamUrl(config, opts?.cacheScope ?? runtime);
   return legacyUrl ? { kind: 'http', url: legacyUrl, transport: 'legacy-proxy' } : null;
 }
 
-export async function resolveAgyUpstreamUrl(config: Record<string, unknown>): Promise<string | null> {
+export async function resolveAgyUpstreamUrl(
+  config: Record<string, unknown>,
+  scope?: object,
+): Promise<string | null> {
   const configuredRaw = typeof config.upstreamUrl === 'string' ? config.upstreamUrl.trim() : '';
   const explicit = configuredRaw && configuredRaw.toLowerCase() !== 'auto' ? isAllowedUpstreamUrl(configuredRaw) : null;
   if (configuredRaw && configuredRaw.toLowerCase() !== 'auto') {
@@ -225,15 +242,27 @@ export async function resolveAgyUpstreamUrl(config: Record<string, unknown>): Pr
   }
 
   const cacheKey = 'auto';
-  if (cachedUpstream && cachedUpstream.key === cacheKey && cachedUpstream.exp > Date.now()) {
-    return cachedUpstream.url;
+  const now = Date.now();
+  const cached = scope ? scopedCachedUpstreams.get(scope) ?? null : unscopedCachedUpstream;
+  if (cached && cached.key === cacheKey && cached.epoch === globalCacheEpoch && cached.exp > now) {
+    return cached.url;
   }
 
   for (const candidate of DEFAULT_CANDIDATES) {
     try {
       const res = await httpGetJson(candidate, '/__agy_health', PROBE_TIMEOUT_MS);
       if (res.status >= 200 && res.status < 300 && res.data.ok === true) {
-        cachedUpstream = { key: cacheKey, url: candidate, exp: Date.now() + HEALTH_CACHE_TTL_MS };
+        const entry: CachedUpstreamEntry = {
+          key: cacheKey,
+          url: candidate,
+          exp: Date.now() + HEALTH_CACHE_TTL_MS,
+          epoch: globalCacheEpoch,
+        };
+        if (scope) {
+          scopedCachedUpstreams.set(scope, entry);
+        } else {
+          unscopedCachedUpstream = entry;
+        }
         return candidate;
       }
     } catch {

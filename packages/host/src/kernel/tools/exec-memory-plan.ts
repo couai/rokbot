@@ -1,7 +1,12 @@
 import path from 'node:path';
 import { getDecryptedEnvForAgent } from '../../storage/vault.js';
 import type { BackgroundJobManager } from '../engine/background-jobs.js';
-import { CORE_ALWAYS_ON_TOOLS, isCoreWorkspaceTool, searchDeferredTools } from '../engine/deferred-tools.js';
+import {
+  CORE_ALWAYS_ON_TOOLS,
+  isCoreWorkspaceTool,
+  isShellCommandSearchQuery,
+  searchDeferredTools,
+} from '../engine/deferred-tools.js';
 import { DEFAULT_GOAL_MAX_ROUNDS, HARD_GOAL_MAX_ROUNDS, type GoalMode } from '../engine/goal-driver.js';
 import { HybridMemoryEngine } from '../engine/memory-engine.js';
 import { evaluateMemoryWrite } from '../engine/memory-guard.js';
@@ -190,6 +195,9 @@ export async function execMemoryPlanTool(
       typeof args.category === 'string' && validCats.has(args.category)
         ? (args.category as 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference')
         : undefined;
+    const tags = Array.isArray(args.tags)
+      ? args.tags.filter((t): t is string => typeof t === 'string')
+      : undefined;
     const { plaintexts } = getDecryptedEnvForAgent(runner.db, userId, agentId);
     const res = memEngine.manageItem({
       action: actionRaw as 'add' | 'replace' | 'archive' | 'remove' | 'restore',
@@ -199,6 +207,7 @@ export async function execMemoryPlanTool(
       ...(typeof args.matchText === 'string' ? { matchText: args.matchText } : {}),
       ...(typeof args.content === 'string' ? { content: args.content } : {}),
       ...(category ? { category } : {}),
+      ...(tags !== undefined ? { tags } : {}),
       ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
       source: 'tool',
       vaultPlaintexts: plaintexts,
@@ -218,7 +227,13 @@ export async function execMemoryPlanTool(
           agentId,
           userId,
           scope,
-          items: [{ content: res.item.content, category: res.item.category }],
+          items: [
+            {
+              content: res.item.content,
+              category: res.item.category,
+              ...(res.item.tags.length > 0 ? { tags: res.item.tags } : {}),
+            },
+          ],
           isGroup: Boolean(convRec?.isGroup),
         });
       } else if ((actionRaw === 'archive' || actionRaw === 'remove') && res.previousItem) {
@@ -243,7 +258,13 @@ export async function execMemoryPlanTool(
           agentId,
           userId,
           scope,
-          items: [{ content: res.item.content, category: res.item.category }],
+          items: [
+            {
+              content: res.item.content,
+              category: res.item.category,
+              ...(res.item.tags.length > 0 ? { tags: res.item.tags } : {}),
+            },
+          ],
           isGroup: Boolean(convRec?.isGroup),
         });
       }
@@ -366,7 +387,7 @@ export async function execMemoryPlanTool(
     if (!hooks.toolSpills) {
       return { output: { error: 'ToolSpillStore is not configured' }, isError: true };
     }
-    const res = hooks.toolSpills.read(convId, spillId, {
+    const res = await hooks.toolSpills.readAsync(convId, spillId, {
       ...(typeof args.offset === 'number' ? { offset: args.offset } : {}),
       ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
       ...(typeof args.grep === 'string' ? { grep: args.grep } : {}),
@@ -419,6 +440,22 @@ export async function execMemoryPlanTool(
     }
     if (Array.isArray(args.names) || /^\s*(?:select\s*:|box_\w+\s*$)/i.test(String(args.query ?? ''))) {
       return { output: { ok: true, found: false, activated: [], tools: [], message: 'Unavailable. Use the offered tools.' } };
+    }
+    const rawSearchQuery = String(args.query ?? '');
+    const hasBuiltinShell = searchable.some(
+      (t) => (!t.source || t.source === 'builtin') && (t.name === 'box_exec' || t.name === 'await_shell'),
+    );
+    if (!hasBuiltinShell && isShellCommandSearchQuery(rawSearchQuery)) {
+      return {
+        output: {
+          ok: true,
+          found: false,
+          activated: [],
+          tools: [],
+          message:
+            'Shell execution is disabled in this environment. Complete the task with your offered tools; do not search for shell tools or delegate shell work.',
+        },
+      };
     }
     const groupSet = new Set<string>();
     for (const tool of searchable) {
@@ -617,6 +654,8 @@ export async function execMemoryPlanTool(
       agentId,
       conversationAgentId: convId,
       userId,
+      ...(opts?.role ? { role: opts.role } : {}),
+      ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
       objective,
       ...(typeof args.acceptanceCriteria === 'string' ? { acceptanceCriteria: args.acceptanceCriteria } : {}),
       ...(typeof args.maxRounds === 'number' ? { maxRounds: args.maxRounds } : {}),
@@ -634,6 +673,8 @@ export async function execMemoryPlanTool(
       agentId,
       conversationAgentId: convId,
       userId,
+      ...(opts?.role ? { role: opts.role } : {}),
+      ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
       spec: {
         ...(typeof args.name === 'string' ? { name: args.name } : {}),
         ...(typeof args.failFast === 'boolean' ? { failFast: args.failFast } : {}),

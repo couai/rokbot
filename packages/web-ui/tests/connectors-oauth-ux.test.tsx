@@ -2,7 +2,7 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { ConnectorsModal } from '@/components/workspace/ConnectorsModal';
+import { ConnectorsCenterContent, ConnectorsModal } from '@/components/workspace/ConnectorsModal';
 import { RichDomainCard } from '@/components/chat/cards/RichDomainCard';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -334,5 +334,59 @@ describe('Connectors OAuth UX, Gateways Tab, Hot Reload & In-Chat Auth Card', ()
     expect(screen.getByTestId('connector-auth-card-notion')).toBeInTheDocument();
     await userEvent.click(screen.getByTestId('connector-auth-card-btn-notion'));
     await waitFor(() => expect(screen.getByTestId('connector-auth-modal')).toBeInTheDocument());
+  });
+
+  it('uses single-column catalog rows when embedded, md:grid-cols-2 in modal, title tooltips, and badge on description row (#737)', async () => {
+    vi.spyOn(api, 'getConnectorsCatalog').mockResolvedValue([
+      {
+        id: 'confluence',
+        name: 'Confluence',
+        description: 'Search Confluence pages & spaces',
+        category: 'office',
+        transport: 'streamable-http',
+        authType: 'oauth',
+        connectionMode: 'remote-mcp-oauth',
+        mcpEndpointUrl: 'https://mcp.atlassian.com/v1/mcp',
+      },
+    ]);
+    vi.spyOn(api, 'listConnectors').mockResolvedValue([]);
+    vi.spyOn(api, 'listConnectorAccounts').mockResolvedValue([]);
+    vi.spyOn(api, 'getComputers').mockResolvedValue({ available: true, computers: [] });
+    vi.spyOn(api, 'getConnectorGateways').mockResolvedValue({
+      ok: true,
+      composio: { configured: false, enabled: false, baseUrl: 'https://backend.composio.dev/api/v3.1', source: 'none' },
+    });
+    vi.spyOn(api, 'listConnectorPlugins').mockResolvedValue({ ok: true, revision: 1, packs: [], connectors: [] });
+    vi.spyOn(api, 'getBotToolPermissions').mockResolvedValue({
+      agentId: 'bot-1',
+      defaultLevel: 'ask',
+      tools: {},
+      connectors: {},
+    });
+
+    const { unmount } = render(<ConnectorsCenterContent embedded />);
+    await waitFor(() => expect(screen.getByTestId('connector-card-confluence')).toBeInTheDocument());
+
+    const embeddedGrid = screen.getByTestId('connectors-catalog-grid');
+    expect(embeddedGrid).toHaveClass('grid-cols-1');
+    expect(embeddedGrid).not.toHaveClass('sm:grid-cols-2');
+    expect(embeddedGrid).not.toHaveClass('md:grid-cols-2');
+
+    const nameEl = screen.getByText('Confluence');
+    const descEl = screen.getByText('Search Confluence pages & spaces');
+    const badgeEl = screen.getByText('MCP 一键');
+    expect(nameEl).toHaveAttribute('title', 'Confluence');
+    expect(descEl).toHaveAttribute('title', 'Search Confluence pages & spaces');
+    expect(badgeEl.parentElement).not.toBe(nameEl.parentElement);
+    expect(badgeEl.parentElement).toBe(descEl.parentElement);
+
+    unmount();
+    render(<ConnectorsModal />);
+    await waitFor(() => expect(screen.getByTestId('connector-card-confluence')).toBeInTheDocument());
+
+    const modalGrid = screen.getByTestId('connectors-catalog-grid');
+    expect(modalGrid).toHaveClass('grid-cols-1');
+    expect(modalGrid).toHaveClass('md:grid-cols-2');
+    expect(modalGrid).not.toHaveClass('sm:grid-cols-2');
   });
 });

@@ -15,6 +15,7 @@ import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.repo.HomeGroupKey
 import dev.rokbot.app.data.repo.TranscriptNormalizer
 import dev.rokbot.nativeapp.Localize
+import dev.rokbot.nativeapp.NotificationService
 import dev.rokbot.nativeapp.Storage
 
 /**
@@ -208,6 +209,9 @@ class RokBotStatusWidgetProvider : AppWidgetProvider() {
                     val suffix = if (startVoice) "?voice=1" else ""
                     data = Uri.parse("rokbot-local://agent/${Uri.encode(agentId)}$suffix")
                     putExtra(EXTRA_START_VOICE_CALL, startVoice)
+                    if (startVoice) {
+                        NotificationService.stampInternalCallIntent(context, this, null)
+                    }
                 } else {
                     action = Intent.ACTION_MAIN
                 }

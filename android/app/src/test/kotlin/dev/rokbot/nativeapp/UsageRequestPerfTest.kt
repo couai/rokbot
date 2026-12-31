@@ -64,6 +64,28 @@ class UsageRequestPerfTest {
                     "input": 0,
                     "cached": 0,
                     "output": 0
+                  },
+                  {
+                    "id": "r4",
+                    "model": "auto/deepseek-v4.1-flash",
+                    "input": 1000,
+                    "cached": 0,
+                    "output": 1065,
+                    "reasoning": 943,
+                    "durationMs": 5051,
+                    "ttftMs": 5041,
+                    "generationMs": 10
+                  },
+                  {
+                    "id": "r5",
+                    "model": "auto/deepseek-v4.1-flash",
+                    "input": 1000,
+                    "cached": 0,
+                    "output": 426,
+                    "durationMs": 7800,
+                    "ttftMs": 7795,
+                    "generationMs": 5,
+                    "outputTokensPerSec": null
                   }
                 ]
               }
@@ -71,7 +93,7 @@ class UsageRequestPerfTest {
             """.trimIndent()
         )
         val report = UsageReport.parse(json)
-        assertEquals(3, report.items.size)
+        assertEquals(5, report.items.size)
 
         val r1 = report.items[0]
         assertEquals(250L, r1.ttftMs)
@@ -85,5 +107,11 @@ class UsageRequestPerfTest {
         val r3 = report.items[2]
         assertNull(UsageReport.effectiveCacheHitRate(r3))
         assertNull(UsageReport.effectiveRequestOutputTps(r3))
+
+        val r4 = report.items[3]
+        assertEquals(24.2, UsageReport.effectiveRequestOutputTps(r4)!!, 0.0001)
+
+        val r5 = report.items[4]
+        assertNull(UsageReport.effectiveRequestOutputTps(r5))
     }
 }

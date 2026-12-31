@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { findTryCuaDriverBinary, TryCuaDriverClient } from './trycua-driver-client.js';
 import { detectHostGuiCapabilities } from './os-drivers/capabilities.js';
 import { defaultHostCommandExists, defaultHostExecRunner } from './os-drivers/commands.js';
-import { createLinuxDriver } from './os-drivers/linux.js';
+import { createLinuxDriver, sanitizeHostOsEnv } from './os-drivers/linux.js';
 import { createMacOsDriver } from './os-drivers/macos.js';
 import type { PlatformContext, PlatformDriver } from './os-drivers/platform.js';
 import { assertSafeHotkey } from './os-drivers/safety.js';
@@ -20,6 +20,7 @@ import type {
 import { createWindowsDriver } from './os-drivers/windows.js';
 
 export { compactUiTree } from './compact-ui-tree.js';
+export { sanitizeHostOsEnv } from './os-drivers/linux.js';
 export { clearHostGuiCapabilityCache, detectHostGuiCapabilities, getHostGuiCapabilityRevision } from './os-drivers/capabilities.js';
 export { defaultHostCommandExists, defaultHostExecRunner } from './os-drivers/commands.js';
 export { buildLinuxWaylandCommand, buildLinuxXdotoolCommand, normalizeLinuxKeyName } from './os-drivers/linux-input.js';
@@ -35,7 +36,7 @@ const WINDOWS_OUTPUT_ENCODING =
 
 export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDriver {
   const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
+  const env = sanitizeHostOsEnv(options.env ?? process.env);
   const runner = options.runner ?? defaultHostExecRunner;
   const commandExists = options.commandExists ?? defaultHostCommandExists;
   const readFileAsync = async (p: string): Promise<Buffer> =>

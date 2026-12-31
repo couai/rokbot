@@ -18,7 +18,7 @@ import {
   isLoopbackBaseUrl,
   sortToolsDeterministically,
 } from './canonical-json.js';
-import { isValidFunctionName, rejectedOptionalParam } from './model-errors.js';
+import { isValidFunctionName, redactApiKey, rejectedOptionalParam } from './model-errors.js';
 import { explicitEffort } from './model-policy.js';
 import {
   driveSseStream,
@@ -43,8 +43,377 @@ import {
   type ProviderConfig,
   type StreamEvent,
   type StreamRequest,
+  type ToolSpec,
   type Usage,
 } from './types.js';
+
+const CHILD_SLOT = Symbol('child');
+const MAX_MEMO_NODES = 256;
+const MAX_MEMO_KEYS_PER_NODE = 64;
+
+type TreeNodeCheck =
+  | {
+      kind: 'array';
+      node: unknown[];
+      proto: object | null;
+      length: number;
+      values: unknown[];
+      children: object[];
+    }
+  | {
+      kind: 'object';
+      node: Record<string, unknown>;
+      proto: object | null;
+      keys: string[];
+      values: unknown[];
+      children: object[];
+    };
+
+interface CanonicalStringifyMemo {
+  frozen: boolean;
+  checks: TreeNodeCheck[];
+  json: string;
+}
+
+interface OpenAiMappedTool {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+interface CachedToolBundle {
+  toolOrder?: 'session';
+  baseToolCount?: number;
+  arrayFrozen: boolean;
+  snapshot: ToolSpec[];
+  allFrozen: boolean;
+  toolChecks: Array<{ frozen: boolean; checks: TreeNodeCheck[] }> | null;
+  mappedTools: OpenAiMappedTool[];
+  toolsDigest?: string;
+}
+
+const canonicalArgsMemo = new WeakMap<object, CanonicalStringifyMemo>();
+const frozenTreeCache = new WeakMap<object, boolean>();
+const mappedWireToolCache = new WeakMap<ToolSpec, OpenAiMappedTool>();
+const toolBundleCache = new WeakMap<readonly ToolSpec[], CachedToolBundle>();
+const COHORT_KEY_CACHE_MAX_BUCKETS = 64;
+const COHORT_KEY_CACHE_MAX_PER_BUCKET = 4;
+const cohortKeyCache = new Map<string, Array<{ staticSys: string; key: string }>>();
+
+function isSafeMemoScalar(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  );
+}
+
+function captureTreeChecks(root: object): { frozen: boolean; checks: TreeNodeCheck[] } | null {
+  const checks: TreeNodeCheck[] = [];
+  const ancestors = new Set<object>();
+  const visited = new Set<object>();
+  let allFrozen = true;
+
+  const visit = (node: object): boolean => {
+    if (ancestors.has(node)) return false;
+    if (visited.has(node)) return true;
+    if (checks.length >= MAX_MEMO_NODES) return false;
+    const proto = Object.getPrototypeOf(node);
+    if (Array.isArray(node)) {
+      if (proto !== Array.prototype) return false;
+      const keys = Object.keys(node);
+      if (keys.length !== node.length) return false;
+      ancestors.add(node);
+      visited.add(node);
+      if (!Object.isFrozen(node)) allFrozen = false;
+      const values: unknown[] = new Array(node.length);
+      const children: object[] = [];
+      checks.push({ kind: 'array', node, proto, length: node.length, values, children });
+      for (let i = 0; i < node.length; i++) {
+        const desc = Object.getOwnPropertyDescriptor(node, i);
+        if (!desc || desc.get || desc.set) {
+          ancestors.delete(node);
+          return false;
+        }
+        const item = desc.value;
+        if (isSafeMemoScalar(item)) {
+          values[i] = item;
+        } else if (item && typeof item === 'object') {
+          values[i] = CHILD_SLOT;
+          children.push(item as object);
+          if (!visit(item as object)) {
+            ancestors.delete(node);
+            return false;
+          }
+        } else {
+          ancestors.delete(node);
+          return false;
+        }
+      }
+      ancestors.delete(node);
+      return true;
+    }
+
+    if (proto !== Object.prototype && proto !== null) return false;
+    const rec = node as Record<string, unknown>;
+    if (typeof rec.toJSON === 'function') return false;
+    const keys = Object.keys(rec);
+    if (keys.length > MAX_MEMO_KEYS_PER_NODE) return false;
+    ancestors.add(node);
+    visited.add(node);
+    if (!Object.isFrozen(node)) allFrozen = false;
+    const values: unknown[] = new Array(keys.length);
+    const children: object[] = [];
+    checks.push({ kind: 'object', node: rec, proto, keys, values, children });
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const desc = Object.getOwnPropertyDescriptor(rec, k);
+      if (!desc || desc.get || desc.set) {
+        ancestors.delete(node);
+        return false;
+      }
+      const prop = desc.value;
+      if (isSafeMemoScalar(prop)) {
+        values[i] = prop;
+      } else if (prop && typeof prop === 'object') {
+        values[i] = CHILD_SLOT;
+        children.push(prop as object);
+        if (!visit(prop as object)) {
+          ancestors.delete(node);
+          return false;
+        }
+      } else {
+        ancestors.delete(node);
+        return false;
+      }
+    }
+    ancestors.delete(node);
+    return true;
+  };
+
+  if (!visit(root)) return null;
+  return { frozen: allFrozen, checks };
+}
+
+function verifyTreeChecks(checks: TreeNodeCheck[]): boolean {
+  for (let i = 0; i < checks.length; i++) {
+    const check = checks[i]!;
+    if (Object.getPrototypeOf(check.node) !== check.proto) return false;
+    if (check.kind === 'array') {
+      const arr = check.node;
+      if (arr.length !== check.length) return false;
+      let childIdx = 0;
+      for (let j = 0; j < check.length; j++) {
+        const expected = check.values[j];
+        const actual = arr[j];
+        if (expected === CHILD_SLOT) {
+          if (actual !== check.children[childIdx++]) return false;
+        } else if (!Object.is(actual, expected)) {
+          return false;
+        }
+      }
+    } else {
+      const obj = check.node;
+      const keys = Object.keys(obj);
+      if (keys.length !== check.keys.length) return false;
+      let childIdx = 0;
+      for (let j = 0; j < keys.length; j++) {
+        const k = keys[j]!;
+        if (k !== check.keys[j]) return false;
+        const expected = check.values[j];
+        const actual = obj[k];
+        if (expected === CHILD_SLOT) {
+          if (actual !== check.children[childIdx++]) return false;
+        } else if (!Object.is(actual, expected)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+/** Memoize canonical JSON stringification for immutable or verified-unchanged argument trees. */
+function cachedCanonicalJsonStringify(value: unknown): string {
+  if (!value || typeof value !== 'object') {
+    return canonicalJsonStringify(value);
+  }
+  const cached = canonicalArgsMemo.get(value);
+  if (cached && (cached.frozen || verifyTreeChecks(cached.checks))) {
+    return cached.json;
+  }
+  const json = canonicalJsonStringify(value);
+  const captured = captureTreeChecks(value);
+  if (captured) {
+    canonicalArgsMemo.set(value, { frozen: captured.frozen, checks: captured.checks, json });
+  }
+  return json;
+}
+
+function isDeeplyFrozen(value: unknown, seen = new Set<object>()): boolean {
+  if (!value || typeof value !== 'object') return true;
+  if (frozenTreeCache.get(value) === true) return true;
+  if (seen.has(value)) return true;
+  if (!Object.isFrozen(value)) return false;
+  seen.add(value);
+  for (const child of Object.values(value)) {
+    if (!isDeeplyFrozen(child, seen)) return false;
+  }
+  seen.delete(value);
+  frozenTreeCache.set(value, true);
+  return true;
+}
+
+function mapWireTool(t: ToolSpec): OpenAiMappedTool {
+  if (Object.isFrozen(t)) {
+    const cached = mappedWireToolCache.get(t);
+    if (cached) return cached;
+    const mapped: OpenAiMappedTool = {
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      },
+    };
+    mappedWireToolCache.set(t, mapped);
+    return mapped;
+  }
+  return {
+    type: 'function',
+    function: {
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+    },
+  };
+}
+
+function resolveMappedToolsAndDigest(
+  tools: readonly ToolSpec[] | undefined,
+  toolOrder: 'session' | undefined,
+  baseToolCount: number | undefined,
+  needDigest: boolean,
+): { mappedTools: OpenAiMappedTool[] | undefined; toolsDigest: string | undefined } {
+  if (!tools || tools.length === 0) {
+    return { mappedTools: undefined, toolsDigest: undefined };
+  }
+  const effectiveBaseCount =
+    toolOrder === 'session' &&
+    typeof baseToolCount === 'number' &&
+    Number.isInteger(baseToolCount) &&
+    baseToolCount > 0 &&
+    baseToolCount <= tools.length
+      ? baseToolCount
+      : undefined;
+  const cached = toolBundleCache.get(tools);
+  if (
+    cached &&
+    cached.toolOrder === toolOrder &&
+    cached.baseToolCount === effectiveBaseCount &&
+    (cached.arrayFrozen ||
+      (cached.snapshot.length === tools.length &&
+        cached.snapshot.every((t, i) => t === tools[i]))) &&
+    (cached.allFrozen ||
+      (cached.toolChecks !== null &&
+        cached.toolChecks.every((tc) => tc.frozen || verifyTreeChecks(tc.checks))))
+  ) {
+    if (needDigest && cached.toolsDigest === undefined) {
+      const digestTarget =
+        effectiveBaseCount !== undefined
+          ? cached.mappedTools.slice(0, effectiveBaseCount)
+          : cached.mappedTools;
+      cached.toolsDigest = createHash('sha256')
+        .update(JSON.stringify(digestTarget))
+        .digest('hex')
+        .slice(0, 24);
+    }
+    return {
+      mappedTools: cached.mappedTools,
+      toolsDigest: needDigest ? cached.toolsDigest : undefined,
+    };
+  }
+
+  const mappedTools = sortToolsDeterministically(tools, toolOrder).map(mapWireTool);
+  const arrayFrozen = Object.isFrozen(tools);
+  const allFrozen = tools.every((t) => isDeeplyFrozen(t));
+  let toolChecks: Array<{ frozen: boolean; checks: TreeNodeCheck[] }> | null = null;
+  if (!allFrozen) {
+    const capturedList: Array<{ frozen: boolean; checks: TreeNodeCheck[] }> = [];
+    let ok = true;
+    for (const t of tools) {
+      const cap = captureTreeChecks(t);
+      if (!cap) {
+        ok = false;
+        break;
+      }
+      capturedList.push(cap);
+    }
+    if (ok) toolChecks = capturedList;
+  }
+
+  const digestTarget =
+    effectiveBaseCount !== undefined ? mappedTools.slice(0, effectiveBaseCount) : mappedTools;
+  const toolsDigest = needDigest
+    ? createHash('sha256').update(JSON.stringify(digestTarget)).digest('hex').slice(0, 24)
+    : undefined;
+
+  if (allFrozen || toolChecks !== null) {
+    toolBundleCache.set(tools, {
+      toolOrder,
+      baseToolCount: effectiveBaseCount,
+      arrayFrozen,
+      snapshot: arrayFrozen ? [] : tools.slice(),
+      allFrozen,
+      toolChecks,
+      mappedTools,
+      ...(toolsDigest !== undefined ? { toolsDigest } : {}),
+    });
+  }
+
+  return { mappedTools, toolsDigest };
+}
+
+function getCachedCohortPromptCacheKey(
+  model: string,
+  staticSys: string,
+  metadata: Record<string, unknown> | undefined,
+  tenantKey: string,
+  toolsDigest: string | undefined,
+): string {
+  const mode = metadata?.voiceCall ? 'voice' : 'chat';
+  const bucketKey = `${model}\0${mode}\0${tenantKey}\0${toolsDigest ?? ''}`;
+  let bucket = cohortKeyCache.get(bucketKey);
+  if (bucket) {
+    for (let i = 0; i < bucket.length; i++) {
+      const entry = bucket[i]!;
+      if (entry.staticSys === staticSys) {
+        cohortKeyCache.delete(bucketKey);
+        cohortKeyCache.set(bucketKey, bucket);
+        return entry.key;
+      }
+    }
+  }
+  const key = computeCohortPromptCacheKey(model, staticSys, metadata, toolsDigest);
+  if (!bucket) {
+    bucket = [];
+    if (cohortKeyCache.size >= COHORT_KEY_CACHE_MAX_BUCKETS) {
+      const oldest = cohortKeyCache.keys().next().value;
+      if (oldest !== undefined) cohortKeyCache.delete(oldest);
+    }
+    cohortKeyCache.set(bucketKey, bucket);
+  }
+  bucket.push({ staticSys, key });
+  if (bucket.length > COHORT_KEY_CACHE_MAX_PER_BUCKET) {
+    bucket.shift();
+  }
+  return key;
+}
 
 const OPTIONAL_PARAMS = [
   'stream_options',
@@ -60,6 +429,8 @@ interface PendingToolCall {
   id: string;
   name: string;
   args: string;
+  nameComplete?: boolean;
+  lastFailedArgsLen?: number;
   extraContent?: Record<string, unknown>;
 }
 
@@ -182,7 +553,7 @@ function mapMessages(
             type: 'function',
             function: {
               name: tc.name,
-              arguments: canonicalJsonStringify(tc.arguments),
+              arguments: cachedCanonicalJsonStringify(tc.arguments),
             },
             ...(tc.extraContent ? { extra_content: tc.extraContent } : {}),
           }));
@@ -215,7 +586,10 @@ function mapMessages(
   return out;
 }
 
-function mapFinishReason(raw: unknown, hasToolCalls: boolean): DoneReason {
+function mapFinishReason(raw: unknown, hasToolCalls: boolean, finished: boolean, sawRefusal: boolean): DoneReason {
+  if (sawRefusal && raw !== 'tool_calls' && raw !== 'function_call' && raw !== 'length') {
+    return 'error';
+  }
   switch (raw) {
     case 'tool_calls':
     case 'function_call':
@@ -223,11 +597,27 @@ function mapFinishReason(raw: unknown, hasToolCalls: boolean): DoneReason {
     case 'length':
       return 'length';
     case 'stop':
-    case 'content_filter':
       return 'stop';
-    default:
+    case 'content_filter':
+    case 'refusal':
+    case 'pause_turn':
+      return 'error';
+    case undefined:
+    case null:
+      if (!finished) return 'error';
       return hasToolCalls ? 'tool_calls' : 'stop';
+    default:
+      return 'error';
   }
+}
+
+function mayBeCompleteJsonObject(raw: string): boolean {
+  let i = 0;
+  while (i < raw.length && raw.charCodeAt(i) <= 32) i++;
+  if (i >= raw.length || raw.charCodeAt(i) !== 123 /* '{' */) return false;
+  let j = raw.length - 1;
+  while (j > i && raw.charCodeAt(j) <= 32) j--;
+  return raw.charCodeAt(j) === 125 /* '}' */;
 }
 
 function finiteNonNegative(value: unknown): number | undefined {
@@ -328,19 +718,51 @@ class OpenAiChatDecoder implements StreamDecoder {
   finished = false;
   pendingUsage?: Usage;
   private readonly pendingCalls = new Map<number, PendingToolCall>();
+  private readonly rawIndexRemap = new Map<number, number>();
   private readonly emittedIndices = new Set<number>();
   private nextEmitIndex = 0;
+  private maxPendingIndex = -1;
+  private activeToolIndex?: number;
   private readonly thinkSplitter = new ThinkTagSplitter();
   private finishReason: unknown;
+  private sawRefusal = false;
   private toolCallStartEmitted = false;
   private pendingToolCallStartName?: string;
 
-  constructor(private readonly providerId: string) {}
+  constructor(
+    private readonly providerId: string,
+    private readonly apiKey?: string,
+  ) {}
 
   consumeStartedToolCallName(): string | undefined {
     const name = this.pendingToolCallStartName;
     this.pendingToolCallStartName = undefined;
     return name;
+  }
+
+  private findPendingIndexById(id: string): number | undefined {
+    if (!id) return undefined;
+    for (const p of this.pendingCalls.values()) {
+      if (p.id === id) return p.index;
+    }
+    return undefined;
+  }
+
+  private maybeEmitToolCallStart(out: StreamEvent[], force = false): void {
+    if (this.toolCallStartEmitted || this.pendingCalls.size === 0) return;
+    let lowest: PendingToolCall | undefined;
+    for (const tc of this.pendingCalls.values()) {
+      if (force && tc.name) tc.nameComplete = true;
+      if (!lowest || tc.index < lowest.index) {
+        lowest = tc;
+      }
+    }
+    if (!lowest || !lowest.name || !lowest.nameComplete) return;
+    for (const part of this.thinkSplitter.finish()) {
+      out.push(part);
+    }
+    this.toolCallStartEmitted = true;
+    this.pendingToolCallStartName = lowest.name;
   }
 
   private mergePendingUsage(next: Usage): void {
@@ -365,17 +787,14 @@ class OpenAiChatDecoder implements StreamDecoder {
   private flushReadyContiguousToolCalls(out: StreamEvent[]): void {
     while (this.pendingCalls.has(this.nextEmitIndex)) {
       const tc = this.pendingCalls.get(this.nextEmitIndex)!;
-      let hasHigherIndex = false;
-      for (const k of this.pendingCalls.keys()) {
-        if (k > tc.index) {
-          hasHigherIndex = true;
-          break;
-        }
-      }
-      if (!hasHigherIndex || this.emittedIndices.has(tc.index)) break;
+      if (this.maxPendingIndex <= tc.index || this.emittedIndices.has(tc.index)) break;
       if (!tc.id || !isValidFunctionName(tc.name)) break;
+      if (tc.lastFailedArgsLen === tc.args.length || !mayBeCompleteJsonObject(tc.args)) break;
       const args = parseCompleteToolArgs(tc.args);
-      if (!args) break;
+      if (!args) {
+        tc.lastFailedArgsLen = tc.args.length;
+        break;
+      }
       for (const part of this.thinkSplitter.finish()) {
         out.push(part);
       }
@@ -394,6 +813,15 @@ class OpenAiChatDecoder implements StreamDecoder {
   }
 
   private flushTerminalToolCalls(out: StreamEvent[]): void {
+    const isTruncated = !this.finished && (this.finishReason === undefined || this.finishReason === null);
+    if (
+      isTruncated ||
+      this.finishReason === 'content_filter' ||
+      this.finishReason === 'refusal' ||
+      this.finishReason === 'pause_turn'
+    ) {
+      return;
+    }
     const sorted = [...this.pendingCalls.values()].sort((a, b) => a.index - b.index);
     let flushedSplitter = false;
     for (const tc of sorted) {
@@ -427,7 +855,15 @@ class OpenAiChatDecoder implements StreamDecoder {
     if (!trimmed) return [];
     if (trimmed === '[DONE]') {
       this.finished = true;
-      return [];
+      const out: StreamEvent[] = [];
+      if (
+        this.finishReason !== 'content_filter' &&
+        this.finishReason !== 'refusal' &&
+        this.finishReason !== 'pause_turn'
+      ) {
+        this.maybeEmitToolCallStart(out, true);
+      }
+      return out;
     }
 
     const parsed = safeJson(trimmed);
@@ -435,7 +871,7 @@ class OpenAiChatDecoder implements StreamDecoder {
     const chunk = parsed as Record<string, unknown>;
 
     if (chunk.error) {
-      const msg = pickErrorMessage(chunk) ?? 'Upstream stream error';
+      const msg = redactApiKey(pickErrorMessage(chunk) ?? 'Upstream stream error', this.apiKey);
       throw new ProviderError(msg, null, true, this.providerId);
     }
 
@@ -501,6 +937,7 @@ class OpenAiChatDecoder implements StreamDecoder {
           }
         }
         if (typeof delta.refusal === 'string' && delta.refusal.length > 0) {
+          this.sawRefusal = true;
           for (const part of this.thinkSplitter.finish()) {
             out.push(part);
           }
@@ -508,32 +945,66 @@ class OpenAiChatDecoder implements StreamDecoder {
         }
 
         if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
-          const nextSlot = () => {
-            let max = -1;
-            for (const k of this.pendingCalls.keys()) {
-              if (k > max) max = k;
-            }
-            return max + 1;
-          };
           for (const item of delta.tool_calls) {
             if (!item || typeof item !== 'object') continue;
             const tc = item as Record<string, unknown>;
             const incomingId = typeof tc.id === 'string' && tc.id ? tc.id : '';
-            let idx = typeof tc.index === 'number' ? tc.index : -1;
-            if (idx < 0) {
-              // When index is omitted (e.g., Gemini OpenAI-compat), match by id or allocate a new slot.
-              const byId = incomingId ? [...this.pendingCalls.values()].find((p) => p.id === incomingId) : undefined;
-              idx = byId ? byId.index : nextSlot();
+            const rawIdx = typeof tc.index === 'number' && Number.isInteger(tc.index) && tc.index >= 0 ? tc.index : -1;
+            let idx: number;
+            if (rawIdx < 0) {
+              // When index is omitted (e.g., Gemini OpenAI-compat), match by id, continue the
+              // open active tool call if id is also omitted, or allocate a new slot.
+              const matchedIdx = this.findPendingIndexById(incomingId);
+              if (matchedIdx !== undefined) {
+                idx = matchedIdx;
+              } else if (
+                !incomingId &&
+                this.activeToolIndex !== undefined &&
+                !this.emittedIndices.has(this.activeToolIndex)
+              ) {
+                idx = this.activeToolIndex;
+              } else if (
+                !incomingId &&
+                this.activeToolIndex !== undefined &&
+                !(
+                  tc.function &&
+                  typeof tc.function === 'object' &&
+                  typeof (tc.function as Record<string, unknown>).name === 'string' &&
+                  ((tc.function as Record<string, unknown>).name as string).length > 0
+                ) &&
+                (
+                  !tc.function ||
+                  typeof tc.function !== 'object' ||
+                  typeof (tc.function as Record<string, unknown>).arguments !== 'string' ||
+                  ((tc.function as Record<string, unknown>).arguments as string).trim() === ''
+                )
+              ) {
+                // Ignore trailing empty/whitespace-only delta after active tool call flushed early.
+                continue;
+              } else {
+                idx = this.maxPendingIndex + 1;
+              }
             } else {
+              idx = this.rawIndexRemap.get(rawIdx) ?? rawIdx;
               const existing = this.pendingCalls.get(idx);
               if (existing && incomingId && existing.id && existing.id !== incomingId) {
-                idx = nextSlot();
+                const matchedIdx = this.findPendingIndexById(incomingId);
+                idx = matchedIdx !== undefined ? matchedIdx : this.maxPendingIndex + 1;
+                this.rawIndexRemap.set(rawIdx, idx);
               }
             }
+            if (this.activeToolIndex !== undefined && this.activeToolIndex !== idx) {
+              const prev = this.pendingCalls.get(this.activeToolIndex);
+              if (prev && prev.name) {
+                prev.nameComplete = true;
+              }
+            }
+            this.activeToolIndex = idx;
             let acc = this.pendingCalls.get(idx);
             if (!acc) {
               acc = { index: idx, id: '', name: '', args: '' };
               this.pendingCalls.set(idx, acc);
+              if (idx > this.maxPendingIndex) this.maxPendingIndex = idx;
             }
             if (incomingId) acc.id = incomingId;
             if (tc.extra_content && typeof tc.extra_content === 'object' && !Array.isArray(tc.extra_content)) {
@@ -544,18 +1015,11 @@ class OpenAiChatDecoder implements StreamDecoder {
               if (typeof fn.name === 'string' && fn.name) acc.name += fn.name;
               if (typeof fn.arguments === 'string') acc.args += fn.arguments;
             }
-            if (
-              !this.toolCallStartEmitted &&
-              acc.name &&
-              (acc.args.length > 0 || !'SendToUser'.startsWith(acc.name))
-            ) {
-              for (const part of this.thinkSplitter.finish()) {
-                out.push(part);
-              }
-              this.toolCallStartEmitted = true;
-              this.pendingToolCallStartName = acc.name;
+            if (acc.name && acc.args.length > 0) {
+              acc.nameComplete = true;
             }
           }
+          this.maybeEmitToolCallStart(out, false);
           if (this.finishReason === undefined || this.finishReason === null) {
             this.flushReadyContiguousToolCalls(out);
           }
@@ -564,6 +1028,13 @@ class OpenAiChatDecoder implements StreamDecoder {
 
       if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
         this.finishReason = choice.finish_reason;
+        if (
+          this.finishReason !== 'content_filter' &&
+          this.finishReason !== 'refusal' &&
+          this.finishReason !== 'pause_turn'
+        ) {
+          this.maybeEmitToolCallStart(out, true);
+        }
         this.flushTerminalToolCalls(out);
       }
     }
@@ -586,7 +1057,7 @@ class OpenAiChatDecoder implements StreamDecoder {
     }
     return {
       events,
-      stopReason: mapFinishReason(this.finishReason, hasToolCalls),
+      stopReason: mapFinishReason(this.finishReason, hasToolCalls, this.finished, this.sawRefusal),
     };
   }
 }
@@ -631,14 +1102,27 @@ export function createOpenAiChatProvider(
 
       const staticSys = extractStaticSystemPrompt(req.messages);
       const firstUser = req.messages.find((m): m is Extract<ChatMessage, { role: 'user' }> => m.role === 'user');
+      const firstUserKeyInput = !firstUser
+        ? undefined
+        : !firstUser.images || firstUser.images.length === 0
+          ? firstUser.content
+          : {
+              content: firstUser.content,
+              images: firstUser.images.map((img) => ({
+                mimeType: img.mimeType,
+                sha256: createHash('sha256').update(img.base64).digest('hex').slice(0, 16),
+              })),
+            };
       const tenantKey =
         typeof req.metadata?.tenantKey === 'string' && req.metadata.tenantKey.trim()
           ? req.metadata.tenantKey.trim()
           : typeof req.metadata?.userId === 'string' && req.metadata.userId.trim()
             ? req.metadata.userId.trim()
             : '';
-      const hasAgentId =
-        typeof req.metadata?.agentId === 'string' && req.metadata.agentId.trim().length > 0;
+      const rawAgentId = typeof req.metadata?.agentId === 'string' ? req.metadata.agentId.trim() : '';
+      const rawBotId = typeof req.metadata?.botId === 'string' ? req.metadata.botId.trim() : '';
+      const hasAgentId = rawAgentId.length > 0;
+      const isGroupSpeaker = Boolean(rawBotId && rawAgentId && rawBotId !== rawAgentId);
       const reqScenario = typeof req.metadata?.scenario === 'string' ? req.metadata.scenario : '';
       const isCohortEligibleScenario = !reqScenario || reqScenario === 'chat' || reqScenario === 'voiceCall';
       const isIsolatedWorker =
@@ -651,36 +1135,33 @@ export function createOpenAiChatProvider(
         tenantKey.length > 0 &&
         req.metadata?.sidecar !== true &&
         !isIsolatedWorker &&
+        !isGroupSpeaker &&
         isCohortEligibleScenario &&
         !isLoopback &&
         !isGeminiOpenAi &&
         !isCursor &&
         !isGitHubCopilot &&
+        hasAgentId &&
         staticSys.length >= 512;
-      const mappedTools =
-        req.tools && req.tools.length > 0
-          ? sortToolsDeterministically(req.tools, req.toolOrder).map((t) => ({
-              type: 'function',
-              function: {
-                name: t.name,
-                description: t.description,
-                parameters: t.parameters,
-              },
-            }))
-          : undefined;
-      const toolsDigest = mappedTools
-        ? createHash('sha256').update(JSON.stringify(mappedTools)).digest('hex').slice(0, 24)
-        : undefined;
-      const sessionKey = useCohortKey
-        ? computeCohortPromptCacheKey(req.model, staticSys, req.metadata, toolsDigest)
-        : hasAgentId || (isCursor && req.promptCache)
-          ? computeSessionPromptCacheKey(
-              req.model,
-              staticSys || undefined,
-              firstUser?.content ?? undefined,
-              req.metadata,
-            )
-          : undefined;
+      const { mappedTools, toolsDigest } = resolveMappedToolsAndDigest(
+        req.tools,
+        req.toolOrder,
+        req.baseToolCount,
+        useCohortKey,
+      );
+      const sessionKey =
+        req.promptCache === false
+          ? undefined
+          : useCohortKey
+            ? getCachedCohortPromptCacheKey(req.model, staticSys, req.metadata, tenantKey, toolsDigest)
+            : hasAgentId || Boolean(req.promptCache)
+              ? computeSessionPromptCacheKey(
+                  req.model,
+                  staticSys || undefined,
+                  firstUserKeyInput,
+                  req.metadata,
+                )
+              : undefined;
 
       const buildHeaders = (_body: Record<string, unknown>): Record<string, string> => {
         const headers: Record<string, string> = {};
@@ -807,26 +1288,91 @@ export function createOpenAiChatProvider(
           /(?:claude|anthropic|gemini)/i.test(req.model) &&
           !adaptation.dropped.has('cache_control')
         ) {
-          // Attach up to 2 explicit ephemeral cache breakpoints (system + last non-reminder user/tool block).
-          let marked = 0;
+          // Attach up to 3 explicit ephemeral cache breakpoints (system + firstUser + lastStable)
+          // so Step 0's user0 wire format stays consistent on Step 1+.
           const sysMsg = mappedMessages.find((m) => m.role === 'system' && typeof m.content === 'string' && m.content.length > 0);
           if (sysMsg) {
-            sysMsg.content = [
-              { type: 'text', text: sysMsg.content, cache_control: { type: 'ephemeral' } },
-            ];
-            marked += 1;
+            const sysText = sysMsg.content as string;
+            const sourceSysMsg = req.messages.find(
+              (m): m is Extract<ChatMessage, { role: 'system' }> =>
+                m.role === 'system' &&
+                m.content.length > 0 &&
+                m.volatileTail !== true &&
+                !isCompactionSummarySystemContent(m.content),
+            );
+            const prefixLen =
+              sourceSysMsg &&
+              typeof sourceSysMsg.cachePrefixLength === 'number' &&
+              sourceSysMsg.cachePrefixLength > 0 &&
+              sourceSysMsg.cachePrefixLength < sourceSysMsg.content.length &&
+              sysText.startsWith(sourceSysMsg.content)
+                ? sourceSysMsg.cachePrefixLength
+                : undefined;
+            sysMsg.content =
+              prefixLen !== undefined
+                ? [
+                    { type: 'text', text: sysText.slice(0, prefixLen), cache_control: { type: 'ephemeral' } },
+                    { type: 'text', text: sysText.slice(prefixLen) },
+                  ]
+                : [
+                    { type: 'text', text: sysText, cache_control: { type: 'ephemeral' } },
+                  ];
           }
-          if (marked < 2) {
-            for (let i = mappedMessages.length - 1; i >= 0; i--) {
-              const m = mappedMessages[i]!;
-              if (m.role !== 'user' && m.role !== 'tool') continue;
-              if (typeof m.content !== 'string' || !m.content.trim()) continue;
-              if (/^\s*<(?:system-reminder|system-message)>[\s\S]*<\/(?:system-reminder|system-message)>\s*$/i.test(m.content)) continue;
+          const isSystemReminderOnly = (text: string): boolean =>
+            /^\s*<(?:system-reminder|system-message)>[\s\S]*<\/(?:system-reminder|system-message)>\s*$/i.test(text);
+          const markMessageCacheControl = (m: Record<string, unknown>): boolean => {
+            if (typeof m.content === 'string') {
+              if (!m.content.trim() || isSystemReminderOnly(m.content)) return false;
               m.content = [
                 { type: 'text', text: m.content, cache_control: { type: 'ephemeral' } },
               ];
+              return true;
+            }
+            if (Array.isArray(m.content) && m.content.length > 0) {
+              const parts = m.content as Array<Record<string, unknown>>;
+              let targetPart: Record<string, unknown> | undefined;
+              for (let pi = parts.length - 1; pi >= 0; pi--) {
+                const part = parts[pi];
+                if (
+                  part &&
+                  part.type === 'text' &&
+                  typeof part.text === 'string' &&
+                  part.text.trim() &&
+                  !isSystemReminderOnly(part.text)
+                ) {
+                  targetPart = part;
+                  break;
+                }
+              }
+              if (!targetPart) {
+                for (let pi = parts.length - 1; pi >= 0; pi--) {
+                  const part = parts[pi];
+                  if (part && part.type !== 'text') {
+                    targetPart = part;
+                    break;
+                  }
+                }
+              }
+              if (!targetPart) return false;
+              targetPart.cache_control = { type: 'ephemeral' };
+              return true;
+            }
+            return false;
+          };
+          let firstUserMsg: Record<string, unknown> | undefined;
+          for (let i = 0; i < mappedMessages.length; i++) {
+            const m = mappedMessages[i]!;
+            if (m.role !== 'user') continue;
+            if (markMessageCacheControl(m)) {
+              firstUserMsg = m;
               break;
             }
+          }
+          for (let i = mappedMessages.length - 1; i >= 0; i--) {
+            const m = mappedMessages[i]!;
+            if (m.role !== 'user' && m.role !== 'tool') continue;
+            if (m === firstUserMsg) break;
+            if (markMessageCacheControl(m)) break;
           }
         }
         const payload: Record<string, unknown> = {
@@ -1003,7 +1549,7 @@ export function createOpenAiChatProvider(
           idleTimeoutMs: req.idleTimeoutMs,
           onToolCallStart: req.onToolCallStart,
         },
-        new OpenAiChatDecoder(cfg.id),
+        new OpenAiChatDecoder(cfg.id, cfg.apiKey),
       );
     },
   };

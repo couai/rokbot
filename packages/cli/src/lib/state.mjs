@@ -136,6 +136,10 @@ export function renderNativeEnv({
 export const DEFAULT_HOST_IMAGE = 'ghcr.io/hongfaqiu/rokbot-host:latest';
 export const DEFAULT_BOX_IMAGE = 'ghcr.io/hongfaqiu/rokbot-box:latest';
 
+function yamlDoubleQuote(value) {
+  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
 export function renderDockerCompose({
   port = DEFAULT_NATIVE_PORT,
   publicUrl = '',
@@ -147,12 +151,17 @@ export function renderDockerCompose({
   boxContainer = 'rokbot-box',
 } = {}) {
   const resolvedPublic = publicUrl || `http://127.0.0.1:${port}`;
+  const safeTailcatPublicDir =
+    tailcatPublicDir === undefined || tailcatPublicDir === null ? '' : String(tailcatPublicDir);
+  if (/[\u0000-\u001f\u007f]/.test(safeTailcatPublicDir)) {
+    throw new Error('tailcatPublicDir 不能包含控制字符或换行符');
+  }
   const hostVolumes = ['      - host-data:/data'];
   if (withDockerSock) {
     hostVolumes.push('      - /var/run/docker.sock:/var/run/docker.sock');
   }
-  if (tailcatPublicDir) {
-    hostVolumes.push(`      - ${tailcatPublicDir}:/tailcat-public:ro`);
+  if (safeTailcatPublicDir) {
+    hostVolumes.push(`      - ${yamlDoubleQuote(`${safeTailcatPublicDir}:/tailcat-public:ro`)}`);
   }
   return `name: rokbot
 
@@ -163,7 +172,7 @@ services:
     environment:
       BOXD_TOKEN: \${BOXD_TOKEN}
       BOXD_SCREEN_GEOMETRY: \${BOXD_SCREEN_GEOMETRY:-1280x800}
-      BOXD_FS_ROOTS: /home/box:/workspace:/tmp:/data/agents:/data/user-memory
+      BOXD_FS_ROOTS: /home/box:/workspace:/tmp
       BOXD_FORK_MAX: \${BOXD_FORK_MAX:-8}
       TZ: ${tz}
     ports:
@@ -174,7 +183,6 @@ services:
     volumes:
       - box-workspace:/workspace
       - box-home:/home/box
-      - host-data:/data:ro
     shm_size: "1gb"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:1337/health >/dev/null || exit 1"]
@@ -211,7 +219,7 @@ services:
       ROKBOT_BOX_VNC_URL: http://box:6081
       ROKBOT_BOX_TOKEN: \${BOXD_TOKEN}
       ROKBOT_DEMO_LLM: "0"
-      ROKBOT_HOST_MEMORY_MOUNTS: "1"${tailcatPublicDir ? '\n      ROKBOT_TAILCAT_EXTERNAL_DIR: /tailcat-public' : ''}
+      ROKBOT_HOST_MEMORY_MOUNTS: "0"${tailcatPublicDir ? '\n      ROKBOT_TAILCAT_EXTERNAL_DIR: /tailcat-public' : ''}
     volumes:
 ${hostVolumes.join('\n')}
     restart: unless-stopped

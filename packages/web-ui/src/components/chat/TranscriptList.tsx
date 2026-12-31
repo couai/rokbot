@@ -19,10 +19,12 @@ import { useSessionStore } from '@/stores/session-store';
 import { useUiStore, type LightboxImageItem, type RightPanelTab } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { BotActivityRow, hasVisibleStreamingMessage, inferActiveTranscriptRun } from './BotActivityRow';
+import { audioPlaybackCoordinator } from './AudioWaveformBubble';
 import {
   ApprovalStackCard,
   TranscriptEntryCard,
   extractToolScreenshotUrl,
+  extractVoiceMemoPlaylistItems,
   type RenderRowItem,
 } from './TranscriptEntryCard';
 
@@ -32,6 +34,7 @@ const BASE_FIRST_INDEX = 100_000;
 const VIRTUOSO_OVERSCAN_DESKTOP = { top: 1200, bottom: 1000 };
 const VIRTUOSO_OVERSCAN_MOBILE = { top: 500, bottom: 600 };
 const VIRTUOSO_OVERSCAN_COMPACT = { top: 600, bottom: 800 };
+const VIRTUOSO_OVERSCAN_INACTIVE = { top: 0, bottom: 0 };
 
 function isSameLocalDay(tsA: number, tsB: number): boolean {
   if (Math.abs(tsA - tsB) < 60_000) return true;
@@ -191,6 +194,88 @@ export function findJumpTargetInTranscript(
   return null;
 }
 
+function recordRowIdsToDivider(
+  row: VirtuosoRowItem,
+  dividerId: string,
+  map: Map<string, string>,
+): void {
+  if (row.kind === 'entry') {
+    if (row.entry.id) map.set(row.entry.id, dividerId);
+    if (row.mergedEntries) {
+      for (const m of row.mergedEntries) {
+        if (m.id) map.set(m.id, dividerId);
+      }
+    }
+    return;
+  }
+  if (row.kind === 'tool-media') {
+    map.set(row.id, dividerId);
+    return;
+  }
+  if (row.kind === 'agent-comm-group') {
+    map.set(row.id, dividerId);
+    for (const sub of row.entries) {
+      if (sub.id) map.set(sub.id, dividerId);
+    }
+    return;
+  }
+  if (row.kind === 'approval-stack') {
+    map.set(row.id, dividerId);
+    for (const app of row.approvals) {
+      if (app.id) map.set(app.id, dividerId);
+    }
+  }
+}
+
+function resolveTopicDividerIdForTarget(
+  targetId: string,
+  entries: ReadonlyArray<TolerantTranscriptEntry>,
+  entryDividerMap: ReadonlyMap<string, string>,
+): string | null {
+  if (!targetId || entryDividerMap.size === 0) return null;
+  const direct = entryDividerMap.get(targetId);
+  if (direct) return direct;
+
+  const rawIdx = entries.findIndex((e) => e.id === targetId);
+  if (rawIdx < 0) return null;
+
+  const rawEntry = entries[rawIdx]!;
+  if (rawEntry.kind === 'topic-divider') return null;
+
+  if (rawEntry.kind === 'tool-result') {
+    const tr = rawEntry as { toolCallId?: string; callId?: string };
+    const tcKey = tr.toolCallId ?? tr.callId;
+    if (tcKey) {
+      const byTc = entryDividerMap.get(tcKey);
+      if (byTc) return byTc;
+    }
+  }
+
+  if (
+    rawEntry.kind === 'tool-result' ||
+    rawEntry.kind === 'tool-call' ||
+    rawEntry.kind === 'reasoning' ||
+    !isEntryRenderable(rawEntry)
+  ) {
+    for (let i = rawIdx + 1; i < entries.length; i += 1) {
+      const candidate = entries[i]!;
+      if (candidate.kind === 'topic-divider') break;
+      if (candidate.id && entryDividerMap.has(candidate.id)) {
+        return entryDividerMap.get(candidate.id)!;
+      }
+    }
+    for (let i = rawIdx - 1; i >= 0; i -= 1) {
+      const candidate = entries[i]!;
+      if (candidate.kind === 'topic-divider') break;
+      if (candidate.id && entryDividerMap.has(candidate.id)) {
+        return entryDividerMap.get(candidate.id)!;
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Inserts a `"queued"` divider row immediately before the first queued optimistic message.
  */
@@ -212,28 +297,45 @@ export function withQueuedDivider(rows: VirtuosoRowItem[]): VirtuosoRowItem[] {
 }
 
 export function computeNextPrependedCount(
-  prev: { firstId: string | null; count: number; prependedCount: number },
+  prev: { firstId: string | null; count: number; prependedCount: number; rowIds?: ReadonlySet<string> },
   currentRows: ReadonlyArray<{ id: string }>,
-): { firstId: string | null; count: number; prependedCount: number } {
+): { firstId: string | null; count: number; prependedCount: number; rowIds: ReadonlySet<string> } {
   if (currentRows.length === 0) {
-    return { firstId: null, count: 0, prependedCount: 0 };
+    return { firstId: null, count: 0, prependedCount: 0, rowIds: new Set() };
   }
+  const curRowIds = new Set(currentRows.map((r) => r.id));
   const curFirstId = currentRows[0]!.id;
   if (!prev.firstId || prev.count === 0) {
-    return { firstId: curFirstId, count: currentRows.length, prependedCount: 0 };
+    return { firstId: curFirstId, count: currentRows.length, prependedCount: 0, rowIds: curRowIds };
   }
   if (curFirstId === prev.firstId) {
-    return { firstId: curFirstId, count: currentRows.length, prependedCount: prev.prependedCount };
+    return {
+      firstId: curFirstId,
+      count: currentRows.length,
+      prependedCount: prev.prependedCount,
+      rowIds: curRowIds,
+    };
   }
   const shiftedIdx = currentRows.findIndex((r) => r.id === prev.firstId);
-  if (shiftedIdx > 0 && currentRows.length >= prev.count + shiftedIdx) {
+  if (shiftedIdx > 0) {
     return {
       firstId: curFirstId,
       count: currentRows.length,
       prependedCount: prev.prependedCount + shiftedIdx,
+      rowIds: curRowIds,
     };
   }
-  return { firstId: curFirstId, count: currentRows.length, prependedCount: 0 };
+  // Keep prependedCount monotonic when surviving rows still overlap (e.g. topic collapse or
+  // leading filter/reconcile shrink) so firstItemIndex never increases and remounts Virtuoso.
+  if (prev.rowIds && currentRows.some((r) => prev.rowIds!.has(r.id))) {
+    return {
+      firstId: curFirstId,
+      count: currentRows.length,
+      prependedCount: prev.prependedCount,
+      rowIds: curRowIds,
+    };
+  }
+  return { firstId: curFirstId, count: currentRows.length, prependedCount: 0, rowIds: curRowIds };
 }
 
 function getRowTimestampMs(item: VirtuosoRowItem): number {
@@ -298,6 +400,309 @@ function getBubbleGroupKey(item: VirtuosoRowItem | undefined): { side: 'user' | 
     return { side: 'assistant', key: speaker };
   }
   return null;
+}
+
+function isActiveStreamingTailEntry(entry: TolerantTranscriptEntry | null | undefined): boolean {
+  if (!entry) return false;
+  if (entry.kind !== 'message' && entry.kind !== 'send-message' && entry.kind !== 'agent-message') {
+    return false;
+  }
+  const rec = entry as {
+    role?: string;
+    isStreaming?: boolean;
+    streaming?: boolean;
+    fromAgent?: unknown;
+    toAgent?: unknown;
+  };
+  if (rec.role === 'user') return false;
+  if (rec.isStreaming !== true && rec.streaming !== true) return false;
+  if (rec.fromAgent || rec.toAgent) return false;
+  return true;
+}
+
+function stackPendingApprovals(rows: ReadonlyArray<RenderRowItem>): VirtuosoRowItem[] {
+  const list: VirtuosoRowItem[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    if (row.kind === 'entry' && row.entry.kind === 'approval') {
+      const apr = row.entry as ApprovalTranscriptEntry;
+      const isPending =
+        apr.status === 'pending' &&
+        (!apr.expiresAtMs || Date.now() < apr.expiresAtMs);
+      if (isPending) {
+        const stack: ApprovalTranscriptEntry[] = [apr];
+        let j = i + 1;
+        while (j < rows.length) {
+          const nextRow = rows[j]!;
+          if (nextRow.kind !== 'entry' || nextRow.entry.kind !== 'approval') break;
+          const nextApr = nextRow.entry as ApprovalTranscriptEntry;
+          const nextPending =
+            nextApr.status === 'pending' &&
+            (!nextApr.expiresAtMs || Date.now() < nextApr.expiresAtMs);
+          if (!nextPending) break;
+          if (apr.approvalGroupId && nextApr.approvalGroupId && apr.approvalGroupId !== nextApr.approvalGroupId) {
+            break;
+          }
+          stack.push(nextApr);
+          j += 1;
+        }
+        if (stack.length >= 2) {
+          list.push({
+            kind: 'approval-stack',
+            id: `approval-stack-${apr.id}`,
+            timestampMs: apr.timestampMs ?? Date.now(),
+            approvals: stack,
+          });
+          i = j - 1;
+          continue;
+        }
+      }
+    }
+    list.push(row);
+  }
+  return list;
+}
+
+function buildTranscriptRowsFromEntries(
+  entries: ReadonlyArray<TolerantTranscriptEntry>,
+  agentId: string,
+  streamingRepliesEnabled: boolean,
+  entryRowWrapperCache: WeakMap<TolerantTranscriptEntry, RenderRowItem>,
+): {
+  transcriptRows: RenderRowItem[];
+  allImages: LightboxImageItem[];
+  toolSteps: Array<{ call: ToolCallTranscriptEntry; result?: ToolResultTranscriptEntry }>;
+} {
+  const rawVisible = entries.filter((e) => {
+    if (!isEntryRenderable(e)) return false;
+    if (!streamingRepliesEnabled) {
+      const rec = e as { role?: string; isStreaming?: boolean; streaming?: boolean };
+      if (
+        rec.role !== 'user' &&
+        (e.kind === 'message' || e.kind === 'send-message' || e.kind === 'agent-message') &&
+        (rec.isStreaming === true || rec.streaming === true)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  // Suppress already-persisted phantom "[Voice note]: ..." text echo rows that directly follow
+  // an assistant voice-memo bubble with the matching transcript (without mutating DB rows).
+  const voiceEchoPrefixRe =
+    /^\[(?:voice\s*note|voice\s*memo|语音|语音条|语音消息)\]\s*[:：]\s*/i;
+  const stripProsody = (s: string): string =>
+    s
+      .replace(/\[[\u4e00-\u9fff]{1,8}\]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const unwrapVoiceEcho = (s: string): string => {
+    let out = s.replace(/\s+/g, ' ').trim();
+    let prev = '';
+    while (out && out !== prev) {
+      prev = out;
+      out = out.replace(voiceEchoPrefixRe, '').trim();
+    }
+    if (out.length >= 2) {
+      const pairs: ReadonlyArray<[string, string]> = [
+        ['"', '"'],
+        ["'", "'"],
+        ['\u201c', '\u201d'],
+        ['\u300c', '\u300d'],
+      ];
+      for (const [open, close] of pairs) {
+        if (out.startsWith(open) && out.endsWith(close)) {
+          out = out.slice(open.length, out.length - close.length).trim();
+          break;
+        }
+      }
+    }
+    return out.replace(/\s+/g, ' ').trim();
+  };
+  const visible: TolerantTranscriptEntry[] = [];
+  let lastVoiceTranscript: string | null = null;
+  for (const e of rawVisible) {
+    if (e.kind === 'message') {
+      const role = (e as { role?: string }).role;
+      if (role === 'user') {
+        lastVoiceTranscript = null;
+      }
+      visible.push(e);
+      continue;
+    }
+    if (e.kind === 'send-message') {
+      const sm = e as {
+        streaming?: boolean;
+        voice_memo?: boolean;
+        voiceMemo?: boolean;
+        message?: {
+          type?: string;
+          voice_memo?: boolean;
+          voiceMemo?: boolean;
+          content?: unknown;
+          text?: unknown;
+          attachments?: Array<{ kind?: string; transcript?: string }>;
+        };
+      };
+      const atts = Array.isArray(sm.message?.attachments) ? sm.message!.attachments : [];
+      const isVoice =
+        Boolean(sm.voice_memo || sm.voiceMemo || sm.message?.voice_memo || sm.message?.voiceMemo) ||
+        sm.message?.type === 'voice';
+      if (isVoice) {
+        const transcript = atts
+          .map((a) => (typeof a?.transcript === 'string' ? a.transcript.replace(/\s+/g, ' ').trim() : ''))
+          .find((t) => t.length > 0);
+        lastVoiceTranscript = transcript || null;
+        visible.push(e);
+        continue;
+      }
+      if (!sm.streaming && atts.length === 0 && lastVoiceTranscript) {
+        const rawText =
+          typeof sm.message?.content === 'string'
+            ? sm.message.content
+            : typeof sm.message?.text === 'string'
+              ? sm.message.text
+              : '';
+        const trimmed = rawText.trim();
+        if (voiceEchoPrefixRe.test(trimmed)) {
+          const unwrapped = unwrapVoiceEcho(trimmed);
+          const prevUnwrapped = unwrapVoiceEcho(lastVoiceTranscript);
+          const matches =
+            !unwrapped ||
+            unwrapped === lastVoiceTranscript ||
+            unwrapped === prevUnwrapped ||
+            (stripProsody(unwrapped).length > 0 &&
+              stripProsody(unwrapped) === stripProsody(prevUnwrapped));
+          if (matches) {
+            continue;
+          }
+        }
+        if (trimmed) {
+          lastVoiceTranscript = null;
+        }
+      }
+    }
+    visible.push(e);
+  }
+  const resultMap = new Map<string, ToolResultTranscriptEntry>();
+  for (const e of visible) {
+    if (e.kind === 'tool-result') {
+      const tr = e as ToolResultTranscriptEntry;
+      const key = tr.toolCallId ?? tr.callId;
+      if (key) resultMap.set(key, tr);
+    }
+  }
+
+  const items: RenderRowItem[] = [];
+  const images: LightboxImageItem[] = [];
+  const steps: Array<{ call: ToolCallTranscriptEntry; result?: ToolResultTranscriptEntry }> = [];
+  let pendingCommRun: TolerantTranscriptEntry[] = [];
+
+  const flushCommRun = () => {
+    if (pendingCommRun.length === 0) return;
+    const first = pendingCommRun[0]!;
+    items.push({
+      kind: 'agent-comm-group',
+      id: `comm-${first.id ?? first.seq ?? items.length}`,
+      timestampMs: first.timestampMs ?? Date.now(),
+      entries: pendingCommRun,
+    });
+    pendingCommRun = [];
+  };
+
+  for (const e of visible) {
+    if (e.kind === 'tool-result') continue;
+    // Keep inline chat clean like mobile: active reasoning drives living BotActivityRow instead of a standalone "已思考" card.
+    if (e.kind === 'reasoning') continue;
+
+    if (e.kind === 'tool-call') {
+      flushCommRun();
+      const tc = e as ToolCallTranscriptEntry;
+      const callKey = tc.toolCallId ?? tc.callId ?? tc.id;
+      const paired = callKey ? resultMap.get(callKey) : undefined;
+      steps.push({ call: tc, result: paired });
+      const shotUrl = extractToolScreenshotUrl(paired);
+      if (shotUrl) {
+        const shotName = `${tc.name ?? tc.toolName ?? 'screenshot'}.png`;
+        items.push({
+          kind: 'tool-media',
+          id: tc.id,
+          timestampMs: tc.timestampMs ?? Date.now(),
+          imageUrl: shotUrl,
+          name: shotName,
+        });
+        images.push({
+          id: `tool-${tc.id}`,
+          name: shotName,
+          src: shotUrl,
+          agentId,
+        });
+      }
+      continue;
+    }
+
+    const rawComm = e as { fromAgent?: unknown; toAgent?: unknown };
+    const refKind = (v: unknown): string => {
+      if (!v) return '';
+      if (typeof v === 'string') return v.toLowerCase() === 'user' ? 'user' : 'agent';
+      if (typeof v === 'object' && v !== null) {
+        const rec = v as { kind?: unknown; id?: unknown; agentId?: unknown };
+        if (typeof rec.kind === 'string') return rec.kind.toLowerCase();
+        const id = typeof rec.id === 'string' ? rec.id : typeof rec.agentId === 'string' ? rec.agentId : '';
+        return id.toLowerCase() === 'user' ? 'user' : 'agent';
+      }
+      return '';
+    };
+    const fromKind = refKind(rawComm.fromAgent);
+    const toKind = refKind(rawComm.toAgent);
+    if (rawComm.toAgent && !rawComm.fromAgent && toKind && toKind !== 'agent' && toKind !== 'cloud-agent') {
+      continue;
+    }
+    if ((rawComm.fromAgent && (fromKind === 'agent' || fromKind === 'cloud-agent')) || (rawComm.toAgent && (toKind === 'agent' || toKind === 'cloud-agent'))) {
+      pendingCommRun.push(e);
+      continue;
+    }
+
+    flushCommRun();
+
+    for (const [attIdx, att] of extractMediaEntryAttachmentsWithCaptions(e).entries()) {
+      if (att.kind === 'image') {
+        images.push({
+          id: `${e.id ?? 'img'}-${attIdx}-${att.name}`,
+          name: att.name,
+          path: att.path,
+          src: att.url ? api.transport.assetUrl(att.url) : '',
+          agentId,
+          ...(att.caption ? { caption: att.caption } : {}),
+        });
+      }
+    }
+
+    const prevRow = items.length > 0 ? items[items.length - 1] : undefined;
+    if (prevRow && prevRow.kind === 'entry') {
+      const prevGroup = prevRow.mergedEntries ?? [prevRow.entry];
+      const prevLast = prevGroup[prevGroup.length - 1]!;
+      if (canMergeConsecutiveImageEntries(prevRow.entry, prevLast, e)) {
+        items[items.length - 1] = {
+          kind: 'entry',
+          entry: prevRow.entry,
+          mergedEntries: [...prevGroup, e],
+        };
+        continue;
+      }
+    }
+
+    let wrapped = entryRowWrapperCache.get(e);
+    if (!wrapped || wrapped.kind !== 'entry' || wrapped.entry !== e || wrapped.mergedEntries) {
+      wrapped = { kind: 'entry', entry: e };
+      entryRowWrapperCache.set(e, wrapped);
+    }
+    items.push(wrapped);
+  }
+
+  flushCommRun();
+  return { transcriptRows: items, allImages: images, toolSteps: steps };
 }
 
 interface TranscriptListProps {
@@ -451,6 +856,14 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       return next;
     });
   }, []);
+  const expandTopicDivider = useCallback((dividerId: string) => {
+    setExpandedTopicDividerIds((prev) => {
+      if (prev.has(dividerId)) return prev;
+      const next = new Set(prev);
+      next.add(dividerId);
+      return next;
+    });
+  }, []);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpLoadAttemptsRef = useRef<{ targetId: string | null; count: number }>({
     targetId: null,
@@ -468,240 +881,120 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     [outboxItems, agentId],
   );
 
-  // Pair tool-call + tool-result for secondary Run Inspector, keep stream clean
-  // (surface screenshots only), and collapse consecutive inter-bot runs.
-  const { transcriptRows, allImages, toolSteps } = useMemo(() => {
-    const rawVisible = entries.filter((e) => {
-      if (!isEntryRenderable(e)) return false;
-      if (!streamingRepliesEnabled) {
-        const rec = e as { role?: string; isStreaming?: boolean; streaming?: boolean };
-        if (
-          rec.role !== 'user' &&
-          (e.kind === 'message' || e.kind === 'send-message' || e.kind === 'agent-message') &&
-          (rec.isStreaming === true || rec.streaming === true)
-        ) {
-          return false;
-        }
-      }
-      return true;
-    });
+  // Split historical completed entries from the active streaming tail entry so token deltas
+  // only recompute the tail row rather than re-processing the full conversation history.
+  const prevHistoricalEntriesRef = useRef<{
+    agentId: string;
+    entries: TolerantTranscriptEntry[];
+  }>({ agentId, entries: EMPTY_ENTRIES });
 
-    // Suppress already-persisted phantom "[Voice note]: ..." text echo rows that directly follow
-    // an assistant voice-memo bubble with the matching transcript (without mutating DB rows).
-    const voiceEchoPrefixRe =
-      /^\[(?:voice\s*note|voice\s*memo|语音|语音条|语音消息)\]\s*[:：]\s*/i;
-    const stripProsody = (s: string): string =>
-      s
-        .replace(/\[[\u4e00-\u9fff]{1,8}\]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-    const unwrapVoiceEcho = (s: string): string => {
-      let out = s.replace(/\s+/g, ' ').trim();
-      let prev = '';
-      while (out && out !== prev) {
-        prev = out;
-        out = out.replace(voiceEchoPrefixRe, '').trim();
-      }
-      if (out.length >= 2) {
-        const pairs: ReadonlyArray<[string, string]> = [
-          ['"', '"'],
-          ["'", "'"],
-          ['\u201c', '\u201d'],
-          ['\u300c', '\u300d'],
-        ];
-        for (const [open, close] of pairs) {
-          if (out.startsWith(open) && out.endsWith(close)) {
-            out = out.slice(open.length, out.length - close.length).trim();
-            break;
-          }
+  const lastRawEntry = entries.length > 0 ? entries[entries.length - 1]! : null;
+  const isStreamingTail = isActiveStreamingTailEntry(lastRawEntry);
+  const historicalPrefixLen = isStreamingTail ? entries.length - 1 : entries.length;
+  const historicalEntries = useMemo(() => {
+    const prev = prevHistoricalEntriesRef.current;
+    if (prev.agentId === agentId && prev.entries.length === historicalPrefixLen) {
+      let same = true;
+      for (let i = historicalPrefixLen - 1; i >= 0; i -= 1) {
+        if (prev.entries[i] !== entries[i]) {
+          same = false;
+          break;
         }
       }
-      return out.replace(/\s+/g, ' ').trim();
-    };
-    const visible: TolerantTranscriptEntry[] = [];
-    let lastVoiceTranscript: string | null = null;
-    for (const e of rawVisible) {
-      if (e.kind === 'message') {
-        const role = (e as { role?: string }).role;
-        if (role === 'user') {
-          lastVoiceTranscript = null;
-        }
-        visible.push(e);
-        continue;
-      }
-      if (e.kind === 'send-message') {
-        const sm = e as {
-          streaming?: boolean;
-          voice_memo?: boolean;
-          voiceMemo?: boolean;
-          message?: {
-            type?: string;
-            voice_memo?: boolean;
-            voiceMemo?: boolean;
-            content?: unknown;
-            text?: unknown;
-            attachments?: Array<{ kind?: string; transcript?: string }>;
-          };
+      if (same) return prev.entries;
+    }
+    const next =
+      historicalPrefixLen === entries.length ? entries : entries.slice(0, historicalPrefixLen);
+    prevHistoricalEntriesRef.current = { agentId, entries: next };
+    return next;
+  }, [agentId, entries, historicalPrefixLen]);
+
+  const streamingTailEntry = isStreamingTail ? lastRawEntry : null;
+  const streamingTailRef = useRef(streamingTailEntry);
+  streamingTailRef.current = streamingTailEntry;
+
+  const {
+    transcriptRows: historicalRows,
+    allImages: historicalImages,
+    toolSteps,
+  } = useMemo(
+    () =>
+      buildTranscriptRowsFromEntries(
+        historicalEntries,
+        agentId,
+        streamingRepliesEnabled,
+        entryRowWrapperCacheRef.current,
+      ),
+    [agentId, historicalEntries, streamingRepliesEnabled],
+  );
+
+  const tailRenderable = Boolean(
+    streamingTailEntry && streamingRepliesEnabled && isEntryRenderable(streamingTailEntry),
+  );
+
+  const streamingTailRow = useMemo<RenderRowItem | null>(() => {
+    if (!tailRenderable || !streamingTailEntry) return null;
+    let wrapped = entryRowWrapperCacheRef.current.get(streamingTailEntry);
+    if (!wrapped || wrapped.kind !== 'entry' || wrapped.entry !== streamingTailEntry || wrapped.mergedEntries) {
+      wrapped = { kind: 'entry', entry: streamingTailEntry };
+      entryRowWrapperCacheRef.current.set(streamingTailEntry, wrapped);
+    }
+    return wrapped;
+  }, [tailRenderable, streamingTailEntry]);
+
+  const transcriptRows = useMemo(() => {
+    if (!streamingTailRow || !streamingTailEntry) return historicalRows;
+    const prevRow = historicalRows.length > 0 ? historicalRows[historicalRows.length - 1] : undefined;
+    if (prevRow && prevRow.kind === 'entry') {
+      const prevGroup = prevRow.mergedEntries ?? [prevRow.entry];
+      const prevLast = prevGroup[prevGroup.length - 1]!;
+      if (canMergeConsecutiveImageEntries(prevRow.entry, prevLast, streamingTailEntry)) {
+        const copy = historicalRows.slice();
+        copy[copy.length - 1] = {
+          kind: 'entry',
+          entry: prevRow.entry,
+          mergedEntries: [...prevGroup, streamingTailEntry],
         };
-        const atts = Array.isArray(sm.message?.attachments) ? sm.message!.attachments : [];
-        const isVoice =
-          Boolean(sm.voice_memo || sm.voiceMemo || sm.message?.voice_memo || sm.message?.voiceMemo) ||
-          sm.message?.type === 'voice';
-        if (isVoice) {
-          const transcript = atts
-            .map((a) => (typeof a?.transcript === 'string' ? a.transcript.replace(/\s+/g, ' ').trim() : ''))
-            .find((t) => t.length > 0);
-          lastVoiceTranscript = transcript || null;
-          visible.push(e);
-          continue;
-        }
-        if (!sm.streaming && atts.length === 0 && lastVoiceTranscript) {
-          const rawText =
-            typeof sm.message?.content === 'string'
-              ? sm.message.content
-              : typeof sm.message?.text === 'string'
-                ? sm.message.text
-                : '';
-          const trimmed = rawText.trim();
-          if (voiceEchoPrefixRe.test(trimmed)) {
-            const unwrapped = unwrapVoiceEcho(trimmed);
-            const prevUnwrapped = unwrapVoiceEcho(lastVoiceTranscript);
-            const matches =
-              !unwrapped ||
-              unwrapped === lastVoiceTranscript ||
-              unwrapped === prevUnwrapped ||
-              (stripProsody(unwrapped).length > 0 &&
-                stripProsody(unwrapped) === stripProsody(prevUnwrapped));
-            if (matches) {
-              continue;
-            }
-          }
-          if (trimmed) {
-            lastVoiceTranscript = null;
-          }
-        }
-      }
-      visible.push(e);
-    }
-    const resultMap = new Map<string, ToolResultTranscriptEntry>();
-    for (const e of visible) {
-      if (e.kind === 'tool-result') {
-        const tr = e as ToolResultTranscriptEntry;
-        const key = tr.toolCallId ?? tr.callId;
-        if (key) resultMap.set(key, tr);
+        return copy;
       }
     }
+    return [...historicalRows, streamingTailRow];
+  }, [historicalRows, streamingTailRow, streamingTailEntry]);
 
-    const items: RenderRowItem[] = [];
-    const images: LightboxImageItem[] = [];
-    const steps: Array<{ call: ToolCallTranscriptEntry; result?: ToolResultTranscriptEntry }> = [];
-    let pendingCommRun: TolerantTranscriptEntry[] = [];
+  const allImages = useMemo(() => {
+    if (!tailRenderable || !streamingTailEntry) return historicalImages;
+    const tailAtts = extractMediaEntryAttachmentsWithCaptions(streamingTailEntry);
+    if (tailAtts.length === 0) return historicalImages;
+    const extra: LightboxImageItem[] = [];
+    for (const [attIdx, att] of tailAtts.entries()) {
+      if (att.kind === 'image') {
+        extra.push({
+          id: `${streamingTailEntry.id ?? 'img'}-${attIdx}-${att.name}`,
+          name: att.name,
+          path: att.path,
+          src: att.url ? api.transport.assetUrl(att.url) : '',
+          agentId,
+          ...(att.caption ? { caption: att.caption } : {}),
+        });
+      }
+    }
+    return extra.length === 0 ? historicalImages : [...historicalImages, ...extra];
+  }, [agentId, historicalImages, tailRenderable, streamingTailEntry]);
 
-    const flushCommRun = () => {
-      if (pendingCommRun.length === 0) return;
-      const first = pendingCommRun[0]!;
-      items.push({
-        kind: 'agent-comm-group',
-        id: `comm-${first.id ?? first.seq ?? items.length}`,
-        timestampMs: first.timestampMs ?? Date.now(),
-        entries: pendingCommRun,
-      });
-      pendingCommRun = [];
+  const voiceMemoPlaylist = useMemo(
+    () => extractVoiceMemoPlaylistItems(agentId, transcriptRows),
+    [agentId, transcriptRows],
+  );
+
+  useEffect(() => {
+    audioPlaybackCoordinator.updatePlaylist(agentId, voiceMemoPlaylist);
+  }, [agentId, voiceMemoPlaylist]);
+
+  useEffect(() => {
+    return () => {
+      audioPlaybackCoordinator.clearPlaylist(agentId);
     };
-
-    for (const e of visible) {
-      if (e.kind === 'tool-result') continue;
-      // Keep inline chat clean like mobile: active reasoning drives living BotActivityRow instead of a standalone "已思考" card.
-      if (e.kind === 'reasoning') continue;
-
-      if (e.kind === 'tool-call') {
-        flushCommRun();
-        const tc = e as ToolCallTranscriptEntry;
-        const callKey = tc.toolCallId ?? tc.callId ?? tc.id;
-        const paired = callKey ? resultMap.get(callKey) : undefined;
-        steps.push({ call: tc, result: paired });
-        const shotUrl = extractToolScreenshotUrl(paired);
-        if (shotUrl) {
-          const shotName = `${tc.name ?? tc.toolName ?? 'screenshot'}.png`;
-          items.push({
-            kind: 'tool-media',
-            id: tc.id,
-            timestampMs: tc.timestampMs ?? Date.now(),
-            imageUrl: shotUrl,
-            name: shotName,
-          });
-          images.push({
-            id: `tool-${tc.id}`,
-            name: shotName,
-            src: shotUrl,
-            agentId,
-          });
-        }
-        continue;
-      }
-
-      const rawComm = e as { fromAgent?: unknown; toAgent?: unknown };
-      const refKind = (v: unknown): string => {
-        if (!v) return '';
-        if (typeof v === 'string') return v.toLowerCase() === 'user' ? 'user' : 'agent';
-        if (typeof v === 'object' && v !== null) {
-          const rec = v as { kind?: unknown; id?: unknown; agentId?: unknown };
-          if (typeof rec.kind === 'string') return rec.kind.toLowerCase();
-          const id = typeof rec.id === 'string' ? rec.id : typeof rec.agentId === 'string' ? rec.agentId : '';
-          return id.toLowerCase() === 'user' ? 'user' : 'agent';
-        }
-        return '';
-      };
-      const fromKind = refKind(rawComm.fromAgent);
-      const toKind = refKind(rawComm.toAgent);
-      if (rawComm.toAgent && !rawComm.fromAgent && toKind && toKind !== 'agent' && toKind !== 'cloud-agent') {
-        continue;
-      }
-      if ((rawComm.fromAgent && (fromKind === 'agent' || fromKind === 'cloud-agent')) || (rawComm.toAgent && (toKind === 'agent' || toKind === 'cloud-agent'))) {
-        pendingCommRun.push(e);
-        continue;
-      }
-
-      flushCommRun();
-
-      for (const [attIdx, att] of extractMediaEntryAttachmentsWithCaptions(e).entries()) {
-        if (att.kind === 'image') {
-          images.push({
-            id: `${e.id ?? 'img'}-${attIdx}-${att.name}`,
-            name: att.name,
-            path: att.path,
-            src: att.url ? api.transport.assetUrl(att.url) : '',
-            agentId,
-            ...(att.caption ? { caption: att.caption } : {}),
-          });
-        }
-      }
-
-      const prevRow = items.length > 0 ? items[items.length - 1] : undefined;
-      if (prevRow && prevRow.kind === 'entry') {
-        const prevGroup = prevRow.mergedEntries ?? [prevRow.entry];
-        const prevLast = prevGroup[prevGroup.length - 1]!;
-        if (canMergeConsecutiveImageEntries(prevRow.entry, prevLast, e)) {
-          items[items.length - 1] = {
-            kind: 'entry',
-            entry: prevRow.entry,
-            mergedEntries: [...prevGroup, e],
-          };
-          continue;
-        }
-      }
-
-      let wrapped = entryRowWrapperCacheRef.current.get(e);
-      if (!wrapped || wrapped.kind !== 'entry' || wrapped.entry !== e || wrapped.mergedEntries) {
-        wrapped = { kind: 'entry', entry: e };
-        entryRowWrapperCacheRef.current.set(e, wrapped);
-      }
-      items.push(wrapped);
-    }
-
-    flushCommRun();
-    return { transcriptRows: items, allImages: images, toolSteps: steps };
-  }, [agentId, entries, streamingRepliesEnabled]);
+  }, [agentId]);
 
   useEffect(() => {
     if (!isActive || !onToolStepsChange) return;
@@ -713,30 +1006,66 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     onToolStepsChange(toolSteps);
   }, [isActive, onToolStepsChange, toolSteps]);
 
-  const { visibleTranscriptRows, topicSegmentCounts } = useMemo(() => {
+  const {
+    visibleHistoricalRows,
+    topicSegmentCounts,
+    collapsedEntryDividerMap,
+    topicEntryDividerMap,
+  } = useMemo(() => {
     const counts = new Map<string, number>();
+    const collapsedMap = new Map<string, string>();
+    const topicMap = new Map<string, string>();
     const out: RenderRowItem[] = [];
     let pendingSegment: RenderRowItem[] = [];
     const jumpTarget = pendingJumpEntryId || highlightedEntryId;
-    const rowMatchesJump = (r: RenderRowItem): boolean => {
-      if (!jumpTarget) return false;
+    const jumpMatchIds = new Set<string>();
+    if (jumpTarget) {
+      jumpMatchIds.add(jumpTarget);
+      const rawJump = historicalEntries.find((e) => e.id === jumpTarget) as
+        | { kind?: string; toolCallId?: string; callId?: string }
+        | undefined;
+      if (rawJump?.kind === 'tool-result') {
+        const tcKey = rawJump.toolCallId ?? rawJump.callId;
+        if (tcKey) jumpMatchIds.add(tcKey);
+      }
+    }
+    const rowMatchesJump = (r: VirtuosoRowItem): boolean => {
+      if (jumpMatchIds.size === 0) return false;
       if (r.kind === 'entry') {
-        if (r.entry.id === jumpTarget) return true;
-        return Boolean(r.mergedEntries?.some((m) => m.id === jumpTarget));
+        if (r.entry.id && jumpMatchIds.has(r.entry.id)) return true;
+        return Boolean(r.mergedEntries?.some((m) => Boolean(m.id && jumpMatchIds.has(m.id))));
       }
       if (r.kind === 'agent-comm-group') {
-        return r.id === jumpTarget || r.entries.some((m) => m.id === jumpTarget);
+        return (
+          jumpMatchIds.has(r.id) ||
+          r.entries.some((m) => Boolean(m.id && jumpMatchIds.has(m.id)))
+        );
       }
-      return r.id === jumpTarget;
+      if (r.kind === 'approval-stack') {
+        return (
+          jumpMatchIds.has(r.id) ||
+          r.approvals.some((a) => Boolean(a.id && jumpMatchIds.has(a.id)))
+        );
+      }
+      return jumpMatchIds.has(r.id);
     };
 
-    for (const row of transcriptRows) {
+    for (const row of historicalRows) {
       if (row.kind === 'entry' && row.entry.kind === 'topic-divider') {
         const dividerId = row.entry.id ?? `topic-seq-${row.entry.seq ?? out.length}`;
         counts.set(dividerId, pendingSegment.length);
-        const autoExpand = pendingSegment.some(rowMatchesJump);
-        if (expandedTopicDividerIds.has(dividerId) || autoExpand) {
+        const isPersistedExpanded = expandedTopicDividerIds.has(dividerId);
+        const autoExpand = !isPersistedExpanded && pendingSegment.some(rowMatchesJump);
+        if (isPersistedExpanded || autoExpand) {
           out.push(...pendingSegment);
+        }
+        if (!isPersistedExpanded) {
+          for (const segRow of pendingSegment) {
+            recordRowIdsToDivider(segRow, dividerId, topicMap);
+            if (!autoExpand) {
+              recordRowIdsToDivider(segRow, dividerId, collapsedMap);
+            }
+          }
         }
         out.push(row);
         pendingSegment = [];
@@ -745,8 +1074,23 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       }
     }
     out.push(...pendingSegment);
-    return { visibleTranscriptRows: out, topicSegmentCounts: counts };
-  }, [transcriptRows, expandedTopicDividerIds, pendingJumpEntryId, highlightedEntryId]);
+    return {
+      visibleHistoricalRows: out,
+      topicSegmentCounts: counts,
+      collapsedEntryDividerMap: collapsedMap,
+      topicEntryDividerMap: topicMap,
+    };
+  }, [
+    historicalRows,
+    historicalEntries,
+    expandedTopicDividerIds,
+    pendingJumpEntryId,
+    highlightedEntryId,
+  ]);
+  const collapsedEntryDividerMapRef = useRef(collapsedEntryDividerMap);
+  collapsedEntryDividerMapRef.current = collapsedEntryDividerMap;
+  const topicEntryDividerMapRef = useRef(topicEntryDividerMap);
+  topicEntryDividerMapRef.current = topicEntryDividerMap;
 
   // Track prependedCount separately so firstItemIndex ONLY decrements on prepend (loadOlder)
   const prependTrackerRef = useRef<{
@@ -755,6 +1099,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     firstId: string | null;
     count: number;
     prependedCount: number;
+    rowIds?: ReadonlySet<string>;
   }>({
     agentId,
     rowsRef: null,
@@ -771,23 +1116,30 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       tracker.firstId = null;
       tracker.count = 0;
       tracker.prependedCount = 0;
+      tracker.rowIds = undefined;
     }
-    if (tracker.rowsRef === visibleTranscriptRows) {
+    if (tracker.rowsRef === visibleHistoricalRows) {
       return tracker.prependedCount;
     }
-    const keyed = visibleTranscriptRows.map((r) => ({
+    const keyed = visibleHistoricalRows.map((r) => ({
       id: r.kind === 'entry' ? (r.entry.id ?? `${r.entry.kind}-${r.entry.seq ?? 0}`) : r.id,
     }));
     const next = computeNextPrependedCount(
-      { firstId: tracker.firstId, count: tracker.count, prependedCount: tracker.prependedCount },
+      {
+        firstId: tracker.firstId,
+        count: tracker.count,
+        prependedCount: tracker.prependedCount,
+        rowIds: tracker.rowIds,
+      },
       keyed,
     );
-    tracker.rowsRef = visibleTranscriptRows;
+    tracker.rowsRef = visibleHistoricalRows;
     tracker.firstId = next.firstId;
     tracker.count = next.count;
     tracker.prependedCount = next.prependedCount;
+    tracker.rowIds = next.rowIds;
     return next.prependedCount;
-  }, [agentId, visibleTranscriptRows]);
+  }, [agentId, visibleHistoricalRows]);
 
   const firstItemIndex = Math.max(0, BASE_FIRST_INDEX - prependedCount);
   const virtuosoEpochRef = useRef<{ agentId: string; prevFirstIdx: number; epoch: number }>({
@@ -811,11 +1163,19 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     agentOutbox.some((item) => !pendingRetries?.has(promptKey(agentId, item.clientNonce))) ||
     optimistic.some((o) => o.status === 'failed');
   const hasAdmittedSend = optimistic.some((o) => o.status === 'admitted' && !o.queued);
-  const hasStreamingEntry = useMemo(
-    () => streamingRepliesEnabled && hasVisibleStreamingMessage(entries),
-    [entries, streamingRepliesEnabled],
+  const historicalHasStreaming = useMemo(
+    () => streamingRepliesEnabled && hasVisibleStreamingMessage(historicalEntries),
+    [historicalEntries, streamingRepliesEnabled],
   );
-  const inferredRunning = useMemo(() => inferActiveTranscriptRun(entries), [entries]);
+  const hasStreamingEntry = useMemo(() => {
+    if (!streamingRepliesEnabled) return false;
+    if (streamingTailEntry && hasVisibleStreamingMessage([streamingTailEntry])) return true;
+    return historicalHasStreaming;
+  }, [historicalHasStreaming, streamingRepliesEnabled, streamingTailEntry]);
+  const inferredRunning = useMemo(
+    () => inferActiveTranscriptRun(historicalEntries),
+    [historicalEntries],
+  );
   const lastEntry = entries[entries.length - 1];
   const hasTurnError =
     !isRunning && !inferredRunning && lastEntry?.kind === 'turn-ended' && (lastEntry as { status?: string }).status === 'error';
@@ -837,46 +1197,22 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
   const wasActivityVisibleRef = useRef(includeActivityRow);
   const showActivityRow = includeActivityRow;
 
-  // Combine transcript rows (stacking consecutive/grouped pending approvals) + optimistic (with queued divider) + outbox + activity row
+  const historicalStackedRows = useMemo(
+    () => stackPendingApprovals(visibleHistoricalRows),
+    [visibleHistoricalRows],
+  );
+
+  const tailMergedIntoHistorical =
+    Boolean(streamingTailRow) && transcriptRows.length === historicalRows.length;
+
+  // Combine stacked visible historical rows + active streaming tail row + optimistic (with queued divider) + outbox + activity row
   const renderItems: VirtuosoRowItem[] = useMemo(() => {
-    const list: VirtuosoRowItem[] = [];
-    for (let i = 0; i < visibleTranscriptRows.length; i += 1) {
-      const row = visibleTranscriptRows[i]!;
-      if (row.kind === 'entry' && row.entry.kind === 'approval') {
-        const apr = row.entry as ApprovalTranscriptEntry;
-        const isPending =
-          apr.status === 'pending' &&
-          (!apr.expiresAtMs || Date.now() < apr.expiresAtMs);
-        if (isPending) {
-          const stack: ApprovalTranscriptEntry[] = [apr];
-          let j = i + 1;
-          while (j < visibleTranscriptRows.length) {
-            const nextRow = visibleTranscriptRows[j]!;
-            if (nextRow.kind !== 'entry' || nextRow.entry.kind !== 'approval') break;
-            const nextApr = nextRow.entry as ApprovalTranscriptEntry;
-            const nextPending =
-              nextApr.status === 'pending' &&
-              (!nextApr.expiresAtMs || Date.now() < nextApr.expiresAtMs);
-            if (!nextPending) break;
-            if (apr.approvalGroupId && nextApr.approvalGroupId && apr.approvalGroupId !== nextApr.approvalGroupId) {
-              break;
-            }
-            stack.push(nextApr);
-            j += 1;
-          }
-          if (stack.length >= 2) {
-            list.push({
-              kind: 'approval-stack',
-              id: `approval-stack-${apr.id}`,
-              timestampMs: apr.timestampMs ?? Date.now(),
-              approvals: stack,
-            });
-            i = j - 1;
-            continue;
-          }
-        }
-      }
-      list.push(row);
+    const list: VirtuosoRowItem[] =
+      tailMergedIntoHistorical && historicalStackedRows.length > 0 && transcriptRows.length > 0
+        ? [...historicalStackedRows.slice(0, -1), transcriptRows[transcriptRows.length - 1]!]
+        : [...historicalStackedRows];
+    if (streamingTailRow && !tailMergedIntoHistorical) {
+      list.push(streamingTailRow);
     }
 
     for (const opt of optimistic) {
@@ -904,13 +1240,48 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       });
     }
     return withQueued;
-  }, [visibleTranscriptRows, optimistic, agentOutbox, showActivityRow]);
+  }, [
+    tailMergedIntoHistorical,
+    historicalStackedRows,
+    streamingTailRow,
+    transcriptRows,
+    optimistic,
+    agentOutbox,
+    showActivityRow,
+  ]);
 
   renderItemsLengthRef.current = renderItems.length;
   renderItemsRef.current = renderItems;
   allImagesRef.current = allImages;
 
+  const historicalRowKeyCache = useMemo(() => {
+    const seen = new Map<string, number>();
+    const keys = historicalStackedRows.map((item, i) => {
+      const base = computeVirtuosoItemKey(i, item);
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      return count === 0 ? base : `${base}::dup-${i}`;
+    });
+    return { keys, seen };
+  }, [historicalStackedRows]);
+
   const rowKeys = useMemo(() => {
+    if (
+      !tailMergedIntoHistorical &&
+      renderItems.length >= historicalStackedRows.length &&
+      historicalStackedRows.length > 0
+    ) {
+      const extraSeen = new Map<string, number>();
+      const out = historicalRowKeyCache.keys.slice();
+      for (let i = historicalStackedRows.length; i < renderItems.length; i += 1) {
+        const base = computeVirtuosoItemKey(i, renderItems[i]!);
+        const count =
+          (historicalRowKeyCache.seen.get(base) ?? 0) + (extraSeen.get(base) ?? 0);
+        extraSeen.set(base, (extraSeen.get(base) ?? 0) + 1);
+        out.push(count === 0 ? base : `${base}::dup-${i}`);
+      }
+      return out;
+    }
     const seen = new Map<string, number>();
     return renderItems.map((item, i) => {
       const base = computeVirtuosoItemKey(i, item);
@@ -918,7 +1289,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       seen.set(base, count + 1);
       return count === 0 ? base : `${base}::dup-${i}`;
     });
-  }, [renderItems]);
+  }, [historicalRowKeyCache, historicalStackedRows.length, renderItems, tailMergedIntoHistorical]);
 
   const rowKeysRef = useRef<string[]>(rowKeys);
   rowKeysRef.current = rowKeys;
@@ -999,22 +1370,34 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     };
   }
 
-  const entryById = useMemo(() => {
+  const historicalEntryById = useMemo(() => {
     const map = new Map<string, TolerantTranscriptEntry>();
-    for (const e of entries) {
+    for (const e of historicalEntries) {
       if (e.id) map.set(e.id, e);
     }
     return map;
-  }, [entries]);
-  const entryByIdRef = useRef(entryById);
-  entryByIdRef.current = entryById;
+  }, [historicalEntries]);
+  const entryByIdRef = useRef(historicalEntryById);
+  entryByIdRef.current = historicalEntryById;
+
+  const historicalUnreadDividerIdx = useMemo(() => {
+    if (!unreadDividerEntryId) return -1;
+    return historicalStackedRows.findIndex(
+      (item) => item.kind === 'entry' && item.entry.id === unreadDividerEntryId,
+    );
+  }, [historicalStackedRows, unreadDividerEntryId]);
 
   const unreadDividerIdx = useMemo(() => {
     if (!unreadDividerEntryId) return -1;
-    return renderItems.findIndex(
-      (item) => item.kind === 'entry' && item.entry.id === unreadDividerEntryId,
-    );
-  }, [renderItems, unreadDividerEntryId]);
+    if (historicalUnreadDividerIdx >= 0) return historicalUnreadDividerIdx;
+    for (let i = Math.max(0, historicalStackedRows.length); i < renderItems.length; i += 1) {
+      const item = renderItems[i]!;
+      if (item.kind === 'entry' && item.entry.id === unreadDividerEntryId) {
+        return i;
+      }
+    }
+    return -1;
+  }, [historicalStackedRows.length, historicalUnreadDividerIdx, renderItems, unreadDividerEntryId]);
 
   const unreadDividerIdxRef = useRef(unreadDividerIdx);
   unreadDividerIdxRef.current = unreadDividerIdx;
@@ -1103,7 +1486,6 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     lastUserUpIntentAtRef.current = 0;
     lastKnownDistFromBottomRef.current = 0;
     initialSettledAgentRef.current = null;
-    prevTailContentSigRef.current = null;
     const hasPendingJump = Boolean(useUiStore.getState().pendingJumpEntryId);
     if (pinSettleRafRef.current) {
       cancelAnimationFrame(pinSettleRafRef.current);
@@ -1141,11 +1523,24 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     settled: false,
   });
 
+  const historicalTranscriptIds = useMemo(
+    () =>
+      historicalRows
+        .map((r) => (r.kind === 'entry' ? r.entry.id ?? '' : r.id))
+        .filter(Boolean),
+    [historicalRows],
+  );
+  const tailTranscriptId = streamingTailRow
+    ? (streamingTailRow.kind === 'entry' ? streamingTailRow.entry.id ?? '' : streamingTailRow.id)
+    : '';
+  const transcriptIds = useMemo(() => {
+    if (!tailTranscriptId || tailMergedIntoHistorical) return historicalTranscriptIds;
+    return [...historicalTranscriptIds, tailTranscriptId];
+  }, [historicalTranscriptIds, tailMergedIntoHistorical, tailTranscriptId]);
+
   useEffect(() => {
     const prev = prevTailRef.current;
-    const ids = transcriptRows
-      .map((r) => (r.kind === 'entry' ? r.entry.id ?? '' : r.id))
-      .filter(Boolean);
+    const ids = transcriptIds;
 
     if (prev.agentId !== agentId) {
       prevTailRef.current = {
@@ -1203,7 +1598,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       settled: true,
     };
     wasActivityVisibleRef.current = showActivityRow;
-  }, [agentId, transcriptRows, loadingInitial, showActivityRow]);
+  }, [agentId, transcriptIds, loadingInitial, showActivityRow]);
 
   const scrollToBottom = useCallback((behavior: 'auto' | 'smooth' = 'auto') => {
     const count = renderItemsLengthRef.current;
@@ -1413,6 +1808,13 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
   const tailMergedCount =
     tailItem?.kind === 'entry' ? (tailItem.mergedEntries?.length ?? 1) : 0;
   const tailContentSig = `${renderItems.length}:${tailRowId ?? ''}:${tailMergedCount}:${tailContentLen}:${showActivityRow ? 1 : 0}`;
+  const prevTailSigAgentRef = useRef<string>(agentId);
+  if (prevTailSigAgentRef.current !== agentId) {
+    prevTailSigAgentRef.current = agentId;
+    prevRenderLengthRef.current = 0;
+    prevTailRowIdRef.current = null;
+    prevTailContentSigRef.current = null;
+  }
 
   useLayoutEffect(() => {
     const grew = renderItems.length > prevRenderLengthRef.current;
@@ -1438,8 +1840,25 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       !pointerDownOnScrollbarRef.current &&
       !hasActiveTextSelection(scrollerElRef.current)
     ) {
-      forcePinUntilRef.current = Date.now() + 900;
-      pinToBottom({ settleMs: 900 });
+      if (tailContentGrew && !grew && !tailSwapped && !suggestionsOpened) {
+        // Streaming tail content growth: rely on ResizeObserver + a single rAF monotonic bottom-pin
+        // instead of starting a continuous 900ms rAF polling loop on every token delta.
+        const el = scrollerElRef.current;
+        if (el) {
+          applyMonotonicBottomPin(el, false);
+          if (!pinSettleRafRef.current && typeof requestAnimationFrame === 'function') {
+            pinSettleRafRef.current = requestAnimationFrame(() => {
+              pinSettleRafRef.current = 0;
+              const curEl = scrollerElRef.current;
+              if (!curEl || scrollModeRef.current !== 'pinned-bottom') return;
+              applyMonotonicBottomPin(curEl, false);
+            });
+          }
+        }
+      } else {
+        forcePinUntilRef.current = Date.now() + 900;
+        pinToBottom({ settleMs: 900 });
+      }
     }
   }, [
     renderItems.length,
@@ -1449,6 +1868,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     pendingJumpEntryId,
     updateScrollMode,
     pinToBottom,
+    applyMonotonicBottomPin,
     hasActiveTextSelection,
   ]);
 
@@ -1789,6 +2209,29 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
   useEffect(() => {
     if (!isActive || !pendingJumpEntryId || loadingInitial) return;
 
+    const collapsedDividerId = resolveTopicDividerIdForTarget(
+      pendingJumpEntryId,
+      entries,
+      collapsedEntryDividerMap,
+    );
+    if (collapsedDividerId) {
+      cancelBottomSettle();
+      forcePinUntilRef.current = 0;
+      jumpProtectUntilRef.current = Date.now() + 2500;
+      updateScrollMode('free');
+      expandTopicDivider(collapsedDividerId);
+      return;
+    }
+
+    const autoExpandedDividerId = resolveTopicDividerIdForTarget(
+      pendingJumpEntryId,
+      entries,
+      topicEntryDividerMap,
+    );
+    if (autoExpandedDividerId) {
+      expandTopicDivider(autoExpandedDividerId);
+    }
+
     const matched = findJumpTargetInTranscript(renderItems, entries, pendingJumpEntryId);
     if (matched) {
       executeJumpToRow(matched.index, matched.highlightId);
@@ -1845,6 +2288,8 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     pendingJumpSeq,
     renderItems,
     entries,
+    collapsedEntryDividerMap,
+    topicEntryDividerMap,
     hasEntriesBucket,
     hasNextBeforeKey,
     loadingInitial,
@@ -1855,12 +2300,33 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     agentId,
     setPendingJumpEntryId,
     executeJumpToRow,
+    expandTopicDivider,
     cancelBottomSettle,
     updateScrollMode,
   ]);
 
   const handleJumpToEntry = useCallback(
     (targetId: string) => {
+      const collapsedDividerId = resolveTopicDividerIdForTarget(
+        targetId,
+        entriesRef.current,
+        collapsedEntryDividerMapRef.current,
+      );
+      if (collapsedDividerId) {
+        expandTopicDivider(collapsedDividerId);
+        setPendingJumpEntryId(targetId);
+        return;
+      }
+
+      const autoExpandedDividerId = resolveTopicDividerIdForTarget(
+        targetId,
+        entriesRef.current,
+        topicEntryDividerMapRef.current,
+      );
+      if (autoExpandedDividerId) {
+        expandTopicDivider(autoExpandedDividerId);
+      }
+
       const matched = findJumpTargetInTranscript(renderItemsRef.current, entriesRef.current, targetId);
       if (matched) {
         executeJumpToRow(matched.index, matched.highlightId);
@@ -1868,7 +2334,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
         setPendingJumpEntryId(targetId);
       }
     },
-    [executeJumpToRow, setPendingJumpEntryId],
+    [executeJumpToRow, expandTopicDivider, setPendingJumpEntryId],
   );
 
   const virtuosoContext = useMemo<TranscriptVirtuosoContext>(
@@ -1888,7 +2354,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       avatarUrl,
       avatarDataUrl,
       avatarVersion,
-      entries,
+      entries: showActivityRow ? entries : EMPTY_ENTRIES,
       isRunning: effectiveIsRunning,
       isComposingMessage,
       needsUser,
@@ -1908,6 +2374,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       avatarUrl,
       avatarDataUrl,
       avatarVersion,
+      showActivityRow,
       entries,
       effectiveIsRunning,
       isComposingMessage,
@@ -2115,7 +2582,10 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
 
             const replyToId =
               item.kind === 'entry' ? (item.entry as { replyTo?: string }).replyTo : undefined;
-            const replyToEntry = replyToId ? entryByIdRef.current.get(replyToId) : undefined;
+            const replyToEntry = replyToId
+              ? (entryByIdRef.current.get(replyToId) ??
+                 (streamingTailRef.current?.id === replyToId ? streamingTailRef.current : undefined))
+              : undefined;
 
             return (
               <div className="mx-auto w-full max-w-[800px] px-4 sm:px-6 rok-transcript-item">
@@ -2278,11 +2748,13 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
                 : { index: Math.max(0, renderItems.length - 1), align: 'end' }
             }
             increaseViewportBy={
-              compact
-                ? VIRTUOSO_OVERSCAN_COMPACT
-                : isMobileViewport
-                  ? VIRTUOSO_OVERSCAN_MOBILE
-                  : VIRTUOSO_OVERSCAN_DESKTOP
+              !isActive
+                ? VIRTUOSO_OVERSCAN_INACTIVE
+                : compact
+                  ? VIRTUOSO_OVERSCAN_COMPACT
+                  : isMobileViewport
+                    ? VIRTUOSO_OVERSCAN_MOBILE
+                    : VIRTUOSO_OVERSCAN_DESKTOP
             }
             alignToBottom
             followOutput={false}

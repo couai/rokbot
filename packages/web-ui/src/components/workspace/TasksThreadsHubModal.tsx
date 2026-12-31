@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { BellRing, Check, ListChecks, Loader2, MessageSquare, RefreshCw } from 'lucide-react';
 import type { TaskProgressOverviewResponse, ThreadSummary } from '@rokbot/protocol';
@@ -30,44 +30,76 @@ export const TasksThreadsHubModal: React.FC = () => {
   const [threadAgentId, setThreadAgentId] = useState<string>('');
   const [loading, setLoading] = useState(false);
 
-  const loadTasks = async () => {
+  const firstAgentId = agents[0]?.id ?? '';
+  const effectiveThreadAgentId = threadAgentId || selectedAgentId || firstAgentId;
+
+  const mountedRef = useRef(true);
+  const tasksReqSeqRef = useRef(0);
+  const threadsReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadTasks = useCallback(async (isCancelled?: () => boolean) => {
+    const seq = ++tasksReqSeqRef.current;
+    const isStale = () => !mountedRef.current || seq !== tasksReqSeqRef.current || Boolean(isCancelled?.());
     setLoading(true);
     try {
       const res = await api.getTasksOverview();
+      if (isStale()) return;
       setOverview(res);
     } catch {
+      if (isStale()) return;
       setOverview(null);
     } finally {
-      setLoading(false);
+      if (!isStale()) setLoading(false);
     }
-  };
+  }, []);
 
-  const loadThreads = async (targetAgentId: string) => {
+  const loadThreads = useCallback(async (targetAgentId: string, isCancelled?: () => boolean) => {
+    const seq = ++threadsReqSeqRef.current;
+    const isStale = () => !mountedRef.current || seq !== threadsReqSeqRef.current || Boolean(isCancelled?.());
     if (!targetAgentId) {
-      setThreads([]);
+      if (!isStale()) {
+        setThreads([]);
+        setLoading(false);
+      }
       return;
     }
     setLoading(true);
     try {
       const res = await api.listThreads(targetAgentId);
+      if (isStale()) return;
       setThreads(Array.isArray(res?.threads) ? res.threads : []);
     } catch {
+      if (isStale()) return;
       setThreads([]);
     } finally {
-      setLoading(false);
+      if (!isStale()) setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (!open) return;
-    const defaultAgent = selectedAgentId || agents[0]?.id || '';
-    if (!threadAgentId && defaultAgent) setThreadAgentId(defaultAgent);
-    if (tab === 'tasks') {
-      void loadTasks();
-    } else if (defaultAgent) {
-      void loadThreads(threadAgentId || defaultAgent);
-    }
-  }, [open, tab, taskProgressRevision, selectedAgentId, agents, threadAgentId]);
+    if (!open || tab !== 'tasks') return;
+    let cancelled = false;
+    void loadTasks(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tab, taskProgressRevision, loadTasks]);
+
+  useEffect(() => {
+    if (!open || tab !== 'threads') return;
+    let cancelled = false;
+    void loadThreads(effectiveThreadAgentId, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tab, effectiveThreadAgentId, loadThreads]);
 
   const rawItems = useMemo(() => {
     const list = (overview as { items?: Array<Record<string, unknown>>; agents?: Array<Record<string, unknown>> } | null)?.items
@@ -172,7 +204,7 @@ export const TasksThreadsHubModal: React.FC = () => {
               onClick={() =>
                 tab === 'tasks'
                   ? void loadTasks()
-                  : void loadThreads(threadAgentId || selectedAgentId || agents[0]?.id || '')
+                  : void loadThreads(effectiveThreadAgentId)
               }
               className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[12px] flex items-center gap-1 cursor-pointer"
             >
@@ -211,7 +243,7 @@ export const TasksThreadsHubModal: React.FC = () => {
               <RokBotSelect
                 size="pill"
                 testId="hub-agent-filter"
-                value={threadAgentId ? agentFilter : agentFilter}
+                value={agentFilter}
                 options={[
                   { value: 'all', label: bi('所有 Bot', 'All Bots', lang) },
                   ...agents.map((a) => ({ value: a.id, label: a.name })),
@@ -298,11 +330,10 @@ export const TasksThreadsHubModal: React.FC = () => {
               <RokBotSelect
                 size="pill"
                 testId="hub-threads-agent-select"
-                value={threadAgentId}
+                value={effectiveThreadAgentId}
                 options={agents.map((a) => ({ value: a.id, label: a.name }))}
                 onChange={(val) => {
                   setThreadAgentId(val);
-                  void loadThreads(val);
                 }}
                 className="h-8"
               />
@@ -341,7 +372,7 @@ export const TasksThreadsHubModal: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
-                        selectAgent(threadAgentId);
+                        selectAgent(effectiveThreadAgentId);
                         setOpen(false);
                       }}
                       className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[11.5px] font-medium cursor-pointer shrink-0"

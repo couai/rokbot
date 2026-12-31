@@ -869,17 +869,7 @@ export class ApprovalCoordinator {
   }
 
   private async runWithOneShotPathAccess<T>(agentId: string, folder: string, fn: () => Promise<T>): Promise<T> {
-    let clientReady = false;
-    try {
-      return await this.deps.boxManager.withOneShotPathAccess(agentId, folder, () => {
-        clientReady = true;
-        return fn();
-      });
-    } catch (err) {
-      if (clientReady) throw err;
-      console.warn('[path-access] refused one-shot grant', folder, err instanceof Error ? err.message : err);
-      return fn();
-    }
+    return await this.deps.boxManager.withOneShotPathAccess(agentId, folder, fn);
   }
 
   private parkApprovalCard(params: {
@@ -1098,11 +1088,45 @@ export class ApprovalCoordinator {
               return;
             }
           }
-          const execRes = oneShotPathGrant
-            ? await this.runWithOneShotPathAccess(oneShotPathGrant.agentId, oneShotPathGrant.folder, () =>
-                executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs),
-              )
-            : await executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
+          let execRes: ToolExecutionResult | undefined;
+          if (oneShotPathGrant) {
+            let grantEntered = false;
+            try {
+              execRes = await this.runWithOneShotPathAccess(oneShotPathGrant.agentId, oneShotPathGrant.folder, () => {
+                grantEntered = true;
+                return executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
+              });
+            } catch (err) {
+              if (grantEntered) throw err;
+              const reason = err instanceof Error ? err.message : String(err);
+              console.warn('[path-access] refused one-shot grant', oneShotPathGrant.folder, reason);
+              const errOutput = { error: `One-shot path access refused: ${reason}` };
+              const tcEntry = this.deps.db.appendTranscriptEntry(agentId, {
+                kind: 'tool-call',
+                id: `tc-${uuid().slice(0, 12)}`,
+                toolCallId: tcId,
+                name: realToolName,
+                input: tcArgs,
+                status: 'error',
+                requestId: reqId,
+                timestampMs: Date.now(),
+              });
+              this.deps.bus.publish('transcript', { type: 'appended', agentId, entry: tcEntry }, scope);
+              const trEntry = this.deps.db.appendTranscriptEntry(agentId, {
+                kind: 'tool-result',
+                id: `tr-${uuid().slice(0, 12)}`,
+                toolCallId: tcId,
+                output: errOutput,
+                isError: true,
+                requestId: reqId,
+                timestampMs: Date.now(),
+              });
+              this.deps.bus.publish('transcript', { type: 'appended', agentId, entry: trEntry }, scope);
+              execRes = { output: errOutput, isError: true };
+            }
+          } else {
+            execRes = await executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
+          }
           if (!execRes || signal.aborted) return;
           try {
             const rawOut = typeof execRes.output === 'string' ? execRes.output : JSON.stringify(execRes.output ?? {});

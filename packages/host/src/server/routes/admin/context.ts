@@ -31,12 +31,6 @@ export const ADMIN_BUILTIN_PLUGIN_CATALOG = BUILTIN_PLUGIN_CATALOG.map((p) => ({
   tools: (p.tools ?? []).map((tool) => ({ name: tool.name, readOnlyHint: tool.readOnlyHint })),
 }));
 
-export function sanitizePluginHtml(raw: string): string {
-  return raw
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-}
-
 export function getPluginTableColumns(deps: AdminDeps): Set<string> {
   const cols = deps.db.db.prepare('PRAGMA table_info(plugins)').all() as { name: string }[];
   return new Set(cols.map((c) => c.name));
@@ -51,6 +45,27 @@ export function isMcpConnectorId(deps: AdminDeps, id: string): boolean {
 export function isLoopbackIp(raw: string): boolean {
   const cleaned = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
   return cleaned === '127.0.0.1' || cleaned === '::1' || cleaned === '::ffff:127.0.0.1';
+}
+
+function stripForwardedForAddress(rawValue: string): string {
+  let val = rawValue.trim();
+  if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+    val = val.slice(1, -1).trim();
+  }
+  if (val.startsWith('[')) {
+    const closeIdx = val.indexOf(']');
+    if (closeIdx !== -1) {
+      return val.slice(1, closeIdx);
+    }
+  }
+  const singleColon = val.indexOf(':');
+  if (singleColon !== -1 && val.indexOf(':', singleColon + 1) === -1) {
+    const portPart = val.slice(singleColon + 1);
+    if (/^\d+$/.test(portPart)) {
+      return val.slice(0, singleColon);
+    }
+  }
+  return val;
 }
 
 export function isLoopbackAdminRequest(req: IncomingMessage): boolean {
@@ -71,6 +86,34 @@ export function isLoopbackAdminRequest(req: IncomingMessage): boolean {
   const xriRaw = Array.isArray(xri) ? xri[0] : xri;
   if (typeof xriRaw === 'string' && xriRaw.trim().length > 0 && !isLoopbackIp(xriRaw)) {
     return false;
+  }
+
+  const cfIp = req.headers['cf-connecting-ip'];
+  const cfIpRaw = Array.isArray(cfIp) ? cfIp[0] : cfIp;
+  if (typeof cfIpRaw === 'string' && cfIpRaw.trim().length > 0 && !isLoopbackIp(cfIpRaw)) {
+    return false;
+  }
+
+  const forwarded = req.headers.forwarded;
+  const forwardedRaw = Array.isArray(forwarded) ? forwarded.join(',') : forwarded;
+  if (typeof forwardedRaw === 'string' && forwardedRaw.trim().length > 0) {
+    const elements = forwardedRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let sawFor = false;
+    for (const el of elements) {
+      for (const param of el.split(';')) {
+        const eqIdx = param.indexOf('=');
+        if (eqIdx === -1) continue;
+        const key = param.slice(0, eqIdx).trim().toLowerCase();
+        if (key !== 'for') continue;
+        sawFor = true;
+        const addr = stripForwardedForAddress(param.slice(eqIdx + 1));
+        if (!addr || !isLoopbackIp(addr)) return false;
+      }
+    }
+    if (!sawFor) return false;
   }
 
   return true;

@@ -41,6 +41,17 @@ interface GluedScanState {
   end: number;
 }
 
+function isLeadingCommentPrefix(buf: string): boolean {
+  for (let i = 0; i < buf.length; i++) {
+    const c = buf.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11 || c === 0xa0) {
+      continue;
+    }
+    return c === 58 /* ':' */;
+  }
+  return false;
+}
+
 export async function* parseSse(
   body: ReadableStream<Uint8Array>,
   opts: { maxEventChars?: number; signal?: AbortSignal; onActivity?: () => void } = {},
@@ -54,32 +65,33 @@ export async function* parseSse(
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buf = '';
-  let dataLines: string[] = [];
+  let scanFrom = 0;
+  let firstData = '';
+  let extraDataLines: string[] | undefined;
   let hasData = false;
   let bufferedChars = 0;
   let eventName: string | undefined;
   let lastId: string | undefined;
 
-  let abortReject: ((reason?: unknown) => void) | null = null;
-  const abortPromise = signal
-    ? new Promise<never>((_resolve, reject) => {
-        abortReject = reject;
-      })
-    : null;
-  abortPromise?.catch(() => undefined);
+  let abortReadReject: ((reason?: unknown) => void) | null = null;
   const onAbort = () => {
     void reader.cancel().catch(() => undefined);
-    abortReject?.(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    abortReadReject?.(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
   };
   signal?.addEventListener('abort', onAbort, { once: true });
 
   const takeEvent = (): SseEvent | undefined => {
-    const ev: SseEvent | undefined = hasData ? { data: dataLines.join('\n') } : undefined;
-    if (ev) {
-      if (eventName !== undefined && eventName !== '') ev.event = eventName;
-      if (lastId !== undefined) ev.id = lastId;
+    if (!hasData) {
+      eventName = undefined;
+      return undefined;
     }
-    dataLines = [];
+    const ev: SseEvent = {
+      data: extraDataLines ? extraDataLines.join('\n') : firstData,
+    };
+    if (eventName !== undefined && eventName !== '') ev.event = eventName;
+    if (lastId !== undefined) ev.id = lastId;
+    firstData = '';
+    extraDataLines = undefined;
     hasData = false;
     bufferedChars = 0;
     eventName = undefined;
@@ -141,64 +153,66 @@ export async function* parseSse(
   };
 
   let gluedLinePending = false;
-  const processLine = (line: string): SseEvent[] => {
+  const pushDataLine = (lineLength: number, value: string): void => {
+    bufferedChars += lineLength + 1;
+    if (bufferedChars > maxEventChars) {
+      throw new ProviderError('Model SSE event exceeds size limit', 413, false);
+    }
+    if (!hasData) {
+      firstData = value;
+      hasData = true;
+    } else if (extraDataLines) {
+      extraDataLines.push(value);
+    } else {
+      extraDataLines = [firstData, value];
+    }
+    onActivity?.();
+  };
+
+  const processLine = (line: string): SseEvent | SseEvent[] | undefined => {
     if (line === '') {
       if (gluedLinePending) {
         gluedLinePending = false;
-        return [];
+        return undefined;
       }
-      const ev = takeEvent();
-      return ev ? [ev] : [];
+      return takeEvent();
     }
-    if (line.charCodeAt(0) === 58 /* ':' */) return [];
-    if (!hasData && line.startsWith('data:')) {
-      const gluedFrames = splitGluedDataLine(line);
-      if (gluedFrames) {
-        gluedLinePending = true;
-        onActivity?.();
-        const evName = eventName !== undefined && eventName !== '' ? eventName : undefined;
-        eventName = undefined;
-        return gluedFrames.map((data) => ({
-          data,
-          ...(evName ? { event: evName } : {}),
-          ...(lastId !== undefined ? { id: lastId } : {}),
-        }));
+    if (line.charCodeAt(0) === 58 /* ':' */) return undefined;
+    if (line.startsWith('data:')) {
+      if (!hasData && line.indexOf('data:', 5) !== -1) {
+        const gluedFrames = splitGluedDataLine(line);
+        if (gluedFrames) {
+          gluedLinePending = true;
+          onActivity?.();
+          const evName = eventName !== undefined && eventName !== '' ? eventName : undefined;
+          eventName = undefined;
+          return gluedFrames.map((data) => ({
+            data,
+            ...(evName ? { event: evName } : {}),
+            ...(lastId !== undefined ? { id: lastId } : {}),
+          }));
+        }
       }
+      gluedLinePending = false;
+      const valueStart = line.charCodeAt(5) === 32 /* ' ' */ ? 6 : 5;
+      pushDataLine(line.length, line.slice(valueStart));
+      return undefined;
     }
     gluedLinePending = false;
-    const colon = line.indexOf(':');
-    let field: string;
-    let value: string;
-    if (colon === -1) {
-      field = line;
-      value = '';
-    } else {
-      field = line.slice(0, colon);
-      value = line.slice(colon + 1);
-      if (value.charCodeAt(0) === 32 /* ' ' */) value = value.slice(1);
+    if (line.startsWith('event:')) {
+      const valueStart = line.charCodeAt(6) === 32 /* ' ' */ ? 7 : 6;
+      eventName = line.slice(valueStart);
+      onActivity?.();
+      return undefined;
     }
-    switch (field) {
-      case 'data':
-        bufferedChars += line.length + 1;
-        if (bufferedChars > maxEventChars) {
-          throw new ProviderError('Model SSE event exceeds size limit', 413, false);
-        }
-        dataLines.push(value);
-        hasData = true;
-        onActivity?.();
-        break;
-      case 'event':
-        eventName = value;
-        onActivity?.();
-        break;
-      case 'id':
-        if (!value.includes('\0')) lastId = value;
-        onActivity?.();
-        break;
-      default:
-        break;
+    if (line.startsWith('id:')) {
+      const valueStart = line.charCodeAt(3) === 32 /* ' ' */ ? 4 : 3;
+      const value = line.slice(valueStart);
+      if (!value.includes('\0')) lastId = value;
+      onActivity?.();
+      return undefined;
     }
-    return [];
+    return undefined;
   };
 
   let finishedCleanly = false;
@@ -207,26 +221,61 @@ export async function* parseSse(
       if (signal?.aborted) {
         throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       }
-      const { value, done } = abortPromise
-        ? await Promise.race([reader.read(), abortPromise])
+      const { value, done } = signal
+        ? await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
+            if (signal.aborted) {
+              reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            abortReadReject = reject;
+            reader.read().then(
+              (res) => {
+                abortReadReject = null;
+                resolve(res);
+              },
+              (err) => {
+                abortReadReject = null;
+                reject(err);
+              },
+            );
+          })
         : await reader.read();
-      buf += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const decoded = done ? decoder.decode() : value && value.byteLength > 0 ? decoder.decode(value, { stream: true }) : '';
+      if (decoded.length > 0) {
+        buf = buf.length === 0 ? decoded : buf + decoded;
+      }
       let start = 0;
-      for (let i = 0; i < buf.length; i++) {
+      let trailingCr = false;
+      for (let i = scanFrom; i < buf.length; i++) {
         const c = buf.charCodeAt(i);
         if (c !== 10 && c !== 13) continue;
         // A trailing CR may be the first half of a CRLF split across chunks: wait for more.
-        if (c === 13 && i === buf.length - 1 && !done) break;
+        if (c === 13 && i === buf.length - 1 && !done) {
+          trailingCr = true;
+          break;
+        }
         const line = buf.slice(start, i);
         if (c === 13 && buf.charCodeAt(i + 1) === 10) i++;
         start = i + 1;
-        const evs = processLine(line);
-        for (const ev of evs) yield ev;
+        const out = processLine(line);
+        if (out !== undefined) {
+          if (Array.isArray(out)) {
+            for (const ev of out) yield ev;
+          } else {
+            yield out;
+          }
+        }
       }
-      buf = buf.slice(start);
+      if (start === buf.length) {
+        buf = '';
+        scanFrom = 0;
+      } else {
+        if (start > 0) buf = buf.slice(start);
+        scanFrom = trailingCr ? Math.max(0, buf.length - 1) : buf.length;
+      }
       // Only treat partial non-comment bytes (e.g. a large JSON data: frame split across chunks) as activity;
       // keepalive comments (": ping") must never reset the idle timer.
-      if (buf.length > 0 && (hasData || !buf.trimStart().startsWith(':'))) {
+      if (buf.length > 0 && (hasData || !isLeadingCommentPrefix(buf))) {
         onActivity?.();
       }
       if (buf.length > maxEventChars) {
@@ -234,9 +283,15 @@ export async function* parseSse(
       }
       if (done) {
         if (buf.length > 0) {
-          const evs = processLine(buf);
+          const out = processLine(buf);
           buf = '';
-          for (const ev of evs) yield ev;
+          if (out !== undefined) {
+            if (Array.isArray(out)) {
+              for (const ev of out) yield ev;
+            } else {
+              yield out;
+            }
+          }
         }
         const tail = takeEvent();
         if (tail) yield tail;
@@ -245,6 +300,7 @@ export async function* parseSse(
       }
     }
   } finally {
+    abortReadReject = null;
     signal?.removeEventListener('abort', onAbort);
     if (finishedCleanly) {
       reader.releaseLock();
@@ -522,6 +578,7 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
           headers: reqHeaders,
           body: JSON.stringify(rawBody),
           signal: attemptController.signal,
+          redirect: 'error',
         });
         if (res.headers) {
           opts.onResponseHeaders?.(res.headers, res.status);
@@ -535,7 +592,25 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
           yield cancelled;
           return;
         }
-        throw new ProviderError(`Network error: ${describe(e)}`, null, true, providerId);
+        const desc = redactApiKey(describe(e), opts.apiKey);
+        const isRedirectErr = /unexpected redirect/i.test(desc);
+        throw new ProviderError(
+          isRedirectErr ? desc : `Network error: ${desc}`,
+          null,
+          !isRedirectErr,
+          providerId,
+        );
+      }
+
+      if (res.status >= 300 && res.status < 400) {
+        clearAttemptGuards();
+        await res.body?.cancel?.().catch(() => {});
+        throw new ProviderError(
+          `unexpected redirect (HTTP ${res.status})`,
+          res.status,
+          false,
+          providerId,
+        );
       }
 
       if (res.ok) {
@@ -607,6 +682,7 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
 
     const ct = (res.headers?.get?.('content-type') ?? '').toLowerCase();
     if (ct.includes('text/html')) {
+      await res.body?.cancel?.().catch(() => {});
       throw new ProviderError('Upstream returned HTML instead of an API stream', 502, true, providerId);
     }
     if (!res.body) {
@@ -635,7 +711,18 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
     } catch (e) {
       // Keep measured usage after a late failure without flushing partial tools.
       if (decoder.pendingUsage && !signal?.aborted) yield { type: 'usage', usage: decoder.pendingUsage };
-      if (e instanceof ProviderError) throw e;
+      if (e instanceof ProviderError) {
+        if (opts.apiKey && opts.apiKey.length >= 8 && e.message.includes(opts.apiKey)) {
+          throw new ProviderError(
+            redactApiKey(e.message, opts.apiKey),
+            e.status,
+            e.retryable,
+            e.providerId,
+            e.details,
+          );
+        }
+        throw e;
+      }
       if (idleTimedOut && !signal?.aborted) {
         throw new ProviderError(`Stream idle timeout after ${idleTimeoutMs}ms`, 504, true, providerId);
       }
@@ -643,7 +730,7 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
         yield cancelled;
         return;
       }
-      throw new ProviderError(`Stream error: ${describe(e)}`, null, true, providerId);
+      throw new ProviderError(redactApiKey(`Stream error: ${describe(e)}`, opts.apiKey), null, true, providerId);
     }
   } finally {
     clearAttemptGuards();

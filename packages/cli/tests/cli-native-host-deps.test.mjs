@@ -384,7 +384,8 @@ test('custom ROKBOT_HOST_BIN never triggers npm install even when deps are missi
     assert.equal(isManagedNativeHostEntry(home, { entry: path.join(home, 'host', 'dist', 'cli.standalone.mjs'), source: 'state' }), true);
 
     // Missing deps under custom ROKBOT_HOST_BIN must fail without calling npm.
-    await assert.rejects(() => startNativeHost(home, { mode: 'native' }), /不会在.*自动执行 npm install/);
+    // Use an unused port so a locally running daemon on DEFAULT_NATIVE_PORT does not short-circuit startNativeHost.
+    await assert.rejects(() => startNativeHost(home, { mode: 'native', port: 1 }), /不会在.*自动执行 npm install/);
     assert.throws(() => runNativeHostSubcommand(home, { mode: 'native' }, ['--help']), /不会在.*自动执行 npm install/);
     assert.throws(() => ensureNativeHostDeps(customEntry), /不会在.*自动执行 npm install/);
     assert.equal(readNpmCalls(fakeBin).length, 0);

@@ -46,6 +46,7 @@ import { CredentialStore } from './credential-store.js';
 import { AttachmentStagingManager } from './attachment-staging.js';
 import { LiveScreenVisionController } from './live-vision.js';
 import { restoreMacDockVisibility } from './macos-dock.js';
+import { createPowerWakeHandler } from './power-wake.js';
 import { TeachDesktopCaptureController } from './teach-recorder.js';
 import {
   defaultSpotlightShortcut,
@@ -57,6 +58,7 @@ import { probeWaylandGlobalShortcutsPortal } from './wayland-shortcuts.js';
 import {
   DEFAULT_CUA_EMERGENCY_STOP_SHORTCUT,
   GlobalShortcutCoordinator,
+  normalizeAccelerator,
   resolveStoredShortcut,
 } from './shortcut-manager.js';
 import { CuaIndicatorVisibilityController } from './cua-indicator-visibility.js';
@@ -101,9 +103,12 @@ import { createClientDeviceId, HostBridge } from './host-bridge.js';
 import { serveAttachmentViaRpcChunks } from './legacy-media-stream.js';
 import { fetchDesktopLinkPreview } from './link-preview.js';
 import {
+  buildRokbotAppCspHeader,
   createSecureIpcRegistrar,
   IPC_ARG_SCHEMAS,
+  isAllowedMainAppNavigation as isAllowedMainAppNavigationUrl,
   isAllowedSubframeNavigation,
+  isTrustedBeforeSendHeadersContext,
   type SenderValidationOptions,
 } from './ipc-security.js';
 import { executeLocalCommand } from './local-exec.js';
@@ -124,7 +129,11 @@ import {
 import { PluginHost } from './plugin-sdk.js';
 import { CUSTOM_SOUND_EXTENSIONS, readAudioFileAsDataUrl, readSoundBase64 } from './sound-assets.js';
 import { detectSetupWizardMode, runDesktopSetupWizard } from './setup-wizard.js';
-import { StableLoopbackProxy } from './stable-loopback-proxy.js';
+import {
+  LOCAL_PROXY_BOOTSTRAP_PARAM,
+  LOCAL_PROXY_TOKEN_HEADER,
+  StableLoopbackProxy,
+} from './stable-loopback-proxy.js';
 import { buildTrayStateSignature, StreamEventCoalescer } from './stream-coalescer.js';
 import { getTailcatBinaryName, TailcatManager } from './tailcat.js';
 import { ToastWindowManager } from './toast-window.js';
@@ -241,6 +250,407 @@ function isAllowedExternalUrl(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+export type ManagedSessionKind = 'default' | 'shared-browser' | 'oauth';
+
+const APP_SHELL_ALLOWED_PERMISSIONS = new Set([
+  'media',
+  'display-capture',
+  'notifications',
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'fullscreen',
+  'pointerLock',
+]);
+
+const HOST_FRAME_ALLOWED_PERMISSIONS = new Set([
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'fullscreen',
+  'pointerLock',
+]);
+
+const SHARED_BROWSER_ALLOWED_PERMISSIONS = new Set(['fullscreen']);
+
+/**
+ * Evaluates Electron permission requests and checks for managed sessions.
+ * Untrusted third-party origins in Shared Browser, OAuth popups, and sandboxed canvases
+ * are denied dangerous capabilities (media, geolocation, notifications, clipboard-read, USB/HID/serial, etc.).
+ */
+export function isSessionPermissionAllowed(params: {
+  sessionKind: ManagedSessionKind;
+  permission: string;
+  requestingUrl: string;
+  devUrl?: string | null;
+  isTrustedHostOrigin?: (origin: string) => boolean;
+}): boolean {
+  if (!params.requestingUrl || !params.permission) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(params.requestingUrl);
+  } catch {
+    return false;
+  }
+
+  if (params.sessionKind === 'oauth') {
+    return false;
+  }
+
+  if (params.sessionKind === 'shared-browser') {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    return SHARED_BROWSER_ALLOWED_PERMISSIONS.has(params.permission);
+  }
+
+  const isAppShellOrigin =
+    (parsed.protocol === 'rokbot-app:' && parsed.hostname === 'app') ||
+    (() => {
+      if (!params.devUrl || !isAllowedExternalUrl(params.devUrl)) return false;
+      try {
+        return parsed.origin === new URL(params.devUrl).origin;
+      } catch {
+        return false;
+      }
+    })();
+
+  if (isAppShellOrigin) {
+    return APP_SHELL_ALLOWED_PERMISSIONS.has(params.permission);
+  }
+
+  if (
+    (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+    params.isTrustedHostOrigin?.(parsed.origin)
+  ) {
+    return HOST_FRAME_ALLOWED_PERMISSIONS.has(params.permission);
+  }
+
+  return false;
+}
+
+export interface PermissionManagedSessionLike {
+  setPermissionRequestHandler: (
+    handler:
+      | ((
+          webContents: WebContents,
+          permission: string,
+          callback: (permissionGranted: boolean) => void,
+          details: { requestingUrl?: string },
+        ) => void)
+      | null,
+  ) => void;
+  setPermissionCheckHandler: (
+    handler:
+      | ((
+          webContents: WebContents | null,
+          permission: string,
+          requestingOrigin: string,
+          details: { requestingUrl?: string },
+        ) => boolean)
+      | null,
+  ) => void;
+}
+
+/**
+ * Registers strict `setPermissionRequestHandler` and `setPermissionCheckHandler` policies
+ * on `defaultSession`, `persist:rokbot-shared-browser`, and `ephemeral-oauth`.
+ */
+export function installSessionPermissionHandlers(options: {
+  devUrl?: string | null;
+  isTrustedHostOrigin?: (origin: string) => boolean;
+  sessions?: {
+    defaultSession: PermissionManagedSessionLike;
+    sharedBrowserSession: PermissionManagedSessionLike;
+    oauthSession: PermissionManagedSessionLike;
+  };
+}): void {
+  const targets: Array<{ kind: ManagedSessionKind; ses: PermissionManagedSessionLike }> = options.sessions
+    ? [
+        { kind: 'default', ses: options.sessions.defaultSession },
+        { kind: 'shared-browser', ses: options.sessions.sharedBrowserSession },
+        { kind: 'oauth', ses: options.sessions.oauthSession },
+      ]
+    : [
+        { kind: 'default', ses: session.defaultSession as unknown as PermissionManagedSessionLike },
+        {
+          kind: 'shared-browser',
+          ses: session.fromPartition('persist:rokbot-shared-browser') as unknown as PermissionManagedSessionLike,
+        },
+        {
+          kind: 'oauth',
+          ses: session.fromPartition('ephemeral-oauth') as unknown as PermissionManagedSessionLike,
+        },
+      ];
+
+  for (const { kind, ses } of targets) {
+    ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const requestingUrl = details?.requestingUrl || webContents?.getURL?.() || '';
+      callback(
+        isSessionPermissionAllowed({
+          sessionKind: kind,
+          permission,
+          requestingUrl,
+          devUrl: options.devUrl,
+          isTrustedHostOrigin: options.isTrustedHostOrigin,
+        }),
+      );
+    });
+    ses.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+      const requestingUrl = requestingOrigin || details?.requestingUrl || webContents?.getURL?.() || '';
+      return isSessionPermissionAllowed({
+        sessionKind: kind,
+        permission,
+        requestingUrl,
+        devUrl: options.devUrl,
+        isTrustedHostOrigin: options.isTrustedHostOrigin,
+      });
+    });
+  }
+}
+
+export interface GuardableWebContentsLike {
+  on: (event: string, listener: (...args: any[]) => void) => unknown;
+  setWindowOpenHandler: (handler: (details: { url: string }) => { action: 'deny' | 'allow' }) => void;
+  isDestroyed?: () => boolean;
+  loadURL?: (url: string) => Promise<void>;
+}
+
+/**
+ * Hardens sandboxed `rokbot-canvas://` child windows against local scheme navigation (`file://`,
+ * `rokbot-app://`, `javascript:`, etc.) and unconstrained child `BrowserWindow` popups.
+ */
+export function attachCanvasWindowGuards(
+  contents: GuardableWebContentsLike,
+  openExternal: (url: string) => unknown = (url) => shell.openExternal(url),
+): void {
+  contents.on('will-navigate', (event: { preventDefault: () => void }, navUrl: string) => {
+    if (typeof navUrl === 'string' && navUrl.startsWith('rokbot-canvas://')) return;
+    event.preventDefault();
+    if (isAllowedExternalUrl(navUrl)) {
+      void openExternal(navUrl);
+    }
+  });
+  contents.on('will-frame-navigate', (details: { isMainFrame: boolean; url: string; preventDefault: () => void }) => {
+    if (details.isMainFrame) {
+      if (typeof details.url !== 'string' || !details.url.startsWith('rokbot-canvas://')) {
+        details.preventDefault();
+        if (isAllowedExternalUrl(details.url)) {
+          void openExternal(details.url);
+        }
+      }
+      return;
+    }
+    if (!isAllowedSubframeNavigation(details.url)) {
+      details.preventDefault();
+    }
+  });
+  contents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedExternalUrl(url)) {
+      void openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+  contents.on('will-attach-webview', (event: { preventDefault: () => void }) => {
+    event.preventDefault();
+  });
+}
+
+/**
+ * Hardens Shared Browser login windows, inline plugin/shared-browser `<webview>`s, and OAuth popups
+ * so untrusted pages cannot navigate to `file://`/internal app schemes or spawn child `BrowserWindow`s.
+ */
+export function attachSharedBrowserWindowGuards(
+  contents: GuardableWebContentsLike,
+  opts: { allowInPlaceWindowOpen?: boolean } = {},
+): void {
+  contents.on('will-navigate', (event: { preventDefault: () => void }, navUrl: string) => {
+    if (isAllowedExternalUrl(navUrl)) return;
+    event.preventDefault();
+  });
+  contents.on('will-frame-navigate', (details: { isMainFrame: boolean; url: string; preventDefault: () => void }) => {
+    if (details.isMainFrame) {
+      if (!isAllowedExternalUrl(details.url)) {
+        details.preventDefault();
+      }
+      return;
+    }
+    const allowedSubframe =
+      isAllowedExternalUrl(details.url) ||
+      details.url === 'about:blank' ||
+      details.url === 'about:srcdoc';
+    if (!allowedSubframe) {
+      details.preventDefault();
+    }
+  });
+  contents.setWindowOpenHandler(({ url }) => {
+    if (opts.allowInPlaceWindowOpen && isAllowedExternalUrl(url) && !contents.isDestroyed?.()) {
+      void contents.loadURL?.(url);
+    }
+    return { action: 'deny' };
+  });
+  contents.on('will-attach-webview', (event: { preventDefault: () => void }) => {
+    event.preventDefault();
+  });
+}
+
+export const MAX_CACHEABLE_IMAGE_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Buffers an upstream response up to `maxBytes` for caching, seamlessly falling back
+ * to an unbuffered ReadableStream if a chunked response exceeds the cap.
+ */
+export async function readBoundedResponseOrStream(
+  upstream: Response,
+  maxBytes = MAX_CACHEABLE_IMAGE_BYTES,
+): Promise<{ kind: 'buffered'; buffer: Buffer } | { kind: 'stream'; stream: ReadableStream<Uint8Array> }> {
+  if (!upstream.body) {
+    return { kind: 'buffered', buffer: Buffer.alloc(0) };
+  }
+  const reader = upstream.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      return { kind: 'buffered', buffer: Buffer.concat(chunks, totalBytes) };
+    }
+    if (!value || value.byteLength === 0) continue;
+    if (totalBytes + value.byteLength > maxBytes) {
+      const overflowChunk = value;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const prev of chunks) {
+            controller.enqueue(new Uint8Array(prev.buffer, prev.byteOffset, prev.byteLength));
+          }
+          chunks.length = 0;
+          controller.enqueue(overflowChunk);
+        },
+        async pull(controller) {
+          try {
+            while (true) {
+              const next = await reader.read();
+              if (next.done) {
+                controller.close();
+                return;
+              }
+              if (next.value && next.value.byteLength > 0) {
+                controller.enqueue(next.value);
+                return;
+              }
+            }
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+        cancel(reason) {
+          return reader.cancel(reason);
+        },
+      });
+      return { kind: 'stream', stream };
+    }
+    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    totalBytes += value.byteLength;
+  }
+}
+
+/**
+ * Creates a one-time `before-quit` handler that prevents immediate exit, awaits async
+ * shutdown hooks with a bounded timeout, and then re-invokes `quitApp()`.
+ */
+export function createBeforeQuitCleanupHandler(opts: {
+  onBeforeAsyncCleanup?: () => void;
+  asyncCleanups: () => Array<Promise<unknown> | void | undefined>;
+  quitApp: () => void;
+  timeoutMs?: number;
+}): (event: { preventDefault: () => void }) => void {
+  let state: 'idle' | 'running' | 'done' = 'idle';
+  const timeoutMs = opts.timeoutMs ?? 2_500;
+
+  return (event) => {
+    if (state === 'done') return;
+    event.preventDefault();
+    if (state === 'running') return;
+    state = 'running';
+
+    try {
+      opts.onBeforeAsyncCleanup?.();
+    } catch {
+      // keep cleanup progressing
+    }
+
+    let tasks: Array<Promise<unknown>> = [];
+    try {
+      tasks = opts
+        .asyncCleanups()
+        .filter((p): p is Promise<unknown> => Boolean(p && typeof (p as Promise<unknown>).then === 'function'));
+    } catch {
+      tasks = [];
+    }
+
+    void Promise.race([
+      Promise.allSettled(tasks),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ])
+      .catch(() => undefined)
+      .finally(() => {
+        state = 'done';
+        opts.quitApp();
+      });
+  };
+}
+
+export interface SpotlightPrefsPatchInput {
+  shortcut?: string;
+  cursorFollow?: boolean;
+  autoPickOnShortcut?: boolean;
+  autoPickOnFloatingButton?: boolean;
+  holdPickKey?: SpotlightHoldPickKey;
+}
+
+/**
+ * Applies a Spotlight preference patch: attempts global-shortcut registration when
+ * `patch.shortcut` is provided, and always persists non-shortcut preferences even
+ * when shortcut registration fails.
+ */
+export async function applySpotlightPrefsPatch(
+  patch: SpotlightPrefsPatchInput | undefined,
+  deps: {
+    registerShortcut: (accel: string) => { ok: boolean; error?: string };
+    getCurrentShortcut: () => string;
+    setSpotlightPrefs: (prefs: SpotlightPrefsPatchInput) => Promise<unknown>;
+  },
+): Promise<{ registered: boolean; error?: string }> {
+  let registered = true;
+  let error: string | undefined;
+  if (typeof patch?.shortcut === 'string') {
+    const res = deps.registerShortcut(patch.shortcut);
+    registered = res.ok;
+    error = res.error;
+  }
+  const settingsPatch: SpotlightPrefsPatchInput = {
+    ...(typeof patch?.shortcut === 'string' && registered
+      ? { shortcut: deps.getCurrentShortcut() }
+      : {}),
+    ...(typeof patch?.cursorFollow === 'boolean' ? { cursorFollow: patch.cursorFollow } : {}),
+    ...(typeof patch?.autoPickOnShortcut === 'boolean'
+      ? { autoPickOnShortcut: patch.autoPickOnShortcut }
+      : {}),
+    ...(typeof patch?.autoPickOnFloatingButton === 'boolean'
+      ? { autoPickOnFloatingButton: patch.autoPickOnFloatingButton }
+      : {}),
+    ...(patch?.holdPickKey !== undefined
+      ? { holdPickKey: parseSpotlightHoldPickKey(patch.holdPickKey) }
+      : {}),
+  };
+  if (Object.keys(settingsPatch).length > 0) {
+    await deps.setSpotlightPrefs(settingsPatch);
+  }
+  return { registered, ...(error ? { error } : {}) };
 }
 
 function getActiveDisplayWorkArea() {
@@ -365,6 +775,8 @@ async function main(): Promise<void> {
   let callBarWindow: BrowserWindow | null = null;
   let teachBarWindow: BrowserWindow | null = null;
   let teachAnnotateWindow: BrowserWindow | null = null;
+  let teachBarCreating: Promise<BrowserWindow> | null = null;
+  let teachAnnotateCreating: Promise<BrowserWindow> | null = null;
   let teachBarAnchor: { x: number; y: number } | null = null;
   let teachBarDragSession: {
     startCursorX: number;
@@ -373,6 +785,7 @@ async function main(): Promise<void> {
     startWinY: number;
   } | null = null;
   let teachShortcutsRegistered = false;
+  const registeredTeachAccelerators = new Set<string>();
   let currentTeachBarState: import('../shared/desktop-bridge.js').DesktopTeachBarState = { visible: false };
   let currentTeachAnnotateState: import('../shared/desktop-bridge.js').DesktopTeachAnnotateState = { visible: false };
   let cuaIndicatorWindow: BrowserWindow | null = null;
@@ -852,6 +1265,7 @@ async function main(): Promise<void> {
   let cuaRelayRef: CuaHostRelay | null = null;
   let agyRemoteServiceRef: DesktopAgyRemoteService | null = null;
   let workbenchRemoteServiceRef: DesktopCodingWorkbenchRemoteService | null = null;
+  let codingWorkbenchRef: CodingWorkbenchService | null = null;
   let updaterRef: UpdaterController | null = null;
 
   let dockMenuSyncedRef: (() => void) | null = null;
@@ -955,6 +1369,41 @@ async function main(): Promise<void> {
     const reqOrigin = normalizeCookieOrigin(rawUrl);
     const proxyOrigin = normalizeCookieOrigin(proxyUrl);
     return Boolean(reqOrigin && proxyOrigin && reqOrigin === proxyOrigin);
+  };
+
+  const isStableProxyUrl = (rawUrl: string): boolean => {
+    const stableUrl = stablePluginProxy.url;
+    if (!stableUrl) return false;
+    const reqOrigin = normalizeCookieOrigin(rawUrl);
+    const stableOrigin = normalizeCookieOrigin(stableUrl);
+    return Boolean(reqOrigin && stableOrigin && reqOrigin === stableOrigin);
+  };
+
+  const isLocalWorkbenchUrl = (rawUrl: string): boolean => {
+    const wbUrl = workbenchRemoteServiceRef?.server.url;
+    if (!wbUrl) return false;
+    const reqOrigin = normalizeCookieOrigin(rawUrl);
+    const wbOrigin = normalizeCookieOrigin(wbUrl);
+    return Boolean(reqOrigin && wbOrigin && reqOrigin === wbOrigin);
+  };
+
+  const resolveLocalProxyAuthToken = (rawUrl: string): string | null => {
+    if (isLocalAgyUrl(rawUrl)) return agyRemoteServiceRef?.proxy.authToken ?? null;
+    if (isStableProxyUrl(rawUrl)) return stablePluginProxy.authToken;
+    if (isLocalWorkbenchUrl(rawUrl)) return workbenchRemoteServiceRef?.server.authToken ?? null;
+    return null;
+  };
+
+  const withLocalProxyBootstrapToken = (rawUrl: string): string => {
+    const tok = resolveLocalProxyAuthToken(rawUrl);
+    if (!tok) return rawUrl;
+    try {
+      const u = new URL(rawUrl);
+      u.searchParams.set(LOCAL_PROXY_BOOTSTRAP_PARAM, tok);
+      return u.toString();
+    } catch {
+      return rawUrl;
+    }
   };
 
   const stablePluginProxy = new StableLoopbackProxy({
@@ -1614,6 +2063,21 @@ async function main(): Promise<void> {
     stateDir: path.join(userDataDir, 'agy-remote'),
     machineId: clientDeviceId,
     preferredProxyPort: 18997,
+    getBlockedLanPorts: () => {
+      const blocked = new Set<number>([18996, 18997, 18998]);
+      if (stablePluginProxy.port > 0) blocked.add(stablePluginProxy.port);
+      if (workbenchRemoteServiceRef?.server.port) blocked.add(workbenchRemoteServiceRef.server.port);
+      const tcUrl = tailcat.getLocalBaseUrl();
+      if (tcUrl) {
+        try {
+          const p = Number(new URL(tcUrl).port);
+          if (p > 0) blocked.add(p);
+        } catch {
+          // ignore
+        }
+      }
+      return blocked;
+    },
     getAccount: async () => {
       const creds = await credentialStore.getCredentials();
       if (!creds) return null;
@@ -1640,6 +2104,9 @@ async function main(): Promise<void> {
   // Register rokbot-app:// for packaged/local web UI dist assets.
   protocol.handle('rokbot-app', async (request) => {
     const u = new URL(request.url);
+    if (u.hostname !== 'app' || u.username || u.password) {
+      return new Response('Forbidden', { status: 403 });
+    }
     const relRaw = decodeURIComponent(u.pathname).replace(/^\/+/, '') || 'index.html';
     const safeRel = path.posix.normalize(relRaw);
     if (safeRel.startsWith('..') || path.posix.isAbsolute(safeRel)) {
@@ -1652,9 +2119,15 @@ async function main(): Promise<void> {
     }
     try {
       const buf = await fs.readFile(target);
+      const mimeType = mimeTypeForPath(target);
+      const isHtml = mimeType.startsWith('text/html');
       return new Response(buf, {
         status: 200,
-        headers: { 'Content-Type': mimeTypeForPath(target) },
+        headers: {
+          'Content-Type': mimeType,
+          'Content-Security-Policy': buildRokbotAppCspHeader(isHtml ? buf : undefined),
+          'X-Content-Type-Options': 'nosniff',
+        },
       });
     } catch {
       if (!path.extname(safeRel)) {
@@ -1663,7 +2136,11 @@ async function main(): Promise<void> {
           const buf = await fs.readFile(target);
           return new Response(buf, {
             status: 200,
-            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+            headers: {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Content-Security-Policy': buildRokbotAppCspHeader(buf),
+              'X-Content-Type-Options': 'nosniff',
+            },
           });
         } catch {
           // ignore
@@ -1746,8 +2223,14 @@ async function main(): Promise<void> {
               if (bgRes.status !== 200) return;
               const ct = bgRes.headers.get('content-type') || '';
               if (!ct.toLowerCase().startsWith('image/')) return;
-              const buf = Buffer.from(await bgRes.arrayBuffer());
-              await assetCache.put(accountKey, targetParsed!, buf, {
+              const bgLen = Number(bgRes.headers.get('content-length') || 0);
+              if (bgLen > MAX_CACHEABLE_IMAGE_BYTES) return;
+              const result = await readBoundedResponseOrStream(bgRes, MAX_CACHEABLE_IMAGE_BYTES);
+              if (result.kind !== 'buffered') {
+                await result.stream.cancel().catch(() => undefined);
+                return;
+              }
+              await assetCache.put(accountKey, targetParsed!, result.buffer, {
                 contentType: ct,
                 etag: bgRes.headers.get('etag') || undefined,
                 lastModified: bgRes.headers.get('last-modified') || undefined,
@@ -1845,9 +2328,17 @@ async function main(): Promise<void> {
       upstream.status === 200 &&
       !reqRange &&
       resCt.startsWith('image/') &&
-      (resLen === 0 || resLen <= 32 * 1024 * 1024)
+      (resLen === 0 || resLen <= MAX_CACHEABLE_IMAGE_BYTES)
     ) {
-      const buf = Buffer.from(await upstream.arrayBuffer());
+      const readResult = await readBoundedResponseOrStream(upstream, MAX_CACHEABLE_IMAGE_BYTES);
+      if (readResult.kind === 'stream') {
+        return new Response(readResult.stream, {
+          status: upstream.status,
+          statusText: upstream.statusText,
+          headers: respHeaders,
+        });
+      }
+      const buf = readResult.buffer;
       void assetCache.put(accountKey, targetParsed, buf, {
         contentType: upstream.headers.get('content-type') || 'image/png',
         etag: upstream.headers.get('etag') || undefined,
@@ -1914,18 +2405,8 @@ async function main(): Promise<void> {
   }
 
   const isAllowedMainAppNavigation = (rawUrl: string): boolean => {
-    if (rawUrl.startsWith('rokbot-app://') || rawUrl.startsWith('rokbot-canvas://')) {
-      return true;
-    }
     const devUrl = process.env.ROKBOT_WEB_URL?.trim();
-    if (devUrl && isAllowedExternalUrl(devUrl)) {
-      try {
-        return new URL(rawUrl).origin === new URL(devUrl).origin;
-      } catch {
-        return false;
-      }
-    }
-    return false;
+    return isAllowedMainAppNavigationUrl(rawUrl, devUrl && isAllowedExternalUrl(devUrl) ? devUrl : null);
   };
 
   const attachAuxiliarySkipTaskbarGuards = (win: BrowserWindow) => {
@@ -1961,7 +2442,7 @@ async function main(): Promise<void> {
       if (isAllowedMainAppNavigation(url)) return;
       event.preventDefault();
       if (isAllowedExternalUrl(url)) {
-        void shell.openExternal(url);
+        void shell.openExternal(withLocalProxyBootstrapToken(url));
       }
     });
 
@@ -1998,6 +2479,7 @@ async function main(): Promise<void> {
               sandbox: true,
             },
           });
+          attachCanvasWindowGuards(canvasWin.webContents as unknown as GuardableWebContentsLike);
           const canvasTheme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
           void canvasWin.loadURL(
             `rokbot-canvas://app/${encodeURIComponent(canvasMatch[1])}/frame?theme=${canvasTheme}`,
@@ -2045,9 +2527,17 @@ async function main(): Promise<void> {
         };
       }
       if (isAllowedExternalUrl(url)) {
-        void shell.openExternal(url);
+        void shell.openExternal(withLocalProxyBootstrapToken(url));
       }
       return { action: 'deny' };
+    });
+
+    win.webContents.on('did-create-window', (childWin, details) => {
+      if (details.frameName === 'rokbot-oauth') {
+        attachSharedBrowserWindowGuards(childWin.webContents as unknown as GuardableWebContentsLike, {
+          allowInPlaceWindowOpen: false,
+        });
+      }
     });
   };
 
@@ -3050,118 +3540,167 @@ async function main(): Promise<void> {
     if (teachBarWindow && !teachBarWindow.isDestroyed()) {
       return teachBarWindow;
     }
-    const area = getActiveDisplayWorkArea();
-    const x = teachBarAnchor?.x ?? Math.round(area.x + (area.width - TEACH_BAR_WIDTH) / 2);
-    const y = teachBarAnchor?.y ?? Math.round(area.y + 18);
-    teachBarAnchor = { x, y };
-    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
-    const win = new BrowserWindow({
-      x,
-      y,
-      width: TEACH_BAR_WIDTH,
-      height: TEACH_BAR_HEIGHT,
-      frame: false,
-      transparent: true,
-      alwaysOnTop: true,
-      focusable: false,
-      ...(overlayWindowType ? { type: overlayWindowType } : {}),
-      skipTaskbar: true,
-      hasShadow: false,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      roundedCorners: false,
-      acceptFirstMouse: true,
-      show: false,
-      backgroundColor: '#00000000',
-      webPreferences: {
-        preload: preloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    });
-    attachAuxiliarySkipTaskbarGuards(win);
-    if (process.platform === 'darwin') {
-      win.setAlwaysOnTop(true, 'floating');
-      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    if (teachBarCreating) {
+      return teachBarCreating;
     }
-    win.setIgnoreMouseEvents(true, { forward: true });
-    teachBarWindow = win;
-    attachWindowNavigationAndState(win);
-    win.on('closed', () => {
-      if (teachBarWindow === win) {
-        teachBarWindow = null;
-        teachBarDragSession = null;
+    const task = (async (): Promise<BrowserWindow> => {
+      if (teachBarWindow && !teachBarWindow.isDestroyed()) {
+        return teachBarWindow;
       }
-    });
-    const url = buildRendererAppUrl(resolveBaseAppUrl(), { teachBar: '1' });
-    await win.loadURL(url);
-    return win;
+      const area = getActiveDisplayWorkArea();
+      const x = teachBarAnchor?.x ?? Math.round(area.x + (area.width - TEACH_BAR_WIDTH) / 2);
+      const y = teachBarAnchor?.y ?? Math.round(area.y + 18);
+      teachBarAnchor = { x, y };
+      const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
+      const win = new BrowserWindow({
+        x,
+        y,
+        width: TEACH_BAR_WIDTH,
+        height: TEACH_BAR_HEIGHT,
+        frame: false,
+        transparent: true,
+        alwaysOnTop: true,
+        focusable: false,
+        ...(overlayWindowType ? { type: overlayWindowType } : {}),
+        skipTaskbar: true,
+        hasShadow: false,
+        resizable: false,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        roundedCorners: false,
+        acceptFirstMouse: true,
+        show: false,
+        backgroundColor: '#00000000',
+        webPreferences: {
+          preload: preloadPath,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      });
+      attachAuxiliarySkipTaskbarGuards(win);
+      if (process.platform === 'darwin') {
+        win.setAlwaysOnTop(true, 'floating');
+        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      }
+      win.setIgnoreMouseEvents(true, { forward: true });
+      teachBarWindow = win;
+      attachWindowNavigationAndState(win);
+      win.on('closed', () => {
+        if (teachBarWindow === win) {
+          teachBarWindow = null;
+          teachBarDragSession = null;
+          unregisterTeachShortcuts();
+          currentTeachBarState = { ...currentTeachBarState, visible: false };
+          currentTeachAnnotateState = { ...currentTeachAnnotateState, visible: false };
+          const annotateWin = teachAnnotateWindow;
+          teachAnnotateWindow = null;
+          if (annotateWin && !annotateWin.isDestroyed()) {
+            annotateWin.close();
+          }
+          if (mainWindow && !mainWindow.isDestroyed() && !currentCallBarState.visible) {
+            mainWindow.webContents.setBackgroundThrottling(true);
+          }
+          broadcastTeachAnnotateState();
+          broadcastTeachBarState();
+        }
+      });
+      const url = buildRendererAppUrl(resolveBaseAppUrl(), { teachBar: '1' });
+      await win.loadURL(url);
+      return win;
+    })();
+    teachBarCreating = task;
+    try {
+      return await task;
+    } finally {
+      if (teachBarCreating === task) {
+        teachBarCreating = null;
+      }
+    }
   };
 
   const ensureTeachAnnotateWindow = async (): Promise<BrowserWindow> => {
     if (teachAnnotateWindow && !teachAnnotateWindow.isDestroyed()) {
       return teachAnnotateWindow;
     }
-    const cur = (() => {
-      try {
-        return screen.getCursorScreenPoint();
-      } catch {
-        return { x: 0, y: 0 };
-      }
-    })();
-    const bounds = (() => {
-      try {
-        return screen.getDisplayNearestPoint(cur).bounds;
-      } catch {
-        return getActiveDisplayWorkArea();
-      }
-    })();
-    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
-    const win = new BrowserWindow({
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
-      frame: false,
-      transparent: true,
-      alwaysOnTop: true,
-      focusable: true,
-      ...(overlayWindowType ? { type: overlayWindowType } : {}),
-      skipTaskbar: true,
-      hasShadow: false,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      roundedCorners: false,
-      acceptFirstMouse: true,
-      show: false,
-      backgroundColor: '#00000000',
-      webPreferences: {
-        preload: preloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    });
-    attachAuxiliarySkipTaskbarGuards(win);
-    if (process.platform === 'darwin') {
-      win.setAlwaysOnTop(true, 'screen-saver');
-      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    if (teachAnnotateCreating) {
+      return teachAnnotateCreating;
     }
-    teachAnnotateWindow = win;
-    attachWindowNavigationAndState(win);
-    win.on('closed', () => {
-      if (teachAnnotateWindow === win) {
-        teachAnnotateWindow = null;
+    const task = (async (): Promise<BrowserWindow> => {
+      if (teachAnnotateWindow && !teachAnnotateWindow.isDestroyed()) {
+        return teachAnnotateWindow;
       }
-    });
-    const url = buildRendererAppUrl(resolveBaseAppUrl(), { teachAnnotate: '1' });
-    await win.loadURL(url);
-    return win;
+      const cur = (() => {
+        try {
+          return screen.getCursorScreenPoint();
+        } catch {
+          return { x: 0, y: 0 };
+        }
+      })();
+      const bounds = (() => {
+        try {
+          return screen.getDisplayNearestPoint(cur).bounds;
+        } catch {
+          return getActiveDisplayWorkArea();
+        }
+      })();
+      const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
+      const win = new BrowserWindow({
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+        frame: false,
+        transparent: true,
+        alwaysOnTop: true,
+        focusable: true,
+        ...(overlayWindowType ? { type: overlayWindowType } : {}),
+        skipTaskbar: true,
+        hasShadow: false,
+        resizable: false,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        roundedCorners: false,
+        acceptFirstMouse: true,
+        show: false,
+        backgroundColor: '#00000000',
+        webPreferences: {
+          preload: preloadPath,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      });
+      attachAuxiliarySkipTaskbarGuards(win);
+      if (process.platform === 'darwin') {
+        win.setAlwaysOnTop(true, 'screen-saver');
+        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      }
+      teachAnnotateWindow = win;
+      attachWindowNavigationAndState(win);
+      win.on('closed', () => {
+        if (teachAnnotateWindow === win) {
+          teachAnnotateWindow = null;
+          if (currentTeachAnnotateState.visible) {
+            currentTeachAnnotateState = { ...currentTeachAnnotateState, visible: false };
+            broadcastTeachAnnotateState();
+          }
+        }
+      });
+      const url = buildRendererAppUrl(resolveBaseAppUrl(), { teachAnnotate: '1' });
+      await win.loadURL(url);
+      return win;
+    })();
+    teachAnnotateCreating = task;
+    try {
+      return await task;
+    } finally {
+      if (teachAnnotateCreating === task) {
+        teachAnnotateCreating = null;
+      }
+    }
   };
 
   const openTeachAnnotateOverlay = async (
@@ -3204,43 +3743,63 @@ async function main(): Promise<void> {
     broadcastTeachAnnotateState();
   };
 
+  const conflictsWithCoordinatorShortcut = (accel: string): boolean => {
+    const norm = normalizeAccelerator(accel, process.platform);
+    if (!norm) return false;
+    const spotNorm = normalizeAccelerator(shortcutCoordinator.getSpotlightShortcut(), process.platform);
+    const cuaNorm = normalizeAccelerator(shortcutCoordinator.getCuaShortcut(), process.platform);
+    return norm === spotNorm || norm === cuaNorm;
+  };
+
   const registerTeachShortcuts = () => {
     if (teachShortcutsRegistered) return;
     teachShortcutsRegistered = true;
-    try {
-      globalShortcut.register('Alt+Shift+D', () => {
-        if (currentTeachAnnotateState.visible) {
-          closeTeachAnnotateOverlay();
-        } else {
-          void openTeachAnnotateOverlay({
-            agentId: currentTeachBarState.agentId,
-            agentName: currentTeachBarState.agentName,
-            title: currentTeachBarState.title,
-          });
+    const bindings: Array<{ accel: string; handler: () => void }> = [
+      {
+        accel: 'Alt+Shift+D',
+        handler: () => {
+          if (currentTeachAnnotateState.visible) {
+            closeTeachAnnotateOverlay();
+          } else {
+            void openTeachAnnotateOverlay({
+              agentId: currentTeachBarState.agentId,
+              agentName: currentTeachBarState.agentName,
+              title: currentTeachBarState.title,
+            });
+          }
+        },
+      },
+      {
+        accel: 'Alt+Shift+P',
+        handler: () => {
+          broadcastTeachBarAction('capture-step');
+        },
+      },
+    ];
+    for (const { accel, handler } of bindings) {
+      if (conflictsWithCoordinatorShortcut(accel)) continue;
+      try {
+        if (globalShortcut.isRegistered(accel)) continue;
+        if (globalShortcut.register(accel, handler)) {
+          registeredTeachAccelerators.add(accel);
         }
-      });
-    } catch {
-      // ignore if shortcut unavailable
-    }
-    try {
-      globalShortcut.register('Alt+Shift+P', () => {
-        broadcastTeachBarAction('capture-step');
-      });
-    } catch {
-      // ignore if shortcut unavailable
+      } catch {
+        // ignore if shortcut unavailable
+      }
     }
   };
 
   const unregisterTeachShortcuts = () => {
-    if (!teachShortcutsRegistered) return;
+    if (!teachShortcutsRegistered && registeredTeachAccelerators.size === 0) return;
     teachShortcutsRegistered = false;
-    for (const acc of ['Alt+Shift+D', 'Alt+Shift+P']) {
+    for (const acc of registeredTeachAccelerators) {
       try {
         globalShortcut.unregister(acc);
       } catch {
         // ignore
       }
     }
+    registeredTeachAccelerators.clear();
   };
 
   const registerSpotlightShortcut = (accel: string): { ok: boolean; error?: string } => {
@@ -3504,6 +4063,8 @@ async function main(): Promise<void> {
     IPC_ARG_SCHEMAS[IPC.ACCOUNTS_SWITCH],
     async (_event, id) => {
       const account = await credentialStore.switchActive(id);
+      attachmentStaging.resetForAccountSwitch();
+      hostBridge.clearVncTicketCache();
       await clearStableProxyCookies();
       await tailcat.syncAccount(account).catch(() => undefined);
       if (account && account.preferTailcat !== false) {
@@ -3527,6 +4088,8 @@ async function main(): Promise<void> {
     async (_event, id) => {
       const removedAcc = (await credentialStore.listAccounts()).find((a) => a.id === id);
       const nextActive = await credentialStore.removeAccount(id);
+      attachmentStaging.resetForAccountSwitch();
+      hostBridge.clearVncTicketCache();
       await clearStableProxyCookies();
       if (!nextActive) {
         pluginCookieJar.clearAll();
@@ -3876,13 +4439,14 @@ async function main(): Promise<void> {
   secureIpc.handleValidated(IPC.WINDOW_OPEN_POPOUT, IPC_ARG_SCHEMAS[IPC.WINDOW_OPEN_POPOUT], (_event, agentId) =>
     openPopoutWindow(agentId),
   );
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.WINDOW_OPEN_WORKBENCH_POPOUT,
-    (_event, payload?: { tabId?: string; title?: string; alwaysOnTop?: boolean; machineId?: string }) =>
-      openWorkbenchPopoutWindow(String(payload?.tabId ?? ''), {
-        title: typeof payload?.title === 'string' ? payload.title : undefined,
-        alwaysOnTop: typeof payload?.alwaysOnTop === 'boolean' ? payload.alwaysOnTop : undefined,
-        machineId: typeof payload?.machineId === 'string' ? payload.machineId : undefined,
+    IPC_ARG_SCHEMAS[IPC.WINDOW_OPEN_WORKBENCH_POPOUT],
+    (_event, payload) =>
+      openWorkbenchPopoutWindow(payload.tabId, {
+        title: payload.title,
+        alwaysOnTop: payload.alwaysOnTop,
+        machineId: payload.machineId,
       }),
   );
   secureIpc.handle(IPC.WINDOW_SET_ALWAYS_ON_TOP, (event, alwaysOnTop?: boolean) => {
@@ -3900,20 +4464,19 @@ async function main(): Promise<void> {
   secureIpc.handle(IPC.WINDOW_TOGGLE_SPOTLIGHT, () => toggleSpotlight());
 
   // Large attachment MessagePort zero-copy staging
-  secureIpc.on(IPC.ATTACHMENT_STAGE_OPEN_PORT, (event, metaRaw) => {
-    const port = event.ports?.[0];
-    if (!port) return;
-    const meta = (metaRaw && typeof metaRaw === 'object' ? metaRaw : {}) as {
-      filename?: string;
-      mimeType?: string;
-      totalSize?: number;
-    };
-    attachmentStaging.openPort(port, meta);
-  });
-  secureIpc.handle(
+  secureIpc.onValidated(
+    IPC.ATTACHMENT_STAGE_OPEN_PORT,
+    IPC_ARG_SCHEMAS[IPC.ATTACHMENT_STAGE_OPEN_PORT],
+    (event, meta) => {
+      const port = event.ports?.[0];
+      if (!port) return;
+      attachmentStaging.openPort(port, meta);
+    },
+  );
+  secureIpc.handleValidated(
     IPC.ATTACHMENT_STAGE_READ_CHUNK,
-    (_event, payload: { stageId: string; offset: number; length: number }) =>
-      attachmentStaging.readSlice(String(payload?.stageId ?? ''), Number(payload?.offset ?? 0), Number(payload?.length ?? 0)),
+    IPC_ARG_SCHEMAS[IPC.ATTACHMENT_STAGE_READ_CHUNK],
+    (_event, payload) => attachmentStaging.readSlice(payload.stageId, payload.offset, payload.length),
   );
   secureIpc.handle(IPC.ATTACHMENT_STAGE_RELEASE, (_event, stageId: string) =>
     attachmentStaging.release(String(stageId ?? '')),
@@ -3921,38 +4484,51 @@ async function main(): Promise<void> {
 
   // Desktop floating Bot (Desktop Mount)
   secureIpc.handle(IPC.DESKTOP_MOUNT_GET, () => ({ ...currentDesktopMountState }));
-  secureIpc.handle(IPC.DESKTOP_MOUNT_SHOW, (_event, agentId?: string) => showDesktopMount(agentId));
+  secureIpc.handleValidated(
+    IPC.DESKTOP_MOUNT_SHOW,
+    IPC_ARG_SCHEMAS[IPC.DESKTOP_MOUNT_SHOW],
+    (_event, agentId) => showDesktopMount(agentId),
+  );
   secureIpc.handle(IPC.DESKTOP_MOUNT_HIDE, () => hideDesktopMount());
-  secureIpc.handle(IPC.DESKTOP_MOUNT_SET_IGNORE_MOUSE, (_event, ignore: boolean) => {
-    if (desktopMountWindow && !desktopMountWindow.isDestroyed()) {
-      desktopMountWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
-    }
-  });
-  secureIpc.handle(IPC.DESKTOP_MOUNT_MOVE, async (_event, pos: { x: number; y: number }) => {
-    if (!desktopMountWindow || desktopMountWindow.isDestroyed()) return;
-    const bounds = desktopMountWindow.getBounds();
-    const rawX = Number(pos?.x ?? bounds.x);
-    const rawY = Number(pos?.y ?? bounds.y);
-    let area = getActiveDisplayWorkArea();
-    try {
-      area = screen.getDisplayNearestPoint({ x: Math.round(rawX), y: Math.round(rawY) }).workArea;
-    } catch {
-      area = getActiveDisplayWorkArea();
-    }
-    const clamped = clampOrbPosition(rawX, rawY, area, DESKTOP_MOUNT_COMPACT_SIZE);
-    desktopMountOrbAnchor = clamped;
-    desktopMountWindow.setBounds({
-      x: clamped.x,
-      y: clamped.y,
-      width: bounds.width,
-      height: bounds.height,
-    });
-    currentDesktopMountState = { ...currentDesktopMountState, x: clamped.x, y: clamped.y };
-    await runtimeSettingsStore.setDesktopMount({ x: clamped.x, y: clamped.y });
-  });
-  secureIpc.handle(
+  secureIpc.handleValidated(
+    IPC.DESKTOP_MOUNT_SET_IGNORE_MOUSE,
+    IPC_ARG_SCHEMAS[IPC.DESKTOP_MOUNT_SET_IGNORE_MOUSE],
+    (_event, ignore) => {
+      if (desktopMountWindow && !desktopMountWindow.isDestroyed()) {
+        desktopMountWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+      }
+    },
+  );
+  secureIpc.handleValidated(
+    IPC.DESKTOP_MOUNT_MOVE,
+    IPC_ARG_SCHEMAS[IPC.DESKTOP_MOUNT_MOVE],
+    async (_event, pos) => {
+      if (!desktopMountWindow || desktopMountWindow.isDestroyed()) return;
+      const bounds = desktopMountWindow.getBounds();
+      const rawX = Number(pos?.x ?? bounds.x);
+      const rawY = Number(pos?.y ?? bounds.y);
+      let area = getActiveDisplayWorkArea();
+      try {
+        area = screen.getDisplayNearestPoint({ x: Math.round(rawX), y: Math.round(rawY) }).workArea;
+      } catch {
+        area = getActiveDisplayWorkArea();
+      }
+      const clamped = clampOrbPosition(rawX, rawY, area, DESKTOP_MOUNT_COMPACT_SIZE);
+      desktopMountOrbAnchor = clamped;
+      desktopMountWindow.setBounds({
+        x: clamped.x,
+        y: clamped.y,
+        width: bounds.width,
+        height: bounds.height,
+      });
+      currentDesktopMountState = { ...currentDesktopMountState, x: clamped.x, y: clamped.y };
+      await runtimeSettingsStore.setDesktopMount({ x: clamped.x, y: clamped.y });
+    },
+  );
+  secureIpc.handleValidated(
     IPC.DESKTOP_MOUNT_RESIZE,
-    (_event, size: { width: number; height: number; focusable?: boolean }) => {
+    IPC_ARG_SCHEMAS[IPC.DESKTOP_MOUNT_RESIZE],
+    (_event, size) => {
       if (!desktopMountWindow || desktopMountWindow.isDestroyed()) return;
       const bounds = desktopMountWindow.getBounds();
       const anchor = desktopMountOrbAnchor ?? { x: bounds.x, y: bounds.y };
@@ -4038,23 +4614,31 @@ async function main(): Promise<void> {
       desktopMountWindow.setPosition(clamped.x, clamped.y, false);
     }
   });
-  secureIpc.handle(IPC.DESKTOP_MOUNT_DRAG_END, async (_event, persist?: boolean) => {
-    desktopMountDragSession = null;
-    if (!desktopMountOrbAnchor) return;
-    const anchor = { ...desktopMountOrbAnchor };
-    if (persist !== false) {
-      currentDesktopMountState = { ...currentDesktopMountState, x: anchor.x, y: anchor.y };
-      await runtimeSettingsStore.setDesktopMount({ x: anchor.x, y: anchor.y });
-    }
-    return anchor;
-  });
-  secureIpc.handle(IPC.DESKTOP_MOUNT_SET_AGENT, async (_event, agentId: string) => {
-    const clean = String(agentId ?? '').trim();
-    currentDesktopMountState = { ...currentDesktopMountState, agentId: clean || undefined };
-    await runtimeSettingsStore.setDesktopMount({ agentId: clean || undefined });
-    broadcastDesktopMountState();
-    return { ...currentDesktopMountState };
-  });
+  secureIpc.handleValidated(
+    IPC.DESKTOP_MOUNT_DRAG_END,
+    IPC_ARG_SCHEMAS[IPC.DESKTOP_MOUNT_DRAG_END],
+    async (_event, persist) => {
+      desktopMountDragSession = null;
+      if (!desktopMountOrbAnchor) return;
+      const anchor = { ...desktopMountOrbAnchor };
+      if (persist !== false) {
+        currentDesktopMountState = { ...currentDesktopMountState, x: anchor.x, y: anchor.y };
+        await runtimeSettingsStore.setDesktopMount({ x: anchor.x, y: anchor.y });
+      }
+      return anchor;
+    },
+  );
+  secureIpc.handleValidated(
+    IPC.DESKTOP_MOUNT_SET_AGENT,
+    IPC_ARG_SCHEMAS[IPC.DESKTOP_MOUNT_SET_AGENT],
+    async (_event, agentId) => {
+      const clean = String(agentId ?? '').trim();
+      currentDesktopMountState = { ...currentDesktopMountState, agentId: clean || undefined };
+      await runtimeSettingsStore.setDesktopMount({ agentId: clean || undefined });
+      broadcastDesktopMountState();
+      return { ...currentDesktopMountState };
+    },
+  );
 
   // Floating voice call capsule (CallBar)
   const getCallBarDisplayWorkArea = (anchor: { x: number; y: number } | null) => {
@@ -4083,16 +4667,19 @@ async function main(): Promise<void> {
   };
 
   secureIpc.handle(IPC.CALL_BAR_GET, () => ({ ...currentCallBarState }));
-  secureIpc.handle(IPC.CALL_BAR_SHOW, async (_event, patch?: Record<string, unknown>) => {
-    const win = await ensureCallBarWindow();
-    const wasVisible = win.isVisible();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.setBackgroundThrottling(false);
-    }
-    currentCallBarState = createShownCallBarState(
-      currentCallBarState,
-      patch as Partial<typeof currentCallBarState> | undefined,
-      wasVisible,
+  secureIpc.handleValidated(
+    IPC.CALL_BAR_SHOW,
+    IPC_ARG_SCHEMAS[IPC.CALL_BAR_SHOW],
+    async (_event, patch) => {
+      const win = await ensureCallBarWindow();
+      const wasVisible = win.isVisible();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.setBackgroundThrottling(false);
+      }
+      currentCallBarState = createShownCallBarState(
+        currentCallBarState,
+        patch as Partial<typeof currentCallBarState> | undefined,
+        wasVisible,
     );
     if (!wasVisible) {
       const area = getCallBarDisplayWorkArea(callBarAnchor);
@@ -4154,19 +4741,28 @@ async function main(): Promise<void> {
     broadcastCallBarState();
     return { ...currentCallBarState };
   });
-  secureIpc.handle(IPC.CALL_BAR_UPDATE_STATE, (_event, patch?: Record<string, unknown>) => {
-    currentCallBarState = { ...currentCallBarState, ...(patch ?? {}) };
-    broadcastCallBarState();
-    return { ...currentCallBarState };
-  });
-  secureIpc.handle(IPC.CALL_BAR_SET_INTERACTIVE, (_event, interactive: boolean) => {
-    if (callBarWindow && !callBarWindow.isDestroyed()) {
-      callBarWindow.setIgnoreMouseEvents(!interactive, { forward: true });
-    }
-  });
-  secureIpc.handle(
+  secureIpc.handleValidated(
+    IPC.CALL_BAR_UPDATE_STATE,
+    IPC_ARG_SCHEMAS[IPC.CALL_BAR_UPDATE_STATE],
+    (_event, patch) => {
+      currentCallBarState = { ...currentCallBarState, ...(patch ?? {}) };
+      broadcastCallBarState();
+      return { ...currentCallBarState };
+    },
+  );
+  secureIpc.handleValidated(
+    IPC.CALL_BAR_SET_INTERACTIVE,
+    IPC_ARG_SCHEMAS[IPC.CALL_BAR_SET_INTERACTIVE],
+    (_event, interactive) => {
+      if (callBarWindow && !callBarWindow.isDestroyed()) {
+        callBarWindow.setIgnoreMouseEvents(!interactive, { forward: true });
+      }
+    },
+  );
+  secureIpc.handleValidated(
     IPC.CALL_BAR_RESIZE,
-    (_event, payload?: { width?: number; height?: number; focusable?: boolean }) => {
+    IPC_ARG_SCHEMAS[IPC.CALL_BAR_RESIZE],
+    (_event, payload) => {
       if (!callBarWindow || callBarWindow.isDestroyed() || !currentCallBarState.visible) return;
       const bounds = callBarWindow.getBounds();
       const anchor = callBarAnchor ?? { x: bounds.x, y: bounds.y };
@@ -4265,27 +4861,34 @@ async function main(): Promise<void> {
     callBarDragSession = null;
     return callBarAnchor ?? undefined;
   });
-  secureIpc.handle(IPC.CALL_BAR_SEND_TEXT, (_event, rawText: string) => {
-    const text = String(rawText ?? '').trim();
-    if (!text) return false;
-    let delivered = false;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send(IPC.CALL_BAR_TEXT_EVENT, text);
-      delivered = true;
-    }
-    if (spotlightWindow && !spotlightWindow.isDestroyed()) {
-      spotlightWindow.webContents.send(IPC.CALL_BAR_TEXT_EVENT, text);
-      delivered = true;
-    }
-    for (const popout of popoutWindows.values()) {
-      if (!popout.isDestroyed()) {
-        popout.webContents.send(IPC.CALL_BAR_TEXT_EVENT, text);
+  secureIpc.handleValidated(
+    IPC.CALL_BAR_SEND_TEXT,
+    IPC_ARG_SCHEMAS[IPC.CALL_BAR_SEND_TEXT],
+    (_event, rawText) => {
+      const text = String(rawText ?? '').trim();
+      if (!text) return false;
+      let delivered = false;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC.CALL_BAR_TEXT_EVENT, text);
         delivered = true;
       }
-    }
-    return delivered;
-  });
-  secureIpc.handle(IPC.CALL_BAR_ACTION, (_event, action: string) => {
+      if (spotlightWindow && !spotlightWindow.isDestroyed()) {
+        spotlightWindow.webContents.send(IPC.CALL_BAR_TEXT_EVENT, text);
+        delivered = true;
+      }
+      for (const popout of popoutWindows.values()) {
+        if (!popout.isDestroyed()) {
+          popout.webContents.send(IPC.CALL_BAR_TEXT_EVENT, text);
+          delivered = true;
+        }
+      }
+      return delivered;
+    },
+  );
+  secureIpc.handleValidated(
+    IPC.CALL_BAR_ACTION,
+    IPC_ARG_SCHEMAS[IPC.CALL_BAR_ACTION],
+    (_event, action) => {
     if (action === 'focus-chat') {
       if (callBarWindow && !callBarWindow.isDestroyed()) {
         callBarWindow.webContents.send(IPC.CALL_BAR_ACTION_EVENT, 'focus-chat');
@@ -4316,18 +4919,23 @@ async function main(): Promise<void> {
   });
 
   // Teach-by-demonstration screen capture, floating bar, and annotation canvas
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.TEACH_CAPTURE_STEP_FRAME,
-    (_event, params?: { sessionId?: string; trigger?: string; force?: boolean; inspectCursor?: boolean }) =>
-      teachCaptureController.captureStepFrame(params ?? {}),
+    IPC_ARG_SCHEMAS[IPC.TEACH_CAPTURE_STEP_FRAME],
+    (_event, params) => teachCaptureController.captureStepFrame(params ?? {}),
   );
-  secureIpc.handle(IPC.TEACH_RESET_SESSION, (_event, sessionId?: string) => {
-    teachCaptureController.reset(sessionId ?? null);
-  });
+  secureIpc.handleValidated(
+    IPC.TEACH_RESET_SESSION,
+    IPC_ARG_SCHEMAS[IPC.TEACH_RESET_SESSION],
+    (_event, sessionId) => {
+      teachCaptureController.reset(sessionId ?? null);
+    },
+  );
   secureIpc.handle(IPC.TEACH_BAR_GET, () => ({ ...currentTeachBarState }));
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.TEACH_BAR_SHOW,
-    async (_event, patch?: Partial<import('../shared/desktop-bridge.js').DesktopTeachBarState>) => {
+    IPC_ARG_SCHEMAS[IPC.TEACH_BAR_SHOW],
+    async (_event, patch) => {
       const win = await ensureTeachBarWindow();
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.setBackgroundThrottling(false);
@@ -4344,9 +4952,10 @@ async function main(): Promise<void> {
       return { ...currentTeachBarState };
     },
   );
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.TEACH_BAR_UPDATE,
-    (_event, patch?: Partial<import('../shared/desktop-bridge.js').DesktopTeachBarState>) => {
+    IPC_ARG_SCHEMAS[IPC.TEACH_BAR_UPDATE],
+    (_event, patch) => {
       currentTeachBarState = { ...currentTeachBarState, ...(patch ?? {}) };
       broadcastTeachBarState();
       return { ...currentTeachBarState };
@@ -4366,11 +4975,15 @@ async function main(): Promise<void> {
     }
     broadcastTeachBarState();
   });
-  secureIpc.handle(IPC.TEACH_BAR_SET_INTERACTIVE, (_event, interactive: boolean) => {
-    if (teachBarWindow && !teachBarWindow.isDestroyed()) {
+  secureIpc.handleValidated(
+    IPC.TEACH_BAR_SET_INTERACTIVE,
+    IPC_ARG_SCHEMAS[IPC.TEACH_BAR_SET_INTERACTIVE],
+    (_event, interactive) => {
+      if (!teachBarWindow || teachBarWindow.isDestroyed()) return;
+      if (!interactive && teachBarDragSession) return;
       teachBarWindow.setIgnoreMouseEvents(!interactive, { forward: true });
-    }
-  });
+    },
+  );
   secureIpc.handle(IPC.TEACH_BAR_DRAG_START, () => {
     if (!teachBarWindow || teachBarWindow.isDestroyed()) return;
     teachBarWindow.setIgnoreMouseEvents(false);
@@ -4388,15 +5001,35 @@ async function main(): Promise<void> {
     const cur = screen.getCursorScreenPoint();
     const rawX = teachBarDragSession.startWinX + (cur.x - teachBarDragSession.startCursorX);
     const rawY = teachBarDragSession.startWinY + (cur.y - teachBarDragSession.startCursorY);
-    teachBarAnchor = { x: Math.round(rawX), y: Math.round(rawY) };
-    teachBarWindow.setPosition(teachBarAnchor.x, teachBarAnchor.y, false);
+    let area = getActiveDisplayWorkArea();
+    try {
+      area = screen.getDisplayNearestPoint(cur).workArea;
+    } catch {
+      area = getActiveDisplayWorkArea();
+    }
+    const clamped = clampCallBarPosition(rawX, rawY, area, TEACH_BAR_WIDTH, TEACH_BAR_HEIGHT);
+    teachBarAnchor = clamped;
+    if (process.platform === 'win32') {
+      teachBarWindow.setBounds({
+        x: clamped.x,
+        y: clamped.y,
+        width: TEACH_BAR_WIDTH,
+        height: TEACH_BAR_HEIGHT,
+      });
+    } else {
+      teachBarWindow.setPosition(clamped.x, clamped.y, false);
+    }
   });
   secureIpc.handle(IPC.TEACH_BAR_DRAG_END, () => {
     teachBarDragSession = null;
+    if (teachBarWindow && !teachBarWindow.isDestroyed()) {
+      teachBarWindow.setIgnoreMouseEvents(true, { forward: true });
+    }
   });
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.TEACH_BAR_ACTION,
-    (_event, action: import('../shared/desktop-bridge.js').TeachBarAction) => {
+    IPC_ARG_SCHEMAS[IPC.TEACH_BAR_ACTION],
+    (_event, action) => {
       if (action === 'open-annotate') {
         void openTeachAnnotateOverlay({
           agentId: currentTeachBarState.agentId,
@@ -4409,17 +5042,18 @@ async function main(): Promise<void> {
     },
   );
   secureIpc.handle(IPC.TEACH_ANNOTATE_GET, () => ({ ...currentTeachAnnotateState }));
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.TEACH_ANNOTATE_OPEN,
-    (_event, patch?: Partial<import('../shared/desktop-bridge.js').DesktopTeachAnnotateState>) =>
-      openTeachAnnotateOverlay(patch),
+    IPC_ARG_SCHEMAS[IPC.TEACH_ANNOTATE_OPEN],
+    (_event, patch) => openTeachAnnotateOverlay(patch),
   );
   secureIpc.handle(IPC.TEACH_ANNOTATE_CLOSE, () => {
     closeTeachAnnotateOverlay();
   });
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.TEACH_ANNOTATE_SUBMIT,
-    async (_event, payload: import('../shared/desktop-bridge.js').DesktopTeachAnnotateSubmitPayload) => {
+    IPC_ARG_SCHEMAS[IPC.TEACH_ANNOTATE_SUBMIT],
+    async (_event, payload) => {
       closeTeachAnnotateOverlay();
       await new Promise((r) => setTimeout(r, 60));
       const shot = await teachCaptureController.captureStepFrame({
@@ -4555,9 +5189,10 @@ async function main(): Promise<void> {
     return res;
   };
 
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.SCREEN_PICK_START,
-    (_event, opts?: { bot?: import('../shared/desktop-bridge.js').ScreenPickBotMeta | null; voiceActive?: boolean }) => {
+    IPC_ARG_SCHEMAS[IPC.SCREEN_PICK_START],
+    (_event, opts) => {
       if (!opts?.voiceActive && spotlightWindow && !spotlightWindow.isDestroyed() && spotlightWindow.isVisible()) {
         spotlightHiddenForScreenPick = true;
         spotlightShouldRestoreOnPickCancel = true;
@@ -4567,53 +5202,61 @@ async function main(): Promise<void> {
     },
   );
   secureIpc.handle(IPC.SCREEN_PICK_STOP, () => finishScreenPickWithOptionalRestore());
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.SCREEN_PICK_SET_BOT,
-    (_event, bot: import('../shared/desktop-bridge.js').ScreenPickBotMeta | null) =>
-      screenPickController.setBot(bot),
+    IPC_ARG_SCHEMAS[IPC.SCREEN_PICK_SET_BOT],
+    (_event, bot) => screenPickController.setBot(bot),
   );
-  secureIpc.handle(IPC.SCREEN_PICK_UNSELECT, (_event, pickId: string) =>
-    screenPickController.unselect(String(pickId ?? '')),
+  secureIpc.handleValidated(
+    IPC.SCREEN_PICK_UNSELECT,
+    IPC_ARG_SCHEMAS[IPC.SCREEN_PICK_UNSELECT],
+    (_event, pickId) => screenPickController.unselect(String(pickId ?? '')),
   );
   secureIpc.handle(IPC.SCREEN_PICK_GET_STATE, () => screenPickController.getState());
-  secureIpc.on(IPC.SCREEN_PICK_OVERLAY_HOVER, (_event, rawPoint: unknown) => {
-    const point = rawPoint as { x?: number; y?: number } | undefined;
-    if (typeof point?.x === 'number' && typeof point?.y === 'number') {
+  secureIpc.onValidated(
+    IPC.SCREEN_PICK_OVERLAY_HOVER,
+    IPC_ARG_SCHEMAS[IPC.SCREEN_PICK_OVERLAY_HOVER],
+    (_event, point) => {
       void screenPickController.hoverAt({ x: point.x, y: point.y });
-    }
-  });
-  secureIpc.handle(
+    },
+  );
+  secureIpc.handleValidated(
     IPC.SCREEN_PICK_OVERLAY_PICK,
-    (_event, payload?: { point?: { x: number; y: number }; additive?: boolean }) => {
+    IPC_ARG_SCHEMAS[IPC.SCREEN_PICK_OVERLAY_PICK],
+    (_event, payload) => {
       if (!payload?.point) return null;
       return screenPickController.pickAt(payload.point, { additive: Boolean(payload.additive) });
     },
   );
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.SCREEN_PICK_OVERLAY_PICK_AREA,
-    (_event, payload?: { rect?: import('../shared/desktop-bridge.js').ScreenPickRect; additive?: boolean }) => {
-      if (!payload?.rect) return null;
+    IPC_ARG_SCHEMAS[IPC.SCREEN_PICK_OVERLAY_PICK_AREA],
+    (_event, payload) => {
       return screenPickController.pickArea(payload.rect, { additive: Boolean(payload.additive) });
     },
   );
-  secureIpc.on(IPC.SCREEN_PICK_OVERLAY_TAB_SWITCH, (_event, rawDelta: unknown) => {
-    const dir: 1 | -1 = rawDelta === -1 ? -1 : 1;
-    if (spotlightWindow && !spotlightWindow.isDestroyed()) {
-      spotlightWindow.webContents.send(IPC.SCREEN_PICK_TAB_SWITCH, dir);
-      if (!spotlightHiddenForScreenPick && spotlightWindow.isVisible()) {
-        spotlightWindow.focus();
+  secureIpc.onValidated(
+    IPC.SCREEN_PICK_OVERLAY_TAB_SWITCH,
+    IPC_ARG_SCHEMAS[IPC.SCREEN_PICK_OVERLAY_TAB_SWITCH],
+    (_event, dir) => {
+      if (spotlightWindow && !spotlightWindow.isDestroyed()) {
+        spotlightWindow.webContents.send(IPC.SCREEN_PICK_TAB_SWITCH, dir);
+        if (!spotlightHiddenForScreenPick && spotlightWindow.isVisible()) {
+          spotlightWindow.focus();
+        }
       }
-    }
-  });
+    },
+  );
   secureIpc.on(IPC.SCREEN_PICK_OVERLAY_CANCEL, () => {
     finishScreenPickWithOptionalRestore();
   });
 
   // Floating desktop CUA approval card
   secureIpc.handle(IPC.FLOATING_APPROVAL_GET, () => ({ ...currentFloatingApprovalState }));
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.FLOATING_APPROVAL_SHOW,
-    async (_event, payload?: Omit<import('../shared/desktop-bridge.js').FloatingApprovalState, 'visible'>) => {
+    IPC_ARG_SCHEMAS[IPC.FLOATING_APPROVAL_SHOW],
+    async (_event, payload) => {
       const win = await ensureFloatingApprovalWindow();
       currentFloatingApprovalState = {
         ...(payload ?? {}),
@@ -4633,9 +5276,10 @@ async function main(): Promise<void> {
     broadcastFloatingApprovalState();
     return { ...currentFloatingApprovalState };
   });
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.FLOATING_APPROVAL_RESOLVE,
-    (_event, payload: import('../shared/desktop-bridge.js').FloatingApprovalResolvePayload) => {
+    IPC_ARG_SCHEMAS[IPC.FLOATING_APPROVAL_RESOLVE],
+    (_event, payload) => {
       currentFloatingApprovalState = { visible: false };
       if (floatingApprovalWindow && !floatingApprovalWindow.isDestroyed()) {
         floatingApprovalWindow.hide();
@@ -4647,10 +5291,14 @@ async function main(): Promise<void> {
       return true;
     },
   );
-  secureIpc.handle(IPC.FLOATING_APPROVAL_SET_IGNORE_MOUSE, (_event, ignore: boolean) => {
-    if (!floatingApprovalWindow || floatingApprovalWindow.isDestroyed()) return;
-    floatingApprovalWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
-  });
+  secureIpc.handleValidated(
+    IPC.FLOATING_APPROVAL_SET_IGNORE_MOUSE,
+    IPC_ARG_SCHEMAS[IPC.FLOATING_APPROVAL_SET_IGNORE_MOUSE],
+    (_event, ignore) => {
+      if (!floatingApprovalWindow || floatingApprovalWindow.isDestroyed()) return;
+      floatingApprovalWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+    },
+  );
   secureIpc.handle(IPC.CUA_INDICATOR_SET_IGNORE_MOUSE, (_event, ignore: boolean) => {
     if (!cuaIndicatorWindow || cuaIndicatorWindow.isDestroyed()) return;
     cuaIndicatorWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
@@ -4672,42 +5320,15 @@ async function main(): Promise<void> {
       ...(spotState.error ? { error: spotState.error } : {}),
     };
   });
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.SPOTLIGHT_SET_PREFS,
-    async (
-      _event,
-      patch?: {
-        shortcut?: string;
-        cursorFollow?: boolean;
-        autoPickOnShortcut?: boolean;
-        autoPickOnFloatingButton?: boolean;
-        holdPickKey?: SpotlightHoldPickKey;
-      },
-    ) => {
-      let registered = true;
-      let error: string | undefined;
-      if (typeof patch?.shortcut === 'string') {
-        const res = registerSpotlightShortcut(patch.shortcut);
-        registered = res.ok;
-        error = res.error;
-      }
-      if (registered) {
-        await runtimeSettingsStore.setSpotlightPrefs({
-          ...(typeof patch?.shortcut === 'string'
-            ? { shortcut: currentSpotlightShortcut }
-            : {}),
-          ...(typeof patch?.cursorFollow === 'boolean' ? { cursorFollow: patch.cursorFollow } : {}),
-          ...(typeof patch?.autoPickOnShortcut === 'boolean'
-            ? { autoPickOnShortcut: patch.autoPickOnShortcut }
-            : {}),
-          ...(typeof patch?.autoPickOnFloatingButton === 'boolean'
-            ? { autoPickOnFloatingButton: patch.autoPickOnFloatingButton }
-            : {}),
-          ...(patch?.holdPickKey !== undefined
-            ? { holdPickKey: parseSpotlightHoldPickKey(patch.holdPickKey) }
-            : {}),
-        });
-      }
+    IPC_ARG_SCHEMAS[IPC.SPOTLIGHT_SET_PREFS],
+    async (_event, patch) => {
+      const { registered, error } = await applySpotlightPrefsPatch(patch, {
+        registerShortcut: registerSpotlightShortcut,
+        getCurrentShortcut: () => currentSpotlightShortcut,
+        setSpotlightPrefs: (prefs) => runtimeSettingsStore.setSpotlightPrefs(prefs),
+      });
       const wayland = currentSpotlightShortcut
         ? await probeWaylandGlobalShortcutsPortal(currentSpotlightShortcut)
         : { status: 'not_wayland' as const };
@@ -4729,46 +5350,50 @@ async function main(): Promise<void> {
   );
 
   // Shared browser local login window + domain-scoped cookie extraction
-  secureIpc.handle(IPC.SHARED_BROWSER_OPEN_LOGIN, async (_event, rawUrl: string) => {
-    const target = String(rawUrl ?? '').trim();
-    let parsed: URL;
-    try {
-      parsed = new URL(target);
-    } catch {
-      throw new Error('Invalid URL');
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('Only http(s) URLs are allowed');
-    }
-    if (sharedBrowserLoginWindow && !sharedBrowserLoginWindow.isDestroyed()) {
-      sharedBrowserLoginWindow.focus();
-      await sharedBrowserLoginWindow.loadURL(parsed.href);
+  secureIpc.handleValidated(
+    IPC.SHARED_BROWSER_OPEN_LOGIN,
+    IPC_ARG_SCHEMAS[IPC.SHARED_BROWSER_OPEN_LOGIN],
+    async (_event, rawUrl) => {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Only http(s) URLs are allowed');
+      }
+      if (sharedBrowserLoginWindow && !sharedBrowserLoginWindow.isDestroyed()) {
+        sharedBrowserLoginWindow.focus();
+        await sharedBrowserLoginWindow.loadURL(parsed.href);
+        return { ok: true, url: parsed.href };
+      }
+      const win = new BrowserWindow({
+        width: 1080,
+        height: 760,
+        title: `RokBot Login — ${parsed.hostname}`,
+        webPreferences: {
+          partition: 'persist:rokbot-shared-browser',
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      });
+      attachSharedBrowserWindowGuards(win.webContents as unknown as GuardableWebContentsLike, {
+        allowInPlaceWindowOpen: true,
+      });
+      sharedBrowserLoginWindow = win;
+      win.on('closed', () => {
+        if (sharedBrowserLoginWindow === win) sharedBrowserLoginWindow = null;
+      });
+      await win.loadURL(parsed.href);
       return { ok: true, url: parsed.href };
-    }
-    const win = new BrowserWindow({
-      width: 1080,
-      height: 760,
-      title: `RokBot Login — ${parsed.hostname}`,
-      webPreferences: {
-        partition: 'persist:rokbot-shared-browser',
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    });
-    sharedBrowserLoginWindow = win;
-    win.on('closed', () => {
-      if (sharedBrowserLoginWindow === win) sharedBrowserLoginWindow = null;
-    });
-    await win.loadURL(parsed.href);
-    return { ok: true, url: parsed.href };
-  });
-  secureIpc.handle(IPC.SHARED_BROWSER_EXTRACT_COOKIES, async (_event, domains: string[]) => {
-    const ses = session.fromPartition('persist:rokbot-shared-browser');
-    const cleanDomains = [...new Set((Array.isArray(domains) ? domains : []).map((d) => String(d ?? '').trim().toLowerCase().replace(/^\.+/, '')).filter(Boolean))];
-    if (cleanDomains.length === 0) {
-      throw new Error('At least one domain is required');
-    }
+    },
+  );
+  secureIpc.handleValidated(
+    IPC.SHARED_BROWSER_EXTRACT_COOKIES,
+    IPC_ARG_SCHEMAS[IPC.SHARED_BROWSER_EXTRACT_COOKIES],
+    async (_event, domains) => {
+      const ses = session.fromPartition('persist:rokbot-shared-browser');
+      const cleanDomains = [...new Set(domains)];
+      if (cleanDomains.length === 0) {
+        throw new Error('At least one domain is required');
+      }
     const seen = new Set<string>();
     const cookies: Array<{
       name: string;
@@ -5054,6 +5679,7 @@ async function main(): Promise<void> {
     getTailcatBaseUrl: () => tailcat.getLocalBaseUrl(),
   });
   workbenchRemoteServiceRef = workbenchRemoteService;
+  codingWorkbenchRef = codingWorkbench;
   secureIpc.handle(IPC.WORKBENCH_SNAPSHOT, () => codingWorkbench.getSnapshot());
   secureIpc.handleValidated(IPC.WORKBENCH_DETECT_ENGINES, IPC_ARG_SCHEMAS[IPC.WORKBENCH_DETECT_ENGINES], (_e, force) =>
     codingWorkbench.detectEngines(Boolean(force)),
@@ -5101,11 +5727,6 @@ async function main(): Promise<void> {
   secureIpc.handleValidated(IPC.WORKBENCH_RUN_COMMAND, IPC_ARG_SCHEMAS[IPC.WORKBENCH_RUN_COMMAND], (_e, payload) =>
     codingWorkbench.runCommand(payload.threadId, payload.command),
   );
-  app.once('before-quit', () => {
-    void workbenchRemoteService.stop().catch(() => undefined);
-    codingWorkbench.dispose();
-  });
-
   secureIpc.handle(IPC.TAILCAT_STATUS, () => tailcat.getStatus());
   secureIpc.handleValidated(
     IPC.TAILCAT_SET_ENABLED,
@@ -5161,6 +5782,30 @@ async function main(): Promise<void> {
     })
     .catch(() => undefined);
 
+  // Enforce strict permission request/check policies across default, shared-browser, and OAuth sessions.
+  installSessionPermissionHandlers({
+    devUrl: process.env.ROKBOT_WEB_URL?.trim() || null,
+    isTrustedHostOrigin: (origin) => {
+      const acc = credentialStore.getActiveAccountSync();
+      const candidates = [
+        stablePluginProxy.url,
+        agyRemoteServiceRef?.getStatus().proxyUrl,
+        tailcat.getLocalBaseUrl(),
+        acc?.gatewayUrl,
+        acc?.publicServer,
+      ];
+      for (const raw of candidates) {
+        if (!raw) continue;
+        try {
+          if (new URL(raw).origin === origin) return true;
+        } catch {
+          // ignore invalid URL
+        }
+      }
+      return false;
+    },
+  });
+
   // Multi-display bounds clamping via screen.getAllDisplays() on restore.
   const savedThemeSource = runtimeSettingsStore.getThemeSource();
   if (savedThemeSource) {
@@ -5214,6 +5859,12 @@ async function main(): Promise<void> {
     webPreferences.nodeIntegration = false;
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = true;
+  });
+
+  mainWindow.webContents.on('did-attach-webview', (_event, contents) => {
+    attachSharedBrowserWindowGuards(contents as unknown as GuardableWebContentsLike, {
+      allowInPlaceWindowOpen: true,
+    });
   });
 
   mainWindow.webContents.session.setSpellCheckerEnabled(runtimeSettingsStore.get().spellCheckEnabled);
@@ -5290,10 +5941,75 @@ async function main(): Promise<void> {
         details.url.includes('/plugin-ui/') ||
         details.url.includes('/local/plugins/');
       const isLocalAgy = isLocalAgyUrl(details.url);
-      if (!maybeVoice && !maybeVnc && !maybePluginUi && !isLocalAgy) {
+      const localProxyToken = resolveLocalProxyAuthToken(details.url);
+      if (!maybeVoice && !maybeVnc && !maybePluginUi && !isLocalAgy && !localProxyToken) {
         callback({ requestHeaders: details.requestHeaders });
         return;
       }
+
+      const trustedOrigins: string[] = [];
+      const addTrustedOrigin = (raw?: string | null) => {
+        if (!raw) return;
+        try {
+          const u = new URL(raw);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            trustedOrigins.push(u.origin);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      const activeAcc = credentialStore.getActiveAccountSync?.();
+      addTrustedOrigin(activeAcc?.gatewayUrl);
+      addTrustedOrigin(activeAcc?.publicServer);
+      addTrustedOrigin(tailcat.getLocalBaseUrl());
+      addTrustedOrigin(agyRemoteServiceRef?.getStatus().proxyUrl);
+      addTrustedOrigin(stablePluginProxy.url);
+      addTrustedOrigin(workbenchRemoteServiceRef?.server.url);
+      const devUrlRaw = process.env.ROKBOT_WEB_URL?.trim();
+      const devUrl = devUrlRaw && isAllowedExternalUrl(devUrlRaw) ? devUrlRaw : null;
+
+      let webContentsUrl: string | undefined;
+      try {
+        const wc = details.webContents;
+        if (wc && !wc.isDestroyed()) {
+          webContentsUrl = wc.getURL();
+        }
+      } catch {
+        // ignore
+      }
+      const frame = details.frame;
+      const frameUrl = frame?.url;
+      const frameTopUrl = frame?.top?.url;
+      const frameParentUrl =
+        frame?.parent && frame.parent !== frame.top ? frame.parent.url : undefined;
+      const initiator =
+        (details as { initiatorOrigin?: string; initiator?: string }).initiatorOrigin ??
+        (details as { initiator?: string }).initiator;
+
+      if (
+        !isTrustedBeforeSendHeadersContext(
+          {
+            initiator,
+            frameUrl,
+            frameParentUrl,
+            frameTopUrl,
+            webContentsUrl,
+            resourceType: details.resourceType,
+          },
+          { devUrl, trustedOrigins },
+        )
+      ) {
+        callback({ requestHeaders: details.requestHeaders });
+        return;
+      }
+
+      const applyLocalToken = (hdrs: Record<string, string>) => {
+        if (localProxyToken) {
+          hdrs[LOCAL_PROXY_TOKEN_HEADER] = localProxyToken;
+        }
+        return hdrs;
+      };
       try {
         const parsed = new URL(details.url);
         if (parsed.pathname.includes('/local/voice/')) {
@@ -5311,7 +6027,7 @@ async function main(): Promise<void> {
           if (!replacedOrigin) {
             requestHeaders.Origin = targetOrigin;
           }
-          callback({ requestHeaders });
+          callback({ requestHeaders: applyLocalToken(requestHeaders) });
           return;
         }
         if (parsed.pathname.startsWith('/vnc/')) {
@@ -5356,7 +6072,7 @@ async function main(): Promise<void> {
                 }
               }
             }
-            callback({ requestHeaders });
+            callback({ requestHeaders: applyLocalToken(requestHeaders) });
             return;
           }
         }
@@ -5378,7 +6094,7 @@ async function main(): Promise<void> {
               }
             }
           }
-          callback({ requestHeaders });
+          callback({ requestHeaders: applyLocalToken(requestHeaders) });
           return;
         }
         if (maybePluginUi) {
@@ -5416,9 +6132,13 @@ async function main(): Promise<void> {
                 }
               }
             }
-            callback({ requestHeaders });
+            callback({ requestHeaders: applyLocalToken(requestHeaders) });
             return;
           }
+        }
+        if (localProxyToken) {
+          callback({ requestHeaders: applyLocalToken({ ...details.requestHeaders }) });
+          return;
         }
       } catch {
         // ignore invalid URL
@@ -5729,24 +6449,17 @@ async function main(): Promise<void> {
   syncApplicationMenuRef?.();
 
   // Wake SSE/daemon connections immediately on system resume or screen unlock.
-  const handlePowerWake = () => {
-    broadcastToAllRenderers(IPC.POWER_RESUME);
-    hostBridge.restartStreams();
-    restoreMacDockVisibility({ app, icon: dockIconRef, isHeadlessSmoke });
-    void tailcat
-      .ensureHealthyOnWake()
-      .then((ok) => {
-        if (!ok) {
-          void refreshTailcatLinkFromHost({ force: true, minIntervalMs: 15_000 });
-        }
-      })
-      .catch(() => undefined);
-    void credentialStore.getActiveAccount().then((acc) => {
-      if (acc) {
-        cuaRelay.reconnect();
-      }
-    });
-  };
+  const handlePowerWake = createPowerWakeHandler({
+    onBroadcastPowerResume: () => broadcastToAllRenderers(IPC.POWER_RESUME),
+    restartHostStreams: () => hostBridge.restartStreams(),
+    restoreDockVisibility: () => restoreMacDockVisibility({ app, icon: dockIconRef, isHeadlessSmoke }),
+    ensureTailcatHealthyOnWake: () => tailcat.ensureHealthyOnWake(),
+    refreshTailcatLinkOnUnhealthy: () => {
+      void refreshTailcatLinkFromHost({ force: true, minIntervalMs: 15_000 });
+    },
+    getActiveAccount: () => credentialStore.getActiveAccount(),
+    getReconnectServices: () => [cuaRelay, agyRemoteService, workbenchRemoteServiceRef],
+  });
   try {
     powerMonitor.on('resume', handlePowerWake);
     powerMonitor.on('unlock-screen', handlePowerWake);
@@ -5818,26 +6531,37 @@ async function main(): Promise<void> {
     showAndFocusMainWindow();
   });
 
-  app.on('before-quit', () => {
-    isQuitting = true;
-    clearWinFocusTimers();
-    if (blurIdleTimer) {
-      clearTimeout(blurIdleTimer);
-      blurIdleTimer = null;
-    }
-    updater.stopPeriodicChecks();
-    cuaIndicatorVisibility.dispose();
-    cuaRelay.stop();
-    void agyRemoteService.stop();
-    void workbenchRemoteServiceRef?.stop().catch(() => undefined);
-    void stablePluginProxy.stop();
-    hostBridge.stopAllStreams();
-    hostBridge.disposeVoiceProxy();
-    attachmentStaging.resetForAccountSwitch();
-    void pluginHost.closeAll();
-    toastManager.destroy();
-    void tailcat.stop();
-  });
+  app.on(
+    'before-quit',
+    createBeforeQuitCleanupHandler({
+      onBeforeAsyncCleanup: () => {
+        isQuitting = true;
+        unregisterTeachShortcuts();
+        clearWinFocusTimers();
+        if (blurIdleTimer) {
+          clearTimeout(blurIdleTimer);
+          blurIdleTimer = null;
+        }
+        updater.stopPeriodicChecks();
+        cuaIndicatorVisibility.dispose();
+        cuaRelay.stop();
+        hostBridge.stopAllStreams();
+        hostBridge.disposeVoiceProxy();
+        attachmentStaging.resetForAccountSwitch();
+        toastManager.destroy();
+        codingWorkbenchRef?.dispose();
+      },
+      asyncCleanups: () => [
+        tailcat.stop().catch(() => undefined),
+        agyRemoteService.stop().catch(() => undefined),
+        workbenchRemoteServiceRef?.stop().catch(() => undefined),
+        stablePluginProxy.stop().catch(() => undefined),
+        pluginHost.closeAll().catch(() => undefined),
+      ],
+      quitApp: () => app.quit(),
+      timeoutMs: 2_500,
+    }),
+  );
 
   app.on('will-quit', () => {
     globalShortcut.unregisterAll();
@@ -5850,8 +6574,10 @@ async function main(): Promise<void> {
   });
 }
 
-void main().catch((err) => {
-  // eslint-disable-next-line no-console
-  console.error('RokBot desktop startup error:', err);
-  app.exit(1);
-});
+if (!process.env.VITEST) {
+  void main().catch((err) => {
+    // eslint-disable-next-line no-console
+    console.error('RokBot desktop startup error:', err);
+    app.exit(1);
+  });
+}

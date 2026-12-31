@@ -39,11 +39,17 @@ export const TemplatesModal: React.FC = () => {
     }
   };
 
+  const firstAgentId = agents[0]?.id ?? '';
+
   useEffect(() => {
     if (!open) return;
-    setExportAgentId((prev) => prev || selectedAgentId || agents[0]?.id || '');
+    setExportAgentId((prev) => prev || selectedAgentId || firstAgentId);
+  }, [open, selectedAgentId, firstAgentId]);
+
+  useEffect(() => {
+    if (!open) return;
     void loadList();
-  }, [open, selectedAgentId, agents]);
+  }, [open, selectedAgentId]);
 
   const handleExport = async (e: React.FormEvent) => {
     e.preventDefault();

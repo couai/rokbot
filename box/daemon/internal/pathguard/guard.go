@@ -74,10 +74,12 @@ func (g *Guard) IsRoot(p string) bool {
 	return false
 }
 
-// Check validates p and returns the path to operate on: the parent directory
-// is fully symlink-resolved, the final component is kept as-is so that lstat
-// and remove act on links themselves. If the final component is a symlink its
-// target must also be allowed.
+const maxSymlinkHops = 40
+
+// Check validates p and returns the canonicalized symlink-resolved path to
+// operate on. Every symlink along the path (including dangling links) is
+// resolved with a 40-hop limit; loops, >= 40 unresolved symlink iterations,
+// denied paths, and targets outside allowed roots fail closed.
 func (g *Guard) Check(p string) (string, error) {
 	if p == "" {
 		return "", httpx.BadRequest("path is required")
@@ -92,37 +94,101 @@ func (g *Guard) Check(p string) (string, error) {
 	if g.denied(clean) {
 		return "", forbidden(p)
 	}
-	var out string
-	if clean == "/" {
-		out = "/"
-	} else {
-		out = filepath.Join(resolveExisting(filepath.Dir(clean)), filepath.Base(clean))
+
+	resolved, err := g.resolveWithHops(clean, p)
+	if err != nil {
+		return "", err
 	}
-	if !g.allowed(out) {
+	if !g.allowed(resolved) {
 		return "", forbidden(p)
 	}
-	if fi, err := os.Lstat(out); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
-		// Follow the link chain by hand so dangling links are checked too.
-		target := out
-		for i := 0; i < 40; i++ {
-			fi, err := os.Lstat(target)
-			if err != nil || fi.Mode()&fs.ModeSymlink == 0 {
-				break
-			}
-			link, err := os.Readlink(target)
-			if err != nil {
-				return "", forbidden(p)
-			}
-			if !filepath.IsAbs(link) {
-				link = filepath.Join(filepath.Dir(target), link)
-			}
-			target = filepath.Join(resolveExisting(filepath.Dir(filepath.Clean(link))), filepath.Base(link))
-		}
-		if !g.allowed(target) {
-			return "", forbidden(p)
-		}
+	return resolved, nil
+}
+
+func (g *Guard) resolveWithHops(clean, orig string) (string, error) {
+	if clean == "/" {
+		return "/", nil
 	}
-	return out, nil
+	cur := "/"
+	parts := splitComponents(clean)
+	hops := 0
+	nonexistent := false
+
+	for len(parts) > 0 {
+		part := parts[0]
+		parts = parts[1:]
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			cur = filepath.Dir(cur)
+			if g.denied(cur) {
+				return "", forbidden(orig)
+			}
+			if nonexistent {
+				if _, err := os.Lstat(cur); err == nil {
+					nonexistent = false
+				}
+			}
+			continue
+		}
+
+		next := filepath.Join(cur, part)
+		if g.denied(next) {
+			return "", forbidden(orig)
+		}
+		if nonexistent {
+			cur = next
+			continue
+		}
+
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				nonexistent = true
+				cur = next
+				continue
+			}
+			return "", forbidden(orig)
+		}
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+
+		if hops >= maxSymlinkHops {
+			return "", forbidden(orig)
+		}
+		hops++
+
+		link, err := os.Readlink(next)
+		if err != nil || link == "" {
+			return "", forbidden(orig)
+		}
+		linkParts := splitComponents(link)
+		if filepath.IsAbs(link) {
+			cur = "/"
+		}
+		// Prepend link components before the remaining path components.
+		combined := make([]string, 0, len(linkParts)+len(parts))
+		combined = append(combined, linkParts...)
+		combined = append(combined, parts...)
+		parts = combined
+	}
+
+	return cur, nil
+}
+
+func splitComponents(p string) []string {
+	raw := strings.Split(p, string(filepath.Separator))
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "" || seg == "." {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out
 }
 
 func forbidden(p string) error {

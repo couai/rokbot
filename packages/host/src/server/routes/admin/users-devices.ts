@@ -2,12 +2,76 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { hashPassword } from '../../../auth/passwords.js';
 import { ADMIN_COOKIE_NAME } from '../../../auth/service.js';
+import { getMcpServerForBus, getMcpServerForDb } from '../../../mcp/server.js';
 import { UserRole } from '../../../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../../../storage/usage.js';
 import { badRequest, cookie, forbidden, HttpError, notFound, parseCookies, readJson, sendJson } from '../../../util/http.js';
+import { sha256Hex } from '../../../util/ids.js';
 import { MEDIA_SECTION_KEYS } from '../../admin-media-config.js';
 import { HOST_BOOT_ID, HOST_VERSION } from '../../rpc.js';
+import { getVoiceGatewayForBus, getVoiceGatewayForDb, type VoiceGateway } from '../../voice.js';
 import type { AdminRouteContext } from './context.js';
+
+function resolveVoiceGateway(deps: AdminRouteContext['deps']): VoiceGateway | undefined {
+  const maybeVoice = (deps as { voice?: VoiceGateway }).voice;
+  if (maybeVoice) return maybeVoice;
+  return getVoiceGatewayForDb(deps.db) ?? getVoiceGatewayForBus(deps.bus);
+}
+
+function revokeUserMcpTokensAndDisconnect(deps: AdminRouteContext['deps'], targetId: string, revokeTokens: boolean): void {
+  const mcpServer = getMcpServerForDb(deps.db) ?? getMcpServerForBus(deps.bus);
+  if (revokeTokens) {
+    if (mcpServer) {
+      const revokedTokenIds = mcpServer.store.revokeAllTokensForUser(targetId);
+      if (revokedTokenIds.length > 0) {
+        mcpServer.disconnectTokens(revokedTokenIds);
+      }
+    } else {
+      try {
+        deps.db.db
+          .prepare('UPDATE mcp_tokens SET revoked_at_ms = ? WHERE user_id = ? AND revoked_at_ms IS NULL')
+          .run(Date.now(), targetId);
+      } catch {
+        // tolerate older schemas
+      }
+    }
+  }
+  mcpServer?.disconnectUser(targetId);
+}
+
+function revokeUserSessionsAndDevices(
+  deps: AdminRouteContext['deps'],
+  targetId: string,
+  opts: { revokeSessions: boolean; revokeDevices: boolean; exceptSessionHash: string | null },
+): { revokedSessions: number; revokedDevices: number } {
+  let revokedSessions = 0;
+  let revokedDevices = 0;
+  const voice = resolveVoiceGateway(deps);
+  if (opts.revokeSessions) {
+    revokedSessions = deps.db.deleteAdminSessionsForUser(targetId, opts.exceptSessionHash);
+    deps.boxManager.revokeTicketsForUser(targetId);
+    deps.bus.disconnectUser(targetId);
+    voice?.disconnectUser(targetId);
+    revokeUserMcpTokensAndDisconnect(deps, targetId, true);
+  }
+  if (opts.revokeDevices) {
+    for (const dev of deps.db.listDevices(targetId)) {
+      if (!dev.revokedAtMs) {
+        deps.db.revokeDevice(dev.id);
+        deps.boxManager.revokeTicketsForDevice(dev.id);
+        voice?.disconnectDevice(dev.id);
+        revokedDevices += 1;
+      }
+    }
+    deps.boxManager.revokeTicketsForUser(targetId);
+    deps.bus.disconnectUser(targetId);
+    voice?.disconnectUser(targetId);
+    if (!opts.revokeSessions) {
+      revokeUserMcpTokensAndDisconnect(deps, targetId, false);
+    }
+  }
+  return { revokedSessions, revokedDevices };
+}
 
 export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Promise<boolean> {
   const { req, res, url, method, sub, auth, deps } = ctx;
@@ -120,25 +184,25 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
       throw badRequest('password must be 8..128 characters');
     }
     deps.db.updateUserPassword(targetId, hashPassword(password));
+    const revokeSessions = body.revokeSessions !== false;
+    const revokeDevices =
+      body.revokeDevices !== undefined ? body.revokeDevices === true : revokeSessions;
+    const currentSessionId = targetId === auth.user.id ? parseCookies(req.headers.cookie)[ADMIN_COOKIE_NAME] : undefined;
+    const exceptSessionHash = currentSessionId ? sha256Hex(currentSessionId) : null;
+    const { revokedSessions, revokedDevices } = revokeUserSessionsAndDevices(deps, targetId, {
+      revokeSessions,
+      revokeDevices,
+      exceptSessionHash,
+    });
     deps.db.recordSecurityAudit({
       eventType: 'admin_user_password_reset',
       actorUserId: auth.user.id,
       targetId,
+      remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
       outcome: 'allowed',
-      detail: { revokeDevices: body.revokeDevices === true },
+      detail: { revokeDevices, revokeSessions, revokedDevices, revokedSessions },
     });
-    let revokedDevices = 0;
-    if (body.revokeDevices === true) {
-      for (const dev of deps.db.listDevices()) {
-        if (dev.userId === targetId && !dev.revokedAtMs) {
-          deps.db.revokeDevice(dev.id);
-          deps.boxManager.revokeTicketsForDevice(dev.id);
-          revokedDevices += 1;
-        }
-      }
-      deps.boxManager.revokeTicketsForUser(targetId);
-    }
-    sendJson(res, 200, { ok: true, id: targetId, revokedDevices });
+    sendJson(res, 200, { ok: true, id: targetId, revokedDevices, ...(revokeSessions ? { revokedSessions } : {}) });
     return true;
   }
 
@@ -206,11 +270,36 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
         const admins = deps.db.listUsers().filter((u) => u.role === 'admin');
         if (admins.length <= 1) throw badRequest('cannot demote the last admin user');
       }
+      let passwordUpdated = false;
+      let revokedSessions = 0;
+      let revokedDevices = 0;
       if (typeof body.password === 'string' && body.password.length > 0) {
         if (body.password.length < 8 || body.password.length > 128) {
           throw badRequest('password must be 8..128 characters');
         }
         deps.db.updateUserPassword(targetId, hashPassword(body.password));
+        passwordUpdated = true;
+        const revokeSessions = body.revokeSessions !== false;
+        const revokeDevices =
+          body.revokeDevices !== undefined ? body.revokeDevices === true : revokeSessions;
+        const currentSessionId =
+          targetId === auth.user.id ? parseCookies(req.headers.cookie)[ADMIN_COOKIE_NAME] : undefined;
+        const exceptSessionHash = currentSessionId ? sha256Hex(currentSessionId) : null;
+        const revoked = revokeUserSessionsAndDevices(deps, targetId, {
+          revokeSessions,
+          revokeDevices,
+          exceptSessionHash,
+        });
+        revokedSessions = revoked.revokedSessions;
+        revokedDevices = revoked.revokedDevices;
+        deps.db.recordSecurityAudit({
+          eventType: 'admin_user_password_reset',
+          actorUserId: auth.user.id,
+          targetId,
+          remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
+          outcome: 'allowed',
+          detail: { via: 'patch_user', revokeSessions, revokeDevices, revokedSessions, revokedDevices },
+        });
       }
       const updated = deps.db.updateUserAdmin(targetId, {
         displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
@@ -221,10 +310,13 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
         deps.db.deleteAdminSessionsForUser(targetId, null);
         deps.boxManager.revokeTicketsForUser(targetId);
         deps.bus.disconnectUser(targetId);
+        resolveVoiceGateway(deps)?.disconnectUser(targetId);
+        revokeUserMcpTokensAndDisconnect(deps, targetId, true);
       }
       sendJson(res, 200, {
         ok: true,
         user: { id: updated.id, username: updated.username, displayName: updated.displayName, role: updated.role },
+        ...(passwordUpdated ? { revokedSessions, revokedDevices } : {}),
       });
       return true;
     }
@@ -246,53 +338,74 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
       }
       // 2. Disconnect active SSE streams, revoke VNC tickets, and close AGY tunnels
       deps.bus.disconnectUser(targetId);
+      resolveVoiceGateway(deps)?.disconnectUser(targetId);
+      revokeUserMcpTokensAndDisconnect(deps, targetId, true);
       deps.boxManager.revokeTicketsForUser(targetId);
-      // 3. Delete owned connectors, vault secrets, memory, quotas, settings, and box overrides
-      try {
-        deps.db.db.prepare('DELETE FROM connector_accounts WHERE owner_user_id = ?').run(targetId);
-        deps.db.db.prepare('DELETE FROM connectors WHERE owner_user_id = ?').run(targetId);
-        deps.db.db.prepare('DELETE FROM auto_approve_rules WHERE owner_user_id = ?').run(targetId);
-        deps.db.db.prepare('DELETE FROM user_memory WHERE user_id = ?').run(targetId);
-        deps.db.deleteMemoryItemsForOwner('user', targetId);
-        const ownedAgents = deps.db.listAgentRecordsForUser(targetId, 'member');
-        for (const ag of ownedAgents) {
-          if (ag.ownerUserId === targetId) deps.db.deleteMemoryItemsForOwner('agent', ag.id);
+      // 3. Delete owned connectors, vault secrets, memory, quotas, settings, box overrides, and user atomically
+      const runOptional = (fn: () => void) => {
+        try {
+          fn();
+        } catch {
+          // tolerate older schemas
         }
-        deps.db.db.prepare('DELETE FROM user_quotas WHERE user_id = ?').run(targetId);
-        deps.db.db.prepare('DELETE FROM vault_secrets WHERE user_id = ?').run(targetId);
-      } catch {
-        // tolerate older schemas
-      }
-      try {
-        deps.db.db
-          .prepare('DELETE FROM host_settings WHERE scope IN (?, ?, ?) OR scope LIKE ?')
-          .run(`user:${targetId}`, `migrate_tokens:${targetId}`, `migrate_packages:${targetId}`, `draft:${targetId}:%`);
-      } catch {
-        // ignore
-      }
-      try {
-        deps.boxManager.clearUserBoxConfig(targetId);
-      } catch {
-        // ignore
-      }
-      deps.db.deleteUser(targetId);
+      };
+      deps.db.db.transaction(() => {
+        runOptional(() => {
+          deps.db.db.prepare('DELETE FROM mcp_tokens WHERE user_id = ?').run(targetId);
+        });
+        runOptional(() => {
+          deps.db.db.prepare('DELETE FROM mcp_handoffs WHERE user_id = ?').run(targetId);
+        });
+        runOptional(() => {
+          deps.db.db.prepare('DELETE FROM mcp_user_questions WHERE user_id = ?').run(targetId);
+        });
+        runOptional(() => {
+          deps.db.db.prepare('DELETE FROM connector_accounts WHERE owner_user_id = ?').run(targetId);
+        });
+        runOptional(() => {
+          deps.db.db.prepare('DELETE FROM connectors WHERE owner_user_id = ?').run(targetId);
+        });
+        runOptional(() => {
+          deps.db.db.prepare('DELETE FROM auto_approve_rules WHERE owner_user_id = ?').run(targetId);
+        });
+        runOptional(() => {
+          deps.db.db.prepare('DELETE FROM user_memory WHERE user_id = ?').run(targetId);
+        });
+        runOptional(() => {
+          deps.db.deleteMemoryItemsForOwner('user', targetId);
+        });
+        for (const ag of ownedAgents) {
+          runOptional(() => {
+            deps.db.deleteMemoryItemsForOwner('agent', ag.id);
+          });
+        }
+        runOptional(() => {
+          deps.db.db.prepare('DELETE FROM user_quotas WHERE user_id = ?').run(targetId);
+        });
+        runOptional(() => {
+          deps.db.db.prepare('DELETE FROM vault_secrets WHERE user_id = ?').run(targetId);
+        });
+        runOptional(() => {
+          deps.db.db
+            .prepare('DELETE FROM host_settings WHERE scope IN (?, ?, ?) OR scope LIKE ?')
+            .run(`user:${targetId}`, `migrate_tokens:${targetId}`, `migrate_packages:${targetId}`, `draft:${targetId}:%`);
+        });
+        runOptional(() => {
+          deps.boxManager.clearUserBoxConfig(targetId);
+        });
+        deps.db.deleteUser(targetId);
+      })();
       // The foreign-key cascade bypasses the normal deleteAgents RPC.
+      const rmTasks: Promise<void>[] = [];
       for (const ag of ownedAgents) {
         if (deps.kernel) deps.kernel.resetAgentRuntime(ag.id, { deleted: true });
         else deps.boxManager.releaseHostClient(ag.id);
         const agDir = path.join(deps.db.agentsDir, ag.id);
-        try {
-          fs.rmSync(agDir, { recursive: true, force: true });
-        } catch {
-          // ignore
-        }
+        rmTasks.push(fs.promises.rm(agDir, { recursive: true, force: true }).catch(() => {}));
       }
-      try {
-        const memPath = deps.db.getUserMemoryPath(targetId);
-        if (fs.existsSync(memPath)) fs.rmSync(memPath, { force: true });
-      } catch {
-        // ignore
-      }
+      const memPath = deps.db.getUserMemoryPath(targetId);
+      rmTasks.push(fs.promises.rm(memPath, { force: true }).catch(() => {}));
+      await Promise.all(rmTasks);
       sendJson(res, 200, { ok: true, id: targetId });
       return true;
     }
@@ -380,42 +493,56 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
 
   if (sub === '/devices/deduplicate' && method === 'POST') {
     const onlineIds = deps.bus.getOnlineDeviceIds();
-    const groups = new Map<string, ReturnType<typeof deps.db.listDevices>>();
-    for (const d of deps.db.listDevices()) {
-      if (d.revokedAtMs) continue;
-      const gKey = `${d.userId}|${d.platform}|${d.clientKind}|${d.deviceName.trim().toLowerCase()}`;
-      const list = groups.get(gKey) ?? [];
-      list.push(d);
-      groups.set(gKey, list);
-    }
-    let removed = 0;
-    for (const list of groups.values()) {
-      if (list.length <= 1) continue;
-      list.sort((a, b) => {
-        const ao = onlineIds.has(a.id) ? 1 : 0;
-        const bo = onlineIds.has(b.id) ? 1 : 0;
-        if (ao !== bo) return bo - ao;
-        if (b.lastSeenAtMs !== a.lastSeenAtMs) return b.lastSeenAtMs - a.lastSeenAtMs;
-        return b.createdAtMs - a.createdAtMs;
-      });
-      // Keep the primary (most recent / online) plus any other currently online devices.
-      for (let i = 1; i < list.length; i++) {
-        const d = list[i]!;
-        if (onlineIds.has(d.id)) continue;
-        deps.db.revokeDevice(d.id);
-        deps.boxManager.revokeTicketsForDevice(d.id);
-        deps.db.deleteDevice(d.id);
-        removed += 1;
+    const revokedTokenHashes: string[] = [];
+    const removedDeviceIds: string[] = [];
+    const { removed, remaining } = deps.db.db.transaction(() => {
+      const groups = new Map<string, ReturnType<typeof deps.db.listDevices>>();
+      for (const d of deps.db.listDevices()) {
+        if (d.revokedAtMs) continue;
+        const gKey = `${d.userId}|${d.platform}|${d.clientKind}|${d.deviceName.trim().toLowerCase()}`;
+        const list = groups.get(gKey) ?? [];
+        list.push(d);
+        groups.set(gKey, list);
       }
+      let count = 0;
+      for (const list of groups.values()) {
+        if (list.length <= 1) continue;
+        list.sort((a, b) => {
+          const ao = onlineIds.has(a.id) ? 1 : 0;
+          const bo = onlineIds.has(b.id) ? 1 : 0;
+          if (ao !== bo) return bo - ao;
+          if (b.lastSeenAtMs !== a.lastSeenAtMs) return b.lastSeenAtMs - a.lastSeenAtMs;
+          return b.createdAtMs - a.createdAtMs;
+        });
+        // Keep the primary (most recent / online) plus any other currently online devices.
+        for (let i = 1; i < list.length; i++) {
+          const d = list[i]!;
+          if (onlineIds.has(d.id)) continue;
+          if (d.tokenHash) revokedTokenHashes.push(d.tokenHash);
+          deps.db.revokeDevice(d.id);
+          deps.boxManager.revokeTicketsForDevice(d.id);
+          removedDeviceIds.push(d.id);
+          deps.db.deleteDevice(d.id);
+          count += 1;
+        }
+      }
+      deps.db.recordSecurityAudit({
+        eventType: 'admin_devices_deduplicated',
+        actorUserId: auth.user.id,
+        targetId: 'devices',
+        outcome: 'allowed',
+        detail: { removed: count },
+      });
+      return { removed: count, remaining: deps.db.listDevices().length };
+    })();
+    const voice = resolveVoiceGateway(deps);
+    for (const devId of removedDeviceIds) {
+      voice?.disconnectDevice(devId);
     }
-    deps.db.recordSecurityAudit({
-      eventType: 'admin_devices_deduplicated',
-      actorUserId: auth.user.id,
-      targetId: 'devices',
-      outcome: 'allowed',
-      detail: { removed },
-    });
-    sendJson(res, 200, { ok: true, removed, remaining: deps.db.listDevices().length });
+    if (revokedTokenHashes.length > 0) {
+      (getMcpServerForDb(deps.db) ?? getMcpServerForBus(deps.bus))?.disconnectTokenHashes(revokedTokenHashes);
+    }
+    sendJson(res, 200, { ok: true, removed, remaining });
     return true;
   }
 
@@ -428,33 +555,48 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
     const includeRecent = body.includeRecent === true;
     const cutoffMs = Date.now() - (mode === 'offline' ? (includeRecent ? 0 : 5 * 60 * 1000) : olderThanHours * 3600_000);
     const onlineIds = deps.bus.getOnlineDeviceIds();
-    let removed = 0;
+    const revokedTokenHashes: string[] = [];
+    const cleanedDeviceIds: string[] = [];
 
-    if (mode === 'revoked') {
-      removed = deps.db.deleteRevokedDevices();
-    } else {
-      for (const d of deps.db.listDevices()) {
-        if (d.revokedAtMs) {
-          deps.boxManager.revokeTicketsForDevice(d.id);
-          if (deps.db.deleteDevice(d.id)) removed += 1;
-          continue;
-        }
-        if (onlineIds.has(d.id)) continue;
-        if (d.lastSeenAtMs < cutoffMs) {
-          deps.db.revokeDevice(d.id);
-          deps.boxManager.revokeTicketsForDevice(d.id);
-          if (deps.db.deleteDevice(d.id)) removed += 1;
+    const { removed, remaining } = deps.db.db.transaction(() => {
+      let count = 0;
+      if (mode === 'revoked') {
+        count = deps.db.deleteRevokedDevices();
+      } else {
+        for (const d of deps.db.listDevices()) {
+          if (d.revokedAtMs) {
+            deps.boxManager.revokeTicketsForDevice(d.id);
+            cleanedDeviceIds.push(d.id);
+            if (deps.db.deleteDevice(d.id)) count += 1;
+            continue;
+          }
+          if (onlineIds.has(d.id)) continue;
+          if (d.lastSeenAtMs < cutoffMs) {
+            if (d.tokenHash) revokedTokenHashes.push(d.tokenHash);
+            deps.db.revokeDevice(d.id);
+            deps.boxManager.revokeTicketsForDevice(d.id);
+            cleanedDeviceIds.push(d.id);
+            if (deps.db.deleteDevice(d.id)) count += 1;
+          }
         }
       }
+      deps.db.recordSecurityAudit({
+        eventType: 'admin_devices_cleaned',
+        actorUserId: auth.user.id,
+        targetId: mode,
+        outcome: 'allowed',
+        detail: { mode, olderThanHours, removed: count },
+      });
+      return { removed: count, remaining: deps.db.listDevices().length };
+    })();
+    const voice = resolveVoiceGateway(deps);
+    for (const devId of cleanedDeviceIds) {
+      voice?.disconnectDevice(devId);
     }
-    deps.db.recordSecurityAudit({
-      eventType: 'admin_devices_cleaned',
-      actorUserId: auth.user.id,
-      targetId: mode,
-      outcome: 'allowed',
-      detail: { mode, olderThanHours, removed },
-    });
-    sendJson(res, 200, { ok: true, mode, removed, remaining: deps.db.listDevices().length });
+    if (revokedTokenHashes.length > 0) {
+      (getMcpServerForDb(deps.db) ?? getMcpServerForBus(deps.bus))?.disconnectTokenHashes(revokedTokenHashes);
+    }
+    sendJson(res, 200, { ok: true, mode, removed, remaining });
     return true;
   }
 
@@ -462,30 +604,50 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const ids = Array.isArray(body.ids) ? body.ids.map((x) => String(x).trim()).filter(Boolean) : [];
     const remove = body.remove === true;
-    let revoked = 0;
-    for (const id of ids) {
-      if (!deps.db.getDeviceById(id)) continue;
-      deps.db.revokeDevice(id);
-      deps.boxManager.revokeTicketsForDevice(id);
-      if (remove) deps.db.deleteDevice(id);
-      revoked += 1;
+    const revokedTokenHashes: string[] = [];
+    const revokedDeviceIds: string[] = [];
+    const { revoked, remaining } = deps.db.db.transaction(() => {
+      let count = 0;
+      for (const id of ids) {
+        const dev = deps.db.getDeviceById(id);
+        if (!dev) continue;
+        if (dev.tokenHash) revokedTokenHashes.push(dev.tokenHash);
+        deps.db.revokeDevice(id);
+        deps.boxManager.revokeTicketsForDevice(id);
+        revokedDeviceIds.push(id);
+        if (remove) deps.db.deleteDevice(id);
+        count += 1;
+      }
+      deps.db.recordSecurityAudit({
+        eventType: 'admin_devices_revoked_batch',
+        actorUserId: auth.user.id,
+        targetId: 'devices',
+        outcome: 'allowed',
+        detail: { revoked: count, remove },
+      });
+      return { revoked: count, remaining: deps.db.listDevices().length };
+    })();
+    const voice = resolveVoiceGateway(deps);
+    for (const devId of revokedDeviceIds) {
+      voice?.disconnectDevice(devId);
     }
-    deps.db.recordSecurityAudit({
-      eventType: 'admin_devices_revoked_batch',
-      actorUserId: auth.user.id,
-      targetId: 'devices',
-      outcome: 'allowed',
-      detail: { revoked, remove },
-    });
-    sendJson(res, 200, { ok: true, revoked, remaining: deps.db.listDevices().length });
+    if (revokedTokenHashes.length > 0) {
+      (getMcpServerForDb(deps.db) ?? getMcpServerForBus(deps.bus))?.disconnectTokenHashes(revokedTokenHashes);
+    }
+    sendJson(res, 200, { ok: true, revoked, remaining });
     return true;
   }
 
   const devDelMatch = /^\/devices\/([^/]+)\/revoke$/.exec(sub);
   if (devDelMatch && method === 'POST') {
     const devId = decodeURIComponent(devDelMatch[1]!);
+    const dev = deps.db.getDeviceById(devId);
     deps.db.revokeDevice(devId);
     deps.boxManager.revokeTicketsForDevice(devId);
+    resolveVoiceGateway(deps)?.disconnectDevice(devId);
+    if (dev?.tokenHash) {
+      (getMcpServerForDb(deps.db) ?? getMcpServerForBus(deps.bus))?.disconnectTokenHashes([dev.tokenHash]);
+    }
     deps.db.recordSecurityAudit({
       eventType: 'admin_device_revoked',
       actorUserId: auth.user.id,
@@ -499,9 +661,14 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
   const devItemMatch = /^\/devices\/([^/]+)$/.exec(sub);
   if (devItemMatch && method === 'DELETE') {
     const devId = decodeURIComponent(devItemMatch[1]!);
+    const dev = deps.db.getDeviceById(devId);
     deps.boxManager.revokeTicketsForDevice(devId);
+    resolveVoiceGateway(deps)?.disconnectDevice(devId);
     const deleted = deps.db.deleteDevice(devId);
     if (!deleted) throw notFound(`device not found: ${devId}`);
+    if (dev?.tokenHash) {
+      (getMcpServerForDb(deps.db) ?? getMcpServerForBus(deps.bus))?.disconnectTokenHashes([dev.tokenHash]);
+    }
     deps.db.recordSecurityAudit({
       eventType: 'admin_device_deleted',
       actorUserId: auth.user.id,

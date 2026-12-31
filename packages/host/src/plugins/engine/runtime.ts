@@ -187,5 +187,5 @@ export function buildRuntime(
     tools,
     plugins: enabledPlugins,
     mountedPlugins,
-  } as PluginRuntimePayload;
+  };
 }

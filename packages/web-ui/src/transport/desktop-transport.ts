@@ -1,4 +1,5 @@
 import { parseHostSseEnvelope, type HostSseEnvelope, type NotificationItem } from '@rokbot/protocol';
+import { classifySafeAssetPath } from './browser-transport';
 import { parseTolerantNotificationItem } from './tolerant-notification';
 import type { HostConnectionState, HostRpcError, RokBotDesktopBridge, Unsub } from './desktop-bridge';
 import {
@@ -220,27 +221,36 @@ export class DesktopTransport implements RokBotTransport {
   }
 
   assetUrl(path: string): string {
-    if (!path) return '';
-    if (/^(https?:|data:|blob:|rokbot-)/i.test(path)) return path;
-    return this.bridge.host.assetUrl(path);
+    const classified = classifySafeAssetPath(path, { allowRokbotScheme: true });
+    if (classified.kind === 'reject') return '';
+    if (classified.kind === 'direct') return classified.url;
+    const resolved = this.bridge.host.assetUrl(classified.path);
+    if (!resolved || typeof resolved !== 'string') return '';
+    const recheck = classifySafeAssetPath(resolved, { allowRokbotScheme: true });
+    return recheck.kind === 'reject' ? '' : resolved;
   }
 
   async resolveVncUrl(path: string): Promise<string> {
-    if (!path) return '';
-    if (/^(https?:|data:|blob:|rokbot-)/i.test(path)) return path;
+    const classified = classifySafeAssetPath(path, { allowRokbotScheme: true });
+    if (classified.kind === 'reject') return '';
+    if (classified.kind === 'direct') return classified.url;
     if (typeof this.bridge.host.resolveVncUrl === 'function') {
-      return this.bridge.host.resolveVncUrl(path);
+      return this.bridge.host.resolveVncUrl(classified.path);
     }
-    return this.assetUrl(path);
+    return this.assetUrl(classified.path);
   }
 
   async resolvePluginUiUrl(path: string): Promise<string> {
-    if (!path) return '';
-    if (/^(data:|blob:|rokbot-)/i.test(path)) return path;
-    if (typeof this.bridge.host.resolvePluginUiUrl === 'function') {
-      return this.bridge.host.resolvePluginUiUrl(path);
+    const classified = classifySafeAssetPath(path, { allowRokbotScheme: true });
+    if (classified.kind === 'reject') return '';
+    if (classified.kind === 'direct' && !/^https?:/i.test(classified.url)) {
+      return classified.url;
     }
-    return this.assetUrl(path);
+    const target = classified.kind === 'direct' ? classified.url : classified.path;
+    if (typeof this.bridge.host.resolvePluginUiUrl === 'function') {
+      return this.bridge.host.resolvePluginUiUrl(target);
+    }
+    return this.assetUrl(target);
   }
 
   async saveFile(defaultName: string, data: Uint8Array): Promise<string | null> {

@@ -67,6 +67,9 @@ function encodeClientFrame(payloadBuf, opcode = 0x01) {
   return Buffer.concat([header, mask, masked]);
 }
 
+const MAX_CDP_PAYLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_CDP_BUF_BYTES = 128 * 1024 * 1024;
+
 export class CdpClient {
   constructor(socket) {
     this.socket = socket;
@@ -76,6 +79,7 @@ export class CdpClient {
     this.closed = false;
     this.fragOpcode = 0;
     this.fragChunks = [];
+    this.fragBytes = 0;
 
     socket.on("data", (chunk) => this._onData(chunk));
     socket.on("close", () => this._failAll(new Error("CDP WebSocket closed")));
@@ -160,6 +164,12 @@ export class CdpClient {
   }
 
   _onData(chunk) {
+    if (this.closed) return;
+    if (this.buf.length + chunk.length > MAX_CDP_BUF_BYTES) {
+      this._failAll(new Error("CDP frame buffer exceeds 128 MiB limit"));
+      this.close();
+      return;
+    }
     this.buf = Buffer.concat([this.buf, chunk]);
     while (this.buf.length >= 2) {
       const b0 = this.buf[0];
@@ -177,7 +187,7 @@ export class CdpClient {
       } else if (len === 127) {
         if (this.buf.length < 10) return;
         const bigLen = this.buf.readBigUInt64BE(2);
-        if (bigLen > BigInt(64 * 1024 * 1024)) {
+        if (bigLen > BigInt(MAX_CDP_PAYLOAD_BYTES)) {
           this._failAll(new Error("CDP frame exceeds 64 MiB limit"));
           this.close();
           return;
@@ -219,19 +229,37 @@ export class CdpClient {
       }
 
       if (opcode === 0x00) {
+        if (this.fragBytes + payload.length > MAX_CDP_PAYLOAD_BYTES) {
+          this.fragChunks = [];
+          this.fragBytes = 0;
+          this.fragOpcode = 0;
+          this._failAll(new Error("CDP fragmented message exceeds 64 MiB limit"));
+          this.close();
+          return;
+        }
         this.fragChunks.push(payload);
+        this.fragBytes += payload.length;
         if (fin) {
           const full = Buffer.concat(this.fragChunks);
           this.fragChunks = [];
+          this.fragBytes = 0;
           this.fragOpcode = 0;
           this._handleMessage(full);
         }
       } else if (!fin) {
         this.fragOpcode = opcode;
         this.fragChunks = [payload];
+        this.fragBytes = payload.length;
       } else {
+        this.fragOpcode = 0;
+        this.fragChunks = [];
+        this.fragBytes = 0;
         this._handleMessage(payload);
       }
+    }
+    if (this.buf.length > MAX_CDP_PAYLOAD_BYTES + 14) {
+      this._failAll(new Error("CDP frame buffer exceeds 64 MiB limit"));
+      this.close();
     }
   }
 
@@ -287,6 +315,10 @@ export class CdpClient {
       } catch (_) {}
       this.closed = true;
     }
+    this.buf = Buffer.alloc(0);
+    this.fragChunks = [];
+    this.fragBytes = 0;
+    this.fragOpcode = 0;
     try {
       this.socket.destroy();
     } catch (_) {}

@@ -1,12 +1,13 @@
 import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
-import { derivePendingAction, type AgentSummary, type LastEntry, type PushMessageContent, type TolerantTranscriptEntry } from '@rokbot/protocol';
+import type Database from 'better-sqlite3';
+import { derivePendingAction, normaliseTranscriptEntry, type AgentSummary, type LastEntry, type PendingAction, type PushMessageContent, type TolerantTranscriptEntry } from '@rokbot/protocol';
 import { newToken } from '../../util/ids.js';
 import { stripThinkTagBlocks } from '../../kernel/providers/think-tag-filter.js';
 import { hasVisibleText, stripInvisibleChars } from '../../util/silent-reply.js';
 import { uuid } from '../../util/ids.js';
 import { harmonyRunScope, recordHarmonyRunState, type HarmonyRunOutcome } from '../harmony-runs.js';
-import type { UserRole, AgentRecord } from '../db-types.js';
+import type { UserRole, AgentRecord, UserRow } from '../db-types.js';
 import { normalizeAvatarStyle, formatTaskShortTitle, isChatEntry, extensionToKind, safeJsonParse, LEGACY_TASK_COUNTER_RE, pickLeadOpenTask } from '../db-helpers.js';
 import type { BoundOperation, SqliteStore, JsonScopes, ProgressHooks } from './context.js';
 import type { SearchIndex } from '../search.js';
@@ -30,16 +31,292 @@ interface AgentStore extends SqliteStore, JsonScopes, Pick<ProgressHooks, 'getLi
   signAvatarUrl: BoundOperation<typeof signAvatarUrl>;
 }
 
+interface TranscriptSummarySlice {
+  lastEntry: LastEntry | null;
+  lastMessageId: string | null;
+  lastMessagePreview: string | null;
+  lastMessagePreviewSource: 'user' | 'assistant' | null;
+  lastMessageAuthorId: string | null;
+  lastMessageAt: number | null;
+  pushMessageContent: PushMessageContent | null;
+  newestEntryId: string | null;
+  pendingAction: PendingAction | null;
+}
+
+interface TranscriptSummaryCacheEntry {
+  value: TranscriptSummarySlice;
+  dataVersion: number;
+  pendingActionExpiresAtMs: number | null;
+  newestSeq: number;
+  safeNonChatShiftsRemaining: number;
+  dirtyNewestOnly: boolean;
+}
+
+interface AgentRepoCache {
+  triggersActive: boolean;
+  txTriggersActive: boolean;
+  triggersAttempted: boolean;
+  avatarSecret: { key: string; cachedAtMs: number; expiresAtMs: number } | null;
+  mainAgentByUser: Map<string, { value: string | null; cachedAtMs: number; expiresAtMs: number }>;
+  userById: Map<string, { value: UserRow | null; cachedAtMs: number; expiresAtMs: number }>;
+  transcriptSummaryByAgent: Map<string, TranscriptSummaryCacheEntry>;
+}
+
+interface AvatarFileCacheEntry {
+  avatarVersion: number;
+  exists: boolean;
+  mtimeMs: number;
+  size: number;
+  dataUrl: string | null;
+}
+
+const MAX_USER_CACHE_ENTRIES = 512;
+const MAX_TRANSCRIPT_SUMMARY_CACHE_ENTRIES = 512;
+const MAX_AVATAR_CACHE_ENTRIES = 256;
+const TRIGGER_CACHE_TTL_MS = 30_000;
+const FALLBACK_CACHE_TTL_MS = 2_000;
+
+const TAIL_EXCLUDED_KINDS = new Set(['reasoning', 'thinking', 'runtime-context']);
+const SUMMARY_RELEVANT_KINDS = new Set([
+  'message',
+  'send-message',
+  'user-attachment',
+  'approval',
+  'form',
+  'render-card',
+  'agent-message',
+  'voice-call',
+  'voice-call-receipt',
+]);
+
+const dbRepoCaches = new WeakMap<Database.Database, AgentRepoCache>();
+const avatarFileCache = new Map<string, AvatarFileCacheEntry>();
+
+function getDbDataVersion(db: Database.Database | undefined | null): number {
+  if (!db) return 0;
+  try {
+    if (typeof db.pragma === 'function') {
+      const v = db.pragma('data_version', { simple: true });
+      return typeof v === 'number' ? v : Number(v ?? 0);
+    }
+    const row = db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined;
+    return Number(row?.data_version ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function getRepoCache(db: Database.Database): AgentRepoCache {
+  let cache = dbRepoCaches.get(db);
+  if (!cache) {
+    cache = {
+      triggersActive: false,
+      txTriggersActive: false,
+      triggersAttempted: false,
+      avatarSecret: null,
+      mainAgentByUser: new Map(),
+      userById: new Map(),
+      transcriptSummaryByAgent: new Map(),
+    };
+    dbRepoCaches.set(db, cache);
+  }
+  if (!cache.triggersAttempted) {
+    cache.triggersAttempted = true;
+    const sqlite = db as Partial<Pick<Database.Database, 'function' | 'exec'>>;
+    if (typeof sqlite.function === 'function' && typeof sqlite.exec === 'function') {
+      try {
+        sqlite.function('__rokbot_agents_hs_inv', (scope: unknown) => {
+          if (typeof scope !== 'string') return 0;
+          if (scope === 'avatar_ticket_secret') {
+            cache!.avatarSecret = null;
+          } else if (scope.startsWith('user:')) {
+            cache!.mainAgentByUser.delete(scope.slice(5));
+          }
+          return 0;
+        });
+        sqlite.function('__rokbot_agents_user_inv', (userId: unknown) => {
+          if (typeof userId === 'string') {
+            cache!.userById.delete(userId);
+          }
+          return 0;
+        });
+        sqlite.exec(`
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_agents_hs_ins AFTER INSERT ON host_settings
+          BEGIN SELECT __rokbot_agents_hs_inv(NEW.scope); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_agents_hs_upd AFTER UPDATE ON host_settings
+          BEGIN SELECT __rokbot_agents_hs_inv(NEW.scope); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_agents_hs_del AFTER DELETE ON host_settings
+          BEGIN SELECT __rokbot_agents_hs_inv(OLD.scope); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_agents_usr_ins AFTER INSERT ON users
+          BEGIN SELECT __rokbot_agents_user_inv(NEW.id); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_agents_usr_upd AFTER UPDATE ON users
+          BEGIN SELECT __rokbot_agents_user_inv(NEW.id); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_agents_usr_del AFTER DELETE ON users
+          BEGIN SELECT __rokbot_agents_user_inv(OLD.id); END;
+        `);
+        cache.triggersActive = true;
+      } catch {
+        cache.triggersActive = false;
+      }
+      try {
+        sqlite.function('__rokbot_agents_tx_inv', (agentId1: unknown, agentId2: unknown, kind: unknown) => {
+          if (typeof agentId1 === 'string') {
+            if (typeof kind === 'string') {
+              if (TAIL_EXCLUDED_KINDS.has(kind)) {
+                return 0;
+              }
+              if (!SUMMARY_RELEVANT_KINDS.has(kind)) {
+                const cached = cache!.transcriptSummaryByAgent.get(agentId1);
+                if (cached && cached.safeNonChatShiftsRemaining > 0) {
+                  cached.dirtyNewestOnly = true;
+                  if (Number.isFinite(cached.safeNonChatShiftsRemaining)) {
+                    cached.safeNonChatShiftsRemaining -= 1;
+                  }
+                  return 0;
+                }
+              }
+            }
+            cache!.transcriptSummaryByAgent.delete(agentId1);
+          }
+          if (typeof agentId2 === 'string' && agentId2 !== agentId1) {
+            cache!.transcriptSummaryByAgent.delete(agentId2);
+          }
+          return 0;
+        });
+        sqlite.exec(`
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_agents_tx_ins AFTER INSERT ON transcript_entries
+          BEGIN SELECT __rokbot_agents_tx_inv(NEW.agent_id, NULL, NEW.kind); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_agents_tx_upd AFTER UPDATE ON transcript_entries
+          BEGIN SELECT __rokbot_agents_tx_inv(NEW.agent_id, OLD.agent_id, NULL); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_agents_tx_del AFTER DELETE ON transcript_entries
+          BEGIN SELECT __rokbot_agents_tx_inv(OLD.agent_id, NULL, NULL); END;
+        `);
+        cache.txTriggersActive = true;
+      } catch {
+        cache.txTriggersActive = false;
+      }
+    }
+  }
+  return cache;
+}
+
+function cacheTtlMs(cache: AgentRepoCache): number {
+  return cache.triggersActive ? TRIGGER_CACHE_TTL_MS : FALLBACK_CACHE_TTL_MS;
+}
+
+function isCacheEntryFresh(entry: { cachedAtMs: number; expiresAtMs: number } | null | undefined, now: number): boolean {
+  return Boolean(entry && now >= entry.cachedAtMs && now < entry.expiresAtMs);
+}
+
+function getCachedOwnerUser(self: AgentStore, userId: string): UserRow | null {
+  if (!userId) return null;
+  const cache = getRepoCache(self.db);
+  const now = Date.now();
+  const cached = cache.userById.get(userId);
+  if (cached && isCacheEntryFresh(cached, now)) {
+    return cached.value;
+  }
+  const user = self.getUserById(userId);
+  setBoundedMap(
+    cache.userById,
+    userId,
+    { value: user, cachedAtMs: now, expiresAtMs: now + cacheTtlMs(cache) },
+    MAX_USER_CACHE_ENTRIES,
+  );
+  return user;
+}
+
+function readCachedAvatarState(
+  avatarPath: string | null,
+  avatarVersion: number,
+  slimAvatar: boolean,
+): { hasAvatarFile: boolean; avatarDataUrl: string | null } {
+  if (!avatarPath) {
+    return { hasAvatarFile: false, avatarDataUrl: null };
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(avatarPath);
+  } catch {
+    setBoundedMap(
+      avatarFileCache,
+      avatarPath,
+      { avatarVersion, exists: false, mtimeMs: 0, size: 0, dataUrl: null },
+      MAX_AVATAR_CACHE_ENTRIES,
+    );
+    return { hasAvatarFile: false, avatarDataUrl: null };
+  }
+  const existing = avatarFileCache.get(avatarPath);
+  const metadataMatches =
+    existing !== undefined &&
+    existing.exists &&
+    existing.avatarVersion === avatarVersion &&
+    existing.mtimeMs === stat.mtimeMs &&
+    existing.size === stat.size;
+  if (slimAvatar) {
+    if (!metadataMatches) {
+      setBoundedMap(
+        avatarFileCache,
+        avatarPath,
+        { avatarVersion, exists: true, mtimeMs: stat.mtimeMs, size: stat.size, dataUrl: null },
+        MAX_AVATAR_CACHE_ENTRIES,
+      );
+    }
+    return { hasAvatarFile: true, avatarDataUrl: null };
+  }
+  if (metadataMatches && existing.dataUrl !== null) {
+    return { hasAvatarFile: true, avatarDataUrl: existing.dataUrl };
+  }
+  try {
+    const b64 = fs.readFileSync(avatarPath).toString('base64');
+    const dataUrl = `data:image/png;base64,${b64}`;
+    setBoundedMap(
+      avatarFileCache,
+      avatarPath,
+      { avatarVersion, exists: true, mtimeMs: stat.mtimeMs, size: stat.size, dataUrl },
+      MAX_AVATAR_CACHE_ENTRIES,
+    );
+    return { hasAvatarFile: true, avatarDataUrl: dataUrl };
+  } catch {
+    setBoundedMap(
+      avatarFileCache,
+      avatarPath,
+      { avatarVersion, exists: false, mtimeMs: 0, size: 0, dataUrl: null },
+      MAX_AVATAR_CACHE_ENTRIES,
+    );
+    return { hasAvatarFile: false, avatarDataUrl: null };
+  }
+}
+
 export function getAgentRecord(self: AgentStore, id: string): AgentRecord | null {
   const r = self.db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   return r ? mapAgentRecord(self, r) : null;
 }
 
 function getAvatarSecret(self: AgentStore): string {
+  const cache = getRepoCache(self.db);
+  const now = Date.now();
+  if (cache.avatarSecret && isCacheEntryFresh(cache.avatarSecret, now)) {
+    return cache.avatarSecret.key;
+  }
   const cur = self.getJsonScope<{ key?: string }>('avatar_ticket_secret', {});
-  if (cur?.key && cur.key.length >= 16) return cur.key;
+  if (cur?.key && cur.key.length >= 16) {
+    cache.avatarSecret = { key: cur.key, cachedAtMs: now, expiresAtMs: now + cacheTtlMs(cache) };
+    return cur.key;
+  }
   const key = newToken();
   self.setJsonScope('avatar_ticket_secret', { key });
+  cache.avatarSecret = { key, cachedAtMs: now, expiresAtMs: now + cacheTtlMs(cache) };
   return key;
 }
 
@@ -154,7 +431,19 @@ export function updateAgentFields(
     ...patch,
     updatedAtMs: patch.updatedAtMs ?? Date.now(),
   };
-  self.db
+  const instructions = typeof next.instructions === 'string' ? next.instructions : '';
+  const avatarStyle = normalizeAvatarStyle(next.avatarStyle);
+  const awaitingJson =
+    next.awaitingUserResponse === null || next.awaitingUserResponse === undefined
+      ? null
+      : (JSON.stringify(next.awaitingUserResponse) ?? null);
+  const activeProgressJson =
+    next.activeProgress === null || next.activeProgress === undefined
+      ? null
+      : (JSON.stringify(next.activeProgress) ?? null);
+  const voiceJson = JSON.stringify(next.voice ?? {}) ?? '{}';
+
+  const res = self.db
     .prepare(
       `UPDATE agents SET
          name = ?, title = ?, description = ?, instructions = ?, role = ?,
@@ -170,13 +459,13 @@ export function updateAgentFields(
       next.name,
       next.title,
       next.description,
-      next.instructions ?? '',
+      instructions,
       next.role,
       next.avatarPath,
       next.avatarVersion,
       next.avatarShape,
       next.avatarColor,
-      normalizeAvatarStyle(next.avatarStyle),
+      avatarStyle,
       next.isActive ? 1 : 0,
       next.isRunning ? 1 : 0,
       next.isComposingMessage ? 1 : 0,
@@ -184,19 +473,51 @@ export function updateAgentFields(
       next.unreadCount,
       next.lastViewedAtMs,
       next.lastActivityAtMs,
-      next.awaitingUserResponse === null ? null : JSON.stringify(next.awaitingUserResponse),
-      next.activeProgress === null ? null : JSON.stringify(next.activeProgress),
+      awaitingJson,
+      activeProgressJson,
       next.notificationsEnabled ? 1 : 0,
       next.notifyOnUpdatesEnabled ? 1 : 0,
       next.isHiddenFromSidebar ? 1 : 0,
-      JSON.stringify(next.voice),
+      voiceJson,
       next.updatedAtMs,
       id,
     );
-  if (cur.isRunning !== next.isRunning) {
-    recordHarmonyRunState(self, next.ownerUserId, id, next.isRunning, runOutcome);
+  if (res.changes === 0) return null;
+  if (cur.isRunning !== Boolean(next.isRunning)) {
+    recordHarmonyRunState(self, cur.ownerUserId, id, Boolean(next.isRunning), runOutcome);
   }
-  return self.getAgentRecord(id);
+  return {
+    id: cur.id,
+    ownerUserId: cur.ownerUserId,
+    name: String(next.name),
+    title: String(next.title ?? ''),
+    description: String(next.description ?? ''),
+    instructions,
+    role: String(next.role ?? 'assistant'),
+    avatarPath: typeof next.avatarPath === 'string' ? next.avatarPath : null,
+    avatarVersion: Number(next.avatarVersion ?? 1),
+    avatarShape: String(next.avatarShape ?? 'circle'),
+    avatarColor: String(next.avatarColor ?? 'blue'),
+    avatarStyle,
+    isActive: Boolean(next.isActive),
+    isRunning: Boolean(next.isRunning),
+    isComposingMessage: Boolean(next.isComposingMessage),
+    hasUnread: Boolean(next.hasUnread),
+    unreadCount: Number(next.unreadCount ?? 0),
+    lastViewedAtMs: Number(next.lastViewedAtMs ?? 0),
+    lastActivityAtMs: Number(next.lastActivityAtMs ?? 0),
+    awaitingUserResponse: awaitingJson ? safeJsonParse(awaitingJson, null) : null,
+    activeProgress: activeProgressJson ? safeJsonParse(activeProgressJson, null) : null,
+    notificationsEnabled: Boolean(next.notificationsEnabled),
+    notifyOnUpdatesEnabled: Boolean(next.notifyOnUpdatesEnabled),
+    isHiddenFromSidebar: Boolean(next.isHiddenFromSidebar),
+    origin: cur.origin,
+    isGroup: cur.isGroup,
+    currentTopicEpoch: next.currentTopicEpoch ?? cur.currentTopicEpoch ?? 0,
+    voice: safeJsonParse(voiceJson, {}),
+    createdAtMs: cur.createdAtMs,
+    updatedAtMs: Number(next.updatedAtMs),
+  };
 }
 
 export function setActiveAgent(self: AgentStore, id: string): void {
@@ -247,10 +568,20 @@ export function setGroupMembers(self: AgentStore, groupId: string, memberIds: st
   tx();
 }
 
-export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = false): AgentSummary {
-  const tail = self.getTranscriptTail(rec.id, undefined, 48).entries;
+function computeTranscriptSummarySlice(
+  self: AgentStore,
+  agentId: string,
+  now: number,
+): {
+  slice: TranscriptSummarySlice;
+  pendingActionExpiresAtMs: number | null;
+  newestSeq: number;
+  safeNonChatShiftsRemaining: number;
+} {
+  const tail = self.getTranscriptTail(agentId, undefined, 48).entries;
   const chatEntries = tail.filter(isChatEntry);
-  let newestChat = chatEntries.length > 0 ? chatEntries[chatEntries.length - 1]! : null;
+  const newestChatFromTail = chatEntries.length > 0 ? chatEntries[chatEntries.length - 1]! : null;
+  let newestChat = newestChatFromTail;
   if (!newestChat) {
     const fallbackRow = self.db
       .prepare(
@@ -259,7 +590,7 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
            AND kind IN ('message', 'send-message', 'agent-message', 'user-attachment', 'voice-call', 'voice-call-receipt')
          ORDER BY seq DESC LIMIT 1`,
       )
-      .get(rec.id) as { payload_json: string } | undefined;
+      .get(agentId) as { payload_json: string } | undefined;
     if (fallbackRow) {
       const parsed = safeJsonParse<TolerantTranscriptEntry | null>(fallbackRow.payload_json, null);
       if (parsed && isChatEntry(parsed)) newestChat = parsed;
@@ -361,14 +692,106 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
     };
   }
 
-  let avatarDataUrl: string | null = null;
-  const hasAvatarFile = Boolean(rec.avatarPath && fs.existsSync(rec.avatarPath));
-  if (!slimAvatar && hasAvatarFile && rec.avatarPath) {
-    const b64 = fs.readFileSync(rec.avatarPath).toString('base64');
-    avatarDataUrl = `data:image/png;base64,${b64}`;
+  const pendingAction = derivePendingAction(tail, now);
+  let pendingActionExpiresAtMs: number | null = null;
+  if (pendingAction?.kind === 'approval') {
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      const raw = tail[i];
+      if (!raw || raw.id !== pendingAction.entryId) continue;
+      const norm = normaliseTranscriptEntry(raw, now);
+      if (norm.kind === 'approval' && typeof norm.expiresAtMs === 'number' && Number.isFinite(norm.expiresAtMs)) {
+        pendingActionExpiresAtMs = norm.expiresAtMs;
+      }
+      break;
+    }
   }
 
-  const pendingAction = derivePendingAction(tail, Date.now());
+  const newestSeq = typeof newestAny?.seq === 'number' ? newestAny.seq : 0;
+  const newestChatIdx = newestChatFromTail ? tail.indexOf(newestChatFromTail) : -1;
+  const predSendIdx = sendMessages.length >= 2 ? tail.indexOf(sendMessages[sendMessages.length - 2]!) : -1;
+  const pendingActionIdx = pendingAction ? tail.findIndex((e) => e.id === pendingAction.entryId) : -1;
+  let minCriticalIdx = Number.POSITIVE_INFINITY;
+  if (newestChatIdx >= 0) minCriticalIdx = Math.min(minCriticalIdx, newestChatIdx);
+  if (predSendIdx >= 0) minCriticalIdx = Math.min(minCriticalIdx, predSendIdx);
+  if (pendingActionIdx >= 0) minCriticalIdx = Math.min(minCriticalIdx, pendingActionIdx);
+  const safeNonChatShiftsRemaining = Number.isFinite(minCriticalIdx)
+    ? Math.max(0, (48 - tail.length) + minCriticalIdx)
+    : Number.POSITIVE_INFINITY;
+
+  return {
+    slice: {
+      lastEntry,
+      lastMessageId,
+      lastMessagePreview,
+      lastMessagePreviewSource,
+      lastMessageAuthorId,
+      lastMessageAt,
+      pushMessageContent,
+      newestEntryId: newestAny?.id ?? null,
+      pendingAction,
+    },
+    pendingActionExpiresAtMs,
+    newestSeq,
+    safeNonChatShiftsRemaining,
+  };
+}
+
+function getCachedTranscriptSummarySlice(self: AgentStore, agentId: string): TranscriptSummarySlice {
+  const cache = getRepoCache(self.db);
+  const now = Date.now();
+  if (cache.txTriggersActive) {
+    const dataVersion = getDbDataVersion(self.db);
+    const cached = cache.transcriptSummaryByAgent.get(agentId);
+    if (
+      cached &&
+      cached.dataVersion === dataVersion &&
+      (cached.pendingActionExpiresAtMs === null || now < cached.pendingActionExpiresAtMs)
+    ) {
+      if (!cached.dirtyNewestOnly) {
+        return cached.value;
+      }
+      const row = self.db
+        .prepare(
+          "SELECT id, seq FROM transcript_entries WHERE agent_id = ? AND kind NOT IN ('reasoning', 'thinking', 'runtime-context') ORDER BY seq DESC LIMIT 1",
+        )
+        .get(agentId) as { id: string; seq: number } | undefined;
+      const newestEntryId = row?.id ?? null;
+      if (!self.db.inTransaction) {
+        cached.value.newestEntryId = newestEntryId;
+        cached.newestSeq = row?.seq ?? 0;
+        cached.dirtyNewestOnly = false;
+        return cached.value;
+      }
+      return { ...cached.value, newestEntryId };
+    }
+    const { slice, pendingActionExpiresAtMs, newestSeq, safeNonChatShiftsRemaining } = computeTranscriptSummarySlice(
+      self,
+      agentId,
+      now,
+    );
+    if (!self.db.inTransaction) {
+      setBoundedMap(
+        cache.transcriptSummaryByAgent,
+        agentId,
+        {
+          value: slice,
+          dataVersion,
+          pendingActionExpiresAtMs,
+          newestSeq,
+          safeNonChatShiftsRemaining,
+          dirtyNewestOnly: false,
+        },
+        MAX_TRANSCRIPT_SUMMARY_CACHE_ENTRIES,
+      );
+    }
+    return slice;
+  }
+  return computeTranscriptSummarySlice(self, agentId, now).slice;
+}
+
+export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = false): AgentSummary {
+  const transcriptSlice = getCachedTranscriptSummarySlice(self, rec.id);
+  const { hasAvatarFile, avatarDataUrl } = readCachedAvatarState(rec.avatarPath, rec.avatarVersion, slimAvatar);
   const memberIds = rec.isGroup ? self.getGroupMemberIds(rec.id) : [];
 
   let activeProgress = rec.activeProgress;
@@ -474,7 +897,7 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
     }
   }
 
-  const ownerUser = rec.ownerUserId ? self.getUserById(rec.ownerUserId) : null;
+  const ownerUser = rec.ownerUserId ? getCachedOwnerUser(self, rec.ownerUserId) : null;
   const avatarSig = hasAvatarFile ? self.signAvatarUrl(rec.id, rec.avatarVersion) : '';
   return {
     id: rec.id,
@@ -498,14 +921,14 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
     isActive: rec.isActive,
     isRunning: rec.isRunning,
     isComposingMessage: rec.isComposingMessage,
-    lastEntry,
-    lastMessageId,
-    lastMessagePreview,
-    lastMessagePreviewSource,
-    lastMessageAuthorId,
-    lastMessageAt,
-    pushMessageContent,
-    newestEntryId: newestAny?.id ?? null,
+    lastEntry: transcriptSlice.lastEntry ? structuredClone(transcriptSlice.lastEntry) : null,
+    lastMessageId: transcriptSlice.lastMessageId,
+    lastMessagePreview: transcriptSlice.lastMessagePreview,
+    lastMessagePreviewSource: transcriptSlice.lastMessagePreviewSource,
+    lastMessageAuthorId: transcriptSlice.lastMessageAuthorId,
+    lastMessageAt: transcriptSlice.lastMessageAt,
+    pushMessageContent: transcriptSlice.pushMessageContent ? structuredClone(transcriptSlice.pushMessageContent) : null,
+    newestEntryId: transcriptSlice.newestEntryId,
     hasUnread: rec.hasUnread,
     unreadCount: rec.unreadCount,
     unreadThreadCount: 0,
@@ -514,7 +937,7 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
     lastViewedAt: rec.lastViewedAtMs,
     lastActivityAt: rec.lastActivityAtMs || rec.updatedAtMs,
     awaitingUserResponse: rec.awaitingUserResponse,
-    pendingAction,
+    pendingAction: transcriptSlice.pendingAction ? { ...transcriptSlice.pendingAction } : null,
     activeProgress,
     notificationsEnabled: rec.notificationsEnabled,
     notifyOnUpdatesEnabled: rec.notifyOnUpdatesEnabled,
@@ -527,14 +950,29 @@ export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = 
 }
 
 export function getMainAgentId(self: AgentStore, userId: string): string | null {
+  const cache = getRepoCache(self.db);
+  const now = Date.now();
+  const cached = cache.mainAgentByUser.get(userId);
+  if (cached && isCacheEntryFresh(cached, now)) {
+    return cached.value;
+  }
   const row = self.db
     .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
     .get(`user:${userId}`) as { settings_json: string } | undefined;
-  if (!row) return null;
-  const parsed = safeJsonParse<Record<string, unknown>>(row.settings_json, {});
-  return typeof parsed.mainAgentId === 'string' && parsed.mainAgentId.trim()
-    ? parsed.mainAgentId.trim()
-    : null;
+  let value: string | null = null;
+  if (row) {
+    const parsed = safeJsonParse<Record<string, unknown>>(row.settings_json, {});
+    value = typeof parsed.mainAgentId === 'string' && parsed.mainAgentId.trim()
+      ? parsed.mainAgentId.trim()
+      : null;
+  }
+  setBoundedMap(
+    cache.mainAgentByUser,
+    userId,
+    { value, cachedAtMs: now, expiresAtMs: now + cacheTtlMs(cache) },
+    MAX_USER_CACHE_ENTRIES,
+  );
+  return value;
 }
 
 export function setMainAgentId(self: AgentStore, userId: string, agentId: string | null): void {
@@ -549,6 +987,14 @@ export function setMainAgentId(self: AgentStore, userId: string, agentId: string
       'INSERT INTO host_settings (scope, settings_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET settings_json = excluded.settings_json, updated_at_ms = excluded.updated_at_ms',
     )
     .run(`user:${userId}`, JSON.stringify(cur), now);
+  const cache = getRepoCache(self.db);
+  const normalized = typeof agentId === 'string' && agentId.trim() ? agentId.trim() : null;
+  setBoundedMap(
+    cache.mainAgentByUser,
+    userId,
+    { value: normalized, cachedAtMs: now, expiresAtMs: now + cacheTtlMs(cache) },
+    MAX_USER_CACHE_ENTRIES,
+  );
 }
 
 export function listTrays(self: AgentStore, userId: string) {

@@ -378,6 +378,65 @@ describe('Admin UI (/admin/) cleanroom console', () => {
       );
       expect(monthlyChart).toContain('>2026-12</text>');
 
+      // 2b. Speed formatting respects explicit null outputTokensPerSec and applies floor + reasoning deduction in legacy fallback
+      context.state.usageReport = {
+        ...payload,
+        items: [
+          {
+            id: 'server-null-speed',
+            createdAtMs: now,
+            kind: 'chat',
+            model: 'auto/deepseek-v4.1-flash',
+            providerId: 'prov',
+            input: 1000,
+            output: 426,
+            cached: 0,
+            reasoning: 426,
+            durationMs: 7800,
+            ttftMs: 7795,
+            generationMs: 5,
+            outputTokensPerSec: null,
+            status: 'ok',
+          },
+          {
+            id: 'legacy-buffered-fallback',
+            createdAtMs: now - 1000,
+            kind: 'chat',
+            model: 'legacy-model',
+            providerId: 'prov',
+            input: 1000,
+            output: 1065,
+            cached: 0,
+            reasoning: 943,
+            durationMs: 5051,
+            ttftMs: 5041,
+            generationMs: 10,
+            status: 'ok',
+          },
+          {
+            id: 'legacy-untimed-short',
+            createdAtMs: now - 2000,
+            kind: 'chat',
+            model: 'legacy-untimed',
+            providerId: 'prov',
+            input: 1000,
+            output: 426,
+            cached: 0,
+            reasoning: 0,
+            durationMs: null,
+            ttftMs: null,
+            generationMs: 5,
+            status: 'ok',
+          },
+        ],
+        total: 3,
+      };
+      const speedHtml = String(context.renderUsagePage());
+      expect(speedHtml).toContain('24.2 tok/s');
+      expect(speedHtml).not.toContain('85200');
+      expect(speedHtml).not.toContain('106500');
+      context.state.usageReport = payload;
+
       // 3. bindUsageEvents wires all 4 range pills with immediate render + loadPageData('usage')
       const calls: string[] = [];
       context.render = () => {

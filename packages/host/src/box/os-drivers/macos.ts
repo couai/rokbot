@@ -362,6 +362,9 @@ export function createMacOsDriver(context: PlatformContext): PlatformDriver {
     },
 
     async launchApp(target, launchArgs, opts) {
+      if (target.trimStart().startsWith('-')) {
+        throw new Error(`Invalid launchApp target: ${target}`);
+      }
       const openArgs = opts.path?.trim()
         ? [target, ...(launchArgs.length > 0 ? ['--args', ...launchArgs] : [])]
         : ['-a', target, ...(launchArgs.length > 0 ? ['--args', ...launchArgs] : [])];

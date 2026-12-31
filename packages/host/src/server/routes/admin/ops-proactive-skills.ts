@@ -8,7 +8,12 @@ import { badRequest, conflict, forbidden, notFound, readJson, sendJson } from '.
 import { uuid } from '../../../util/ids.js';
 
 import { applySkillReviewDecision, mapSkillReviewRow } from '../../r24-routes.js';
-import { DEFAULT_PROACTIVE_DEFAULTS, mapCanonicalProactiveMode, readProactiveBotRow, upsertProactiveBotRow } from '../../proactive-bot-helpers.js';
+import {
+  DEFAULT_PROACTIVE_DEFAULTS,
+  mapCanonicalProactiveMode,
+  readProactiveBotConfigsForOwner,
+  upsertProactiveBotRow,
+} from '../../proactive-bot-helpers.js';
 import type { AdminRouteContext } from './context.js';
 
 function parseAdminUnattendedPolicy(raw: unknown, role: 'admin' | 'member'): AutomationUnattendedPolicy | undefined {
@@ -45,24 +50,9 @@ export async function handleAdminOpsProactiveSkillsRoutes(ctx: AdminRouteContext
     };
     const allHistory = deps.db.getJsonScope<Record<string, unknown>[]>(`proactive_history:${auth.user.id}`, []);
     const history = allHistory.slice(0, 50);
-    const cfgRows = deps.db.db
-      .prepare(
-        `SELECT p.* FROM proactive_configs p
-         INNER JOIN agents a ON a.id = p.agent_id
-         WHERE a.owner_user_id = ?`,
-      )
-      .all(auth.user.id) as Record<string, unknown>[];
-    const cfgByAgent = new Map<string, Record<string, unknown>>();
-    for (const r of cfgRows) cfgByAgent.set(String(r.agent_id), r);
-    const botConfigs: Record<string, unknown> = {};
-    for (const ag of deps.db.listOwnedAgentRecords(auth.user.id)) {
-      const cfg = readProactiveBotRow(deps.db, ag.id, {
-        row: cfgByAgent.get(ag.id) ?? null,
-        agent: ag,
-        history: allHistory as Array<{ agentId?: string; decision?: string; atMs?: number }>,
-      });
-      if (cfg) botConfigs[ag.id] = cfg;
-    }
+    const botConfigs = readProactiveBotConfigsForOwner(deps.db, auth.user.id, {
+      history: allHistory as Array<{ agentId?: string; decision?: string; atMs?: number }>,
+    });
     sendJson(res, 200, {
       ok: true,
       bots,
@@ -141,46 +131,41 @@ export async function handleAdminOpsProactiveSkillsRoutes(ctx: AdminRouteContext
                 },
               }
             : {}),
-          ...(typeof dPatch.maxDailyPerBot === 'number' ? { maxDailyPerBot: Math.max(0, Math.round(dPatch.maxDailyPerBot)) } : {}),
-          ...(typeof dPatch.minIntervalMinutes === 'number' ? { minIntervalMinutes: Math.max(1, Math.round(dPatch.minIntervalMinutes)) } : {}),
-          ...(typeof dPatch.checkInIntervalMinutes === 'number' ? { checkInIntervalMinutes: Math.max(1, Math.round(dPatch.checkInIntervalMinutes)) } : {}),
-          ...(typeof dPatch.milestoneReportMinutes === 'number' ? { milestoneReportMinutes: Math.max(1, Math.round(dPatch.milestoneReportMinutes)) } : {}),
-          ...(typeof dPatch.backoffAfterUnanswered === 'number' ? { backoffAfterUnanswered: Math.max(1, Math.round(dPatch.backoffAfterUnanswered)) } : {}),
+          ...(typeof dPatch.maxDailyPerBot === 'number' && Number.isFinite(dPatch.maxDailyPerBot)
+            ? { maxDailyPerBot: Math.max(0, Math.round(dPatch.maxDailyPerBot)) }
+            : {}),
+          ...(typeof dPatch.minIntervalMinutes === 'number' && Number.isFinite(dPatch.minIntervalMinutes)
+            ? { minIntervalMinutes: Math.max(1, Math.round(dPatch.minIntervalMinutes)) }
+            : {}),
+          ...(typeof dPatch.checkInIntervalMinutes === 'number' && Number.isFinite(dPatch.checkInIntervalMinutes)
+            ? { checkInIntervalMinutes: Math.max(1, Math.round(dPatch.checkInIntervalMinutes)) }
+            : {}),
+          ...(typeof dPatch.milestoneReportMinutes === 'number' && Number.isFinite(dPatch.milestoneReportMinutes)
+            ? { milestoneReportMinutes: Math.max(1, Math.round(dPatch.milestoneReportMinutes)) }
+            : {}),
+          ...(typeof dPatch.backoffAfterUnanswered === 'number' && Number.isFinite(dPatch.backoffAfterUnanswered)
+            ? { backoffAfterUnanswered: Math.max(1, Math.round(dPatch.backoffAfterUnanswered)) }
+            : {}),
         };
-        deps.db.setJsonScope(defaultsKey, defaults);
       }
-      if (incomingRaw.bots && typeof incomingRaw.bots === 'object') {
-        for (const [botId, botCfg] of Object.entries(incomingRaw.bots as Record<string, unknown>)) {
-          if (!botCfg || typeof botCfg !== 'object') continue;
-          const ag = deps.db.getAgentRecord(botId);
-          if (!ag || ag.ownerUserId !== auth.user.id) continue;
-          upsertProactiveBotRow(deps.db, botId, botCfg as Record<string, unknown>);
-        }
+      const hasBotsPatch = Boolean(incomingRaw.bots && typeof incomingRaw.bots === 'object');
+      if (dPatch || hasBotsPatch) {
+        deps.db.db.transaction(() => {
+          if (dPatch) {
+            deps.db.setJsonScope(defaultsKey, defaults);
+          }
+          if (hasBotsPatch) {
+            for (const [botId, botCfg] of Object.entries(incomingRaw.bots as Record<string, unknown>)) {
+              if (!botCfg || typeof botCfg !== 'object') continue;
+              const ag = deps.db.getAgentRecord(botId);
+              if (!ag || ag.ownerUserId !== auth.user.id) continue;
+              upsertProactiveBotRow(deps.db, botId, botCfg as Record<string, unknown>, { includeDegradation: false });
+            }
+          }
+        })();
       }
     }
-    const agents = deps.db.listOwnedAgentRecords(auth.user.id);
-    const cfgRows = deps.db.db
-      .prepare(
-        `SELECT p.* FROM proactive_configs p
-         INNER JOIN agents a ON a.id = p.agent_id
-         WHERE a.owner_user_id = ?`,
-      )
-      .all(auth.user.id) as Record<string, unknown>[];
-    const cfgByAgent = new Map<string, Record<string, unknown>>();
-    for (const r of cfgRows) cfgByAgent.set(String(r.agent_id), r);
-    const allHistory = deps.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
-      `proactive_history:${auth.user.id}`,
-      [],
-    );
-    const botsMap: Record<string, Record<string, unknown>> = {};
-    for (const ag of agents) {
-      const cfg = readProactiveBotRow(deps.db, ag.id, {
-        row: cfgByAgent.get(ag.id) ?? null,
-        agent: ag,
-        history: allHistory,
-      });
-      if (cfg) botsMap[ag.id] = cfg;
-    }
+    const botsMap = readProactiveBotConfigsForOwner(deps.db, auth.user.id);
     sendJson(res, 200, { ok: true, defaults, settings: defaults, bots: botsMap });
     return true;
   }
@@ -195,16 +180,37 @@ export async function handleAdminOpsProactiveSkillsRoutes(ctx: AdminRouteContext
     return true;
   }
 
-  const mapAdminSkillRow = (r: Record<string, unknown>) => {
+  const loadPendingReviewCounts = (): Map<string, number> => {
+    const counts = new Map<string, number>();
+    try {
+      const agg = deps.db.db
+        .prepare(
+          "SELECT skill_id, COUNT(*) AS c FROM skill_reviews WHERE status = 'pending' AND skill_id IS NOT NULL GROUP BY skill_id",
+        )
+        .all() as Array<{ skill_id: string; c: number }>;
+      for (const row of agg) {
+        counts.set(String(row.skill_id), Number(row.c ?? 0));
+      }
+    } catch {
+      // tolerate older schemas
+    }
+    return counts;
+  };
+
+  const mapAdminSkillRow = (r: Record<string, unknown>, pendingCounts?: Map<string, number>) => {
     const id = String(r.id);
     let pendingReviewCount = 0;
-    try {
-      const pend = deps.db.db
-        .prepare("SELECT COUNT(*) AS c FROM skill_reviews WHERE skill_id = ? AND status = 'pending'")
-        .get(id) as { c: number } | undefined;
-      pendingReviewCount = Number(pend?.c ?? 0);
-    } catch {
-      pendingReviewCount = 0;
+    if (pendingCounts) {
+      pendingReviewCount = pendingCounts.get(id) ?? 0;
+    } else {
+      try {
+        const pend = deps.db.db
+          .prepare("SELECT COUNT(*) AS c FROM skill_reviews WHERE skill_id = ? AND status = 'pending'")
+          .get(id) as { c: number } | undefined;
+        pendingReviewCount = Number(pend?.c ?? 0);
+      } catch {
+        pendingReviewCount = 0;
+      }
     }
     return {
       id,
@@ -226,20 +232,29 @@ export async function handleAdminOpsProactiveSkillsRoutes(ctx: AdminRouteContext
 
   if (sub === '/skills' && (method === 'GET' || method === 'POST')) {
     if (method === 'GET') {
-      const agentId = url.searchParams.get('agentId');
+      const agentId = url.searchParams.get('agentId')?.trim() || '';
+      const limitRaw = Number(url.searchParams.get('limit') ?? '200');
+      const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(500, Math.floor(limitRaw))) : 200;
       if (agentId) {
         deps.auth.assertAgentAccess(auth, agentId);
         const rows = deps.db.db
-          .prepare('SELECT * FROM skills WHERE agent_id = ? OR agent_id IS NULL ORDER BY updated_at_ms DESC')
-          .all(agentId) as Record<string, unknown>[];
-        sendJson(res, 200, { ok: true, skills: rows.map(mapAdminSkillRow) });
+          .prepare('SELECT * FROM skills WHERE agent_id = ? OR agent_id IS NULL ORDER BY updated_at_ms DESC LIMIT ?')
+          .all(agentId, limit) as Record<string, unknown>[];
+        const pendingCounts = rows.length > 0 ? loadPendingReviewCounts() : new Map<string, number>();
+        sendJson(res, 200, { ok: true, skills: rows.map((r) => mapAdminSkillRow(r, pendingCounts)) });
         return true;
       }
-      const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
-      const rows = (
-        deps.db.db.prepare('SELECT * FROM skills ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[]
-      ).filter((r) => r.agent_id == null || ownedAgentIds.has(String(r.agent_id)));
-      sendJson(res, 200, { ok: true, skills: rows.map(mapAdminSkillRow) });
+      const rows = deps.db.db
+        .prepare(
+          `SELECT s.* FROM skills s
+           LEFT JOIN agents a ON a.id = s.agent_id
+           WHERE s.agent_id IS NULL OR a.owner_user_id = ?
+           ORDER BY s.updated_at_ms DESC
+           LIMIT ?`,
+        )
+        .all(auth.user.id, limit) as Record<string, unknown>[];
+      const pendingCounts = rows.length > 0 ? loadPendingReviewCounts() : new Map<string, number>();
+      sendJson(res, 200, { ok: true, skills: rows.map((r) => mapAdminSkillRow(r, pendingCounts)) });
       return true;
     }
     const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
@@ -253,17 +268,19 @@ export async function handleAdminOpsProactiveSkillsRoutes(ctx: AdminRouteContext
     const published = body.published !== undefined ? (body.published ? 1 : 0) : (body.enabled !== undefined ? (body.enabled ? 1 : 0) : 0);
     const authorType = typeof body.authorType === 'string' ? body.authorType : 'admin';
     const turnId = typeof body.turnId === 'string' ? body.turnId : null;
-    deps.db.db
-      .prepare(
-        'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, version, author_type, turn_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)',
-      )
-      .run(id, agentId, name, description, content, auth.user.id, published, authorType, turnId, now, now);
-    deps.db.db
-      .prepare(
-        'INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, 1, ?, ?, ?, ?, ?)',
-      )
-      .run(uuid(), id, content, 'Initial revision', auth.user.id, published, now);
-    const created = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(id) as Record<string, unknown>;
+    const created = deps.db.db.transaction(() => {
+      deps.db.db
+        .prepare(
+          'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, version, author_type, turn_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)',
+        )
+        .run(id, agentId, name, description, content, auth.user.id, published, authorType, turnId, now, now);
+      deps.db.db
+        .prepare(
+          'INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, 1, ?, ?, ?, ?, ?)',
+        )
+        .run(uuid(), id, content, 'Initial revision', auth.user.id, published, now);
+      return deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(id) as Record<string, unknown>;
+    })();
     sendJson(res, 201, { ok: true, skill: mapAdminSkillRow(created) });
     return true;
   }
@@ -317,60 +334,69 @@ export async function handleAdminOpsProactiveSkillsRoutes(ctx: AdminRouteContext
     }
     if (method === 'PATCH' || method === 'PUT') {
       const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
-      const maxVer = (
-        deps.db.db.prepare('SELECT COALESCE(MAX(version), 0) AS m FROM skill_revisions WHERE skill_id = ?').get(skillId) as {
-          m: number;
-        }
-      ).m;
-      const currentVer = Number(row.version ?? maxVer ?? 1);
-      if (typeof body.expectedVersion === 'number' && body.expectedVersion !== currentVer) {
-        throw conflict(`skill version mismatch: expected ${body.expectedVersion}, actual ${currentVer}`);
+      if (typeof body.agentId === 'string' && body.agentId.trim()) {
+        deps.auth.assertAgentAccess(auth, body.agentId.trim());
       }
-      const now = Date.now();
-      const nextVer = Math.max(maxVer, currentVer) + 1;
-      const nextAgentId =
-        body.agentId === null
-          ? null
-          : typeof body.agentId === 'string' && body.agentId.trim()
-            ? body.agentId.trim()
-            : row.agent_id
-              ? String(row.agent_id)
-              : null;
-      if (nextAgentId) deps.auth.assertAgentAccess(auth, nextAgentId);
-      const nextName = typeof body.name === 'string' ? body.name.trim() || String(row.name) : String(row.name);
-      const nextDesc = typeof body.description === 'string' ? body.description : String(row.description ?? '');
-      const nextContent =
-        typeof body.content === 'string'
-          ? body.content
-          : typeof body.instructions === 'string'
-            ? body.instructions
-            : String(row.content ?? '');
-      const nextPublished =
-        body.published !== undefined
-          ? (body.published ? 1 : 0)
-          : body.enabled !== undefined
-            ? (body.enabled ? 1 : 0)
-            : Number(row.published ?? 0);
-      deps.db.db
-        .prepare(
-          'UPDATE skills SET agent_id = ?, name = ?, description = ?, content = ?, published = ?, version = ?, updated_at_ms = ? WHERE id = ?',
-        )
-        .run(nextAgentId, nextName, nextDesc, nextContent, nextPublished, nextVer, now, skillId);
-      deps.db.db
-        .prepare(
-          'INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        )
-        .run(
-          uuid(),
-          skillId,
-          nextVer,
-          nextContent,
-          typeof body.summary === 'string' ? body.summary : `Updated v${nextVer}`,
-          auth.user.id,
-          nextPublished,
-          now,
-        );
-      const updated = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown>;
+      const updated = deps.db.db.transaction(() => {
+        const freshRow = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as
+          | Record<string, unknown>
+          | undefined;
+        if (!freshRow) throw notFound(`skill not found: ${skillId}`);
+        if (freshRow.agent_id != null) deps.auth.assertAgentAccess(auth, String(freshRow.agent_id));
+        const maxVer = (
+          deps.db.db.prepare('SELECT COALESCE(MAX(version), 0) AS m FROM skill_revisions WHERE skill_id = ?').get(skillId) as {
+            m: number;
+          }
+        ).m;
+        const currentVer = Number(freshRow.version ?? maxVer ?? 1);
+        if (typeof body.expectedVersion === 'number' && body.expectedVersion !== currentVer) {
+          throw conflict(`skill version mismatch: expected ${body.expectedVersion}, actual ${currentVer}`);
+        }
+        const now = Date.now();
+        const nextVer = Math.max(maxVer, currentVer) + 1;
+        const nextAgentId =
+          body.agentId === null
+            ? null
+            : typeof body.agentId === 'string' && body.agentId.trim()
+              ? body.agentId.trim()
+              : freshRow.agent_id
+                ? String(freshRow.agent_id)
+                : null;
+        const nextName = typeof body.name === 'string' ? body.name.trim() || String(freshRow.name) : String(freshRow.name);
+        const nextDesc = typeof body.description === 'string' ? body.description : String(freshRow.description ?? '');
+        const nextContent =
+          typeof body.content === 'string'
+            ? body.content
+            : typeof body.instructions === 'string'
+              ? body.instructions
+              : String(freshRow.content ?? '');
+        const nextPublished =
+          body.published !== undefined
+            ? (body.published ? 1 : 0)
+            : body.enabled !== undefined
+              ? (body.enabled ? 1 : 0)
+              : Number(freshRow.published ?? 0);
+        deps.db.db
+          .prepare(
+            'UPDATE skills SET agent_id = ?, name = ?, description = ?, content = ?, published = ?, version = ?, updated_at_ms = ? WHERE id = ?',
+          )
+          .run(nextAgentId, nextName, nextDesc, nextContent, nextPublished, nextVer, now, skillId);
+        deps.db.db
+          .prepare(
+            'INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          )
+          .run(
+            uuid(),
+            skillId,
+            nextVer,
+            nextContent,
+            typeof body.summary === 'string' ? body.summary : `Updated v${nextVer}`,
+            auth.user.id,
+            nextPublished,
+            now,
+          );
+        return deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown>;
+      })();
       sendJson(res, 200, { ok: true, skill: mapAdminSkillRow(updated) });
       return true;
     }

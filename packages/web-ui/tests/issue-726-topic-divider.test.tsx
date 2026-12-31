@@ -1,6 +1,6 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { VirtuosoMockContext } from 'react-virtuoso';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSummary, TolerantTranscriptEntry } from '@rokbot/protocol';
 import { ChatPane } from '@/components/chat/ChatPane';
 import { TranscriptList } from '@/components/chat/TranscriptList';
@@ -63,6 +63,11 @@ describe('Issue #726 UI: topic-divider collapsing, soft-archive modal, carrySumm
       appearance: 'light',
       hostSettings: { pinnedAgentIds: [], sidebarSections: [], notifications: { isEnabled: false } },
     });
+    useUiStore.setState({ pendingJumpEntryId: null, pendingJumpSeq: 0 });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('collapses archived topic entries before topic-divider by default and expands/collapses on toggle', async () => {
@@ -198,5 +203,121 @@ describe('Issue #726 UI: topic-divider collapsing, soft-archive modal, carrySumm
     compInlineSpy.mockRestore();
     plugSpy.mockRestore();
     compSpy.mockRestore();
+  });
+
+  it('expands collapsed topic segment when clicking a quote-reply to an archived entry and keeps it expanded after highlight clears', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const entries: TolerantTranscriptEntry[] = [
+      { id: 'old-1', seq: 1, kind: 'message', role: 'user', content: 'Archived target message', timestampMs: 1000 },
+      { id: 'old-2', seq: 2, kind: 'send-message', message: { type: 'text', content: 'Archived reply' }, timestampMs: 2000 },
+      { id: 'div-1', seq: 3, kind: 'topic-divider', epoch: 1, previousEpoch: 0, carrySummary: true, timestampMs: 3000 } as TolerantTranscriptEntry,
+      {
+        id: 'new-1',
+        seq: 4,
+        kind: 'message',
+        role: 'user',
+        content: 'Follow-up quoting archived entry',
+        replyTo: 'old-1',
+        timestampMs: 4000,
+      } as TolerantTranscriptEntry,
+    ];
+    useChatStore.setState((s) => ({
+      entriesByAgent: { ...s.entriesByAgent, main: entries },
+      nextBeforeSeqByAgent: { ...s.nextBeforeSeqByAgent, main: null },
+      loadingInitialByAgent: { ...s.loadingInitialByAgent, main: false },
+    }));
+
+    render(
+      <VirtuosoMockContext.Provider value={{ viewportHeight: 800, itemHeight: 80 }}>
+        <TranscriptList
+          agentId="main"
+          agentName="Main"
+          isGroup={false}
+          isRunning={false}
+          isComposingMessage={false}
+          isActive={true}
+          onOpenToolDrawer={vi.fn()}
+        />
+      </VirtuosoMockContext.Provider>,
+    );
+
+    expect(await screen.findByTestId('topic-divider-div-1')).toBeInTheDocument();
+    expect(screen.queryByTestId('transcript-entry-old-1')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('reply-quote-new-1'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('transcript-entry-old-1')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('transcript-entry-old-1')).toHaveAttribute('data-highlighted', 'true');
+    expect(screen.getByTestId('topic-divider-div-1')).not.toHaveAttribute('data-highlighted', 'true');
+    expect(screen.getByTestId('topic-divider-toggle-div-1')).toHaveTextContent('收起旧话题');
+    expect(useUiStore.getState().pendingJumpEntryId).toBeNull();
+
+    // After the 1500ms highlight timer clears, the topic must remain expanded.
+    await act(async () => {
+      vi.advanceTimersByTime(1600);
+    });
+    expect(screen.getByTestId('transcript-entry-old-1')).not.toHaveAttribute('data-highlighted');
+    expect(screen.getByTestId('transcript-entry-old-1')).toBeInTheDocument();
+    expect(screen.getByTestId('topic-divider-toggle-div-1')).toHaveTextContent('收起旧话题');
+  });
+
+  it('persists topic expansion when pendingJumpEntryId jumps to a collapsed entry or tool-result -> tool-media', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const entries: TolerantTranscriptEntry[] = [
+      { id: 'old-msg', seq: 1, kind: 'message', role: 'user', content: 'Archived prompt', timestampMs: 1000 },
+      { id: 'tc-shot', seq: 2, kind: 'tool-call', toolCallId: 'tc-shot', name: 'screenshot', timestampMs: 1500 } as TolerantTranscriptEntry,
+      {
+        id: 'tr-shot',
+        seq: 3,
+        kind: 'tool-result',
+        toolCallId: 'tc-shot',
+        output: { dataUrl: 'data:image/png;base64,iVBORw0KGgo=' },
+        timestampMs: 1600,
+      } as TolerantTranscriptEntry,
+      { id: 'div-shot', seq: 4, kind: 'topic-divider', epoch: 1, previousEpoch: 0, carrySummary: false, timestampMs: 2000 } as TolerantTranscriptEntry,
+      { id: 'cur-msg', seq: 5, kind: 'message', role: 'user', content: 'Current message', timestampMs: 3000 },
+    ];
+    useChatStore.setState((s) => ({
+      entriesByAgent: { ...s.entriesByAgent, 'bot-jump-726': entries },
+      nextBeforeSeqByAgent: { ...s.nextBeforeSeqByAgent, 'bot-jump-726': null },
+      loadingInitialByAgent: { ...s.loadingInitialByAgent, 'bot-jump-726': false },
+    }));
+
+    render(
+      <VirtuosoMockContext.Provider value={{ viewportHeight: 800, itemHeight: 80 }}>
+        <TranscriptList
+          agentId="bot-jump-726"
+          agentName="JumpBot"
+          isGroup={false}
+          isRunning={false}
+          isComposingMessage={false}
+          isActive={true}
+          onOpenToolDrawer={vi.fn()}
+        />
+      </VirtuosoMockContext.Provider>,
+    );
+
+    expect(await screen.findByTestId('topic-divider-div-shot')).toBeInTheDocument();
+    expect(screen.queryByText('Archived prompt')).not.toBeInTheDocument();
+
+    act(() => {
+      useUiStore.getState().setPendingJumpEntryId('tr-shot');
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tool-screenshot-tc-shot')).toBeInTheDocument();
+      expect(screen.getByText('Archived prompt')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('topic-divider-toggle-div-shot')).toHaveTextContent('收起旧话题');
+    expect(useUiStore.getState().pendingJumpEntryId).toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1600);
+    });
+    expect(screen.getByTestId('tool-screenshot-tc-shot')).toBeInTheDocument();
+    expect(screen.getByText('Archived prompt')).toBeInTheDocument();
+    expect(screen.getByTestId('topic-divider-toggle-div-shot')).toHaveTextContent('收起旧话题');
   });
 });

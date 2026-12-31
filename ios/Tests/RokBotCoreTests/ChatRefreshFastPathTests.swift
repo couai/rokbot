@@ -504,6 +504,253 @@ final class ChatRefreshFastPathTests: XCTestCase {
         session.handleMainSSEConnectionState(.connected)
         XCTAssertEqual(refreshCount.get(), 1)
     }
+
+    @MainActor
+    func testConcurrentEnqueueOutboxDuringProcessOutboxQueuePreservesNewItemAndNeverDoubleSends() async throws {
+        let transport = PausableOutboxTransport(pausedNonces: ["nonce-1", "nonce-3"])
+        let http = RokBotHTTPClient(baseURL: URL(string: "http://127.0.0.1:19876"), token: "tok", transport: transport)
+        let store = try PersistenceStore(databaseURL: nil)
+        let session = AppSessionViewModel(http: http, secrets: InMemorySecretStore(), store: store)
+        let profile = HostProfile(gatewayUrl: "http://127.0.0.1:19876", deviceId: "dev-1", user: nil)
+        session.setHostProfileForTesting(profile)
+        session.setPairedForTesting(true)
+
+        // Part A: Concurrent enqueueOutbox + concurrent processOutboxQueue while nonce-1 is mid-network-request.
+        let item1 = OutboxItem(agentId: "bot-a", clientNonce: "nonce-1", prompt: "first", attempts: 1, nextAttemptAtMs: 0)
+        let item2 = OutboxItem(agentId: "bot-b", clientNonce: "nonce-2", prompt: "second", attempts: 1, nextAttemptAtMs: 0)
+        await session.enqueueOutbox(item1)
+
+        let pass1 = Task { @MainActor in
+            await session.processOutboxQueue(ignoreBackoff: true)
+        }
+        await transport.waitUntilPaused(nonce: "nonce-1")
+
+        // Enqueue must succeed without blocking on the in-flight network send.
+        await session.enqueueOutbox(item2)
+
+        let pass2Finished = TestCapture<Bool>(false)
+        let pass2 = Task { @MainActor in
+            await session.processOutboxQueue(ignoreBackoff: true)
+            pass2Finished.update { $0 = true }
+        }
+        await Task.yield()
+        XCTAssertFalse(pass2Finished.get(), "concurrent processOutboxQueue must wait for in-flight pass instead of returning prematurely")
+
+        transport.resume(nonce: "nonce-1")
+        await pass1.value
+        await pass2.value
+
+        XCTAssertTrue(pass2Finished.get())
+        XCTAssertEqual(transport.sentNonces, ["nonce-1", "nonce-2"])
+        let remainingAfterA = await store.loadOutbox(hostId: profile.hostId)
+        XCTAssertTrue(remainingAfterA.isEmpty)
+
+        // Part B: Enqueue during an in-flight pass with no second caller must never drop item4.
+        let item3 = OutboxItem(agentId: "bot-a", clientNonce: "nonce-3", prompt: "third", attempts: 1, nextAttemptAtMs: 0)
+        let futureBackoff = Date().timeIntervalSince1970 * 1000 + 60_000
+        let item4 = OutboxItem(agentId: "bot-b", clientNonce: "nonce-4", prompt: "fourth", attempts: 1, nextAttemptAtMs: futureBackoff)
+        await session.enqueueOutbox(item3)
+
+        let pass3 = Task { @MainActor in
+            await session.processOutboxQueue(ignoreBackoff: true)
+        }
+        await transport.waitUntilPaused(nonce: "nonce-3")
+        await session.enqueueOutbox(item4)
+        transport.resume(nonce: "nonce-3")
+        await pass3.value
+
+        XCTAssertEqual(transport.sentNonces, ["nonce-1", "nonce-2", "nonce-3"])
+        let remainingAfterB = await store.loadOutbox(hostId: profile.hostId)
+        XCTAssertEqual(remainingAfterB.map(\.clientNonce), ["nonce-4"])
+
+        await session.processOutboxQueue(ignoreBackoff: true)
+        XCTAssertEqual(transport.sentNonces, ["nonce-1", "nonce-2", "nonce-3", "nonce-4"])
+        let finalRemaining = await store.loadOutbox(hostId: profile.hostId)
+        XCTAssertTrue(finalRemaining.isEmpty)
+    }
+
+    @MainActor
+    func testConcurrentDiscardRetryAndIgnoreBackoffCoalescingDuringProcessOutboxQueue() async throws {
+        let transport = PausableOutboxTransport(
+            pausedNonces: ["nonce-fail", "nonce-retry-head"],
+            failingNonces: ["nonce-fail"]
+        )
+        let http = RokBotHTTPClient(baseURL: URL(string: "http://127.0.0.1:19876"), token: "tok", transport: transport)
+        let store = try PersistenceStore(databaseURL: nil)
+        let session = AppSessionViewModel(http: http, secrets: InMemorySecretStore(), store: store)
+        let profile = HostProfile(gatewayUrl: "http://127.0.0.1:19876", deviceId: "dev-1", user: nil)
+        session.setHostProfileForTesting(profile)
+        session.setPairedForTesting(true)
+
+        // 1. Discard both an in-flight failing item and a queued item mid-pass: neither is sent after discard nor resurrected.
+        let failingInFlight = OutboxItem(agentId: "bot-a", clientNonce: "nonce-fail", prompt: "fail", attempts: 0, nextAttemptAtMs: 0)
+        let queuedToDiscard = OutboxItem(agentId: "bot-b", clientNonce: "nonce-discard-queued", prompt: "drop me", attempts: 0, nextAttemptAtMs: 0)
+        await session.enqueueOutbox(failingInFlight)
+        await session.enqueueOutbox(queuedToDiscard)
+
+        let discardPass = Task { @MainActor in
+            await session.processOutboxQueue(ignoreBackoff: false)
+        }
+        await transport.waitUntilPaused(nonce: "nonce-fail")
+        await session.discardOutboxItem(id: failingInFlight.id)
+        await session.discardOutboxItem(id: queuedToDiscard.id)
+        transport.resume(nonce: "nonce-fail")
+        await discardPass.value
+
+        XCTAssertEqual(transport.sentNonces, ["nonce-fail"])
+        let remainingAfterDiscard = await store.loadOutbox(hostId: profile.hostId)
+        XCTAssertTrue(remainingAfterDiscard.isEmpty)
+
+        // 2. Concurrent retryOutboxItem + ignoreBackoff=true waiting on an ignoreBackoff=false pass.
+        let head = OutboxItem(agentId: "bot-a", clientNonce: "nonce-retry-head", prompt: "head", attempts: 0, nextAttemptAtMs: 0)
+        let permFailed = OutboxItem(agentId: "bot-b", clientNonce: "nonce-perm", prompt: "perm", attempts: 5, nextAttemptAtMs: 0, isPermanentFailure: true)
+        let futureBackoff = Date().timeIntervalSince1970 * 1000 + 60_000
+        let backedOff = OutboxItem(agentId: "bot-c", clientNonce: "nonce-backoff", prompt: "later", attempts: 1, nextAttemptAtMs: futureBackoff)
+        await session.enqueueOutbox(head)
+        await session.enqueueOutbox(permFailed)
+        await session.enqueueOutbox(backedOff)
+
+        let normalPass = Task { @MainActor in
+            await session.processOutboxQueue(ignoreBackoff: false)
+        }
+        await transport.waitUntilPaused(nonce: "nonce-retry-head")
+
+        let retryTask = Task { @MainActor in
+            await session.retryOutboxItem(id: permFailed.id)
+        }
+        let ignoreBackoffTask = Task { @MainActor in
+            await session.processOutboxQueue(ignoreBackoff: true)
+        }
+        await Task.yield()
+
+        transport.resume(nonce: "nonce-retry-head")
+        await normalPass.value
+        await retryTask.value
+        await ignoreBackoffTask.value
+
+        XCTAssertEqual(transport.sentNonces.filter { $0 == "nonce-retry-head" }.count, 1)
+        XCTAssertEqual(transport.sentNonces.filter { $0 == "nonce-perm" }.count, 1)
+        XCTAssertEqual(transport.sentNonces.filter { $0 == "nonce-backoff" }.count, 1)
+        let remainingAfterRetry = await store.loadOutbox(hostId: profile.hostId)
+        XCTAssertTrue(remainingAfterRetry.isEmpty)
+    }
+}
+
+private final class PausableOutboxTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private let pausedNonces: Set<String>
+    private let failingNonces: Set<String>
+    private var recordedNonces: [String] = []
+    private var pauseWaiters: [String: CheckedContinuation<Void, Never>] = [:]
+    private var resumeWaiters: [String: CheckedContinuation<Void, Never>] = [:]
+    private var pausedReached: Set<String> = []
+    private var resumedBeforePause: Set<String> = []
+
+    init(pausedNonces: Set<String>, failingNonces: Set<String> = []) {
+        self.pausedNonces = pausedNonces
+        self.failingNonces = failingNonces
+    }
+
+    var sentNonces: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedNonces
+    }
+
+    func waitUntilPaused(nonce: String) async {
+        let alreadyPaused: Bool = lock.withLock {
+            pausedReached.contains(nonce)
+        }
+        if alreadyPaused { return }
+        await withCheckedContinuation { cont in
+            let resumeNow: Bool = lock.withLock {
+                if pausedReached.contains(nonce) {
+                    return true
+                }
+                pauseWaiters[nonce] = cont
+                return false
+            }
+            if resumeNow {
+                cont.resume()
+            }
+        }
+    }
+
+    func resume(nonce: String) {
+        let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+            if let waiter = resumeWaiters.removeValue(forKey: nonce) {
+                return waiter
+            }
+            resumedBeforePause.insert(nonce)
+            return nil
+        }
+        cont?.resume()
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let path = request.url?.path ?? ""
+        if path.contains("promptAcceptanceStatus") {
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (Data(#"{"accepted":false}"#.utf8), resp)
+        }
+        if path.contains("sendPrompt") {
+            let nonce = request.httpBody.flatMap { try? JSONValue.decode($0) }?["clientNonce"]?.text ?? ""
+            lock.withLock {
+                recordedNonces.append(nonce)
+            }
+            if pausedNonces.contains(nonce) {
+                let pauseObserver: CheckedContinuation<Void, Never>? = lock.withLock {
+                    pausedReached.insert(nonce)
+                    return pauseWaiters.removeValue(forKey: nonce)
+                }
+                pauseObserver?.resume()
+
+                await withCheckedContinuation { cont in
+                    let shouldResumeNow: Bool = lock.withLock {
+                        if resumedBeforePause.remove(nonce) != nil {
+                            return true
+                        }
+                        resumeWaiters[nonce] = cont
+                        return false
+                    }
+                    if shouldResumeNow {
+                        cont.resume()
+                    }
+                }
+            }
+            if failingNonces.contains(nonce) {
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 500,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (Data(#"{"error":"temporary failure"}"#.utf8), resp)
+            }
+            let body = """
+            {"accepted":true,"entries":[{"id":"srv-\(nonce)","kind":"message","seq":1,"timestampMs":1000,"role":"user","content":"hi","clientNonce":"\(nonce)"}]}
+            """
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (Data(body.utf8), resp)
+        }
+        let resp = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        return (Data("{}".utf8), resp)
+    }
 }
 
 private extension TranscriptEntry {

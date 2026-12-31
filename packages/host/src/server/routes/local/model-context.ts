@@ -427,13 +427,23 @@ export async function handleLocalModelContextRoutes(ctx: LocalRouteContext): Pro
     if (ctxMatch[2] === '/slim' && method === 'POST') {
       const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
       deps.auth.assertAgentAccess(auth, agentId);
+      let keepRecentMessages: number | undefined;
+      if (body.keepRecentMessages !== undefined) {
+        if (
+          typeof body.keepRecentMessages !== 'number' ||
+          !Number.isFinite(body.keepRecentMessages) ||
+          !Number.isInteger(body.keepRecentMessages) ||
+          body.keepRecentMessages < 0
+        ) {
+          throw badRequest('keepRecentMessages must be a non-negative finite integer');
+        }
+        keepRecentMessages = Math.min(10_000, Math.max(0, body.keepRecentMessages));
+      }
       sendJson(
         res,
         200,
         await deps.kernel.slimLegacyContext(agentId, {
-          ...(typeof body.keepRecentMessages === 'number'
-            ? { keepRecentMessages: body.keepRecentMessages }
-            : {}),
+          ...(keepRecentMessages !== undefined ? { keepRecentMessages } : {}),
           ...(typeof body.archiveToSubagentHistory === 'boolean'
             ? { archiveToSubagentHistory: body.archiveToSubagentHistory }
             : {}),

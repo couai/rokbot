@@ -353,6 +353,7 @@ class EmbeddedTailcatProcess {
       identity: Record<string, unknown> | null;
       derpMapURL: string;
       relay: string;
+      debug?: boolean;
     },
     private readonly onIdentity: (identity: Record<string, unknown>) => void,
   ) {
@@ -371,10 +372,17 @@ class EmbeddedTailcatProcess {
       this.status.reason = 'connecting';
     }
 
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (this.config.debug === true) {
+      env.ROKBOT_TAILCAT_DEBUG = '1';
+    } else if (this.config.debug === false) {
+      delete env.ROKBOT_TAILCAT_DEBUG;
+    }
+
     const child = spawn(this.binaryPath, [], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: { ...process.env, ROKBOT_TAILCAT_DEBUG: '1' },
+      env,
     });
     this.child = child;
     this.status.pid = child.pid ?? null;
@@ -546,6 +554,7 @@ export class TailcatNetworkService {
       binaryPath?: string;
       staleMs?: number;
       intervalMs?: number;
+      debug?: boolean;
       onExternalConfigUpdated?: (info: {
         enabled: boolean;
         relay: string;
@@ -859,6 +868,7 @@ export class TailcatNetworkService {
         identity: this.stored.identity,
         derpMapURL: this.stored.derpMapURL,
         relay: this.stored.relay,
+        debug: this.opts.debug,
       },
       (identity) => {
         this.stored.identity = identity;
@@ -1023,6 +1033,7 @@ export class TailcatNetworkService {
               identity: this.stored.identity,
               derpMapURL: this.stored.derpMapURL,
               relay: this.stored.relay,
+              debug: this.opts.debug,
             },
             (identity) => {
               this.stored.identity = identity;
@@ -1050,14 +1061,14 @@ export class TailcatNetworkService {
 
     const startMs = Date.now();
     const child = spawn(bin, [], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const rl = child.stdout ? readline.createInterface({ input: child.stdout }) : null;
     let localURL = '';
     let tunnelPath = 'unknown';
     try {
       const ready = await new Promise<{ localURL: string; path: string }>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('Tailcat forward probe timed out')), 20_000);
         timer.unref?.();
-        const rl = readline.createInterface({ input: child.stdout! });
-        rl.on('line', (line) => {
+        rl?.on('line', (line) => {
           try {
             const v = JSON.parse(line) as { error?: string; ready?: boolean; status?: { localURL?: string; path?: string } };
             if (v.error) {
@@ -1082,6 +1093,7 @@ export class TailcatNetworkService {
           reject(new Error('Tailcat probe exited before ready'));
         });
         child.stdin?.on('error', () => {});
+        child.stdout?.on('error', () => {});
         child.stdin?.write(`${JSON.stringify({ mode: 'forward', link })}\n`);
       });
       localURL = ready.localURL;
@@ -1090,10 +1102,43 @@ export class TailcatNetworkService {
       if (!resp.ok) throw new Error(`Health check returned HTTP ${resp.status}`);
       return { ok: true, path: tunnelPath, latencyMs: Date.now() - startMs };
     } finally {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
+      rl?.close();
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          let killTimer: ReturnType<typeof setTimeout> | undefined;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(termTimer);
+            if (killTimer) clearTimeout(killTimer);
+            resolve();
+          };
+          const termTimer = setTimeout(() => {
+            try {
+              if (child.exitCode === null && child.signalCode === null && child.kill('SIGKILL')) {
+                killTimer = setTimeout(finish, 500);
+                killTimer.unref?.();
+                return;
+              }
+            } catch {
+              // ignore
+            }
+            finish();
+          }, 500);
+          termTimer.unref?.();
+          child.once('exit', finish);
+          child.once('close', finish);
+          try {
+            if (!child.kill('SIGTERM')) {
+              finish();
+            }
+          } catch {
+            finish();
+          }
+        });
       }
     }
   }

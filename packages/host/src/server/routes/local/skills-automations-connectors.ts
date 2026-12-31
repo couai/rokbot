@@ -1,4 +1,5 @@
 import { ConnectorsManager, isHostOnlyConnectorMeta } from '../../../connectors/manager.js';
+import { assertCallerCanSetBotToolPermissions } from '../../../connectors/manager/permissions.js';
 import { handleConnectorRoutes } from '../../../connectors/routes.js';
 import { getPluginEngine, redactPluginConfig } from '../../../plugins/engine.js';
 import { parseSkillEvalJson } from '../../../kernel/skill-eval.js';
@@ -36,11 +37,18 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
   const { req, res, url, pathname, method, auth, deps, origin } = ctx;
 
   /* ---------------------- Skills & Revisions ---------------------- */
-  const mapSkillRow = (r: Record<string, unknown>) => {
+  const mapSkillRow = (r: Record<string, unknown>, pendingReviewCount?: number) => {
     const id = String(r.id);
-    const pend = deps.db.db
-      .prepare("SELECT COUNT(*) AS c FROM skill_reviews WHERE skill_id = ? AND status = 'pending'")
-      .get(id) as { c: number } | undefined;
+    const resolvedPendingCount =
+      pendingReviewCount !== undefined
+        ? pendingReviewCount
+        : Number(
+            (
+              deps.db.db
+                .prepare("SELECT COUNT(*) AS c FROM skill_reviews WHERE skill_id = ? AND status = 'pending'")
+                .get(id) as { c: number } | undefined
+            )?.c ?? 0,
+          );
     return {
       id,
       agentId: r.agent_id ? String(r.agent_id) : null,
@@ -53,7 +61,7 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
       version: Number(r.version ?? 1),
       authorType: String(r.author_type ?? 'user'),
       turnId: r.turn_id ? String(r.turn_id) : null,
-      pendingReviewCount: Number(pend?.c ?? 0),
+      pendingReviewCount: resolvedPendingCount,
       createdAtMs: Number(r.created_at_ms),
       updatedAtMs: Number(r.updated_at_ms),
     };
@@ -75,9 +83,20 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
                  ORDER BY s.updated_at_ms DESC`,
               )
               .all(auth.user.id) as Record<string, unknown>[]);
+      const pendingBySkill = new Map<string, number>();
+      if (rows.length > 0) {
+        const countRows = deps.db.db
+          .prepare(
+            "SELECT skill_id, COUNT(*) AS c FROM skill_reviews WHERE status = 'pending' AND skill_id IS NOT NULL GROUP BY skill_id",
+          )
+          .all() as Array<{ skill_id: string; c: number }>;
+        for (const cr of countRows) {
+          pendingBySkill.set(String(cr.skill_id), Number(cr.c ?? 0));
+        }
+      }
       sendJson(res, 200, {
         ok: true,
-        skills: rows.map(mapSkillRow),
+        skills: rows.map((r) => mapSkillRow(r, pendingBySkill.get(String(r.id)) ?? 0)),
       });
       return true;
     }
@@ -96,16 +115,18 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
     const authorType = typeof body.authorType === 'string' ? body.authorType : 'user';
     const turnId = typeof body.turnId === 'string' ? body.turnId : null;
     const status = body.status === 'draft' ? 'draft' : 'active';
-    deps.db.db
-      .prepare(
-        'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, status, version, author_type, turn_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?)',
-      )
-      .run(id, agentId, name, description, content, auth.user.id, status, authorType, turnId, now, now);
-    deps.db.db
-      .prepare(
-        'INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, 1, ?, ?, ?, 0, ?)',
-      )
-      .run(uuid(), id, content, 'Initial revision', auth.user.id, now);
+    deps.db.db.transaction(() => {
+      deps.db.db
+        .prepare(
+          'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, status, version, author_type, turn_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?)',
+        )
+        .run(id, agentId, name, description, content, auth.user.id, status, authorType, turnId, now, now);
+      deps.db.db
+        .prepare(
+          'INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, 1, ?, ?, ?, 0, ?)',
+        )
+        .run(uuid(), id, content, 'Initial revision', auth.user.id, now);
+    })();
     sendJson(res, 201, {
       ok: true,
       skill: {
@@ -171,13 +192,17 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
           : undefined;
       if (!rev) throw notFound('skill revision not found');
       const now = Date.now();
-      const maxVer = (deps.db.db.prepare('SELECT COALESCE(MAX(version), 0) AS m FROM skill_revisions WHERE skill_id = ?').get(skillId) as { m: number }).m;
       const nextContent = String(rev.content);
-      deps.db.db.prepare('UPDATE skills SET content = ?, updated_at_ms = ? WHERE id = ?').run(nextContent, now, skillId);
-      deps.db.db
-        .prepare('INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(uuid(), skillId, maxVer + 1, nextContent, `Restored from v${rev.version}`, auth.user.id, Number(row.published), now);
-      sendJson(res, 200, { ok: true, id: skillId, version: maxVer + 1, content: nextContent });
+      const nextVer = deps.db.db.transaction(() => {
+        const maxVer = (deps.db.db.prepare('SELECT COALESCE(MAX(version), 0) AS m FROM skill_revisions WHERE skill_id = ?').get(skillId) as { m: number }).m;
+        const ver = maxVer + 1;
+        deps.db.db.prepare('UPDATE skills SET content = ?, version = ?, updated_at_ms = ? WHERE id = ?').run(nextContent, ver, now, skillId);
+        deps.db.db
+          .prepare('INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(uuid(), skillId, ver, nextContent, `Restored from v${rev.version}`, auth.user.id, Number(row.published), now);
+        return ver;
+      })();
+      sendJson(res, 200, { ok: true, id: skillId, version: nextVer, content: nextContent });
       return true;
     }
 
@@ -210,35 +235,40 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
     }
     if (!sub && (method === 'PUT' || method === 'PATCH')) {
       const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
-      const maxVer = (deps.db.db.prepare('SELECT COALESCE(MAX(version), 0) AS m FROM skill_revisions WHERE skill_id = ?').get(skillId) as { m: number }).m;
-      const currentVer = Number(row.version ?? maxVer ?? 1);
-      if (typeof body.expectedVersion === 'number' && body.expectedVersion !== currentVer) {
-        throw conflict(`skill version mismatch: expected ${body.expectedVersion}, actual ${currentVer}`);
-      }
-      const now = Date.now();
-      const nextVer = Math.max(maxVer, currentVer) + 1;
-      const nextName = typeof body.name === 'string' ? body.name : String(row.name);
-      const nextDesc = typeof body.description === 'string' ? body.description : String(row.description);
-      const nextContent = typeof body.content === 'string' ? body.content : String(row.content);
-      const nextAuthorType = typeof body.authorType === 'string' ? body.authorType : String(row.author_type ?? 'user');
-      const nextTurnId = typeof body.turnId === 'string' ? body.turnId : row.turn_id ? String(row.turn_id) : null;
-      deps.db.db
-        .prepare('UPDATE skills SET name = ?, description = ?, content = ?, version = ?, author_type = ?, turn_id = ?, updated_at_ms = ? WHERE id = ?')
-        .run(nextName, nextDesc, nextContent, nextVer, nextAuthorType, nextTurnId, now, skillId);
-      deps.db.db
-        .prepare('INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(uuid(), skillId, nextVer, nextContent, typeof body.summary === 'string' ? body.summary : `Updated v${nextVer}`, auth.user.id, Number(row.published), now);
-      sendJson(res, 200, {
-        ok: true,
-        id: skillId,
-        version: nextVer,
-        name: nextName,
-        description: nextDesc,
-        content: nextContent,
-        authorType: nextAuthorType,
-        turnId: nextTurnId,
-        updatedAtMs: now,
-      });
+      const updatedSkill = deps.db.db.transaction(() => {
+        const latestRow = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown> | undefined;
+        if (!latestRow) throw notFound(`skill not found: ${skillId}`);
+        const maxVer = (deps.db.db.prepare('SELECT COALESCE(MAX(version), 0) AS m FROM skill_revisions WHERE skill_id = ?').get(skillId) as { m: number }).m;
+        const currentVer = Number(latestRow.version ?? maxVer ?? 1);
+        if (typeof body.expectedVersion === 'number' && body.expectedVersion !== currentVer) {
+          throw conflict(`skill version mismatch: expected ${body.expectedVersion}, actual ${currentVer}`);
+        }
+        const now = Date.now();
+        const nextVer = Math.max(maxVer, currentVer) + 1;
+        const nextName = typeof body.name === 'string' ? body.name : String(latestRow.name);
+        const nextDesc = typeof body.description === 'string' ? body.description : String(latestRow.description);
+        const nextContent = typeof body.content === 'string' ? body.content : String(latestRow.content);
+        const nextAuthorType = typeof body.authorType === 'string' ? body.authorType : String(latestRow.author_type ?? 'user');
+        const nextTurnId = typeof body.turnId === 'string' ? body.turnId : latestRow.turn_id ? String(latestRow.turn_id) : null;
+        deps.db.db
+          .prepare('UPDATE skills SET name = ?, description = ?, content = ?, version = ?, author_type = ?, turn_id = ?, updated_at_ms = ? WHERE id = ?')
+          .run(nextName, nextDesc, nextContent, nextVer, nextAuthorType, nextTurnId, now, skillId);
+        deps.db.db
+          .prepare('INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(uuid(), skillId, nextVer, nextContent, typeof body.summary === 'string' ? body.summary : `Updated v${nextVer}`, auth.user.id, Number(latestRow.published), now);
+        return {
+          ok: true,
+          id: skillId,
+          version: nextVer,
+          name: nextName,
+          description: nextDesc,
+          content: nextContent,
+          authorType: nextAuthorType,
+          turnId: nextTurnId,
+          updatedAtMs: now,
+        };
+      })();
+      sendJson(res, 200, updatedSkill);
       return true;
     }
     if (!sub && method === 'DELETE') {
@@ -446,10 +476,9 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
     if (rpcMethod === 'SetRokBotMcpToolPermissions') {
       const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : 'main';
       deps.auth.assertAgentAccess(auth, agentId);
-      const permissions = deps.connectors.setBotToolPermissions(
-        agentId,
-        body as Parameters<ConnectorsManager['setBotToolPermissions']>[1],
-      );
+      const patch = body as Parameters<ConnectorsManager['setBotToolPermissions']>[1];
+      assertCallerCanSetBotToolPermissions(deps.db, auth.user.role, patch);
+      const permissions = deps.connectors.setBotToolPermissions(agentId, patch);
       sendJson(res, 200, { ok: true, permissions });
       return true;
     }

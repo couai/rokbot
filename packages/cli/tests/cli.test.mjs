@@ -10,7 +10,7 @@ import { main, cliVersion, INIT_HELP } from '../src/main.mjs';
 import { renderDockerCompose } from '../src/lib/state.mjs';
 import { renderTerminalQr, encodeQrMatrix } from '../src/lib/qr.mjs';
 import { displayWidth, truncateWidth } from '../src/tui/engine.mjs';
-import { createTuiState, renderFrame, TUI_PANELS } from '../src/tui/app.mjs';
+import { createTuiKeyHandler, createTuiState, getPanelActions, renderFrame, TUI_PANELS } from '../src/tui/app.mjs';
 import {
   downloadTailcatBinary,
   getExternalTailcatStatus,
@@ -203,13 +203,76 @@ rl.once('line', (line) => {
   }
 });
 
-test('renderDockerCompose defaults to public GHCR images, real LLM mode, and healthy box dependency', () => {
+test('renderDockerCompose defaults to public GHCR images, real LLM mode, and healthy box dependency without exposing host-data to box', () => {
   const compose = renderDockerCompose({ port: 18990 });
   assert.match(compose, /image:\s*ghcr\.io\/hongfaqiu\/rokbot-box:latest/);
   assert.match(compose, /image:\s*ghcr\.io\/hongfaqiu\/rokbot-host:latest/);
   assert.match(compose, /ROKBOT_BOX_UPSTREAM_IMAGE:\s*ghcr\.io\/hongfaqiu\/rokbot-box:latest/);
   assert.match(compose, /ROKBOT_DEMO_LLM:\s*"0"/);
+  assert.match(compose, /ROKBOT_HOST_MEMORY_MOUNTS:\s*"0"/);
+  assert.match(compose, /BOXD_FS_ROOTS:\s*\/home\/box:\/workspace:\/tmp\s*\n/);
   assert.match(compose, /condition:\s*service_healthy/);
+  assert.doesNotMatch(compose, /host-data:\/data:ro/);
+  const boxSection = compose.slice(compose.indexOf('  box:'), compose.indexOf('  host:'));
+  assert.doesNotMatch(boxSection, /host-data/);
+  const hostSection = compose.slice(compose.indexOf('  host:'), compose.indexOf('\nvolumes:'));
+  assert.match(hostSection, /- host-data:\/data/);
+});
+
+test('TUI key handler ignores concurrent actions while busy and has no stubbed dead menu actions', () => {
+  const state = createTuiState({ home: '/tmp/rokbot-test', origin: 'http://127.0.0.1:18990', mode: 'native' });
+  state.focusPane = 'content';
+  let refreshCount = 0;
+  let actionCalls = [];
+  let cleanedUp = false;
+  const onData = createTuiKeyHandler({
+    state,
+    repaint: () => {},
+    cleanup: () => { cleanedUp = true; },
+    refreshAll: () => { refreshCount += 1; },
+    runAction: (id) => { actionCalls.push(id); },
+  });
+
+  // Busy blocks refresh, panel switches, navigation, and duplicate Enter actions.
+  state.busy = '执行操作…';
+  onData(Buffer.from('r'));
+  onData(Buffer.from('\r'));
+  onData(Buffer.from('3'));
+  onData(Buffer.from('\x1b[B'));
+  assert.equal(refreshCount, 0);
+  assert.deepEqual(actionCalls, []);
+  assert.equal(state.activePanel, 0);
+
+  // Modal input still works even if state.busy is set.
+  let resolvedValue = null;
+  state.modal = { kind: 'input', value: 'ab', resolve: (v) => { resolvedValue = v; } };
+  onData(Buffer.from('c'));
+  onData(Buffer.from('\r'));
+  assert.equal(resolvedValue, 'abc');
+  assert.equal(state.modal, null);
+
+  // Idle resumes normal action dispatch; q quits even when busy.
+  state.busy = '';
+  onData(Buffer.from('\r'));
+  assert.deepEqual(actionCalls, ['refresh']);
+  state.busy = '执行操作…';
+  onData(Buffer.from('q'));
+  assert.equal(cleanedUp, true);
+
+  // Ensure every panel action ID is explicitly wired in app.mjs (no dead stub fallback).
+  const appSrc = fs.readFileSync(new URL('../src/tui/app.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(appSrc, /已打开对应配置项/);
+  for (let i = 0; i < TUI_PANELS.length; i++) {
+    state.activePanel = i;
+    const actions = getPanelActions(state);
+    assert.ok(actions.length > 0);
+    for (const act of actions) {
+      assert.ok(
+        appSrc.includes(`'${act.id}'`),
+        `Action ${act.id} in panel ${TUI_PANELS[i].id} must be wired in tui/app.mjs`,
+      );
+    }
+  }
 });
 
 function buildSingleFileTarGz(fileName, contentBuf, mode = 0o755) {

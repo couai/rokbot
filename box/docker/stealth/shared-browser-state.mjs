@@ -254,6 +254,392 @@ async function ensureCdpBrowser(port) {
   return null;
 }
 
+export function collectFrameOrigins(frameTree, allowedHosts, { allowPrivate = false } = {}) {
+  const origins = [];
+  const seen = new Set();
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return;
+    const frame = node.frame && typeof node.frame === "object" ? node.frame : node;
+    for (const candidate of [frame.securityOrigin, frame.url]) {
+      const raw = String(candidate || "").trim();
+      if (!raw || raw === "null") continue;
+      let parsed;
+      try {
+        parsed = new URL(raw);
+      } catch (_) {
+        continue;
+      }
+      if (!ALLOWED_URL_SCHEMES.has(parsed.protocol)) continue;
+      if (!hostMatchesAllowed(parsed.hostname, allowedHosts, { allowPrivate })) continue;
+      if (!seen.has(parsed.origin)) {
+        seen.add(parsed.origin);
+        origins.push(parsed.origin);
+      }
+    }
+    if (Array.isArray(node.childFrames)) {
+      for (const child of node.childFrames) visit(child);
+    }
+  };
+  visit(frameTree);
+  return origins;
+}
+
+export async function readPageLocalStorage(pageClient, allowedHosts, opts = {}) {
+  const allowPrivate = Boolean(opts.allowPrivate);
+  const seenOrigins = opts.seenOrigins || new Set();
+  const budget = opts.budget || { entries: 0, totalBytes: 0 };
+
+  await pageClient.call("Page.enable", {}, 3000).catch(() => {});
+  const tree = await pageClient.call("Page.getResourceTree", {}, 4000).catch(() => null);
+  const origins = tree && tree.frameTree
+    ? collectFrameOrigins(tree.frameTree, allowedHosts, { allowPrivate })
+    : [];
+
+  if (origins.length === 0 && opts.targetUrl) {
+    try {
+      const parsed = new URL(String(opts.targetUrl));
+      if (
+        ALLOWED_URL_SCHEMES.has(parsed.protocol) &&
+        hostMatchesAllowed(parsed.hostname, allowedHosts, { allowPrivate })
+      ) {
+        origins.push(parsed.origin);
+      }
+    } catch (_) {}
+  }
+
+  const candidateOrigins = origins.filter((o) => !seenOrigins.has(o));
+  if (candidateOrigins.length === 0) return [];
+
+  await pageClient.call("DOMStorage.enable", {}, 3000).catch(() => {});
+  const out = [];
+  for (const origin of candidateOrigins) {
+    let res;
+    try {
+      res = await pageClient.call(
+        "DOMStorage.getDOMStorageItems",
+        { storageId: { securityOrigin: origin, isLocalStorage: true } },
+        4000,
+      );
+    } catch (_) {
+      continue;
+    }
+    const rawEntries = Array.isArray(res?.entries) ? res.entries : [];
+    const safeLocal = {};
+    for (const pair of rawEntries) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const key = String(pair[0] ?? "");
+      const val = String(pair[1] ?? "");
+      const kBytes = Buffer.byteLength(key, "utf8");
+      const vBytes = Buffer.byteLength(val, "utf8");
+      if (kBytes === 0 || kBytes > PAYLOAD_BOUNDS.maxStorageKeyBytes) continue;
+      if (vBytes > PAYLOAD_BOUNDS.maxStorageValueBytes) continue;
+      if (budget.entries + 1 > PAYLOAD_BOUNDS.maxStorageEntries) break;
+      if (budget.totalBytes + kBytes + vBytes > PAYLOAD_BOUNDS.maxStorageTotalBytes) break;
+      budget.entries += 1;
+      budget.totalBytes += kBytes + vBytes;
+      safeLocal[key] = val;
+    }
+    seenOrigins.add(origin);
+    if (Object.keys(safeLocal).length > 0) {
+      out.push({ origin, localStorage: safeLocal });
+    }
+  }
+  return out;
+}
+
+async function waitForPageOrigin(pageClient, origin, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const tree = await pageClient.call("Page.getResourceTree", {}, 1500).catch(() => null);
+    const frameUrl = tree?.frameTree?.frame?.url || "";
+    const secOrigin = tree?.frameTree?.frame?.securityOrigin || "";
+    if (secOrigin === origin) return true;
+    try {
+      if (frameUrl && new URL(frameUrl).origin === origin) return true;
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return false;
+}
+
+export async function writeOriginLocalStorage(pageClient, origin, localStorage, opts = {}) {
+  const entries = localStorage && typeof localStorage === "object" ? Object.entries(localStorage) : [];
+  if (entries.length === 0) {
+    return { origin, written: 0, rollback: async () => {} };
+  }
+
+  await pageClient.call("Page.enable", {}, 3000).catch(() => {});
+  if (opts.navigateIfMissing) {
+    await pageClient.call("Page.navigate", { url: origin }, 8000);
+    await waitForPageOrigin(pageClient, origin, opts.waitTimeoutMs ?? 4000);
+  }
+  await pageClient.call("DOMStorage.enable", {}, 3000).catch(() => {});
+
+  const storageId = { securityOrigin: origin, isLocalStorage: true };
+  const prevRes = await pageClient.call("DOMStorage.getDOMStorageItems", { storageId }, 4000).catch(() => ({ entries: [] }));
+  const prevMap = new Map();
+  for (const pair of Array.isArray(prevRes?.entries) ? prevRes.entries : []) {
+    if (Array.isArray(pair) && pair.length >= 2) {
+      prevMap.set(String(pair[0] ?? ""), String(pair[1] ?? ""));
+    }
+  }
+
+  const appliedKeys = [];
+  const rollback = async () => {
+    for (const k of appliedKeys) {
+      if (prevMap.has(k)) {
+        await pageClient.call("DOMStorage.setDOMStorageItem", { storageId, key: k, value: prevMap.get(k) }, 3000).catch(() => {});
+      } else {
+        await pageClient.call("DOMStorage.removeDOMStorageItem", { storageId, key: k }, 3000).catch(() => {});
+      }
+    }
+  };
+
+  try {
+    for (const [k, v] of entries) {
+      await pageClient.call(
+        "DOMStorage.setDOMStorageItem",
+        { storageId, key: String(k), value: String(v) },
+        4000,
+      );
+      appliedKeys.push(String(k));
+    }
+  } catch (err) {
+    await rollback();
+    throw err;
+  }
+
+  return { origin, written: appliedKeys.length, rollback };
+}
+
+function pageWsUrlForTargetId(browserWs, targetId) {
+  const parsed = new URL(browserWs);
+  return `${parsed.protocol}//${parsed.host}/devtools/page/${encodeURIComponent(targetId)}`;
+}
+
+async function listPageTargets({ port, browserWs, browserClient, httpJson = cdpHttpJson }) {
+  if (port) {
+    try {
+      const list = await httpJson(port, "/json/list", 2500);
+      if (Array.isArray(list)) {
+        return list
+          .filter((t) => t && t.type === "page" && (t.webSocketDebuggerUrl || t.id))
+          .map((t) => ({
+            id: t.id,
+            url: t.url || "",
+            webSocketDebuggerUrl: t.webSocketDebuggerUrl || pageWsUrlForTargetId(browserWs, t.id),
+          }));
+      }
+    } catch (_) {}
+  }
+  if (browserClient) {
+    const res = await browserClient.call("Target.getTargets", {}, 4000).catch(() => null);
+    const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
+    return infos
+      .filter((t) => t && t.type === "page" && t.targetId)
+      .map((t) => ({
+        id: t.targetId,
+        url: t.url || "",
+        webSocketDebuggerUrl: pageWsUrlForTargetId(browserWs, t.targetId),
+      }));
+  }
+  return [];
+}
+
+export async function exportSharedBrowserState({
+  port = 9222,
+  allowedHosts,
+  allowPrivate = false,
+  browserWs: browserWsOverride,
+  httpJson = cdpHttpJson,
+  connectWs = CdpClient.connect,
+} = {}) {
+  const normalizedHosts = normalizeAllowedHosts(allowedHosts);
+  if (normalizedHosts.length === 0) throw new Error("--hosts is required");
+
+  let browserWs = browserWsOverride;
+  if (!browserWs) {
+    const versionInfo = await ensureCdpBrowser(port);
+    browserWs = versionInfo && versionInfo.webSocketDebuggerUrl;
+  }
+  if (!browserWs) throw new Error(`Chromium CDP unavailable on port ${port}`);
+
+  const ws = await connectWs(browserWs, 5000);
+  try {
+    const res = await ws.call("Storage.getCookies", {}, 5000);
+    const all = Array.isArray(res?.cookies) ? res.cookies : [];
+    const cookies = all.filter((c) => hostMatchesAllowed(c.domain, normalizedHosts, { allowPrivate }));
+
+    const storage = [];
+    const seenOrigins = new Set();
+    const budget = { entries: 0, totalBytes: 0 };
+    const targets = await listPageTargets({ port, browserWs, browserClient: ws, httpJson });
+    for (const target of targets) {
+      let pageWs;
+      try {
+        pageWs = await connectWs(target.webSocketDebuggerUrl, 4000);
+        const pageStorage = await readPageLocalStorage(pageWs, normalizedHosts, {
+          allowPrivate,
+          seenOrigins,
+          budget,
+          targetUrl: target.url,
+        });
+        storage.push(...pageStorage);
+      } catch (_) {
+        // Ignore transient/closed page target during export.
+      } finally {
+        if (pageWs) pageWs.close();
+      }
+    }
+
+    return { ok: true, allowedHosts: normalizedHosts, cookies, storage };
+  } finally {
+    ws.close();
+  }
+}
+
+export async function importSharedBrowserState({
+  port = 9222,
+  payload,
+  allowPrivate = false,
+  pauseDir = SESSION_SYNC_PAUSE_DIR,
+  browserWs: browserWsOverride,
+  httpJson = cdpHttpJson,
+  connectWs = CdpClient.connect,
+} = {}) {
+  const check = validateSharedBrowserPayload(payload, { allowPrivate });
+  if (!check.ok) throw new Error(check.error);
+
+  let browserWs = browserWsOverride;
+  if (!browserWs) {
+    const versionInfo = await ensureCdpBrowser(port);
+    browserWs = versionInfo && versionInfo.webSocketDebuggerUrl;
+  }
+  if (!browserWs) throw new Error(`Chromium CDP unavailable on port ${port}`);
+
+  const hold = acquireSessionSyncPause(pauseDir);
+  const ws = await connectWs(browserWs, 5000);
+  const storageRollbacks = [];
+  let cookiePlan = { restore: [], remove: [] };
+  let cookiesApplied = false;
+
+  try {
+    const cur = await ws.call("Storage.getCookies", {}, 5000);
+    const existingCookies = Array.isArray(cur?.cookies) ? cur.cookies : [];
+    cookiePlan = buildRollbackPlan(existingCookies, check.cookies);
+
+    if (check.cookies.length > 0) {
+      await ws.call("Storage.setCookies", { cookies: check.cookies }, 8000);
+      cookiesApplied = true;
+    }
+
+    let importedOrigins = 0;
+    const storageEntries = check.storage.filter(
+      (s) => s.localStorage && Object.keys(s.localStorage).length > 0,
+    );
+
+    if (storageEntries.length > 0) {
+      const targets = await listPageTargets({ port, browserWs, browserClient: ws, httpJson });
+      const originToTarget = new Map();
+      for (const target of targets) {
+        let pageWs;
+        try {
+          pageWs = await connectWs(target.webSocketDebuggerUrl, 4000);
+          await pageWs.call("Page.enable", {}, 3000).catch(() => {});
+          const tree = await pageWs.call("Page.getResourceTree", {}, 4000).catch(() => null);
+          const origins = tree && tree.frameTree
+            ? collectFrameOrigins(tree.frameTree, check.allowedHosts, { allowPrivate })
+            : [];
+          if (origins.length === 0 && target.url) {
+            try {
+              const u = new URL(target.url);
+              if (ALLOWED_URL_SCHEMES.has(u.protocol) && hostMatchesAllowed(u.hostname, check.allowedHosts, { allowPrivate })) {
+                origins.push(u.origin);
+              }
+            } catch (_) {}
+          }
+          for (const o of origins) {
+            if (!originToTarget.has(o)) originToTarget.set(o, target);
+          }
+        } catch (_) {
+        } finally {
+          if (pageWs) pageWs.close();
+        }
+      }
+
+      const pending = [];
+      for (const entry of storageEntries) {
+        const existingTarget = originToTarget.get(entry.origin);
+        if (!existingTarget) {
+          pending.push(entry);
+          continue;
+        }
+        const pageWs = await connectWs(existingTarget.webSocketDebuggerUrl, 4000);
+        try {
+          const res = await writeOriginLocalStorage(pageWs, entry.origin, entry.localStorage, {
+            navigateIfMissing: false,
+          });
+          storageRollbacks.push(res.rollback);
+          importedOrigins += 1;
+        } finally {
+          pageWs.close();
+        }
+      }
+
+      if (pending.length > 0) {
+        const created = await ws.call("Target.createTarget", { url: "about:blank" }, 5000);
+        const targetId = created?.targetId;
+        if (!targetId) {
+          throw new Error("Failed to create temporary page target for localStorage import");
+        }
+        let tempWsUrl = pageWsUrlForTargetId(browserWs, targetId);
+        const refreshed = await listPageTargets({ port, browserWs, browserClient: ws, httpJson });
+        const matched = refreshed.find((t) => t.id === targetId);
+        if (matched?.webSocketDebuggerUrl) {
+          tempWsUrl = matched.webSocketDebuggerUrl;
+        }
+
+        const tempPageWs = await connectWs(tempWsUrl, 5000);
+        try {
+          for (const entry of pending) {
+            const res = await writeOriginLocalStorage(tempPageWs, entry.origin, entry.localStorage, {
+              navigateIfMissing: true,
+            });
+            storageRollbacks.push(res.rollback);
+            importedOrigins += 1;
+          }
+        } finally {
+          tempPageWs.close();
+          await ws.call("Target.closeTarget", { targetId }, 3000).catch(() => {});
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      importedCookies: check.cookies.length,
+      importedOrigins,
+      allowedHosts: check.allowedHosts,
+    };
+  } catch (writeErr) {
+    for (let i = storageRollbacks.length - 1; i >= 0; i -= 1) {
+      await storageRollbacks[i]().catch(() => {});
+    }
+    if (cookiesApplied || cookiePlan.restore.length > 0) {
+      if (cookiePlan.restore.length > 0) {
+        await ws.call("Storage.setCookies", { cookies: cookiePlan.restore }, 5000).catch(() => {});
+      }
+      if (cookiePlan.remove.length > 0) {
+        await ws.call("Network.deleteCookies", { cookies: cookiePlan.remove }, 5000).catch(() => {});
+      }
+    }
+    throw writeErr;
+  } finally {
+    ws.close();
+    releaseSessionSyncPause(pauseDir, hold.holderId);
+  }
+}
+
 async function runCli() {
   const args = process.argv.slice(2);
   const mode = args[0];
@@ -261,60 +647,18 @@ async function runCli() {
   const port = portIdx >= 0 ? Number(args[portIdx + 1] || 9222) : 9222;
   const hostsIdx = args.indexOf("--hosts");
 
-  const versionInfo = await ensureCdpBrowser(port);
-  const browserWs = versionInfo && versionInfo.webSocketDebuggerUrl;
-  if (!browserWs) throw new Error(`Chromium CDP unavailable on port ${port}`);
-
   if (mode === "export") {
-    const allowedHosts = normalizeAllowedHosts(hostsIdx >= 0 ? args[hostsIdx + 1] : "");
-    if (allowedHosts.length === 0) throw new Error("--hosts is required");
-    const ws = await CdpClient.connect(browserWs, 5000);
-    try {
-      const res = await ws.call("Storage.getCookies", {}, 5000);
-      const all = Array.isArray(res?.cookies) ? res.cookies : [];
-      const cookies = all.filter((c) => hostMatchesAllowed(c.domain, allowedHosts));
-      console.log(JSON.stringify({ ok: true, allowedHosts, cookies, storage: [] }));
-    } finally {
-      ws.close();
-    }
+    const rawHosts = hostsIdx >= 0 ? args[hostsIdx + 1] : "";
+    const out = await exportSharedBrowserState({ port, allowedHosts: rawHosts });
+    console.log(JSON.stringify(out));
     return;
   }
 
   if (mode === "import") {
     const raw = await readStdin();
     const parsed = JSON.parse(raw || "{}");
-    const check = validateSharedBrowserPayload(parsed);
-    if (!check.ok) throw new Error(check.error);
-
-    const hold = acquireSessionSyncPause();
-    const ws = await CdpClient.connect(browserWs, 5000);
-    let existingCookies = [];
-    try {
-      const cur = await ws.call("Storage.getCookies", {}, 5000);
-      existingCookies = Array.isArray(cur?.cookies) ? cur.cookies : [];
-      const plan = buildRollbackPlan(existingCookies, check.cookies);
-      try {
-        if (check.cookies.length > 0) {
-          await ws.call("Storage.setCookies", { cookies: check.cookies }, 8000);
-        }
-      } catch (writeErr) {
-        if (plan.restore.length > 0) {
-          await ws.call("Storage.setCookies", { cookies: plan.restore }, 5000).catch(() => {});
-        }
-        throw writeErr;
-      }
-      console.log(
-        JSON.stringify({
-          ok: true,
-          importedCookies: check.cookies.length,
-          importedOrigins: check.storage.length,
-          allowedHosts: check.allowedHosts,
-        }),
-      );
-    } finally {
-      ws.close();
-      releaseSessionSyncPause(SESSION_SYNC_PAUSE_DIR, hold.holderId);
-    }
+    const out = await importSharedBrowserState({ port, payload: parsed });
+    console.log(JSON.stringify(out));
     return;
   }
 

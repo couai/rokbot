@@ -213,4 +213,72 @@ describe('BotActivityRow transparent progress detail', () => {
     );
     expect(screen.getByTestId('chat-progress-indicator')).toBeInTheDocument();
   });
+
+  it('filters out done/failed subagents, terminal plans, and stale verifications while preserving ACP workers', async () => {
+    const now = Date.now();
+    vi.spyOn(api, 'getSessionProjection').mockResolvedValue({
+      ok: true,
+      projection: {
+        version: 1,
+        agentId: 'b-stale',
+        generatedAtMs: now,
+        status: { isRunning: false, awaitingUserResponse: null },
+        plan: { status: 'approved', title: '已经结束的历史计划' },
+        goal: null,
+        workingState: {
+          touchedFiles: ['src/a.ts'],
+          verifications: [{ command: 'pnpm test', passed: true, atMs: now - 45 * 60_000 }],
+        },
+        activeSubagents: [
+          { id: 'old-done', prompt: '开线程修吧，先按你说的改', status: 'done', model: 'deepseek-v4', startedAtMs: now - 600_000 },
+          { id: 'old-failed', prompt: '旧的失败任务', status: 'failed', model: 'deepseek-v4', startedAtMs: now - 300_000 },
+          { id: 'live-sub', prompt: '正在检查新 PR', status: 'running', model: 'gemini-2.5-pro', startedAtMs: now - 10_000 },
+        ],
+        backgroundJobs: [
+          { jobId: 'j-done', command: 'echo old', status: 'completed' },
+          { jobId: 'j-live', command: 'pnpm build', status: 'running', startedAtMs: now - 8_000 },
+        ],
+        pendingApprovalsCount: 0,
+        fileSnapshotsCount: 0,
+      },
+    });
+
+    render(
+      <BotActivityRow
+        agentId="b-stale"
+        agentName="通用 bot"
+        entries={[]}
+        isRunning={false}
+        activeProgress={{
+          runningWorkers: 2,
+          workersPreview: [
+            {
+              id: 'acp-7',
+              title: 'Codex 修复样式',
+              activity: '正在修改组件',
+              model: 'codex-mini',
+              steps: 4,
+              startedAtMs: now - 12_000,
+              kind: 'acp',
+            },
+          ],
+        }}
+        lang="zh"
+        immediate
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('chat-activity-expand-toggle'));
+    const panel = await waitFor(() => screen.getByTestId('chat-activity-detail-panel'));
+    await waitFor(() => expect(panel.textContent).toContain('正在检查新 PR'));
+    expect(panel.textContent).not.toContain('开线程修吧，先按你说的改');
+    expect(panel.textContent).not.toContain('旧的失败任务');
+    expect(panel.textContent).not.toContain('echo old');
+    expect(panel.textContent).not.toContain('已经结束的历史计划');
+    expect(panel.textContent).not.toContain('验证通过');
+    expect(panel.textContent).toContain('Codex 修复样式');
+    expect(panel.textContent).toContain('ACP');
+    expect(panel.textContent).toContain('pnpm build');
+    expect(panel.textContent).toContain('1 个改动文件');
+  });
 });

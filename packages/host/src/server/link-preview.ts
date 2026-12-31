@@ -329,6 +329,8 @@ export class LinkPreviewService {
   private readonly inflight = new Map<string, Promise<LinkPreview | null>>();
   private readonly userConcurrency = new Map<string, number>();
   private readonly lookupFn: DnsLookupFn;
+  private evictPromise: Promise<void> | null = null;
+  private evictPending = false;
 
   constructor(
     private readonly cacheDir: string,
@@ -357,44 +359,73 @@ export class LinkPreviewService {
         return null;
       }
       // Touch mtime for LRU
-      const nowSec = Date.now() / 1000;
-      fs.utimesSync(fp, nowSec, nowSec);
+      try {
+        const nowSec = Date.now() / 1000;
+        fs.utimesSync(fp, nowSec, nowSec);
+      } catch {
+        // ignore mtime touch failures
+      }
       return parsed.preview;
     } catch {
       return null;
     }
   }
 
-  private writeCache(normalizedUrl: string, preview: LinkPreview): void {
-    fs.mkdirSync(this.cacheDir, { recursive: true });
+  private async writeCache(normalizedUrl: string, preview: LinkPreview): Promise<void> {
+    await fs.promises.mkdir(this.cacheDir, { recursive: true });
     const fp = this.cachePathFor(normalizedUrl);
-    fs.writeFileSync(fp, JSON.stringify({ expiresAt: Date.now() + CACHE_TTL_MS, preview }), 'utf8');
-    this.evictCacheIfNeeded();
+    await fs.promises.writeFile(fp, JSON.stringify({ expiresAt: Date.now() + CACHE_TTL_MS, preview }), 'utf8');
+    await this.evictCacheIfNeeded();
   }
 
-  private evictCacheIfNeeded(): void {
-    try {
-      const entries = fs
-        .readdirSync(this.cacheDir)
-        .filter((f) => f.endsWith('.json'))
-        .map((f) => {
-          const full = path.join(this.cacheDir, f);
-          const st = fs.statSync(full);
-          return { path: full, size: st.size, mtimeMs: st.mtimeMs };
-        });
-      let totalBytes = entries.reduce((s, e) => s + e.size, 0);
-      if (entries.length <= CACHE_MAX_ENTRIES && totalBytes <= CACHE_MAX_BYTES) return;
-      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      let remaining = entries.length;
-      for (const e of entries) {
-        if (remaining <= CACHE_MAX_ENTRIES && totalBytes <= CACHE_MAX_BYTES) break;
-        fs.unlinkSync(e.path);
-        totalBytes -= e.size;
-        remaining -= 1;
-      }
-    } catch {
-      // ignore
+  private async evictCacheIfNeeded(): Promise<void> {
+    if (this.evictPromise) {
+      this.evictPending = true;
+      await this.evictPromise;
+      return;
     }
+    this.evictPromise = (async () => {
+      try {
+        do {
+          this.evictPending = false;
+          let names: string[];
+          try {
+            names = (await fs.promises.readdir(this.cacheDir)).filter((f) => f.endsWith('.json'));
+          } catch {
+            return;
+          }
+          const stats = await Promise.all(
+            names.map(async (f) => {
+              const full = path.join(this.cacheDir, f);
+              try {
+                const st = await fs.promises.stat(full);
+                return { path: full, size: st.size, mtimeMs: st.mtimeMs };
+              } catch {
+                return null;
+              }
+            }),
+          );
+          const entries = stats.filter((e): e is { path: string; size: number; mtimeMs: number } => e !== null);
+          let totalBytes = entries.reduce((s, e) => s + e.size, 0);
+          if (entries.length <= CACHE_MAX_ENTRIES && totalBytes <= CACHE_MAX_BYTES) continue;
+          entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+          let remaining = entries.length;
+          for (const e of entries) {
+            if (remaining <= CACHE_MAX_ENTRIES && totalBytes <= CACHE_MAX_BYTES) break;
+            try {
+              await fs.promises.unlink(e.path);
+              totalBytes -= e.size;
+              remaining -= 1;
+            } catch {
+              // ignore ENOENT / concurrent deletion
+            }
+          }
+        } while (this.evictPending);
+      } finally {
+        this.evictPromise = null;
+      }
+    })();
+    await this.evictPromise;
   }
 
   private async resolveSafeAddress(urlObj: URL): Promise<LookupAddress | null> {
@@ -598,7 +629,7 @@ export class LinkPreviewService {
       }
       return out.length > maxBytes * 2 ? null : out;
     } catch {
-      return raw;
+      return null;
     }
   }
 
@@ -692,7 +723,7 @@ export class LinkPreviewService {
           faviconDataUrl,
           fetchedAt: Date.now(),
         };
-        this.writeCache(normalizedUrl, preview);
+        await this.writeCache(normalizedUrl, preview);
         return preview;
       } catch {
         return null;

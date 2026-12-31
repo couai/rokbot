@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { Code2, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { bi } from '@/lib/i18n';
@@ -148,10 +148,13 @@ const DECLARATIVE_OPS = [
   'state.remove_item',
   'schedule.create',
   'schedule.list',
+  'schedule.update',
   'schedule.cancel',
+  'http.request',
 ] as const;
 
 type DeclarativeOp = (typeof DECLARATIVE_OPS)[number];
+type HttpMethodOption = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 const READ_OPS = new Set<string>(['state.get', 'state.list', 'schedule.list']);
 
 interface StudioToolDraft {
@@ -165,6 +168,16 @@ interface StudioToolDraft {
   maxItems: string;
   autoRegisterTrigger: boolean;
   parametersJson: string;
+  connector: string;
+  useCustomConnector: boolean;
+  httpMethod: HttpMethodOption;
+  urlTemplate: string;
+  bodyTemplateJson: string;
+}
+
+interface StudioConnectorOption {
+  id: string;
+  name: string;
 }
 
 interface StudioActionDraft {
@@ -222,9 +235,33 @@ export const PluginStudioModal: React.FC = () => {
   const [defaultCron, setDefaultCron] = useState('0 9 * * *');
   const [emitScheduleEvent, setEmitScheduleEvent] = useState(false);
   const [manualPerms, setManualPerms] = useState<Record<string, boolean>>({});
+  const [connectorOptions, setConnectorOptions] = useState<StudioConnectorOption[]>([]);
   const [jsonText, setJsonText] = useState(AGENT_NOTES_TEMPLATE_JSON);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void Promise.allSettled([api.listConnectors(), api.getConnectorsCatalog()]).then(([instRes, catRes]) => {
+      if (cancelled) return;
+      const merged = new Map<string, StudioConnectorOption>();
+      if (instRes.status === 'fulfilled' && Array.isArray(instRes.value)) {
+        for (const c of instRes.value) {
+          if (c?.id) merged.set(c.id, { id: c.id, name: c.name || c.id });
+        }
+      }
+      if (catRes.status === 'fulfilled' && Array.isArray(catRes.value)) {
+        for (const c of catRes.value) {
+          if (c?.id && !merged.has(c.id)) merged.set(c.id, { id: c.id, name: c.name || c.id });
+        }
+      }
+      setConnectorOptions(Array.from(merged.values()));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   const effectivePermissions = useMemo(() => {
     const perms = new Set<string>();
@@ -232,6 +269,9 @@ export const PluginStudioModal: React.FC = () => {
     if (accentHex.trim()) perms.add('ui:theme');
     if (slashCmd.trim()) perms.add('commands:slash');
     if (tools.length > 0) perms.add('tools:register');
+    if (tools.some((tl) => tl.op === 'http.request')) {
+      perms.add('network:outbound');
+    }
     if (enableStateRead || enableStateWrite || tools.some((tl) => tl.op.startsWith('state.'))) {
       perms.add('state:read');
     }
@@ -247,7 +287,7 @@ export const PluginStudioModal: React.FC = () => {
     }
     if (
       enableSchedulesWrite ||
-      tools.some((tl) => tl.op === 'schedule.create' || tl.op === 'schedule.cancel')
+      tools.some((tl) => tl.op === 'schedule.create' || tl.op === 'schedule.update' || tl.op === 'schedule.cancel')
     ) {
       perms.add('schedules:read');
       perms.add('schedules:write');
@@ -258,6 +298,7 @@ export const PluginStudioModal: React.FC = () => {
         // Keep required implied scopes if feature toggles are on
         const implied =
           (perm === 'tools:register' && tools.length > 0) ||
+          (perm === 'network:outbound' && tools.some((tl) => tl.op === 'http.request')) ||
           (perm === 'state:write' && enableStateWrite) ||
           (perm === 'schedules:write' && enableSchedulesWrite);
         if (!implied) perms.delete(perm);
@@ -282,7 +323,20 @@ export const PluginStudioModal: React.FC = () => {
           parameters = JSON.parse(tl.parametersJson) as Record<string, unknown>;
         }
         const handler: Record<string, unknown> = { op: tl.op };
-        if (tl.op.startsWith('state.')) {
+        if (tl.op === 'http.request') {
+          if (tl.connector.trim()) {
+            handler.connector = tl.connector.trim();
+          }
+          handler.method = tl.httpMethod;
+          handler.urlTemplate = tl.urlTemplate.trim();
+          if (tl.bodyTemplateJson.trim()) {
+            try {
+              handler.bodyTemplate = JSON.parse(tl.bodyTemplateJson);
+            } catch {
+              throw new Error(bi('Body Template 必须是合法 JSON', 'Body Template must be valid JSON', lang));
+            }
+          }
+        } else if (tl.op.startsWith('state.')) {
           if (tl.key.trim()) handler.key = tl.key.trim();
           handler.scope = tl.scope;
           if (tl.op === 'state.append' && tl.maxItems.trim()) {
@@ -293,13 +347,15 @@ export const PluginStudioModal: React.FC = () => {
           handler.cronField = 'cron';
           handler.dueAtField = 'dueAt';
           handler.autoRegisterTrigger = tl.autoRegisterTrigger;
-        } else if (tl.op === 'schedule.cancel') {
+        } else if (tl.op === 'schedule.update' || tl.op === 'schedule.cancel') {
           handler.idField = 'id';
         }
+        const resolvedReadOnly =
+          tl.op === 'http.request' ? tl.readOnlyHint : READ_OPS.has(tl.op) ? tl.readOnlyHint : false;
         return {
           name: tl.name.trim(),
           description: tl.description.trim() || tl.name.trim(),
-          readOnlyHint: READ_OPS.has(tl.op) ? tl.readOnlyHint : false,
+          readOnlyHint: resolvedReadOnly,
           parameters,
           handler,
         };
@@ -394,6 +450,11 @@ export const PluginStudioModal: React.FC = () => {
         maxItems: '200',
         autoRegisterTrigger: true,
         parametersJson: '{"type":"object","properties":{}}',
+        connector: '',
+        useCustomConnector: false,
+        httpMethod: 'GET',
+        urlTemplate: '',
+        bodyTemplateJson: '',
       },
     ]);
   };
@@ -417,6 +478,11 @@ export const PluginStudioModal: React.FC = () => {
           scope: 'agent',
           maxItems: '',
           autoRegisterTrigger: true,
+          connector: '',
+          useCustomConnector: false,
+          httpMethod: 'GET',
+          urlTemplate: '',
+          bodyTemplateJson: '',
           parametersJson: JSON.stringify(
             {
               type: 'object',
@@ -744,7 +810,7 @@ export const PluginStudioModal: React.FC = () => {
 
                 {tools.length === 0 ? (
                   <p className="text-xs text-[var(--rok-text-muted)] m-0">
-                    {bi('暂无声明工具。可点击右上角添加零代码 state.* 或 schedule.* 工具。', 'No tools yet. Add zero-code state.* or schedule.* tools above.', lang)}
+                    {bi('暂无声明工具。可点击右上角添加零代码 state.*、schedule.* 或 http.request 工具。', 'No tools yet. Add zero-code state.*, schedule.*, or http.request tools above.', lang)}
                   </p>
                 ) : (
                   tools.map((tl, idx) => (
@@ -752,18 +818,27 @@ export const PluginStudioModal: React.FC = () => {
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <input
                           type="text"
+                          data-testid={`studio-tool-name-${idx}`}
                           value={tl.name}
                           onChange={(e) => setTools((prev) => prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)))}
                           placeholder="notes_list"
                           className="h-8 px-2.5 rounded-lg bg-[var(--rok-bg-card)] text-xs font-mono outline-none"
                         />
                         <select
+                          data-testid={`studio-tool-op-${idx}`}
                           value={tl.op}
                           onChange={(e) => {
                             const nextOp = e.target.value as DeclarativeOp;
                             setTools((prev) =>
                               prev.map((x, i) =>
-                                i === idx ? { ...x, op: nextOp, readOnlyHint: READ_OPS.has(nextOp) } : x,
+                                i === idx
+                                  ? {
+                                      ...x,
+                                      op: nextOp,
+                                      readOnlyHint:
+                                        nextOp === 'http.request' ? x.httpMethod === 'GET' : READ_OPS.has(nextOp),
+                                    }
+                                  : x,
                               ),
                             );
                           }}
@@ -777,8 +852,9 @@ export const PluginStudioModal: React.FC = () => {
                           <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer">
                             <input
                               type="checkbox"
-                              checked={READ_OPS.has(tl.op) ? tl.readOnlyHint : false}
-                              disabled={!READ_OPS.has(tl.op)}
+                              data-testid={`studio-tool-readonly-${idx}`}
+                              checked={tl.op === 'http.request' || READ_OPS.has(tl.op) ? tl.readOnlyHint : false}
+                              disabled={tl.op !== 'http.request' && !READ_OPS.has(tl.op)}
                               onChange={(e) =>
                                 setTools((prev) => prev.map((x, i) => (i === idx ? { ...x, readOnlyHint: e.target.checked } : x)))
                               }
@@ -796,11 +872,108 @@ export const PluginStudioModal: React.FC = () => {
                       </div>
                       <input
                         type="text"
+                        data-testid={`studio-tool-desc-${idx}`}
                         value={tl.description}
                         onChange={(e) => setTools((prev) => prev.map((x, i) => (i === idx ? { ...x, description: e.target.value } : x)))}
                         placeholder={bi('工具用途描述', 'Tool description', lang)}
                         className="w-full h-8 px-2.5 rounded-lg bg-[var(--rok-bg-card)] text-xs outline-none"
                       />
+                      {tl.op === 'http.request' && (
+                        <div className="space-y-2">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <select
+                              data-testid={`studio-tool-connector-${idx}`}
+                              value={tl.useCustomConnector ? '__custom__' : tl.connector}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === '__custom__') {
+                                  setTools((prev) =>
+                                    prev.map((x, i) =>
+                                      i === idx ? { ...x, useCustomConnector: true } : x,
+                                    ),
+                                  );
+                                } else {
+                                  setTools((prev) =>
+                                    prev.map((x, i) =>
+                                      i === idx ? { ...x, useCustomConnector: false, connector: val } : x,
+                                    ),
+                                  );
+                                }
+                              }}
+                              className="h-8 px-2 rounded-lg bg-[var(--rok-bg-card)] text-xs font-mono outline-none"
+                            >
+                              <option value="">{bi('无连接器 (公网 URL)', 'No connector (public URL)', lang)}</option>
+                              {connectorOptions.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.id} ({c.name})
+                                </option>
+                              ))}
+                              <option value="__custom__">{bi('自定义连接器 ID…', 'Custom connector ID…', lang)}</option>
+                            </select>
+                            <select
+                              data-testid={`studio-tool-method-${idx}`}
+                              value={tl.httpMethod}
+                              onChange={(e) => {
+                                const nextMethod = e.target.value as HttpMethodOption;
+                                setTools((prev) =>
+                                  prev.map((x, i) =>
+                                    i === idx
+                                      ? { ...x, httpMethod: nextMethod, readOnlyHint: nextMethod === 'GET' }
+                                      : x,
+                                  ),
+                                );
+                              }}
+                              className="h-8 px-2 rounded-lg bg-[var(--rok-bg-card)] text-xs font-mono outline-none"
+                            >
+                              {(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const).map((m) => (
+                                <option key={m} value={m}>{m}</option>
+                              ))}
+                            </select>
+                            <input
+                              type="text"
+                              data-testid={`studio-tool-url-${idx}`}
+                              value={tl.urlTemplate}
+                              onChange={(e) =>
+                                setTools((prev) => prev.map((x, i) => (i === idx ? { ...x, urlTemplate: e.target.value } : x)))
+                              }
+                              placeholder="{{config.baseUrl}}/api/v1/items/{{args.id}}"
+                              className="h-8 px-2.5 rounded-lg bg-[var(--rok-bg-card)] text-xs font-mono outline-none"
+                            />
+                          </div>
+                          {tl.useCustomConnector && (
+                            <input
+                              type="text"
+                              data-testid={`studio-tool-connector-custom-${idx}`}
+                              value={tl.connector}
+                              onChange={(e) =>
+                                setTools((prev) => prev.map((x, i) => (i === idx ? { ...x, connector: e.target.value } : x)))
+                              }
+                              placeholder={bi('输入 connector ID (如 my-gitea)', 'Enter connector ID (e.g. my-gitea)', lang)}
+                              className="w-full h-8 px-2.5 rounded-lg bg-[var(--rok-bg-card)] text-xs font-mono outline-none"
+                            />
+                          )}
+                          <textarea
+                            rows={2}
+                            data-testid={`studio-tool-body-${idx}`}
+                            value={tl.bodyTemplateJson}
+                            onChange={(e) =>
+                              setTools((prev) => prev.map((x, i) => (i === idx ? { ...x, bodyTemplateJson: e.target.value } : x)))
+                            }
+                            placeholder={bi('bodyTemplate JSON（可选，如 {"title":"{{args.title}}"}）', 'bodyTemplate JSON (optional, e.g. {"title":"{{args.title}}"})', lang)}
+                            className="w-full p-2 rounded-lg bg-[var(--rok-bg-card)] text-xs font-mono outline-none"
+                          />
+                          <textarea
+                            rows={2}
+                            data-testid={`studio-tool-params-${idx}`}
+                            value={tl.parametersJson}
+                            onChange={(e) =>
+                              setTools((prev) => prev.map((x, i) => (i === idx ? { ...x, parametersJson: e.target.value } : x)))
+                            }
+                            placeholder='{"type":"object","properties":{}}'
+                            className="w-full p-2 rounded-lg bg-[var(--rok-bg-card)] text-xs font-mono outline-none"
+                          />
+                        </div>
+                      )}
                       {tl.op.startsWith('state.') && (
                         <div className="grid grid-cols-3 gap-2">
                           <input

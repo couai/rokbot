@@ -10,7 +10,9 @@ const WORKER_STATUS_MARKER_RE = /<<STATUS:\s*(done|need_decision|failed)\s*>>/gi
 
 /** Heuristic safeguard for workers that request confirmation/approval without emitting need_decision. */
 const NEED_DECISION_HEURISTIC_RE =
-  /(?:需要(?:您|你)?(?:确认|决定|选择|批准|授权)|等待(?:您|你)?(?:确认|决定|批准)|请(?:您|你)?(?:确认|批准|决定|选择)|无法继续|please\s+(?:confirm|approve|decide|choose)|awaiting\s+(?:your\s+)?(?:decision|confirmation|approval)|needs?\s+(?:your\s+)?(?:decision|confirmation|approval)|blocked\s+on\s+(?:user|your)\s+(?:decision|input|approval))/i;
+  /(?:需要(?:您|你)?(?:确认|决定|选择|批准|授权)|等待(?:您|你)?(?:确认|决定|批准)|请(?:您|你)?(?:确认|批准|决定|选择)|please\s+(?:confirm|approve|decide|choose)|awaiting\s+(?:your\s+)?(?:decision|confirmation|approval)|needs?\s+(?:your\s+)?(?:decision|confirmation|approval)|blocked\s+on\s+(?:user|your)\s+(?:decision|input|approval))/i;
+
+const UNABLE_TO_CONTINUE_RE = /无法继续/;
 
 /** Validate optional SendToUser.reason against the whitelist; invalid values are silently ignored. */
 export function parseSendToUserReason(raw: unknown): SendToUserReason | undefined {
@@ -61,7 +63,11 @@ export function resolveWorkerOutcomeStatusHint(params: {
   const baseHint = params.explicitHint ?? parsed.hint;
   if (baseHint === 'failed') return 'failed';
   if (baseHint === 'need_decision') return 'need_decision';
-  if (hasNeedDecisionHeuristic(parsed.cleanedText || params.resultText)) {
+  const textToScan = parsed.cleanedText || params.resultText;
+  if (hasNeedDecisionHeuristic(textToScan)) {
+    return 'need_decision';
+  }
+  if (baseHint !== 'done' && UNABLE_TO_CONTINUE_RE.test(textToScan)) {
     return 'need_decision';
   }
   return baseHint;
@@ -83,11 +89,7 @@ export function shouldWakeParentForWorker(params: {
   return true;
 }
 
-/**
- * Decide whether a parent wakeup should wait for conversation idle instead of interrupting active chat.
- * `failed` wakes always bypass deferral so errors surface promptly.
- */
-export function shouldDeferWorkerWakeup(params: {
+export interface WorkerWakeupDeferParams {
   items: ReadonlyArray<{ statusHint?: WorkerOutcomeReason }>;
   hasActiveTurn: boolean;
   lastUserMessageAtMs: number;
@@ -96,19 +98,39 @@ export function shouldDeferWorkerWakeup(params: {
   postReplyQuietMs?: number;
   lastIdleAtMs?: number;
   peerDelegation?: boolean;
-}): boolean {
-  if (params.peerDelegation) return false;
-  if (params.items.some((item) => item.statusHint === 'failed')) return false;
+}
+
+/**
+ * Resolve whether a parent wakeup should wait and why:
+ * - `'active_turn'` when a turn is currently running
+ * - `'quiet_window'` with remaining quiet duration when idle within `postReplyQuietMs`
+ */
+export function resolveWorkerWakeupDeferral(
+  params: WorkerWakeupDeferParams,
+): { reason: 'active_turn' } | { reason: 'quiet_window'; remainingMs: number } | null {
+  if (params.peerDelegation) return null;
+  if (params.items.some((item) => item.statusHint === 'failed')) return null;
   const userRecentlyActive =
     params.activeChatWindowMs > 0 &&
     params.lastUserMessageAtMs > 0 &&
     params.nowMs - params.lastUserMessageAtMs < params.activeChatWindowMs;
-  if (!userRecentlyActive) return false;
-  if (params.hasActiveTurn) return true;
+  if (!userRecentlyActive) return null;
+  if (params.hasActiveTurn) return { reason: 'active_turn' };
   const quietMs = params.postReplyQuietMs ?? 0;
   if (quietMs > 0) {
     const referenceMs = Math.max(params.lastIdleAtMs ?? 0, params.lastUserMessageAtMs);
-    if (referenceMs > 0 && params.nowMs - referenceMs < quietMs) return true;
+    const elapsed = params.nowMs - referenceMs;
+    if (referenceMs > 0 && elapsed < quietMs) {
+      return { reason: 'quiet_window', remainingMs: Math.max(1, quietMs - elapsed) };
+    }
   }
-  return false;
+  return null;
+}
+
+/**
+ * Decide whether a parent wakeup should wait for conversation idle instead of interrupting active chat.
+ * `failed` wakes always bypass deferral so errors surface promptly.
+ */
+export function shouldDeferWorkerWakeup(params: WorkerWakeupDeferParams): boolean {
+  return resolveWorkerWakeupDeferral(params) !== null;
 }

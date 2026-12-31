@@ -4,35 +4,99 @@ import Foundation
 
 public protocol HTTPTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse)
+    func download(for request: URLRequest, to destinationURL: URL) async throws -> HTTPURLResponse
     func resetConnections()
 }
 
 public extension HTTPTransport {
     func resetConnections() {}
+
+    func download(for request: URLRequest, to destinationURL: URL) async throws -> HTTPURLResponse {
+        let (data, response) = try await data(for: request)
+        if (200...299).contains(response.statusCode) {
+            let dir = destinationURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: destinationURL, options: .atomic)
+        }
+        return response
+    }
+}
+
+final class RedirectSanitizingSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = RedirectSanitizingSessionDelegate()
+
+    static func sanitizedRedirectRequest(
+        for task: URLSessionTask,
+        response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) -> URLRequest {
+        let fromURL = task.currentRequest?.url ?? response.url ?? task.originalRequest?.url
+        let toURL = request.url
+        if let fromURL, let toURL, RokBotHTTPClient.urlsMatchOrigin(fromURL, toURL) {
+            return request
+        }
+        var sanitized = request
+        RokBotHTTPClient.stripSensitiveAuthHeaders(from: &sanitized)
+        return sanitized
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(Self.sanitizedRedirectRequest(for: task, response: response, newRequest: request))
+    }
 }
 
 public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private let ownsSession: Bool
+    private let sessionConfiguration: URLSessionConfiguration?
+    private let redirectDelegate = RedirectSanitizingSessionDelegate()
     private var session: URLSession
 
-    private static func makeDefaultSession() -> URLSession {
-        let cfg = URLSessionConfiguration.default
-        cfg.httpMaximumConnectionsPerHost = 12
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 60
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.waitsForConnectivity = false
-        return URLSession(configuration: cfg)
+    private static func makeDefaultSession(
+        configuration: URLSessionConfiguration? = nil,
+        delegate: URLSessionDelegate
+    ) -> URLSession {
+        let cfg: URLSessionConfiguration
+        if let configuration {
+            cfg = configuration
+        } else {
+            cfg = URLSessionConfiguration.default
+            cfg.httpMaximumConnectionsPerHost = 12
+            cfg.timeoutIntervalForRequest = 10
+            cfg.timeoutIntervalForResource = 60
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.waitsForConnectivity = false
+        }
+        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
     public init(session: URLSession? = nil) {
         if let session {
             self.session = session
             self.ownsSession = false
+            self.sessionConfiguration = nil
         } else {
-            self.session = Self.makeDefaultSession()
+            self.sessionConfiguration = nil
+            self.session = Self.makeDefaultSession(delegate: redirectDelegate)
             self.ownsSession = true
+        }
+    }
+
+    public init(configuration: URLSessionConfiguration) {
+        self.sessionConfiguration = configuration
+        self.session = Self.makeDefaultSession(configuration: configuration, delegate: redirectDelegate)
+        self.ownsSession = true
+    }
+
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
         }
     }
 
@@ -47,17 +111,46 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
         let old: URLSession
         lock.lock()
         old = session
-        session = Self.makeDefaultSession()
+        session = Self.makeDefaultSession(configuration: sessionConfiguration, delegate: redirectDelegate)
         lock.unlock()
         old.invalidateAndCancel()
     }
 
     public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await currentSession().data(for: request)
+        let activeSession = currentSession()
+        let taskDelegate: (any URLSessionTaskDelegate)? = activeSession.delegate == nil ? redirectDelegate : nil
+        let (data, response) = try await activeSession.data(for: request, delegate: taskDelegate)
         guard let http = response as? HTTPURLResponse else {
             throw RokBotError.invalidResponse("Non-HTTP response")
         }
         return (data, http)
+    }
+
+    public func download(for request: URLRequest, to destinationURL: URL) async throws -> HTTPURLResponse {
+        let activeSession = currentSession()
+        let taskDelegate: (any URLSessionTaskDelegate)? = activeSession.delegate == nil ? redirectDelegate : nil
+        let (tempURL, response) = try await activeSession.download(for: request, delegate: taskDelegate)
+        guard let http = response as? HTTPURLResponse else {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw RokBotError.invalidResponse("Non-HTTP response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return http
+        }
+        let fm = FileManager.default
+        let dir = destinationURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destinationURL.path) {
+                try? fm.removeItem(at: destinationURL)
+            }
+            try fm.moveItem(at: tempURL, to: destinationURL)
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+        return http
     }
 }
 
@@ -130,6 +223,14 @@ public actor RokBotHTTPClient {
     private var token: String?
     private var adminPassword: String?
     private var attachmentStreamSupportByOrigin: [String: Bool] = [:]
+    private var binaryUploadSupportByOrigin: [String: Bool] = [:]
+    private let hostCacheKeyLock = NSLock()
+    nonisolated(unsafe) private var cachedHostKey: String = "default"
+    private let streamSessionLock = NSLock()
+    nonisolated(unsafe) private var streamSession: URLSession?
+    var streamSessionFactoryForTesting: (@Sendable () -> URLSession)? = nil
+    var maxWorkbenchSSEBufferBytesForTesting: Int? = nil
+    var uploadRetryDelaysNsForTesting: [UInt64]? = nil
     public private(set) var lastRouteHeader: String?
     private var onUnauthorized: (@Sendable () async -> Void)?
     private var onTailcatFallback: (@Sendable () async -> Void)?
@@ -139,6 +240,11 @@ public actor RokBotHTTPClient {
         self.directBaseURL = baseURL
         self.token = token
         self.transport = transport
+        self.cachedHostKey = Self.hostCacheKey(for: baseURL)
+    }
+
+    deinit {
+        takeStreamSession()?.finishTasksAndInvalidate()
     }
 
     public func configure(baseURL: URL?, token: String?) {
@@ -146,6 +252,7 @@ public actor RokBotHTTPClient {
         self.tailcatBaseURL = nil
         self.baseURL = baseURL
         self.token = token
+        syncCachedHostKey()
     }
 
     public func configureDualPath(directBaseURL: URL?, tailcatBaseURL: URL?, token: String?) {
@@ -153,11 +260,26 @@ public actor RokBotHTTPClient {
         self.tailcatBaseURL = tailcatBaseURL
         self.baseURL = tailcatBaseURL ?? directBaseURL
         self.token = token
+        syncCachedHostKey()
     }
 
     public func setTailcatBaseURL(_ url: URL?) {
         self.tailcatBaseURL = url
         self.baseURL = url ?? directBaseURL
+        syncCachedHostKey()
+    }
+
+    func setUploadRetryDelaysForTesting(_ delaysNs: [UInt64]?) {
+        self.uploadRetryDelaysNsForTesting = delaysNs
+    }
+
+    func setStreamSessionFactoryForTesting(_ factory: (@Sendable () -> URLSession)?) {
+        self.streamSessionFactoryForTesting = factory
+        resetStreamSession()
+    }
+
+    func setMaxWorkbenchSSEBufferBytesForTesting(_ bytes: Int?) {
+        self.maxWorkbenchSSEBufferBytesForTesting = bytes
     }
 
     public func setTailcatFailureHandler(_ handler: (@Sendable () async -> Void)?) {
@@ -174,8 +296,85 @@ public actor RokBotHTTPClient {
 
     public func currentBaseURL() -> URL? { baseURL }
     public func currentDirectBaseURL() -> URL? { directBaseURL }
+    public func currentTailcatBaseURL() -> URL? { tailcatBaseURL }
     public func isUsingTailcat() -> Bool { tailcatBaseURL != nil && baseURL == tailcatBaseURL }
     public func currentToken() -> String? { token }
+
+    /// Compares two HTTP(S) URLs by lowercased `(scheme, host, effectivePort)` and rejects embedded userinfo.
+    public nonisolated static func urlsMatchOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let lScheme = lhs.scheme?.lowercased(),
+              let rScheme = rhs.scheme?.lowercased(),
+              (lScheme == "http" || lScheme == "https"),
+              lScheme == rScheme,
+              let lHost = lhs.host?.lowercased(), !lHost.isEmpty,
+              let rHost = rhs.host?.lowercased(), !rHost.isEmpty,
+              lHost == rHost,
+              lhs.user == nil, lhs.password == nil,
+              rhs.user == nil, rhs.password == nil else {
+            return false
+        }
+        return effectivePort(for: lhs, scheme: lScheme) == effectivePort(for: rhs, scheme: rScheme)
+    }
+
+    /// Compares two HTTP(S) or WS(S) URLs by normalized `(scheme, host, effectivePort)` without
+    /// allowing `ws`/`http` to match `wss`/`https`, and rejects embedded userinfo.
+    public nonisolated static func urlsMatchWebSocketOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+        func normalizedSchemeAndPort(_ url: URL) -> (scheme: String, port: Int)? {
+            guard let raw = url.scheme?.lowercased(),
+                  url.user == nil, url.password == nil else {
+                return nil
+            }
+            switch raw {
+            case "http", "ws":
+                return ("http", url.port ?? 80)
+            case "https", "wss":
+                return ("https", url.port ?? 443)
+            default:
+                return nil
+            }
+        }
+        guard let l = normalizedSchemeAndPort(lhs),
+              let r = normalizedSchemeAndPort(rhs),
+              l.scheme == r.scheme,
+              l.port == r.port,
+              let lHost = lhs.host?.lowercased(), !lHost.isEmpty,
+              let rHost = rhs.host?.lowercased(), !rHost.isEmpty,
+              lHost == rHost else {
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func effectivePort(for url: URL, scheme: String) -> Int? {
+        if let port = url.port { return port }
+        switch scheme {
+        case "http": return 80
+        case "https": return 443
+        default: return nil
+        }
+    }
+
+    /// Removes sensitive paired-host auth headers (`Authorization`, `x-rokbot-admin-password`) case-insensitively.
+    public nonisolated static func stripSensitiveAuthHeaders(from request: inout URLRequest) {
+        guard let fields = request.allHTTPHeaderFields, !fields.isEmpty else { return }
+        for key in fields.keys {
+            let lower = key.lowercased()
+            if lower == "authorization" || lower == "x-rokbot-admin-password" {
+                request.setValue(nil, forHTTPHeaderField: key)
+            }
+        }
+    }
+
+    /// Returns `true` only when `url` matches one of the configured paired Host origins (`baseURL`, `directBaseURL`, `tailcatBaseURL`).
+    public func isPairedHostURL(_ url: URL) -> Bool {
+        let origins = [baseURL, directBaseURL, tailcatBaseURL].compactMap { $0 }
+        return origins.contains { Self.urlsMatchOrigin(url, $0) }
+    }
+
+    private func authHeadersIfPaired(for url: URL) -> [String: String] {
+        guard isPairedHostURL(url), let token, !token.isEmpty else { return [:] }
+        return ["Authorization": "Bearer \(token)"]
+    }
 
     public func probeHealth(baseURL: URL, timeout: TimeInterval = 4) async -> Bool {
         guard let req = try? buildRequest(base: baseURL, method: "GET", path: "/healthz", requiresAuth: false, timeout: timeout) else {
@@ -192,9 +391,8 @@ public actor RokBotHTTPClient {
         return false
     }
 
-    /// Port-independent host cache key so Tailcat dynamic loopback ports never invalidate cached media.
-    public func currentHostCacheKey() -> String {
-        guard let base = baseURL else { return "default" }
+    public nonisolated static func hostCacheKey(for base: URL?) -> String {
+        guard let base else { return "default" }
         let host = (base.host ?? "").lowercased()
         if host == "127.0.0.1" || host == "localhost" || host == "::1" {
             // Stable across ephemeral local Tailcat loopback port changes.
@@ -203,12 +401,74 @@ public actor RokBotHTTPClient {
         return "\(base.scheme ?? "https")://\(host)\(base.port.map { ":\($0)" } ?? "")"
     }
 
+    private func syncCachedHostKey() {
+        let next = Self.hostCacheKey(for: baseURL)
+        hostCacheKeyLock.lock()
+        cachedHostKey = next
+        hostCacheKeyLock.unlock()
+    }
+
+    /// Port-independent host cache key so Tailcat dynamic loopback ports never invalidate cached media.
+    public func currentHostCacheKey() -> String {
+        Self.hostCacheKey(for: baseURL)
+    }
+
+    public nonisolated func currentHostCacheKeySync() -> String {
+        hostCacheKeyLock.lock()
+        defer { hostCacheKeyLock.unlock() }
+        return cachedHostKey
+    }
+
+    private nonisolated func takeStreamSession() -> URLSession? {
+        streamSessionLock.lock()
+        defer { streamSessionLock.unlock() }
+        let existing = streamSession
+        streamSession = nil
+        return existing
+    }
+
+    private nonisolated func resetStreamSession() {
+        takeStreamSession()?.invalidateAndCancel()
+    }
+
+    private func currentOrCreateStreamSession() -> URLSession {
+        let factory = streamSessionFactoryForTesting
+        streamSessionLock.lock()
+        defer { streamSessionLock.unlock() }
+        if let existing = streamSession {
+            return existing
+        }
+        let created: URLSession
+        if let factory {
+            created = factory()
+        } else {
+            let cfg = URLSessionConfiguration.default
+            cfg.timeoutIntervalForRequest = 3600
+            cfg.timeoutIntervalForResource = 0
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.waitsForConnectivity = false
+            created = URLSession(
+                configuration: cfg,
+                delegate: RedirectSanitizingSessionDelegate.shared,
+                delegateQueue: nil
+            )
+        }
+        streamSession = created
+        return created
+    }
+
+    private func triggerUnauthorized() async {
+        await onUnauthorized?()
+    }
+
     nonisolated public func resetConnectionsSync() {
         transport.resetConnections()
+        resetStreamSession()
     }
 
     public func resetConnectionsForForegroundResume() {
         transport.resetConnections()
+        resetStreamSession()
     }
 
     /// Low-level request helper for network diagnostics. Never triggers unauthorized auto-signout hooks.
@@ -474,7 +734,7 @@ public actor RokBotHTTPClient {
         if let avatarShape { patch["avatarShape"] = .string(avatarShape) }
         if let avatarColor { patch["avatarColor"] = .string(avatarColor) }
         do {
-            let json = try await sendJSON("PATCH", path: "/local/agents/\(urlEscaped(id))", body: .object(patch), timeout: 15)
+            let json = try await sendJSON("PATCH", path: "/local/agents/\(urlPathSegmentEscaped(id))", body: .object(patch), timeout: 15)
             return AgentSummary(json: json["agent"] ?? json)
         } catch {
             return try await updateAgent(
@@ -1042,9 +1302,141 @@ public actor RokBotHTTPClient {
         return String(safe.prefix(220))
     }
 
+    public static func maxUploadBytes(for filename: String) -> Int {
+        let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
+        return videoExtensions.contains(ext) ? maxVideoUploadBytes : maxStandardUploadBytes
+    }
+
     public static func validateUploadSize(filename: String, byteCount: Int) throws {
+        try validateUploadSize(filename: filename, byteCount: Int64(byteCount))
+    }
+
+    public static func validateUploadSize(filename: String, byteCount: Int64) throws {
         if byteCount < 0 {
             throw RokBotError.invalidResponse("Invalid attachment size")
+        }
+        let limit = Int64(maxUploadBytes(for: filename))
+        if byteCount > limit {
+            let limitMB = max(1, limit / (1024 * 1024))
+            throw RokBotError.fileTooLarge(
+                L10n.t("文件过大，最大支持 \(limitMB) MB", "File exceeds the \(limitMB) MB upload limit")
+            )
+        }
+    }
+
+    private func originScopeKey() -> String {
+        guard let base = baseURL else { return "default" }
+        return base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+    }
+
+    private static func isTransientUploadError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        guard let rokErr = error as? RokBotError else { return true }
+        switch rokErr {
+        case .cancelled, .unauthorized, .fileTooLarge, .validation, .invalidURL:
+            return false
+        case .httpStatus(let code, _):
+            return code == 408 || code == 429 || (500...599).contains(code)
+        case .network, .invalidResponse:
+            return true
+        }
+    }
+
+    private func uploadChunkBinaryFastPath(
+        agentId: String,
+        uploadId: String,
+        filename: String,
+        offset: Int64,
+        totalSize: Int64,
+        chunkData: Data
+    ) async throws -> (committedPath: String?, fallbackToRPC: Bool) {
+        let scopeKey = originScopeKey()
+        guard let base = baseURL,
+              var comps = URLComponents(url: base.appendingPathComponent("local/attachments/upload"), resolvingAgainstBaseURL: false) else {
+            return (nil, true)
+        }
+        comps.queryItems = [
+            URLQueryItem(name: "agentId", value: agentId),
+            URLQueryItem(name: "uploadId", value: uploadId),
+            URLQueryItem(name: "filename", value: filename),
+            URLQueryItem(name: "offset", value: String(offset)),
+            URLQueryItem(name: "totalSize", value: String(totalSize)),
+        ]
+        guard let url = comps.url else { return (nil, true) }
+        var req = URLRequest(url: url, timeoutInterval: 90)
+        req.httpMethod = "POST"
+        req.httpBody = chunkData
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue("rokbot-ios/0.1", forHTTPHeaderField: "x-rokbot-client")
+        if let token, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        } else {
+            throw RokBotError.unauthorized("Missing bearer token")
+        }
+
+        do {
+            let (data, _) = try await execute(req, retryOnceOnTransportReset: false)
+            binaryUploadSupportByOrigin[scopeKey] = true
+            let json = (try? JSONValue.decode(data)) ?? .object([:])
+            return (json["committedPath"]?.text, false)
+        } catch let err as RokBotError {
+            if let code = err.statusCode, code == 404 || code == 405 || code == 501 {
+                binaryUploadSupportByOrigin[scopeKey] = false
+                return (nil, true)
+            }
+            throw err
+        }
+    }
+
+    private func uploadSingleChunkWithRetry(
+        agentId: String,
+        uploadId: String,
+        filename: String,
+        offset: Int64,
+        totalSize: Int64,
+        chunkData: Data,
+        useBinaryFastPath: Bool,
+        maxRetries: Int = 3
+    ) async throws -> String? {
+        let scopeKey = originScopeKey()
+        let delays = uploadRetryDelaysNsForTesting ?? [350_000_000, 700_000_000, 1_400_000_000]
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                if useBinaryFastPath && binaryUploadSupportByOrigin[scopeKey] != false {
+                    let binaryRes = try await uploadChunkBinaryFastPath(
+                        agentId: agentId,
+                        uploadId: uploadId,
+                        filename: filename,
+                        offset: offset,
+                        totalSize: totalSize,
+                        chunkData: chunkData
+                    )
+                    if !binaryRes.fallbackToRPC {
+                        return binaryRes.committedPath
+                    }
+                }
+                let b64 = chunkData.base64EncodedString()
+                let res = try await rpc("uploadAttachmentChunk", args: .object([
+                    "agentId": .string(agentId),
+                    "uploadId": .string(uploadId),
+                    "filename": .string(filename),
+                    "offset": .number(Double(offset)),
+                    "totalSize": .number(Double(totalSize)),
+                    "bytesBase64": .string(b64),
+                ]), timeout: 60)
+                return res["committedPath"]?.text
+            } catch {
+                guard attempt < maxRetries, Self.isTransientUploadError(error) else {
+                    throw error
+                }
+                let delayNs = delays[min(attempt, max(0, delays.count - 1))]
+                attempt += 1
+                if delayNs > 0 {
+                    try await Task.sleep(nanoseconds: delayNs)
+                }
+            }
         }
     }
 
@@ -1055,6 +1447,7 @@ public actor RokBotHTTPClient {
         data: Data,
         startOffset: Int = 0,
         chunkSize: Int = RokBotHTTPClient.defaultChunkSize,
+        useBinaryFastPath: Bool = false,
         onProgress: (@Sendable (Double) async -> Void)? = nil
     ) async throws -> String {
         let safeName = Self.sanitizeFilename(filename)
@@ -1075,19 +1468,84 @@ public actor RokBotHTTPClient {
         while offset < totalSize {
             let end = min(totalSize, offset + max(1024, chunkSize))
             let slice = data.subdata(in: offset..<end)
-            let b64 = slice.base64EncodedString()
-            let res = try await rpc("uploadAttachmentChunk", args: .object([
-                "agentId": .string(agentId),
-                "uploadId": .string(uploadId),
-                "filename": .string(safeName),
-                "offset": .number(Double(offset)),
-                "totalSize": .number(Double(totalSize)),
-                "bytesBase64": .string(b64),
-            ]), timeout: 60)
-
+            let committed = try await uploadSingleChunkWithRetry(
+                agentId: agentId,
+                uploadId: uploadId,
+                filename: safeName,
+                offset: Int64(offset),
+                totalSize: Int64(totalSize),
+                chunkData: slice,
+                useBinaryFastPath: useBinaryFastPath
+            )
             offset = end
             await onProgress?(Double(offset) / Double(totalSize))
-            if let committed = res["committedPath"]?.text {
+            if let committed {
+                return committed
+            }
+        }
+        throw RokBotError.invalidResponse("Upload completed without committedPath")
+    }
+
+    /// Streams an attachment from disk via `FileHandle` in bounded chunks without buffering the full file in RAM.
+    public func uploadAttachmentChunked(
+        agentId: String,
+        uploadId: String = UUID().uuidString,
+        filename: String,
+        fileURL: URL,
+        startOffset: Int = 0,
+        chunkSize: Int = RokBotHTTPClient.defaultChunkSize,
+        useBinaryFastPath: Bool = true,
+        onProgress: (@Sendable (Double) async -> Void)? = nil
+    ) async throws -> String {
+        let safeName = Self.sanitizeFilename(filename)
+        let attrs: [FileAttributeKey: Any]
+        do {
+            attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        } catch {
+            throw RokBotError.validation(L10n.t("本地文件不可用", "Local file unavailable"))
+        }
+        let totalSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        try Self.validateUploadSize(filename: safeName, byteCount: totalSize)
+
+        if totalSize == 0 {
+            let res = try await rpc("uploadAttachment", args: .object([
+                "agentId": .string(agentId),
+                "filename": .string(safeName),
+                "bytesBase64": .string(""),
+            ]))
+            await onProgress?(1.0)
+            return res["path"]?.text ?? ""
+        }
+
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: fileURL)
+        } catch {
+            throw RokBotError.validation(L10n.t("本地文件不可用", "Local file unavailable"))
+        }
+        defer { try? handle.close() }
+
+        let effectiveChunk = Int64(max(1024, chunkSize))
+        var offset = max(Int64(0), min(Int64(startOffset), totalSize))
+        while offset < totalSize {
+            try Task.checkCancellation()
+            let want = Int(min(effectiveChunk, totalSize - offset))
+            try handle.seek(toOffset: UInt64(offset))
+            guard let chunk = try handle.read(upToCount: want), !chunk.isEmpty else {
+                break
+            }
+            let committed = try await uploadSingleChunkWithRetry(
+                agentId: agentId,
+                uploadId: uploadId,
+                filename: safeName,
+                offset: offset,
+                totalSize: totalSize,
+                chunkData: chunk,
+                useBinaryFastPath: useBinaryFastPath
+            )
+            offset += Int64(chunk.count)
+            await onProgress?(Double(offset) / Double(totalSize))
+            if let committed {
                 return committed
             }
         }
@@ -1180,38 +1638,152 @@ public actor RokBotHTTPClient {
         return (decoded, total, mime)
     }
 
+    public func fetchHTTPBytes(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let req = rewriteBaseIfNeeded(request)
+        return try await transport.data(for: req)
+    }
+
+    public func downloadURLToTempFile(
+        url: URL,
+        headers: [String: String] = [:],
+        destinationURL: URL,
+        timeout: TimeInterval = 60
+    ) async throws -> (url: URL, statusCode: Int, contentType: String?) {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path),
+           let attrs = try? fm.attributesOfItem(atPath: destinationURL.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value,
+           size > 0 {
+            return (destinationURL, 200, nil)
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+        req = rewriteBaseIfNeeded(req)
+        if let effectiveURL = req.url, !isPairedHostURL(effectiveURL) {
+            Self.stripSensitiveAuthHeaders(from: &req)
+        }
+        let part = destinationURL.appendingPathExtension("part-\(UUID().uuidString.prefix(8))")
+        defer { try? fm.removeItem(at: part) }
+        let httpResp = try await transport.download(for: req, to: part)
+        let contentType = httpResp.value(forHTTPHeaderField: "Content-Type")
+        guard (200...299).contains(httpResp.statusCode) else {
+            return (destinationURL, httpResp.statusCode, contentType)
+        }
+        let attrs = try? fm.attributesOfItem(atPath: part.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            throw RokBotError.invalidResponse("Downloaded empty attachment")
+        }
+        let dir = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: part, to: destinationURL)
+        return (destinationURL, httpResp.statusCode, contentType)
+    }
+
+    private func rewriteBaseIfNeeded(_ request: URLRequest) -> URLRequest {
+        guard let url = request.url,
+              let tc = tailcatBaseURL,
+              let active = baseURL,
+              active != tc,
+              let rewritten = rewrittenRequest(request, from: tc, to: active) else {
+            return request
+        }
+        _ = url
+        return rewritten
+    }
+
+    /// Resolves the HTTP(S) streaming/download request for an attachment, attaching the paired Host Bearer token
+    /// only when the resulting URL targets a paired Host origin.
+    public func resolveAttachmentStreamRequest(
+        att: AttachmentRef,
+        agentId: String,
+        download: Bool = false,
+        maxWidth: Int? = nil
+    ) async -> (url: URL, headers: [String: String])? {
+        guard let rawPath = att.path, !rawPath.isEmpty else { return nil }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if (lower.hasPrefix("http://") || lower.hasPrefix("https://")), let direct = URL(string: trimmed) {
+            return (direct, authHeadersIfPaired(for: direct))
+        }
+        let kind = TranscriptNormaliser.inferAttachmentKind(mime: att.mimeType, filename: att.name)
+        if !download && kind == "audio",
+           let ticketed = try? await issueAudioStreamTicket(path: rawPath, agentId: agentId) {
+            return (ticketed.url, [:])
+        }
+        let streamSupported = await supportsAttachmentStream(agentId: agentId, path: rawPath)
+        if !streamSupported {
+            if !download && kind == "video" {
+                return nil
+            }
+            if let localFile = try? await downloadAttachmentToTempFile(
+                agentId: agentId,
+                path: rawPath,
+                filenameHint: att.name,
+                sizeBytes: att.sizeBytes
+            ) {
+                return (localFile, [:])
+            }
+            return nil
+        }
+        guard let url = attachmentStreamURL(
+            agentId: agentId,
+            path: rawPath,
+            download: download,
+            maxWidth: maxWidth
+        ) else { return nil }
+        return (url, authHeadersIfPaired(for: url))
+    }
+
     public func downloadAttachmentToTempFile(
         agentId: String,
         path: String,
-        filenameHint: String
+        filenameHint: String,
+        sizeBytes: Int? = nil,
+        mtimeMs: Int64? = nil
     ) async throws -> URL {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        let stripped: String
-        if trimmed.lowercased().hasPrefix("file://") {
-            stripped = String(trimmed.dropFirst("file://".count))
-        } else {
-            stripped = trimmed
-        }
-        var candidates: [String] = []
-        for c in [trimmed, stripped, "file://\(stripped)"] where !c.isEmpty && !candidates.contains(c) {
-            candidates.append(c)
-        }
-        let rawName = filenameHint.isEmpty ? (stripped as NSString).lastPathComponent : filenameHint
+        let normalized = MediaDiskCache.normalizePath(trimmed)
+        let rawName = filenameHint.isEmpty ? (normalized as NSString).lastPathComponent : filenameHint
         let safeName = rawName.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
         let finalName = safeName.isEmpty ? "media.mp4" : safeName
-        var stableHash: UInt64 = 14695981039346656037
-        for byte in "\(agentId)|\(trimmed)".utf8 {
-            stableHash ^= UInt64(byte)
-            stableHash &*= 1099511628211
-        }
+        let hostKey = currentHostCacheKey()
+        let sizePart = sizeBytes.map(String.init) ?? ""
+        let mtimePart = mtimeMs.map(String.init) ?? ""
+        let digest = MediaDiskCache.sha256Hex("att|\(hostKey)|\(agentId)|\(normalized)|\(sizePart)|\(mtimePart)")
         let dest = FileManager.default.temporaryDirectory
-            .appendingPathComponent("rokbot_att_\(String(stableHash, radix: 16))_\(finalName)")
+            .appendingPathComponent("rokbot_att_\(digest.prefix(20))_\(finalName)")
         if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
            let size = attrs[.size] as? NSNumber,
            size.int64Value > 0 {
             return dest
         }
 
+        // Fast streaming path via transport.download(for:to:) when HTTP stream endpoint is supported or URL is direct HTTP(S).
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://"),
+           let directURL = URL(string: trimmed) {
+            let headers = authHeadersIfPaired(for: directURL)
+            if let res = try? await downloadURLToTempFile(url: directURL, headers: headers, destinationURL: dest, timeout: 90),
+               (200...299).contains(res.statusCode) {
+                return res.url
+            }
+        } else if await supportsAttachmentStream(agentId: agentId, path: trimmed),
+                  let streamURL = attachmentStreamURL(agentId: agentId, path: trimmed, download: true) {
+            let headers = authHeadersIfPaired(for: streamURL)
+            if let res = try? await downloadURLToTempFile(url: streamURL, headers: headers, destinationURL: dest, timeout: 90),
+               (200...299).contains(res.statusCode) {
+                return res.url
+            }
+        }
+
+        var candidates: [String] = []
+        for c in [trimmed, normalized, "file://\(normalized)"] where !c.isEmpty && !candidates.contains(c) {
+            candidates.append(c)
+        }
         let part = dest.appendingPathExtension("part")
         var lastError: Error = RokBotError.invalidResponse("Empty attachment")
         for candidate in candidates {
@@ -1430,7 +2002,7 @@ public actor RokBotHTTPClient {
             return Array(arr.compactMap(RoutineRunRecord.init(json:)).prefix(clampedLimit))
         } catch let err as RokBotError where err.statusCode == 404 || err.statusCode == 405 || err.statusCode == 501 {
             do {
-                let res = try await getJSON("/local/automations/\(urlEscaped(automationId))/runs?agentId=\(urlEscaped(id))&limit=\(clampedLimit)")
+                let res = try await getJSON("/local/automations/\(urlPathSegmentEscaped(automationId))/runs?agentId=\(urlQueryValueEscaped(id))&limit=\(clampedLimit)")
                 let arr = res["runs"]?.array ?? res["items"]?.array ?? res.array ?? []
                 return Array(arr.compactMap(RoutineRunRecord.init(json:)).prefix(clampedLimit))
             } catch let inner as RokBotError where inner.statusCode == 404 || inner.statusCode == 405 || inner.statusCode == 501 {
@@ -1441,14 +2013,14 @@ public actor RokBotHTTPClient {
 
     public func getBotMemory(agentId: String) async throws -> BotMemoryDocument {
         do {
-            let json = try await getJSON("/local/agents/\(urlEscaped(agentId))/memory")
+            let json = try await getJSON("/local/agents/\(urlPathSegmentEscaped(agentId))/memory")
             return BotMemoryDocument(json: json)
         } catch let err as RokBotError where err.statusCode == 404 || err.statusCode == 405 || err.statusCode == 501 {
             do {
-                let json = try await getJSON("/local/memory/\(urlEscaped(agentId))")
+                let json = try await getJSON("/local/memory/\(urlPathSegmentEscaped(agentId))")
                 return BotMemoryDocument(json: json)
             } catch let inner as RokBotError where inner.statusCode == 404 || inner.statusCode == 405 || inner.statusCode == 501 {
-                if let ctxJson = try? await getJSON("/local/context/\(urlEscaped(agentId))?includeItems=true&category=system") {
+                if let ctxJson = try? await getJSON("/local/context/\(urlPathSegmentEscaped(agentId))?includeItems=true&category=system") {
                     let items = ctxJson["items"]?.array ?? ctxJson["context"]?["items"]?.array ?? []
                     let sysText = items
                         .filter { ($0["category"]?.string ?? "system").lowercased() == "system" }
@@ -1507,14 +2079,14 @@ public actor RokBotHTTPClient {
             "content": .string(content),
         ])
         do {
-            let json = try await sendJSON("PUT", path: "/local/agents/\(urlEscaped(agentId))/memory", body: body)
+            let json = try await sendJSON("PUT", path: "/local/agents/\(urlPathSegmentEscaped(agentId))/memory", body: body)
             var doc = BotMemoryDocument(json: json)
             if doc.content.isEmpty && !content.isEmpty {
                 doc.content = content
             }
             return doc
         } catch let err as RokBotError where err.statusCode == 404 || err.statusCode == 405 || err.statusCode == 501 {
-            let json = try await sendJSON("PUT", path: "/local/memory/\(urlEscaped(agentId))", body: body)
+            let json = try await sendJSON("PUT", path: "/local/memory/\(urlPathSegmentEscaped(agentId))", body: body)
             var doc = BotMemoryDocument(json: json)
             if doc.content.isEmpty && !content.isEmpty {
                 doc.content = content
@@ -1581,12 +2153,12 @@ public actor RokBotHTTPClient {
     // MARK: - Canvases
 
     public func listCanvases(agentId: String) async throws -> [CanvasItem] {
-        let json = try await getJSON("/local/canvases?agentId=\(urlEscaped(agentId))")
+        let json = try await getJSON("/local/canvases?agentId=\(urlQueryValueEscaped(agentId))")
         return (json["canvases"]?.array ?? []).compactMap(CanvasItem.init(json:))
     }
 
     public func getCanvas(id: String) async throws -> CanvasItem? {
-        let json = try await getJSON("/local/canvases/\(urlEscaped(id))")
+        let json = try await getJSON("/local/canvases/\(urlPathSegmentEscaped(id))")
         if let inner = json["canvas"] {
             return CanvasItem(json: inner)
         }
@@ -1596,7 +2168,7 @@ public actor RokBotHTTPClient {
     public func setCanvasVisibility(id: String, visibility: String) async throws -> CanvasItem {
         let json = try await sendJSON(
             "POST",
-            path: "/local/canvases/\(urlEscaped(id))/visibility",
+            path: "/local/canvases/\(urlPathSegmentEscaped(id))/visibility",
             body: .object(["visibility": .string(visibility)])
         )
         if let inner = json["canvas"], let item = CanvasItem(json: inner) {
@@ -1608,32 +2180,68 @@ public actor RokBotHTTPClient {
         throw RokBotError.invalidResponse("Missing canvas in setCanvasVisibility response")
     }
 
+    private nonisolated static let urlPathSegmentAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#&=%+\\")
+        allowed.subtract(CharacterSet.controlCharacters)
+        return allowed
+    }()
+
+    private nonisolated static let urlQueryValueAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+#?/%")
+        allowed.subtract(CharacterSet.controlCharacters)
+        return allowed
+    }()
+
+    nonisolated static func urlPathSegmentEscaped(_ s: String) -> String {
+        if s == "." { return "%2E" }
+        if s == ".." { return "%2E%2E" }
+        return s.addingPercentEncoding(withAllowedCharacters: urlPathSegmentAllowed) ?? s
+    }
+
+    nonisolated static func urlQueryValueEscaped(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: urlQueryValueAllowed) ?? s
+    }
+
+    private nonisolated static func validatedPathSegment(_ value: String, label: String) throws -> String {
+        guard !value.isEmpty,
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              value != ".",
+              !value.contains(".."),
+              !value.contains("/"),
+              !value.contains("\\"),
+              !value.unicodeScalars.contains(where: { $0.value == 0 || CharacterSet.controlCharacters.contains($0) }),
+              let escaped = value.addingPercentEncoding(withAllowedCharacters: urlPathSegmentAllowed),
+              !escaped.isEmpty else {
+            throw RokBotError.validation("Invalid \(label)")
+        }
+        return escaped
+    }
+
+    private func fetchCanvasHTML(path: String, requiresAuth: Bool) async throws -> String? {
+        let req = try buildRequest(method: "GET", path: path, requiresAuth: requiresAuth)
+        do {
+            let (data, _) = try await execute(req)
+            return String(data: data, encoding: .utf8)
+        } catch let err as RokBotError {
+            if case .httpStatus = err {
+                return nil
+            }
+            throw err
+        }
+    }
+
     public func fetchCanvasFrameHTML(canvasId: String, theme: String = "light") async throws -> String? {
-        guard let base = await currentBaseURL() else { return nil }
-        guard var comps = URLComponents(url: base.appendingPathComponent("canvas/app/\(canvasId)/frame"), resolvingAgainstBaseURL: false) else { return nil }
-        comps.queryItems = [URLQueryItem(name: "theme", value: theme)]
-        guard let url = comps.url else { return nil }
-        var req = URLRequest(url: url)
-        if let token = await currentToken(), !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
+        let escapedId = try Self.validatedPathSegment(canvasId, label: "canvasId")
+        let path = "/canvas/app/\(escapedId)/frame?theme=\(urlQueryValueEscaped(theme))"
+        return try await fetchCanvasHTML(path: path, requiresAuth: true)
     }
 
     public func fetchPublicCanvasHTML(token: String, theme: String = "light") async throws -> String? {
-        guard let base = await currentBaseURL() else { return nil }
-        guard var comps = URLComponents(url: base.appendingPathComponent("canvas/\(token)"), resolvingAgainstBaseURL: false) else { return nil }
-        comps.queryItems = [URLQueryItem(name: "theme", value: theme)]
-        guard let url = comps.url else { return nil }
-        let (data, resp) = try await URLSession.shared.data(for: URLRequest(url: url))
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
+        let escapedToken = try Self.validatedPathSegment(token, label: "token")
+        let path = "/canvas/\(escapedToken)?theme=\(urlQueryValueEscaped(theme))"
+        return try await fetchCanvasHTML(path: path, requiresAuth: false)
     }
 
     // MARK: - `/local/*` Routes (§3)
@@ -1645,8 +2253,8 @@ public actor RokBotHTTPClient {
         context: String = "default",
         limit: Int = 6
     ) async throws -> WidgetDeckSnapshot? {
-        let qTz = urlEscaped(timeZone)
-        let qCtx = urlEscaped(context)
+        let qTz = urlQueryValueEscaped(timeZone)
+        let qCtx = urlQueryValueEscaped(context)
         let clampedLimit = max(1, min(12, limit))
         let json = try await getJSON("/local/widget/deck?tz=\(qTz)&ctx=\(qCtx)&limit=\(clampedLimit)")
         return WidgetDeckSnapshot(json: json)
@@ -1766,7 +2374,7 @@ public actor RokBotHTTPClient {
         do {
             let json = try await sendJSON(
                 "POST",
-                path: "/local/agents/\(urlEscaped(agentId))/model",
+                path: "/local/agents/\(urlPathSegmentEscaped(agentId))/model",
                 body: .object(body)
             )
             return SetBotModelRouteResult(json: json, fallbackAgentId: agentId)
@@ -1827,7 +2435,7 @@ public actor RokBotHTTPClient {
         do {
             let json = try await sendJSON(
                 "POST",
-                path: "/local/agents/\(urlEscaped(agentId))/voice-model",
+                path: "/local/agents/\(urlPathSegmentEscaped(agentId))/voice-model",
                 body: .object(body)
             )
             return SetBotVoiceModelRouteResult(json: json, fallbackAgentId: agentId)
@@ -1964,7 +2572,7 @@ public actor RokBotHTTPClient {
     }
 
     public func getAgentDraft(agentId: String) async throws -> RemoteAgentDraft? {
-        let json = try await getJSON("/local/agents/\(urlEscaped(agentId))/draft")
+        let json = try await getJSON("/local/agents/\(urlPathSegmentEscaped(agentId))/draft")
         return RemoteAgentDraft(json: json, fallbackAgentId: agentId)
     }
 
@@ -1978,7 +2586,7 @@ public actor RokBotHTTPClient {
         }
         let json = try await sendJSON(
             "PUT",
-            path: "/local/agents/\(urlEscaped(agentId))/draft",
+            path: "/local/agents/\(urlPathSegmentEscaped(agentId))/draft",
             body: .object(body)
         )
         return RemoteAgentDraft(json: json, fallbackAgentId: agentId)
@@ -1987,7 +2595,7 @@ public actor RokBotHTTPClient {
     public func clearAgentDraft(agentId: String) async throws {
         _ = try await sendJSON(
             "DELETE",
-            path: "/local/agents/\(urlEscaped(agentId))/draft",
+            path: "/local/agents/\(urlPathSegmentEscaped(agentId))/draft",
             body: nil
         )
     }
@@ -2001,10 +2609,10 @@ public actor RokBotHTTPClient {
     ) async throws -> [ActivityInboxItem] {
         var queryItems: [String] = ["limit=\(max(1, min(200, limit)))"]
         if let status, !status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            queryItems.append("status=\(urlEscaped(status))")
+            queryItems.append("status=\(urlQueryValueEscaped(status))")
         }
         if let agentId, !agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            queryItems.append("agentId=\(urlEscaped(agentId))")
+            queryItems.append("agentId=\(urlQueryValueEscaped(agentId))")
         }
         let path = "/local/activity-inbox?\(queryItems.joined(separator: "&"))"
         let json = try await getJSON(path)
@@ -2028,7 +2636,7 @@ public actor RokBotHTTPClient {
         }
         let json = try await sendJSON(
             "POST",
-            path: "/local/activity-inbox/\(urlEscaped(id))/state",
+            path: "/local/activity-inbox/\(urlPathSegmentEscaped(id))/state",
             body: .object(body)
         )
         if let itemJson = json["item"] {
@@ -2048,7 +2656,7 @@ public actor RokBotHTTPClient {
         }
         return try await sendJSON(
             "POST",
-            path: "/local/automations/\(urlEscaped(automationId))/rerun",
+            path: "/local/automations/\(urlPathSegmentEscaped(automationId))/rerun",
             body: .object(body)
         )
     }
@@ -2107,9 +2715,9 @@ public actor RokBotHTTPClient {
         workerId: String? = nil
     ) async throws -> JSONValue {
         let q = includeItems ? "1" : "0"
-        var path = "/local/context/\(urlEscaped(agentId))?includeItems=\(q)&category=all"
+        var path = "/local/context/\(urlPathSegmentEscaped(agentId))?includeItems=\(q)&category=all"
         if let workerId, !workerId.isEmpty {
-            path += "&workerId=\(urlEscaped(workerId))"
+            path += "&workerId=\(urlQueryValueEscaped(workerId))"
         }
         return try await getJSON(path)
     }
@@ -2129,7 +2737,7 @@ public actor RokBotHTTPClient {
         }
         return try await sendJSON(
             "POST",
-            path: "/local/context/\(urlEscaped(agentId))/compact",
+            path: "/local/context/\(urlPathSegmentEscaped(agentId))/compact",
             body: .object(body),
             timeout: 300
         )
@@ -2142,7 +2750,7 @@ public actor RokBotHTTPClient {
         }
         return try await sendJSON(
             "POST",
-            path: "/local/context/\(urlEscaped(agentId))/slim",
+            path: "/local/context/\(urlPathSegmentEscaped(agentId))/slim",
             body: .object(payload),
             timeout: 300
         )
@@ -2151,9 +2759,9 @@ public actor RokBotHTTPClient {
     public func compactWorkerContext(agentId: String, subagentId: String? = nil) async throws -> JSONValue {
         let path: String
         if let subagentId, !subagentId.isEmpty {
-            path = "/local/context/\(urlEscaped(agentId))/workers/\(urlEscaped(subagentId))/compact"
+            path = "/local/context/\(urlPathSegmentEscaped(agentId))/workers/\(urlPathSegmentEscaped(subagentId))/compact"
         } else {
-            path = "/local/context/\(urlEscaped(agentId))/workers/compact"
+            path = "/local/context/\(urlPathSegmentEscaped(agentId))/workers/compact"
         }
         return try await sendJSON(
             "POST",
@@ -2166,9 +2774,9 @@ public actor RokBotHTTPClient {
     public func resetWorkerContext(agentId: String, subagentId: String? = nil) async throws -> JSONValue {
         let path: String
         if let subagentId, !subagentId.isEmpty {
-            path = "/local/context/\(urlEscaped(agentId))/workers/\(urlEscaped(subagentId))/reset"
+            path = "/local/context/\(urlPathSegmentEscaped(agentId))/workers/\(urlPathSegmentEscaped(subagentId))/reset"
         } else {
-            path = "/local/context/\(urlEscaped(agentId))/workers/reset"
+            path = "/local/context/\(urlPathSegmentEscaped(agentId))/workers/reset"
         }
         return try await sendJSON(
             "POST",
@@ -2204,7 +2812,7 @@ public actor RokBotHTTPClient {
         }
         let json = try await sendJSON(
             "POST",
-            path: "/local/proactive/\(urlEscaped(agentId))/trigger",
+            path: "/local/proactive/\(urlPathSegmentEscaped(agentId))/trigger",
             body: .object(body),
             timeout: 90
         )
@@ -2219,7 +2827,7 @@ public actor RokBotHTTPClient {
     }
 
     public func getAgentTaskProgress(agentId: String) async throws -> JSONValue {
-        try await getJSON("/local/tasks/\(urlEscaped(agentId))")
+        try await getJSON("/local/tasks/\(urlPathSegmentEscaped(agentId))")
     }
 
     public func nudgeAgentTask(agentId: String, message: String? = nil) async throws -> JSONValue {
@@ -2227,7 +2835,7 @@ public actor RokBotHTTPClient {
         if let message = message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty {
             body["message"] = .string(message)
         }
-        return try await sendJSON("POST", path: "/local/tasks/\(urlEscaped(agentId))/nudge", body: .object(body), timeout: 30)
+        return try await sendJSON("POST", path: "/local/tasks/\(urlPathSegmentEscaped(agentId))/nudge", body: .object(body), timeout: 30)
     }
 
     public func fetchSuggestions(
@@ -2300,10 +2908,10 @@ public actor RokBotHTTPClient {
         QuickPhrasesResponse(json: try await addQuickPhrase(text: text))
     }
     public func updateQuickPhrase(id: String, text: String) async throws -> QuickPhrasesResponse {
-        let json = try await sendJSON("PUT", path: "/local/suggestions/phrases/\(urlEscaped(id))", body: .object(["text": .string(text)]))
+        let json = try await sendJSON("PUT", path: "/local/suggestions/phrases/\(urlPathSegmentEscaped(id))", body: .object(["text": .string(text)]))
         return QuickPhrasesResponse(json: json)
     }
-    public func deleteQuickPhrase(id: String) async throws -> JSONValue { try await sendJSON("DELETE", path: "/local/suggestions/phrases/\(urlEscaped(id))", body: nil) }
+    public func deleteQuickPhrase(id: String) async throws -> JSONValue { try await sendJSON("DELETE", path: "/local/suggestions/phrases/\(urlPathSegmentEscaped(id))", body: nil) }
     public func deleteQuickPhraseResponse(id: String) async throws -> QuickPhrasesResponse {
         QuickPhrasesResponse(json: try await deleteQuickPhrase(id: id))
     }
@@ -2334,7 +2942,7 @@ public actor RokBotHTTPClient {
     }
 
     public func listLibraryFiles(agentId: String) async throws -> [JSONValue] {
-        (try await getJSON("/local/files?agentId=\(urlEscaped(agentId))"))["files"]?.array ?? []
+        (try await getJSON("/local/files?agentId=\(urlQueryValueEscaped(agentId))"))["files"]?.array ?? []
     }
 
     public func uploadLibraryFile(agentId: String, fileName: String, contentType: String?, data: Data) async throws -> JSONValue {
@@ -2351,10 +2959,43 @@ public actor RokBotHTTPClient {
     }
 
     public func fetchLibraryFileContent(agentId: String, name: String) async throws -> (data: Data, contentType: String?) {
-        let path = "/local/files/content?agentId=\(urlEscaped(agentId))&name=\(urlEscaped(name))"
+        let path = "/local/files/content?agentId=\(urlQueryValueEscaped(agentId))&name=\(urlQueryValueEscaped(name))"
         let req = try buildRequest(method: "GET", path: path, body: nil, timeout: 60)
         let (data, resp) = try await execute(req)
         return (data, resp.value(forHTTPHeaderField: "Content-Type"))
+    }
+
+    public func downloadLibraryFileToTempFile(
+        agentId: String,
+        name: String,
+        sizeBytes: Int64? = nil,
+        updatedAt: String? = nil
+    ) async throws -> URL {
+        let safeName = name.replacingOccurrences(of: "/", with: "_")
+        let hostKey = currentHostCacheKey()
+        let digest = MediaDiskCache.sha256Hex("lib|\(hostKey)|\(agentId)|\(name)|\(sizeBytes ?? -1)|\(updatedAt ?? "")")
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rokbot_lib_\(digest.prefix(20))_\(safeName)")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value,
+           size > 0 {
+            return dest
+        }
+        let path = "/local/files/content?agentId=\(urlQueryValueEscaped(agentId))&name=\(urlQueryValueEscaped(name))"
+        let req = try buildRequest(method: "GET", path: path, body: nil, timeout: 90)
+        let part = dest.appendingPathExtension("part-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: part) }
+        let httpResp = try await transport.download(for: req, to: part)
+        guard (200...299).contains(httpResp.statusCode) else {
+            throw RokBotError.httpStatus(httpResp.statusCode, RokBotError.defaultMessage(for: httpResp.statusCode))
+        }
+        let dir = dest.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try? FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.moveItem(at: part, to: dest)
+        return dest
     }
 
     public func deleteLibraryFile(agentId: String, name: String) async throws {
@@ -2363,7 +3004,7 @@ public actor RokBotHTTPClient {
 
     public func getPlugins() async throws -> JSONValue { try await getJSON("/local/plugins") }
     public func searchMarketplace(query: String = "") async throws -> JSONValue {
-        try await getJSON("/local/plugins/marketplace?q=\(urlEscaped(query))")
+        try await getJSON("/local/plugins/marketplace?q=\(urlQueryValueEscaped(query))")
     }
     public func togglePlugin(machineId: String?, pluginId: String, enabled: Bool) async throws {
         var body: [String: JSONValue] = ["pluginId": .string(pluginId), "enabled": .bool(enabled)]
@@ -2382,12 +3023,12 @@ public actor RokBotHTTPClient {
     }
 
     public func getPluginRuntime(agentId: String = "main") async throws -> PluginRuntimePayload {
-        let json = try await getJSON("/local/plugins/runtime?agentId=\(urlEscaped(agentId))")
+        let json = try await getJSON("/local/plugins/runtime?agentId=\(urlQueryValueEscaped(agentId))")
         return PluginRuntimePayload(json: json)
     }
 
     public func getPluginMarketplace(query: String = "", category: String = "all") async throws -> [MarketplacePlugin] {
-        let json = try await getJSON("/local/plugins/marketplace?q=\(urlEscaped(query))&category=\(urlEscaped(category))")
+        let json = try await getJSON("/local/plugins/marketplace?q=\(urlQueryValueEscaped(query))&category=\(urlQueryValueEscaped(category))")
         let hiddenIds: Set<String> = [
             "hello-world",
             "workspace-notes",
@@ -2481,7 +3122,7 @@ public actor RokBotHTTPClient {
     public func updatePluginConfig(pluginId: String, config: [String: JSONValue]) async throws -> JSONValue {
         try await sendJSON(
             "PATCH",
-            path: "/local/plugins/\(urlEscaped(pluginId))/config",
+            path: "/local/plugins/\(urlPathSegmentEscaped(pluginId))/config",
             body: .object(["config": .object(config)])
         )
     }
@@ -2498,13 +3139,13 @@ public actor RokBotHTTPClient {
         if let slotId { body["slotId"] = .string(slotId) }
         if let agentId { body["agentId"] = .string(agentId) }
         if let payload { body["payload"] = .object(payload) }
-        let json = try await sendJSON("POST", path: "/local/plugins/\(urlEscaped(pluginId))/action", body: .object(body))
+        let json = try await sendJSON("POST", path: "/local/plugins/\(urlPathSegmentEscaped(pluginId))/action", body: .object(body))
         return PluginActionResult(json: json)
     }
 
     public func issuePluginUiTicket(pluginId: String) async throws -> (ticket: String, url: String) {
         let json = try await sendJSON("POST", path: "/local/plugins/ui-ticket", body: .object(["pluginId": .string(pluginId)]))
-        return (json["ticket"]?.text ?? "", json["url"]?.text ?? "/plugin-ui/\(urlEscaped(pluginId))/")
+        return (json["ticket"]?.text ?? "", json["url"]?.text ?? "/plugin-ui/\(urlPathSegmentEscaped(pluginId))/")
     }
 
     // MARK: - AGY Remote & Coding Workbench
@@ -2547,7 +3188,7 @@ public actor RokBotHTTPClient {
     }
 
     public func getWorkbenchSnapshot(machineId: String? = nil) async throws -> WorkbenchSnapshot {
-        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlQueryValueEscaped(machineId!))" : ""
         let json = try await getJSON("/local/plugins/coding-workbench/snapshot\(qs)")
         return WorkbenchSnapshot(json: json)
     }
@@ -2561,8 +3202,8 @@ public actor RokBotHTTPClient {
 
     public func browseWorkbenchDirectory(path: String? = nil, machineId: String? = nil) async throws -> WorkbenchBrowseResult {
         var queryItems: [String] = []
-        if let machineId, !machineId.isEmpty { queryItems.append("machineId=\(urlEscaped(machineId))") }
-        if let path, !path.isEmpty { queryItems.append("path=\(urlEscaped(path))") }
+        if let machineId, !machineId.isEmpty { queryItems.append("machineId=\(urlQueryValueEscaped(machineId))") }
+        if let path, !path.isEmpty { queryItems.append("path=\(urlQueryValueEscaped(path))") }
         let qs = queryItems.isEmpty ? "" : "?\(queryItems.joined(separator: "&"))"
         let json = try await getJSON("/local/plugins/coding-workbench/browse\(qs)")
         return WorkbenchBrowseResult(json: json)
@@ -2576,8 +3217,8 @@ public actor RokBotHTTPClient {
     }
 
     public func removeWorkbenchProject(projectId: String, machineId: String? = nil) async throws {
-        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
-        _ = try await sendJSON("DELETE", path: "/local/plugins/coding-workbench/projects/\(urlEscaped(projectId))\(qs)", body: nil)
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlQueryValueEscaped(machineId!))" : ""
+        _ = try await sendJSON("DELETE", path: "/local/plugins/coding-workbench/projects/\(urlPathSegmentEscaped(projectId))\(qs)", body: nil)
     }
 
     public func createWorkbenchThread(
@@ -2605,8 +3246,8 @@ public actor RokBotHTTPClient {
     }
 
     public func deleteWorkbenchThread(threadId: String, machineId: String? = nil) async throws {
-        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
-        _ = try await sendJSON("DELETE", path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))\(qs)", body: nil)
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlQueryValueEscaped(machineId!))" : ""
+        _ = try await sendJSON("DELETE", path: "/local/plugins/coding-workbench/threads/\(urlPathSegmentEscaped(threadId))\(qs)", body: nil)
     }
 
     public func sendWorkbenchTurn(
@@ -2628,7 +3269,7 @@ public actor RokBotHTTPClient {
         if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
         _ = try await sendJSON(
             "POST",
-            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/turn",
+            path: "/local/plugins/coding-workbench/threads/\(urlPathSegmentEscaped(threadId))/turn",
             body: .object(body)
         )
     }
@@ -2638,7 +3279,7 @@ public actor RokBotHTTPClient {
         if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
         _ = try await sendJSON(
             "POST",
-            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/interrupt",
+            path: "/local/plugins/coding-workbench/threads/\(urlPathSegmentEscaped(threadId))/interrupt",
             body: .object(body)
         )
     }
@@ -2652,15 +3293,15 @@ public actor RokBotHTTPClient {
         if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
         let json = try await sendJSON(
             "POST",
-            path: "/local/plugins/coding-workbench/approvals/\(urlEscaped(approvalId))",
+            path: "/local/plugins/coding-workbench/approvals/\(urlPathSegmentEscaped(approvalId))",
             body: .object(body)
         )
         return json["resolved"]?.bool ?? false
     }
 
     public func getWorkbenchDiff(threadId: String, machineId: String? = nil) async throws -> [WorkbenchDiffFile] {
-        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
-        let json = try await getJSON("/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/diff\(qs)")
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlQueryValueEscaped(machineId!))" : ""
+        let json = try await getJSON("/local/plugins/coding-workbench/threads/\(urlPathSegmentEscaped(threadId))/diff\(qs)")
         return (json["diffs"]?.array ?? []).compactMap(WorkbenchDiffFile.init(json:))
     }
 
@@ -2669,7 +3310,7 @@ public actor RokBotHTTPClient {
         if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
         let json = try await sendJSON(
             "POST",
-            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/discard",
+            path: "/local/plugins/coding-workbench/threads/\(urlPathSegmentEscaped(threadId))/discard",
             body: .object(body)
         )
         return (json["diffs"]?.array ?? []).compactMap(WorkbenchDiffFile.init(json:))
@@ -2680,7 +3321,7 @@ public actor RokBotHTTPClient {
         if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
         let json = try await sendJSON(
             "POST",
-            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/commit",
+            path: "/local/plugins/coding-workbench/threads/\(urlPathSegmentEscaped(threadId))/commit",
             body: .object(body)
         )
         return json["commit"]?.text ?? ""
@@ -2691,51 +3332,143 @@ public actor RokBotHTTPClient {
         if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
         let json = try await sendJSON(
             "POST",
-            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/command",
+            path: "/local/plugins/coding-workbench/threads/\(urlPathSegmentEscaped(threadId))/command",
             body: .object(body)
         )
         return json["item"].flatMap(WorkbenchItem.init(json:))
     }
 
-    public func streamWorkbenchEvents(machineId: String? = nil) -> AsyncStream<WorkbenchEvent> {
-        let base = self.baseURL
-        let tok = self.token
-        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+    public static let maxWorkbenchSSEBufferBytes = 16 * 1024 * 1024
+
+    private func buildWorkbenchEventsRequest(machineId: String?) -> URLRequest? {
+        guard let base = baseURL,
+              let baseScheme = base.scheme?.lowercased(),
+              (baseScheme == "http" || baseScheme == "https"),
+              let baseHost = base.host, !baseHost.isEmpty else {
+            return nil
+        }
+        let qs: String
+        if let machineId, !machineId.isEmpty {
+            qs = "?machineId=\(urlQueryValueEscaped(machineId))"
+        } else {
+            qs = ""
+        }
         let pathWithQuery = "/local/plugins/coding-workbench/events\(qs)"
+        guard let url = SSEStreamClient.buildStreamURL(baseURL: base, path: pathWithQuery),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        var req = URLRequest(url: url, timeoutInterval: 3600)
+        req.httpMethod = "GET"
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        req.setValue("1", forHTTPHeaderField: "x-sand-slim-avatars")
+        req.setValue("rokbot-ios/0.1", forHTTPHeaderField: "x-rokbot-client")
+        if let token, !token.isEmpty, isPairedHostURL(url) {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    private nonisolated static func closeStreamBytes(_ bytes: URLSession.AsyncBytes) async {
+        bytes.task.cancel()
+        do {
+            for try await _ in bytes {}
+        } catch {
+            // Expected NSURLErrorCancelled/CancellationError when closing early; draining releases Foundation's AsyncBytes task bridge so invalidateAndCancel() completes cleanly.
+        }
+    }
+
+    public func streamWorkbenchEvents(machineId: String? = nil) -> AsyncStream<WorkbenchEvent> {
         return AsyncStream { continuation in
-            let task = Task {
-                guard let base else {
+            let task = Task { [weak self] in
+                guard let self else {
                     continuation.finish()
                     return
                 }
-                guard let url = URL(string: "\(base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")))\(pathWithQuery)") else {
+                guard let req = await self.buildWorkbenchEventsRequest(machineId: machineId) else {
                     continuation.finish()
                     return
                 }
-                var req = URLRequest(url: url)
-                req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                if let tok, !tok.isEmpty {
-                    req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
-                }
-                req.timeoutInterval = 3600
+                let activeSession = await self.currentOrCreateStreamSession()
+                let maxBufferBytes = max(1, await self.maxWorkbenchSSEBufferBytesForTesting ?? Self.maxWorkbenchSSEBufferBytes)
+                let taskDelegate: (any URLSessionTaskDelegate)? = (activeSession.delegate is RedirectSanitizingSessionDelegate)
+                    ? nil
+                    : RedirectSanitizingSessionDelegate.shared
                 do {
-                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
-                    guard let httpRes = response as? HTTPURLResponse, (200..<300).contains(httpRes.statusCode) else {
-                        continuation.finish()
-                        return
-                    }
-                    var parser = SSELineParser()
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
-                        if let frame = parser.feed(line: line) {
-                            if (frame.event == nil || frame.event == "workbench"),
-                               let data = frame.data.data(using: .utf8),
-                               let json = try? JSONValue.decode(data),
-                               let evJson = json["event"],
-                               let ev = WorkbenchEvent(json: evJson) {
-                                continuation.yield(ev)
+                    let (bytes, response) = try await activeSession.bytes(for: req, delegate: taskDelegate)
+                    var shouldTriggerUnauthorized = false
+                    do {
+                        if let httpRes = response as? HTTPURLResponse {
+                            if httpRes.statusCode == 401 {
+                                shouldTriggerUnauthorized = true
+                            } else if (200..<300).contains(httpRes.statusCode) {
+                                var parser = SSELineParser()
+                                var lineBuffer = Data()
+                                var frameBytes = 0
+
+                                func emitIfWorkbench(_ frame: SSEFrame) {
+                                    guard (frame.event == nil || frame.event == "workbench"),
+                                          let data = frame.data.data(using: .utf8),
+                                          let json = try? JSONValue.decode(data),
+                                          let evJson = json["event"],
+                                          let ev = WorkbenchEvent(json: evJson) else {
+                                        return
+                                    }
+                                    continuation.yield(ev)
+                                }
+
+                                for try await byte in bytes {
+                                    if Task.isCancelled { break }
+                                    if byte == 0x0A {
+                                        let line = String(data: lineBuffer, encoding: .utf8) ?? ""
+                                        lineBuffer.removeAll(keepingCapacity: true)
+                                        let stripped = line.hasSuffix("\r") ? String(line.dropLast()) : line
+                                        if stripped.isEmpty {
+                                            frameBytes = 0
+                                        } else {
+                                            frameBytes += stripped.utf8.count
+                                            if frameBytes > maxBufferBytes {
+                                                break
+                                            }
+                                        }
+                                        if let frame = parser.feed(line: line) {
+                                            frameBytes = 0
+                                            emitIfWorkbench(frame)
+                                        }
+                                    } else {
+                                        if lineBuffer.count >= maxBufferBytes {
+                                            break
+                                        }
+                                        lineBuffer.append(byte)
+                                    }
+                                }
+
+                                if !Task.isCancelled && !lineBuffer.isEmpty && lineBuffer.count <= maxBufferBytes,
+                                   let tail = String(data: lineBuffer, encoding: .utf8),
+                                   frameBytes + tail.utf8.count <= maxBufferBytes {
+                                    if let frame = parser.feed(line: tail) {
+                                        emitIfWorkbench(frame)
+                                    }
+                                    if let trailing = parser.flush() {
+                                        emitIfWorkbench(trailing)
+                                    }
+                                } else if !Task.isCancelled && lineBuffer.isEmpty,
+                                          let trailing = parser.flush() {
+                                    emitIfWorkbench(trailing)
+                                }
                             }
                         }
+                    } catch {
+                        await Self.closeStreamBytes(bytes)
+                        throw error
+                    }
+                    await Self.closeStreamBytes(bytes)
+                    if shouldTriggerUnauthorized {
+                        await self.triggerUnauthorized()
                     }
                 } catch {
                     // stream ended or cancelled
@@ -2753,7 +3486,7 @@ public actor RokBotHTTPClient {
     public func listWebhooks(agentId: String? = nil) async throws -> [WebhookRecord] {
         let path: String
         if let agentId, !agentId.isEmpty {
-            path = "/local/webhooks?agentId=\(urlEscaped(agentId))"
+            path = "/local/webhooks?agentId=\(urlQueryValueEscaped(agentId))"
         } else {
             path = "/local/webhooks"
         }
@@ -2789,21 +3522,21 @@ public actor RokBotHTTPClient {
     }
 
     public func updateWebhook(id: String, patch: [String: JSONValue]) async throws -> WebhookRecord? {
-        let json = try await sendJSON("PATCH", path: "/local/webhooks/\(urlEscaped(id))", body: .object(patch))
+        let json = try await sendJSON("PATCH", path: "/local/webhooks/\(urlPathSegmentEscaped(id))", body: .object(patch))
         return json["webhook"].flatMap(WebhookRecord.init(json:))
     }
 
     public func deleteWebhook(id: String) async throws {
-        _ = try await sendJSON("DELETE", path: "/local/webhooks/\(urlEscaped(id))", body: nil)
+        _ = try await sendJSON("DELETE", path: "/local/webhooks/\(urlPathSegmentEscaped(id))", body: nil)
     }
 
     public func testWebhook(id: String) async throws -> WebhookDeliveryLog? {
-        let json = try await sendJSON("POST", path: "/local/webhooks/\(urlEscaped(id))/test", body: .object([:]))
+        let json = try await sendJSON("POST", path: "/local/webhooks/\(urlPathSegmentEscaped(id))/test", body: .object([:]))
         return json["delivery"].flatMap(WebhookDeliveryLog.init(json:))
     }
 
     public func getWebhookLogs(id: String) async throws -> [WebhookDeliveryLog] {
-        let json = try await getJSON("/local/webhooks/\(urlEscaped(id))/logs")
+        let json = try await getJSON("/local/webhooks/\(urlPathSegmentEscaped(id))/logs")
         return (json["logs"]?.array ?? []).compactMap(WebhookDeliveryLog.init(json:))
     }
 
@@ -2818,20 +3551,20 @@ public actor RokBotHTTPClient {
     }
 
     public func updateConnector(id: String, patch: [String: JSONValue]) async throws -> JSONValue {
-        try await sendJSON("PATCH", path: "/local/connectors/\(urlEscaped(id))", body: .object(patch))
+        try await sendJSON("PATCH", path: "/local/connectors/\(urlPathSegmentEscaped(id))", body: .object(patch))
     }
 
     public func deleteConnector(id: String) async throws {
-        _ = try await sendJSON("DELETE", path: "/local/connectors/\(urlEscaped(id))", body: nil)
+        _ = try await sendJSON("DELETE", path: "/local/connectors/\(urlPathSegmentEscaped(id))", body: nil)
     }
 
     public func testConnector(id: String) async throws -> ConnectorHealthResult {
-        let json = try await sendJSON("POST", path: "/local/connectors/\(urlEscaped(id))/test", body: .object([:]))
+        let json = try await sendJSON("POST", path: "/local/connectors/\(urlPathSegmentEscaped(id))/test", body: .object([:]))
         return ConnectorHealthResult(json: json, fallbackId: id)
     }
 
     public func toggleConnectorTool(connectorId: String, toolName: String, disabled: Bool) async throws {
-        _ = try await sendJSON("POST", path: "/local/connectors/\(urlEscaped(connectorId))/tools/toggle", body: .object([
+        _ = try await sendJSON("POST", path: "/local/connectors/\(urlPathSegmentEscaped(connectorId))/tools/toggle", body: .object([
             "toolName": .string(toolName),
             "disabled": .bool(disabled),
         ]))
@@ -2841,7 +3574,7 @@ public actor RokBotHTTPClient {
         var body: [String: JSONValue] = [:]
         if let label, !label.isEmpty { body["label"] = .string(label) }
         if let token, !token.isEmpty { body["token"] = .string(token) }
-        return try await sendJSON("POST", path: "/local/connectors/\(urlEscaped(connectorId))/accounts", body: .object(body))
+        return try await sendJSON("POST", path: "/local/connectors/\(urlPathSegmentEscaped(connectorId))/accounts", body: .object(body))
     }
 
     public func authorizeConnector(
@@ -2859,7 +3592,7 @@ public actor RokBotHTTPClient {
         if let redirectUri, !redirectUri.isEmpty {
             body["redirectUri"] = .string(redirectUri)
         }
-        let json = try await sendJSON("POST", path: "/local/connectors/\(urlEscaped(id))/authorize", body: .object(body))
+        let json = try await sendJSON("POST", path: "/local/connectors/\(urlPathSegmentEscaped(id))/authorize", body: .object(body))
         return ConnectorOAuthStartResponse(json: json)
     }
 
@@ -2871,7 +3604,7 @@ public actor RokBotHTTPClient {
     }
 
     public func removeConnectorAccount(connectorId: String, accountId: String) async throws {
-        _ = try await sendJSON("DELETE", path: "/local/connectors/\(urlEscaped(connectorId))/accounts/\(urlEscaped(accountId))", body: nil)
+        _ = try await sendJSON("DELETE", path: "/local/connectors/\(urlPathSegmentEscaped(connectorId))/accounts/\(urlPathSegmentEscaped(accountId))", body: nil)
     }
 
     public func importRokBotApp(json: JSONValue) async throws -> JSONValue {
@@ -2879,17 +3612,17 @@ public actor RokBotHTTPClient {
     }
 
     public func getBotToolPermissions(agentId: String) async throws -> BotToolPermissions {
-        let json = try await getJSON("/local/agents/\(urlEscaped(agentId))/tool-permissions")
+        let json = try await getJSON("/local/agents/\(urlPathSegmentEscaped(agentId))/tool-permissions")
         return BotToolPermissions(json: json, fallbackAgentId: agentId)
     }
 
     public func putBotToolPermissions(agentId: String, permissions: BotToolPermissions) async throws -> BotToolPermissions {
-        let json = try await sendJSON("PUT", path: "/local/agents/\(urlEscaped(agentId))/tool-permissions", body: permissions.toJSON())
+        let json = try await sendJSON("PUT", path: "/local/agents/\(urlPathSegmentEscaped(agentId))/tool-permissions", body: permissions.toJSON())
         return BotToolPermissions(json: json, fallbackAgentId: agentId)
     }
 
     public func triggerCuaAction(computerId: String, action: [String: JSONValue]) async throws -> JSONValue {
-        try await sendJSON("POST", path: "/local/computers/\(urlEscaped(computerId))/cua", body: .object(action))
+        try await sendJSON("POST", path: "/local/computers/\(urlPathSegmentEscaped(computerId))/cua", body: .object(action))
     }
 
     public func setComputerControlEnabled(_ enabled: Bool) async throws -> JSONValue {
@@ -2900,44 +3633,44 @@ public actor RokBotHTTPClient {
         var body: [String: JSONValue] = [:]
         if let cuaEnabled { body["cuaEnabled"] = .bool(cuaEnabled) }
         if let label { body["label"] = .string(label) }
-        return try await sendJSON("PATCH", path: "/local/computers/\(urlEscaped(computerId))", body: .object(body))
+        return try await sendJSON("PATCH", path: "/local/computers/\(urlPathSegmentEscaped(computerId))", body: .object(body))
     }
 
     public func emergencyStopComputer(computerId: String, reason: String = "ios") async throws -> JSONValue {
-        try await sendJSON("POST", path: "/local/computers/\(urlEscaped(computerId))/cua/stop", body: .object(["reason": .string(reason)]))
+        try await sendJSON("POST", path: "/local/computers/\(urlPathSegmentEscaped(computerId))/cua/stop", body: .object(["reason": .string(reason)]))
     }
 
     public func resetComputerEmergencyStop(computerId: String) async throws -> JSONValue {
-        try await sendJSON("POST", path: "/local/computers/\(urlEscaped(computerId))/cua/reset-stop", body: .object([:]))
+        try await sendJSON("POST", path: "/local/computers/\(urlPathSegmentEscaped(computerId))/cua/reset-stop", body: .object([:]))
     }
 
     public func getAgentSkills(agentId: String) async throws -> [JSONValue] {
-        let json = try await getJSON("/local/agents/\(urlEscaped(agentId))/skills")
+        let json = try await getJSON("/local/agents/\(urlPathSegmentEscaped(agentId))/skills")
         return json["skills"]?.array ?? json.array ?? []
     }
 
     public func saveAgentSkill(agentId: String, skillId: String?, name: String, content: String) async throws -> JSONValue {
         var body: [String: JSONValue] = ["name": .string(name), "content": .string(content)]
         if let skillId { body["skillId"] = .string(skillId) }
-        return try await sendJSON("POST", path: "/local/agents/\(urlEscaped(agentId))/skills", body: .object(body))
+        return try await sendJSON("POST", path: "/local/agents/\(urlPathSegmentEscaped(agentId))/skills", body: .object(body))
     }
 
     /// Deletes a skill. Tries the agent-scoped route first, then the flat `/local/skills/{id}` route.
     public func deleteAgentSkill(agentId: String, skillId: String) async throws {
         do {
-            _ = try await sendJSON("DELETE", path: "/local/agents/\(urlEscaped(agentId))/skills/\(urlEscaped(skillId))", body: nil)
+            _ = try await sendJSON("DELETE", path: "/local/agents/\(urlPathSegmentEscaped(agentId))/skills/\(urlPathSegmentEscaped(skillId))", body: nil)
         } catch {
-            _ = try await sendJSON("DELETE", path: "/local/skills/\(urlEscaped(skillId))", body: nil)
+            _ = try await sendJSON("DELETE", path: "/local/skills/\(urlPathSegmentEscaped(skillId))", body: nil)
         }
     }
 
     public func getSkillRevisions(agentId: String, skillId: String) async throws -> [JSONValue] {
-        let json = try await getJSON("/local/agents/\(urlEscaped(agentId))/skills/\(urlEscaped(skillId))/revisions")
+        let json = try await getJSON("/local/agents/\(urlPathSegmentEscaped(agentId))/skills/\(urlPathSegmentEscaped(skillId))/revisions")
         return json["revisions"]?.array ?? json.array ?? []
     }
 
     public func restoreSkillRevision(agentId: String, skillId: String, revisionId: String) async throws -> JSONValue {
-        try await sendJSON("POST", path: "/local/agents/\(urlEscaped(agentId))/skills/\(urlEscaped(skillId))/restore", body: .object([
+        try await sendJSON("POST", path: "/local/agents/\(urlPathSegmentEscaped(agentId))/skills/\(urlPathSegmentEscaped(skillId))/restore", body: .object([
             "revisionId": .string(revisionId),
         ]))
     }
@@ -2996,11 +3729,11 @@ public actor RokBotHTTPClient {
     }
 
     public func revokeMyDevice(deviceId: String) async throws {
-        _ = try await sendJSON("POST", path: "/local/devices/\(urlEscaped(deviceId))/revoke", body: .object([:]))
+        _ = try await sendJSON("POST", path: "/local/devices/\(urlPathSegmentEscaped(deviceId))/revoke", body: .object([:]))
     }
 
     public func getUsage(period: String = "today", timeZone: String = TimeZone.current.identifier) async throws -> JSONValue {
-        try await getJSON("/local/usage?timeZone=\(urlEscaped(timeZone))&period=\(urlEscaped(period))")
+        try await getJSON("/local/usage?timeZone=\(urlQueryValueEscaped(timeZone))&period=\(urlQueryValueEscaped(period))")
     }
 
     public func getUsageReport(
@@ -3109,7 +3842,7 @@ public actor RokBotHTTPClient {
 
     public func revokeSignedInDevice(deviceId: String) async throws {
         do {
-            _ = try await sendJSON("POST", path: "/local/devices/\(urlEscaped(deviceId))/revoke", body: .object([:]))
+            _ = try await sendJSON("POST", path: "/local/devices/\(urlPathSegmentEscaped(deviceId))/revoke", body: .object([:]))
         } catch let err as RokBotError where err.statusCode == 404 {
             _ = try await sendJSON("POST", path: "/api/revokeDevice", body: .object(["deviceId": .string(deviceId)]))
         }
@@ -3162,7 +3895,7 @@ public actor RokBotHTTPClient {
     }
 
     public func markNotificationRead(id: String) async throws {
-        _ = try await sendJSON("POST", path: "/notifications/\(urlEscaped(id))/read", body: .object([:]))
+        _ = try await sendJSON("POST", path: "/notifications/\(urlPathSegmentEscaped(id))/read", body: .object([:]))
     }
 
     public func markAllNotificationsRead() async throws {
@@ -3248,7 +3981,7 @@ public actor RokBotHTTPClient {
     public func respondIncomingCall(callId: String, action: String) async throws -> JSONValue {
         try await sendJSON(
             "POST",
-            path: "/local/voice/incoming/\(urlEscaped(callId))/respond",
+            path: "/local/voice/incoming/\(urlPathSegmentEscaped(callId))/respond",
             body: .object(["action": .string(action)]),
             timeout: 15
         )
@@ -3271,7 +4004,7 @@ public actor RokBotHTTPClient {
         }
         return try await sendJSON(
             "POST",
-            path: "/local/agents/\(urlEscaped(agentId))/proactive-call",
+            path: "/local/agents/\(urlPathSegmentEscaped(agentId))/proactive-call",
             body: .object(body),
             timeout: 20
         )
@@ -3596,7 +4329,7 @@ public actor RokBotHTTPClient {
         if let status { body["status"] = .string(status) }
         if let content { body["content"] = .string(content) }
         if let pinned { body["pinned"] = .bool(pinned) }
-        let resp = try await sendJSON("PATCH", path: "/local/memory/items/\(urlEscaped(id))", body: .object(body))
+        let resp = try await sendJSON("PATCH", path: "/local/memory/items/\(urlPathSegmentEscaped(id))", body: .object(body))
         guard let item = BotMemoryItem(json: resp["item"] ?? resp) else {
             throw RokBotError.invalidResponse("Invalid memory item response")
         }
@@ -3604,11 +4337,11 @@ public actor RokBotHTTPClient {
     }
 
     public func deleteMemoryItem(id: String) async throws {
-        _ = try await sendJSON("DELETE", path: "/local/memory/items/\(urlEscaped(id))", body: nil)
+        _ = try await sendJSON("DELETE", path: "/local/memory/items/\(urlPathSegmentEscaped(id))", body: nil)
     }
 
     public func extractAgentMemoryNow(agentId: String) async throws -> MemoryExtractResult {
-        let resp = try await sendJSON("POST", path: "/local/agents/\(urlEscaped(agentId))/memory/extract", body: .object([:]))
+        let resp = try await sendJSON("POST", path: "/local/agents/\(urlPathSegmentEscaped(agentId))/memory/extract", body: .object([:]))
         return MemoryExtractResult(json: resp)
     }
 
@@ -3629,7 +4362,7 @@ public actor RokBotHTTPClient {
         if let externalProviderEnabled { obj["externalProviderEnabled"] = .bool(externalProviderEnabled) }
         let resp = try await sendJSON(
             "PATCH",
-            path: "/local/agents/\(urlEscaped(agentId))/memory/settings",
+            path: "/local/agents/\(urlPathSegmentEscaped(agentId))/memory/settings",
             body: .object(obj)
         )
         if let polJson = resp["policy"] {
@@ -3746,7 +4479,7 @@ public actor RokBotHTTPClient {
         if let description {
             body["description"] = .string(description)
         }
-        let resp = try await sendJSON("PATCH", path: "/local/secrets/\(urlEscaped(id))", body: .object(body))
+        let resp = try await sendJSON("PATCH", path: "/local/secrets/\(urlPathSegmentEscaped(id))", body: .object(body))
         guard let item = VaultSecretItem(json: resp["secret"] ?? resp) else {
             throw RokBotError.invalidResponse("Invalid vault secret response")
         }
@@ -3754,13 +4487,13 @@ public actor RokBotHTTPClient {
     }
 
     public func revealVaultSecret(id: String) async throws -> VaultSecretRevealResult {
-        let resp = try await sendJSON("POST", path: "/local/secrets/\(urlEscaped(id))/reveal", body: .object([:]))
+        let resp = try await sendJSON("POST", path: "/local/secrets/\(urlPathSegmentEscaped(id))/reveal", body: .object([:]))
         let secret = resp["secret"].flatMap(VaultSecretItem.init(json:))
         return VaultSecretRevealResult(secret: secret, value: resp["value"]?.string ?? "")
     }
 
     public func deleteVaultSecret(id: String) async throws {
-        _ = try await sendJSON("DELETE", path: "/local/secrets/\(urlEscaped(id))", body: nil)
+        _ = try await sendJSON("DELETE", path: "/local/secrets/\(urlPathSegmentEscaped(id))", body: nil)
     }
 
     // MARK: - Helpers
@@ -3785,14 +4518,12 @@ public actor RokBotHTTPClient {
 
     private func bodyEncoded(_ value: JSONValue) throws -> Data { try value.encoded() }
 
-    private func urlEscaped(_ s: String) -> String {
-        s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
+    private func urlPathSegmentEscaped(_ s: String) -> String {
+        Self.urlPathSegmentEscaped(s)
     }
 
     private func urlQueryValueEscaped(_ s: String) -> String {
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "&=+#?/%")
-        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+        Self.urlQueryValueEscaped(s)
     }
 
     private func buildRequest(
@@ -3814,13 +4545,14 @@ public actor RokBotHTTPClient {
         req.httpMethod = method
         req.setValue("1", forHTTPHeaderField: "x-sand-slim-avatars")
         req.setValue("rokbot-ios/0.1", forHTTPHeaderField: "x-rokbot-client")
-        if requiresAuth {
+        let sameOrigin = Self.urlsMatchOrigin(url, effectiveBase) || isPairedHostURL(url)
+        if requiresAuth && sameOrigin {
             guard let token, !token.isEmpty else {
                 throw RokBotError.unauthorized("Missing bearer token")
             }
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if includeAdmin, let adminPassword, !adminPassword.isEmpty {
+        if includeAdmin && sameOrigin, let adminPassword, !adminPassword.isEmpty {
             req.setValue(adminPassword, forHTTPHeaderField: "x-rokbot-admin-password")
         }
         if let body {
@@ -3863,6 +4595,7 @@ public actor RokBotHTTPClient {
                let fallbackReq = rewrittenRequest(request, from: tc, to: direct) {
                 self.tailcatBaseURL = nil
                 self.baseURL = direct
+                syncCachedHostKey()
                 let handler = self.onTailcatFallback
                 Task { await handler?() }
                 let method = (request.httpMethod ?? "GET").uppercased()
@@ -3927,7 +4660,7 @@ public actor RokBotHTTPClient {
         // 1. Prefer paired Host configured update backend.
         if baseURL != nil, let token, !token.isEmpty {
             do {
-                let json = try await getJSON("/local/updates/\(urlEscaped(slug)).json\(query)")
+                let json = try await getJSON("/local/updates/\(urlPathSegmentEscaped(slug)).json\(query)")
                 if json["disabled"]?.bool == true {
                     hostExplicitlyDisabled = true
                     return nil
@@ -3945,7 +4678,7 @@ public actor RokBotHTTPClient {
         }
 
         // 2. Fallback to Cloudflare R2 update feed.
-        guard let cfURL = URL(string: "\(Self.defaultCloudflareUpdatesBase)/\(urlEscaped(slug)).json\(refresh ? "?t=\(Int(Date().timeIntervalSince1970))" : "")") else {
+        guard let cfURL = URL(string: "\(Self.defaultCloudflareUpdatesBase)/\(urlPathSegmentEscaped(slug)).json\(refresh ? "?t=\(Int(Date().timeIntervalSince1970))" : "")") else {
             return nil
         }
         var req = URLRequest(url: cfURL, timeoutInterval: 15)
@@ -4011,7 +4744,7 @@ public actor RokBotHTTPClient {
         }
         return try await sendJSON(
             "POST",
-            path: "/local/updates/computers/\(urlEscaped(computerId))/apply",
+            path: "/local/updates/computers/\(urlPathSegmentEscaped(computerId))/apply",
             body: .object(body),
             timeout: 30
         )

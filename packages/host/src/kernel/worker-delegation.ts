@@ -13,10 +13,12 @@ import {
 } from './engine/index.js';
 import type { PromptRole } from './prompt-assembler.js';
 import type { ChatMessage, ToolSpec } from './providers/types.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 import type { SentPrefixState } from './context-planner.js';
 import type { TurnRouteSnapshot } from './router.js';
 import type { PendingWorkLedger } from './turn-continuity.js';
 import type { WorkerActivity } from './worker-activity.js';
+import { sanitizeWorkerMessagesForResume } from './worker/lifecycle.js';
 import type { TurnAttachments } from './turn-attachments.js';
 import type { WorkerLoop } from './worker-loop.js';
 
@@ -35,6 +37,8 @@ interface WorkerDelegationDeps {
 /** Route worker requests, including sticky resumes, domain locks and workflow steps. */
 export class WorkerDelegation {
   private static readonly STICKY_WORKER_TTL_MS = 15 * 60 * 1000;
+  private static readonly STICKY_SWEEP_INTERVAL_MS = 60 * 1000;
+  private lastStickySweepAtMs = 0;
 
   constructor(private readonly deps: WorkerDelegationDeps) {}
 
@@ -44,6 +48,8 @@ export class WorkerDelegation {
     userId: string;
     prompt: string;
     subagentType: PromptRole;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     maxSteps?: number;
     fork?: boolean;
     worktree?: boolean;
@@ -61,6 +67,8 @@ export class WorkerDelegation {
     userId: string;
     prompt: string;
     subagentType: PromptRole;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     maxSteps?: number;
     wakeParent?: boolean;
     fork?: boolean;
@@ -70,7 +78,12 @@ export class WorkerDelegation {
     attachSourceUserContext?: boolean;
     notifyOnComplete?: boolean;
   }): { ok: boolean; subagentId?: string; status?: 'running'; error?: string } {
-    const { record } = this.deps.executeSubagentLoop({ ...params, background: true });
+    const isAutomation = params.role === 'automation' || Boolean(params.automationRun);
+    const { record } = this.deps.executeSubagentLoop({
+      ...params,
+      background: true,
+      ...(isAutomation && params.wakeParent === undefined ? { wakeParent: false } : {}),
+    });
     if (record.status === 'error') {
       return { ok: false, subagentId: record.id, error: record.error ?? 'Subagent rejected' };
     }
@@ -84,6 +97,8 @@ export class WorkerDelegation {
     parentAgentId: string;
     conversationAgentId: string;
     userId: string;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     awaitResult?: boolean;
     background?: boolean;
     timeoutMs?: number;
@@ -132,6 +147,7 @@ export class WorkerDelegation {
     } catch {
       priorMsgs = [];
     }
+    priorMsgs = sanitizeWorkerMessagesForResume(priorMsgs);
     priorMsgs.push({ role: 'user', content: params.message });
     const existingWorktree: WorktreeInfo | undefined =
       session.worktreePath && session.worktreeBranch && session.baseCommit
@@ -145,12 +161,16 @@ export class WorkerDelegation {
     const background =
       params.background === true ||
       (params.origin === 'voice' && params.awaitResult === false);
+    const isAutomation = params.role === 'automation' || Boolean(params.automationRun);
     const { record, promise } = this.deps.executeSubagentLoop({
       parentAgentId: session.parentAgentId,
       conversationAgentId: session.conversationAgentId,
       userId: params.userId,
       prompt: params.message,
       subagentType: (session.subagentType as PromptRole) || 'generalPurpose',
+      ...(params.role ? { role: params.role } : {}),
+      ...(params.automationRun ? { automationRun: params.automationRun } : {}),
+      ...(isAutomation ? { wakeParent: false } : {}),
       background,
       bubbleApprovals: params.bubbleApprovals ?? (params.origin !== 'voice' && background === true),
       resumeSessionId: session.id,
@@ -181,6 +201,8 @@ export class WorkerDelegation {
     agentId: string;
     conversationAgentId: string;
     userId: string;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     objective: string;
     acceptanceCriteria?: string;
     maxRounds?: number;
@@ -234,6 +256,8 @@ export class WorkerDelegation {
         userId: params.userId,
         prompt: workerPrompt,
         subagentType: 'generalPurpose',
+        ...(params.role ? { role: params.role } : {}),
+        ...(params.automationRun ? { automationRun: params.automationRun } : {}),
         background: false,
         wakeParent: false,
         bubbleApprovals: false,
@@ -305,6 +329,8 @@ export class WorkerDelegation {
     agentId: string;
     conversationAgentId: string;
     userId: string;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     spec: WorkflowSpec;
     signal?: AbortSignal;
   }): Promise<WorkflowResult> {
@@ -317,6 +343,8 @@ export class WorkerDelegation {
           userId: params.userId,
           prompt,
           subagentType: (subagentType === 'research' || subagentType === 'coding' ? subagentType : 'subagent') as PromptRole,
+          ...(params.role ? { role: params.role } : {}),
+          ...(params.automationRun ? { automationRun: params.automationRun } : {}),
           maxSteps: maxSteps ?? 12,
           fork: false,
           bubbleApprovals: false,
@@ -332,12 +360,29 @@ export class WorkerDelegation {
     );
   }
 
+  private sweepExpiredStickyWorkers(now = Date.now()): void {
+    if (now - this.lastStickySweepAtMs < WorkerDelegation.STICKY_SWEEP_INTERVAL_MS) return;
+    this.lastStickySweepAtMs = now;
+    const map = this.deps.workerActivity.lastStickyWorkerByConv;
+    if ('pruneExpired' in map && typeof (map as { pruneExpired?: (t?: number) => number }).pruneExpired === 'function') {
+      (map as { pruneExpired: (t?: number) => number }).pruneExpired(now);
+      return;
+    }
+    for (const [key, entry] of map.entries()) {
+      if (now - entry.settledAtMs > WorkerDelegation.STICKY_WORKER_TTL_MS) {
+        map.delete(key);
+      }
+    }
+  }
+
   getRecentStickyWorker(
     convId: string,
   ): { subagentId: string; summary: string; settledAtMs: number; worktreePath?: string } | null {
+    const now = Date.now();
+    this.sweepExpiredStickyWorkers(now);
     const rec = this.deps.workerActivity.lastStickyWorkerByConv.get(convId);
     if (!rec) return null;
-    if (Date.now() - rec.settledAtMs > WorkerDelegation.STICKY_WORKER_TTL_MS) {
+    if (now - rec.settledAtMs > WorkerDelegation.STICKY_WORKER_TTL_MS) {
       this.deps.workerActivity.lastStickyWorkerByConv.delete(convId);
       return null;
     }
@@ -353,6 +398,7 @@ export class WorkerDelegation {
     targetUserEntryId?: string;
     targetUserSeq?: number;
     targetUserPrompt?: string;
+    originRequestIds?: string[];
     handoff: {
       messages: ChatMessage[];
       sentState: SentPrefixState | null;
@@ -376,6 +422,7 @@ export class WorkerDelegation {
       ...(params.targetUserEntryId ? { targetUserEntryId: params.targetUserEntryId } : {}),
       ...(params.targetUserSeq ? { targetUserSeq: params.targetUserSeq } : {}),
       ...(params.targetUserPrompt ? { targetUserPrompt: params.targetUserPrompt } : {}),
+      ...(params.originRequestIds?.length ? { originRequestIds: params.originRequestIds } : {}),
       handoff: params.handoff,
     });
     if (record.status === 'error') {
@@ -391,6 +438,8 @@ export class WorkerDelegation {
     userId: string;
     prompt: string;
     subagentType: PromptRole;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     fork?: boolean;
     worktree?: boolean;
     background?: boolean;
@@ -412,6 +461,8 @@ export class WorkerDelegation {
         parentAgentId: params.parentAgentId,
         conversationAgentId: params.conversationAgentId,
         userId: params.userId,
+        ...(params.role ? { role: params.role } : {}),
+        ...(params.automationRun ? { automationRun: params.automationRun } : {}),
         awaitResult: params.background === false,
         ...(params.bubbleApprovals !== undefined ? { bubbleApprovals: params.bubbleApprovals } : {}),
       });
@@ -435,12 +486,16 @@ export class WorkerDelegation {
     const initialImages = !effectiveFork
       ? this.deps.turnAttachments.collectRecentTurnImages(params.conversationAgentId)
       : [];
+    const isAutomation = params.role === 'automation' || Boolean(params.automationRun);
     const { record, promise } = this.deps.executeSubagentLoop({
       parentAgentId: params.parentAgentId,
       conversationAgentId: params.conversationAgentId,
       userId: params.userId,
       prompt: params.prompt,
       subagentType: params.subagentType,
+      ...(params.role ? { role: params.role } : {}),
+      ...(params.automationRun ? { automationRun: params.automationRun } : {}),
+      ...(isAutomation ? { wakeParent: false } : {}),
       background,
       bubbleApprovals: params.bubbleApprovals ?? background === true,
       ...(effectiveFork ? { fork: true } : {}),
@@ -506,6 +561,8 @@ export class WorkerDelegation {
     parentAgentId: string;
     conversationAgentId: string;
     userId: string;
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
     subagentId?: string;
     message: string;
     awaitResult?: boolean;
@@ -527,6 +584,8 @@ export class WorkerDelegation {
       parentAgentId: params.parentAgentId,
       conversationAgentId: params.conversationAgentId,
       userId: params.userId,
+      ...(params.role ? { role: params.role } : {}),
+      ...(params.automationRun ? { automationRun: params.automationRun } : {}),
       awaitResult: params.awaitResult,
       timeoutMs: params.timeoutMs,
       ...(params.bubbleApprovals !== undefined ? { bubbleApprovals: params.bubbleApprovals } : {}),

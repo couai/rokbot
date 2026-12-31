@@ -1,5 +1,5 @@
 import type { AuthContext } from '../../auth/service.js';
-import { notFound, sendJson } from '../../util/http.js';
+import { badRequest, notFound, sendJson } from '../../util/http.js';
 import { renderCanvasShellHtml, renderSandboxedCanvasFrame } from '../canvas-compiler.js';
 import type { RequestContext } from './context.js';
 
@@ -81,7 +81,12 @@ export function handlePublicShares(ctx: RequestContext): boolean {
 
   const publicTemplateMatch = /^\/templates\/([^/]+)$/.exec(pathname);
   if (publicTemplateMatch && method === 'GET') {
-    const shareId = decodeURIComponent(publicTemplateMatch[1]!);
+    let shareId: string;
+    try {
+      shareId = decodeURIComponent(publicTemplateMatch[1]!);
+    } catch {
+      throw badRequest('invalid template share id');
+    }
     const row = services.db.db
       .prepare('SELECT id, share_id, name, title, description, payload_json, is_public, created_at_ms, updated_at_ms FROM bot_templates WHERE share_id = ? AND is_public = 1')
       .get(shareId) as Record<string, unknown> | undefined;
@@ -115,7 +120,12 @@ export function handleDeviceCanvas(ctx: RequestContext, auth: AuthContext): bool
   const { services, url: { pathname }, method } = ctx;
   const canvasAppMatch = /^\/canvas\/app\/([^/]+)(\/frame)?$/.exec(pathname);
   if (canvasAppMatch && method === 'GET') {
-    const canvasId = decodeURIComponent(canvasAppMatch[1]!);
+    let canvasId: string;
+    try {
+      canvasId = decodeURIComponent(canvasAppMatch[1]!);
+    } catch {
+      throw badRequest('invalid canvas id');
+    }
     const isFrame = Boolean(canvasAppMatch[2]);
     const row = services.db.db.prepare('SELECT * FROM canvases WHERE id = ?').get(canvasId) as Record<string, unknown> | undefined;
     let title = '';

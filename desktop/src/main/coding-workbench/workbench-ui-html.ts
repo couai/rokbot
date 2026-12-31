@@ -506,12 +506,21 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
   }
 
   function highlightLine(raw){
-    let s = esc(raw);
-    if (/^\\s*(\\/\\/|#)/.test(raw)) return '<span class="tk-cmt">' + s + '</span>';
-    s = s.replace(/(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;|\`[^\`]*?\`)/g, '<span class="tk-str">$1</span>');
-    s = s.replace(/\\b(const|let|var|function|return|if|else|for|while|async|await|import|export|from|type|interface|class|new|try|catch|throw|def|fn|pub|struct|enum)\\b/g, '<span class="tk-kw">$1</span>');
-    s = s.replace(/\\b(\\d+(?:\\.\\d+)?)\\b/g, '<span class="tk-num">$1</span>');
-    return s;
+    const text = String(raw ?? '');
+    if (/^\\s*(\\/\\/|#)/.test(text)) return '<span class="tk-cmt">' + esc(text) + '</span>';
+    const tokenRe = /("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`)|\\b(const|let|var|function|return|if|else|for|while|async|await|import|export|from|type|interface|class|new|try|catch|throw|def|fn|pub|struct|enum)\\b|\\b(\\d+(?:\\.\\d+)?)\\b/g;
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+      if (m.index > last) out += esc(text.slice(last, m.index));
+      if (m[1] !== undefined) out += '<span class="tk-str">' + esc(m[1]) + '</span>';
+      else if (m[2] !== undefined) out += '<span class="tk-kw">' + esc(m[2]) + '</span>';
+      else if (m[3] !== undefined) out += '<span class="tk-num">' + esc(m[3]) + '</span>';
+      last = tokenRe.lastIndex;
+    }
+    if (last < text.length) out += esc(text.slice(last));
+    return out;
   }
 
   function renderSidebar(){
@@ -571,7 +580,107 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
     $('selEffort').style.display = engId === 'codex' ? 'inline-block' : 'none';
   }
 
+  function renderTranscriptItemHtml(it){
+    const itemAttr = ' data-item-id="' + esc(it.id || '') + '"';
+    if (it.kind === 'user') {
+      const imgs = (it.images || []).map((im) => im.url ? '<img src="' + esc(apiUrl(im.url)) + '" alt="" />' : '').join('');
+      const cpBtn = it.checkpointId ? '<button class="cp-revert-link" data-revert-cp="' + esc(it.checkpointId) + '" title="' + esc(T('回滚到此轮之前', 'Revert before this turn')) + '">↶</button>' : '';
+      return '<div class="msg-user-row"' + itemAttr + '>' + cpBtn + '<div class="msg-user">' + esc(it.text) + (imgs ? '<div class="msg-user-imgs">' + imgs + '</div>' : '') + '</div></div>';
+    }
+    if (it.kind === 'assistant') {
+      return '<div class="msg-asst"' + itemAttr + '>' + renderMd(it.text) + '</div>';
+    }
+    if (it.kind === 'reasoning') {
+      return '<details class="reason-box"' + itemAttr + '><summary>' + esc(T('思考过程', 'Reasoning')) + '</summary><pre>' + esc(it.text) + '</pre></details>';
+    }
+    if (it.kind === 'command') {
+      const badge = it.exitCode !== undefined ? 'exit ' + it.exitCode : (it.status || '');
+      return '<div class="card-box"' + itemAttr + '><div class="card-head"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(it.title || it.command || 'cmd') + '</span><span style="color:var(--dim);flex-shrink:0">' + esc(badge) + '</span></div>' + (it.text ? '<pre class="card-body">' + esc(it.text) + '</pre>' : '') + '</div>';
+    }
+    if (it.kind === 'file_change') {
+      return '<div class="file-box"' + itemAttr + '><div class="fh">' + esc(it.title || T('文件变更', 'File changes')) + '</div><div class="fb">' + esc(it.text) + '</div></div>';
+    }
+    if (it.kind === 'approval') {
+      const pending = it.status === 'pending' && it.approvalId;
+      if (it.approvalKind === 'user_input' && Array.isArray(it.questions) && it.questions.length) {
+        const qs = it.questions.map((q) => {
+          const opts = Array.isArray(q.options) ? q.options.map((o) => '<button type="button" class="q-opt" data-qid="' + esc(q.id) + '" data-aid="' + esc(it.approvalId) + '" data-val="' + esc(o.label) + '">' + esc(o.label) + '</button>').join('') : '';
+          return '<div class="q-block"><div style="font-weight:600;font-size:12px">' + esc(q.header ? '[' + q.header + '] ' : '') + esc(q.question) + '</div>' + (opts ? '<div class="q-opts">' + opts + '</div>' : '') + (pending ? '<input class="inp" data-qinput="' + esc(it.approvalId + '::' + q.id) + '" placeholder="' + esc(T('输入回答…', 'Type answer…')) + '" />' : '<div style="font-size:11px;color:var(--muted)">' + esc((it.answers && it.answers[q.id]) || '') + '</div>') + '</div>';
+        }).join('');
+        return '<div class="approval-box"' + itemAttr + '><div class="approval-title">❓ ' + esc(it.title || T('需要回答', 'Input needed')) + '</div>' + qs +
+          (pending ? '<div style="display:flex;gap:6px"><button class="btn btn-sm btn-green" data-submit-ui="' + esc(it.approvalId) + '">' + esc(T('提交回答', 'Submit')) + '</button><button class="btn btn-sm btn-danger" data-app="' + esc(it.approvalId) + '" data-dec="decline">' + esc(T('跳过', 'Skip')) + '</button></div>' : '') + '</div>';
+      }
+      return '<div class="approval-box"' + itemAttr + '><div class="approval-title">⚠ ' + esc(it.title || T('需要审批', 'Approval required')) + '</div><pre class="approval-detail">' + esc(it.text) + '</pre>' +
+        (pending ? '<div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn btn-sm btn-green" data-app="' + esc(it.approvalId) + '" data-dec="accept">' + esc(T('允许一次', 'Allow once')) + '</button><button class="btn btn-sm" data-app="' + esc(it.approvalId) + '" data-dec="acceptForSession">' + esc(T('本会话允许', 'Allow session')) + '</button><button class="btn btn-sm btn-danger" data-app="' + esc(it.approvalId) + '" data-dec="decline">' + esc(T('拒绝', 'Decline')) + '</button></div>' : '<div style="font-size:11px;color:var(--muted)">' + esc(it.approvalDecision === 'decline' ? T('已拒绝', 'Declined') : T('已允许', 'Approved')) + '</div>') + '</div>';
+    }
+    if (it.kind === 'system') {
+      return '<div class="sys-box"' + itemAttr + '>' + esc(it.text) + '</div>';
+    }
+    return '<div class="err-box"' + itemAttr + '>' + esc(it.text) + '</div>';
+  }
+
+  const pendingDeltaItems = new Map();
+  let deltaFlushScheduled = false;
+
+  function findTranscriptItemNode(wrap, itemId){
+    const children = wrap.children;
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      if (children[i].getAttribute && children[i].getAttribute('data-item-id') === itemId) {
+        return children[i];
+      }
+    }
+    return null;
+  }
+
+  function patchStreamingItem(threadId, itemId){
+    if (threadId !== state.activeThreadId) return;
+    const t = activeThread();
+    if (!t) return;
+    const it = t.items.find((i) => i.id === itemId);
+    if (!it) return;
+    const wrap = $('transcript');
+    if (wrap.querySelector('.empty')) {
+      renderTranscript();
+      return;
+    }
+    const nearBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 140;
+    const existing = findTranscriptItemNode(wrap, itemId);
+    if (!existing) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderTranscriptItemHtml(it);
+      if (tmp.firstElementChild) wrap.appendChild(tmp.firstElementChild);
+    } else if (it.kind === 'assistant') {
+      existing.innerHTML = renderMd(it.text);
+    } else if (it.kind === 'reasoning') {
+      const pre = existing.querySelector('pre');
+      if (pre) pre.textContent = it.text || '';
+      else existing.innerHTML = '<summary>' + esc(T('思考过程', 'Reasoning')) + '</summary><pre>' + esc(it.text) + '</pre>';
+    } else {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderTranscriptItemHtml(it);
+      if (tmp.firstElementChild) existing.replaceWith(tmp.firstElementChild);
+    }
+    if (nearBottom) wrap.scrollTop = wrap.scrollHeight;
+  }
+
+  function scheduleDeltaPatch(threadId, itemId){
+    pendingDeltaItems.set(threadId + ':' + itemId, { threadId, itemId });
+    if (deltaFlushScheduled) return;
+    deltaFlushScheduled = true;
+    const flush = () => {
+      deltaFlushScheduled = false;
+      const batch = [...pendingDeltaItems.values()];
+      pendingDeltaItems.clear();
+      for (const entry of batch) {
+        patchStreamingItem(entry.threadId, entry.itemId);
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush);
+    else setTimeout(flush, 16);
+  }
+
   function renderTranscript(){
+    pendingDeltaItems.clear();
     const t = activeThread();
     const wrap = $('transcript');
     if (!t) {
@@ -600,43 +709,7 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
       return;
     }
     const nearBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 140;
-    wrap.innerHTML = t.items.map((it) => {
-      if (it.kind === 'user') {
-        const imgs = (it.images || []).map((im) => im.url ? '<img src="' + esc(apiUrl(im.url)) + '" alt="" />' : '').join('');
-        const cpBtn = it.checkpointId ? '<button class="cp-revert-link" data-revert-cp="' + esc(it.checkpointId) + '" title="' + esc(T('回滚到此轮之前', 'Revert before this turn')) + '">↶</button>' : '';
-        return '<div class="msg-user-row">' + cpBtn + '<div class="msg-user">' + esc(it.text) + (imgs ? '<div class="msg-user-imgs">' + imgs + '</div>' : '') + '</div></div>';
-      }
-      if (it.kind === 'assistant') {
-        return '<div class="msg-asst">' + renderMd(it.text) + '</div>';
-      }
-      if (it.kind === 'reasoning') {
-        return '<details class="reason-box"><summary>' + esc(T('思考过程', 'Reasoning')) + '</summary><pre>' + esc(it.text) + '</pre></details>';
-      }
-      if (it.kind === 'command') {
-        const badge = it.exitCode !== undefined ? 'exit ' + it.exitCode : (it.status || '');
-        return '<div class="card-box"><div class="card-head"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(it.title || it.command || 'cmd') + '</span><span style="color:var(--dim);flex-shrink:0">' + esc(badge) + '</span></div>' + (it.text ? '<pre class="card-body">' + esc(it.text) + '</pre>' : '') + '</div>';
-      }
-      if (it.kind === 'file_change') {
-        return '<div class="file-box"><div class="fh">' + esc(it.title || T('文件变更', 'File changes')) + '</div><div class="fb">' + esc(it.text) + '</div></div>';
-      }
-      if (it.kind === 'approval') {
-        const pending = it.status === 'pending' && it.approvalId;
-        if (it.approvalKind === 'user_input' && Array.isArray(it.questions) && it.questions.length) {
-          const qs = it.questions.map((q) => {
-            const opts = Array.isArray(q.options) ? q.options.map((o) => '<button type="button" class="q-opt" data-qid="' + esc(q.id) + '" data-aid="' + esc(it.approvalId) + '" data-val="' + esc(o.label) + '">' + esc(o.label) + '</button>').join('') : '';
-            return '<div class="q-block"><div style="font-weight:600;font-size:12px">' + esc(q.header ? '[' + q.header + '] ' : '') + esc(q.question) + '</div>' + (opts ? '<div class="q-opts">' + opts + '</div>' : '') + (pending ? '<input class="inp" data-qinput="' + esc(it.approvalId + '::' + q.id) + '" placeholder="' + esc(T('输入回答…', 'Type answer…')) + '" />' : '<div style="font-size:11px;color:var(--muted)">' + esc((it.answers && it.answers[q.id]) || '') + '</div>') + '</div>';
-          }).join('');
-          return '<div class="approval-box"><div class="approval-title">❓ ' + esc(it.title || T('需要回答', 'Input needed')) + '</div>' + qs +
-            (pending ? '<div style="display:flex;gap:6px"><button class="btn btn-sm btn-green" data-submit-ui="' + esc(it.approvalId) + '">' + esc(T('提交回答', 'Submit')) + '</button><button class="btn btn-sm btn-danger" data-app="' + esc(it.approvalId) + '" data-dec="decline">' + esc(T('跳过', 'Skip')) + '</button></div>' : '') + '</div>';
-        }
-        return '<div class="approval-box"><div class="approval-title">⚠ ' + esc(it.title || T('需要审批', 'Approval required')) + '</div><pre class="approval-detail">' + esc(it.text) + '</pre>' +
-          (pending ? '<div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn btn-sm btn-green" data-app="' + esc(it.approvalId) + '" data-dec="accept">' + esc(T('允许一次', 'Allow once')) + '</button><button class="btn btn-sm" data-app="' + esc(it.approvalId) + '" data-dec="acceptForSession">' + esc(T('本会话允许', 'Allow session')) + '</button><button class="btn btn-sm btn-danger" data-app="' + esc(it.approvalId) + '" data-dec="decline">' + esc(T('拒绝', 'Decline')) + '</button></div>' : '<div style="font-size:11px;color:var(--muted)">' + esc(it.approvalDecision === 'decline' ? T('已拒绝', 'Declined') : T('已允许', 'Approved')) + '</div>') + '</div>';
-      }
-      if (it.kind === 'system') {
-        return '<div class="sys-box">' + esc(it.text) + '</div>';
-      }
-      return '<div class="err-box">' + esc(it.text) + '</div>';
-    }).join('');
+    wrap.innerHTML = t.items.map(renderTranscriptItemHtml).join('');
     if (nearBottom) wrap.scrollTop = wrap.scrollHeight;
   }
 
@@ -834,6 +907,8 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
           t.items.push(ex);
         }
         ex.text += d.delta;
+        if (d.threadId === state.activeThreadId) scheduleDeltaPatch(d.threadId, d.itemId);
+        return;
       } else if (d.type === 'approval_requested' && d.approval) {
         if (!t.pendingApprovals.some((a) => a.id === d.approval.id)) t.pendingApprovals.push(d.approval);
         t.status = 'awaiting_approval';

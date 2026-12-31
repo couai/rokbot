@@ -3,6 +3,47 @@ import https from 'node:https';
 
 const PROBE_TIMEOUT_MS = 1_500;
 export const RPC_TIMEOUT_MS = 8_000;
+export const MAX_AGY_RPC_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+function readCappedResponseText(
+  req: http.ClientRequest,
+  res: http.IncomingMessage,
+  maxBytes: number,
+  onDone: (text: string) => void,
+  onError: (err: Error) => void,
+): void {
+  let settled = false;
+  const fail = (err: Error) => {
+    if (settled) return;
+    settled = true;
+    res.destroy();
+    req.destroy();
+    onError(err);
+  };
+  const declared = Number(res.headers['content-length'] ?? '0');
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    fail(new Error(`RPC response exceeded ${maxBytes} bytes`));
+    return;
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  res.on('data', (c: Buffer) => {
+    if (settled) return;
+    total += c.length;
+    if (total > maxBytes) {
+      chunks.length = 0;
+      fail(new Error(`RPC response exceeded ${maxBytes} bytes`));
+      return;
+    }
+    chunks.push(c);
+  });
+  res.on('end', () => {
+    if (settled) return;
+    settled = true;
+    onDone(Buffer.concat(chunks).toString('utf8'));
+  });
+  res.on('error', fail);
+}
 
 export interface AgyHttpJsonResult {
   status: number;
@@ -44,10 +85,17 @@ export function httpGetJson(
   baseUrl: string,
   reqPath: string,
   timeoutMs = PROBE_TIMEOUT_MS,
+  maxResponseBytes = MAX_AGY_RPC_RESPONSE_BYTES,
 ): Promise<AgyHttpJsonResult> {
   return new Promise((resolve, reject) => {
     const u = new URL(reqPath, baseUrl);
     const mod = u.protocol === 'https:' ? https : http;
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const req = mod.request(
       {
         hostname: u.hostname,
@@ -58,30 +106,35 @@ export function httpGetJson(
         headers: { Accept: 'application/json' },
       },
       (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8');
-          const status = res.statusCode ?? 0;
-          const { parsed, isHtml, parseError } = parseJsonResponse(text, status, u.toString());
-          if (status === 503 && isHtml) {
-            reject(new Error('Antigravity desktop hub is offline'));
-            return;
-          }
-          if (parseError) {
-            reject(new Error(parseError));
-            return;
-          }
-          if (isHtml) {
-            reject(new Error(`Unexpected HTML response from ${u.pathname} (HTTP ${status})`));
-            return;
-          }
-          resolve({ status, data: parsed ?? {} });
-        });
+        readCappedResponseText(
+          req,
+          res,
+          maxResponseBytes,
+          (text) => {
+            if (settled) return;
+            settled = true;
+            const status = res.statusCode ?? 0;
+            const { parsed, isHtml, parseError } = parseJsonResponse(text, status, u.toString());
+            if (status === 503 && isHtml) {
+              reject(new Error('Antigravity desktop hub is offline'));
+              return;
+            }
+            if (parseError) {
+              reject(new Error(parseError));
+              return;
+            }
+            if (isHtml) {
+              reject(new Error(`Unexpected HTML response from ${u.pathname} (HTTP ${status})`));
+              return;
+            }
+            resolve({ status, data: parsed ?? {} });
+          },
+          fail,
+        );
       },
     );
     req.on('timeout', () => req.destroy(new Error('probe timeout')));
-    req.on('error', reject);
+    req.on('error', fail);
     req.end();
   });
 }
@@ -92,11 +145,18 @@ export function httpPostJson(
   bodyObj: unknown,
   timeoutMs = 4_000,
   extraHeaders: Record<string, string> = {},
+  maxResponseBytes = MAX_AGY_RPC_RESPONSE_BYTES,
 ): Promise<AgyHttpJsonResult> {
   return new Promise((resolve, reject) => {
     const u = new URL(reqPath, baseUrl);
     const payload = Buffer.from(JSON.stringify(bodyObj ?? {}), 'utf8');
     const mod = u.protocol === 'https:' ? https : http;
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const req = mod.request(
       {
         hostname: u.hostname,
@@ -112,30 +172,35 @@ export function httpPostJson(
         },
       },
       (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8');
-          const status = res.statusCode ?? 0;
-          const { parsed, isHtml } = parseJsonResponse(text, status, u.toString());
-          if (isHtml) {
+        readCappedResponseText(
+          req,
+          res,
+          maxResponseBytes,
+          (text) => {
+            if (settled) return;
+            settled = true;
+            const status = res.statusCode ?? 0;
+            const { parsed, isHtml } = parseJsonResponse(text, status, u.toString());
+            if (isHtml) {
+              resolve({
+                status,
+                data: { raw: text, isHtml: true },
+                contentType: String(res.headers['content-type'] ?? ''),
+              });
+              return;
+            }
             resolve({
               status,
-              data: { raw: text, isHtml: true },
+              data: parsed ?? { raw: text },
               contentType: String(res.headers['content-type'] ?? ''),
             });
-            return;
-          }
-          resolve({
-            status,
-            data: parsed ?? { raw: text },
-            contentType: String(res.headers['content-type'] ?? ''),
-          });
-        });
+          },
+          fail,
+        );
       },
     );
     req.on('timeout', () => req.destroy(new Error('request timeout')));
-    req.on('error', reject);
+    req.on('error', fail);
     req.write(payload);
     req.end();
   });

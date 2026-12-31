@@ -82,6 +82,8 @@ export async function probeClaudeCli(options?: {
   };
 }
 
+export const MAX_CLAUDE_STDOUT_BUFFER_CHARS = 16 * 1024 * 1024;
+
 export interface ClaudeTurnCallbacks {
   onTextDelta: (text: string) => void;
   onReasoningDelta?: (text: string) => void;
@@ -120,6 +122,7 @@ export function runClaudeStreamTurn(params: {
 
   let cancelled = false;
   let buffer = '';
+  let discardingOversizedLine = false;
   const childEnv = buildCliProbeEnv(params.executable, stripParentAgentEnv(process.env));
   const resolved = resolveWindowsCommandSpawn(params.executable, args, { env: childEnv });
   const child: ChildProcessWithoutNullStreams = spawn(resolved.command, resolved.args, {
@@ -132,10 +135,17 @@ export function runClaudeStreamTurn(params: {
 
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
-    buffer += chunk;
+    if (discardingOversizedLine) {
+      const nlIdx = chunk.indexOf('\n');
+      if (nlIdx < 0) return;
+      buffer = chunk.slice(nlIdx + 1);
+      discardingOversizedLine = false;
+    } else {
+      buffer += chunk;
+    }
     let idx: number;
     while ((idx = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, idx).trim();
+      const line = idx > MAX_CLAUDE_STDOUT_BUFFER_CHARS ? '' : buffer.slice(0, idx).trim();
       buffer = buffer.slice(idx + 1);
       if (!line) continue;
       let msg: Record<string, unknown>;
@@ -178,6 +188,10 @@ export function runClaudeStreamTurn(params: {
           }
         }
       }
+    }
+    if (buffer.length > MAX_CLAUDE_STDOUT_BUFFER_CHARS) {
+      buffer = '';
+      discardingOversizedLine = true;
     }
   });
 

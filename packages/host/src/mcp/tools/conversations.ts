@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { stripThinkTagBlocks } from '../../kernel/providers/think-tag-filter.js';
-import { extractDocumentText, isRichDocumentExtension } from '../../util/doc-extract.js';
+import { extractDocumentText, isRichDocumentExtension, MAX_DOC_EXTRACT_BYTES } from '../../util/doc-extract.js';
 import { uuid } from '../../util/ids.js';
 import {
   assertMcpAgentAccess,
@@ -17,6 +17,26 @@ import { appendMcpNoteToChat, clip } from './shared.js';
 const IMAGE_INLINE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_TEXT_READ_BYTES = 64 * 1024;
+
+async function readBoundedAsync(absPath: string, maxBytes: number): Promise<Buffer> {
+  const handle = await fs.promises.open(absPath, 'r');
+  try {
+    const chunkSize = Math.min(256 * 1024, maxBytes);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total < maxBytes) {
+      const toRead = Math.min(chunkSize, maxBytes - total);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, total);
+      if (bytesRead <= 0) break;
+      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
 
 export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
   return {
@@ -274,7 +294,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             rawPath = row.file_path;
           }
           if (!rawPath) return errorTextResult('path or attachmentId is required');
-          const file = deps.attachments.resolveAttachmentFile(agent.id, rawPath);
+          const file = await deps.attachments.resolveAttachmentFileAsync(agent.id, rawPath);
           const extraBlocks: McpToolContentBlock[] = [];
           const meta: Record<string, unknown> = {
             ok: true,
@@ -286,24 +306,30 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
           };
 
           if (IMAGE_INLINE_MIMES.has(file.contentType) && file.size <= MAX_INLINE_IMAGE_BYTES) {
-            const buf = fs.readFileSync(file.absPath);
-            extraBlocks.push({
-              type: 'image',
-              data: buf.toString('base64'),
-              mimeType: file.contentType,
-            });
-            meta.returnedAs = 'image';
-            return jsonTextResult(meta, extraBlocks);
+            const buf = await readBoundedAsync(file.absPath, MAX_INLINE_IMAGE_BYTES + 1);
+            if (buf.length <= MAX_INLINE_IMAGE_BYTES) {
+              extraBlocks.push({
+                type: 'image',
+                data: buf.toString('base64'),
+                mimeType: file.contentType,
+              });
+              meta.returnedAs = 'image';
+              return jsonTextResult(meta, extraBlocks);
+            }
           }
 
           if (isRichDocumentExtension(file.name)) {
-            const buf = fs.readFileSync(file.absPath);
-            const extracted = extractDocumentText(buf, file.name);
-            if (extracted?.kind === 'text') {
-              meta.returnedAs = 'extracted-text';
-              meta.truncated = extracted.truncated;
-              meta.text = clip(extracted.text, MAX_TEXT_READ_BYTES);
-              return jsonTextResult(meta);
+            if (file.size <= MAX_DOC_EXTRACT_BYTES) {
+              const buf = await readBoundedAsync(file.absPath, MAX_DOC_EXTRACT_BYTES + 1);
+              if (buf.length <= MAX_DOC_EXTRACT_BYTES) {
+                const extracted = extractDocumentText(buf, file.name);
+                if (extracted?.kind === 'text') {
+                  meta.returnedAs = 'extracted-text';
+                  meta.truncated = extracted.truncated;
+                  meta.text = clip(extracted.text, MAX_TEXT_READ_BYTES);
+                  return jsonTextResult(meta);
+                }
+              }
             }
           }
 
@@ -314,10 +340,10 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             /\.(?:md|markdown|txt|log|json|ya?ml|toml|xml|csv|ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|swift|sql|sh|css|html)$/i.test(file.name);
           if (isText) {
             const cap = Math.max(256, Math.min(MAX_TEXT_READ_BYTES, Math.floor(Number(args.maxBytes ?? MAX_TEXT_READ_BYTES))));
-            const buf = fs.readFileSync(file.absPath);
+            const buf = await readBoundedAsync(file.absPath, cap + 1);
             const slice = buf.subarray(0, cap);
             meta.returnedAs = 'text';
-            meta.truncated = buf.length > cap;
+            meta.truncated = file.size > cap || buf.length > cap;
             meta.text = slice.toString('utf8');
             return jsonTextResult(meta);
           }

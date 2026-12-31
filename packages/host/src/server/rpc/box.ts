@@ -114,8 +114,13 @@ export async function focusBoxWindow({ deps, method, args, auth }: BoxCall): Pro
 export async function resizeBoxViewport({ deps, method, args, auth }: BoxCall): Promise<unknown> {
   const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, id);
-  const width = Math.max(320, Math.min(3840, optNum(args, 'width', method) ?? 1280));
-  const height = Math.max(240, Math.min(2160, optNum(args, 'height', method) ?? 800));
+  const rawWidth = optNum(args, 'width', method) ?? 1280;
+  const rawHeight = optNum(args, 'height', method) ?? 800;
+  if (!Number.isFinite(rawWidth) || !Number.isFinite(rawHeight)) {
+    throw badRequest(`${method}: width and height must be finite numbers`);
+  }
+  const width = Math.max(320, Math.min(3840, Math.round(rawWidth)));
+  const height = Math.max(240, Math.min(2160, Math.round(rawHeight)));
   const client = deps.boxManager.currentClientForOperation(
     await deps.boxManager.ensureClientForAgent(id, auth.user.id), id, auth.user.id,
   );

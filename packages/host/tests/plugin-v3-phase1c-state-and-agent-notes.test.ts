@@ -224,7 +224,7 @@ describe('Plugin Platform v3 Phase 1C: plugin_state, declarative state.* primiti
 
     const exampleDir = path.resolve(process.cwd(), '../../plugins/agent-notes');
     const manifestJson = JSON.parse(fs.readFileSync(path.join(exampleDir, 'rokbot-plugin.json'), 'utf8')) as Record<string, unknown>;
-    const installed = engine.createCustomPlugin({ manifest: manifestJson });
+    const installed = engine.createCustomPlugin({ manifest: manifestJson, allowBuiltinOverride: true });
     expect(installed.id).toBe('agent-notes');
     expect(installed.hasUi).toBe(true);
 

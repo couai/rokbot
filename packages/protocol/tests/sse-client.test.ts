@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { GOLDEN_SSE_EVENTS, SseHttpError, SseStreamClient, type SseFrame } from '../src/index.js';
+import {
+  DEFAULT_SSE_MAX_BUFFER_CHARS,
+  GOLDEN_SSE_EVENTS,
+  SseBufferLimitError,
+  SseHttpError,
+  SseSilenceTimeoutError,
+  SseStreamClient,
+  type SseFrame,
+} from '../src/index.js';
 
 function streamFromChunks(chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -249,5 +257,236 @@ describe('SseStreamClient', () => {
 
     expect(attempt).toBe(2);
     expect(seenForeground).toEqual(['1', '1']);
+  });
+
+  it('handles split CRLF across chunks and mixed \\r\\n / \\r / \\n delimiters without spurious blank dispatches', async () => {
+    const frames: SseFrame[] = [];
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        streamFromChunks([
+          'id: f-1\r',
+          '\ndata: line-1\r',
+          '\ndata: line-2\r',
+          '\n\r',
+          '\nid: f-2\revent: custom\rdata: cr-only\r\r',
+          'id: f-3\r\ndata: lf-only\n\n',
+        ]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+
+    const client = new SseStreamClient({
+      url: 'http://127.0.0.1:18080/events',
+      fetchImpl,
+      onFrame: (f) => {
+        frames.push(f);
+        if (frames.length >= 3) {
+          client.stop();
+        }
+      },
+    });
+
+    await client.start();
+
+    expect(frames).toEqual([
+      { id: 'f-1', data: 'line-1\nline-2' },
+      { id: 'f-2', event: 'custom', data: 'cr-only' },
+      { id: 'f-3', data: 'lf-only' },
+    ]);
+  });
+
+  it('scans large multi-line chunks in O(N) time', async () => {
+    const lineCount = 50_000;
+    const parts: string[] = [];
+    for (let i = 0; i < lineCount; i++) {
+      parts.push(`id: ev-${i}\ndata: {"n":${i}}\n\n`);
+    }
+    const bigChunk = parts.join('');
+    const frames: SseFrame[] = [];
+
+    const fetchImpl: typeof fetch = async () =>
+      new Response(streamFromChunks([bigChunk]), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+
+    const client = new SseStreamClient({
+      url: 'http://127.0.0.1:18080/events',
+      fetchImpl,
+      onFrame: (f) => {
+        frames.push(f);
+        if (frames.length === lineCount) {
+          client.stop();
+        }
+      },
+    });
+
+    const startedAt = Date.now();
+    await client.start();
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(frames).toHaveLength(lineCount);
+    expect(frames[0]).toEqual({ id: 'ev-0', data: '{"n":0}' });
+    expect(frames[lineCount - 1]).toEqual({ id: `ev-${lineCount - 1}`, data: `{"n":${lineCount - 1}}` });
+    expect(elapsedMs).toBeLessThan(5_000);
+  });
+
+  it('rejects oversized un-delimited SSE streams and frames at the 16 MiB cap', async () => {
+    // 1. Single un-delimited chunk exceeding DEFAULT_SSE_MAX_BUFFER_CHARS (16 MiB)
+    const errors1: unknown[] = [];
+    const oversizedChunk = 'x'.repeat(DEFAULT_SSE_MAX_BUFFER_CHARS + 1024);
+    const client1 = new SseStreamClient({
+      url: 'http://127.0.0.1:18080/events',
+      fetchImpl: async () =>
+        new Response(streamFromChunks([oversizedChunk]), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      onError: (err) => {
+        errors1.push(err);
+        client1.stop();
+      },
+    });
+    await client1.start();
+    expect(errors1).toHaveLength(1);
+    expect(errors1[0]).toBeInstanceOf(SseBufferLimitError);
+
+    // 2. Multi-chunk accumulation exceeding DEFAULT_SSE_MAX_BUFFER_CHARS without newline
+    const errors2: unknown[] = [];
+    const oneMib = 'y'.repeat(1024 * 1024);
+    const chunks17 = Array.from({ length: 17 }, () => oneMib);
+    const client2 = new SseStreamClient({
+      url: 'http://127.0.0.1:18080/events',
+      fetchImpl: async () =>
+        new Response(streamFromChunks(chunks17), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      onError: (err) => {
+        errors2.push(err);
+        client2.stop();
+      },
+    });
+    await client2.start();
+    expect(errors2).toHaveLength(1);
+    expect(errors2[0]).toBeInstanceOf(SseBufferLimitError);
+
+    // 3. Multi-line frame with data: lines but no blank-line dispatch exceeding cap
+    const errors3: unknown[] = [];
+    const line64k = `data: ${'z'.repeat(64 * 1024)}\n`;
+    const manyLines = Array.from({ length: 270 }, () => line64k);
+    const client3 = new SseStreamClient({
+      url: 'http://127.0.0.1:18080/events',
+      fetchImpl: async () =>
+        new Response(streamFromChunks(manyLines), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      onError: (err) => {
+        errors3.push(err);
+        client3.stop();
+      },
+    });
+    await client3.start();
+    expect(errors3).toHaveLength(1);
+    expect(errors3[0]).toBeInstanceOf(SseBufferLimitError);
+  });
+
+  it('unwinds stalled read() promptly on silenceTimeout reconnect and stop() even when stream never settles on abort', async () => {
+    // 1. silenceTimeout reconnect on a stalled stream whose read() never settles
+    const errors: unknown[] = [];
+    let attempt1 = 0;
+    let cancel1 = 0;
+    let release1 = 0;
+
+    const client1 = new SseStreamClient({
+      url: 'http://127.0.0.1:18080/events',
+      silenceTimeoutMs: 30,
+      initialRetryMs: 5,
+      jitterRatio: 0,
+      fetchImpl: async () => {
+        attempt1 += 1;
+        if (attempt1 === 1) {
+          return {
+            ok: true,
+            status: 200,
+            body: {
+              getReader: () => ({
+                read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => {}),
+                cancel: async () => {
+                  cancel1 += 1;
+                },
+                releaseLock: () => {
+                  release1 += 1;
+                },
+              }),
+            },
+          } as unknown as Response;
+        }
+        return new Response(
+          streamFromChunks([`id: ev-stalled-recovered\ndata: ${JSON.stringify(GOLDEN_SSE_EVENTS[0])}\n\n`]),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        );
+      },
+      onError: (err) => errors.push(err),
+      onEvent: () => {
+        client1.stop();
+      },
+    });
+
+    const silenceStartedAt = Date.now();
+    await client1.start();
+    expect(Date.now() - silenceStartedAt).toBeLessThan(1_000);
+    expect(attempt1).toBe(2);
+    expect(cancel1).toBe(1);
+    expect(release1).toBe(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(SseSilenceTimeoutError);
+
+    // 2. stop() on a stalled stream whose read() and cancel() never settle
+    let cancel2 = 0;
+    let release2 = 0;
+    let closed2 = false;
+    let signalOpened!: () => void;
+    const opened2 = new Promise<void>((resolve) => {
+      signalOpened = resolve;
+    });
+
+    const client2 = new SseStreamClient({
+      url: 'http://127.0.0.1:18080/events',
+      silenceTimeoutMs: 60_000,
+      fetchImpl: async () =>
+        ({
+          ok: true,
+          status: 200,
+          body: {
+            getReader: () => ({
+              read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => {}),
+              cancel: () => {
+                cancel2 += 1;
+                return new Promise<void>(() => {});
+              },
+              releaseLock: () => {
+                release2 += 1;
+              },
+            }),
+          },
+        }) as unknown as Response,
+      onOpen: () => {
+        signalOpened();
+      },
+      onClose: () => {
+        closed2 = true;
+      },
+    });
+
+    const runPromise = client2.start();
+    await opened2;
+    const stopStartedAt = Date.now();
+    client2.stop();
+    await runPromise;
+    expect(Date.now() - stopStartedAt).toBeLessThan(1_000);
+    expect(cancel2).toBe(1);
+    expect(release2).toBe(1);
+    expect(closed2).toBe(true);
   });
 });

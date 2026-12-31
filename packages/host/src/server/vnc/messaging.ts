@@ -47,82 +47,154 @@ export const MESSAGING_JS: string = `
     return bridges;
   }
 
-  var TRUSTED_PARENT_SCHEMES_RE = /^(?:https?|rokbot-app|rokbot-host|capacitor|ionic|app):\\/\\//i;
+  var LOOPBACK_ORIGIN_RE = /^https?:\\/\\/(?:127\\.0\\.0\\.1|localhost|\\[::1\\])(?::\\d+)?$/i;
+  var APP_SHELL_ORIGIN_RE = /^(?:capacitor:\\/\\/localhost|ionic:\\/\\/localhost|rokbot-app:\\/\\/app)(?::\\d+)?$/i;
   var learnedParentOrigin = '';
+
+  function getInjectedTrustedOrigins() {
+    var out = [];
+    try {
+      if (Array.isArray(window.__rokbotVncTrustedOrigins)) {
+        for (var i = 0; i < window.__rokbotVncTrustedOrigins.length; i++) {
+          var v = window.__rokbotVncTrustedOrigins[i];
+          if (typeof v === 'string' && v && v !== '*' && v !== 'null' && out.indexOf(v) === -1) {
+            out.push(v);
+          }
+        }
+      }
+    } catch (_e) {}
+    try {
+      if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+        var meta = document.querySelector('meta[name="rokbot-vnc-trusted-origins"]');
+        var raw = meta && typeof meta.getAttribute === 'function' ? meta.getAttribute('content') : '';
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            for (var j = 0; j < parsed.length; j++) {
+              var item = parsed[j];
+              if (typeof item === 'string' && item && item !== '*' && item !== 'null' && out.indexOf(item) === -1) {
+                out.push(item);
+              }
+            }
+          }
+        }
+      }
+    } catch (_e) {}
+    return out;
+  }
+
+  function isTrustedParentOrigin(origin) {
+    if (typeof origin !== 'string' || !origin || origin === 'null' || origin === '*') {
+      return false;
+    }
+    try {
+      var locOrigin = window.location && typeof window.location.origin === 'string' ? window.location.origin : '';
+      if (locOrigin && locOrigin !== 'null' && origin === locOrigin) {
+        return true;
+      }
+    } catch (_e) {}
+    var injected = getInjectedTrustedOrigins();
+    if (injected.indexOf(origin) !== -1) {
+      return true;
+    }
+    if (LOOPBACK_ORIGIN_RE.test(origin) || APP_SHELL_ORIGIN_RE.test(origin)) {
+      return true;
+    }
+    return false;
+  }
 
   function resolveExpectedParentOrigin() {
     try {
       var ancList = window.location && window.location.ancestorOrigins;
       if (ancList && ancList.length > 0) {
         var anc = String(ancList[0] || '');
-        if (anc && anc !== 'null' && TRUSTED_PARENT_SCHEMES_RE.test(anc)) {
+        if (isTrustedParentOrigin(anc)) {
           return anc;
         }
       }
     } catch (_e) {}
     try {
       var ref = document.referrer || '';
-      if (TRUSTED_PARENT_SCHEMES_RE.test(ref)) {
-        return new URL(ref).origin;
+      if (ref) {
+        var refOrigin = new URL(ref).origin;
+        if (isTrustedParentOrigin(refOrigin)) {
+          return refOrigin;
+        }
       }
     } catch (_e) {}
     return '';
   }
 
   function resolveParentTargetOrigin() {
-    if (learnedParentOrigin && learnedParentOrigin !== 'null') {
+    if (learnedParentOrigin && isTrustedParentOrigin(learnedParentOrigin)) {
       return learnedParentOrigin;
     }
     var expected = resolveExpectedParentOrigin();
     if (expected) return expected;
     try {
-      var ancList = window.location && window.location.ancestorOrigins;
-      if (ancList && ancList.length > 0 && ancList[0] === 'null') {
-        return '*';
-      }
-    } catch (_e) {}
-    try {
       if (window.parent && window.parent !== window) {
-        if (window.parent.location && window.parent.location.origin === window.location.origin) {
+        if (
+          window.parent.location &&
+          window.parent.location.origin &&
+          window.parent.location.origin !== 'null' &&
+          window.parent.location.origin === window.location.origin
+        ) {
           return window.location.origin;
         }
       }
-    } catch (_crossOrigin) {
-      return '*';
+    } catch (_crossOrigin) {}
+    try {
+      var locOrigin = window.location && typeof window.location.origin === 'string' ? window.location.origin : '';
+      if (locOrigin && locOrigin !== 'null') {
+        return locOrigin;
+      }
+    } catch (_e) {}
+    var injected = getInjectedTrustedOrigins();
+    if (injected.length > 0) {
+      return injected[0];
     }
-    return window.location.origin || '*';
+    return '';
   }
 
   function isTrustedParentMessageEvent(e) {
     if (!e) return false;
-    if (window.parent && window.parent !== window && e.source && e.source !== window.parent) {
+    if (window.parent && window.parent !== window && 'source' in e && e.source !== window.parent) {
       return false;
     }
-    var origin = typeof e.origin === 'string' ? e.origin : '';
-    if (!origin) return true;
-    if (origin === 'null') {
-      return !window.parent || window.parent === window || e.source === window.parent;
+    if (typeof e.origin !== 'string') {
+      return !window.parent || window.parent === window || !('source' in e) || e.source === window.parent;
     }
-    if (origin === window.location.origin) return true;
-    if (TRUSTED_PARENT_SCHEMES_RE.test(origin)) {
-      var expected = resolveExpectedParentOrigin();
-      if (expected && origin !== expected) {
-        return false;
-      }
-      if (window.parent && window.parent !== window && e.source === window.parent) {
-        learnedParentOrigin = origin;
-      }
-      return true;
+    var origin = e.origin;
+    if (!origin || origin === 'null') {
+      return false;
     }
-    return false;
+    if (!isTrustedParentOrigin(origin)) {
+      return false;
+    }
+    var expected = resolveExpectedParentOrigin();
+    if (expected && origin !== expected) {
+      return false;
+    }
+    if (window.parent && window.parent !== window && e.source === window.parent) {
+      learnedParentOrigin = origin;
+    }
+    return true;
+  }
+
+  function postToParent(msg) {
+    try {
+      if (window.parent && window.parent !== window) {
+        var targetOrigin = resolveParentTargetOrigin();
+        var hasStringLocOrigin = window.location && typeof window.location.origin === 'string';
+        if (targetOrigin || !hasStringLocOrigin) {
+          window.parent.postMessage(msg, targetOrigin);
+        }
+      }
+    } catch (_e) {}
   }
 
   function postBridgeEvent(msg, androidMethod) {
-    try {
-      if (window.parent && window.parent !== window) {
-        window.parent.postMessage(msg, resolveParentTargetOrigin());
-      }
-    } catch (_e) {}
+    postToParent(msg);
     try {
       var bridges = getAndroidBridges();
       for (var i = 0; i < bridges.length; i++) {
@@ -162,11 +234,7 @@ export const MESSAGING_JS: string = `
       syncControls();
     }
     var state = buildFullState();
-    try {
-      if (window.parent && window.parent !== window) {
-        window.parent.postMessage(state, resolveParentTargetOrigin());
-      }
-    } catch (_e) {}
+    postToParent(state);
     try {
       var bridges = getAndroidBridges();
       for (var i = 0; i < bridges.length; i++) {

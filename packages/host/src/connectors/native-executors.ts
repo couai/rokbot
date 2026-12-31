@@ -1,10 +1,174 @@
+import { createHash } from 'node:crypto';
+import dns from 'node:dns/promises';
 import type { FetchLike } from '../kernel/providers/types.js';
-import { assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseText,
+  type DnsLookupFn,
+} from '../util/ssrf.js';
 import type { DeclarativeHttpActionDef } from './catalog.js';
 import { applyHttpActionProjection } from './http-actions.js';
 
+const NATIVE_FETCH = globalThis.fetch;
+const NATIVE_DNS_LOOKUP = dns.lookup;
 const MAX_RESPONSE_BYTES = 256 * 1024;
+const MAX_RAW_RESPONSE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+const FEISHU_TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
+export const FEISHU_TENANT_TOKEN_CACHE_MAX_ENTRIES = 512;
+const BLOCKED_HTTP_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'upgrade',
+  'te',
+  'trailer',
+  'proxy-authorization',
+  'proxy-connection',
+]);
 const feishuTenantTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
+
+export function clearFeishuTenantTokenCache(): void {
+  feishuTenantTokenCache.clear();
+}
+
+function getCachedFeishuToken(cacheKey: string, now = Date.now()): string | null {
+  const cached = feishuTenantTokenCache.get(cacheKey);
+  if (!cached) return null;
+  if (cached.expiresAtMs - now <= FEISHU_TOKEN_REFRESH_MARGIN_MS) {
+    feishuTenantTokenCache.delete(cacheKey);
+    return null;
+  }
+  // Refresh LRU recency
+  feishuTenantTokenCache.delete(cacheKey);
+  feishuTenantTokenCache.set(cacheKey, cached);
+  return cached.token;
+}
+
+function pruneExpiredFeishuTokens(now = Date.now()): void {
+  for (const [key, entry] of feishuTenantTokenCache) {
+    if (entry.expiresAtMs - now <= FEISHU_TOKEN_REFRESH_MARGIN_MS) {
+      feishuTenantTokenCache.delete(key);
+    }
+  }
+}
+
+function setCachedFeishuToken(cacheKey: string, token: string, expiresAtMs: number, now = Date.now()): void {
+  pruneExpiredFeishuTokens(now);
+  if (expiresAtMs - now <= FEISHU_TOKEN_REFRESH_MARGIN_MS) {
+    feishuTenantTokenCache.delete(cacheKey);
+    return;
+  }
+  if (feishuTenantTokenCache.has(cacheKey)) {
+    feishuTenantTokenCache.delete(cacheKey);
+  }
+  while (feishuTenantTokenCache.size >= FEISHU_TENANT_TOKEN_CACHE_MAX_ENTRIES) {
+    const oldestKey = feishuTenantTokenCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    feishuTenantTokenCache.delete(oldestKey);
+  }
+  feishuTenantTokenCache.set(cacheKey, { token, expiresAtMs });
+}
+
+function isCustomFetchImpl(fetchImpl: FetchLike | undefined): boolean {
+  return Boolean(
+    fetchImpl &&
+      fetchImpl !== (globalThis.fetch as unknown as FetchLike) &&
+      fetchImpl !== (NATIVE_FETCH as unknown as FetchLike),
+  );
+}
+
+function wrapNoRedirectFetch(fetchFn: FetchLike): FetchLike {
+  return async (target, init = {}) => {
+    let res: Response;
+    try {
+      res = await fetchFn(target, { ...init, redirect: 'error' });
+    } catch (err) {
+      const causeMsg =
+        err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object' && 'message' in err.cause
+          ? String((err.cause as { message?: unknown }).message ?? '')
+          : '';
+      if (/unexpected redirect/i.test(causeMsg)) {
+        throw Object.assign(new Error(causeMsg || 'unexpected redirect'), {
+          cause: { message: causeMsg || 'unexpected redirect' },
+        });
+      }
+      throw err;
+    }
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
+}
+
+async function resolveSafeFetch(
+  rawUrl: string,
+  fetchImpl: FetchLike | undefined,
+  opts: {
+    allowLocalhost?: boolean;
+    allowPrivateNetworks?: boolean;
+    lookupFn?: DnsLookupFn;
+  } = {},
+): Promise<{ url: URL; fetchFn: FetchLike }> {
+  const { allowLocalhost = false, allowPrivateNetworks = false, lookupFn } = opts;
+  const customFetch = isCustomFetchImpl(fetchImpl);
+  const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+
+  if (customFetch && !lookupFn && !isMockedDns) {
+    const parsed = assertSafeEndpointUrlSync(rawUrl, allowLocalhost, allowPrivateNetworks);
+    return { url: parsed, fetchFn: wrapNoRedirectFetch(fetchImpl!) };
+  }
+
+  const { url, addresses } = await assertSafeFetchAddresses(
+    rawUrl,
+    allowLocalhost,
+    lookupFn,
+    allowPrivateNetworks,
+  );
+  if (customFetch) {
+    return { url, fetchFn: wrapNoRedirectFetch(fetchImpl!) };
+  }
+  return { url, fetchFn: createPinnedFetch(addresses) as FetchLike };
+}
+
+function sanitizeHeaderValue(value: string): string {
+  return value.replace(/[\r\n\0]+/g, '');
+}
+
+function isAllowedHeaderName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed || /[\r\n\0:]/.test(trimmed)) return false;
+  return !BLOCKED_HTTP_HEADERS.has(trimmed.toLowerCase());
+}
+
+function scrubSecretsFromText(text: string, secrets: readonly string[], secretQueryParamNames: readonly string[] = []): string {
+  let out = text;
+  for (const rawSecret of secrets) {
+    const s = rawSecret.trim();
+    if (!s) continue;
+    out = out.split(s).join('[REDACTED]');
+    const encoded = encodeURIComponent(s);
+    if (encoded && encoded !== s) {
+      out = out.split(encoded).join('[REDACTED]');
+    }
+  }
+  out = out.replace(/(\/bot)([^/\s?]+)(\/)/gi, '$1[REDACTED]$3');
+  for (const param of secretQueryParamNames) {
+    const clean = param.trim();
+    if (!clean) continue;
+    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(`([?&]${escaped}=)([^&#\\s]+)`, 'gi'), '$1[REDACTED]');
+  }
+  return out;
+}
 
 function clampResponse(raw: unknown): unknown {
   const s = JSON.stringify(raw ?? null);
@@ -14,15 +178,68 @@ function clampResponse(raw: unknown): unknown {
   return raw;
 }
 
+function throwScrubbedFetchError(
+  err: unknown,
+  secrets: readonly string[],
+  secretQueryParamNames: readonly string[] = [],
+): never {
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const scrubbed = scrubSecretsFromText(rawMsg, secrets, secretQueryParamNames);
+  if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+    throw Object.assign(new Error(scrubbed), { name: err.name });
+  }
+  throw new Error(scrubbed);
+}
+
+function throwIfAborted(signal: AbortSignal | undefined, fallbackMessage: string): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error && (reason.name === 'AbortError' || reason.name === 'TimeoutError')) {
+    throw reason;
+  }
+  const msg =
+    reason instanceof Error
+      ? reason.message || fallbackMessage
+      : typeof reason === 'string' && reason.trim()
+        ? reason
+        : fallbackMessage;
+  throw Object.assign(new Error(msg), { name: 'AbortError' });
+}
+
+function combineRequestSignal(signal?: AbortSignal, timeoutMs = DEFAULT_HTTP_TIMEOUT_MS): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
 async function fetchJsonSafe(
   fetchImpl: FetchLike,
   url: string,
   init: RequestInit,
   lookupFn?: DnsLookupFn,
+  secrets: readonly string[] = [],
 ): Promise<{ ok: boolean; status: number; data: unknown; text: string }> {
-  await assertSafeFetchUrl(url, false, lookupFn);
-  const resp = await fetchImpl(url, { ...init, redirect: 'error' });
-  const text = await resp.text();
+  throwIfAborted(init.signal ?? undefined, 'Connector HTTP request aborted');
+  let safeUrl: URL;
+  let fetchFn: FetchLike;
+  try {
+    ({ url: safeUrl, fetchFn } = await resolveSafeFetch(url, fetchImpl, { lookupFn }));
+  } catch (err) {
+    throwScrubbedFetchError(err, secrets);
+  }
+  let resp: Response;
+  try {
+    resp = await fetchFn(safeUrl.toString(), {
+      ...init,
+      redirect: 'error',
+      signal: combineRequestSignal(init.signal ?? undefined),
+    });
+  } catch (err) {
+    throwScrubbedFetchError(err, secrets);
+  }
+  const { text } = await readBoundedResponseText(resp, MAX_RAW_RESPONSE_BYTES, {
+    throwOnExceed: false,
+    label: 'Connector HTTP response',
+  });
   let data: unknown = null;
   try {
     data = text ? JSON.parse(text) : null;
@@ -44,6 +261,7 @@ async function resolveFeishuToken(
   creds: Record<string, unknown>,
   fetchImpl: FetchLike,
   lookupFn?: DnsLookupFn,
+  signal?: AbortSignal,
 ): Promise<{ token: string; baseUrl: string }> {
   const baseUrl = feishuBaseUrl(typeof creds.region === 'string' ? creds.region : undefined);
   const userTok = typeof creds.accessToken === 'string' ? creds.accessToken.trim() : '';
@@ -55,10 +273,11 @@ async function resolveFeishuToken(
   if (!appId || !appSecret) {
     throw new Error('Feishu/Lark requires either User Access Token or App ID + App Secret');
   }
-  const cacheKey = `${baseUrl}::${appId}`;
-  const cached = feishuTenantTokenCache.get(cacheKey);
-  if (cached && cached.expiresAtMs - Date.now() > 5 * 60_000) {
-    return { token: cached.token, baseUrl };
+  const secretHash = createHash('sha256').update(appSecret).digest('hex');
+  const cacheKey = `${baseUrl}::${appId}::${secretHash}`;
+  const cachedToken = getCachedFeishuToken(cacheKey);
+  if (cachedToken) {
+    return { token: cachedToken, baseUrl };
   }
   const res = await fetchJsonSafe(
     fetchImpl,
@@ -67,8 +286,10 @@ async function resolveFeishuToken(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+      signal,
     },
     lookupFn,
+    [appSecret],
   );
   const obj = (res.data ?? {}) as Record<string, unknown>;
   if (!res.ok || (obj.code !== undefined && obj.code !== 0)) {
@@ -76,8 +297,9 @@ async function resolveFeishuToken(
   }
   const token = String(obj.tenant_access_token ?? '').trim();
   if (!token) throw new Error('Feishu auth response missing tenant_access_token');
-  const expireSec = typeof obj.expire === 'number' ? obj.expire : 7200;
-  feishuTenantTokenCache.set(cacheKey, { token, expiresAtMs: Date.now() + expireSec * 1000 });
+  const expireSec = typeof obj.expire === 'number' && Number.isFinite(obj.expire) ? obj.expire : 7200;
+  const now = Date.now();
+  setCachedFeishuToken(cacheKey, token, now + expireSec * 1000, now);
   return { token, baseUrl };
 }
 
@@ -114,6 +336,7 @@ export async function executeFeishuTool(
   creds: Record<string, unknown>,
   fetchImpl: FetchLike,
   lookupFn?: DnsLookupFn,
+  signal?: AbortSignal,
 ): Promise<{ output: unknown; isError?: boolean } | null> {
   const SUPPORTED = new Set([
     'feishu_list_chats',
@@ -125,7 +348,7 @@ export async function executeFeishuTool(
   ]);
   if (!SUPPORTED.has(toolName)) return null;
 
-  const { token, baseUrl } = await resolveFeishuToken(creds, fetchImpl, lookupFn);
+  const { token, baseUrl } = await resolveFeishuToken(creds, fetchImpl, lookupFn, signal);
   const authHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
   if (toolName === 'feishu_list_chats') {
@@ -133,7 +356,7 @@ export async function executeFeishuTool(
     const res = await fetchJsonSafe(
       fetchImpl,
       `${baseUrl}/open-apis/im/v1/chats?page_size=${pageSize}`,
-      { method: 'GET', headers: authHeaders },
+      { method: 'GET', headers: authHeaders, signal },
       lookupFn,
     );
     const code = (res.data as Record<string, unknown> | null)?.code;
@@ -158,6 +381,7 @@ export async function executeFeishuTool(
           msg_type: 'text',
           content: JSON.stringify({ text }),
         }),
+        signal,
       },
       lookupFn,
     );
@@ -172,7 +396,7 @@ export async function executeFeishuTool(
     const res = await fetchJsonSafe(
       fetchImpl,
       `${baseUrl}/open-apis/im/v1/messages?container_id_type=chat&container_id=${encodeURIComponent(containerId)}&page_size=${pageSize}`,
-      { method: 'GET', headers: authHeaders },
+      { method: 'GET', headers: authHeaders, signal },
       lookupFn,
     );
     const code = (res.data as Record<string, unknown> | null)?.code;
@@ -185,7 +409,7 @@ export async function executeFeishuTool(
     const res = await fetchJsonSafe(
       fetchImpl,
       `${baseUrl}/open-apis/docx/v1/documents/${encodeURIComponent(docId)}/raw_content`,
-      { method: 'GET', headers: authHeaders },
+      { method: 'GET', headers: authHeaders, signal },
       lookupFn,
     );
     const code = (res.data as Record<string, unknown> | null)?.code;
@@ -201,7 +425,7 @@ export async function executeFeishuTool(
     const res = await fetchJsonSafe(
       fetchImpl,
       `${baseUrl}/open-apis/docx/v1/documents`,
-      { method: 'POST', headers: authHeaders, body: JSON.stringify(body) },
+      { method: 'POST', headers: authHeaders, body: JSON.stringify(body), signal },
       lookupFn,
     );
     const code = (res.data as Record<string, unknown> | null)?.code;
@@ -218,6 +442,7 @@ export async function executeFeishuTool(
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({ search_key: query, count, offset: 0 }),
+        signal,
       },
       lookupFn,
     );
@@ -238,18 +463,19 @@ export async function executeNativeConnectorTool(params: {
   token: string;
   fetchImpl: FetchLike;
   lookupFn?: DnsLookupFn;
+  signal?: AbortSignal;
 }): Promise<{ output: unknown; isError?: boolean } | null> {
-  const { presetId, toolName, args, creds, token, fetchImpl, lookupFn } = params;
+  const { presetId, toolName, args, creds, token, fetchImpl, lookupFn, signal } = params;
 
   if (presetId === 'feishu') {
-    return await executeFeishuTool(toolName, args, creds, fetchImpl, lookupFn);
+    return await executeFeishuTool(toolName, args, creds, fetchImpl, lookupFn, signal);
   }
 
   if (presetId === 'telegram') {
     if (!token) throw new Error('Telegram Bot Token is required');
     const base = `https://api.telegram.org/bot${encodeURIComponent(token)}`;
     if (toolName === 'telegram_get_me') {
-      const res = await fetchJsonSafe(fetchImpl, `${base}/getMe`, { method: 'GET' }, lookupFn);
+      const res = await fetchJsonSafe(fetchImpl, `${base}/getMe`, { method: 'GET', signal }, lookupFn, [token]);
       return { output: res.data, isError: !res.ok || (res.data as Record<string, unknown> | null)?.ok === false };
     }
     if (toolName === 'telegram_send_message') {
@@ -263,8 +489,10 @@ export async function executeNativeConnectorTool(params: {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: chatId, text }),
+          signal,
         },
         lookupFn,
+        [token],
       );
       return { output: res.data, isError: !res.ok || (res.data as Record<string, unknown> | null)?.ok === false };
     }
@@ -273,7 +501,7 @@ export async function executeNativeConnectorTool(params: {
       if (typeof args.limit === 'number') sp.set('limit', String(Math.max(1, Math.min(100, args.limit))));
       if (typeof args.offset === 'number') sp.set('offset', String(args.offset));
       const qs = sp.toString();
-      const res = await fetchJsonSafe(fetchImpl, `${base}/getUpdates${qs ? `?${qs}` : ''}`, { method: 'GET' }, lookupFn);
+      const res = await fetchJsonSafe(fetchImpl, `${base}/getUpdates${qs ? `?${qs}` : ''}`, { method: 'GET', signal }, lookupFn, [token]);
       return { output: res.data, isError: !res.ok || (res.data as Record<string, unknown> | null)?.ok === false };
     }
     return null;
@@ -292,7 +520,7 @@ export async function executeNativeConnectorTool(params: {
       const res = await fetchJsonSafe(
         fetchImpl,
         `https://api.github.com/user/repos?per_page=${perPage}&sort=updated`,
-        { method: 'GET', headers },
+        { method: 'GET', headers, signal },
         lookupFn,
       );
       return { output: res.data, isError: !res.ok };
@@ -304,7 +532,7 @@ export async function executeNativeConnectorTool(params: {
       const res = await fetchJsonSafe(
         fetchImpl,
         `https://api.github.com/repos/${repo}/issues?state=${encodeURIComponent(state)}&per_page=20`,
-        { method: 'GET', headers },
+        { method: 'GET', headers, signal },
         lookupFn,
       );
       return { output: res.data, isError: !res.ok };
@@ -322,6 +550,7 @@ export async function executeNativeConnectorTool(params: {
           method: 'POST',
           headers,
           body: JSON.stringify({ title, ...(typeof args.body === 'string' ? { body: args.body } : {}) }),
+          signal,
         },
         lookupFn,
       );
@@ -338,7 +567,7 @@ export async function executeNativeConnectorTool(params: {
       const res = await fetchJsonSafe(
         fetchImpl,
         `https://slack.com/api/conversations.list?limit=${limit}`,
-        { method: 'GET', headers },
+        { method: 'GET', headers, signal },
         lookupFn,
       );
       return { output: res.data, isError: !res.ok || (res.data as Record<string, unknown> | null)?.ok === false };
@@ -350,7 +579,7 @@ export async function executeNativeConnectorTool(params: {
       const res = await fetchJsonSafe(
         fetchImpl,
         'https://slack.com/api/chat.postMessage',
-        { method: 'POST', headers, body: JSON.stringify({ channel, text }) },
+        { method: 'POST', headers, body: JSON.stringify({ channel, text }), signal },
         lookupFn,
       );
       return { output: res.data, isError: !res.ok || (res.data as Record<string, unknown> | null)?.ok === false };
@@ -373,7 +602,7 @@ export async function executeNativeConnectorTool(params: {
       const res = await fetchJsonSafe(
         fetchImpl,
         'https://api.notion.com/v1/search',
-        { method: 'POST', headers, body: JSON.stringify(body) },
+        { method: 'POST', headers, body: JSON.stringify(body), signal },
         lookupFn,
       );
       return { output: res.data, isError: !res.ok };
@@ -408,6 +637,7 @@ export async function executeNativeConnectorTool(params: {
                 }
               : {}),
           }),
+          signal,
         },
         lookupFn,
       );
@@ -497,6 +727,7 @@ export async function executeDeclarativeHttpAction(params: {
   lookupFn?: DnsLookupFn;
   allowLocalhost?: boolean;
   allowPrivateNetworks?: boolean;
+  signal?: AbortSignal;
 }): Promise<{ output: unknown; isError?: boolean }> {
   const {
     action,
@@ -507,11 +738,20 @@ export async function executeDeclarativeHttpAction(params: {
     lookupFn,
     allowLocalhost = false,
     allowPrivateNetworks = false,
+    signal,
   } = params;
+  throwIfAborted(signal, 'HTTP action aborted');
   const resolvedUrlStr = substituteUrlTemplate(action.urlTemplate, args, config);
   let targetUrl: URL;
+  let fetchFn: FetchLike;
   try {
-    targetUrl = await assertSafeFetchUrl(resolvedUrlStr, allowLocalhost, lookupFn, allowPrivateNetworks);
+    const resolved = await resolveSafeFetch(resolvedUrlStr, fetchImpl, {
+      allowLocalhost,
+      allowPrivateNetworks,
+      lookupFn,
+    });
+    targetUrl = resolved.url;
+    fetchFn = resolved.fetchFn;
   } catch (err) {
     return { output: { error: err instanceof Error ? err.message : 'URL blocked by SSRF guard' }, isError: true };
   }
@@ -526,18 +766,21 @@ export async function executeDeclarativeHttpAction(params: {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (action.headers) {
     for (const [k, vTpl] of Object.entries(action.headers)) {
-      headers[k] = substituteString(vTpl, args, config, false);
+      if (!isAllowedHeaderName(k)) continue;
+      headers[k.trim()] = sanitizeHeaderValue(substituteString(vTpl, args, config, false));
     }
   }
 
   const placement = action.authPlacement ?? 'bearer';
+  const secretQueryParams: string[] = [];
   if (token) {
     if (placement === 'bearer') {
-      headers.Authorization = `${action.authPrefix ?? 'Bearer '}${token}`;
-    } else if (placement === 'header' && action.authHeaderName) {
-      headers[action.authHeaderName] = `${action.authPrefix ?? ''}${token}`;
+      headers.Authorization = sanitizeHeaderValue(`${action.authPrefix ?? 'Bearer '}${token}`);
+    } else if (placement === 'header' && action.authHeaderName && isAllowedHeaderName(action.authHeaderName)) {
+      headers[action.authHeaderName.trim()] = sanitizeHeaderValue(`${action.authPrefix ?? ''}${token}`);
     } else if (placement === 'query' && action.authHeaderName) {
       targetUrl.searchParams.set(action.authHeaderName, token);
+      secretQueryParams.push(action.authHeaderName);
     }
   }
 
@@ -547,13 +790,22 @@ export async function executeDeclarativeHttpAction(params: {
     body = JSON.stringify(substituteDeep(action.bodyTemplate, args, config));
   }
 
-  const resp = await fetchImpl(targetUrl.toString(), {
-    method: action.method,
-    headers,
-    ...(body !== undefined ? { body } : {}),
-    redirect: 'error',
+  let resp: Response;
+  try {
+    resp = await fetchFn(targetUrl.toString(), {
+      method: action.method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      redirect: 'error',
+      signal: combineRequestSignal(signal),
+    });
+  } catch (err) {
+    throwScrubbedFetchError(err, token ? [token] : [], secretQueryParams);
+  }
+  const { text } = await readBoundedResponseText(resp, MAX_RAW_RESPONSE_BYTES, {
+    throwOnExceed: false,
+    label: 'HTTP action response',
   });
-  const text = await resp.text();
   let data: unknown = null;
   try {
     data = text ? JSON.parse(text) : null;

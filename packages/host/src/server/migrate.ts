@@ -1,9 +1,93 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isValidCron, type AutomationScheduler, type AutomationTriggerType } from '../kernel/scheduler.js';
 import type { HostDatabase } from '../storage/db.js';
-import { badRequest, notFound, readBody, sendJson } from '../util/http.js';
+import { badRequest, HttpError, notFound, readBody, sendJson } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 import { parseZipBuffer } from '../util/zip.js';
+
+export const MAX_MIGRATION_PACKAGES = 20;
+export const MAX_MIGRATION_UPLOAD_BYTES = 32 * 1024 * 1024;
+export const MAX_MIGRATION_TOTAL_BYTES = 64 * 1024 * 1024;
+export const MIGRATION_INBOX_POST_LIMIT = 10;
+export const MIGRATION_INBOX_GET_LIMIT = 60;
+export const MIGRATION_INBOX_RATE_WINDOW_MS = 60_000;
+const MAX_INBOX_RATE_BUCKETS = 2048;
+
+interface InboxRateBucket {
+  timestamps: number[];
+}
+
+class BoundedInboxRateLimiter {
+  private readonly buckets = new Map<string, InboxRateBucket>();
+  private ops = 0;
+
+  consumeOrThrow(key: string, limit: number, windowMs: number, message: string, nowMs = Date.now()): void {
+    this.ops += 1;
+    if (this.ops % 64 === 0 || this.buckets.size >= MAX_INBOX_RATE_BUCKETS) {
+      this.pruneExpired(nowMs, windowMs);
+    }
+    if (!this.buckets.has(key)) {
+      while (this.buckets.size >= MAX_INBOX_RATE_BUCKETS) {
+        const oldestKey = this.buckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.buckets.delete(oldestKey);
+      }
+    }
+
+    const cutoff = nowMs - windowMs;
+    let bucket = this.buckets.get(key);
+    if (!bucket) {
+      bucket = { timestamps: [] };
+    } else {
+      // Refresh LRU insertion order on active key access.
+      this.buckets.delete(key);
+    }
+    while (bucket.timestamps.length > 0 && bucket.timestamps[0]! <= cutoff) {
+      bucket.timestamps.shift();
+    }
+    if (bucket.timestamps.length >= limit) {
+      this.buckets.set(key, bucket);
+      const oldest = bucket.timestamps[0] ?? nowMs;
+      const retryAfterSec = Math.max(1, Math.ceil(Math.max(1000, windowMs - (nowMs - oldest)) / 1000));
+      throw new HttpError(429, message, { 'Retry-After': String(retryAfterSec) });
+    }
+    bucket.timestamps.push(nowMs);
+    this.buckets.set(key, bucket);
+  }
+
+  private pruneExpired(nowMs: number, windowMs: number): void {
+    const cutoff = nowMs - Math.max(windowMs, MIGRATION_INBOX_RATE_WINDOW_MS);
+    for (const [k, b] of this.buckets) {
+      if (b.timestamps.length === 0 || b.timestamps[b.timestamps.length - 1]! <= cutoff) {
+        this.buckets.delete(k);
+      }
+    }
+  }
+}
+
+const inboxLimitersByDb = new WeakMap<HostDatabase, BoundedInboxRateLimiter>();
+
+function getInboxLimiter(db: HostDatabase): BoundedInboxRateLimiter {
+  let limiter = inboxLimitersByDb.get(db);
+  if (!limiter) {
+    limiter = new BoundedInboxRateLimiter();
+    inboxLimitersByDb.set(db, limiter);
+  }
+  return limiter;
+}
+
+function getScopeJsonByteLength(db: HostDatabase, scope: string, parsedFallback: unknown): number {
+  const sqlite = (db as unknown as { db?: { prepare?: (sql: string) => { get: (arg: string) => unknown } } }).db;
+  if (sqlite && typeof sqlite.prepare === 'function') {
+    const row = sqlite
+      .prepare('SELECT LENGTH(CAST(settings_json AS BLOB)) AS bytes FROM host_settings WHERE scope = ?')
+      .get(scope) as { bytes?: unknown } | undefined;
+    if (row && typeof row.bytes === 'number' && Number.isFinite(row.bytes)) {
+      return row.bytes;
+    }
+  }
+  return Buffer.byteLength(JSON.stringify(parsedFallback), 'utf8');
+}
 
 /**
  * Cleanroom Migration Inbox & Package Importer.
@@ -63,21 +147,43 @@ export function parseMigrationPayload(rawBuf: Buffer, contentType: string, token
     (rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && rawBuf[2] === 0x03 && rawBuf[3] === 0x04);
 
   if (isZip) {
-    const entries = parseZipBuffer(rawBuf, { maxTotalUncompressedBytes: 64 * 1024 * 1024 });
+    const readZipError = (err: unknown): never => {
+      if (err instanceof HttpError) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/limit|too large|exceeds/i.test(msg)) {
+        throw new HttpError(413, msg);
+      }
+      throw badRequest(msg);
+    };
+    let entries: ReturnType<typeof parseZipBuffer>;
+    try {
+      entries = parseZipBuffer(rawBuf, { maxTotalUncompressedBytes: 64 * 1024 * 1024 });
+    } catch (err) {
+      readZipError(err);
+      throw err;
+    }
     for (const entry of entries) {
+      const readEntryBuffer = (): Buffer => {
+        try {
+          return entry.readBuffer();
+        } catch (err) {
+          return readZipError(err);
+        }
+      };
       const lower = entry.name.toLowerCase();
       if (lower.endsWith('user.md') || lower === 'user_memory.md' || lower === 'memory.md') {
-        const text = entry.readBuffer().toString('utf8').trim();
+        const text = readEntryBuffer().toString('utf8').trim();
         if (text) userMemory = userMemory ? `${userMemory}\n\n${text}` : text;
         continue;
       }
       if (lower === 'manifest.json' || lower === 'export.json') {
         try {
-          const parsed = JSON.parse(entry.readBuffer().toString('utf8')) as Record<string, unknown>;
+          const parsed = JSON.parse(readEntryBuffer().toString('utf8')) as Record<string, unknown>;
           mergeJsonManifest(parsed, botsByKey, skills, automations, (m) => {
             if (m) userMemory = userMemory ? `${userMemory}\n\n${m}` : m;
           });
-        } catch {
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
           // ignore invalid json inside zip
         }
         continue;
@@ -92,7 +198,7 @@ export function parseMigrationPayload(rawBuf: Buffer, contentType: string, token
           messagesCount: 0,
           messages: [],
         };
-        const text = entry.readBuffer().toString('utf8');
+        const text = readEntryBuffer().toString('utf8');
         if (rel === 'agent.json' || rel === 'bot.json') {
           try {
             const meta = JSON.parse(text) as Record<string, unknown>;
@@ -134,7 +240,7 @@ export function parseMigrationPayload(rawBuf: Buffer, contentType: string, token
         skills.push({
           name: skillMatch[1]!,
           description: '',
-          content: entry.readBuffer().toString('utf8'),
+          content: readEntryBuffer().toString('utf8'),
         });
       }
     }
@@ -262,6 +368,33 @@ export function findMigrationTokenOwner(db: HostDatabase, tokenId: string): {
   userId: string;
   token: Record<string, unknown>;
 } | null {
+  if (!tokenId) return null;
+  const canFilterSubstring = !/["\\\u0000-\u001f]/.test(tokenId);
+  const sqlite = (db as unknown as { db?: { prepare?: (sql: string) => { all: (arg: string) => unknown[] } } }).db;
+  if (sqlite && typeof sqlite.prepare === 'function') {
+    const rows = sqlite
+      .prepare('SELECT scope, settings_json FROM host_settings WHERE scope LIKE ?')
+      .all('migrate_tokens:%') as Array<{ scope: string; settings_json: string }>;
+    for (const row of rows) {
+      if (typeof row.settings_json !== 'string') continue;
+      if (canFilterSubstring && !row.settings_json.includes(tokenId)) continue;
+      let tokens: unknown;
+      try {
+        tokens = JSON.parse(row.settings_json);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(tokens)) continue;
+      const found = tokens.find(
+        (t): t is Record<string, unknown> => Boolean(t && typeof t === 'object' && (t as Record<string, unknown>).id === tokenId),
+      );
+      if (found) {
+        return { userId: row.scope.slice('migrate_tokens:'.length), token: found };
+      }
+    }
+    return null;
+  }
+
   const users = db.listUsers();
   for (const u of users) {
     const tokens = db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${u.id}`, []);
@@ -279,6 +412,35 @@ export async function handlePublicMigrationInbox(
   tokenId: string,
   db: HostDatabase,
 ): Promise<void> {
+  const method = (req.method ?? 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'POST') {
+    throw notFound('method not allowed on migration inbox');
+  }
+
+  const ip = req.socket?.remoteAddress || 'unknown';
+  const limiter = getInboxLimiter(db);
+  if (method === 'GET') {
+    limiter.consumeOrThrow(
+      `get:ip:${ip}`,
+      MIGRATION_INBOX_GET_LIMIT,
+      MIGRATION_INBOX_RATE_WINDOW_MS,
+      'migration inbox status rate limit exceeded',
+    );
+  } else {
+    limiter.consumeOrThrow(
+      `post:ip:${ip}`,
+      MIGRATION_INBOX_POST_LIMIT,
+      MIGRATION_INBOX_RATE_WINDOW_MS,
+      'migration upload rate limit exceeded',
+    );
+    limiter.consumeOrThrow(
+      `post:tok:${tokenId}`,
+      MIGRATION_INBOX_POST_LIMIT,
+      MIGRATION_INBOX_RATE_WINDOW_MS,
+      'migration upload token rate limit exceeded',
+    );
+  }
+
   const found = findMigrationTokenOwner(db, tokenId);
   if (!found) throw notFound('migration token not found');
   const { userId, token } = found;
@@ -286,7 +448,6 @@ export async function handlePublicMigrationInbox(
     throw notFound('migration token expired or revoked');
   }
 
-  const method = (req.method ?? 'GET').toUpperCase();
   if (method === 'GET') {
     const packages = db.getJsonScope<ParsedMigrationPackage[]>(`migrate_packages:${userId}`, []).filter(
       (p) => p.tokenId === tokenId,
@@ -302,38 +463,63 @@ export async function handlePublicMigrationInbox(
     return;
   }
 
-  if (method === 'POST') {
-    const rawBuf = await readBody(req, 32 * 1024 * 1024);
-    const ct = String(req.headers['content-type'] ?? '');
-    const pkg = parseMigrationPayload(
-      rawBuf,
-      ct,
-      tokenId,
-      String(token.scope ?? 'single'),
-      String(token.label ?? 'Migration Upload'),
-    );
-    const packages = db.getJsonScope<ParsedMigrationPackage[]>(`migrate_packages:${userId}`, []);
-    packages.unshift(pkg);
-    db.setJsonScope(`migrate_packages:${userId}`, packages);
-
-    const tokens = db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${userId}`, []);
-    db.setJsonScope(
-      `migrate_tokens:${userId}`,
-      tokens.map((t) => (t.id === tokenId ? { ...t, uploads: Number(t.uploads ?? 0) + 1 } : t)),
-    );
-
-    sendJson(res, 201, {
-      ok: true,
-      packageId: pkg.id,
-      format: pkg.format,
-      botsCount: pkg.bots.length,
-      skillsCount: pkg.skills.length,
-      hasUserMemory: Boolean(pkg.userMemory),
-    });
-    return;
+  const packagesScope = `migrate_packages:${userId}`;
+  const existingPackages = db.getJsonScope<ParsedMigrationPackage[]>(packagesScope, []);
+  if (existingPackages.length >= MAX_MIGRATION_PACKAGES) {
+    throw badRequest(`maximum stored migration packages (${MAX_MIGRATION_PACKAGES}) reached; delete old packages first`);
+  }
+  const existingBytes = getScopeJsonByteLength(db, packagesScope, existingPackages);
+  if (existingBytes >= MAX_MIGRATION_TOTAL_BYTES) {
+    throw new HttpError(413, 'migration inbox storage byte quota exceeded');
+  }
+  const declaredContentLength = Number(req.headers['content-length'] ?? '0');
+  if (
+    Number.isFinite(declaredContentLength) &&
+    declaredContentLength > 0 &&
+    declaredContentLength <= MAX_MIGRATION_UPLOAD_BYTES &&
+    existingBytes + declaredContentLength > MAX_MIGRATION_TOTAL_BYTES
+  ) {
+    throw new HttpError(413, 'migration inbox storage byte quota exceeded');
   }
 
-  throw notFound('method not allowed on migration inbox');
+  const rawBuf = await readBody(req, MAX_MIGRATION_UPLOAD_BYTES);
+  const ct = String(req.headers['content-type'] ?? '');
+  const pkg = parseMigrationPayload(
+    rawBuf,
+    ct,
+    tokenId,
+    String(token.scope ?? 'single'),
+    String(token.label ?? 'Migration Upload'),
+  );
+  const pkgBytes = Buffer.byteLength(JSON.stringify(pkg), 'utf8');
+
+  // Re-read after async readBody so concurrent uploads cannot bypass count or byte quotas.
+  const latestPackages = db.getJsonScope<ParsedMigrationPackage[]>(packagesScope, []);
+  if (latestPackages.length >= MAX_MIGRATION_PACKAGES) {
+    throw badRequest(`maximum stored migration packages (${MAX_MIGRATION_PACKAGES}) reached; delete old packages first`);
+  }
+  const latestBytes = getScopeJsonByteLength(db, packagesScope, latestPackages);
+  if (latestBytes + pkgBytes > MAX_MIGRATION_TOTAL_BYTES) {
+    throw new HttpError(413, 'migration inbox storage byte quota exceeded');
+  }
+
+  const packages = [pkg, ...latestPackages].slice(0, MAX_MIGRATION_PACKAGES);
+  db.setJsonScope(packagesScope, packages);
+
+  const tokens = db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${userId}`, []);
+  db.setJsonScope(
+    `migrate_tokens:${userId}`,
+    tokens.map((t) => (t.id === tokenId ? { ...t, uploads: Number(t.uploads ?? 0) + 1 } : t)),
+  );
+
+  sendJson(res, 201, {
+    ok: true,
+    packageId: pkg.id,
+    format: pkg.format,
+    botsCount: pkg.bots.length,
+    skillsCount: pkg.skills.length,
+    hasUserMemory: Boolean(pkg.userMemory),
+  });
 }
 
 export function executeMigrationImport(

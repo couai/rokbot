@@ -118,13 +118,22 @@ export function pickToastIdFromScreenPoint(
   return items[idx]!.id;
 }
 
-function buildToastHtml(appIconDataUrl: string): string {
-  const safeIcon = JSON.stringify(appIconDataUrl);
+const SAFE_AVATAR_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+
+export function sanitizeToastAvatarDataUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return SAFE_AVATAR_DATA_URL_RE.test(trimmed) ? trimmed : null;
+}
+
+export function buildToastHtml(appIconDataUrl: string): string {
+  const safeIcon = JSON.stringify(sanitizeToastAvatarDataUrl(appIconDataUrl) ?? '');
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;" />
 <style>
   :root {
     color-scheme: light dark;
@@ -415,6 +424,12 @@ function buildToastHtml(appIconDataUrl: string): string {
   stack.addEventListener('click', triggerDelegatedAction);
 
   window.__renderToasts = (items) => {
+    const SAFE_AVATAR_RE = /^data:image\\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+    const sanitizeAvatar = (val) => {
+      if (typeof val !== 'string') return '';
+      const trimmed = val.trim();
+      return SAFE_AVATAR_RE.test(trimmed) ? trimmed : '';
+    };
     const list = Array.isArray(items) ? items : [];
     const existing = new Map();
     for (const el of Array.from(stack.children)) {
@@ -429,7 +444,7 @@ function buildToastHtml(appIconDataUrl: string): string {
       }
     }
     for (const item of list) {
-      const src = item.avatarDataUrl || APP_ICON;
+      const src = sanitizeAvatar(item.avatarDataUrl) || sanitizeAvatar(APP_ICON);
       const existingCard = existing.get(item.id);
       if (existingCard) {
         const titleEl = existingCard.querySelector('.title');
@@ -445,7 +460,11 @@ function buildToastHtml(appIconDataUrl: string): string {
           const curImg = avatarWrap.querySelector('img');
           if (src) {
             if (!curImg) {
-              avatarWrap.innerHTML = '<img src="' + esc(src) + '" alt="" />';
+              const img = document.createElement('img');
+              img.alt = '';
+              img.src = src;
+              avatarWrap.innerHTML = '';
+              avatarWrap.appendChild(img);
             } else if (curImg.getAttribute('src') !== src) {
               curImg.setAttribute('src', src);
             }
@@ -738,7 +757,7 @@ export class ToastWindowManager {
       id: it.id,
       title: it.title,
       body: it.body,
-      avatarDataUrl: it.avatarDataUrl ?? null,
+      avatarDataUrl: sanitizeToastAvatarDataUrl(it.avatarDataUrl),
     }));
     if (this.hasPreload) {
       try {
@@ -773,7 +792,7 @@ export class ToastWindowManager {
       title: payload.title || 'RokBot',
       body: payload.body || '',
       agentId: payload.agentId,
-      avatarDataUrl: payload.avatarDataUrl ?? null,
+      avatarDataUrl: sanitizeToastAvatarDataUrl(payload.avatarDataUrl),
       timestamp: Date.now(),
       onClick: payload.onClick,
       timer: null,

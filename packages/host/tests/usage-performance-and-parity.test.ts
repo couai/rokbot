@@ -3,7 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HostDatabase } from '../src/storage/db.js';
-import { buildUsageOverview, buildUsageReport, type UsagePriceResolver } from '../src/storage/usage.js';
+import {
+  buildUsageOverview,
+  buildUsageReport,
+  effectiveGenerationMs,
+  effectiveOutputTokens,
+  summarizeCounts,
+  type UsagePriceResolver,
+} from '../src/storage/usage.js';
 
 const tmpDirs: string[] = [];
 const openDbs: HostDatabase[] = [];
@@ -606,5 +613,142 @@ describe('usage performance and parity', () => {
     // Ensure totals agree with per-request effectiveGenerationMs guard
     const single = report(db, { range: '7d', filters: { model: 'gpt-5' } });
     expect(single.totals.outputTokensPerSec).toBe(100);
+  });
+
+  it('enforces lower-bound floor on effectiveGenerationMs and deducts reasoning tokens', () => {
+    // 1ms / 5ms / 10ms clamped or single-batch visible text -> fall back to latencyMs
+    expect(effectiveGenerationMs({ generationMs: 1, latencyMs: 1200 })).toBe(1200);
+    expect(effectiveGenerationMs({ generationMs: 5, latencyMs: 5051 })).toBe(5051);
+    expect(effectiveGenerationMs({ generationMs: 10, latencyMs: 5051 })).toBe(5051);
+
+    // 50ms boundary: valid when latencyMs <= 1000 (0.05 * 1000 = 50), invalid when latencyMs is large
+    expect(effectiveGenerationMs({ generationMs: 49, latencyMs: 100 })).toBe(100);
+    expect(effectiveGenerationMs({ generationMs: 50, latencyMs: 100 })).toBe(50);
+    expect(effectiveGenerationMs({ generationMs: 50, latencyMs: 1000 })).toBe(50);
+    expect(effectiveGenerationMs({ generationMs: 50, latencyMs: 2000 })).toBe(2000);
+    expect(effectiveGenerationMs({ generationMs: 100, latencyMs: 2000 })).toBe(100);
+
+    // Missing or zero latencyMs: short generationMs (< 50ms) becomes null instead of fake speed
+    expect(effectiveGenerationMs({ generationMs: 1, latencyMs: null })).toBeNull();
+    expect(effectiveGenerationMs({ generationMs: 5, latencyMs: null })).toBeNull();
+    expect(effectiveGenerationMs({ generationMs: 5, latencyMs: 0 })).toBeNull();
+    expect(effectiveGenerationMs({ generationMs: 50, latencyMs: null })).toBe(50);
+    expect(effectiveGenerationMs({ generationMs: null, latencyMs: 1500 })).toBe(1500);
+    expect(effectiveGenerationMs({ generationMs: null, latencyMs: 0 })).toBeNull();
+    expect(effectiveGenerationMs({ generationMs: null, latencyMs: null })).toBeNull();
+
+    // Normal streaming generationMs
+    expect(effectiveGenerationMs({ generationMs: 2000, latencyMs: 2500 })).toBe(2000);
+
+    // Reasoning deduction clamped at >= 0
+    expect(effectiveOutputTokens({ output: 1065, reasoning: 943 })).toBe(122);
+    expect(effectiveOutputTokens({ output: 500, reasoning: 500 })).toBe(0);
+    expect(effectiveOutputTokens({ output: 100, reasoning: 200 })).toBe(0);
+  });
+
+  it('aggregates summarizeCounts and per-request token speeds consistently with effectiveGenerationMs and reasoning deduction', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
+    const db = makeDb();
+    const base = Date.parse('2026-01-15T10:00:00Z');
+
+    // Buffered-reasoning pattern (auto/deepseek-v4.1-flash): 5041ms TTFT, 10ms gen, 1065 out (943 reasoning)
+    insertEvent(db, {
+      id: 'buffered-reasoning',
+      model: 'auto/deepseek-v4.1-flash',
+      input: 2000,
+      output: 1065,
+      reasoning: 943,
+      latencyMs: 5051,
+      ttftMs: 5041,
+      generationMs: 10,
+      createdAtMs: base + 4000,
+    });
+    // Pure reasoning output (no visible text)
+    insertEvent(db, {
+      id: 'only-reasoning',
+      model: 'auto/deepseek-v4.1-flash',
+      input: 1000,
+      output: 500,
+      reasoning: 500,
+      latencyMs: 2000,
+      ttftMs: 1995,
+      generationMs: 5,
+      createdAtMs: base + 3000,
+    });
+    // Untimed short generationMs with null latencyMs -> excluded from speed numerator & denominator
+    insertEvent(db, {
+      id: 'untimed-short',
+      model: 'auto/deepseek-v4.1-flash',
+      input: 5000,
+      output: 400,
+      reasoning: 0,
+      latencyMs: null,
+      ttftMs: null,
+      generationMs: 5,
+      createdAtMs: base + 2000,
+    });
+
+    const res = report(db, { range: '7d' });
+    const buffered = res.requests.items.find((i) => i.id === 'buffered-reasoning')!;
+    // Visible output = 1065 - 943 = 122; effectiveGenMs = 5051ms -> 122 / 5.051 = 24.2 tok/s
+    expect(buffered.outputTokensPerSec).toBe(24.2);
+    expect(buffered.totalTokensPerSec).toBe(Math.round(((2000 + 1065) / 5.051) * 10) / 10);
+
+    const onlyReason = res.requests.items.find((i) => i.id === 'only-reasoning')!;
+    expect(onlyReason.outputTokensPerSec).toBeNull();
+    expect(onlyReason.totalTokensPerSec).toBe(750);
+
+    const untimed = res.requests.items.find((i) => i.id === 'untimed-short')!;
+    expect(untimed.outputTokensPerSec).toBeNull();
+    expect(untimed.totalTokensPerSec).toBeNull();
+
+    // Aggregated speed over timed rows only: (122 + 0) / (5.051 + 2.000) = 17.3 tok/s
+    expect(res.totals.outputTokensPerSec).toBe(Math.round((122 / 7.051) * 10) / 10);
+    expect(res.totals.totalTokensPerSec).toBe(Math.round(((3065 + 1500) / 7.051) * 10) / 10);
+
+    // Direct summarizeCounts unit check
+    const summary = summarizeCounts([
+      {
+        input: 1000,
+        output: 400,
+        cached: 0,
+        cacheWrite: 0,
+        reasoning: 100,
+        status: 'ok',
+        latencyMs: 3000,
+        ttftMs: 1000,
+        generationMs: 2000,
+        costUsd: null,
+      },
+      {
+        input: 500,
+        output: 300,
+        cached: 0,
+        cacheWrite: 0,
+        reasoning: 200,
+        status: 'ok',
+        latencyMs: 4000,
+        ttftMs: 3995,
+        generationMs: 5,
+        costUsd: null,
+      },
+      {
+        input: 9999,
+        output: 999,
+        cached: 0,
+        cacheWrite: 0,
+        reasoning: 0,
+        status: 'ok',
+        latencyMs: 0,
+        ttftMs: null,
+        generationMs: 5,
+        costUsd: null,
+      },
+    ]);
+    // Timed visible output = (400-100) + (300-200) = 400; timed genMs = 2000 + 4000 = 6000ms -> 66.7 tok/s
+    expect(summary.outputTokensPerSec).toBe(66.7);
+    // Timed total = (1000+400) + (500+300) = 2200; 2200 / 6.0s = 366.7 tok/s
+    expect(summary.totalTokensPerSec).toBe(366.7);
   });
 });

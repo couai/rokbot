@@ -15,6 +15,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.ProtocolException;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -32,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import okhttp3.Call;
+import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -1638,6 +1640,45 @@ public class HostApiClient {
         }
     }
 
+    private static String normalizeHttpHost(String host) {
+        if (host == null) return "";
+        String lower = host.trim().toLowerCase(Locale.US);
+        if (lower.startsWith("[") && lower.endsWith("]") && lower.length() >= 2) {
+            lower = lower.substring(1, lower.length() - 1);
+        }
+        return lower;
+    }
+
+    static boolean isSameHttpOrigin(URI expectedUri, HttpUrl actualUrl) {
+        if (expectedUri == null || actualUrl == null) return false;
+        if (expectedUri.getRawUserInfo() != null) return false;
+        if (!actualUrl.encodedUsername().isEmpty() || !actualUrl.encodedPassword().isEmpty()) {
+            return false;
+        }
+        try {
+            URI actualUri = URI.create(actualUrl.toString());
+            if (actualUri.getRawUserInfo() != null) return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+        String expectedScheme = expectedUri.getScheme() != null
+                ? expectedUri.getScheme().toLowerCase(Locale.US) : "";
+        String actualScheme = actualUrl.scheme().toLowerCase(Locale.US);
+        if ((!"http".equals(expectedScheme) && !"https".equals(expectedScheme))
+                || !expectedScheme.equals(actualScheme)) {
+            return false;
+        }
+        String expectedHost = normalizeHttpHost(expectedUri.getHost());
+        String actualHost = normalizeHttpHost(actualUrl.host());
+        if (expectedHost.isEmpty() || !expectedHost.equals(actualHost)) {
+            return false;
+        }
+        int expectedPort = expectedUri.getPort() > 0
+                ? expectedUri.getPort()
+                : ("https".equals(expectedScheme) ? 443 : 80);
+        return expectedPort == actualUrl.port();
+    }
+
     public static Closeable openSseStream(String server, String token, String path,
                                           String lastEventId, boolean foregroundHeader,
                                           ActiveCheck active, SseListener listener) throws Exception {
@@ -1652,6 +1693,9 @@ public class HostApiClient {
         if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
             throw new IOException("Unsupported SSE scheme: " + scheme);
         }
+        if (uri.getRawUserInfo() != null) {
+            throw new IOException("UserInfo is not allowed in SSE URL");
+        }
         String uriHost = uri.getHost();
         if (uriHost == null || uriHost.isEmpty()) {
             throw new IOException("Missing SSE host in " + server);
@@ -1659,6 +1703,8 @@ public class HostApiClient {
 
         OkHttpClient shared = sSharedOkHttpClient;
         OkHttpClient.Builder clientBuilder = shared != null ? shared.newBuilder() : new OkHttpClient.Builder();
+        // Enforce origin-scoped redirect protection on every network hop so Authorization: Bearer
+        // and SSE credentials never leak across origins, ports, or scheme downgrades.
         OkHttpClient sseClient = clientBuilder
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(45, TimeUnit.SECONDS)
@@ -1667,6 +1713,13 @@ public class HostApiClient {
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .retryOnConnectionFailure(true)
+                .addNetworkInterceptor(chain -> {
+                    Request hopReq = chain.request();
+                    if (!isSameHttpOrigin(uri, hopReq.url())) {
+                        throw new ProtocolException("Blocked cross-origin SSE redirect");
+                    }
+                    return chain.proceed(hopReq);
+                })
                 .build();
 
         Request.Builder reqBuilder;

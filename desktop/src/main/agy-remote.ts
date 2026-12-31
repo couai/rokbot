@@ -10,7 +10,23 @@ import path from 'node:path';
 import readline from 'node:readline';
 import type { Duplex } from 'node:stream';
 import zlib from 'node:zlib';
-import { connectRawWebSocket, type RawWsClient } from './raw-ws.js';
+import {
+  connectRawWebSocket,
+  forwardTunnelHttpRequest,
+  isValidTunnelPath,
+  type RawWsClient,
+} from './raw-ws.js';
+import {
+  getConfiguredDesktopDevOrigins,
+  hasStrictJsonContentType,
+  isAllowedLoopbackHostHeader,
+  isAllowedLoopbackOriginHeader,
+  isAuthorizedLocalProxyRequest,
+  LOCAL_PROXY_TOKEN_HEADER,
+  sanitizeLocalProxyOutboundHeaders,
+  tryConsumeLocalProxyBootstrap,
+  type AllowedLoopbackOriginOptions,
+} from './stable-loopback-proxy.js';
 import { getTailcatBinaryName } from './tailcat.js';
 
 export { connectRawWebSocket, type RawWsClient };
@@ -41,6 +57,7 @@ export interface DesktopAgyStatus {
 
 const LAN_PRIVATE_RE =
   /^(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|[a-z0-9][a-z0-9.-]*\.(?:local|lan))$/i;
+const DEFAULT_BLOCKED_LAN_LOOPBACK_PORTS = new Set<number>([18996, 18997, 18998]);
 const IGNORED_PORT_CMD_RE =
   /^(?:rapportd|ControlCe|ControlCenter|AirPlayXP|mDNSRespo|identitys|sharingd|remotepai|language_|Antigravi|clash-ver|cloudflar|tailcat|limactl|adb|qemu-syst|netsimd|ssh|Google|rokbot-ta|magpie|postgres|redis|mysqld|docker|colima|com\.docke)/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -48,6 +65,7 @@ const VERSION = '1.1.0-desktop';
 const IMMUTABLE_ASSET_RE =
   /^\/(?:main\.js|prism_bundle\.js|jetbox\.css|compiled_tailwind\.css|i18n\/[^/?#]+\.json)$/i;
 const STATIC_ASSET_CACHE_MAX = 12;
+const MAX_PROXY_BUFFER_BYTES = 16 * 1024 * 1024; // 16 MiB cap for buffered gzip/cache accumulation
 
 interface CachedStaticAsset {
   status: number;
@@ -225,6 +243,10 @@ function detectLanIp(): string | null {
   return null;
 }
 
+function isLoopbackLanHost(host: string): boolean {
+  return /^(?:localhost|127(?:\.\d{1,3}){3}|::1|\[::1\])$/i.test(host);
+}
+
 function parseLanTarget(reqUrl: string): { host: string; port: number; hostPort: string; rest: string } | null {
   const m = String(reqUrl || '').match(/^\/__lan\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?/);
   if (!m?.[1]) return null;
@@ -244,6 +266,7 @@ function parseLanTarget(reqUrl: string): { host: string; port: number; hostPort:
 
 function rewriteHubHeaders(headers: http.IncomingHttpHeaders, hub: DiscoveredAgyHub): Record<string, string | string[] | undefined> {
   const out: Record<string, string | string[] | undefined> = { ...headers };
+  sanitizeLocalProxyOutboundHeaders(out);
   out.host = `127.0.0.1:${hub.httpPort}`;
   if (out.origin) out.origin = `http://127.0.0.1:${hub.httpPort}`;
   if (out.referer) out.referer = `http://127.0.0.1:${hub.httpPort}/`;
@@ -265,29 +288,103 @@ function sendJson(res: http.ServerResponse, status: number, obj: unknown): void 
   res.end(buf);
 }
 
+function makeHttpError(status: number, message: string): Error & { status: number } {
+  return Object.assign(new Error(message), { status });
+}
+
+function bufferUpstreamWithCap(
+  pRes: http.IncomingMessage,
+  res: http.ServerResponse,
+  outHeaders: Record<string, string | string[] | undefined>,
+  maxBytes: number,
+  onBuffered: (raw: Buffer) => void,
+): void {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let bypassed = false;
+
+  const onData = (c: Buffer) => {
+    if (bypassed) return;
+    totalBytes += c.length;
+    if (totalBytes > maxBytes) {
+      bypassed = true;
+      pRes.off('data', onData);
+      pRes.off('end', onEnd);
+      res.writeHead(pRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+      for (const prev of chunks) res.write(prev);
+      chunks.length = 0;
+      res.write(c);
+      pRes.pipe(res);
+      return;
+    }
+    chunks.push(c);
+  };
+
+  const onEnd = () => {
+    if (bypassed) return;
+    onBuffered(Buffer.concat(chunks));
+  };
+
+  pRes.on('data', onData);
+  pRes.on('end', onEnd);
+  pRes.on('error', () => {
+    if (!res.headersSent) res.writeHead(502);
+    res.end();
+  });
+}
+
+function hasNonSimpleRpcContentType(req: http.IncomingMessage): boolean {
+  if (hasStrictJsonContentType(req)) return true;
+  const raw = req.headers['content-type'];
+  const val = Array.isArray(raw) ? (raw.length === 1 ? raw[0] : undefined) : raw;
+  if (typeof val !== 'string') return false;
+  const mediaType = val.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return (
+    mediaType === 'application/proto' ||
+    mediaType === 'application/protobuf' ||
+    mediaType === 'application/octet-stream' ||
+    mediaType.startsWith('application/connect+') ||
+    mediaType.startsWith('application/grpc')
+  );
+}
+
 function readJsonBody(req: http.IncomingMessage, maxBytes = 64 * 1024): Promise<Record<string, unknown>> {
+  const method = (req.method ?? 'GET').toUpperCase();
+  if ((method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') && !hasStrictJsonContentType(req)) {
+    req.resume();
+    return Promise.reject(makeHttpError(415, 'Content-Type must be application/json'));
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
     req.on('data', (c: Buffer) => {
+      if (settled) return;
       total += c.length;
       if (total > maxBytes) {
-        req.destroy(new Error('Body too large'));
-        reject(new Error('Body too large'));
+        settled = true;
+        req.destroy(makeHttpError(413, 'Body too large'));
+        reject(makeHttpError(413, 'Body too large'));
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       const s = Buffer.concat(chunks).toString('utf8').trim();
       if (!s) return resolve({});
       try {
         resolve(JSON.parse(s) as Record<string, unknown>);
       } catch (err) {
-        reject(err);
+        reject(makeHttpError(400, err instanceof Error ? err.message : 'Invalid JSON body'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -335,6 +432,9 @@ export class DesktopAgyEmbeddedProxy {
   private readonly brainDir: string;
   private readonly verifyDesktopProcess?: boolean;
   private readonly fallbackEphemeral: boolean;
+  private readonly expectedOrigins: readonly string[];
+  private readonly getBlockedLanPorts?: () => ReadonlySet<number>;
+  readonly authToken: string;
   private server: http.Server | null = null;
   private actualPort = 0;
   private hubCache: { ts: number; hub: DiscoveredAgyHub | null } = { ts: 0, hub: null };
@@ -402,6 +502,9 @@ export class DesktopAgyEmbeddedProxy {
     brainDir?: string;
     verifyDesktopProcess?: boolean;
     fallbackEphemeral?: boolean;
+    expectedOrigins?: readonly string[];
+    localToken?: string;
+    getBlockedLanPorts?: () => ReadonlySet<number>;
   } = {}) {
     this.host = opts.host ?? '127.0.0.1';
     this.requestedPort = opts.port ?? 0;
@@ -409,6 +512,35 @@ export class DesktopAgyEmbeddedProxy {
     this.brainDir = opts.brainDir ?? getBrainDir();
     this.verifyDesktopProcess = opts.verifyDesktopProcess;
     this.fallbackEphemeral = opts.fallbackEphemeral ?? false;
+    this.expectedOrigins = opts.expectedOrigins ?? [];
+    this.getBlockedLanPorts = opts.getBlockedLanPorts;
+    this.authToken = opts.localToken?.trim() || crypto.randomBytes(32).toString('hex');
+  }
+
+  private getBlockedLoopbackPorts(): Set<number> {
+    const blocked = new Set<number>(DEFAULT_BLOCKED_LAN_LOOPBACK_PORTS);
+    if (this.actualPort > 0) blocked.add(this.actualPort);
+    const hub = this.getHub();
+    if (hub?.httpPort) blocked.add(hub.httpPort);
+    if (hub?.httpsPort) blocked.add(hub.httpsPort);
+    if (this.getBlockedLanPorts) {
+      for (const p of this.getBlockedLanPorts()) {
+        if (Number.isInteger(p) && p > 0) blocked.add(p);
+      }
+    }
+    return blocked;
+  }
+
+  private isLanTargetBlocked(lan: { host: string; port: number }): boolean {
+    if (!isLoopbackLanHost(lan.host)) return false;
+    return this.getBlockedLoopbackPorts().has(lan.port);
+  }
+
+  private getAllowedOriginOptions(): AllowedLoopbackOriginOptions {
+    return {
+      allowedPort: this.actualPort,
+      expectedOrigins: [...this.expectedOrigins, ...getConfiguredDesktopDevOrigins()],
+    };
   }
 
   get port(): number {
@@ -484,10 +616,7 @@ export class DesktopAgyEmbeddedProxy {
 
   private async discoverPorts(): Promise<Array<{ port: number; host: string; command: string; label: string; detail: string; url: string }>> {
     if (process.platform === 'win32') return [];
-    const hub = this.getHub();
-    const skip = new Set<number>([this.actualPort]);
-    if (hub?.httpPort) skip.add(hub.httpPort);
-    if (hub?.httpsPort) skip.add(hub.httpsPort);
+    const skip = this.getBlockedLoopbackPorts();
     return new Promise((resolve) => {
       execFile('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN'], { timeout: 2_000 }, (err, stdout) => {
         if (err && !stdout) return resolve([]);
@@ -585,25 +714,22 @@ export class DesktopAgyEmbeddedProxy {
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const hostHdr = req.headers.host;
-    if (hostHdr && !/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(hostHdr.trim())) {
+    if (!isAllowedLoopbackHostHeader(req.headers.host, this.host)) {
       sendJson(res, 403, { ok: false, error: 'Forbidden Host header' });
       return;
     }
-    const originHdr = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-    if (originHdr && originHdr !== 'null' && !originHdr.startsWith('file://') && !originHdr.startsWith('app://')) {
-      try {
-        const parsedOrigin = new URL(originHdr);
-        const h = parsedOrigin.hostname.toLowerCase();
-        if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
-          sendJson(res, 403, { ok: false, error: 'Forbidden cross-origin request' });
-          return;
-        }
-      } catch {
-        sendJson(res, 403, { ok: false, error: 'Forbidden Origin header' });
-        return;
-      }
+    if (!isAllowedLoopbackOriginHeader(req.headers.origin, this.getAllowedOriginOptions())) {
+      sendJson(res, 403, { ok: false, error: 'Forbidden Origin header' });
+      return;
     }
+    if (tryConsumeLocalProxyBootstrap(req, res, this.authToken)) {
+      return;
+    }
+    if (!isAuthorizedLocalProxyRequest(req, this.authToken)) {
+      sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      return;
+    }
+    const method = (req.method ?? 'GET').toUpperCase();
     const rawUrl = req.url || '/';
     const staticPath = rawUrl.split('?')[0] || '/';
     if (staticPath === '/__agy_health') {
@@ -621,12 +747,19 @@ export class DesktopAgyEmbeddedProxy {
       return;
     }
     if (staticPath === '/__agy_caffeinate') {
-      if (req.method === 'GET') {
+      if (method === 'GET') {
         sendJson(res, 200, this.getCaffeinateStatus());
         return;
       }
-      if (req.method === 'POST') {
-        const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+      if (method === 'POST') {
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          const status = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 400;
+          sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON body' });
+          return;
+        }
         sendJson(res, 200, this.setCaffeinate(Boolean(body.enabled)));
         return;
       }
@@ -637,7 +770,15 @@ export class DesktopAgyEmbeddedProxy {
       sendJson(res, 200, { ports: await this.discoverPorts() });
       return;
     }
-    if (staticPath === '/__agy_push/test' && req.method === 'POST') {
+    if (staticPath === '/__agy_push/test') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+        return;
+      }
+      if (!hasStrictJsonContentType(req)) {
+        sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json' });
+        return;
+      }
       for (const client of this.sseClients) {
         try {
           client.write(`event: task_done\ndata: ${JSON.stringify({ id: 'test', title: '反重力测试通知', elapsedSec: 1 })}\n\n`);
@@ -675,18 +816,26 @@ export class DesktopAgyEmbeddedProxy {
 
     if (rawUrl.startsWith('/__lan/')) {
       const lan = parseLanTarget(rawUrl);
-      if (!lan) {
+      if (!lan || this.isLanTargetBlocked(lan)) {
         sendJson(res, 403, { ok: false, error: 'LAN target blocked or invalid' });
         return;
       }
       const headers: Record<string, string | string[] | undefined> = { ...req.headers, host: lan.hostPort };
+      sanitizeLocalProxyOutboundHeaders(headers);
       delete headers.origin;
       delete headers.referer;
       delete headers['x-codeium-csrf-token'];
       delete headers.authorization;
       const pReq = http.request({ host: lan.host, port: lan.port, method: req.method, path: lan.rest, headers }, (pRes) => {
         res.writeHead(pRes.statusCode ?? 200, pRes.headers);
+        pRes.on('error', () => {
+          if (!res.headersSent) res.writeHead(502);
+          res.end();
+        });
         pRes.pipe(res);
+      });
+      res.on('close', () => {
+        if (!res.writableEnded) pReq.destroy();
       });
       pReq.on('error', (err) => {
         if (!res.headersSent) sendJson(res, 502, { ok: false, error: err.message });
@@ -704,7 +853,19 @@ export class DesktopAgyEmbeddedProxy {
         res.end('not found');
         return;
       }
-      const st = fsSync.statSync(file);
+      let st: Awaited<ReturnType<typeof fs.stat>>;
+      try {
+        st = await fs.stat(file);
+        if (!st.isFile()) {
+          res.writeHead(404);
+          res.end('not found');
+          return;
+        }
+      } catch {
+        res.writeHead(404);
+        res.end('not found');
+        return;
+      }
       const ext = path.extname(file).toLowerCase();
       const brainMime: Record<string, string> = {
         '.png': 'image/png',
@@ -730,14 +891,27 @@ export class DesktopAgyEmbeddedProxy {
         'content-type': brainMime[ext] || 'application/octet-stream',
         'content-length': String(st.size),
         'cache-control': 'public, max-age=60',
+        'content-security-policy': "sandbox; default-src 'none'",
+        'x-content-type-options': 'nosniff',
       };
       const parsedReqUrl = new URL(rawUrl, 'http://127.0.0.1');
-      if (parsedReqUrl.searchParams.get('download') === '1' || parsedReqUrl.searchParams.has('download')) {
+      if (
+        ext === '.html' ||
+        ext === '.htm' ||
+        ext === '.svg' ||
+        parsedReqUrl.searchParams.get('download') === '1' ||
+        parsedReqUrl.searchParams.has('download')
+      ) {
         const baseName = path.basename(file).replace(/["\r\n]/g, '_');
         brainHeaders['content-disposition'] = `attachment; filename="${baseName}"; filename*=UTF-8''${encodeURIComponent(baseName)}`;
       }
       res.writeHead(200, brainHeaders);
-      fsSync.createReadStream(file).pipe(res);
+      const rs = fsSync.createReadStream(file);
+      rs.on('error', () => {
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      });
+      rs.pipe(res);
       return;
     }
 
@@ -756,6 +930,14 @@ export class DesktopAgyEmbeddedProxy {
       }
     }
 
+    if (
+      (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') &&
+      !hasNonSimpleRpcContentType(req)
+    ) {
+      sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json or RPC media type' });
+      return;
+    }
+
     const headers = rewriteHubHeaders(req.headers, hub);
     const pReq = http.request(
       { host: '127.0.0.1', port: hub.httpPort, method: req.method, path: rawUrl, headers },
@@ -766,12 +948,12 @@ export class DesktopAgyEmbeddedProxy {
         delete outHeaders['content-security-policy-report-only'];
         delete outHeaders['x-frame-options'];
         delete outHeaders['strict-transport-security'];
-        if (ct.includes('text/html')) {
-          const chunks: Buffer[] = [];
-          pRes.on('data', (c: Buffer) => chunks.push(c));
-          pRes.on('end', () => {
-            let body = Buffer.concat(chunks).toString('utf8');
-            body = body.replace(/"csrfToken"\s*:\s*"[^"]*"/, `"csrfToken":"${hub.csrfToken}"`);
+        const contentLen = Number(pRes.headers['content-length'] || 0);
+        const withinBufferCap = !Number.isFinite(contentLen) || contentLen <= MAX_PROXY_BUFFER_BYTES;
+        if (ct.includes('text/html') && withinBufferCap) {
+          bufferUpstreamWithCap(pRes, res, outHeaders, MAX_PROXY_BUFFER_BYTES, (raw) => {
+            let body = raw.toString('utf8');
+            body = body.replace(/"csrfToken"\s*:\s*"[^"]*"/, () => `"csrfToken":${JSON.stringify(hub.csrfToken)}`);
             const shim = buildLocalThemeShimScript();
             const headMatch = /<head[^>]*>/i.exec(body);
             if (headMatch) {
@@ -790,14 +972,18 @@ export class DesktopAgyEmbeddedProxy {
           });
           return;
         }
-        if (req.method === 'GET' && pRes.statusCode === 200 && isImmutableAsset(rawUrl) && !pRes.headers['content-encoding']) {
-          const chunks: Buffer[] = [];
-          pRes.on('data', (c: Buffer) => chunks.push(c));
-          pRes.on('end', () => {
+        if (
+          req.method === 'GET' &&
+          pRes.statusCode === 200 &&
+          isImmutableAsset(rawUrl) &&
+          !pRes.headers['content-encoding'] &&
+          withinBufferCap
+        ) {
+          bufferUpstreamWithCap(pRes, res, outHeaders, MAX_PROXY_BUFFER_BYTES, (raw) => {
             const entry: CachedStaticAsset = {
               status: pRes.statusCode ?? 200,
               contentType: String(pRes.headers['content-type'] ?? 'application/octet-stream'),
-              raw: Buffer.concat(chunks),
+              raw,
             };
             this.setCachedAsset(rawUrl, entry);
             this.sendStaticAsset(req, res, entry);
@@ -809,12 +995,10 @@ export class DesktopAgyEmbeddedProxy {
           !ct.includes('text/event-stream') &&
           /(?:javascript|css|json|svg|plain)/i.test(ct) &&
           !pRes.headers['content-encoding'] &&
-          acceptsGzip(req)
+          acceptsGzip(req) &&
+          withinBufferCap
         ) {
-          const chunks: Buffer[] = [];
-          pRes.on('data', (c: Buffer) => chunks.push(c));
-          pRes.on('end', () => {
-            const raw = Buffer.concat(chunks);
+          bufferUpstreamWithCap(pRes, res, outHeaders, MAX_PROXY_BUFFER_BYTES, (raw) => {
             let body = raw;
             if (raw.length > 1024) {
               body = zlib.gzipSync(raw, { level: 6 });
@@ -866,15 +1050,31 @@ export class DesktopAgyEmbeddedProxy {
   }
 
   private handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (
+      !isAllowedLoopbackHostHeader(req.headers.host, this.host) ||
+      !isAllowedLoopbackOriginHeader(req.headers.origin, this.getAllowedOriginOptions())
+    ) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (!isAuthorizedLocalProxyRequest(req, this.authToken)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const rawUrl = req.url || '/';
     if (rawUrl.startsWith('/__lan/')) {
       const lan = parseLanTarget(rawUrl);
-      if (!lan) {
+      if (!lan || this.isLanTargetBlocked(lan)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
       const backend = net.connect(lan.port, lan.host, () => {
-        const headers: Record<string, string | string[] | undefined> = { ...req.headers, host: lan.hostPort, origin: `http://${lan.hostPort}` };
+        const headers: Record<string, string | string[] | undefined> = { ...req.headers, host: lan.hostPort };
+        sanitizeLocalProxyOutboundHeaders(headers);
+        delete headers.origin;
         delete headers['x-codeium-csrf-token'];
         delete headers.authorization;
         let raw = `${req.method || 'GET'} ${lan.rest} HTTP/1.1\r\n`;
@@ -890,6 +1090,18 @@ export class DesktopAgyEmbeddedProxy {
       });
       backend.on('error', () => socket.destroy());
       socket.on('error', () => backend.destroy());
+      backend.on('end', () => {
+        if (!socket.writableEnded) socket.end();
+      });
+      socket.on('end', () => {
+        if (!backend.writableEnded) backend.end();
+      });
+      backend.on('close', () => {
+        if (!socket.destroyed) socket.destroy();
+      });
+      socket.on('close', () => {
+        if (!backend.destroyed) backend.destroy();
+      });
       return;
     }
 
@@ -920,6 +1132,18 @@ export class DesktopAgyEmbeddedProxy {
       socket.destroy();
     });
     socket.on('error', () => backend.destroy());
+    backend.on('end', () => {
+      if (!socket.writableEnded) socket.end();
+    });
+    socket.on('end', () => {
+      if (!backend.writableEnded) backend.end();
+    });
+    backend.on('close', () => {
+      if (!socket.destroyed) socket.destroy();
+    });
+    socket.on('close', () => {
+      if (!backend.destroyed) backend.destroy();
+    });
   }
 }
 
@@ -1150,6 +1374,9 @@ export interface DesktopAgyRemoteOptions {
   verifyDesktopProcess?: boolean;
   tailcatBinaryPath?: string;
   preferredProxyPort?: number;
+  expectedOrigins?: readonly string[];
+  localToken?: string;
+  getBlockedLanPorts?: () => ReadonlySet<number>;
   getAccount: () => Promise<{ gatewayUrl: string; token: string; id?: string } | null>;
   getTailcatBaseUrl?: () => string | null;
 }
@@ -1167,6 +1394,7 @@ export class DesktopAgyRemoteService {
   private statusTimer: NodeJS.Timeout | null = null;
   private activeHttpReqs = new Map<string, http.ClientRequest>();
   private activeLocalWs = new Map<string, RawWsClient>();
+  private pendingLocalWs = new Map<string, { abort: () => void; closed: boolean }>();
   private backoffMs = 1_500;
   private tunnelGen = 0;
   private lastError: string | undefined;
@@ -1180,6 +1408,9 @@ export class DesktopAgyRemoteService {
       daemonDir: opts.daemonDir,
       brainDir: opts.brainDir,
       verifyDesktopProcess: opts.verifyDesktopProcess,
+      expectedOrigins: opts.expectedOrigins,
+      localToken: opts.localToken,
+      getBlockedLanPorts: opts.getBlockedLanPorts,
     });
     this.tailcatServe = new DesktopAgyTailcatServe({
       stateDir: path.join(opts.stateDir, 'tailcat'),
@@ -1255,6 +1486,11 @@ export class DesktopAgyRemoteService {
     }
     for (const r of this.activeHttpReqs.values()) r.destroy();
     this.activeHttpReqs.clear();
+    for (const p of this.pendingLocalWs.values()) {
+      p.closed = true;
+      p.abort();
+    }
+    this.pendingLocalWs.clear();
     for (const w of this.activeLocalWs.values()) w.close();
     this.activeLocalWs.clear();
     this.activeTunnel?.abort();
@@ -1358,7 +1594,18 @@ export class DesktopAgyRemoteService {
         } catch {
           return;
         }
-        this.handleTunnelFrame(msg);
+        if (!msg || typeof msg !== 'object') return;
+        try {
+          this.handleTunnelFrame(msg);
+        } catch (err) {
+          if (String(msg.type ?? '') === 'http_req') {
+            this.sendFrame({
+              type: 'http_res_error',
+              reqId: String(msg.reqId ?? ''),
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
       },
       onUpgradeRejected: (status) => {
         if (gen !== this.tunnelGen) return;
@@ -1373,6 +1620,11 @@ export class DesktopAgyRemoteService {
         this.tunnelClient = null;
         for (const r of this.activeHttpReqs.values()) r.destroy();
         this.activeHttpReqs.clear();
+        for (const p of this.pendingLocalWs.values()) {
+          p.closed = true;
+          p.abort();
+        }
+        this.pendingLocalWs.clear();
         for (const w of this.activeLocalWs.values()) w.close();
         this.activeLocalWs.clear();
         if (this.tunnelUnsupportedAccountId !== accountKey) {
@@ -1397,83 +1649,14 @@ export class DesktopAgyRemoteService {
       return;
     }
     if (type === 'http_req') {
-      const reqId = String(msg.reqId ?? '');
-      const method = String(msg.method ?? 'GET');
-      const reqPath = String(msg.path ?? '/');
-      const rawHeaders = (msg.headers && typeof msg.headers === 'object' ? msg.headers : {}) as Record<string, string | string[]>;
-      const fwdHeaders: Record<string, string | string[]> = {};
-      for (const [k, v] of Object.entries(rawHeaders)) {
-        const lower = k.toLowerCase();
-        if (
-          lower === 'host' ||
-          lower === 'connection' ||
-          lower === 'keep-alive' ||
-          lower === 'transfer-encoding' ||
-          lower === 'upgrade' ||
-          lower === 'proxy-connection' ||
-          lower === 'content-length'
-        ) {
-          continue;
-        }
-        fwdHeaders[k] = v;
-      }
-      fwdHeaders.host = `127.0.0.1:${this.proxy.port}`;
-      const bodyBuf = typeof msg.body === 'string' ? Buffer.from(msg.body, 'base64') : undefined;
-      if (bodyBuf && bodyBuf.length > 0) {
-        fwdHeaders['content-length'] = String(bodyBuf.length);
-      }
-      if (!this.proxy.port) {
-        this.sendFrame({ type: 'http_res_error', reqId, error: 'Embedded AGY proxy not started' });
-        return;
-      }
-      let finished = false;
-      const finishEnd = () => {
-        if (finished) return;
-        finished = true;
-        this.activeHttpReqs.delete(reqId);
-        this.sendFrame({ type: 'http_res_end', reqId });
-      };
-      const finishError = (errMsg: string) => {
-        if (finished) return;
-        finished = true;
-        this.activeHttpReqs.delete(reqId);
-        this.sendFrame({ type: 'http_res_error', reqId, error: errMsg });
-      };
-      const pReq = http.request(
-        {
-          host: '127.0.0.1',
-          port: this.proxy.port,
-          method,
-          path: reqPath,
-          headers: fwdHeaders,
-        },
-        (pRes) => {
-          const outHeaders: Record<string, string | string[]> = {};
-          for (const [k, v] of Object.entries(pRes.headers)) {
-            if (v !== undefined) outHeaders[k] = v;
-          }
-          this.sendFrame({
-            type: 'http_res_start',
-            reqId,
-            status: pRes.statusCode ?? 200,
-            headers: outHeaders,
-          });
-          pRes.on('data', (chunk: Buffer) => {
-            if (!finished) {
-              this.sendFrame({ type: 'http_res_chunk', reqId, data: chunk.toString('base64') });
-            }
-          });
-          pRes.on('end', finishEnd);
-          pRes.on('close', () => {
-            if (!finished) finishEnd();
-          });
-          pRes.on('error', (err) => finishError(err.message));
-        },
-      );
-      this.activeHttpReqs.set(reqId, pReq);
-      pReq.on('error', (err) => finishError(err.message));
-      if (bodyBuf && bodyBuf.length > 0) pReq.write(bodyBuf);
-      pReq.end();
+      forwardTunnelHttpRequest({
+        msg,
+        port: this.proxy.port,
+        offlineError: 'Embedded AGY proxy not started',
+        activeHttpReqs: this.activeHttpReqs,
+        sendFrame: (frame) => this.sendFrame(frame),
+        extraHeaders: { [LOCAL_PROXY_TOKEN_HEADER]: this.proxy.authToken },
+      });
       return;
     }
 
@@ -1490,37 +1673,99 @@ export class DesktopAgyRemoteService {
     if (type === 'ws_open') {
       const wsId = String(msg.wsId ?? '');
       const wsPath = String(msg.path ?? '/');
+      if (!isValidTunnelPath(wsPath)) {
+        this.sendFrame({ type: 'ws_close', wsId, code: 1008, reason: 'Invalid WebSocket path' });
+        return;
+      }
       if (!this.proxy.port) {
         this.sendFrame({ type: 'ws_close', wsId, code: 1011, reason: 'Embedded proxy offline' });
         return;
       }
+      const prevPending = this.pendingLocalWs.get(wsId);
+      if (prevPending) {
+        prevPending.closed = true;
+        this.pendingLocalWs.delete(wsId);
+        prevPending.abort();
+      }
+      const prevActive = this.activeLocalWs.get(wsId);
+      if (prevActive) {
+        this.activeLocalWs.delete(wsId);
+        prevActive.close(1000, 'superseded');
+      }
       const wsHeaders: Record<string, string> = {};
       if (msg.headers && typeof msg.headers === 'object') {
         for (const [k, v] of Object.entries(msg.headers as Record<string, unknown>)) {
-          if (typeof v === 'string' && !/^(host|connection|upgrade|sec-websocket-)/i.test(k)) {
+          if (
+            typeof v === 'string' &&
+            !/^(host|origin|connection|upgrade|sec-websocket-|x-rokbot-local-token)$/i.test(k)
+          ) {
             wsHeaders[k] = v;
           }
         }
       }
-      connectRawWebSocket({
-        url: `ws://127.0.0.1:${this.proxy.port}${wsPath}`,
-        headers: wsHeaders,
-        onOpen: (localWs) => {
-          this.activeLocalWs.set(wsId, localWs);
-          this.sendFrame({ type: 'ws_open', wsId });
-        },
-        onMessage: (data, isBinary) => {
-          this.sendFrame({ type: 'ws_msg', wsId, isBinary, data: data.toString('base64') });
-        },
-        onClose: (code, reason) => {
-          this.activeLocalWs.delete(wsId);
-          this.sendFrame({ type: 'ws_close', wsId, code, reason });
-        },
-        onError: () => {
-          this.activeLocalWs.delete(wsId);
-          this.sendFrame({ type: 'ws_close', wsId, code: 1011, reason: 'local ws error' });
-        },
-      });
+      wsHeaders[LOCAL_PROXY_TOKEN_HEADER] = this.proxy.authToken;
+      const pending = { abort: () => {}, closed: false };
+      this.pendingLocalWs.set(wsId, pending);
+      let openedWs: RawWsClient | null = null;
+      try {
+        const handle = connectRawWebSocket({
+          url: `ws://127.0.0.1:${this.proxy.port}${wsPath}`,
+          headers: wsHeaders,
+          onOpen: (localWs) => {
+            if (this.pendingLocalWs.get(wsId) === pending) {
+              this.pendingLocalWs.delete(wsId);
+            }
+            if (pending.closed) {
+              localWs.close(1000, 'closed before open');
+              return;
+            }
+            openedWs = localWs;
+            this.activeLocalWs.set(wsId, localWs);
+            this.sendFrame({ type: 'ws_open', wsId });
+          },
+          onMessage: (data, isBinary) => {
+            this.sendFrame({ type: 'ws_msg', wsId, isBinary, data: data.toString('base64') });
+          },
+          onClose: (code, reason) => {
+            if (this.pendingLocalWs.get(wsId) === pending) {
+              this.pendingLocalWs.delete(wsId);
+            }
+            if (openedWs && this.activeLocalWs.get(wsId) === openedWs) {
+              this.activeLocalWs.delete(wsId);
+            }
+            if (!pending.closed) {
+              pending.closed = true;
+              this.sendFrame({ type: 'ws_close', wsId, code, reason });
+            }
+          },
+          onError: () => {
+            if (this.pendingLocalWs.get(wsId) === pending) {
+              this.pendingLocalWs.delete(wsId);
+            }
+            if (openedWs && this.activeLocalWs.get(wsId) === openedWs) {
+              this.activeLocalWs.delete(wsId);
+            }
+            if (!pending.closed) {
+              pending.closed = true;
+              this.sendFrame({ type: 'ws_close', wsId, code: 1011, reason: 'local ws error' });
+            }
+          },
+        });
+        pending.abort = handle.abort;
+      } catch (err) {
+        if (this.pendingLocalWs.get(wsId) === pending) {
+          this.pendingLocalWs.delete(wsId);
+        }
+        if (!pending.closed) {
+          pending.closed = true;
+          this.sendFrame({
+            type: 'ws_close',
+            wsId,
+            code: 1011,
+            reason: err instanceof Error ? err.message : 'local ws error',
+          });
+        }
+      }
       return;
     }
 
@@ -1536,6 +1781,12 @@ export class DesktopAgyRemoteService {
 
     if (type === 'ws_close') {
       const wsId = String(msg.wsId ?? '');
+      const pending = this.pendingLocalWs.get(wsId);
+      if (pending) {
+        pending.closed = true;
+        this.pendingLocalWs.delete(wsId);
+        pending.abort();
+      }
       const localWs = this.activeLocalWs.get(wsId);
       if (localWs) {
         this.activeLocalWs.delete(wsId);

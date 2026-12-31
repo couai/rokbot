@@ -1,6 +1,14 @@
+import type { LookupAddress } from 'node:dns';
+import dns from 'node:dns/promises';
 import type { ModelTestResult } from '@rokbot/protocol';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  type DnsLookupFn,
+} from '../util/ssrf.js';
 import { classifyModelModality, isOpenRouterBaseUrl } from './model-catalog.js';
 import { mergeProviderHeaders, resolveCommonProviderDefaultHeaders } from './provider-catalog.js';
 import { createCursorChatFetch } from './providers/cursor-adapter.js';
@@ -21,6 +29,58 @@ import {
   type ProviderRuntime,
 } from './router-credentials.js';
 
+const NATIVE_FETCH = globalThis.fetch;
+const NATIVE_DNS_LOOKUP = dns.lookup;
+
+function isLiteralLoopbackUrl(parsed: URL): boolean {
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  return host === '127.0.0.1' || host === '::1' || host === 'localhost' || host.endsWith('.localhost');
+}
+
+function wrapNoRedirectFetch(fetchFn: FetchLike): FetchLike {
+  return async (target, init = {}) => {
+    const res = await fetchFn(target, { ...init, redirect: 'error' });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
+}
+
+async function validateAndPinProbeUrl(
+  rawUrl: string,
+  hasCustomFetch: boolean,
+  lookupFn?: DnsLookupFn,
+): Promise<{ parsed: URL; addresses: LookupAddress[] }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new HttpError(400, `Invalid URL: ${rawUrl}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new HttpError(400, 'baseUrl must not contain credentials');
+  }
+  const allowLocalhost = isLiteralLoopbackUrl(parsed);
+  const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+  try {
+    if (!hasCustomFetch || lookupFn || isMockedDns) {
+      const checked = await assertSafeFetchAddresses(rawUrl, allowLocalhost, lookupFn);
+      return { parsed: checked.url, addresses: checked.addresses };
+    }
+    return { parsed: assertSafeEndpointUrlSync(rawUrl, allowLocalhost), addresses: [] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/SSRF blocked/i.test(msg)) {
+      throw new HttpError(403, msg);
+    }
+    throw new HttpError(400, msg);
+  }
+}
+
 export async function probeModelProfile(
   db: HostDatabase,
   runtime: ProviderRuntime,
@@ -34,6 +94,7 @@ export async function probeModelProfile(
         apiKey?: string;
         model?: string;
       },
+  lookupFn?: DnsLookupFn,
 ): Promise<
   ModelTestResult & {
     replyPreview: string;
@@ -67,14 +128,50 @@ export async function probeModelProfile(
   const apiFormat =
     opts.apiFormat ||
     (baseUrl === 'demo://local' ? 'demo' : savedProvActiveCred?.apiFormat ?? savedProvider?.apiFormat ?? 'openai');
+
+  // Refuse/strip saved secrets when caller overrides baseUrl to a different origin than the stored provider.
+  let baseUrlOriginMismatch = false;
+  if (opts.baseUrl?.trim() && savedProvider && savedProvider.baseUrl !== 'demo://local') {
+    const savedBase = normalizeOpenRouterBaseUrl(savedProvActiveCred?.baseUrl || savedProvider.baseUrl);
+    const savedPrimaryBase = normalizeOpenRouterBaseUrl(savedProvider.baseUrl);
+    try {
+      const overrideOrigin = new URL(baseUrl).origin;
+      const savedOrigin = new URL(savedBase).origin;
+      const savedPrimaryOrigin = new URL(savedPrimaryBase).origin;
+      if (overrideOrigin !== savedOrigin && overrideOrigin !== savedPrimaryOrigin) {
+        baseUrlOriginMismatch = true;
+      }
+    } catch {
+      baseUrlOriginMismatch = true;
+    }
+  }
+
+  const explicitApiKey = normalizeApiKeyInput(opts.apiKey);
+  const hasSavedSecrets = Boolean(
+    savedProvider &&
+      (savedProvActiveCred?.apiKey ||
+        normalizeApiKeyInput(savedProvider.apiKey) ||
+        (savedProvider.authType === 'oauth' && savedProvider.oauthAccountId) ||
+        (savedProvActiveCred?.headers && Object.keys(savedProvActiveCred.headers).length > 0) ||
+        (savedProvider.headers && Object.keys(savedProvider.headers).length > 0)),
+  );
+  if (baseUrlOriginMismatch && !explicitApiKey && hasSavedSecrets) {
+    throw new HttpError(400, 'Overridden baseUrl origin differs from stored provider; refusing to reuse saved credentials');
+  }
+
   const isOAuth =
-    !opts.apiKey &&
+    !baseUrlOriginMismatch &&
+    !explicitApiKey &&
     savedProvider?.authType === 'oauth' &&
     Boolean(savedProvider.oauthAccountId) &&
     Boolean(runtime.oauthManager);
   let apiKey =
-    normalizeApiKeyInput(opts.apiKey) ??
-    (isOAuth ? undefined : savedProvActiveCred?.apiKey ?? normalizeApiKeyInput(savedProvider?.apiKey));
+    explicitApiKey ??
+    (baseUrlOriginMismatch
+      ? undefined
+      : isOAuth
+        ? undefined
+        : savedProvActiveCred?.apiKey ?? normalizeApiKeyInput(savedProvider?.apiKey));
   if (isOAuth && savedProvider?.oauthAccountId && runtime.oauthManager) {
     try {
       apiKey = await runtime.oauthManager.resolveAccessToken(savedProvider.oauthAccountId);
@@ -141,14 +238,16 @@ export async function probeModelProfile(
   }
   const baseCredHeaders = mergeProviderHeaders(
     extraDefaultHeaders,
-    savedProvActiveCred?.headers ?? savedProvider?.headers,
+    baseUrlOriginMismatch ? undefined : (savedProvActiveCred?.headers ?? savedProvider?.headers),
   );
   const isMagpieTest =
+    !baseUrlOriginMismatch &&
     isOAuth &&
     Boolean(savedProvider?.oauthProviderId?.startsWith('magpie:')) &&
     Boolean(savedProvider?.oauthAccountId) &&
     Boolean(runtime.magpiePlugins);
   const isCursorTest =
+    !baseUrlOriginMismatch &&
     !isMagpieTest &&
     isOAuth &&
     (savedProvider?.oauthProviderId === 'cursor' || baseUrl.toLowerCase().includes('api2.cursor.sh'));
@@ -160,12 +259,59 @@ export async function probeModelProfile(
           savedProvider.oauthAccountId,
         )
       : null;
+
+  const modelDecisionKind = !useDemo
+    ? detectDecisionProviderKind(
+        {
+          apiFormat,
+          baseUrl: magpieRuntime?.baseUrl || baseUrl,
+          oauthProviderId: baseUrlOriginMismatch ? undefined : savedProvider?.oauthProviderId,
+        },
+        model,
+      )
+    : 'chat-classifier';
+  const isDecisionTest =
+    !useDemo && (classifyModelModality(model) === 'decision' || modelDecisionKind !== 'chat-classifier');
+  const decisionKind = isDecisionTest
+    ? detectDecisionProviderKind(
+        {
+          apiFormat,
+          baseUrl: magpieRuntime?.baseUrl || baseUrl,
+          oauthProviderId: baseUrlOriginMismatch ? undefined : savedProvider?.oauthProviderId,
+          extraEndpoints: baseUrlOriginMismatch ? undefined : savedProvider?.extraEndpoints,
+        },
+        model,
+      )
+    : 'chat-classifier';
+
+  const epOverride =
+    !baseUrlOriginMismatch ? savedProvider?.extraEndpoints?.decision?.trim() || undefined : undefined;
+
+  const injectedFetch = runtime.fetchImpl;
+  const hasCustomFetch = Boolean(
+    (injectedFetch && injectedFetch !== NATIVE_FETCH) ||
+      (magpieRuntime?.fetchImpl && magpieRuntime.fetchImpl !== NATIVE_FETCH),
+  );
+  let safeRuntimeFetch: FetchLike | undefined = injectedFetch ? wrapNoRedirectFetch(injectedFetch) : undefined;
+  if (!useDemo) {
+    const primaryTargetUrl = magpieRuntime?.baseUrl || baseUrl;
+    const primaryValidated = await validateAndPinProbeUrl(primaryTargetUrl, hasCustomFetch, lookupFn);
+    let targetAddresses = primaryValidated.addresses;
+    if (isDecisionTest && decisionKind !== 'chat-classifier' && epOverride) {
+      const epValidated = await validateAndPinProbeUrl(epOverride, hasCustomFetch, lookupFn);
+      targetAddresses = epValidated.addresses;
+    }
+    if (!hasCustomFetch) {
+      safeRuntimeFetch = createPinnedFetch(targetAddresses) as FetchLike;
+    }
+  }
+
   const cursorFetchFor = async (tok?: string) =>
     magpieRuntime?.fetchImpl
-      ? magpieRuntime.fetchImpl
+      ? wrapNoRedirectFetch(magpieRuntime.fetchImpl)
       : isCursorTest && tok
-        ? createCursorChatFetch(tok, { customFetchImpl: runtime.fetchImpl })
-        : runtime.fetchImpl;
+        ? createCursorChatFetch(tok, { customFetchImpl: safeRuntimeFetch })
+        : safeRuntimeFetch;
   const buildTestProvider = (tok?: string, customFetch?: FetchLike) => {
     const mergedHdrs =
       baseCredHeaders || oauthHeaders || magpieRuntime?.headers
@@ -181,40 +327,17 @@ export async function probeModelProfile(
             baseUrl: magpieRuntime?.baseUrl || baseUrl,
             ...(magpieRuntime?.apiKey || tok ? { apiKey: magpieRuntime?.apiKey || tok } : {}),
             ...(isOAuth ? { authMode: 'oauth' as const } : {}),
-            ...(savedProvider?.oauthProviderId ? { oauthProviderId: savedProvider.oauthProviderId } : {}),
+            ...(!baseUrlOriginMismatch && savedProvider?.oauthProviderId
+              ? { oauthProviderId: savedProvider.oauthProviderId }
+              : {}),
             ...(mergedHdrs ? { headers: mergedHdrs } : {}),
           },
-          customFetch ?? runtime.fetchImpl,
+          customFetch ?? safeRuntimeFetch,
         );
   };
 
-  const modelDecisionKind = !useDemo
-    ? detectDecisionProviderKind(
-        {
-          apiFormat,
-          baseUrl: magpieRuntime?.baseUrl || baseUrl,
-          oauthProviderId: savedProvider?.oauthProviderId,
-        },
-        model,
-      )
-    : 'chat-classifier';
-  const isDecisionTest =
-    !useDemo && (classifyModelModality(model) === 'decision' || modelDecisionKind !== 'chat-classifier');
-  const decisionKind = isDecisionTest
-    ? detectDecisionProviderKind(
-        {
-          apiFormat,
-          baseUrl: magpieRuntime?.baseUrl || baseUrl,
-          oauthProviderId: savedProvider?.oauthProviderId,
-          extraEndpoints: savedProvider?.extraEndpoints,
-        },
-        model,
-      )
-    : 'chat-classifier';
-
   try {
     if (isDecisionTest) {
-      const epOverride = savedProvider?.extraEndpoints?.decision?.trim() || undefined;
       const mergedHeaders =
         oauthHeaders || magpieRuntime?.headers || baseCredHeaders
           ? { ...(baseCredHeaders ?? {}), ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) }
@@ -234,7 +357,7 @@ export async function probeModelProfile(
               ...(mergedHeaders ? { headers: mergedHeaders } : {}),
               ...(epOverride ? { endpointUrl: epOverride } : {}),
             },
-            customFetch ?? runtime.fetchImpl,
+            customFetch ?? safeRuntimeFetch,
           );
         }
         return createChatClassifierDecisionProvider({

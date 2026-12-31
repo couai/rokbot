@@ -147,13 +147,35 @@ struct ParityModelsTests {
                 "input": 0,
                 "cached": 0,
                 "output": 0
+              },
+              {
+                "id": "r4",
+                "model": "auto/deepseek-v4.1-flash",
+                "input": 1000,
+                "cached": 0,
+                "output": 1065,
+                "reasoning": 943,
+                "durationMs": 5051,
+                "ttftMs": 5041,
+                "generationMs": 10
+              },
+              {
+                "id": "r5",
+                "model": "auto/deepseek-v4.1-flash",
+                "input": 1000,
+                "cached": 0,
+                "output": 426,
+                "durationMs": 7800,
+                "ttftMs": 7795,
+                "generationMs": 5,
+                "outputTokensPerSec": null
               }
             ]
           }
         }
         """.utf8))
         let report = UsageReportV2Parser.parse(json)
-        #expect(report.items.count == 3)
+        #expect(report.items.count == 5)
         #expect(report.items[0].ttftMs == 250)
         #expect(report.items[0].effectiveCacheHitRate == 0.78)
         #expect(report.items[0].effectiveOutputTokensPerSec == 52.6)
@@ -161,6 +183,8 @@ struct ParityModelsTests {
         #expect(report.items[1].effectiveOutputTokensPerSec == 100.0)
         #expect(report.items[2].effectiveCacheHitRate == nil)
         #expect(report.items[2].effectiveOutputTokensPerSec == nil)
+        #expect(report.items[3].effectiveOutputTokensPerSec == 24.2)
+        #expect(report.items[4].effectiveOutputTokensPerSec == nil)
         #expect(UsageFormatting.formatTokenShort(0) == "0")
         #expect(UsageFormatting.formatTokenShort(850) == "850")
         #expect(UsageFormatting.formatTokenShort(3_860) == "3.9K")

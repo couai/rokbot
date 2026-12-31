@@ -119,8 +119,13 @@ private data class RootConfig(
     val avatarStyle: String
 )
 
+private data class PendingDeepLink(
+    val uri: Uri,
+    val verifiedInternalCall: Boolean
+)
+
 class MainActivity : ComponentActivity() {
-    private val pendingDeepLink = MutableStateFlow<Uri?>(null)
+    private val pendingDeepLink = MutableStateFlow<PendingDeepLink?>(null)
     private val pendingWorkbenchRoute = MutableStateFlow<String?>(null)
     private val activePluginDeepLinkPanel = MutableStateFlow<Triple<String, String, String>?>(null)
     private val workbenchWebViewCache = WorkbenchWebViewCache()
@@ -195,7 +200,9 @@ class MainActivity : ComponentActivity() {
                 val hasDirectConnect = initialConnectParams != null && (
                     initialConnectParams.autoPair ||
                         !initialConnectParams.url.isNullOrBlank() ||
-                        !initialConnectParams.username.isNullOrBlank()
+                        !initialConnectParams.tailcat.isNullOrBlank() ||
+                        !initialConnectParams.username.isNullOrBlank() ||
+                        !initialConnectParams.password.isNullOrBlank()
                     )
                 if (hasDirectConnect) "pairing" else "welcome"
             }
@@ -203,6 +210,7 @@ class MainActivity : ComponentActivity() {
             var prefillUsername by remember { mutableStateOf<String?>(null) }
             var prefillPassword by remember { mutableStateOf<String?>(null) }
             var pendingPostPairTab by remember { mutableStateOf<String?>(null) }
+            var pendingConnectTheme by remember { mutableStateOf<String?>(null) }
             var notificationPermissionPrompted by remember { mutableStateOf(false) }
 
             val notificationPermLauncher = rememberLauncherForActivityResult(
@@ -263,48 +271,46 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(deepLink, rootConfig.isPaired) {
-                val uri = deepLink ?: return@LaunchedEffect
+                val pending = deepLink ?: return@LaunchedEffect
                 pendingDeepLink.value = null
+                val uri = pending.uri
                 val connectParams = ConnectDeepLink.parse(uri.toString())
                 if (connectParams != null) {
-                    connectParams.theme?.let { repository.setAppearance(it) }
-                    if (connectParams.autoPair && !connectParams.url.isNullOrBlank() && !connectParams.password.isNullOrBlank()) {
+                    val targetHost = connectParams.url ?: connectParams.tailcat
+                    val hasPairingParams = connectParams.autoPair ||
+                        !targetHost.isNullOrBlank() ||
+                        !connectParams.username.isNullOrBlank() ||
+                        !connectParams.password.isNullOrBlank()
+                    if (hasPairingParams) {
+                        // Never auto-pair or persist appearance from an unconfirmed deep link;
+                        // prefill PairingScreen and require explicit user confirmation.
                         pendingPostPairTab = connectParams.tab
-                        scope.launch {
-                            val res = repository.pairWithHost(
-                                rawHost = connectParams.url,
-                                username = connectParams.username.orEmpty(),
-                                password = connectParams.password,
-                                addConnection = Storage.isPaired(context)
-                            )
-                            res.onFailure { err ->
-                                pendingPostPairTab = null
-                                prefillHost = connectParams.url
-                                prefillUsername = connectParams.username
-                                prefillPassword = connectParams.password
-                                Toast.makeText(context, err.message ?: "Sign in failed", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    } else if (connectParams.url == null && connectParams.tab != null && rootConfig.isPaired) {
-                        navigateToTab(navController, connectParams.tab)
-                    } else {
-                        prefillHost = connectParams.url
+                        pendingConnectTheme = connectParams.theme
+                        prefillHost = targetHost
                         prefillUsername = connectParams.username
                         prefillPassword = connectParams.password
-                        if (rootConfig.isPaired && (!connectParams.url.isNullOrBlank() || !connectParams.username.isNullOrBlank())) {
-                            val encodedHost = Uri.encode(connectParams.url.orEmpty())
+                        if (rootConfig.isPaired) {
+                            val encodedHost = Uri.encode(targetHost.orEmpty())
                             val encodedUser = Uri.encode(connectParams.username.orEmpty())
                             val encodedPass = Uri.encode(connectParams.password.orEmpty())
                             navController.navigate("pairing?host=$encodedHost&username=$encodedUser&password=$encodedPass")
-                        } else if (!rootConfig.isPaired && (!connectParams.url.isNullOrBlank() || !connectParams.username.isNullOrBlank())) {
+                        } else {
                             unpairedNavController.navigate("pairing") {
                                 launchSingleTop = true
                             }
                         }
+                    } else if (connectParams.tab != null && rootConfig.isPaired) {
+                        navigateToTab(navController, connectParams.tab)
                     }
                     return@LaunchedEffect
                 }
-                dispatchDeepLink(uri, navController, voiceCallController, activeGatewayUrl)
+                dispatchDeepLink(
+                    uri = uri,
+                    navController = navController,
+                    voiceCallController = voiceCallController,
+                    gatewayUrl = activeGatewayUrl,
+                    verifiedInternalCall = pending.verifiedInternalCall
+                )
             }
 
             val rootDensity = LocalDensity.current
@@ -398,6 +404,8 @@ class MainActivity : ComponentActivity() {
                                                 prefillHost = null
                                                 prefillUsername = null
                                                 prefillPassword = null
+                                                pendingConnectTheme?.let { repository.setAppearance(it) }
+                                                pendingConnectTheme = null
                                                 repository.onPairingStateChanged()
                                             },
                                             onBack = if (!rootConfig.isPaired) {
@@ -425,6 +433,22 @@ class MainActivity : ComponentActivity() {
                                         workbenchWebViewCache.clearAndDestroy()
                                         voiceCallController.clearSession()
                                         repository.onPairingStateChanged()
+                                    },
+                                    onModalPairedSuccess = {
+                                        prefillHost = null
+                                        prefillUsername = null
+                                        prefillPassword = null
+                                        pendingConnectTheme?.let { repository.setAppearance(it) }
+                                        pendingConnectTheme = null
+                                        val tab = pendingPostPairTab
+                                        pendingPostPairTab = null
+                                        if (tab != null) {
+                                            navigateToTab(navController, tab)
+                                        }
+                                    },
+                                    onModalPairingCancelled = {
+                                        pendingConnectTheme = null
+                                        pendingPostPairTab = null
                                     }
                                 )
                             }
@@ -488,6 +512,7 @@ class MainActivity : ComponentActivity() {
                             PluginWebPanelDialog(
                                 title = panelTitle,
                                 url = panelUrl,
+                                gatewayOrigin = activeGatewayUrl,
                                 authToken = Storage.getToken(this@MainActivity)?.takeIf { it.isNotBlank() },
                                 onDismiss = { activePluginDeepLinkPanel.value = null }
                             )
@@ -554,9 +579,10 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         val data = intent?.data
+        val isVerifiedInternal = NotificationService.isVerifiedInternalCallIntent(this, intent)
         val extraCallId = intent?.getStringExtra(NotificationService.EXTRA_CALL_ID)?.takeIf { it.isNotBlank() }
         val uriCallId = data?.getQueryParameter("incomingCallId")?.takeIf { it.isNotBlank() }
-        if (extraCallId != null || uriCallId != null) {
+        if ((extraCallId != null || uriCallId != null) && isVerifiedInternal) {
             NotificationService.cancelIncomingCallNotification(this)
             setLockScreenCallWake(true)
             val callAction = data?.getQueryParameter("callAction")
@@ -603,7 +629,7 @@ class MainActivity : ComponentActivity() {
             )
             return
         }
-        pendingDeepLink.value = data
+        pendingDeepLink.value = PendingDeepLink(uri = data, verifiedInternalCall = isVerifiedInternal)
     }
 
     private fun openPluginDeepLinkPanel(
@@ -693,7 +719,8 @@ class MainActivity : ComponentActivity() {
         uri: Uri,
         navController: NavHostController,
         voiceCallController: VoiceCallSessionController? = null,
-        gatewayUrl: String? = null
+        gatewayUrl: String? = null,
+        verifiedInternalCall: Boolean = false
     ) {
         if (uri.scheme?.equals("rokbot", ignoreCase = true) == true &&
             uri.host?.equals("oauth", ignoreCase = true) == true
@@ -767,10 +794,11 @@ class MainActivity : ComponentActivity() {
                     launchSingleTop = true
                 }
                 navController.navigate("chat/${Uri.encode(agentId)}")
-                val startVoice = uri.getQueryParameter("voice") == "1" || parsed.getQueryParameter("voice") == "1"
+                val startVoice = verifiedInternalCall &&
+                    (uri.getQueryParameter("voice") == "1" || parsed.getQueryParameter("voice") == "1")
                 val incomingCallId = (uri.getQueryParameter("incomingCallId") ?: parsed.getQueryParameter("incomingCallId"))?.takeIf { it.isNotBlank() }
                 val callAction = (uri.getQueryParameter("callAction") ?: parsed.getQueryParameter("callAction"))?.lowercase()
-                if (incomingCallId != null) {
+                if (verifiedInternalCall && incomingCallId != null) {
                     NotificationService.cancelIncomingCallNotification(this)
                     if (callAction == "accept" || startVoice) {
                         val agents = repository.homeState.value.agents
@@ -941,7 +969,9 @@ private fun RokBotNavHost(
     repository: ChatRepository,
     gatewayUrl: String?,
     voiceCallController: VoiceCallSessionController,
-    onSignedOut: () -> Unit
+    onSignedOut: () -> Unit,
+    onModalPairedSuccess: () -> Unit = {},
+    onModalPairingCancelled: () -> Unit = {}
 ) {
     var consumedInteractivePop by remember { mutableStateOf(false) }
     val hapticsEnabled by remember(repository) {
@@ -1492,12 +1522,14 @@ private fun RokBotNavHost(
                 derivedStateOf { repository.homeState.value.hapticsEnabled }
             }
             val interactiveBack: () -> Unit = {
+                onModalPairingCancelled()
                 consumedInteractivePop = true
                 if (!navController.popBackStack()) {
                     consumedInteractivePop = false
                 }
             }
             val buttonOrSystemBack: () -> Unit = {
+                onModalPairingCancelled()
                 consumedInteractivePop = false
                 navController.popBackStack()
             }
@@ -1515,7 +1547,11 @@ private fun RokBotNavHost(
                     initialHost = host,
                     initialUsername = user,
                     initialPassword = pass,
-                    onPairedSuccess = buttonOrSystemBack,
+                    onPairedSuccess = {
+                        onModalPairedSuccess()
+                        consumedInteractivePop = false
+                        navController.popBackStack()
+                    },
                     onBack = buttonOrSystemBack,
                     onOpenAbout = { NativeActivityLauncher.launchAbout(context) }
                 )

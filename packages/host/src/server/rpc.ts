@@ -688,10 +688,9 @@ export class RpcRouter {
             name: ag.name,
             title: ag.title,
             description: ag.description,
-            avatarUrl:
-              ag.avatarPath && fs.existsSync(ag.avatarPath)
-                ? `/avatars/${encodeURIComponent(ag.id)}?v=${ag.avatarVersion}&sig=${this.deps.db.signAvatarUrl(ag.id, ag.avatarVersion)}`
-                : null,
+            avatarUrl: ag.avatarPath
+              ? `/avatars/${encodeURIComponent(ag.id)}?v=${ag.avatarVersion}&sig=${this.deps.db.signAvatarUrl(ag.id, ag.avatarVersion)}`
+              : null,
             avatarShape: ag.avatarShape,
             avatarColor: ag.avatarColor,
             avatarStyle: ag.avatarStyle ?? 'orb',

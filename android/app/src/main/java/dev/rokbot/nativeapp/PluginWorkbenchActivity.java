@@ -69,6 +69,8 @@ public class PluginWorkbenchActivity extends Activity {
     public static final String EXTRA_TITLE = "title";
 
     private static final int MAX_POST_BODY_BYTES = 2 * 1024 * 1024;
+    private static final long MAX_DOWNLOAD_BYTES = 512L * 1024L * 1024L;
+    private static final int MAX_DOWNLOAD_REDIRECTS = 5;
     private static final int REQ_FILE_CHOOSER = 4109;
     private static final Pattern SECURE_ATTR_PATTERN = Pattern.compile(";\\s*secure\\b", Pattern.CASE_INSENSITIVE);
 
@@ -669,50 +671,139 @@ public class PluginWorkbenchActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    static String sanitizeDownloadFileName(String raw) {
+        String candidate = raw != null ? raw.trim() : "";
+        int lastSlash = Math.max(candidate.lastIndexOf('/'), candidate.lastIndexOf('\\'));
+        if (lastSlash >= 0) {
+            candidate = candidate.substring(lastSlash + 1);
+        }
+        candidate = candidate.replaceAll("[\\\\/:*?\"<>|\\r\\n\\t\\x00]+", "_");
+        int start = 0;
+        int end = candidate.length();
+        while (start < end && (candidate.charAt(start) == ' ' || candidate.charAt(start) == '.')) {
+            start++;
+        }
+        while (end > start && (candidate.charAt(end - 1) == ' ' || candidate.charAt(end - 1) == '.')) {
+            end--;
+        }
+        candidate = candidate.substring(start, end);
+        if (candidate.isEmpty() || ".".equals(candidate) || "..".equals(candidate)) {
+            candidate = "download-" + System.currentTimeMillis();
+        }
+        if (candidate.length() > 140) {
+            candidate = candidate.substring(0, 140);
+        }
+        return candidate;
+    }
+
+    static java.io.File resolveSafeDownloadTarget(java.io.File dir, String fileName) throws IOException {
+        if (dir == null) throw new IOException("Download directory unavailable");
+        String safeName = sanitizeDownloadFileName(fileName);
+        java.io.File canonicalDir = dir.getCanonicalFile();
+        java.io.File target = new java.io.File(canonicalDir, safeName).getCanonicalFile();
+        String dirPath = canonicalDir.getPath();
+        String targetPath = target.getPath();
+        String prefix = dirPath.endsWith(java.io.File.separator) ? dirPath : (dirPath + java.io.File.separator);
+        if (!targetPath.startsWith(prefix)) {
+            throw new IOException("Unsafe download path: " + safeName);
+        }
+        return target;
+    }
+
+    static long copyBounded(InputStream in, OutputStream out, long maxBytes) throws IOException {
+        byte[] buf = new byte[16 * 1024];
+        long total = 0L;
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            if (n == 0) continue;
+            total += n;
+            if (total > maxBytes) {
+                throw new IOException("Download exceeds size limit");
+            }
+            out.write(buf, 0, n);
+        }
+        out.flush();
+        return total;
+    }
+
     private void saveDownloadToMediaStore(String url, String fileName, String mimeType) {
+        final String safeName = sanitizeDownloadFileName(fileName);
         mMain.post(() -> android.widget.Toast.makeText(
-                this, t("开始下载 ", "Downloading ") + fileName, android.widget.Toast.LENGTH_SHORT).show());
+                this, t("开始下载 ", "Downloading ") + safeName, android.widget.Toast.LENGTH_SHORT).show());
         java.net.HttpURLConnection conn = null;
+        InputStream in = null;
         try {
-            byte[] bytes;
             if (url.startsWith("data:")) {
                 int comma = url.indexOf(',');
                 if (comma <= 5) throw new IllegalArgumentException("Invalid data URL");
                 String header = url.substring(5, comma);
                 String payload = url.substring(comma + 1);
+                byte[] bytes;
                 if (header.toLowerCase(Locale.US).contains(";base64")) {
+                    if ((long) payload.length() > MAX_DOWNLOAD_BYTES * 2L + 16L) {
+                        throw new IOException("Download exceeds size limit");
+                    }
                     bytes = android.util.Base64.decode(payload, android.util.Base64.DEFAULT);
                 } else {
+                    if ((long) payload.length() > MAX_DOWNLOAD_BYTES * 3L) {
+                        throw new IOException("Download exceeds size limit");
+                    }
                     bytes = URLDecoder.decode(payload, "UTF-8").getBytes(StandardCharsets.UTF_8);
                 }
-            } else {
-                conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(60000);
-                if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
-                    throw new IOException("HTTP " + conn.getResponseCode());
+                if ((long) bytes.length > MAX_DOWNLOAD_BYTES) {
+                    throw new IOException("Download exceeds size limit");
                 }
-                InputStream in = conn.getInputStream();
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
-                in.close();
-                bytes = out.toByteArray();
+                in = new java.io.ByteArrayInputStream(bytes);
+            } else {
+                String currentUrl = url;
+                int code = 0;
+                for (int hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop++) {
+                    conn = (java.net.HttpURLConnection) new java.net.URL(currentUrl).openConnection();
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(60000);
+                    conn.setInstanceFollowRedirects(false);
+                    code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (loc == null || loc.trim().isEmpty() || hop == MAX_DOWNLOAD_REDIRECTS) {
+                            throw new IOException("Redirect failed: HTTP " + code);
+                        }
+                        java.net.URL nextParsed = new java.net.URL(new java.net.URL(currentUrl), loc.trim());
+                        String proto = nextParsed.getProtocol();
+                        if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) {
+                            throw new IOException("Unsupported redirect scheme: " + proto);
+                        }
+                        currentUrl = nextParsed.toString();
+                        continue;
+                    }
+                    break;
+                }
+                if (conn == null || code < 200 || code >= 300) {
+                    throw new IOException("HTTP " + code);
+                }
+                long contentLength = conn.getContentLengthLong();
+                if (contentLength > MAX_DOWNLOAD_BYTES) {
+                    throw new IOException("Download exceeds size limit");
+                }
+                in = conn.getInputStream();
             }
+
             if (Build.VERSION.SDK_INT >= 29) {
                 android.content.ContentValues values = new android.content.ContentValues();
-                values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName);
+                values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, safeName);
                 values.put(android.provider.MediaStore.Downloads.MIME_TYPE, mimeType);
                 values.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
                 values.put(android.provider.MediaStore.Downloads.IS_PENDING, 1);
                 Uri uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                 if (uri == null) throw new IOException("MediaStore insert failed");
-                OutputStream os = getContentResolver().openOutputStream(uri);
-                if (os != null) {
-                    os.write(bytes);
-                    os.flush();
-                    os.close();
+                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                    if (os == null) throw new IOException("OutputStream null");
+                    copyBounded(in, os, MAX_DOWNLOAD_BYTES);
+                } catch (Throwable writeErr) {
+                    try { getContentResolver().delete(uri, null, null); } catch (Throwable ignored) {}
+                    throw writeErr;
                 }
                 values.clear();
                 values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0);
@@ -720,18 +811,21 @@ public class PluginWorkbenchActivity extends Activity {
             } else {
                 java.io.File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
                 if (!dir.exists()) dir.mkdirs();
-                java.io.File f = new java.io.File(dir, fileName);
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
-                fos.write(bytes);
-                fos.flush();
-                fos.close();
+                java.io.File f = resolveSafeDownloadTarget(dir, safeName);
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f)) {
+                    copyBounded(in, fos, MAX_DOWNLOAD_BYTES);
+                } catch (Throwable writeErr) {
+                    try { f.delete(); } catch (Throwable ignored) {}
+                    throw writeErr;
+                }
             }
             mMain.post(() -> android.widget.Toast.makeText(
-                    this, t("已保存到下载目录：", "Saved to Downloads: ") + fileName, android.widget.Toast.LENGTH_SHORT).show());
+                    this, t("已保存到下载目录：", "Saved to Downloads: ") + safeName, android.widget.Toast.LENGTH_SHORT).show());
         } catch (Throwable err) {
             mMain.post(() -> android.widget.Toast.makeText(
                     this, t("下载失败", "Download failed"), android.widget.Toast.LENGTH_SHORT).show());
         } finally {
+            if (in != null) try { in.close(); } catch (Throwable ignored) {}
             if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
         }
     }

@@ -110,6 +110,7 @@ final class UsageReport {
         long input, output, total, cached, cacheWrite, reasoning;
         Long durationMs, ttftMs, generationMs;
         Double outputTokensPerSec, totalTokensPerSec, cacheHitRate, cost;
+        boolean hasOutputTokensPerSec;
     }
 
     static final class Report {
@@ -322,6 +323,7 @@ final class UsageReport {
             q.ttftMs = ttft == null ? null : Math.round(ttft);
             Double gen = num(o, "generationMs");
             q.generationMs = gen == null ? null : Math.round(gen);
+            q.hasOutputTokensPerSec = o.has("outputTokensPerSec");
             q.outputTokensPerSec = num(o, "outputTokensPerSec");
             q.totalTokensPerSec = num(o, "totalTokensPerSec");
             q.cacheHitRate = num(o, "cacheHitRate");
@@ -512,25 +514,26 @@ final class UsageReport {
         return null;
     }
 
-    /** Effective per-request output throughput (tok/s): server value when valid, else derived from output / genMs (or durationMs). */
+    /** Effective per-request output throughput (tok/s): server value when present, else derived from visible output / effective genMs. */
     static Double effectiveRequestOutputTps(Request q) {
         if (q == null) return null;
-        if (q.outputTokensPerSec != null && !Double.isNaN(q.outputTokensPerSec) && !Double.isInfinite(q.outputTokensPerSec) && q.outputTokensPerSec > 0) {
-            return q.outputTokensPerSec;
+        if (q.hasOutputTokensPerSec) {
+            return (q.outputTokensPerSec != null && !Double.isNaN(q.outputTokensPerSec) && !Double.isInfinite(q.outputTokensPerSec) && q.outputTokensPerSec > 0)
+                ? q.outputTokensPerSec
+                : null;
         }
-        if (q.output <= 0) return null;
+        long visibleOutput = Math.max(0L, q.output - Math.max(0L, q.reasoning));
+        if (visibleOutput <= 0) return null;
+        Long durMs = (q.durationMs != null && q.durationMs > 0) ? q.durationMs : null;
+        double minValidGenMs = durMs != null ? Math.max(50.0, 0.05 * durMs) : 50.0;
         Long effMs = null;
         if (q.generationMs != null && q.generationMs > 0) {
-            if (q.generationMs <= 1 && q.durationMs != null && q.durationMs > 50) {
-                effMs = q.durationMs;
-            } else {
-                effMs = q.generationMs;
-            }
-        } else if (q.durationMs != null && q.durationMs > 0) {
-            effMs = q.durationMs;
+            effMs = q.generationMs < minValidGenMs ? durMs : q.generationMs;
+        } else {
+            effMs = durMs;
         }
         if (effMs == null || effMs <= 0) return null;
-        return Math.round((q.output / (effMs / 1000.0)) * 10.0) / 10.0;
+        return Math.round((visibleOutput / (effMs / 1000.0)) * 10.0) / 10.0;
     }
 
     /** Effective total throughput (tok/s): server-reported, else derived from total / duration. */

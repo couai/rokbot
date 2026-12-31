@@ -61,7 +61,7 @@ import {
 import { generateNonce, useChatStore } from '@/stores/chat-store';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
-import { getDesktopBridge } from '@/transport/desktop-bridge';
+import { getDesktopBridge, type DesktopCallBarState } from '@/transport/desktop-bridge';
 import { useUiStore, type VoiceCallPhase } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
@@ -401,6 +401,8 @@ export const HiddenCallButton: React.FC<{ className?: string }> = ({ className =
   const agents = useRosterStore((s) => s.agents);
   const selectAgent = useRosterStore((s) => s.selectAgent);
   const lang = useSessionStore((s) => s.lang);
+  const langRef = useRef(lang);
+  langRef.current = lang;
 
   if (!voiceCallAgentId) return null;
   const callAgent = agents.find((a) => a.id === voiceCallAgentId);
@@ -461,6 +463,8 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   const minimized = useUiStore((s) => s.voiceCallMinimized);
   const pushToast = useUiStore((s) => s.pushToast);
   const lang = useSessionStore((s) => s.lang);
+  const langRef = useRef(lang);
+  langRef.current = lang;
   const hostId = useSessionStore((s) => s.hostId);
   const modelSummary = useSessionStore((s) => s.modelSummary);
   const switchBotVoiceModelRoute = useSessionStore((s) => s.switchBotVoiceModelRoute);
@@ -470,7 +474,10 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
 
   const [phase, setPhase] = useState<Exclude<VoiceCallPhase, 'idle'>>('connecting');
   const [activity, setActivity] = useState<VoiceCallActivity>('quiet');
-  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const reconnectAttemptRef = useRef(0);
+  const retryConnectRef = useRef<(() => void) | null>(null);
+  const isMountedRef = useRef(true);
+  const screenVisionSetupSeqRef = useRef(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [audioLevel, setAudioLevel] = useState(0.14);
   const [muted, setMuted] = useState(false);
@@ -489,6 +496,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
     async () => false,
   );
   const cleanupWebScreenVision = useCallback(() => {
+    screenVisionSetupSeqRef.current += 1;
     webScreenLastFpRef.current = null;
     if (webScreenStreamRef.current) {
       webScreenStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -951,7 +959,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
           useRosterStore.getState().agents.find((a) => a.id === agentId)?.name ||
           'Bot';
         pushToast(
-          bi(`${displayName} 已挂断通话`, `${displayName} ended the call`, lang),
+          bi(`${displayName} 已挂断通话`, `${displayName} ended the call`, langRef.current),
           'info',
         );
       }
@@ -975,7 +983,6 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       cleanupWebScreenVision,
       clearRemoteHangup,
       commitPendingBotLine,
-      lang,
       pushToast,
       setMinimized,
       setVoiceCallAgentId,
@@ -1244,7 +1251,16 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   }, [agentId, phase, muted, activity]);
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!agentId) {
+      reconnectAttemptRef.current = 0;
+      retryConnectRef.current = null;
       setPhase('connecting');
       setActivity('quiet');
       setElapsedSec(0);
@@ -1257,27 +1273,34 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       return;
     }
     let cancelled = false;
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
+    let dwellTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDwellTimer = () => {
+      if (dwellTimer !== null) {
+        clearTimeout(dwellTimer);
+        dwellTimer = null;
+      }
+    };
     userEndedRef.current = false;
+    reconnectAttemptRef.current = 0;
     cancelledRespIdsRef.current.clear();
     cancelledItemIdsRef.current.clear();
     awaitingNewResponseAfterBargeInRef.current = false;
-    setPhase(reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
+    setPhase('connecting');
     setActivity('quiet');
-    if (reconnectAttempt === 0) {
-      setElapsedSec(0);
-      setTranscriptLines([]);
-      setStreamingBotLine('');
-      setLiveInput('');
-      setGearOpen(false);
-      setCaptionsOpen(false);
-      setTransferOpen(false);
-      setMicStatus('idle');
-      setPrefFeedback('none');
-      setVoiceError(null);
-      callIdRef.current = `vcall-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      callStartedAtMsRef.current = Date.now();
-      wasLiveRef.current = false;
-    }
+    setElapsedSec(0);
+    setTranscriptLines([]);
+    setStreamingBotLine('');
+    setLiveInput('');
+    setGearOpen(false);
+    setCaptionsOpen(false);
+    setTransferOpen(false);
+    setMicStatus('idle');
+    setPrefFeedback('none');
+    setVoiceError(null);
+    callIdRef.current = `vcall-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    callStartedAtMsRef.current = Date.now();
+    wasLiveRef.current = false;
 
     const liveAgent = useRosterStore.getState().agents.find((a) => a.id === agentId);
     const agentVoice = (
@@ -1579,6 +1602,50 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       rafRef.current = requestAnimationFrame(sample);
     };
 
+    const cleanupAttemptResources = () => {
+      clearDwellTimer();
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      stopActiveAudio();
+      cleanupMicNodes();
+      speakerAnalyserRef.current = null;
+      const existingWs = wsRef.current;
+      wsRef.current = null;
+      if (existingWs) {
+        existingWs.onopen = null;
+        existingWs.onmessage = null;
+        existingWs.onerror = null;
+        existingWs.onclose = null;
+        try {
+          existingWs.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const scheduleReconnect = (failedToast?: string) => {
+      if (cancelled || userEndedRef.current) return;
+      cleanupAttemptResources();
+      if (reconnectAttemptRef.current < VOICE_MAX_REDIAL_ATTEMPTS) {
+        const delayMs = computeRedialDelayMs(reconnectAttemptRef.current);
+        reconnectAttemptRef.current += 1;
+        setPhase('reconnecting');
+        if (connectTimer !== null) clearTimeout(connectTimer);
+        connectTimer = setTimeout(() => {
+          connectTimer = null;
+          startSession();
+        }, delayMs);
+      } else {
+        setPhase('failed');
+        if (failedToast) {
+          pushToast(failedToast, 'danger');
+        }
+      }
+    };
+
     const startSession = () => {
       if (cancelled || userEndedRef.current) return;
       const pendingIncomingCallId = useUiStore.getState().pendingIncomingCallId ?? undefined;
@@ -1606,6 +1673,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
           const handleDisconnect = (reason?: string, closeCode?: number) => {
             if (cancelled || userEndedRef.current || disconnectHandled) return;
             disconnectHandled = true;
+            clearDwellTimer();
             if (closeCode === 1000) {
               const hasAudioInFlight =
                 activePcmSourcesRef.current.size > 0 ||
@@ -1634,12 +1702,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
             if (reason) {
               setVoiceError(reason);
             }
-            if (reconnectAttempt < VOICE_MAX_REDIAL_ATTEMPTS) {
-              setPhase('reconnecting');
-              setReconnectAttempt((n) => n + 1);
-            } else {
-              setPhase('failed');
-            }
+            scheduleReconnect();
           };
 
           ws.onopen = async () => {
@@ -1647,6 +1710,13 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
               ws.close();
               return;
             }
+            clearDwellTimer();
+            dwellTimer = setTimeout(() => {
+              dwellTimer = null;
+              if (!cancelled && !userEndedRef.current && wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+                reconnectAttemptRef.current = 0;
+              }
+            }, 5000);
             const isFirstConnect = !wasLiveRef.current;
             wasLiveRef.current = true;
             setVoiceError(null);
@@ -1702,8 +1772,12 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                 return false;
               };
 
-              if (msg.type === 'session.created' && msg.session?.callId) {
-                callIdRef.current = msg.session.callId;
+              if (msg.type === 'session.created') {
+                clearDwellTimer();
+                reconnectAttemptRef.current = 0;
+                if (msg.session?.callId) {
+                  callIdRef.current = msg.session.callId;
+                }
               } else if (msg.type === 'voice.ended') {
                 const endMsg = msg as {
                   endedBy?: string;
@@ -1744,8 +1818,8 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                 const ok = (msg as { cancelled?: boolean }).cancelled !== false;
                 pushToast(
                   ok
-                    ? bi('已取消当前运行任务', 'Cancelled running task', lang)
-                    : bi('当前没有正在执行的任务', 'No running task to cancel', lang),
+                    ? bi('已取消当前运行任务', 'Cancelled running task', langRef.current)
+                    : bi('当前没有正在执行的任务', 'No running task to cancel', langRef.current),
                   ok ? 'success' : 'info',
                 );
               } else if (msg.type === 'input_audio_buffer.speech_started') {
@@ -1839,12 +1913,12 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                     ? bi(
                         `后台任务需要审批：${cleanSum || '请查看聊天窗口'}`,
                         `Background task needs approval: ${cleanSum || 'check chat'}`,
-                        lang,
+                        langRef.current,
                       )
                     : bi(
                         `后台任务已完成${cleanSum ? `：${cleanSum}` : ''}`,
                         `Background task completed${cleanSum ? `: ${cleanSum}` : ''}`,
-                        lang,
+                        langRef.current,
                       );
                 pushToast(noticeText, upd.kind === 'approval-needed' ? 'warning' : 'success');
               } else if (msg.type === 'error') {
@@ -1860,27 +1934,27 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                     ? bi(
                         '语音识别 (STT) 服务异常或未配置，请在管理后台检查语音识别配置',
                         'Speech-to-text (STT) is unavailable or unconfigured. Check Admin voice settings.',
-                        lang,
+                        langRef.current,
                       )
                     : errCode === 'tts_unavailable'
                       ? bi(
                           '语音合成 (TTS) 服务异常或未配置，请在管理后台检查 TTS 配置',
                           'Text-to-speech (TTS) is unavailable or unconfigured. Check Admin voice settings.',
-                          lang,
+                          langRef.current,
                         )
                       : errCode === 'voice_llm_failed'
                         ? bi(
                             `语音模型调用失败：${rawErrMsg || '请检查模型配置'}`,
                             `Voice model failed: ${rawErrMsg || 'check model configuration'}`,
-                            lang,
+                            langRef.current,
                           )
                         : errCode === 'voice_empty_reply'
                           ? bi(
                               `语音模型返回空内容：${rawErrMsg || '可尝试降低推理强度或切换更快的通话模型'}`,
                               `Voice model returned an empty reply: ${rawErrMsg || 'try lowering effort or choosing a faster voice model'}`,
-                              lang,
+                              langRef.current,
                             )
-                          : rawErrMsg || bi('语音服务异常，请重试', 'Voice service error, please retry', lang);
+                          : rawErrMsg || bi('语音服务异常，请重试', 'Voice service error, please retry', langRef.current);
                 setActivity('quiet');
                 setVoiceError(friendlyMsg);
                 pushToast(friendlyMsg, 'danger');
@@ -1951,7 +2025,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
               bi(
                 '语音 WebSocket 连接异常，正在尝试重连…',
                 'Voice WebSocket error, reconnecting…',
-                lang,
+                langRef.current,
               ),
             );
           };
@@ -1968,31 +2042,42 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
           const msg =
             err instanceof Error && err.message.trim()
               ? err.message
-              : bi('语音通话不可用', 'Voice call unavailable', lang);
+              : bi('语音通话不可用', 'Voice call unavailable', langRef.current);
           setVoiceError(msg);
-          if (reconnectAttempt < VOICE_MAX_REDIAL_ATTEMPTS) {
-            setPhase('reconnecting');
-            setReconnectAttempt((n) => n + 1);
-          } else {
-            setPhase('failed');
-            pushToast(msg, 'danger');
-          }
+          scheduleReconnect(msg);
         });
     };
 
-    let connectTimer: ReturnType<typeof setTimeout> | null = null;
-    if (reconnectAttempt > 0) {
-      connectTimer = setTimeout(startSession, computeRedialDelayMs(reconnectAttempt - 1));
-    } else {
+    retryConnectRef.current = () => {
+      if (cancelled || userEndedRef.current) return;
+      reconnectAttemptRef.current = 0;
+      setVoiceError(null);
+      setPhase('connecting');
+      clearDwellTimer();
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      cleanupAttemptResources();
       startSession();
-    }
+    };
+
+    startSession();
 
     return () => {
       cancelled = true;
+      retryConnectRef.current = null;
       clearRemoteHangup();
+      clearDwellTimer();
       startMicRef.current = null;
-      if (connectTimer !== null) clearTimeout(connectTimer);
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
       stopActiveAudio();
       cleanupMicNodes();
       speakerAnalyserRef.current = null;
@@ -2008,15 +2093,15 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
         // ignore
       }
       wsRef.current?.close();
+      wsRef.current = null;
       cleanupWebScreenVision();
     };
   }, [
     agentId,
     hostId,
-    lang,
     pushToast,
-    reconnectAttempt,
     clearRemoteHangup,
+    cleanupWebScreenVision,
     ensureAudioContext,
     ensureSpeakerAnalyser,
     playAudioPayload,
@@ -2239,9 +2324,23 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       pushToast(bi('当前浏览器不支持屏幕共享', 'Screen sharing is not supported here', lang), 'warning');
       return;
     }
+    const setupSeq = ++screenVisionSetupSeqRef.current;
+    let localStream: MediaStream | null = null;
+    let localVideo: HTMLVideoElement | null = null;
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      localStream = stream;
+      if (
+        !isMountedRef.current ||
+        userEndedRef.current ||
+        !activeCallAgentIdRef.current ||
+        setupSeq !== screenVisionSetupSeqRef.current
+      ) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const video = document.createElement('video');
+      localVideo = video;
       video.srcObject = stream;
       video.muted = true;
       video.playsInline = true;
@@ -2254,23 +2353,49 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       video.style.left = '0';
       video.style.top = '0';
       video.style.zIndex = '-1';
+      webScreenStreamRef.current = stream;
+      webScreenVideoRef.current = video;
       document.body.appendChild(video);
       await video.play();
+      if (
+        !isMountedRef.current ||
+        userEndedRef.current ||
+        !activeCallAgentIdRef.current ||
+        setupSeq !== screenVisionSetupSeqRef.current
+      ) {
+        cleanupWebScreenVision();
+        return;
+      }
       stream.getVideoTracks()[0]?.addEventListener('ended', () => {
         screenVisionEnabledRef.current = false;
         setScreenVisionEnabled(false);
         cleanupWebScreenVision();
         sendScreenVisionSessionState(false);
       });
-      webScreenStreamRef.current = stream;
-      webScreenVideoRef.current = video;
       screenVisionEnabledRef.current = true;
       setScreenVisionEnabled(true);
       sendScreenVisionSessionState(true);
       await pushLiveScreenFrame(true);
       pushToast(bi('已开启实时看屏幕', 'Live screen vision enabled', lang), 'info');
     } catch {
-      pushToast(bi('已取消屏幕共享', 'Screen sharing cancelled', lang), 'info');
+      const cleanedStream = webScreenStreamRef.current;
+      const cleanedVideo = webScreenVideoRef.current;
+      cleanupWebScreenVision();
+      if (localStream && localStream !== cleanedStream) {
+        localStream.getTracks().forEach((t) => t.stop());
+      }
+      if (localVideo && localVideo !== cleanedVideo) {
+        try {
+          localVideo.pause();
+          localVideo.srcObject = null;
+          localVideo.remove();
+        } catch {
+          // ignore DOM cleanup errors
+        }
+      }
+      if (isMountedRef.current) {
+        pushToast(bi('已取消屏幕共享', 'Screen sharing cancelled', lang), 'info');
+      }
     }
   }, [cleanupWebScreenVision, lang, pushLiveScreenFrame, pushToast, sendScreenVisionSessionState]);
 
@@ -2289,19 +2414,57 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
 
   const activeCallAgentIdRef = useRef<string | null>(agentId);
   activeCallAgentIdRef.current = agentId;
+  const callBarShownKeyRef = useRef<string | null>(null);
+  const callBarLastSentRef = useRef<{
+    agentName?: string;
+    phase?: string;
+    activity?: string;
+    muted?: boolean;
+    screenVisionEnabled?: boolean;
+    elapsedSec?: number;
+    streamingText?: string;
+    caption?: string;
+    transcriptLen?: number;
+    lastLineId?: string;
+    lastLineText?: string;
+  } | null>(null);
+  const callBarThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const callBarPendingPatchRef = useRef<Partial<DesktopCallBarState> | null>(null);
+  const callBarLastFlushAtRef = useRef(0);
+
+  const resetCallBarSync = useCallback(() => {
+    if (callBarThrottleTimerRef.current !== null) {
+      clearTimeout(callBarThrottleTimerRef.current);
+      callBarThrottleTimerRef.current = null;
+    }
+    callBarPendingPatchRef.current = null;
+    callBarShownKeyRef.current = null;
+    callBarLastSentRef.current = null;
+  }, []);
+
   useEffect(() => {
     return () => {
+      resetCallBarSync();
       if (activeCallAgentIdRef.current) {
         void getDesktopBridge()?.callBar?.hide().catch(() => undefined);
       }
     };
-  }, []);
+  }, [resetCallBarSync]);
+
+  const callAgentName = agent?.name ?? '';
+  const callAgentAvatarColor = (agent as { avatarColor?: string } | undefined)?.avatarColor;
+  const callAgentAvatarShape = (agent as { avatarShape?: string } | undefined)?.avatarShape;
+  const callAgentAvatarStyle = (agent as { avatarStyle?: string } | undefined)?.avatarStyle;
+  const callAgentAvatarUrl = (agent as { avatarUrl?: string } | undefined)?.avatarUrl;
 
   // Sync live call state to Desktop floating CallBar
   useEffect(() => {
     const callBar = getDesktopBridge()?.callBar;
-    if (!callBar || !agentId || !agent || phase === 'ending' || userEndedRef.current) return;
-    const mappedPhase =
+    if (!callBar || !agentId || !agent || phase === 'ending' || userEndedRef.current) {
+      resetCallBarSync();
+      return;
+    }
+    const mappedPhase: DesktopCallBarState['phase'] =
       phase === 'live'
         ? 'live'
         : phase === 'connecting' || phase === 'reconnecting'
@@ -2309,44 +2472,164 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
           : phase === 'failed'
             ? 'failed'
             : 'ended';
-    const captionText =
-      streamingBotLine ||
-      (transcriptLines.length > 0 ? transcriptLines[transcriptLines.length - 1]?.text : undefined);
-    const agentMeta = agent as {
-      avatarColor?: string;
-      avatarShape?: string;
-      avatarStyle?: string;
-      avatarUrl?: string;
-    };
-    void callBar
-      .show({
-        agentId,
-        agentName: agent.name,
-        avatarColor: agentMeta.avatarColor,
-        avatarShape: agentMeta.avatarShape,
-        avatarStyle: agentMeta.avatarStyle,
-        avatarUrl: agentMeta.avatarUrl,
+    const lastLine = transcriptLines.length > 0 ? transcriptLines[transcriptLines.length - 1] : undefined;
+    const captionText = streamingBotLine || lastLine?.text;
+    const nextStreaming = streamingBotLine || undefined;
+
+    if (callBarShownKeyRef.current !== agentId) {
+      resetCallBarSync();
+      callBarShownKeyRef.current = agentId;
+      callBarLastSentRef.current = {
+        agentName: callAgentName,
         phase: mappedPhase,
         activity,
-        caption: captionText,
-        transcript: transcriptLines.slice(-30).map((l) => ({
-          id: l.id,
-          role: l.role,
-          text: l.text,
-          timestampMs: l.timestampMs,
-        })),
-        streamingText: streamingBotLine || undefined,
         muted,
         screenVisionEnabled,
         elapsedSec,
-      })
-      .catch(() => undefined);
-    return () => {
-      if (userEndedRef.current) {
-        void callBar.hide().catch(() => undefined);
+        streamingText: nextStreaming,
+        caption: captionText,
+        transcriptLen: transcriptLines.length,
+        lastLineId: lastLine?.id,
+        lastLineText: lastLine?.text,
+      };
+      callBarLastFlushAtRef.current = Date.now();
+      void callBar
+        .show({
+          agentId,
+          agentName: callAgentName,
+          avatarColor: callAgentAvatarColor,
+          avatarShape: callAgentAvatarShape,
+          avatarStyle: callAgentAvatarStyle,
+          avatarUrl: callAgentAvatarUrl,
+          phase: mappedPhase,
+          activity,
+          caption: captionText,
+          transcript: transcriptLines.slice(-30).map((l) => ({
+            id: l.id,
+            role: l.role,
+            text: l.text,
+            timestampMs: l.timestampMs,
+          })),
+          streamingText: nextStreaming,
+          muted,
+          screenVisionEnabled,
+          elapsedSec,
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    const prev = callBarLastSentRef.current ?? {};
+    const patch: Partial<DesktopCallBarState> = {};
+    let hasImmediateChange = false;
+
+    if (callAgentName !== prev.agentName) {
+      patch.agentName = callAgentName;
+      hasImmediateChange = true;
+    }
+    if (mappedPhase !== prev.phase) {
+      patch.phase = mappedPhase;
+      hasImmediateChange = true;
+    }
+    if (activity !== prev.activity) {
+      patch.activity = activity;
+      hasImmediateChange = true;
+    }
+    if (muted !== prev.muted) {
+      patch.muted = muted;
+      hasImmediateChange = true;
+    }
+    if (screenVisionEnabled !== prev.screenVisionEnabled) {
+      patch.screenVisionEnabled = screenVisionEnabled;
+      hasImmediateChange = true;
+    }
+    if (
+      transcriptLines.length !== prev.transcriptLen ||
+      lastLine?.id !== prev.lastLineId ||
+      lastLine?.text !== prev.lastLineText
+    ) {
+      patch.transcript = transcriptLines.slice(-30).map((l) => ({
+        id: l.id,
+        role: l.role,
+        text: l.text,
+        timestampMs: l.timestampMs,
+      }));
+      hasImmediateChange = true;
+    }
+    if (elapsedSec !== prev.elapsedSec) {
+      patch.elapsedSec = elapsedSec;
+    }
+    if (nextStreaming !== prev.streamingText) {
+      patch.streamingText = nextStreaming;
+    }
+    if (captionText !== prev.caption) {
+      patch.caption = captionText;
+    }
+
+    if (Object.keys(patch).length === 0) return;
+
+    callBarLastSentRef.current = {
+      agentName: callAgentName,
+      phase: mappedPhase,
+      activity,
+      muted,
+      screenVisionEnabled,
+      elapsedSec,
+      streamingText: nextStreaming,
+      caption: captionText,
+      transcriptLen: transcriptLines.length,
+      lastLineId: lastLine?.id,
+      lastLineText: lastLine?.text,
+    };
+
+    const flushUpdate = (merged: Partial<DesktopCallBarState>) => {
+      callBarPendingPatchRef.current = null;
+      callBarLastFlushAtRef.current = Date.now();
+      if (typeof callBar.updateState === 'function') {
+        void callBar.updateState(merged).catch(() => undefined);
       }
     };
-  }, [agentId, agent, phase, activity, muted, screenVisionEnabled, elapsedSec, streamingBotLine, transcriptLines]);
+
+    const merged = { ...(callBarPendingPatchRef.current ?? {}), ...patch };
+    if (hasImmediateChange) {
+      if (callBarThrottleTimerRef.current !== null) {
+        clearTimeout(callBarThrottleTimerRef.current);
+        callBarThrottleTimerRef.current = null;
+      }
+      flushUpdate(merged);
+      return;
+    }
+
+    callBarPendingPatchRef.current = merged;
+    const elapsedSinceFlush = Date.now() - callBarLastFlushAtRef.current;
+    const CALL_BAR_UPDATE_THROTTLE_MS = 150;
+    if (elapsedSinceFlush >= CALL_BAR_UPDATE_THROTTLE_MS && callBarThrottleTimerRef.current === null) {
+      flushUpdate(merged);
+    } else if (callBarThrottleTimerRef.current === null) {
+      callBarThrottleTimerRef.current = setTimeout(() => {
+        callBarThrottleTimerRef.current = null;
+        if (callBarPendingPatchRef.current && callBarShownKeyRef.current === agentId) {
+          flushUpdate(callBarPendingPatchRef.current);
+        }
+      }, Math.max(16, CALL_BAR_UPDATE_THROTTLE_MS - elapsedSinceFlush));
+    }
+  }, [
+    agentId,
+    agent,
+    callAgentName,
+    callAgentAvatarColor,
+    callAgentAvatarShape,
+    callAgentAvatarStyle,
+    callAgentAvatarUrl,
+    phase,
+    activity,
+    muted,
+    screenVisionEnabled,
+    elapsedSec,
+    streamingBotLine,
+    transcriptLines,
+    resetCallBarSync,
+  ]);
 
   useEffect(() => {
     const callBar = getDesktopBridge()?.callBar;
@@ -3302,9 +3585,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                 <button
                   type="button"
                   onClick={() => {
-                    setVoiceError(null);
-                    setPhase('connecting');
-                    setReconnectAttempt((n) => n + 1);
+                    retryConnectRef.current?.();
                   }}
                   className="h-7 px-2.5 rounded-full bg-[var(--rok-blue-accent)] text-white inline-flex items-center gap-1 text-[11.5px] font-medium cursor-pointer shrink-0"
                 >
@@ -3569,9 +3850,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                 <button
                   type="button"
                   onClick={() => {
-                    setVoiceError(null);
-                    setPhase('connecting');
-                    setReconnectAttempt((n) => n + 1);
+                    retryConnectRef.current?.();
                   }}
                   className="h-7 px-2.5 rounded-full bg-[var(--rok-blue-accent)] text-white inline-flex items-center gap-1 text-[11.5px] font-medium cursor-pointer shrink-0"
                 >

@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { capture, commandExists, ensurePrivateDir, fail, safeJsonParse, writePrivateFile } from '../lib/util.mjs';
+import { validateHostDownloadUrl } from '../lib/host-runtime.mjs';
+import { capture, CliError, commandExists, ensurePrivateDir, fail, safeJsonParse, writePrivateFile } from '../lib/util.mjs';
 import { probeTailcatLink } from './probe.mjs';
 import { probeStunNat } from './stun.mjs';
 
@@ -112,9 +113,110 @@ function extractTarGzSafe(tarGzBuf, destDir) {
   }
 }
 
+function validateReleaseTag(releaseTag) {
+  if (releaseTag === undefined || releaseTag === null) return '';
+  const tag = String(releaseTag).trim();
+  if (!tag) return '';
+  if (!/^[A-Za-z0-9._-]+$/.test(tag) || tag === '.' || tag === '..' || tag.includes('..')) {
+    throw new Error(`无效的 releaseTag：${tag}`);
+  }
+  return tag;
+}
+
+export function validateZipArchiveSafe(zipBuf, destDir) {
+  if (!Buffer.isBuffer(zipBuf) || zipBuf.length < 22) {
+    throw new Error('无效的 ZIP 归档：文件过小');
+  }
+  const minSearch = Math.max(0, zipBuf.length - 65557);
+  let eocd = -1;
+  for (let i = zipBuf.length - 22; i >= minSearch; i -= 1) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = zipBuf.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === zipBuf.length) {
+        eocd = i;
+        break;
+      }
+    }
+  }
+  if (eocd < 0) {
+    throw new Error('无效的 ZIP 归档：未找到 End of Central Directory');
+  }
+  const diskNumber = zipBuf.readUInt16LE(eocd + 4);
+  const cdDisk = zipBuf.readUInt16LE(eocd + 6);
+  const diskEntries = zipBuf.readUInt16LE(eocd + 8);
+  const totalEntries = zipBuf.readUInt16LE(eocd + 10);
+  const cdSize = zipBuf.readUInt32LE(eocd + 12);
+  const cdOffset = zipBuf.readUInt32LE(eocd + 16);
+  if (
+    diskNumber !== 0 ||
+    cdDisk !== 0 ||
+    diskEntries !== totalEntries ||
+    totalEntries === 0 ||
+    totalEntries === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff ||
+    cdOffset + cdSize > eocd
+  ) {
+    throw new Error('无效或不受支持的 ZIP 归档目录结构');
+  }
+
+  const root = path.resolve(destDir);
+  const entries = [];
+  let pos = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (pos + 46 > cdEnd || zipBuf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error('无效的 ZIP 归档：Central Directory 条目损坏');
+    }
+    const versionMadeBy = zipBuf.readUInt16LE(pos + 4);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const externalAttr = zipBuf.readUInt32LE(pos + 38);
+    const entryEnd = pos + 46 + nameLen + extraLen + commentLen;
+    if (entryEnd > cdEnd) {
+      throw new Error('无效的 ZIP 归档：条目越界');
+    }
+    const entryName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    if (
+      !entryName ||
+      entryName.includes('\0') ||
+      entryName.startsWith('/') ||
+      entryName.startsWith('\\') ||
+      entryName.includes('\\') ||
+      /^[A-Za-z]:/.test(entryName)
+    ) {
+      throw new Error(`ZIP 归档包含不安全路径：${entryName}`);
+    }
+    const normalized = entryName.replace(/\/+$/, '');
+    if (!normalized || normalized === '.' || normalized.split('/').includes('..')) {
+      throw new Error(`ZIP 归档包含路径穿越条目：${entryName}`);
+    }
+    const full = path.resolve(root, normalized);
+    if (!full.startsWith(root + path.sep)) {
+      throw new Error(`ZIP 归档条目越出目标目录：${entryName}`);
+    }
+    const posixMode = (externalAttr >>> 16) & 0o170000;
+    if (posixMode === 0o120000) {
+      throw new Error(`ZIP 归档包含不安全的符号链接条目：${entryName}`);
+    }
+    const creatorOs = versionMadeBy >>> 8;
+    if ((creatorOs === 0 || creatorOs === 10 || creatorOs === 14) && (externalAttr & 0x400) !== 0) {
+      throw new Error(`ZIP 归档包含不安全的重解析点条目：${entryName}`);
+    }
+    entries.push(entryName);
+    pos = entryEnd;
+  }
+  if (pos !== cdEnd) {
+    throw new Error('无效的 ZIP 归档：Central Directory 长度不匹配');
+  }
+  return entries;
+}
+
 function findFileRecursive(dir, targetName) {
   if (!fs.existsSync(dir)) return null;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       const found = findFileRecursive(full, targetName);
@@ -133,49 +235,66 @@ export async function downloadTailcatBinary({
   platform = process.platform,
   arch = process.arch,
   fetchImpl = globalThis.fetch,
+  allowUnverified = false,
   onProgress,
 } = {}) {
   const assetName = tailcatReleaseAssetName(platform, arch);
   if (!assetName) {
     throw new Error(`当前平台 (${platform}/${arch}) 暂无预编译 rokbot-tailcat 分发包，请从源码编译并通过 --binary 指定。`);
   }
+  const safeTag = validateReleaseTag(releaseTag);
   const base = (
     releaseBaseUrl?.trim() ||
     process.env.ROKBOT_TAILCAT_RELEASE_URL?.trim() ||
-    (releaseTag?.trim()
-      ? `https://github.com/hongfaqiu/rokbot/releases/download/${releaseTag.trim()}`
+    (safeTag
+      ? `https://github.com/hongfaqiu/rokbot/releases/download/${safeTag}`
       : DEFAULT_TAILCAT_RELEASE_BASE)
   ).replace(/\/+$/, '');
-  const sumsUrl = `${base}/SHA256SUMS.txt`;
-  const assetUrl = `${base}/${assetName}`;
+  const sumsUrl = validateHostDownloadUrl(`${base}/SHA256SUMS.txt`, { label: 'Tailcat 下载地址' });
+  const assetUrl = validateHostDownloadUrl(`${base}/${assetName}`, { label: 'Tailcat 下载地址' });
 
   let expectedSha = null;
   onProgress?.(`检查校验清单 ${sumsUrl} ...`);
   try {
     const sumsRes = await fetchImpl(sumsUrl, { signal: AbortSignal.timeout(15_000) });
-    if (sumsRes.ok) {
+    if (sumsRes?.url) {
+      validateHostDownloadUrl(sumsRes.url, { label: 'Tailcat 下载地址' });
+    }
+    if (!sumsRes.ok) {
+      if (!allowUnverified) {
+        throw new Error(`获取 SHA256SUMS.txt 失败（HTTP ${sumsRes.status}）：${sumsUrl}`);
+      }
+    } else {
       const sumsMap = parseSha256Sums(await sumsRes.text());
       expectedSha = sumsMap.get(assetName) || null;
-      if (!expectedSha) {
+      if (!expectedSha && !allowUnverified) {
         throw new Error(`当前发布版本尚未包含 ${assetName}（已在 SHA256SUMS.txt 中检索），请稍后重试或从 tailcat/ 源码编译后使用 --binary 指定。`);
       }
     }
   } catch (err) {
-    if (err instanceof Error && err.message.includes('尚未包含')) {
+    if (err instanceof CliError) {
       throw err;
     }
-    // Proceed to direct asset fetch when SHA256SUMS.txt is unavailable.
+    if (!allowUnverified) {
+      if (err instanceof Error && (err.message.includes('尚未包含') || err.message.includes('SHA256SUMS.txt'))) {
+        throw err;
+      }
+      throw new Error(`获取 SHA256SUMS.txt 失败，已拒绝未校验下载：${err?.message || String(err)}`);
+    }
   }
 
   onProgress?.(`下载 ${assetUrl} ...`);
   const assetRes = await fetchImpl(assetUrl, { signal: AbortSignal.timeout(120_000) });
+  if (assetRes?.url) {
+    validateHostDownloadUrl(assetRes.url, { label: 'Tailcat 下载地址' });
+  }
   if (!assetRes.ok) {
     throw new Error(`下载 ${assetName} 失败（HTTP ${assetRes.status}）：${assetUrl}`);
   }
   const archiveBuf = Buffer.from(await assetRes.arrayBuffer());
   const actualSha = crypto.createHash('sha256').update(archiveBuf).digest('hex');
-  if (expectedSha && actualSha !== expectedSha) {
-    throw new Error(`SHA-256 校验失败（期望 ${expectedSha.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`);
+  if (!allowUnverified && (!expectedSha || actualSha !== expectedSha)) {
+    throw new Error(`SHA-256 校验失败（期望 ${expectedSha ? expectedSha.slice(0, 12) : 'missing'}…，实际 ${actualSha.slice(0, 12)}…）`);
   }
 
   const p = tailcatPaths(dir);
@@ -190,6 +309,7 @@ export async function downloadTailcatBinary({
     } else if (assetName.endsWith('.zip')) {
       const zipFile = path.join(tmpDir, assetName);
       const extractDir = path.join(tmpDir, 'out');
+      validateZipArchiveSafe(archiveBuf, extractDir);
       fs.writeFileSync(zipFile, archiveBuf);
       fs.mkdirSync(extractDir, { recursive: true });
       const res =
@@ -210,6 +330,11 @@ export async function downloadTailcatBinary({
     const extracted = findFileRecursive(tmpDir, binName);
     if (!extracted) {
       throw new Error(`归档 ${assetName} 中未找到 ${binName}`);
+    }
+    const realTmpDir = fs.realpathSync(tmpDir);
+    const realExtracted = fs.realpathSync(extracted);
+    if (!realExtracted.startsWith(realTmpDir + path.sep)) {
+      throw new Error(`归档 ${assetName} 解压路径逃逸出临时目录`);
     }
     const tmpDest = `${destBin}.tmp-${process.pid}-${Date.now()}`;
     fs.copyFileSync(extracted, tmpDest);

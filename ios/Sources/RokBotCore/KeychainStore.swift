@@ -8,14 +8,46 @@ public protocol SecretStore: Sendable {
     func deleteSecret(forAccount account: String) throws
 }
 
+package struct KeychainOperations: Sendable {
+    let add: @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    let copyMatching: @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    let delete: @Sendable (CFDictionary) -> OSStatus
+
+    static let system = KeychainOperations(
+        add: { SecItemAdd($0, $1) },
+        copyMatching: { SecItemCopyMatching($0, $1) },
+        delete: { SecItemDelete($0) }
+    )
+}
+
 public final class KeychainStore: SecretStore, @unchecked Sendable {
     private let service: String
+    private let ops: KeychainOperations
+    private let fallbackDefaults: UserDefaults
 
-    public init(service: String = "dev.rokbot.app.credentials") {
-        self.service = service
+    package static var allowsPlaintextFallback: Bool {
+        #if targetEnvironment(simulator)
+        true
+        #else
+        false
+        #endif
     }
 
-    private func fallbackKey(forAccount account: String) -> String {
+    public convenience init(service: String = "dev.rokbot.app.credentials") {
+        self.init(service: service, ops: .system, fallbackDefaults: .standard)
+    }
+
+    package init(
+        service: String = "dev.rokbot.app.credentials",
+        ops: KeychainOperations,
+        fallbackDefaults: UserDefaults = .standard
+    ) {
+        self.service = service
+        self.ops = ops
+        self.fallbackDefaults = fallbackDefaults
+    }
+
+    package func fallbackKey(forAccount account: String) -> String {
         "rokbot.fallback.secret.\(service).\(account)"
     }
 
@@ -26,25 +58,33 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
             kSecAttrService: service,
             kSecAttrAccount: account,
         ]
-        let deleteStatus = SecItemDelete(query as CFDictionary)
+        let deleteStatus = ops.delete(query as CFDictionary)
+        #if targetEnvironment(simulator)
         if deleteStatus == errSecMissingEntitlement {
-            UserDefaults.standard.set(value, forKey: fallbackKey(forAccount: account))
+            fallbackDefaults.set(value, forKey: fallbackKey(forAccount: account))
             return
         }
+        #else
+        if deleteStatus == errSecMissingEntitlement {
+            throw RokBotError.validation("Keychain write failed (\(deleteStatus))")
+        }
+        #endif
 
         var insert = query
         insert[kSecValueData] = data
         insert[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
-        let status = SecItemAdd(insert as CFDictionary, nil)
+        let status = ops.add(insert as CFDictionary, nil)
+        #if targetEnvironment(simulator)
         if status == errSecMissingEntitlement {
-            UserDefaults.standard.set(value, forKey: fallbackKey(forAccount: account))
+            fallbackDefaults.set(value, forKey: fallbackKey(forAccount: account))
             return
         }
+        #endif
         guard status == errSecSuccess else {
             throw RokBotError.validation("Keychain write failed (\(status))")
         }
-        UserDefaults.standard.removeObject(forKey: fallbackKey(forAccount: account))
+        fallbackDefaults.removeObject(forKey: fallbackKey(forAccount: account))
     }
 
     public func loadSecret(forAccount account: String) throws -> String? {
@@ -56,10 +96,12 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
             kSecMatchLimit: kSecMatchLimitOne,
         ]
         var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = ops.copyMatching(query as CFDictionary, &result)
+        #if targetEnvironment(simulator)
         if status == errSecMissingEntitlement {
-            return UserDefaults.standard.string(forKey: fallbackKey(forAccount: account))
+            return fallbackDefaults.string(forKey: fallbackKey(forAccount: account))
         }
+        #endif
         if status == errSecItemNotFound {
             return nil
         }
@@ -75,15 +117,17 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
             kSecAttrService: service,
             kSecAttrAccount: account,
         ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = ops.delete(query as CFDictionary)
+        #if targetEnvironment(simulator)
         if status == errSecMissingEntitlement {
-            UserDefaults.standard.removeObject(forKey: fallbackKey(forAccount: account))
+            fallbackDefaults.removeObject(forKey: fallbackKey(forAccount: account))
             return
         }
+        #endif
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw RokBotError.validation("Keychain delete failed (\(status))")
         }
-        UserDefaults.standard.removeObject(forKey: fallbackKey(forAccount: account))
+        fallbackDefaults.removeObject(forKey: fallbackKey(forAccount: account))
     }
 }
 

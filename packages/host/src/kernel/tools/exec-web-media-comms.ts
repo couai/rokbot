@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { HostLocalBoxClient } from '../../box/host-local-box.js';
 import { getPluginEngine, redactPluginConfig } from '../../plugins/engine.js';
 import { generateMediaImageWithResult, generateMediaVideoWithResult, isSttConfigured, isTtsConfigured, runWebFetch, runWebSearch, transcribeAudio } from '../../server/external-services.js';
 import { extractSpeechRoutingText, stripMarkdownForSpeech } from '../../server/voice-synthesis.js';
@@ -7,7 +9,12 @@ import { mimeForFilename, readImageDimensions } from '../../server/attachments.j
 import { sha256Hex, uuid } from '../../util/ids.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
 import { generateArtisticAvatarPng } from '../../util/png.js';
-import { validateBrowserUrl } from '../box-browser.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseBuffer,
+} from '../../util/ssrf.js';
 import { raceWithAbort } from '../engine/tool-timeout-policy.js';
 import { isCallUserPermitted } from '../proactive.js';
 import type { PromptRole } from '../prompt-assembler.js';
@@ -20,8 +27,27 @@ import {
 } from '../../util/silent-reply.js';
 import type { FetchLike } from '../providers/types.js';
 import { BOX_DISABLED_MSG, BOX_DISABLED_TOOLS } from './policy.js';
+import { hasForbiddenHiddenSegment } from './exec-box-cua.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
 import { parseSendToUserReason } from '../worker-wakeup-policy.js';
+
+const NATIVE_FETCH = globalThis.fetch;
+const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const MAX_BOX_FILE_BYTES = 32 * 1024 * 1024;
+
+function validateBoxTransferPath(rawPath: string): string | null {
+  if (!rawPath || /[\x00-\x1f]/.test(rawPath)) {
+    return 'invalid boxPath';
+  }
+  const normalized = rawPath.replace(/\\/g, '/');
+  if (normalized.split('/').includes('..')) {
+    return 'path traversal forbidden';
+  }
+  if (hasForbiddenHiddenSegment(normalized)) {
+    return 'access to credential or forbidden path is blocked';
+  }
+  return null;
+}
 
 export async function execWebMediaCommsTool(
   runner: ToolRunnerAccess,
@@ -134,6 +160,7 @@ export async function execWebMediaCommsTool(
       resolution: typeof args.resolution === 'string' && args.resolution.trim() ? args.resolution.trim() : undefined,
       aspectRatio: typeof args.aspectRatio === 'string' && args.aspectRatio.trim() ? args.aspectRatio.trim() : undefined,
       generateAudio: typeof args.generateAudio === 'boolean' ? args.generateAudio : undefined,
+      signal: opts?.signal,
       fetchImpl: hooks.fetchImpl,
     });
     const latencyMs = Math.max(1, Date.now() - vidGenStartMs);
@@ -147,19 +174,47 @@ export async function execWebMediaCommsTool(
     const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined;
     if (genRes.videoUrl && sendToChat) {
       try {
-        const safeUrl = validateBrowserUrl(genRes.videoUrl);
-        const fetchFn = hooks.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
-        const vidSignal = AbortSignal.timeout(90_000);
+        const hasCustomFetch = Boolean(
+          hooks.fetchImpl &&
+            hooks.fetchImpl !== (globalThis.fetch as unknown as FetchLike) &&
+            hooks.fetchImpl !== (NATIVE_FETCH as unknown as FetchLike),
+        );
+        let safeUrl: URL;
+        let fetchFn: FetchLike;
+        if (hasCustomFetch) {
+          safeUrl = assertSafeEndpointUrlSync(genRes.videoUrl, false);
+          const rawFetch = hooks.fetchImpl!;
+          fetchFn = async (input, init = {}) => {
+            const resp = await rawFetch(input, { ...init, redirect: 'error' });
+            if (resp.status >= 300 && resp.status < 400) {
+              await resp.body?.cancel?.().catch(() => {});
+              throw Object.assign(new Error(`unexpected redirect (HTTP ${resp.status})`), {
+                cause: { message: 'unexpected redirect' },
+              });
+            }
+            return resp;
+          };
+        } else {
+          const checked = await assertSafeFetchAddresses(genRes.videoUrl, false);
+          safeUrl = checked.url;
+          fetchFn = createPinnedFetch(checked.addresses) as unknown as FetchLike;
+        }
+        const timeoutSignal = AbortSignal.timeout(90_000);
+        const vidSignal = opts?.signal
+          ? AbortSignal.any([opts.signal, timeoutSignal])
+          : timeoutSignal;
         const vidResp = await fetchWithTransientRetry(
           fetchFn,
           safeUrl,
           {
             method: 'GET',
+            redirect: 'error',
             signal: vidSignal,
           },
           { delaysMs: [400, 1000], signal: vidSignal, retryOn5xx: true },
         );
         if (!vidResp.ok) {
+          await vidResp.body?.cancel?.().catch(() => {});
           return {
             output: {
               ...genRes,
@@ -168,9 +223,9 @@ export async function execWebMediaCommsTool(
             },
           };
         }
-        const maxVideoBytes = 100 * 1024 * 1024;
         const declaredLen = Number(vidResp.headers.get('content-length') ?? 0);
-        if (Number.isFinite(declaredLen) && declaredLen > maxVideoBytes) {
+        if (Number.isFinite(declaredLen) && declaredLen > MAX_VIDEO_BYTES) {
+          await vidResp.body?.cancel?.().catch(() => {});
           return {
             output: {
               ...genRes,
@@ -179,19 +234,13 @@ export async function execWebMediaCommsTool(
             },
           };
         }
-        const vidBuf = Buffer.from(await vidResp.arrayBuffer());
+        const { buffer: vidBuf } = await readBoundedResponseBuffer(vidResp, MAX_VIDEO_BYTES, {
+          throwOnExceed: true,
+          label: 'Generated video',
+        });
         if (vidBuf.length === 0) {
           return {
             output: { ...genRes, sentToChat: false, downloadWarning: 'Downloaded video is empty' },
-          };
-        }
-        if (vidBuf.length > maxVideoBytes) {
-          return {
-            output: {
-              ...genRes,
-              sentToChat: false,
-              downloadWarning: `Video too large (${vidBuf.length} bytes > 100MB)`,
-            },
           };
         }
         const rawCt = (vidResp.headers.get('content-type') ?? '').toLowerCase();
@@ -204,9 +253,9 @@ export async function execWebMediaCommsTool(
         const rawName = String(args.fileName ?? `generated-video-${Date.now()}.${ext}`).replace(/[^A-Za-z0-9._-]/g, '_');
         const fileName = rawName.toLowerCase().endsWith(`.${ext}`) ? rawName : `${rawName}.${ext}`;
         const attDir = path.join(runner.db.agentsDir, convId, 'attachments');
-        fs.mkdirSync(attDir, { recursive: true });
+        await fs.promises.mkdir(attDir, { recursive: true });
         const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${fileName}`);
-        fs.writeFileSync(absPath, vidBuf);
+        await fs.promises.writeFile(absPath, vidBuf);
         runner.db.db
           .prepare(
             `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
@@ -340,23 +389,26 @@ export async function execWebMediaCommsTool(
   }
 
   if (toolName === 'TranscribeAudio' || toolName === 'transcribe_audio') {
+    opts?.signal?.throwIfAborted();
     const rawPath = String(args.path ?? '').trim();
     if (!rawPath) return { output: { ok: false, error: 'path is required' }, isError: true };
     const resolved = path.resolve(rawPath);
     const agentRoot = path.resolve(runner.db.agentsDir, convId);
-    const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
-    if (!fs.existsSync(resolved)) {
+    const realRoot = await fs.promises.realpath(agentRoot).catch(() => agentRoot);
+    let lst: fs.Stats;
+    try {
+      lst = await fs.promises.lstat(resolved);
+    } catch {
       return { output: { ok: false, error: 'file not found' }, isError: true };
     }
-    const lst = fs.lstatSync(resolved);
     if (lst.isSymbolicLink() || !lst.isFile()) {
       return { output: { ok: false, error: 'symlinks and non-regular files are forbidden' }, isError: true };
     }
-    const realPath = fs.realpathSync(resolved);
+    const realPath = await fs.promises.realpath(resolved);
     if (!realPath.startsWith(realRoot + path.sep)) {
       return { output: { ok: false, error: 'path outside agent storage' }, isError: true };
     }
-    const stat = fs.statSync(realPath);
+    const stat = await fs.promises.stat(realPath);
     if (stat.size > 25 * 1024 * 1024) {
       return { output: { ok: false, error: `audio file too large (${stat.size} bytes > 25MB)` }, isError: true };
     }
@@ -369,7 +421,9 @@ export async function execWebMediaCommsTool(
         isError: true,
       };
     }
-    const audioBuf = fs.readFileSync(realPath);
+    opts?.signal?.throwIfAborted();
+    const audioBuf = await fs.promises.readFile(realPath);
+    opts?.signal?.throwIfAborted();
     if (audioBuf.length === 0) {
       return { output: { ok: false, error: 'Audio file is empty' }, isError: true };
     }
@@ -743,96 +797,235 @@ export async function execWebMediaCommsTool(
     if (normInput.split('/').includes('..')) {
       return { output: { error: 'path traversal forbidden' }, isError: true };
     }
+    let explicitBoxPath: string | undefined;
+    if (args.boxPath !== undefined) {
+      if (typeof args.boxPath !== 'string' || !args.boxPath.trim()) {
+        return { output: { error: 'invalid boxPath' }, isError: true };
+      }
+      explicitBoxPath = args.boxPath.trim();
+      const boxPathErr = validateBoxTransferPath(explicitBoxPath);
+      if (boxPathErr) {
+        return { output: { error: boxPathErr }, isError: true };
+      }
+    }
     const resolved = path.resolve(hostPathRaw);
     const agentRoot = path.resolve(runner.db.agentsDir, convId);
     const userMemRoot = path.resolve(runner.db.userMemoryDir, userId);
     const userMemFile = path.resolve(runner.db.getUserMemoryPath(userId));
-    const allowedRoots = [
-      fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot,
-      fs.existsSync(userMemRoot) ? fs.realpathSync(userMemRoot) : userMemRoot,
-      fs.existsSync(userMemFile) ? fs.realpathSync(userMemFile) : userMemFile,
-    ];
-    if (!fs.existsSync(resolved)) {
-      return { output: { error: 'host file not found' }, isError: true };
+    const resolveRoot = async (p: string) => fs.promises.realpath(p).catch(() => p);
+    const allowedRoots = await Promise.all([
+      resolveRoot(agentRoot),
+      resolveRoot(userMemRoot),
+      resolveRoot(userMemFile),
+    ]);
+    let lst: fs.Stats;
+    try {
+      lst = await fs.promises.lstat(resolved);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return { output: { error: 'host file not found' }, isError: true };
+      }
+      throw err;
     }
-    const lst = fs.lstatSync(resolved);
     if (lst.isSymbolicLink() || !lst.isFile()) {
       return { output: { error: 'hostPath must be a regular file inside this agent or user memory directory' }, isError: true };
     }
-    const realResolved = fs.realpathSync(resolved);
+    const realResolved = await fs.promises.realpath(resolved);
     if (!allowedRoots.some((root) => realResolved.startsWith(root + path.sep) || realResolved === root)) {
       return { output: { error: 'hostPath outside allowed agent/memory directories' }, isError: true };
     }
-    const buf = fs.readFileSync(realResolved);
+    if (lst.size > MAX_BOX_FILE_BYTES) {
+      return {
+        output: { error: `Host file exceeds maximum size (${lst.size} bytes > ${MAX_BOX_FILE_BYTES} bytes)` },
+        isError: true,
+      };
+    }
     const base = path.basename(resolved);
-    const boxPath =
-      typeof args.boxPath === 'string' && args.boxPath.trim()
-        ? args.boxPath.trim()
-        : `/workspace/${base}`;
+    const boxPath = explicitBoxPath ?? `/workspace/${base}`;
+    const boxPathErr = validateBoxTransferPath(boxPath);
+    if (boxPathErr) {
+      return { output: { error: boxPathErr }, isError: true };
+    }
     const CHUNK_SIZE = 4 * 1024 * 1024;
-    const writeRes = await runner.withBoxClientRetry(getBoxAgentId(), userId, async (client) => {
-      let last: unknown = null;
-      if (buf.length === 0) {
-        return client.writeFileChunk({
-          path: boxPath,
-          offset: 0,
-          data: '',
-          truncate: true,
-          mkdirs: true,
-          final: true,
-        });
+    const fh = await fs.promises.open(realResolved, 'r');
+    let expectedSize = 0;
+    let writeRes: { missing: true } | { missing: false; value: unknown };
+    try {
+      const fst = await fh.stat();
+      if (!fst.isFile()) {
+        return { output: { error: 'hostPath must be a regular file inside this agent or user memory directory' }, isError: true };
       }
-      for (let offset = 0; offset < buf.length; offset += CHUNK_SIZE) {
-        const end = Math.min(buf.length, offset + CHUNK_SIZE);
-        last = await client.writeFileChunk({
-          path: boxPath,
-          offset,
-          data: buf.subarray(offset, end).toString('base64'),
-          truncate: offset === 0,
-          mkdirs: offset === 0,
-          final: end >= buf.length,
-        });
+      if (fst.size > MAX_BOX_FILE_BYTES) {
+        return {
+          output: { error: `Host file exceeds maximum size (${fst.size} bytes > ${MAX_BOX_FILE_BYTES} bytes)` },
+          isError: true,
+        };
       }
-      return last;
-    });
+      if (fst.size !== lst.size) {
+        return { output: { error: 'Host file size changed while opening' }, isError: true };
+      }
+      expectedSize = fst.size;
+      writeRes = await runner.withBoxClientRetry(getBoxAgentId(), userId, async (client) => {
+        const workspaceOnly = client instanceof HostLocalBoxClient ? { workspaceOnly: true as const } : {};
+        if (expectedSize === 0) {
+          opts?.signal?.throwIfAborted();
+          return client.writeFileChunk({
+            path: boxPath,
+            offset: 0,
+            data: '',
+            truncate: true,
+            mkdirs: true,
+            final: true,
+            ...workspaceOnly,
+          });
+        }
+        const chunkBuf = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, expectedSize));
+        let offset = 0;
+        let last: unknown = null;
+        while (offset < expectedSize) {
+          opts?.signal?.throwIfAborted();
+          const toRead = Math.min(chunkBuf.length, expectedSize - offset);
+          const { bytesRead } = await fh.read(chunkBuf, 0, toRead, offset);
+          if (bytesRead <= 0) {
+            throw new Error('Host file truncated while reading');
+          }
+          const end = offset + bytesRead;
+          last = await client.writeFileChunk({
+            path: boxPath,
+            offset,
+            data: chunkBuf.subarray(0, bytesRead).toString('base64'),
+            truncate: offset === 0,
+            mkdirs: offset === 0,
+            final: end >= expectedSize,
+            ...workspaceOnly,
+          });
+          offset = end;
+        }
+        const afterStat = await fh.stat();
+        if (afterStat.size !== expectedSize) {
+          throw new Error('Host file size changed while reading');
+        }
+        return last;
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'Host file truncated while reading' || msg === 'Host file size changed while reading') {
+        return { output: { error: msg }, isError: true };
+      }
+      throw err;
+    } finally {
+      await fh.close();
+    }
     if (writeRes.missing) {
       return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
     }
-    return { output: { ok: true, hostPath: resolved, boxPath, sizeBytes: buf.length, boxResult: writeRes.value } };
+    return { output: { ok: true, hostPath: resolved, boxPath, sizeBytes: expectedSize, boxResult: writeRes.value } };
   }
 
   if (toolName === 'CopyFromBox') {
+    if (args.boxPath !== undefined && typeof args.boxPath !== 'string') {
+      return { output: { error: 'invalid boxPath' }, isError: true };
+    }
     const boxPath = String(args.boxPath ?? '').trim();
     if (!boxPath) return { output: { error: 'boxPath is required' }, isError: true };
+    const boxPathErr = validateBoxTransferPath(boxPath);
+    if (boxPathErr) {
+      return { output: { error: boxPathErr }, isError: true };
+    }
+    const rawName = String(args.fileName ?? path.posix.basename(boxPath) ?? 'file.bin').replace(/[^A-Za-z0-9._-]/g, '_');
+    const attDir = path.join(runner.db.agentsDir, convId, 'attachments');
+    await fs.promises.mkdir(attDir, { recursive: true });
+    const storedName = `${Date.now()}-${uuid().slice(0, 8)}-${rawName}`;
+    const absPath = path.join(attDir, storedName);
+    const tempPath = `${absPath}.part-${uuid().slice(0, 8)}`;
+
     const copyFromRes = await runner.withBoxClientRetry(getBoxAgentId(), userId, async (client) => {
-      const chunks: Buffer[] = [];
-      let offset = 0;
-      while (true) {
-        const res = await client.readFileChunk(boxPath, offset, 1048576);
-        const chunkBuf = Buffer.from(res.data, 'base64');
-        chunks.push(chunkBuf);
-        offset += chunkBuf.length;
-        if (res.eof || chunkBuf.length === 0 || offset >= 32 * 1024 * 1024) break;
+      const hash = createHash('sha256');
+      let totalBytes = 0;
+      const fh = await fs.promises.open(tempPath, 'w');
+      let fhClosed = false;
+      let committed = false;
+      try {
+        let offset = 0;
+        while (true) {
+          opts?.signal?.throwIfAborted();
+          const res =
+            client instanceof HostLocalBoxClient
+              ? await client.readFileChunk(boxPath, offset, 1048576, true)
+              : await client.readFileChunk(boxPath, offset, 1048576);
+          if (typeof res.size === 'number' && res.size > MAX_BOX_FILE_BYTES) {
+            return {
+              tooLarge: true as const,
+              error: `Box file exceeds maximum size (${res.size} bytes > ${MAX_BOX_FILE_BYTES} bytes)`,
+            };
+          }
+          const chunkBuf = Buffer.from(res.data, 'base64');
+          if (totalBytes + chunkBuf.length > MAX_BOX_FILE_BYTES) {
+            return {
+              tooLarge: true as const,
+              error: `Box file exceeds maximum size (> ${MAX_BOX_FILE_BYTES} bytes)`,
+            };
+          }
+          if (chunkBuf.length > 0) {
+            let written = 0;
+            while (written < chunkBuf.length) {
+              const w = await fh.write(chunkBuf, written, chunkBuf.length - written, offset + written);
+              if (w.bytesWritten <= 0) {
+                throw new Error('Failed to write attachment chunk to disk');
+              }
+              written += w.bytesWritten;
+            }
+            hash.update(chunkBuf);
+            totalBytes += chunkBuf.length;
+            offset += chunkBuf.length;
+          }
+          if (res.eof) break;
+          if (offset >= MAX_BOX_FILE_BYTES) {
+            return {
+              tooLarge: true as const,
+              error: `Box file exceeds maximum size (> ${MAX_BOX_FILE_BYTES} bytes)`,
+            };
+          }
+          if (chunkBuf.length === 0) break;
+        }
+        await fh.close();
+        fhClosed = true;
+        await fs.promises.rename(tempPath, absPath);
+        committed = true;
+        return {
+          tooLarge: false as const,
+          sizeBytes: totalBytes,
+          sha256: hash.digest('hex'),
+        };
+      } finally {
+        if (!fhClosed) {
+          await fh.close().catch(() => {});
+        }
+        if (!committed) {
+          await fs.promises.unlink(tempPath).catch(() => {});
+        }
       }
-      return Buffer.concat(chunks);
     });
     if (copyFromRes.missing) {
       return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
     }
-    const assembled = copyFromRes.value;
-    const rawName = String(args.fileName ?? path.posix.basename(boxPath) ?? 'file.bin').replace(/[^A-Za-z0-9._-]/g, '_');
-    const attDir = path.join(runner.db.agentsDir, convId, 'attachments');
-    fs.mkdirSync(attDir, { recursive: true });
-    const storedName = `${Date.now()}-${uuid().slice(0, 8)}-${rawName}`;
-    const absPath = path.join(attDir, storedName);
-    fs.writeFileSync(absPath, assembled);
-    runner.db.db
-      .prepare(
-        `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(uuid(), convId, userId, rawName, absPath, 'application/octet-stream', assembled.length, sha256Hex(assembled), Date.now());
-    return { output: { ok: true, boxPath, path: absPath, fileName: rawName, sizeBytes: assembled.length } };
+    if (copyFromRes.value.tooLarge) {
+      return { output: { error: copyFromRes.value.error }, isError: true };
+    }
+    const { sizeBytes, sha256 } = copyFromRes.value;
+    try {
+      runner.db.db
+        .prepare(
+          `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(uuid(), convId, userId, rawName, absPath, 'application/octet-stream', sizeBytes, sha256, Date.now());
+    } catch (err) {
+      await fs.promises.unlink(absPath).catch(() => {});
+      throw err;
+    }
+    return { output: { ok: true, boxPath, path: absPath, fileName: rawName, sizeBytes } };
   }
 
   if (toolName === 'Task') {
@@ -855,6 +1048,8 @@ export async function execWebMediaCommsTool(
         userId,
         prompt,
         subagentType,
+        ...(opts?.role ? { role: opts.role } : {}),
+        ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
         maxSteps,
         fork: effectiveFork,
         ...(args.worktree === true ? { worktree: true } : {}),
@@ -875,6 +1070,8 @@ export async function execWebMediaCommsTool(
       userId,
       prompt,
       subagentType,
+      ...(opts?.role ? { role: opts.role } : {}),
+      ...(opts?.automationRun ? { automationRun: opts.automationRun } : {}),
       maxSteps,
       fork: effectiveFork,
       ...(args.worktree === true ? { worktree: true } : {}),

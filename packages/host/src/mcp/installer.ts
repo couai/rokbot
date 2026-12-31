@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { badRequest } from '../util/http.js';
 
 export type McpClientToolId =
   | 'antigravity'
@@ -187,11 +188,41 @@ function isClientDirDetected(
   }
 }
 
+function validateMcpUrl(rawUrl: string): string {
+  if (typeof rawUrl !== 'string' || /[\r\n\0]/.test(rawUrl)) {
+    throw badRequest('Invalid mcpUrl: control characters are not allowed');
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw badRequest('Invalid mcpUrl: URL is required');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw badRequest('Invalid mcpUrl: malformed URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw badRequest(`Invalid mcpUrl: unsupported protocol "${parsed.protocol}" (http/https required)`);
+  }
+  if (!parsed.hostname) {
+    throw badRequest('Invalid mcpUrl: missing hostname');
+  }
+  return trimmed;
+}
+
 function atomicWriteFile(filePath: string, content: string, mode = 0o600): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   if (fs.existsSync(filePath)) {
+    const bakPath = `${filePath}.bak`;
     try {
-      fs.copyFileSync(filePath, `${filePath}.bak`);
+      const existingBytes = fs.readFileSync(filePath);
+      fs.writeFileSync(bakPath, existingBytes, { mode: 0o600 });
+      try {
+        fs.chmodSync(bakPath, 0o600);
+      } catch {
+        // ignore on platforms without POSIX chmod
+      }
     } catch {
       // best effort backup
     }
@@ -357,19 +388,20 @@ export function buildToolSnippet(
   token = '<YOUR_MCP_TOKEN>',
   mode: 'http' | 'stdio' = 'http',
 ): { config: string; cliCommand?: string; format: 'json' | 'toml' } {
+  const validMcpUrl = validateMcpUrl(mcpUrl);
   if (toolId === 'codex') {
     return {
       format: 'toml',
-      config: buildCodexTomlBlock(mcpUrl, token, mode),
-      cliCommand: `rokbot mcp install codex --url "${mcpUrl}"`,
+      config: buildCodexTomlBlock(validMcpUrl, token, mode),
+      cliCommand: `rokbot mcp install codex --url "${validMcpUrl}"`,
     };
   }
   const rootKey = jsonRootKeyForTool(toolId);
-  const entry = buildEntryForTool(toolId, mcpUrl, token, mode);
+  const entry = buildEntryForTool(toolId, validMcpUrl, token, mode);
   const cliCommand =
     toolId === 'claude-code' && mode === 'http'
-      ? `claude mcp add --transport http rokbot "${mcpUrl}" --header "Authorization: Bearer ${token}"`
-      : `rokbot mcp install ${toolId} --url "${mcpUrl}"`;
+      ? `claude mcp add --transport http rokbot "${validMcpUrl}" --header "Authorization: Bearer ${token}"`
+      : `rokbot mcp install ${toolId} --url "${validMcpUrl}"`;
   return {
     format: 'json',
     config: JSON.stringify({ [rootKey]: { rokbot: entry } }, null, 2),
@@ -452,6 +484,7 @@ export function installLocalMcpClient(opts: InstallMcpClientOptions): {
   configPath: string;
   mode: 'http' | 'stdio';
 } {
+  const validMcpUrl = validateMcpUrl(opts.mcpUrl);
   const homeDir = opts.homeDir ?? os.homedir();
   const env = opts.env ?? process.env;
   const mode = opts.mode === 'stdio' ? 'stdio' : 'http';
@@ -473,7 +506,7 @@ export function installLocalMcpClient(opts: InstallMcpClientOptions): {
       ) + '\n',
       0o644,
     );
-    const entry = buildEntryForTool('antigravity', opts.mcpUrl, opts.token, mode, opts.cliCommand);
+    const entry = buildEntryForTool('antigravity', validMcpUrl, opts.token, mode, opts.cliCommand);
     atomicWriteFile(
       configPath,
       JSON.stringify({ mcpServers: { rokbot: entry } }, null, 2) + '\n',
@@ -490,7 +523,7 @@ export function installLocalMcpClient(opts: InstallMcpClientOptions): {
   if (opts.toolId === 'codex') {
     const existing = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : '';
     const cleaned = stripCodexManagedBlock(existing);
-    const block = buildCodexTomlBlock(opts.mcpUrl, opts.token, mode, opts.cliCommand);
+    const block = buildCodexTomlBlock(validMcpUrl, opts.token, mode, opts.cliCommand);
     const next = cleaned ? `${cleaned}\n\n${block}\n` : `${block}\n`;
     atomicWriteFile(configPath, next, 0o600);
     return { ok: true, toolId: opts.toolId, configPath, mode };
@@ -502,7 +535,7 @@ export function installLocalMcpClient(opts: InstallMcpClientOptions): {
     existing[rootKey] && typeof existing[rootKey] === 'object' && !Array.isArray(existing[rootKey])
       ? { ...(existing[rootKey] as Record<string, unknown>) }
       : {};
-  currentMap.rokbot = buildEntryForTool(opts.toolId, opts.mcpUrl, opts.token, mode, opts.cliCommand);
+  currentMap.rokbot = buildEntryForTool(opts.toolId, validMcpUrl, opts.token, mode, opts.cliCommand);
   const next = { ...existing, [rootKey]: currentMap };
   atomicWriteFile(configPath, JSON.stringify(next, null, 2) + '\n', 0o600);
   return { ok: true, toolId: opts.toolId, configPath, mode };

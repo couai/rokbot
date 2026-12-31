@@ -228,82 +228,85 @@ async function runMigrateLegacyCli(argv: string[]) {
       host: '127.0.0.1',
       dataDir,
     });
-    if (!server.auth.isInitialized()) {
-      const pw = process.env.ROKBOT_ADMIN_PASSWORD || newToken().slice(0, 16);
-      server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: pw });
-      console.log(`[rokbot-host] Initialized admin account: username=admin`);
-    }
-    const primaryUsername = bundle.users.find((u) => u.isPrimary || u.id === 'default')?.username ?? 'admin';
-    const adminUser =
-      server.db.getUserByUsername(primaryUsername) ??
-      server.db.getUserByUsername('admin') ??
-      server.db.getFirstAdminUser();
-    if (!adminUser) {
-      throw new Error('No admin user found in target database');
-    }
-    const result = importLegacyHostBundle(
-      {
-        db: server.db,
-        auth: server.auth,
-        bus: server.bus,
-        router: server.router,
-        kernel: server.kernel,
-        modelOAuth: server.modelOAuth,
-        hotReloadConfig: (scope, changedAgentId) => server.hotReloadConfig(scope, changedAgentId),
-        boxManager: server.boxManager,
-        scheduler: server.scheduler,
-        connectors: server.connectors,
-        cuaRelay: server.cuaRelay,
-        attachments: server.attachments,
-      },
-      adminUser.id,
-      bundle,
-      {
-        conflictStrategy,
-        pauseImportedAutomations,
-        preservePrimaryPassword,
-        includeDevices,
-        rewriteDockerInternalHost,
-      },
-    );
-
-    // Compile imported canvases that have source_tsx but empty html
-    const pendingCanvases = server.db.db
-      .prepare(
-        "SELECT id, title, source_tsx, html FROM canvases WHERE source_tsx IS NOT NULL AND TRIM(source_tsx) != '' AND (html IS NULL OR TRIM(html) = '')",
-      )
-      .all() as Array<{ id: string; title: string; source_tsx: string; html: string | null }>;
-    let canvasesCompiled = 0;
-    const canvasCompileErrors: string[] = [];
-    const updateCanvasHtml = server.db.db.prepare('UPDATE canvases SET html = ? WHERE id = ?');
-    for (const c of pendingCanvases) {
-      try {
-        const compiled = await compileCanvasTsx(c.source_tsx, c.title || 'Canvas');
-        if (compiled?.html) {
-          updateCanvasHtml.run(compiled.html, c.id);
-          canvasesCompiled += 1;
-        }
-      } catch (err) {
-        const msg = `Canvas ${c.id} (${c.title}) 编译失败: ${err instanceof Error ? err.message : String(err)}`;
-        canvasCompileErrors.push(msg);
-        result.warnings.push(msg);
+    try {
+      if (!server.auth.isInitialized()) {
+        const pw = process.env.ROKBOT_ADMIN_PASSWORD || newToken().slice(0, 16);
+        server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: pw });
+        console.log(`[rokbot-host] Initialized admin account: username=admin`);
       }
-    }
-
-    console.log(
-      JSON.stringify(
+      const primaryUsername = bundle.users.find((u) => u.isPrimary || u.id === 'default')?.username ?? 'admin';
+      const adminUser =
+        server.db.getUserByUsername(primaryUsername) ??
+        server.db.getUserByUsername('admin') ??
+        server.db.getFirstAdminUser();
+      if (!adminUser) {
+        throw new Error('No admin user found in target database');
+      }
+      const result = importLegacyHostBundle(
         {
-          ok: true,
-          preview: { sourceKind: preview.sourceKind, counts: preview.counts },
-          result,
-          canvasesCompiled,
-          ...(canvasCompileErrors.length > 0 ? { canvasCompileErrors } : {}),
+          db: server.db,
+          auth: server.auth,
+          bus: server.bus,
+          router: server.router,
+          kernel: server.kernel,
+          modelOAuth: server.modelOAuth,
+          hotReloadConfig: (scope, changedAgentId) => server.hotReloadConfig(scope, changedAgentId),
+          boxManager: server.boxManager,
+          scheduler: server.scheduler,
+          connectors: server.connectors,
+          cuaRelay: server.cuaRelay,
+          attachments: server.attachments,
         },
-        null,
-        2,
-      ),
-    );
-    await server.stop().catch(() => {});
+        adminUser.id,
+        bundle,
+        {
+          conflictStrategy,
+          pauseImportedAutomations,
+          preservePrimaryPassword,
+          includeDevices,
+          rewriteDockerInternalHost,
+        },
+      );
+
+      // Compile imported canvases that have source_tsx but empty html
+      const pendingCanvases = server.db.db
+        .prepare(
+          "SELECT id, title, source_tsx, html FROM canvases WHERE source_tsx IS NOT NULL AND TRIM(source_tsx) != '' AND (html IS NULL OR TRIM(html) = '')",
+        )
+        .all() as Array<{ id: string; title: string; source_tsx: string; html: string | null }>;
+      let canvasesCompiled = 0;
+      const canvasCompileErrors: string[] = [];
+      const updateCanvasHtml = server.db.db.prepare('UPDATE canvases SET html = ? WHERE id = ?');
+      for (const c of pendingCanvases) {
+        try {
+          const compiled = await compileCanvasTsx(c.source_tsx, c.title || 'Canvas');
+          if (compiled?.html) {
+            updateCanvasHtml.run(compiled.html, c.id);
+            canvasesCompiled += 1;
+          }
+        } catch (err) {
+          const msg = `Canvas ${c.id} (${c.title}) 编译失败: ${err instanceof Error ? err.message : String(err)}`;
+          canvasCompileErrors.push(msg);
+          result.warnings.push(msg);
+        }
+      }
+
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            preview: { sourceKind: preview.sourceKind, counts: preview.counts },
+            result,
+            canvasesCompiled,
+            ...(canvasCompileErrors.length > 0 ? { canvasCompileErrors } : {}),
+          },
+          null,
+          2,
+        ),
+      );
+    } finally {
+      await server.stop().catch(() => {});
+    }
   } finally {
     for (const d of tempDirs) fs.rmSync(d, { recursive: true, force: true });
   }
@@ -432,7 +435,10 @@ async function main() {
   if (opts.autoInit && !server.auth.isInitialized()) {
     const pw = opts.adminPassword || newToken().slice(0, 16);
     const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: pw });
-    console.log(`[rokbot-host] Initialized admin account: username=${admin.username} password=${pw}`);
+    const source = opts.adminPassword
+      ? 'configured via ROKBOT_ADMIN_PASSWORD/--admin-password'
+      : 'auto-generated (reset with "rokbot admin reset")';
+    console.log(`[rokbot-host] Initialized admin account: username=${admin.username} password=[REDACTED] (${source})`);
   }
 
   await server.start(true);

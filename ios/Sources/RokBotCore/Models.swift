@@ -297,6 +297,7 @@ public struct SessionProjectionGoal: Sendable, Hashable, Codable {
 
 public struct SessionProjectionSubagent: Sendable, Hashable, Codable, Identifiable {
     public var id: String
+    public var title: String?
     public var prompt: String?
     public var status: String?
     public var model: String?
@@ -304,10 +305,11 @@ public struct SessionProjectionSubagent: Sendable, Hashable, Codable, Identifiab
     public var stepsCompleted: Int?
     public var startedAtMs: Double?
 
-    public init(id: String, prompt: String? = nil, status: String? = nil,
+    public init(id: String, title: String? = nil, prompt: String? = nil, status: String? = nil,
                 model: String? = nil, currentActivity: String? = nil,
                 stepsCompleted: Int? = nil, startedAtMs: Double? = nil) {
         self.id = id
+        self.title = title
         self.prompt = prompt
         self.status = status
         self.model = model
@@ -321,6 +323,7 @@ public struct SessionProjectionSubagent: Sendable, Hashable, Codable, Identifiab
         let id = json["id"]?.text ?? "sub-\(index)"
         self.init(
             id: id,
+            title: json["title"]?.text,
             prompt: json["prompt"]?.text,
             status: json["status"]?.text,
             model: json["model"]?.text,
@@ -367,6 +370,7 @@ public struct SessionProjection: Sendable, Hashable, Codable {
     public var goal: SessionProjectionGoal?
     public var touchedFilesCount: Int
     public var lastVerificationPassed: Bool?
+    public var lastVerificationAtMs: Double?
     public var activeSubagents: [SessionProjectionSubagent]
     public var backgroundJobs: [SessionProjectionBackgroundJob]
     public var pendingApprovalsCount: Int
@@ -376,6 +380,7 @@ public struct SessionProjection: Sendable, Hashable, Codable {
                 isRunning: Bool = false, plan: SessionProjectionPlan? = nil,
                 goal: SessionProjectionGoal? = nil, touchedFilesCount: Int = 0,
                 lastVerificationPassed: Bool? = nil,
+                lastVerificationAtMs: Double? = nil,
                 activeSubagents: [SessionProjectionSubagent] = [],
                 backgroundJobs: [SessionProjectionBackgroundJob] = [],
                 pendingApprovalsCount: Int = 0, fileSnapshotsCount: Int = 0) {
@@ -387,6 +392,7 @@ public struct SessionProjection: Sendable, Hashable, Codable {
         self.goal = goal
         self.touchedFilesCount = touchedFilesCount
         self.lastVerificationPassed = lastVerificationPassed
+        self.lastVerificationAtMs = lastVerificationAtMs
         self.activeSubagents = activeSubagents
         self.backgroundJobs = backgroundJobs
         self.pendingApprovalsCount = pendingApprovalsCount
@@ -401,6 +407,7 @@ public struct SessionProjection: Sendable, Hashable, Codable {
         let touched = ws?["touchedFiles"]?.array?.count ?? 0
         let verifs = ws?["verifications"]?.array ?? []
         let lastVerifPassed = verifs.last?["passed"]?.bool
+        let lastVerifAtMs = verifs.last?["atMs"]?.double
         let subagents = (root["activeSubagents"]?.array ?? []).enumerated().compactMap {
             SessionProjectionSubagent(json: $1, index: $0)
         }
@@ -416,10 +423,212 @@ public struct SessionProjection: Sendable, Hashable, Codable {
             goal: root["goal"].flatMap(SessionProjectionGoal.init(json:)),
             touchedFilesCount: touched,
             lastVerificationPassed: lastVerifPassed,
+            lastVerificationAtMs: lastVerifAtMs,
             activeSubagents: subagents,
             backgroundJobs: jobs,
             pendingApprovalsCount: root["pendingApprovalsCount"]?.int ?? 0,
             fileSnapshotsCount: root["fileSnapshotsCount"]?.int ?? 0
+        )
+    }
+}
+
+public struct ActivityPopoverWorkerItem: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var title: String
+    public var activity: String?
+    public var model: String?
+    public var steps: Int?
+    public var startedAtMs: Double?
+    public var kind: String
+
+    public init(id: String, title: String, activity: String? = nil, model: String? = nil,
+                steps: Int? = nil, startedAtMs: Double? = nil, kind: String = "subagent") {
+        self.id = id
+        self.title = title
+        self.activity = activity
+        self.model = model
+        self.steps = steps
+        self.startedAtMs = startedAtMs
+        self.kind = kind
+    }
+}
+
+public struct ActivityPopoverSnapshot: Sendable, Hashable {
+    public static let verificationFreshnessMs: Double = 30 * 60 * 1000
+
+    public var workers: [ActivityPopoverWorkerItem]
+    public var jobs: [SessionProjectionBackgroundJob]
+    public var planStatus: String?
+    public var planTitle: String?
+    public var hasPlan: Bool
+    public var goalStatus: String?
+    public var goalObjective: String?
+    public var goalRound: Int
+    public var goalMaxRounds: Int?
+    public var hasGoal: Bool
+    public var touchedFilesCount: Int
+    public var freshVerificationPassed: Bool?
+    public var earliestStartedAtMs: Double?
+    public var activeBgCount: Int
+    public var needsAttention: Bool
+
+    public static func isRunningSubagentStatus(_ status: String?) -> Bool {
+        guard let raw = status?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return true
+        }
+        let lower = raw.lowercased()
+        return lower == "running" || lower == "in_progress"
+    }
+
+    public static func formatCompactElapsed(seconds: Int) -> String {
+        let safe = max(0, seconds)
+        if safe < 60 { return "\(safe)s" }
+        if safe < 3600 {
+            let m = safe / 60
+            let s = safe % 60
+            return s == 0 ? "\(m)m" : String(format: "%dm %02ds", m, s)
+        }
+        let h = safe / 3600
+        let m = (safe % 3600) / 60
+        return String(format: "%dh %02dm", h, m)
+    }
+
+    public static func resolve(
+        activeProgress ap: AgentActiveProgress?,
+        projection proj: SessionProjection?,
+        isRunning: Bool,
+        nowMs: Double,
+        fallbackTaskLabel: String = "Background task"
+    ) -> ActivityPopoverSnapshot {
+        let previewWorkers = ap?.workersPreview ?? []
+
+        let workers: [ActivityPopoverWorkerItem] = {
+            if let proj {
+                let liveSubs = proj.activeSubagents
+                    .filter { isRunningSubagentStatus($0.status) }
+                    .prefix(8)
+                    .map { sub in
+                        let resolvedTitle = sub.title.flatMap { $0.isEmpty ? nil : $0 }
+                            ?? sub.prompt.flatMap { $0.isEmpty ? nil : String($0.prefix(60)) }
+                            ?? fallbackTaskLabel
+                        return ActivityPopoverWorkerItem(
+                            id: sub.id,
+                            title: resolvedTitle,
+                            activity: sub.currentActivity.flatMap { $0.isEmpty ? nil : $0 },
+                            model: sub.model.flatMap { $0.isEmpty ? nil : $0 },
+                            steps: sub.stepsCompleted.flatMap { $0 > 0 ? $0 : nil },
+                            startedAtMs: sub.startedAtMs.flatMap { $0 > 0 ? $0 : nil },
+                            kind: "subagent"
+                        )
+                    }
+                let existingIds = Set(liveSubs.map(\.id))
+                let acpPreview = previewWorkers
+                    .filter { ($0.kind ?? "").lowercased() == "acp" && !existingIds.contains($0.id) }
+                    .map { w in
+                        ActivityPopoverWorkerItem(
+                            id: w.id,
+                            title: w.title.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTaskLabel,
+                            activity: w.activity.flatMap { $0.isEmpty ? nil : $0 },
+                            model: w.model.flatMap { $0.isEmpty ? nil : $0 },
+                            steps: w.steps.flatMap { $0 > 0 ? $0 : nil },
+                            startedAtMs: w.startedAtMs.flatMap { $0 > 0 ? $0 : nil },
+                            kind: "acp"
+                        )
+                    }
+                return Array((liveSubs + acpPreview).prefix(8))
+            }
+            return Array(previewWorkers
+                .filter { ($0.kind ?? "").lowercased() != "job" }
+                .prefix(8)
+                .map { w in
+                    ActivityPopoverWorkerItem(
+                        id: w.id,
+                        title: w.title.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTaskLabel,
+                        activity: w.activity.flatMap { $0.isEmpty ? nil : $0 },
+                        model: w.model.flatMap { $0.isEmpty ? nil : $0 },
+                        steps: w.steps.flatMap { $0 > 0 ? $0 : nil },
+                        startedAtMs: w.startedAtMs.flatMap { $0 > 0 ? $0 : nil },
+                        kind: w.kind.flatMap { $0.isEmpty ? nil : $0 } ?? "subagent"
+                    )
+                })
+        }()
+
+        let jobs: [SessionProjectionBackgroundJob] = {
+            if let proj {
+                return Array(proj.backgroundJobs
+                    .filter { ($0.status ?? "").lowercased() == "running" }
+                    .prefix(6))
+            }
+            return Array(previewWorkers
+                .filter { ($0.kind ?? "").lowercased() == "job" }
+                .prefix(6)
+                .map { w in
+                    SessionProjectionBackgroundJob(
+                        jobId: w.id,
+                        command: w.title,
+                        status: "running",
+                        startedAtMs: w.startedAtMs
+                    )
+                })
+        }()
+
+        let planStatus = proj?.plan?.status ?? ap?.planStatus
+        let planTitle = (proj?.plan?.title).flatMap { $0.isEmpty ? nil : $0 } ?? ap?.planTitle
+        let hasPlan = planStatus == "planning" || planStatus == "awaiting_approval"
+
+        let goalStatus = proj?.goal?.status ?? ap?.goalStatus
+        let goalObjective = (proj?.goal?.objective).flatMap { $0.isEmpty ? nil : $0 } ?? ap?.goalObjective
+        let goalRound = proj?.goal?.roundsCompleted ?? ap?.goalRound ?? 0
+        let goalMaxRounds = proj?.goal?.maxRounds ?? ap?.goalMaxRounds
+        let hasGoal = goalStatus == "active" || goalStatus == "paused" || goalStatus == "blocked"
+
+        var startCandidates: [Double] = []
+        for w in workers {
+            if let s = w.startedAtMs, s > 0 { startCandidates.append(s) }
+        }
+        for j in jobs {
+            if let s = j.startedAtMs, s > 0 { startCandidates.append(s) }
+        }
+        if isRunning, let s = ap?.liveStepStartedAtMs, s > 0 {
+            startCandidates.append(s)
+        }
+        let earliestStartedAtMs = startCandidates.min()
+
+        let touchedFilesCount = proj?.touchedFilesCount ?? ap?.touchedFilesCount ?? 0
+        let freshVerificationPassed: Bool? = {
+            if let passed = proj?.lastVerificationPassed {
+                if let at = proj?.lastVerificationAtMs, at > 0 {
+                    let withinWindow = (nowMs - at) <= verificationFreshnessMs
+                    let afterActiveStart = earliestStartedAtMs.map { at >= $0 - 60_000 } ?? true
+                    return (withinWindow && afterActiveStart) ? passed : nil
+                }
+                return passed
+            }
+            if proj == nil {
+                return ap?.lastVerificationPassed
+            }
+            return nil
+        }()
+
+        let activeBgCount = workers.count + jobs.count
+        let needsAttention = planStatus == "awaiting_approval" || goalStatus == "blocked"
+
+        return ActivityPopoverSnapshot(
+            workers: workers,
+            jobs: jobs,
+            planStatus: planStatus,
+            planTitle: planTitle,
+            hasPlan: hasPlan,
+            goalStatus: goalStatus,
+            goalObjective: goalObjective,
+            goalRound: goalRound,
+            goalMaxRounds: goalMaxRounds,
+            hasGoal: hasGoal,
+            touchedFilesCount: touchedFilesCount,
+            freshVerificationPassed: freshVerificationPassed,
+            earliestStartedAtMs: earliestStartedAtMs,
+            activeBgCount: activeBgCount,
+            needsAttention: needsAttention
         )
     }
 }

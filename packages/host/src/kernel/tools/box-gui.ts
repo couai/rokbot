@@ -3,6 +3,8 @@ import { BoxdClient, type BoxClientLike } from '../../box/client.js';
 import { compactUiTreePayload } from '../../box/compact-ui-tree.js';
 import { HostLocalBoxClient } from '../../box/host-local-box.js';
 import { sha256Hex } from '../../util/ids.js';
+import { assertSafeFetchUrl, type DnsLookupFn } from '../../util/ssrf.js';
+import { createBrowserDnsLookup, validateBrowserUrl } from '../box-browser.js';
 import { resolveNormalizedCoordinates } from '../computer-tools.js';
 import type { ToolExecutionResult, ToolRunnerAccess } from './types.js';
 
@@ -58,7 +60,19 @@ function boxSettleMs(value: unknown, action: string): number {
   return action === 'move' || action === 'wait' ? 0 : 120;
 }
 
-export async function executeBoxGuiAction(runner: ToolRunnerAccess, client: BoxClientLike, args: Record<string, unknown>, convId?: string, userId?: string): Promise<ToolExecutionResult> {
+export interface BoxGuiExecOptions {
+  allowLocalhost?: boolean;
+  lookupFn?: DnsLookupFn;
+}
+
+export async function executeBoxGuiAction(
+  runner: ToolRunnerAccess,
+  client: BoxClientLike,
+  args: Record<string, unknown>,
+  convId?: string,
+  userId?: string,
+  opts?: BoxGuiExecOptions,
+): Promise<ToolExecutionResult> {
   if (convId && runner.boxManager.getScreenSeat(convId) === 'user') {
     return {
       output: {
@@ -456,14 +470,20 @@ export async function executeBoxGuiAction(runner: ToolRunnerAccess, client: BoxC
       return { output: await client.clipboardSet(String(args.text ?? '')) };
     case 'open_url': {
       const rawUrl = String(args.url ?? '').trim();
+      const allowLocalhost = Boolean(opts?.allowLocalhost);
       let parsed: URL;
       try {
-        parsed = new URL(rawUrl);
-      } catch {
-        return { output: { error: `Invalid URL: ${rawUrl}` }, isError: true };
-      }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return { output: { error: 'open_url requires an http:// or https:// URL' }, isError: true };
+        const validated = validateBrowserUrl(rawUrl, { allowLocalhost });
+        parsed = new URL(validated);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return { output: { error: 'open_url requires an http:// or https:// URL' }, isError: true };
+        }
+        parsed = await assertSafeFetchUrl(validated, allowLocalhost, opts?.lookupFn ?? createBrowserDnsLookup());
+      } catch (err) {
+        return {
+          output: { error: err instanceof Error ? err.message : `Invalid URL: ${rawUrl}` },
+          isError: true,
+        };
       }
       if (client instanceof HostLocalBoxClient) {
         return await maybeCaptureSingle({ output: await client.windowAction('/v1/open_url', { url: parsed.toString() }) });

@@ -42,10 +42,79 @@ interface CachedExchangePayload {
   peer: AgentSummary | null;
 }
 
+const EXCHANGE_MEMORY_CACHE_MAX = 64;
 const exchangeMemoryCache = new Map<string, CachedExchangePayload>();
+let exchangeCacheEpoch = 0;
+let exchangeCleanupWired = false;
 
 export function clearAgentExchangeCache(): void {
+  exchangeCacheEpoch += 1;
   exchangeMemoryCache.clear();
+}
+
+export function getAgentExchangeCacheStatsForTesting(): {
+  size: number;
+  maxSize: number;
+  keys: string[];
+} {
+  return {
+    size: exchangeMemoryCache.size,
+    maxSize: EXCHANGE_MEMORY_CACHE_MAX,
+    keys: Array.from(exchangeMemoryCache.keys()),
+  };
+}
+
+function getExchangeSessionScope(state: {
+  hostId?: string | null;
+  activeAccount?: { id?: string | null; gatewayUrl?: string | null } | null;
+}): string {
+  return [state.hostId ?? '', state.activeAccount?.id ?? '', state.activeAccount?.gatewayUrl ?? '']
+    .filter(Boolean)
+    .join('|');
+}
+
+function ensureExchangeCacheCleanupWired(): void {
+  if (exchangeCleanupWired) return;
+  exchangeCleanupWired = true;
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', clearAgentExchangeCache);
+  }
+  try {
+    let prevAuth = useSessionStore.getState().authenticated;
+    let prevScope = getExchangeSessionScope(useSessionStore.getState());
+    useSessionStore.subscribe((state) => {
+      const nextAuth = state.authenticated;
+      const nextScope = getExchangeSessionScope(state);
+      if ((prevAuth && !nextAuth) || (prevScope && nextScope !== prevScope)) {
+        clearAgentExchangeCache();
+      }
+      prevAuth = nextAuth;
+      prevScope = nextScope;
+    });
+  } catch {
+    // ignore if store not available in isolated environments
+  }
+}
+
+function getExchangeMemoryCached(key: string): CachedExchangePayload | undefined {
+  ensureExchangeCacheCleanupWired();
+  const hit = exchangeMemoryCache.get(key);
+  if (hit !== undefined) {
+    exchangeMemoryCache.delete(key);
+    exchangeMemoryCache.set(key, hit);
+  }
+  return hit;
+}
+
+function setExchangeMemoryCached(key: string, payload: CachedExchangePayload): void {
+  ensureExchangeCacheCleanupWired();
+  if (exchangeMemoryCache.has(key)) {
+    exchangeMemoryCache.delete(key);
+  } else if (exchangeMemoryCache.size >= EXCHANGE_MEMORY_CACHE_MAX) {
+    const oldest = exchangeMemoryCache.keys().next().value;
+    if (oldest !== undefined) exchangeMemoryCache.delete(oldest);
+  }
+  exchangeMemoryCache.set(key, payload);
 }
 
 function makeExchangeCacheKey(gatewayUrl: string | undefined, agentId: string, peerAgentId: string): string {
@@ -86,7 +155,6 @@ export const AgentExchangeDrawer: React.FC<{
   const timeZone = hostSettings.userTimeZoneOverride ? hostSettings.userTimeZone : undefined;
 
   const cacheKey = target ? makeExchangeCacheKey(gatewayUrl, target.agentId, target.peerAgentId) : null;
-  const initialCached = cacheKey ? exchangeMemoryCache.get(cacheKey) : undefined;
 
   const [limitStep, setLimitStep] = useState(0);
   const limit = LIMIT_STEPS[limitStep] ?? 300;
@@ -94,8 +162,12 @@ export const AgentExchangeDrawer: React.FC<{
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [showSpinner, setShowSpinner] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [entries, setEntries] = useState<TolerantTranscriptEntry[]>(() => initialCached?.entries ?? []);
-  const [peerFromServer, setPeerFromServer] = useState<AgentSummary | null>(() => initialCached?.peer ?? null);
+  const [entries, setEntries] = useState<TolerantTranscriptEntry[]>(
+    () => (cacheKey ? getExchangeMemoryCached(cacheKey)?.entries : undefined) ?? [],
+  );
+  const [peerFromServer, setPeerFromServer] = useState<AgentSummary | null>(
+    () => (cacheKey ? getExchangeMemoryCached(cacheKey)?.peer : undefined) ?? null,
+  );
   const [exiting, setExiting] = useState(false);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
 
@@ -159,7 +231,7 @@ export const AgentExchangeDrawer: React.FC<{
       prevScrollHeightRef.current = null;
       jumpingToBottomUntilRef.current = 0;
       lastScrollTopRef.current = 0;
-      const cached = cacheKey ? exchangeMemoryCache.get(cacheKey) : undefined;
+      const cached = cacheKey ? getExchangeMemoryCached(cacheKey) : undefined;
       setLimitStep(0);
       setEntries(cached?.entries ?? []);
       setPeerFromServer(cached?.peer ?? null);
@@ -232,7 +304,8 @@ export const AgentExchangeDrawer: React.FC<{
     if (!target) return;
     let cancelled = false;
     const isEarlierFetch = limitStep > 0;
-    const cached = cacheKey ? exchangeMemoryCache.get(cacheKey) : undefined;
+    const startEpoch = exchangeCacheEpoch;
+    const cached = cacheKey ? getExchangeMemoryCached(cacheKey) : undefined;
     if (isEarlierFetch) {
       setLoadingEarlier(true);
       if (scrollRef.current) {
@@ -246,7 +319,7 @@ export const AgentExchangeDrawer: React.FC<{
     void api
       .getAgentExchange(target.agentId, target.peerAgentId, limit)
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || startEpoch !== exchangeCacheEpoch) return;
         const list = Array.isArray(res)
           ? (res as unknown as TolerantTranscriptEntry[])
           : Array.isArray(res?.entries)
@@ -262,7 +335,7 @@ export const AgentExchangeDrawer: React.FC<{
           setPeerFromServer(peerObj);
         }
         if (cacheKey && list.length > 0) {
-          exchangeMemoryCache.set(cacheKey, {
+          setExchangeMemoryCached(cacheKey, {
             entries: list,
             peer: peerObj ?? cached?.peer ?? null,
           });

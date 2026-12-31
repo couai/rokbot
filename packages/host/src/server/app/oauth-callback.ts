@@ -1,9 +1,10 @@
 import { escapeHtml } from '../../kernel/oauth-providers.js';
+import { buildOAuthPostMessageScript, resolveAllowedOAuthOpenerOrigins } from '../../kernel/oauth/loopback.js';
 import { HttpError, sendJson } from '../../util/http.js';
 import type { RequestContext } from './context.js';
 
 export async function handleOAuthCallback(ctx: RequestContext): Promise<void> {
-  const { req, res, url, services } = ctx;
+  const { req, res, url, services, publicOrigin } = ctx;
   const state = url.searchParams.get('state') ?? '';
   const code = url.searchParams.get('code') ?? '';
   const connectedAccountId =
@@ -12,6 +13,25 @@ export async function handleOAuthCallback(ctx: RequestContext): Promise<void> {
     undefined;
   const oauthErr = url.searchParams.get('error') ?? '';
   const oauthErrDesc = url.searchParams.get('error_description') ?? '';
+  let stateRedirectUri: string | null = null;
+  if (state) {
+    try {
+      const row = services.db.db
+        .prepare('SELECT redirect_uri FROM model_oauth_sessions WHERE state = ?')
+        .get(state) as { redirect_uri: string | null } | undefined;
+      stateRedirectUri = row?.redirect_uri ?? null;
+    } catch {
+      // ignore non-model or missing table lookup
+    }
+  }
+  const allowedOpenerOrigins = resolveAllowedOAuthOpenerOrigins({
+    db: services.db,
+    requestOrigin: url.origin,
+    publicOrigin,
+    reqHeaders: req.headers,
+    queryOrigin: url.searchParams.get('origin') ?? url.searchParams.get('openerOrigin'),
+    stateRedirectUri,
+  });
   const renderOAuthHtml = (opts: {
     statusCode: number;
     ok: boolean;
@@ -38,6 +58,12 @@ export async function handleOAuthCallback(ctx: RequestContext): Promise<void> {
       .replace(/</g, '\\u003c')
       .replace(/>/g, '\\u003e')
       .replace(/&/g, '\\u0026');
+    const scriptBody = buildOAuthPostMessageScript({
+      payloadJs: payload,
+      allowedOrigins: allowedOpenerOrigins,
+      deepLinkJs: safeDeepLinkJs,
+      autoDeepLink: Boolean(opts.autoDeepLink),
+    });
     const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -66,21 +92,7 @@ export async function handleOAuthCallback(ctx: RequestContext): Promise<void> {
     </div>
   </div>
   <script>
-    (function () {
-      var hasOpener = false;
-      try {
-        if (window.opener && typeof window.opener.postMessage === 'function') {
-          hasOpener = true;
-          window.opener.postMessage(${payload}, '*');
-        }
-      } catch (e) {}
-      var dl = ${safeDeepLinkJs};
-      if (!hasOpener && ${opts.autoDeepLink ? 'true' : 'false'} && dl) {
-        try {
-          setTimeout(function () { window.location.href = dl; }, 120);
-        } catch (e) {}
-      }
-    })();
+    ${scriptBody}
   </script>
 </body>
 </html>`;

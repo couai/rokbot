@@ -100,14 +100,47 @@ private final class VNCLaunchContextCache {
     }
 
     static let shared = VNCLaunchContextCache()
-    private var entriesByURL: [String: Entry] = [:]
+    private let maxEntries = 32
+    private var entriesByKey: [String: Entry] = [:]
+    private var accessOrder: [String] = []
 
     func store(url: URL, entry: Entry) {
-        entriesByURL[url.absoluteString] = entry
+        let key = Self.cacheKey(for: url)
+        entriesByKey[key] = entry
+        touchOrder(key)
+        while entriesByKey.count > maxEntries, let oldest = accessOrder.first {
+            accessOrder.removeFirst()
+            entriesByKey.removeValue(forKey: oldest)
+        }
     }
 
     func entry(for url: URL) -> Entry? {
-        entriesByURL[url.absoluteString]
+        let key = Self.cacheKey(for: url)
+        guard let entry = entriesByKey[key] else { return nil }
+        touchOrder(key)
+        return entry
+    }
+
+    private func touchOrder(_ key: String) {
+        accessOrder.removeAll { $0 == key }
+        accessOrder.append(key)
+    }
+
+    private static func cacheKey(for url: URL) -> String {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+            return url.absoluteString
+        }
+        comps.fragment = nil
+        if let items = comps.queryItems {
+            let volatileKeys: Set<String> = [
+                "ticket", "token", "autoconnect", "reconnect", "resize", "view_only",
+            ]
+            let filtered = items
+                .filter { !volatileKeys.contains($0.name.lowercased()) }
+                .sorted { ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "") }
+            comps.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        return comps.url?.absoluteString ?? url.absoluteString
     }
 }
 
@@ -1678,6 +1711,18 @@ struct VNCWebRepresentable: UIViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak controller] in
                 controller?.syncAfterLoad()
             }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+        ) {
+            let allowed = WebViewURLPolicy.isAllowedNavigation(
+                url: navigationAction.request.url,
+                pairedOrigin: loadedURL
+            )
+            decisionHandler(allowed ? .allow : .cancel)
         }
 
         func webView(

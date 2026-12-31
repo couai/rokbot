@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import type { DesktopPlatform } from '../shared/desktop-bridge.js';
 import { CUA_PLUGIN_ID, CUA_TOOL_NAMES, type CuaDriver } from './cua-driver.js';
 import type { HostBridge } from './host-bridge.js';
-import { isSensitivePath } from './local-exec.js';
+import { assertSafeShellCommand, isSensitivePath, sanitizeChildEnv } from './local-exec.js';
 import { PluginHost, type InstallPluginBundleInput } from './plugin-sdk.js';
 import {
   HOST_APPROVAL_PREFIX,
@@ -37,6 +37,10 @@ const MAX_GREP_FILES = 1500;
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_LS_DEPTH = 4;
 const MAX_LS_ENTRIES = 1000;
+export const MAX_GREP_PATTERN_LENGTH = 512;
+const MAX_GREP_GROUP_DEPTH = 16;
+const MAX_GREP_UNBOUNDED_QUANTIFIERS = 6;
+const MAX_GREP_QUANTIFIER_BOUND = 1000;
 const ROKBOT_CHUNKED_VARIANT_TOKEN = 'rokbot-chunked-v1';
 
 const CUA_PERMISSION_HELP =
@@ -511,20 +515,38 @@ function isInsideDir(base: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
 }
 
-async function realpathNearest(targetPath: string): Promise<string> {
+function isInsideAnyDir(bases: readonly string[], candidate: string): boolean {
+  return bases.some((b) => isInsideDir(b, candidate));
+}
+
+async function realpathNearest(targetPath: string, depth = 0): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  if (depth > 40) return resolved;
   const suffix: string[] = [];
-  let current = targetPath;
+  let current = resolved;
   while (true) {
     try {
-      const resolved = await fs.realpath(current);
-      return suffix.length === 0 ? resolved : path.join(resolved, ...suffix.reverse());
+      const real = await fs.realpath(current);
+      return suffix.length === 0 ? real : path.join(real, ...suffix.reverse());
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {
         throw err;
       }
+      // Resolve dangling symlinks so links pointing into non-existent protected paths are caught.
+      try {
+        const lst = await fs.lstat(current);
+        if (lst.isSymbolicLink()) {
+          const linkTarget = await fs.readlink(current);
+          const nextTarget = path.resolve(path.dirname(current), linkTarget);
+          const resolvedLink = await realpathNearest(nextTarget, depth + 1);
+          return suffix.length === 0 ? resolvedLink : path.join(resolvedLink, ...suffix.reverse());
+        }
+      } catch {
+        // Not a symlink; continue walking ancestors.
+      }
       const parent = path.dirname(current);
-      if (parent === current) return targetPath;
+      if (parent === current) return resolved;
       suffix.push(path.basename(current));
       current = parent;
     }
@@ -561,51 +583,64 @@ function isProtectedPath(candidate: string, localRoot: string, userDataDir?: str
   return isSensitivePath(candidate, { homeDir: os.homedir() });
 }
 
+async function resolveWorkspacePath(
+  localRoot: string,
+  requested: string,
+  opts: {
+    confineToRoot: boolean;
+    approvedRoots?: readonly string[];
+    userDataDir?: string;
+    actionVerb?: string;
+  },
+): Promise<{ resolved: string; real: string; inWorkspace: boolean }> {
+  const verb = opts.actionVerb ?? 'access';
+  const resolved = normalizeLocalPath(localRoot, requested);
+  if (isProtectedPath(resolved, localRoot, opts.userDataDir)) {
+    throw new Error(`Refused to ${verb} ${requested}: target is a sensitive path on this computer.`);
+  }
+  const real = await realpathNearest(resolved);
+  const allRoots = [localRoot, ...(opts.approvedRoots ?? [])];
+  const realRoots = await Promise.all(allRoots.map((r) => realpathNearest(r)));
+  const realUserData = opts.userDataDir ? await realpathNearest(opts.userDataDir) : undefined;
+  if (
+    isProtectedPath(real, localRoot, opts.userDataDir) ||
+    isProtectedPath(real, realRoots[0]!, realUserData)
+  ) {
+    throw new Error(`Refused to ${verb} ${requested}: resolves through a symlink to a sensitive path.`);
+  }
+  const inWorkspace = isInsideAnyDir(allRoots, resolved) && isInsideAnyDir(realRoots, real);
+  if (opts.confineToRoot && !inWorkspace) {
+    throw new Error(`Refused to ${verb} ${requested}: path must stay inside workspace (${localRoot}).`);
+  }
+  return { resolved, real, inWorkspace };
+}
+
 async function resolveSafeReadPath(
   localRoot: string,
   requested: string,
   userDataDir?: string,
+  opts?: { approvedRoots?: readonly string[]; allowOutsideWorkspace?: boolean },
 ): Promise<string> {
-  const resolved = normalizeLocalPath(localRoot, requested);
-  if (isProtectedPath(resolved, localRoot, userDataDir)) {
-    throw new Error(`Refused: ${requested} is a sensitive path on this computer.`);
-  }
-  const real = await realpathNearest(resolved);
-  const realRoot = await fs.realpath(localRoot).catch(() => localRoot);
-  const realUserData = userDataDir ? await fs.realpath(userDataDir).catch(() => userDataDir) : undefined;
-  if (
-    isProtectedPath(real, localRoot, userDataDir) ||
-    isProtectedPath(real, realRoot, realUserData)
-  ) {
-    throw new Error(`Refused: ${requested} resolves through a symlink to a sensitive path.`);
-  }
+  const { resolved } = await resolveWorkspacePath(localRoot, requested, {
+    confineToRoot: !opts?.allowOutsideWorkspace,
+    approvedRoots: opts?.approvedRoots,
+    userDataDir,
+    actionVerb: 'read',
+  });
   return resolved;
 }
 
 async function resolveSafeWritePath(
   localRoot: string,
   requested: string,
-  opts: { confineToRoot: boolean; userDataDir?: string },
+  opts: { confineToRoot: boolean; approvedRoots?: readonly string[]; userDataDir?: string },
 ): Promise<string> {
-  const resolved = normalizeLocalPath(localRoot, requested);
-  if (opts.confineToRoot && !isInsideDir(localRoot, resolved)) {
-    throw new Error(`Refused to write ${requested}: path must stay inside workspace (${localRoot}).`);
-  }
-  if (isProtectedPath(resolved, localRoot, opts.userDataDir)) {
-    throw new Error(`Refused to write ${requested}: target is a sensitive path.`);
-  }
-  const real = await realpathNearest(resolved);
-  const realRoot = await fs.realpath(localRoot).catch(() => localRoot);
-  const realUserData = opts.userDataDir ? await fs.realpath(opts.userDataDir).catch(() => opts.userDataDir) : undefined;
-  if (opts.confineToRoot && !isInsideDir(realRoot, real)) {
-    throw new Error(`Refused to write ${requested}: resolves through a symlink outside workspace (${localRoot}).`);
-  }
-  if (
-    isProtectedPath(real, localRoot, opts.userDataDir) ||
-    isProtectedPath(real, realRoot, realUserData)
-  ) {
-    throw new Error(`Refused to write ${requested}: resolves through a symlink to a sensitive path.`);
-  }
+  const { resolved } = await resolveWorkspacePath(localRoot, requested, {
+    confineToRoot: opts.confineToRoot,
+    approvedRoots: opts.approvedRoots,
+    userDataDir: opts.userDataDir,
+    actionVerb: 'write',
+  });
   return resolved;
 }
 
@@ -642,7 +677,133 @@ async function writeAll(handle: fs.FileHandle, buf: Buffer): Promise<void> {
   }
 }
 
-function globToRegExp(pattern: string): RegExp {
+function readRegexQuantifierAt(
+  pattern: string,
+  idx: number,
+): { present: boolean; repeats: boolean; unbounded: boolean; nextIdx: number } {
+  const ch = pattern[idx];
+  if (!ch) return { present: false, repeats: false, unbounded: false, nextIdx: idx };
+  if (ch === '*' || ch === '+') {
+    const mod = pattern[idx + 1] === '?' || pattern[idx + 1] === '+' ? 1 : 0;
+    return { present: true, repeats: true, unbounded: true, nextIdx: idx + 1 + mod };
+  }
+  if (ch === '?') {
+    const mod = pattern[idx + 1] === '?' || pattern[idx + 1] === '+' ? 1 : 0;
+    return { present: true, repeats: false, unbounded: false, nextIdx: idx + 1 + mod };
+  }
+  if (ch === '{') {
+    const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(idx));
+    if (m) {
+      const min = Number(m[1]);
+      const hasComma = m[2] !== undefined;
+      const max = hasComma ? (m[2] === '' ? Infinity : Number(m[2])) : min;
+      if (min > MAX_GREP_QUANTIFIER_BOUND || (Number.isFinite(max) && max > MAX_GREP_QUANTIFIER_BOUND)) {
+        throw new Error(`Unsafe grep regex pattern: quantifier bound exceeds ${MAX_GREP_QUANTIFIER_BOUND}`);
+      }
+      if (hasComma && Number.isFinite(max) && max < min) {
+        throw new Error('Invalid grep regex pattern: quantifier range out of order');
+      }
+      const afterBrace = idx + m[0].length;
+      const mod = pattern[afterBrace] === '?' || pattern[afterBrace] === '+' ? 1 : 0;
+      return {
+        present: true,
+        repeats: max > 1,
+        unbounded: !Number.isFinite(max),
+        nextIdx: afterBrace + mod,
+      };
+    }
+  }
+  return { present: false, repeats: false, unbounded: false, nextIdx: idx };
+}
+
+export function compileSafeGrepRegex(pattern: string, caseInsensitive: boolean): RegExp {
+  if (pattern.length > MAX_GREP_PATTERN_LENGTH) {
+    throw new Error(`Grep pattern exceeds maximum length of ${MAX_GREP_PATTERN_LENGTH} characters`);
+  }
+  const groupStack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+  let inCharClass = false;
+  let unboundedQuantifiers = 0;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (next && !inCharClass && next >= '1' && next <= '9') {
+        throw new Error('Unsafe grep regex pattern: backreferences are not supported');
+      }
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === '(') {
+      if (groupStack.length >= MAX_GREP_GROUP_DEPTH) {
+        throw new Error('Unsafe grep regex pattern: group nesting too deep');
+      }
+      groupStack.push({ hasQuantifier: false, hasAlternation: false });
+      if (pattern[i + 1] === '?') {
+        // Skip group prefix (?..., e.g. (?:, (?=, (?!, (?<=, (?<!, (?<name>
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '|') {
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasAlternation = true;
+      }
+      continue;
+    }
+    if (ch === ')') {
+      const closed = groupStack.pop();
+      const quant = readRegexQuantifierAt(pattern, i + 1);
+      if (quant.present) {
+        if (quant.unbounded) {
+          unboundedQuantifiers += 1;
+          if (unboundedQuantifiers > MAX_GREP_UNBOUNDED_QUANTIFIERS) {
+            throw new Error('Unsafe grep regex pattern: too many unbounded quantifiers');
+          }
+        }
+        if (closed && quant.repeats && (closed.hasQuantifier || closed.hasAlternation)) {
+          throw new Error('Unsafe grep regex pattern: nested quantifier or quantified alternation');
+        }
+        if (groupStack.length > 0) {
+          groupStack[groupStack.length - 1]!.hasQuantifier = true;
+        }
+        i = quant.nextIdx - 1;
+      } else if (closed?.hasQuantifier && groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasQuantifier = true;
+      }
+      continue;
+    }
+    const quant = readRegexQuantifierAt(pattern, i);
+    if (quant.present) {
+      if (quant.unbounded) {
+        unboundedQuantifiers += 1;
+        if (unboundedQuantifiers > MAX_GREP_UNBOUNDED_QUANTIFIERS) {
+          throw new Error('Unsafe grep regex pattern: too many unbounded quantifiers');
+        }
+      }
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasQuantifier = true;
+      }
+      i = quant.nextIdx - 1;
+    }
+  }
+
+  return new RegExp(pattern, caseInsensitive ? 'i' : '');
+}
+
+function globToRegExp(rawPattern: string): RegExp {
+  if (rawPattern.length > 256) {
+    throw new Error('Glob pattern exceeds maximum length of 256 characters');
+  }
+  const pattern = rawPattern.replace(/\*{3,}/g, '**');
   let re = '^';
   let i = 0;
   while (i < pattern.length) {
@@ -704,16 +865,26 @@ function killProcessTree(child: ChildProcess, sig: NodeJS.Signals): void {
 function spawnShellCommand(
   command: string,
   cwd: string,
+  opts?: { userDataDir?: string; exemptRoots?: readonly string[] },
 ): ChildProcess {
+  assertSafeShellCommand({
+    command,
+    cwd,
+    userDataDir: opts?.userDataDir,
+    exemptRoots: opts?.exemptRoots,
+  });
+  const env = sanitizeChildEnv();
   if (process.platform === 'win32') {
     return spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
       cwd,
+      env,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   }
   return spawn('/bin/sh', ['-c', command], {
     cwd,
+    env,
     detached: true,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -963,6 +1134,7 @@ export interface LegacyHostComputerBridgeOptions {
   pluginHost?: PluginHost;
   userDataDir?: string;
   localRoot?: string;
+  approvedRoots?: string[];
   label?: string;
   platform?: DesktopPlatform;
   onUnauthorized?: (accountId: string) => void;
@@ -981,6 +1153,7 @@ export class LegacyHostComputerBridge {
   private pluginsInitialized = false;
   private readonly userDataDir?: string;
   private readonly localRoot: string;
+  private readonly approvedRoots: string[];
   private readonly terminalsFolder: string;
   private readonly label: string;
   private readonly platform: DesktopPlatform;
@@ -1017,6 +1190,9 @@ export class LegacyHostComputerBridge {
       ? path.join(options.userDataDir, 'local-exec')
       : path.join(os.tmpdir(), 'rokbot-local-exec');
     this.localRoot = options.localRoot ?? path.join(baseExecDir, 'workspace');
+    this.approvedRoots = Array.isArray(options.approvedRoots)
+      ? options.approvedRoots.map((r) => path.resolve(r))
+      : [];
     this.terminalsFolder = path.join(this.localRoot, 'terminals');
     this.label = options.label ?? os.hostname() ?? 'RokBot Desktop';
     this.onUnauthorized = options.onUnauthorized;
@@ -1571,6 +1747,37 @@ export class LegacyHostComputerBridge {
     ]).catch(() => undefined);
   }
 
+  private async checkReadPathAndAuth(
+    rawPath: string,
+    tool: string,
+    approvalId: string | undefined,
+  ): Promise<{ resolved: string; real: string; inWorkspace: boolean }> {
+    const hasExplicitApproval = isHostApprovalToken(approvalId);
+    const { resolved, real, inWorkspace } = await resolveWorkspacePath(this.localRoot, rawPath, {
+      confineToRoot: false,
+      approvedRoots: this.approvedRoots,
+      userDataDir: this.userDataDir,
+      actionVerb: 'read',
+    });
+    if (!inWorkspace) {
+      if (!this.permissionStore && !hasExplicitApproval) {
+        throw new Error(`Refused to ${tool} ${rawPath}: path is outside workspace and requires approval.`);
+      }
+      const authz = await checkLegacyAuthorization({
+        permissionStore: this.permissionStore,
+        approvalId,
+        isMutating: true,
+        tool,
+        target: rawPath,
+        consumedHostApprovals: this.consumedHostApprovals,
+      });
+      if (authz.status !== 'allowed') {
+        throw new Error(authz.error || `Approval required to access ${rawPath} outside workspace.`);
+      }
+    }
+    return { resolved, real, inWorkspace };
+  }
+
   private async handleExecRequest(
     frame: Record<string, unknown>,
     requestId: string,
@@ -1584,6 +1791,7 @@ export class LegacyHostComputerBridge {
         : {};
     const id = typeof serverMessage.id === 'number' ? serverMessage.id : 0;
     const approvalId = typeof frame.approvalId === 'string' ? frame.approvalId : undefined;
+    const hasExplicitApproval = isHostApprovalToken(approvalId);
     const desc = describeExecServerMessage(serverMessage);
 
     const authz = await checkLegacyAuthorization({
@@ -1613,6 +1821,7 @@ export class LegacyHostComputerBridge {
         providerId,
         ctx,
         entry,
+        hasExplicitApproval,
       );
       return;
     }
@@ -1624,6 +1833,7 @@ export class LegacyHostComputerBridge {
         providerId,
         ctx,
         entry,
+        hasExplicitApproval,
       );
       return;
     }
@@ -1635,6 +1845,7 @@ export class LegacyHostComputerBridge {
         requestId,
         providerId,
         ctx,
+        approvalId,
       );
       return;
     }
@@ -1646,6 +1857,7 @@ export class LegacyHostComputerBridge {
         requestId,
         providerId,
         ctx,
+        approvalId,
       );
       return;
     }
@@ -1656,6 +1868,7 @@ export class LegacyHostComputerBridge {
         requestId,
         providerId,
         ctx,
+        hasExplicitApproval,
       );
       return;
     }
@@ -1666,6 +1879,7 @@ export class LegacyHostComputerBridge {
         requestId,
         providerId,
         ctx,
+        hasExplicitApproval,
       );
       return;
     }
@@ -1676,6 +1890,7 @@ export class LegacyHostComputerBridge {
         requestId,
         providerId,
         ctx,
+        approvalId,
       );
       return;
     }
@@ -1687,6 +1902,7 @@ export class LegacyHostComputerBridge {
         providerId,
         ctx,
         entry.controller.signal,
+        approvalId,
       );
       return;
     }
@@ -1701,15 +1917,25 @@ export class LegacyHostComputerBridge {
     providerId: string,
     ctx: SseSessionContext,
     entry: { controller: AbortController; child?: ChildProcess },
+    hasExplicitApproval: boolean,
   ): Promise<void> {
     const command = String(args.command ?? '');
     const rawCwd = typeof args.workingDirectory === 'string' && args.workingDirectory.trim()
       ? args.workingDirectory.trim()
       : this.localRoot;
     let cwd: string;
+    let child: ChildProcess;
     try {
-      cwd = await resolveSafeReadPath(this.localRoot, rawCwd, this.userDataDir);
+      const permMode = this.permissionStore ? await this.permissionStore.getPermission() : 'ask';
+      cwd = await resolveSafeReadPath(this.localRoot, rawCwd, this.userDataDir, {
+        approvedRoots: this.approvedRoots,
+        allowOutsideWorkspace: hasExplicitApproval || permMode === 'always',
+      });
       await this.ensureWorkspaceDirs();
+      child = spawnShellCommand(command, cwd, {
+        userDataDir: this.userDataDir,
+        exemptRoots: [this.localRoot, ...this.approvedRoots],
+      });
     } catch (err) {
       await this.postExecThrow(ctx, providerId, requestId, id, err instanceof Error ? err.message : String(err));
       return;
@@ -1721,7 +1947,6 @@ export class LegacyHostComputerBridge {
         : DEFAULT_SHELL_TIMEOUT_MS;
 
     const startedAt = Date.now();
-    const child = spawnShellCommand(command, cwd);
     entry.child = child;
 
     let totalBytes = 0;
@@ -1811,15 +2036,25 @@ export class LegacyHostComputerBridge {
     providerId: string,
     ctx: SseSessionContext,
     entry: { controller: AbortController; child?: ChildProcess },
+    hasExplicitApproval: boolean,
   ): Promise<void> {
     const command = String(args.command ?? '');
     const rawCwd = typeof args.workingDirectory === 'string' && args.workingDirectory.trim()
       ? args.workingDirectory.trim()
       : this.localRoot;
     let cwd: string;
+    let child: ChildProcess;
     try {
-      cwd = await resolveSafeReadPath(this.localRoot, rawCwd, this.userDataDir);
+      const permMode = this.permissionStore ? await this.permissionStore.getPermission() : 'ask';
+      cwd = await resolveSafeReadPath(this.localRoot, rawCwd, this.userDataDir, {
+        approvedRoots: this.approvedRoots,
+        allowOutsideWorkspace: hasExplicitApproval || permMode === 'always',
+      });
       await this.ensureWorkspaceDirs();
+      child = spawnShellCommand(command, cwd, {
+        userDataDir: this.userDataDir,
+        exemptRoots: [this.localRoot, ...this.approvedRoots],
+      });
     } catch (err) {
       await this.postJsonFrames(ctx, '/local-exec/responses', providerId, [
         {
@@ -1847,7 +2082,6 @@ export class LegacyHostComputerBridge {
         : DEFAULT_SHELL_TIMEOUT_MS;
 
     const startedAt = Date.now();
-    const child = spawnShellCommand(command, cwd);
     entry.child = child;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -1937,11 +2171,12 @@ export class LegacyHostComputerBridge {
     requestId: string,
     providerId: string,
     ctx: SseSessionContext,
+    approvalId?: string,
   ): Promise<void> {
     const rawPath = String(args.path ?? '');
     let resolved: string;
     try {
-      resolved = await resolveSafeReadPath(this.localRoot, rawPath, this.userDataDir);
+      resolved = (await this.checkReadPathAndAuth(rawPath, 'fs.read', approvalId)).resolved;
     } catch (err) {
       await this.postJsonFrames(ctx, '/local-exec/responses', providerId, [
         {
@@ -2080,12 +2315,14 @@ export class LegacyHostComputerBridge {
     requestId: string,
     providerId: string,
     ctx: SseSessionContext,
+    hasExplicitApproval: boolean,
   ): Promise<void> {
     const rawPath = String(args.path ?? '');
     let resolved: string;
     try {
       resolved = await resolveSafeWritePath(this.localRoot, rawPath, {
-        confineToRoot: Boolean(args.confineToWorkspace),
+        confineToRoot: !hasExplicitApproval,
+        approvedRoots: this.approvedRoots,
         userDataDir: this.userDataDir,
       });
     } catch (err) {
@@ -2146,12 +2383,14 @@ export class LegacyHostComputerBridge {
     requestId: string,
     providerId: string,
     ctx: SseSessionContext,
+    hasExplicitApproval: boolean,
   ): Promise<void> {
     const rawPath = String(args.path ?? '');
     let resolved: string;
     try {
       resolved = await resolveSafeWritePath(this.localRoot, rawPath, {
-        confineToRoot: false,
+        confineToRoot: !hasExplicitApproval,
+        approvedRoots: this.approvedRoots,
         userDataDir: this.userDataDir,
       });
     } catch (err) {
@@ -2220,11 +2459,15 @@ export class LegacyHostComputerBridge {
     requestId: string,
     providerId: string,
     ctx: SseSessionContext,
+    approvalId?: string,
   ): Promise<void> {
     const rawPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '.';
     let resolved: string;
+    let realRootDir: string;
     try {
-      resolved = await resolveSafeReadPath(this.localRoot, rawPath, this.userDataDir);
+      const checked = await this.checkReadPathAndAuth(rawPath, 'fs.ls', approvalId);
+      resolved = checked.resolved;
+      realRootDir = checked.real;
       await this.ensureWorkspaceDirs();
     } catch (err) {
       await this.postJsonFrames(ctx, '/local-exec/responses', providerId, [
@@ -2261,6 +2504,12 @@ export class LegacyHostComputerBridge {
         if (ignoreMatchers.some((re) => re.test(name))) continue;
         const full = path.join(dirPath, name);
         if (isProtectedPath(full, this.localRoot, this.userDataDir)) continue;
+        if (dirent.isSymbolicLink()) {
+          const realEntry = await realpathNearest(full).catch(() => null);
+          if (!realEntry || isProtectedPath(realEntry, this.localRoot, this.userDataDir) || !isInsideDir(realRootDir, realEntry)) {
+            continue;
+          }
+        }
         visited += 1;
         if (dirent.isDirectory()) {
           if (depth < MAX_LS_DEPTH && !SKIP_DIRS.has(name)) {
@@ -2326,6 +2575,7 @@ export class LegacyHostComputerBridge {
     providerId: string,
     ctx: SseSessionContext,
     signal: AbortSignal,
+    approvalId?: string,
   ): Promise<void> {
     const pattern = String(args.pattern ?? '');
     const rawPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '.';
@@ -2334,13 +2584,18 @@ export class LegacyHostComputerBridge {
     const headLimit = typeof args.headLimit === 'number' && args.headLimit > 0 ? Math.floor(args.headLimit) : 200;
     const contextLines =
       typeof args.context === 'number' && args.context > 0 ? Math.min(10, Math.floor(args.context)) : 0;
-    const globRe = typeof args.glob === 'string' && args.glob.trim() ? globToRegExp(args.glob.trim()) : null;
+    const globRaw = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : '';
 
     let searchRoot: string;
+    let realSearchRoot: string;
     let regex: RegExp;
+    let globRe: RegExp | null;
     try {
-      searchRoot = await resolveSafeReadPath(this.localRoot, rawPath, this.userDataDir);
-      regex = new RegExp(pattern, caseInsensitive ? 'i' : '');
+      const checked = await this.checkReadPathAndAuth(rawPath, 'fs.grep', approvalId);
+      searchRoot = checked.resolved;
+      realSearchRoot = checked.real;
+      regex = compileSafeGrepRegex(pattern, caseInsensitive);
+      globRe = globRaw ? globToRegExp(globRaw) : null;
     } catch (err) {
       await this.postJsonFrames(ctx, '/local-exec/responses', providerId, [
         {
@@ -2357,19 +2612,39 @@ export class LegacyHostComputerBridge {
     }
 
     const filesToScan: string[] = [];
+    const visitedRealDirs = new Set<string>();
     const walk = async (cur: string): Promise<void> => {
       if (signal.aborted || filesToScan.length >= MAX_GREP_FILES) return;
-      const st = await fs.stat(cur).catch(() => null);
-      if (!st) return;
-      if (st.isFile()) {
-        if (!isProtectedPath(cur, this.localRoot, this.userDataDir)) {
-          if (!globRe || globRe.test(path.basename(cur)) || globRe.test(path.relative(searchRoot, cur))) {
-            filesToScan.push(cur);
-          }
+      const lst = await fs.lstat(cur).catch(() => null);
+      if (!lst) return;
+      let real = cur;
+      let targetStat = lst;
+      if (lst.isSymbolicLink()) {
+        const resolvedReal = await realpathNearest(cur).catch(() => null);
+        if (
+          !resolvedReal ||
+          isProtectedPath(resolvedReal, this.localRoot, this.userDataDir) ||
+          !isInsideDir(realSearchRoot, resolvedReal)
+        ) {
+          return;
+        }
+        const st = await fs.stat(resolvedReal).catch(() => null);
+        if (!st) return;
+        real = resolvedReal;
+        targetStat = st;
+      } else if (isProtectedPath(cur, this.localRoot, this.userDataDir)) {
+        return;
+      }
+      if (targetStat.isFile()) {
+        if (!globRe || globRe.test(path.basename(cur)) || globRe.test(path.relative(searchRoot, cur))) {
+          filesToScan.push(cur);
         }
         return;
       }
-      if (!st.isDirectory()) return;
+      if (!targetStat.isDirectory()) return;
+      const realDir = lst.isSymbolicLink() ? real : await realpathNearest(cur).catch(() => cur);
+      if (visitedRealDirs.has(realDir)) return;
+      visitedRealDirs.add(realDir);
       const entries = await fs.readdir(cur, { withFileTypes: true }).catch(() => [] as fsSync.Dirent[]);
       for (const e of entries) {
         if (filesToScan.length >= MAX_GREP_FILES || signal.aborted) break;
@@ -2504,7 +2779,7 @@ export class LegacyHostComputerBridge {
     const rawPath = String(frame.path ?? '');
     const approvalId = typeof frame.approvalId === 'string' ? frame.approvalId : undefined;
     try {
-      const authz = await checkLegacyAuthorization({
+      const baseAuth = await checkLegacyAuthorization({
         permissionStore: this.permissionStore,
         approvalId,
         isMutating: false,
@@ -2512,10 +2787,10 @@ export class LegacyHostComputerBridge {
         target: rawPath,
         consumedHostApprovals: this.consumedHostApprovals,
       });
-      if (authz.status !== 'allowed') {
-        throw new Error(authz.error || 'Not approved');
+      if (baseAuth.status !== 'allowed') {
+        throw new Error(baseAuth.error || 'Not approved');
       }
-      const resolved = await resolveSafeReadPath(this.localRoot, rawPath, this.userDataDir);
+      const { resolved } = await this.checkReadPathAndAuth(rawPath, 'fs.read', approvalId);
       const data = await fs.readFile(resolved);
       await this.postJsonFrames(ctx, '/local-exec/responses', providerId, [
         { kind: 'file', requestId, bytesBase64: data.toString('base64') },
@@ -2535,6 +2810,7 @@ export class LegacyHostComputerBridge {
   ): Promise<void> {
     const rawPath = String(frame.path ?? '');
     const approvalId = typeof frame.approvalId === 'string' ? frame.approvalId : undefined;
+    const hasExplicitApproval = isHostApprovalToken(approvalId);
     try {
       const authz = await checkLegacyAuthorization({
         permissionStore: this.permissionStore,
@@ -2548,7 +2824,8 @@ export class LegacyHostComputerBridge {
         throw new Error(authz.error || 'Not approved');
       }
       const resolved = await resolveSafeWritePath(this.localRoot, rawPath, {
-        confineToRoot: true,
+        confineToRoot: !hasExplicitApproval,
+        approvedRoots: this.approvedRoots,
         userDataDir: this.userDataDir,
       });
       await fs.mkdir(path.dirname(resolved), { recursive: true });
@@ -2631,24 +2908,31 @@ export class LegacyHostComputerBridge {
           return;
         }
         const rawPath = String(frame.path ?? '');
-        const resolved = await resolveSafeReadPath(this.localRoot, rawPath, this.userDataDir);
+        const baseAuth = await checkLegacyAuthorization({
+          permissionStore: this.permissionStore,
+          approvalId,
+          isMutating: false,
+          tool: 'fs.read',
+          target: rawPath,
+          consumedHostApprovals: this.consumedHostApprovals,
+        });
+        if (baseAuth.status !== 'allowed') {
+          await reply({ error: baseAuth.error || 'Not approved' });
+          return;
+        }
+        const { resolved: preResolved, inWorkspace } = await resolveWorkspacePath(this.localRoot, rawPath, {
+          confineToRoot: false,
+          approvedRoots: this.approvedRoots,
+          userDataDir: this.userDataDir,
+          actionVerb: 'read',
+        });
         const transferId = typeof frame.transferId === 'string' && frame.transferId ? frame.transferId : null;
         const existing = transferId ? this.downloads.get(transferId) : null;
-        const authorizedContinuation = Boolean(existing && existing.targetPath === resolved && offset > 0);
-        if (!authorizedContinuation) {
-          const authz = await checkLegacyAuthorization({
-            permissionStore: this.permissionStore,
-            approvalId,
-            isMutating: false,
-            tool: 'fs.read',
-            target: rawPath,
-            consumedHostApprovals: this.consumedHostApprovals,
-          });
-          if (authz.status !== 'allowed') {
-            await reply({ error: authz.error || 'Not approved' });
-            return;
-          }
+        const authorizedContinuation = Boolean(existing && existing.targetPath === preResolved && offset > 0);
+        if (!authorizedContinuation && !inWorkspace) {
+          await this.checkReadPathAndAuth(rawPath, 'fs.read', approvalId);
         }
+        const resolved = preResolved;
         const handle = await fs.open(resolved, 'r');
         try {
           const st = await handle.stat();
@@ -2698,7 +2982,7 @@ export class LegacyHostComputerBridge {
 
       if (kind === 'file-hash') {
         const rawPath = String(frame.path ?? '');
-        const authz = await checkLegacyAuthorization({
+        const baseAuth = await checkLegacyAuthorization({
           permissionStore: this.permissionStore,
           approvalId,
           isMutating: false,
@@ -2706,11 +2990,11 @@ export class LegacyHostComputerBridge {
           target: rawPath,
           consumedHostApprovals: this.consumedHostApprovals,
         });
-        if (authz.status !== 'allowed') {
-          await reply({ error: authz.error || 'Not approved' });
+        if (baseAuth.status !== 'allowed') {
+          await reply({ error: baseAuth.error || 'Not approved' });
           return;
         }
-        const resolved = await resolveSafeReadPath(this.localRoot, rawPath, this.userDataDir);
+        const { resolved } = await this.checkReadPathAndAuth(rawPath, 'fs.read', approvalId);
         const digest = await streamFileSha256(resolved);
         await reply(digest);
         return;
@@ -2718,6 +3002,7 @@ export class LegacyHostComputerBridge {
 
       if (kind === 'file-write-begin') {
         const rawPath = String(frame.path ?? '');
+        const hasExplicitApproval = isHostApprovalToken(approvalId);
         const authz = await checkLegacyAuthorization({
           permissionStore: this.permissionStore,
           approvalId,
@@ -2736,7 +3021,8 @@ export class LegacyHostComputerBridge {
           return;
         }
         const resolved = await resolveSafeWritePath(this.localRoot, rawPath, {
-          confineToRoot: true,
+          confineToRoot: !hasExplicitApproval,
+          approvedRoots: this.approvedRoots,
           userDataDir: this.userDataDir,
         });
         await fs.mkdir(path.dirname(resolved), { recursive: true });

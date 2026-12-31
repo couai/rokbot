@@ -540,7 +540,8 @@ private struct RootContentView: View {
             if let raw = note.userInfo?["deepLink"] as? String,
                !raw.isEmpty,
                let url = URL(string: raw) {
-                session.handleDeepLink(url)
+                let verifiedToken = note.userInfo?["verifiedIncomingCallToken"] as? String
+                session.handleDeepLink(url, verifiedNotificationActionToken: verifiedToken)
             }
         }
         .sheet(item: $session.pendingPluginPanel) { target in

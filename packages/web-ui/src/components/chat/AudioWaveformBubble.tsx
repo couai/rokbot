@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AlertCircle, AlertTriangle, Check, Copy, Download, ListVideo, Loader2, Pause, Play, RefreshCw } from 'lucide-react';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
@@ -566,14 +566,122 @@ export interface AudioPlaybackCoordinatorSnapshot {
   autoAdvanceEnabled: boolean;
 }
 
+export interface AudioSessionSnapshot {
+  playing: boolean;
+  buffering: boolean;
+  waitingForAudio: boolean;
+  audioError: boolean;
+  currentTime: number;
+  mediaDuration: number;
+  speed: WaveformSpeed;
+  hasInteracted: boolean;
+  pinnedLiveSrc: string | null;
+}
+
+export interface VoiceMemoPlaylistItem {
+  id: string;
+  agentId: string;
+  src: string;
+  liveStreamUrl?: string;
+  audioStatus?: 'synthesizing' | 'ready' | 'failed';
+  durationMs?: number;
+  isUser?: boolean;
+  sortOrder: number;
+}
+
+export interface AudioBubbleSyncConfig {
+  agentId?: string;
+  src: string;
+  liveStreamUrl?: string;
+  audioStatus?: 'synthesizing' | 'ready' | 'failed';
+  voiceMemo: boolean;
+  isUser: boolean;
+  sortOrder?: number;
+  hasExplicitDuration: boolean;
+  autoPlayNext: boolean;
+}
+
+const DEFAULT_SESSION_SNAPSHOT: AudioSessionSnapshot = Object.freeze({
+  playing: false,
+  buffering: false,
+  waitingForAudio: false,
+  audioError: false,
+  currentTime: 0,
+  mediaDuration: 0,
+  speed: 1,
+  hasInteracted: false,
+  pinnedLiveSrc: null,
+});
+
+interface AudioPlaybackSession {
+  id: string;
+  agentId?: string;
+  seq: number;
+  sortOrder?: number;
+  mountedCount: number;
+  audio: HTMLAudioElement | null;
+  listenersCleanup: (() => void) | null;
+  src: string;
+  liveStreamUrl: string;
+  pinnedLiveSrc: string | null;
+  effectiveSrc: string;
+  preload: 'none' | 'metadata';
+  isAudioPending: boolean;
+  isSynthesisFailed: boolean;
+  hasLiveStream: boolean;
+  hasExplicitDuration: boolean;
+  voiceMemo: boolean;
+  isUser: boolean;
+  autoPlayNext: boolean;
+  playing: boolean;
+  buffering: boolean;
+  waitingForAudio: boolean;
+  audioError: boolean;
+  currentTime: number;
+  mediaDuration: number;
+  speed: WaveformSpeed;
+  hasInteracted: boolean;
+  isScrubbing: boolean;
+  pendingSeekRatio: number | null;
+  sawPendingAudio: boolean;
+  suppressedAutoPlay: boolean;
+  retriedFinalizedSrc: boolean;
+  shouldReplayFinalized: boolean;
+  playAttemptSeq: number;
+  snapshot: AudioSessionSnapshot;
+}
+
+const SPEED_CACHE_LIMIT = 64;
+
+function deriveAudioFlags(cfg: {
+  src: string;
+  liveStreamUrl?: string;
+  audioStatus?: 'synthesizing' | 'ready' | 'failed';
+  voiceMemo: boolean;
+}) {
+  const isSynthesisFailed = Boolean(cfg.voiceMemo && !cfg.src && cfg.audioStatus === 'failed');
+  const isAudioPending = Boolean(
+    cfg.voiceMemo && !cfg.src && !cfg.liveStreamUrl && !isSynthesisFailed,
+  );
+  const hasLiveStream = Boolean(
+    cfg.voiceMemo && !cfg.src && cfg.liveStreamUrl && !isSynthesisFailed,
+  );
+  return { isSynthesisFailed, isAudioPending, hasLiveStream };
+}
+
 export class AudioPlaybackCoordinator {
   private activeId: string | null = null;
   private lastInteractedId: string | null = null;
   private autoAdvanceEnabled = false;
+  private audioHost: HTMLDivElement | null = null;
   private entries = new Map<
     string,
     { pause: () => void; play: () => void; sortOrder?: number; seq: number }
   >();
+  private sessions = new Map<string, AudioPlaybackSession>();
+  private sessionListeners = new Map<string, Set<() => void>>();
+  private playlistByAgent = new Map<string, VoiceMemoPlaylistItem[]>();
+  private speedCache = new Map<string, WaveformSpeed>();
   private order: string[] = [];
   private seqCounter = 0;
   private listeners = new Set<() => void>();
@@ -583,8 +691,77 @@ export class AudioPlaybackCoordinator {
     autoAdvanceEnabled: false,
   };
 
+  private ensureAudioHost(): HTMLDivElement | null {
+    if (typeof document === 'undefined' || !document.body) return null;
+    if (this.audioHost && this.audioHost.parentNode) return this.audioHost;
+    const host = document.createElement('div');
+    host.setAttribute('data-rokbot-audio-host', 'true');
+    host.hidden = true;
+    document.body.appendChild(host);
+    this.audioHost = host;
+    return host;
+  }
+
+  private getSessionSnapshotObject(s: AudioPlaybackSession): AudioSessionSnapshot {
+    const prev = s.snapshot;
+    if (
+      prev.playing === s.playing &&
+      prev.buffering === s.buffering &&
+      prev.waitingForAudio === s.waitingForAudio &&
+      prev.audioError === s.audioError &&
+      prev.currentTime === s.currentTime &&
+      prev.mediaDuration === s.mediaDuration &&
+      prev.speed === s.speed &&
+      prev.hasInteracted === s.hasInteracted &&
+      prev.pinnedLiveSrc === s.pinnedLiveSrc
+    ) {
+      return prev;
+    }
+    const next: AudioSessionSnapshot = {
+      playing: s.playing,
+      buffering: s.buffering,
+      waitingForAudio: s.waitingForAudio,
+      audioError: s.audioError,
+      currentTime: s.currentTime,
+      mediaDuration: s.mediaDuration,
+      speed: s.speed,
+      hasInteracted: s.hasInteracted,
+      pinnedLiveSrc: s.pinnedLiveSrc,
+    };
+    s.snapshot = next;
+    return next;
+  }
+
+  private notifySession(id: string): void {
+    const s = this.sessions.get(id);
+    if (s) this.getSessionSnapshotObject(s);
+    const set = this.sessionListeners.get(id);
+    if (!set || set.size === 0) return;
+    for (const fn of set) {
+      fn();
+    }
+  }
+
+  private rememberSpeed(id: string, speed: WaveformSpeed): void {
+    if (this.speedCache.has(id)) this.speedCache.delete(id);
+    this.speedCache.set(id, speed);
+    if (this.speedCache.size > SPEED_CACHE_LIMIT) {
+      const oldest = this.speedCache.keys().next().value;
+      if (oldest !== undefined) this.speedCache.delete(oldest);
+    }
+  }
+
   private rebuildOrder(): void {
-    const items = Array.from(this.entries.entries());
+    const combined = new Map<string, { sortOrder?: number; seq: number }>();
+    for (const [id, entry] of this.entries) {
+      combined.set(id, { sortOrder: entry.sortOrder, seq: entry.seq });
+    }
+    for (const [id, s] of this.sessions) {
+      if (!combined.has(id)) {
+        combined.set(id, { sortOrder: s.sortOrder, seq: s.seq });
+      }
+    }
+    const items = Array.from(combined.entries());
     const hasSortOrder = items.some(([, entry]) => entry.sortOrder !== undefined);
     if (hasSortOrder) {
       items.sort(([, a], [, b]) => {
@@ -610,6 +787,783 @@ export class AudioPlaybackCoordinator {
     }
   }
 
+  private disposeAudioElement(s: AudioPlaybackSession): void {
+    if (s.listenersCleanup) {
+      s.listenersCleanup();
+      s.listenersCleanup = null;
+    }
+    if (s.audio) {
+      try {
+        if (!s.audio.paused) {
+          s.audio.pause();
+        }
+      } catch {
+        // ignore
+      }
+      s.audio.remove();
+      s.audio = null;
+    }
+  }
+
+  private computeEffectiveSrc(s: AudioPlaybackSession): string {
+    return s.pinnedLiveSrc || s.src || (!s.isSynthesisFailed ? s.liveStreamUrl || '' : '');
+  }
+
+  private computePreload(s: AudioPlaybackSession): 'none' | 'metadata' {
+    if (s.hasLiveStream && !s.pinnedLiveSrc && !s.hasInteracted) {
+      return 'none';
+    }
+    if (s.hasInteracted || s.playing || (!s.hasLiveStream && s.mediaDuration <= 0 && !s.hasExplicitDuration)) {
+      return 'metadata';
+    }
+    return 'none';
+  }
+
+  private syncAudioElement(s: AudioPlaybackSession): void {
+    const nextSrc = this.computeEffectiveSrc(s);
+    const nextPreload = this.computePreload(s);
+    s.effectiveSrc = nextSrc;
+    s.preload = nextPreload;
+
+    if (!nextSrc) {
+      if (s.audio && !s.playing && !s.buffering) {
+        this.disposeAudioElement(s);
+      }
+      return;
+    }
+
+    if (typeof document === 'undefined') return;
+
+    if (!s.audio) {
+      const host = this.ensureAudioHost();
+      if (!host) return;
+      const el = document.createElement('audio');
+      el.setAttribute('src', nextSrc);
+      el.setAttribute('preload', nextPreload);
+      el.setAttribute('data-rokbot-audio-id', s.id);
+      this.attachElementListeners(s, el);
+      host.appendChild(el);
+      s.audio = el;
+      return;
+    }
+
+    const currentAttr = s.audio.getAttribute('src');
+    if (currentAttr !== nextSrc) {
+      s.audio.setAttribute('src', nextSrc);
+    }
+    if (s.audio.getAttribute('preload') !== nextPreload) {
+      s.audio.setAttribute('preload', nextPreload);
+    }
+  }
+
+  private attachElementListeners(s: AudioPlaybackSession, el: HTMLAudioElement): void {
+    const onLoadedMetadata = () => {
+      if (s.audio !== el) return;
+      const d = el.duration;
+      if (Number.isFinite(d) && d > 0) {
+        s.mediaDuration = d;
+        if (s.pendingSeekRatio !== null) {
+          const target = Math.min(d, Math.max(0, s.pendingSeekRatio * d));
+          el.currentTime = target;
+          s.currentTime = target;
+          s.pendingSeekRatio = null;
+        }
+        this.notifySession(s.id);
+      }
+    };
+
+    const onTimeUpdate = () => {
+      if (s.audio !== el) return;
+      if (!s.isScrubbing && s.pendingSeekRatio === null) {
+        s.currentTime = el.currentTime;
+        this.notifySession(s.id);
+      }
+    };
+
+    const onWaiting = () => {
+      if (s.audio !== el) return;
+      s.buffering = true;
+      this.notifySession(s.id);
+    };
+
+    const onCanPlay = () => {
+      if (s.audio !== el) return;
+      s.buffering = false;
+      this.notifySession(s.id);
+    };
+
+    const onPlaying = () => {
+      if (s.audio !== el) return;
+      s.buffering = false;
+      s.playing = true;
+      this.notifySession(s.id);
+    };
+
+    const onPlay = () => {
+      if (s.audio !== el) return;
+      s.hasInteracted = true;
+      s.audioError = false;
+      s.playing = true;
+      this.activate(s.id);
+      this.notifySession(s.id);
+    };
+
+    const onPause = () => {
+      if (s.audio !== el) return;
+      s.playAttemptSeq += 1;
+      s.buffering = false;
+      s.playing = false;
+      this.deactivate(s.id);
+      if (s.mountedCount === 0 && !s.waitingForAudio && !s.shouldReplayFinalized) {
+        this.disposeAudioElement(s);
+        this.sessions.delete(s.id);
+        this.rebuildOrder();
+      }
+      this.notifySession(s.id);
+    };
+
+    const onError = () => {
+      if (s.audio !== el) return;
+      s.playAttemptSeq += 1;
+      s.buffering = false;
+      s.playing = false;
+      if (s.voiceMemo && s.pinnedLiveSrc && s.src && !s.retriedFinalizedSrc) {
+        s.retriedFinalizedSrc = true;
+        s.shouldReplayFinalized = true;
+        s.pinnedLiveSrc = null;
+        this.syncAudioElement(s);
+        if (s.effectiveSrc === s.src && s.audio) {
+          s.shouldReplayFinalized = false;
+          this.activate(s.id);
+          this.playAudioElement(s);
+        }
+        this.notifySession(s.id);
+        return;
+      }
+      s.audioError = true;
+      s.pendingSeekRatio = null;
+      this.deactivate(s.id);
+      if (s.mountedCount === 0) {
+        this.disposeAudioElement(s);
+      }
+      this.notifySession(s.id);
+    };
+
+    const onEnded = () => {
+      if (s.audio !== el) return;
+      s.playAttemptSeq += 1;
+      s.buffering = false;
+      s.playing = false;
+      s.currentTime = 0;
+      s.pendingSeekRatio = null;
+      const hadPinnedLive = Boolean(s.pinnedLiveSrc);
+      if (s.pinnedLiveSrc) {
+        s.pinnedLiveSrc = null;
+      }
+      if (s.mountedCount > 0) {
+        if (hadPinnedLive) {
+          s.playAttemptSeq += 1;
+          s.audioError = false;
+        }
+        this.syncAudioElement(s);
+      } else {
+        this.disposeAudioElement(s);
+      }
+      this.notifySession(s.id);
+      if (s.voiceMemo) {
+        const advanced = this.onPlaybackEnded(s.id);
+        if (!advanced && s.mountedCount === 0) {
+          this.cleanupDetachedIdleSession(s.id);
+        }
+      } else {
+        this.deactivate(s.id);
+        if (s.autoPlayNext) {
+          this.playNext(s.id);
+        }
+        if (s.mountedCount === 0) {
+          this.cleanupDetachedIdleSession(s.id);
+        }
+      }
+    };
+
+    el.addEventListener('loadedmetadata', onLoadedMetadata);
+    el.addEventListener('timeupdate', onTimeUpdate);
+    el.addEventListener('waiting', onWaiting);
+    el.addEventListener('canplay', onCanPlay);
+    el.addEventListener('playing', onPlaying);
+    el.addEventListener('play', onPlay);
+    el.addEventListener('pause', onPause);
+    el.addEventListener('error', onError);
+    el.addEventListener('ended', onEnded);
+
+    s.listenersCleanup = () => {
+      el.removeEventListener('loadedmetadata', onLoadedMetadata);
+      el.removeEventListener('timeupdate', onTimeUpdate);
+      el.removeEventListener('waiting', onWaiting);
+      el.removeEventListener('canplay', onCanPlay);
+      el.removeEventListener('playing', onPlaying);
+      el.removeEventListener('play', onPlay);
+      el.removeEventListener('pause', onPause);
+      el.removeEventListener('error', onError);
+      el.removeEventListener('ended', onEnded);
+    };
+  }
+
+  private cleanupDetachedIdleSession(id: string): void {
+    const s = this.sessions.get(id);
+    if (!s || s.mountedCount > 0) return;
+    if (s.playing || s.buffering || s.waitingForAudio || this.activeId === id) return;
+    this.disposeAudioElement(s);
+    this.sessions.delete(id);
+    this.rebuildOrder();
+  }
+
+  private getOrCreateSession(id: string, sortOrder?: number): AudioPlaybackSession {
+    let s = this.sessions.get(id);
+    if (!s) {
+      const rememberedSpeed = this.speedCache.get(id) ?? 1;
+      s = {
+        id,
+        seq: this.seqCounter++,
+        sortOrder,
+        mountedCount: 0,
+        audio: null,
+        listenersCleanup: null,
+        src: '',
+        liveStreamUrl: '',
+        pinnedLiveSrc: null,
+        effectiveSrc: '',
+        preload: 'none',
+        isAudioPending: false,
+        isSynthesisFailed: false,
+        hasLiveStream: false,
+        hasExplicitDuration: false,
+        voiceMemo: true,
+        isUser: false,
+        autoPlayNext: false,
+        playing: false,
+        buffering: false,
+        waitingForAudio: false,
+        audioError: false,
+        currentTime: 0,
+        mediaDuration: 0,
+        speed: rememberedSpeed,
+        hasInteracted: false,
+        isScrubbing: false,
+        pendingSeekRatio: null,
+        sawPendingAudio: false,
+        suppressedAutoPlay: false,
+        retriedFinalizedSrc: false,
+        shouldReplayFinalized: false,
+        playAttemptSeq: 0,
+        snapshot: { ...DEFAULT_SESSION_SNAPSHOT, speed: rememberedSpeed },
+      };
+      this.sessions.set(id, s);
+      this.rebuildOrder();
+    } else if (sortOrder !== undefined && s.sortOrder !== sortOrder) {
+      s.sortOrder = sortOrder;
+      this.rebuildOrder();
+    }
+    return s;
+  }
+
+  private playAudioElement(
+    s: AudioPlaybackSession,
+    opts?: { ignoreNotAllowed?: boolean; clearWaiting?: boolean },
+  ): void {
+    const el = s.audio;
+    if (!el) return;
+    const seq = ++s.playAttemptSeq;
+    let settled = false;
+    el.playbackRate = s.speed;
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      void playPromise
+        .then(() => {
+          settled = true;
+          if (s.playAttemptSeq !== seq) return;
+          s.buffering = false;
+          if (opts?.clearWaiting) s.waitingForAudio = false;
+          this.notifySession(s.id);
+        })
+        .catch((err) => {
+          settled = true;
+          if (s.playAttemptSeq !== seq) return;
+          s.buffering = false;
+          if (opts?.clearWaiting) s.waitingForAudio = false;
+          if (
+            !(
+              opts?.ignoreNotAllowed &&
+              err instanceof DOMException &&
+              err.name === 'NotAllowedError'
+            )
+          ) {
+            s.audioError = true;
+          }
+          s.playing = false;
+          this.deactivate(s.id);
+          if (s.mountedCount === 0) {
+            this.cleanupDetachedIdleSession(s.id);
+          }
+          this.notifySession(s.id);
+        });
+    }
+    if (el.readyState < 3) {
+      void Promise.resolve().then(() => {
+        if (!settled && s.playAttemptSeq === seq && s.audio === el && el.readyState < 3) {
+          s.buffering = true;
+          this.notifySession(s.id);
+        }
+      });
+    }
+  }
+
+  private pauseSession(id: string): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    s.playAttemptSeq += 1;
+    s.waitingForAudio = false;
+    s.buffering = false;
+    const el = s.audio;
+    if (el && !el.paused) {
+      el.pause();
+    }
+    s.playing = false;
+    this.notifySession(id);
+    if (s.mountedCount === 0) {
+      this.cleanupDetachedIdleSession(id);
+    }
+  }
+
+  private startSession(id: string): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    if (s.isAudioPending) {
+      s.hasInteracted = true;
+      s.waitingForAudio = true;
+      this.notifySession(id);
+      return;
+    }
+    if (s.isSynthesisFailed) {
+      return;
+    }
+    if (s.hasLiveStream && s.liveStreamUrl) {
+      s.pinnedLiveSrc = s.liveStreamUrl;
+    }
+    this.syncAudioElement(s);
+    if (!s.audio || !s.effectiveSrc) return;
+    s.hasInteracted = true;
+    s.audioError = false;
+    this.notifySession(id);
+    this.playAudioElement(s);
+  }
+
+  private applySourceTransitions(s: AudioPlaybackSession, prevEffectiveSrc: string): void {
+    const nextEffectiveSrc = this.computeEffectiveSrc(s);
+    const srcChanged = nextEffectiveSrc !== prevEffectiveSrc;
+
+    if (s.src) {
+      s.retriedFinalizedSrc = false;
+      if (s.pinnedLiveSrc && !s.playing && !s.buffering && !s.shouldReplayFinalized) {
+        s.pinnedLiveSrc = null;
+      }
+    }
+
+    this.syncAudioElement(s);
+
+    if (srcChanged) {
+      s.playAttemptSeq += 1;
+      s.buffering = false;
+      s.audioError = false;
+      if (s.shouldReplayFinalized && s.effectiveSrc && s.effectiveSrc === s.src && s.audio) {
+        s.shouldReplayFinalized = false;
+        this.activate(s.id);
+        this.playAudioElement(s);
+        this.notifySession(s.id);
+        return;
+      }
+    }
+
+    // Live-stream auto-play when auto-advance is enabled and idle
+    if (
+      s.hasLiveStream &&
+      s.liveStreamUrl &&
+      !s.isUser &&
+      !s.suppressedAutoPlay &&
+      !s.pinnedLiveSrc &&
+      !s.playing &&
+      !s.buffering &&
+      !s.hasInteracted
+    ) {
+      if (this.claimAutoPlayIfIdle(s.id)) {
+        s.pinnedLiveSrc = s.liveStreamUrl;
+        this.syncAudioElement(s);
+        if (s.audio) {
+          s.audioError = false;
+          s.hasInteracted = true;
+          this.notifySession(s.id);
+          this.playAudioElement(s, { ignoreNotAllowed: true, clearWaiting: true });
+          return;
+        }
+        this.deactivate(s.id);
+      }
+    }
+
+    if (s.isAudioPending) {
+      s.sawPendingAudio = true;
+      this.notifySession(s.id);
+      return;
+    }
+
+    if (s.isSynthesisFailed) {
+      s.sawPendingAudio = false;
+      s.suppressedAutoPlay = false;
+      s.pinnedLiveSrc = null;
+      if (s.waitingForAudio) {
+        s.waitingForAudio = false;
+        this.deactivate(s.id);
+      }
+      this.syncAudioElement(s);
+      this.notifySession(s.id);
+      return;
+    }
+
+    if (!s.src) {
+      this.notifySession(s.id);
+      return;
+    }
+
+    if (s.pinnedLiveSrc && (s.playing || s.buffering)) {
+      // Do not cut off an actively playing live stream when finalized src arrives.
+      s.sawPendingAudio = false;
+      this.notifySession(s.id);
+      return;
+    }
+
+    const wasPending = s.sawPendingAudio;
+    s.sawPendingAudio = false;
+    const wasSuppressed = s.suppressedAutoPlay;
+    s.suppressedAutoPlay = false;
+
+    const claimedAutoPlay =
+      !s.waitingForAudio &&
+      s.voiceMemo &&
+      !s.isUser &&
+      wasPending &&
+      !wasSuppressed &&
+      this.claimAutoPlayIfIdle(s.id);
+
+    if (!s.waitingForAudio && !claimedAutoPlay) {
+      this.notifySession(s.id);
+      return;
+    }
+
+    this.syncAudioElement(s);
+    const el = s.audio;
+    if (!el) {
+      if (claimedAutoPlay) {
+        this.deactivate(s.id);
+      }
+      this.notifySession(s.id);
+      return;
+    }
+
+    s.audioError = false;
+    s.hasInteracted = true;
+    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    if (s.pendingSeekRatio !== null && total > 0) {
+      const target = Math.min(total, Math.max(0, s.pendingSeekRatio * total));
+      el.currentTime = target;
+      s.currentTime = target;
+      s.pendingSeekRatio = null;
+    }
+    if (s.waitingForAudio) {
+      this.activate(s.id);
+    }
+    this.notifySession(s.id);
+    this.playAudioElement(s, { ignoreNotAllowed: true, clearWaiting: true });
+  }
+
+  attachBubble(id: string, cfg: AudioBubbleSyncConfig): void {
+    const s = this.getOrCreateSession(id, cfg.sortOrder);
+    s.mountedCount += 1;
+    this.syncSessionConfig(s, cfg);
+  }
+
+  syncBubble(id: string, cfg: AudioBubbleSyncConfig): void {
+    const s = this.getOrCreateSession(id, cfg.sortOrder);
+    this.syncSessionConfig(s, cfg);
+  }
+
+  private syncSessionConfig(s: AudioPlaybackSession, cfg: AudioBubbleSyncConfig): void {
+    const prevEffectiveSrc = s.effectiveSrc;
+    const flags = deriveAudioFlags(cfg);
+    s.agentId = cfg.agentId ?? s.agentId;
+    s.src = cfg.src;
+    s.liveStreamUrl = cfg.liveStreamUrl ?? '';
+    s.isAudioPending = flags.isAudioPending;
+    s.isSynthesisFailed = flags.isSynthesisFailed;
+    s.hasLiveStream = flags.hasLiveStream;
+    s.hasExplicitDuration = cfg.hasExplicitDuration;
+    s.voiceMemo = cfg.voiceMemo;
+    s.isUser = cfg.isUser;
+    s.autoPlayNext = cfg.autoPlayNext;
+    if (cfg.sortOrder !== undefined && s.sortOrder !== cfg.sortOrder) {
+      s.sortOrder = cfg.sortOrder;
+      this.rebuildOrder();
+    }
+    this.applySourceTransitions(s, prevEffectiveSrc);
+  }
+
+  detachBubble(id: string): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    s.mountedCount = Math.max(0, s.mountedCount - 1);
+    if (s.mountedCount === 0) {
+      // Keep audio alive and playing when scrolled out of view.
+      if (s.playing || s.buffering || s.waitingForAudio || this.activeId === id) {
+        return;
+      }
+      this.disposeAudioElement(s);
+      this.sessions.delete(id);
+      this.rebuildOrder();
+    }
+  }
+
+  updatePlaylist(agentId: string, items: VoiceMemoPlaylistItem[]): void {
+    this.playlistByAgent.set(agentId, items);
+    for (const item of items) {
+      const s = this.sessions.get(item.id);
+      if (!s) continue;
+      if (s.mountedCount > 0) continue;
+      const prevEffectiveSrc = s.effectiveSrc;
+      const flags = deriveAudioFlags({
+        src: item.src,
+        liveStreamUrl: item.liveStreamUrl,
+        audioStatus: item.audioStatus,
+        voiceMemo: true,
+      });
+      s.agentId = item.agentId;
+      s.src = item.src;
+      s.liveStreamUrl = item.liveStreamUrl ?? '';
+      s.isAudioPending = flags.isAudioPending;
+      s.isSynthesisFailed = flags.isSynthesisFailed;
+      s.hasLiveStream = flags.hasLiveStream;
+      s.isUser = Boolean(item.isUser);
+      s.sortOrder = item.sortOrder;
+      this.applySourceTransitions(s, prevEffectiveSrc);
+    }
+  }
+
+  clearPlaylist(agentId: string): void {
+    this.playlistByAgent.delete(agentId);
+  }
+
+  togglePlay(id: string): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    if (s.isAudioPending) {
+      if (s.waitingForAudio) {
+        s.suppressedAutoPlay = true;
+        s.waitingForAudio = false;
+        this.deactivate(id);
+      } else {
+        s.suppressedAutoPlay = false;
+        s.hasInteracted = true;
+        s.waitingForAudio = true;
+        this.activate(id);
+      }
+      this.notifySession(id);
+      return;
+    }
+    if (s.isSynthesisFailed) {
+      return;
+    }
+    this.syncAudioElement(s);
+    const el = s.audio;
+    if (!el || !s.effectiveSrc) return;
+    s.audioError = false;
+    s.hasInteracted = true;
+    if (el.paused && !s.buffering) {
+      if (s.hasLiveStream && s.liveStreamUrl && !s.pinnedLiveSrc) {
+        s.suppressedAutoPlay = false;
+        s.pinnedLiveSrc = s.liveStreamUrl;
+        this.syncAudioElement(s);
+      }
+      this.activate(id);
+      this.notifySession(id);
+      this.playAudioElement(s);
+    } else {
+      s.playAttemptSeq += 1;
+      s.buffering = false;
+      el.pause();
+      s.playing = false;
+      this.deactivate(id);
+      this.notifySession(id);
+    }
+  }
+
+  setWaitingForRetry(id: string, waiting: boolean): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    if (waiting) {
+      s.suppressedAutoPlay = false;
+      s.hasInteracted = true;
+      s.waitingForAudio = true;
+      s.audioError = false;
+      s.pinnedLiveSrc = null;
+      this.activate(id);
+    } else {
+      s.waitingForAudio = false;
+      this.deactivate(id);
+    }
+    this.syncAudioElement(s);
+    this.notifySession(id);
+  }
+
+  retryLoad(id: string): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    if (!s.effectiveSrc) return;
+    s.audioError = false;
+    s.hasInteracted = true;
+    if (s.pinnedLiveSrc && s.src) {
+      s.pinnedLiveSrc = null;
+      s.shouldReplayFinalized = true;
+      this.syncAudioElement(s);
+      if (s.effectiveSrc === s.src && s.audio) {
+        s.shouldReplayFinalized = false;
+        this.activate(id);
+        this.playAudioElement(s);
+      }
+      this.notifySession(id);
+      return;
+    }
+    this.syncAudioElement(s);
+    const el = s.audio;
+    if (!el) return;
+    this.activate(id);
+    el.load();
+    this.notifySession(id);
+    this.playAudioElement(s);
+  }
+
+  cycleSpeed(id: string): WaveformSpeed {
+    const s = this.sessions.get(id);
+    const current = s ? s.speed : (this.speedCache.get(id) ?? 1);
+    const next = cycleWaveformSpeed(current);
+    this.rememberSpeed(id, next);
+    if (s) {
+      s.speed = next;
+      if (s.audio) s.audio.playbackRate = next;
+      this.notifySession(id);
+    }
+    return next;
+  }
+
+  setScrubbing(id: string, scrubbing: boolean): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    s.isScrubbing = scrubbing;
+    if (scrubbing) {
+      s.pendingSeekRatio = null;
+    }
+  }
+
+  seekByRatio(id: string, ratio: number, fallbackDuration = 0): void {
+    const s = this.sessions.get(id);
+    if (!s || !s.effectiveSrc) return;
+    const clamped = Math.min(1, Math.max(0, ratio));
+    if (s.pinnedLiveSrc && s.src) {
+      s.pendingSeekRatio = clamped;
+      s.pinnedLiveSrc = null;
+      if (fallbackDuration > 0) {
+        s.currentTime = clamped * fallbackDuration;
+      }
+      this.syncAudioElement(s);
+      this.notifySession(id);
+      return;
+    }
+    const el = s.audio;
+    if (!el) return;
+    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    if (total > 0) {
+      const target = Math.min(total, Math.max(0, clamped * total));
+      s.pendingSeekRatio = null;
+      el.currentTime = target;
+      s.currentTime = target;
+      this.notifySession(id);
+      return;
+    }
+    s.pendingSeekRatio = clamped;
+    if (fallbackDuration > 0) {
+      s.currentTime = clamped * fallbackDuration;
+    }
+    this.notifySession(id);
+  }
+
+  seekToRatioAndPlay(id: string, ratio: number, fallbackDuration = 0): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    const clamped = Math.min(1, Math.max(0, ratio));
+    if (s.isAudioPending) {
+      s.suppressedAutoPlay = false;
+      s.pendingSeekRatio = clamped;
+      s.hasInteracted = true;
+      if (fallbackDuration > 0) {
+        s.currentTime = clamped * fallbackDuration;
+      }
+      s.waitingForAudio = true;
+      this.activate(id);
+      this.notifySession(id);
+      return;
+    }
+    if (s.isSynthesisFailed) {
+      s.pendingSeekRatio = clamped;
+      this.notifySession(id);
+      return;
+    }
+    if (!s.effectiveSrc) return;
+    s.audioError = false;
+    s.hasInteracted = true;
+    if (s.pinnedLiveSrc && s.src) {
+      s.pendingSeekRatio = clamped;
+      s.shouldReplayFinalized = true;
+      s.pinnedLiveSrc = null;
+      if (fallbackDuration > 0) {
+        s.currentTime = clamped * fallbackDuration;
+      }
+      this.syncAudioElement(s);
+      if (s.effectiveSrc === s.src && s.audio) {
+        s.shouldReplayFinalized = false;
+        this.activate(id);
+        this.playAudioElement(s);
+      }
+      this.notifySession(id);
+      return;
+    }
+    this.syncAudioElement(s);
+    const el = s.audio;
+    if (!el) return;
+    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    if (total > 0) {
+      const target = Math.min(total, Math.max(0, clamped * total));
+      s.pendingSeekRatio = null;
+      el.currentTime = target;
+      s.currentTime = target;
+    } else {
+      s.pendingSeekRatio = clamped;
+      if (fallbackDuration > 0) {
+        s.currentTime = clamped * fallbackDuration;
+      }
+    }
+    this.activate(id);
+    this.notifySession(id);
+    if (el.paused && !s.buffering) {
+      this.playAudioElement(s);
+    }
+  }
+
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => {
@@ -617,8 +1571,30 @@ export class AudioPlaybackCoordinator {
     };
   }
 
+  subscribeSession(id: string, listener: () => void): () => void {
+    let set = this.sessionListeners.get(id);
+    if (!set) {
+      set = new Set();
+      this.sessionListeners.set(id, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.sessionListeners.get(id);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) {
+        this.sessionListeners.delete(id);
+      }
+    };
+  }
+
   getSnapshot(): AudioPlaybackCoordinatorSnapshot {
     return this.snapshot;
+  }
+
+  getSessionSnapshot(id: string): AudioSessionSnapshot {
+    const s = this.sessions.get(id);
+    return s ? s.snapshot : DEFAULT_SESSION_SNAPSHOT;
   }
 
   register(
@@ -650,12 +1626,20 @@ export class AudioPlaybackCoordinator {
 
   activate(id: string): void {
     if (this.activeId && this.activeId !== id) {
-      const prev = this.entries.get(this.activeId);
-      prev?.pause();
+      const prevId = this.activeId;
+      const prevEntry = this.entries.get(prevId);
+      if (prevEntry) {
+        prevEntry.pause();
+      } else {
+        this.pauseSession(prevId);
+      }
     }
+    const changed = this.activeId !== id || this.lastInteractedId !== id;
     this.activeId = id;
     this.lastInteractedId = id;
-    this.emit();
+    if (changed) {
+      this.emit();
+    }
   }
 
   deactivate(id: string): void {
@@ -681,14 +1665,64 @@ export class AudioPlaybackCoordinator {
   }
 
   playNext(currentId: string): boolean {
+    // 1. Prefer chronological per-agent playlist so auto-advance works even when next item is scrolled off-screen.
+    const curSession = this.sessions.get(currentId);
+    const agentId = curSession?.agentId;
+    if (agentId) {
+      const playlist = this.playlistByAgent.get(agentId);
+      if (playlist && playlist.length > 0) {
+        const pIdx = playlist.findIndex((item) => item.id === currentId);
+        if (pIdx >= 0 && pIdx + 1 < playlist.length) {
+          const nextItem = playlist[pIdx + 1]!;
+          const existing = this.sessions.get(nextItem.id);
+          if (!existing) {
+            const created = this.getOrCreateSession(nextItem.id, nextItem.sortOrder);
+            const flags = deriveAudioFlags({
+              src: nextItem.src,
+              liveStreamUrl: nextItem.liveStreamUrl,
+              audioStatus: nextItem.audioStatus,
+              voiceMemo: true,
+            });
+            created.agentId = nextItem.agentId;
+            created.src = nextItem.src;
+            created.liveStreamUrl = nextItem.liveStreamUrl ?? '';
+            created.isAudioPending = flags.isAudioPending;
+            created.isSynthesisFailed = flags.isSynthesisFailed;
+            created.hasLiveStream = flags.hasLiveStream;
+            created.hasExplicitDuration = Boolean(nextItem.durationMs && nextItem.durationMs > 0);
+            created.isUser = Boolean(nextItem.isUser);
+            created.voiceMemo = true;
+            this.syncAudioElement(created);
+          }
+          this.activate(nextItem.id);
+          const entry = this.entries.get(nextItem.id);
+          if (entry) {
+            entry.play();
+          } else {
+            this.startSession(nextItem.id);
+          }
+          return true;
+        }
+      }
+    }
+
+    // 2. Fallback to registered/mounted order.
     const idx = this.order.indexOf(currentId);
     if (idx < 0 || idx + 1 >= this.order.length) return false;
     const nextId = this.order[idx + 1]!;
-    const next = this.entries.get(nextId);
-    if (!next) return false;
-    this.activate(nextId);
-    next.play();
-    return true;
+    const entry = this.entries.get(nextId);
+    if (entry) {
+      this.activate(nextId);
+      entry.play();
+      return true;
+    }
+    const nextSession = this.sessions.get(nextId);
+    if (nextSession) {
+      this.activate(nextId);
+      this.startSession(nextId);
+      return true;
+    }
+    return false;
   }
 
   claimAutoPlayIfIdle(id: string): boolean {
@@ -723,11 +1757,67 @@ export class AudioPlaybackCoordinator {
     return this.activeId;
   }
 
+  stopAgent(agentId: string): void {
+    this.playlistByAgent.delete(agentId);
+    let activeCleared = false;
+    for (const [id, s] of Array.from(this.sessions.entries())) {
+      if (s.agentId !== agentId) continue;
+      s.playAttemptSeq += 1;
+      s.waitingForAudio = false;
+      s.buffering = false;
+      s.playing = false;
+      this.disposeAudioElement(s);
+      if (this.activeId === id) {
+        this.activeId = null;
+        activeCleared = true;
+      }
+      if (this.lastInteractedId === id) {
+        this.lastInteractedId = null;
+        activeCleared = true;
+      }
+      this.notifySession(id);
+      if (s.mountedCount === 0) {
+        this.sessions.delete(id);
+      }
+    }
+    this.rebuildOrder();
+    if (activeCleared) this.emit();
+  }
+
+  stopAll(): void {
+    for (const [id, s] of Array.from(this.sessions.entries())) {
+      s.playAttemptSeq += 1;
+      s.waitingForAudio = false;
+      s.buffering = false;
+      s.playing = false;
+      this.disposeAudioElement(s);
+      this.notifySession(id);
+      if (s.mountedCount === 0) {
+        this.sessions.delete(id);
+      }
+    }
+    this.activeId = null;
+    this.lastInteractedId = null;
+    this.rebuildOrder();
+    this.emit();
+  }
+
   reset(): void {
+    for (const s of this.sessions.values()) {
+      this.disposeAudioElement(s);
+    }
+    if (this.audioHost) {
+      this.audioHost.remove();
+      this.audioHost = null;
+    }
     this.activeId = null;
     this.lastInteractedId = null;
     this.autoAdvanceEnabled = false;
     this.entries.clear();
+    this.sessions.clear();
+    this.sessionListeners.clear();
+    this.playlistByAgent.clear();
+    this.speedCache.clear();
     this.order = [];
     this.emit();
   }
@@ -739,6 +1829,8 @@ export interface AudioWaveformBubbleProps {
   src: string;
   liveStreamUrl?: string;
   name: string;
+  playbackId?: string;
+  agentId?: string;
   isUser?: boolean;
   durationMs?: number;
   peaks?: number[];
@@ -759,6 +1851,8 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   src,
   liveStreamUrl,
   name,
+  playbackId,
+  agentId,
   isUser = false,
   durationMs,
   peaks,
@@ -775,26 +1869,33 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   onDownload,
 }) => {
   const instanceId = useId();
-  const audioRef = useRef<HTMLAudioElement>(null);
+  const sessionId = playbackId || cacheKey || instanceId;
   const coordSnap = useSyncExternalStore(
     (cb) => audioPlaybackCoordinator.subscribe(cb),
     () => audioPlaybackCoordinator.getSnapshot(),
   );
-  const [playing, setPlaying] = useState(false);
-  const [audioBuffering, setAudioBuffering] = useState(false);
-  const [audioError, setAudioError] = useState(false);
-  const [waitingForAudio, setWaitingForAudio] = useState(false);
-  const playAttemptSeqRef = useRef(0);
+  const subscribeSession = useCallback(
+    (cb: () => void) => audioPlaybackCoordinator.subscribeSession(sessionId, cb),
+    [sessionId],
+  );
+  const getSessionSnap = useCallback(
+    () => audioPlaybackCoordinator.getSessionSnapshot(sessionId),
+    [sessionId],
+  );
+  const sessionSnap = useSyncExternalStore(subscribeSession, getSessionSnap);
+  const playing = sessionSnap.playing;
+  const audioBuffering = sessionSnap.buffering;
+  const audioError = sessionSnap.audioError;
+  const waitingForAudio = sessionSnap.waitingForAudio;
+  const hasInteracted = sessionSnap.hasInteracted;
+  const pinnedLiveSrc = sessionSnap.pinnedLiveSrc;
+  const currentTime = sessionSnap.currentTime;
+  const speed = sessionSnap.speed;
   const [retryingSynthesis, setRetryingSynthesis] = useState(false);
   const [synthesisRetryError, setSynthesisRetryError] = useState<string | null>(null);
-  const [hasInteracted, setHasInteracted] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
-  const isScrubbingRef = useRef(false);
   const [scrubFraction, setScrubFraction] = useState(0);
-  const pendingSeekRatioRef = useRef<number | null>(null);
   const [autoPlayNext, setAutoPlayNext] = useState(false);
-  const autoPlayNextRef = useRef(false);
-  autoPlayNextRef.current = autoPlayNext;
   const resolvedCacheKey = cacheKey || src || undefined;
   const resolveInitialInlineState = (): { state: VoiceMemoTranscriptState; text: string } => {
     const inline = transcript?.trim();
@@ -819,31 +1920,23 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   const [inlineTranscriptError, setInlineTranscriptError] = useState<string | undefined>(undefined);
   const [transcriptReloadNonce, setTranscriptReloadNonce] = useState(0);
   const [transcriptCopied, setTranscriptCopied] = useState(false);
-  const [duration, setDuration] = useState(() =>
-    durationMs && Number.isFinite(durationMs) && durationMs > 0 ? durationMs / 1000 : 0,
-  );
-  const [currentTime, setCurrentTime] = useState(0);
-  const [speed, setSpeed] = useState<WaveformSpeed>(1);
   const [inlineModalOpen, setInlineModalOpen] = useState(false);
-  const speedRef = useRef<WaveformSpeed>(1);
-  speedRef.current = speed;
   const hadSelectionOnDownRef = useRef(false);
   const pointerDownSeenRef = useRef(false);
-  const [pinnedLiveSrc, setPinnedLiveSrc] = useState<string | null>(null);
-  const retriedFinalizedSrcRef = useRef(false);
-  const shouldReplayFinalizedRef = useRef(false);
-  const transcriptRef = useRef(transcript);
-  transcriptRef.current = transcript;
   const isSynthesisFailed = Boolean(voiceMemo && !src && audioStatus === 'failed');
   const isSynthesizing = Boolean(voiceMemo && !src && audioStatus === 'synthesizing');
   const isAudioPending = Boolean(voiceMemo && !src && !liveStreamUrl && !isSynthesisFailed);
   const hasLiveStream = Boolean(voiceMemo && !src && liveStreamUrl && !isSynthesisFailed);
   const effectiveSrc = pinnedLiveSrc || src || (!isSynthesisFailed ? liveStreamUrl || '' : '');
-  const srcRef = useRef(effectiveSrc);
-  srcRef.current = effectiveSrc;
   const onRequestTranscriptRef = useRef(onRequestTranscript);
   onRequestTranscriptRef.current = onRequestTranscript;
   const lastCacheKeyRef = useRef(resolvedCacheKey);
+  const duration =
+    sessionSnap.mediaDuration > 0
+      ? sessionSnap.mediaDuration
+      : durationMs && Number.isFinite(durationMs) && durationMs > 0
+        ? durationMs / 1000
+        : 0;
 
   useEffect(() => {
     if (lastCacheKeyRef.current !== resolvedCacheKey) {
@@ -913,143 +2006,67 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     inlineTranscriptState === 'ready' && inlineTranscriptText
       ? inlineTranscriptText
       : (transcript?.trim() ?? '');
-  transcriptRef.current = resolvedTranscript || transcript;
-
-  const isAudioPendingRef = useRef(isAudioPending);
-  isAudioPendingRef.current = isAudioPending;
-  const isSynthesisFailedRef = useRef(isSynthesisFailed);
-  isSynthesisFailedRef.current = isSynthesisFailed;
-  const hasLiveStreamRef = useRef(hasLiveStream);
-  hasLiveStreamRef.current = hasLiveStream;
-  const liveStreamUrlRef = useRef(liveStreamUrl);
-  liveStreamUrlRef.current = liveStreamUrl;
-  const pinnedLiveSrcRef = useRef(pinnedLiveSrc);
-  pinnedLiveSrcRef.current = pinnedLiveSrc;
-  const playingRef = useRef(playing);
-  playingRef.current = playing;
-  const audioBufferingRef = useRef(audioBuffering);
-  audioBufferingRef.current = audioBuffering;
-  const waitingForAudioRef = useRef(waitingForAudio);
-  waitingForAudioRef.current = waitingForAudio;
-  const sawPendingAudioRef = useRef(isAudioPending);
-  const suppressedAutoPlayRef = useRef(false);
-
-  const playAudioElement = useCallback(
-    (
-      el: HTMLAudioElement,
-      opts?: { ignoreNotAllowed?: boolean; clearWaiting?: boolean },
-    ) => {
-      const seq = ++playAttemptSeqRef.current;
-      let settled = false;
-      el.playbackRate = speedRef.current;
-      const playPromise = el.play();
-      if (playPromise && typeof playPromise.then === 'function') {
-        void playPromise
-          .then(() => {
-            settled = true;
-            if (playAttemptSeqRef.current !== seq) return;
-            setAudioBuffering(false);
-            if (opts?.clearWaiting) setWaitingForAudio(false);
-          })
-          .catch((err) => {
-            settled = true;
-            if (playAttemptSeqRef.current !== seq) return;
-            setAudioBuffering(false);
-            if (opts?.clearWaiting) setWaitingForAudio(false);
-            if (
-              !(
-                opts?.ignoreNotAllowed &&
-                err instanceof DOMException &&
-                err.name === 'NotAllowedError'
-              )
-            ) {
-              setAudioError(true);
-            }
-            setPlaying(false);
-            audioPlaybackCoordinator.deactivate(instanceId);
-          });
-      }
-      if (el.readyState < 3) {
-        void Promise.resolve().then(() => {
-          if (
-            !settled &&
-            playAttemptSeqRef.current === seq &&
-            audioRef.current === el &&
-            el.readyState < 3
-          ) {
-            setAudioBuffering(true);
-          }
-        });
-      }
-    },
-    [instanceId],
+  const hasExplicitDuration = Boolean(
+    (durationMs !== undefined && Number.isFinite(durationMs) && durationMs > 0) ||
+      estimateSpokenDurationMs(resolvedTranscript) > 0,
   );
 
-  const pauseInstance = useCallback(() => {
-    playAttemptSeqRef.current += 1;
-    setWaitingForAudio(false);
-    setAudioBuffering(false);
-    const el = audioRef.current;
-    if (el && !el.paused) {
-      el.pause();
-    }
-    setPlaying(false);
-  }, []);
+  // Attach/detach persistent audio session without killing playback on scroll unmount.
+  const latestSyncConfigRef = useRef<AudioBubbleSyncConfig>({
+    agentId,
+    src,
+    liveStreamUrl,
+    audioStatus,
+    voiceMemo,
+    isUser,
+    sortOrder,
+    hasExplicitDuration,
+    autoPlayNext,
+  });
+  latestSyncConfigRef.current = {
+    agentId,
+    src,
+    liveStreamUrl,
+    audioStatus,
+    voiceMemo,
+    isUser,
+    sortOrder,
+    hasExplicitDuration,
+    autoPlayNext,
+  };
 
-  const startInstance = useCallback(() => {
-    const curSrc = srcRef.current;
-    if (isAudioPendingRef.current) {
-      setHasInteracted(true);
-      setWaitingForAudio(true);
-      return;
-    }
-    if (isSynthesisFailedRef.current) {
-      return;
-    }
-    if (hasLiveStreamRef.current && liveStreamUrlRef.current) {
-      setPinnedLiveSrc(liveStreamUrlRef.current);
-    }
-    const el = audioRef.current;
-    if (!el || !curSrc) return;
-    setHasInteracted(true);
-    setAudioError(false);
-    playAudioElement(el);
-  }, [playAudioElement]);
+  useLayoutEffect(() => {
+    audioPlaybackCoordinator.attachBubble(sessionId, latestSyncConfigRef.current);
+    return () => {
+      audioPlaybackCoordinator.setScrubbing(sessionId, false);
+      audioPlaybackCoordinator.detachBubble(sessionId);
+    };
+  }, [sessionId]);
 
-  useEffect(() => {
-    return audioPlaybackCoordinator.register(
-      instanceId,
-      {
-        pause: pauseInstance,
-        play: startInstance,
-      },
+  useLayoutEffect(() => {
+    audioPlaybackCoordinator.syncBubble(sessionId, {
+      agentId,
+      src,
+      liveStreamUrl,
+      audioStatus,
+      voiceMemo,
+      isUser,
       sortOrder,
-    );
-  }, [instanceId, pauseInstance, startInstance, sortOrder]);
-
-  useEffect(() => {
-    playAttemptSeqRef.current += 1;
-    setAudioBuffering(false);
-    setAudioError(false);
-    if (shouldReplayFinalizedRef.current && effectiveSrc && effectiveSrc === src) {
-      shouldReplayFinalizedRef.current = false;
-      const el = audioRef.current;
-      if (el) {
-        audioPlaybackCoordinator.activate(instanceId);
-        playAudioElement(el);
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveSrc]);
-
-  useEffect(() => {
-    if (src) {
-      retriedFinalizedSrcRef.current = false;
-      if (pinnedLiveSrc && !playing && !audioBuffering && !shouldReplayFinalizedRef.current) {
-        setPinnedLiveSrc(null);
-      }
-    }
-  }, [src, pinnedLiveSrc, playing, audioBuffering]);
+      hasExplicitDuration,
+      autoPlayNext,
+    });
+  }, [
+    sessionId,
+    agentId,
+    src,
+    liveStreamUrl,
+    audioStatus,
+    voiceMemo,
+    isUser,
+    sortOrder,
+    hasExplicitDuration,
+    autoPlayNext,
+  ]);
 
   useEffect(() => {
     if (isSynthesisFailed && resolvedTranscript && !autoExpandedFailedRef.current) {
@@ -1059,105 +2076,6 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
       autoExpandedFailedRef.current = false;
     }
   }, [isSynthesisFailed, resolvedTranscript]);
-
-  useEffect(() => {
-    if (durationMs && Number.isFinite(durationMs) && durationMs > 0) {
-      const el = audioRef.current;
-      const hasLoadedMediaDuration = Boolean(el && Number.isFinite(el.duration) && el.duration > 0);
-      if (!hasLoadedMediaDuration) {
-        setDuration(durationMs / 1000);
-      }
-    }
-  }, [durationMs]);
-
-  useEffect(() => {
-    if (!hasLiveStream || !liveStreamUrl) return;
-    if (isUser || suppressedAutoPlayRef.current || pinnedLiveSrc || playing || audioBuffering || hasInteracted) {
-      return;
-    }
-    if (!audioPlaybackCoordinator.claimAutoPlayIfIdle(instanceId)) {
-      return;
-    }
-    const el = audioRef.current;
-    if (!el) {
-      audioPlaybackCoordinator.deactivate(instanceId);
-      return;
-    }
-    setPinnedLiveSrc(liveStreamUrl);
-    setAudioError(false);
-    setSynthesisRetryError(null);
-    setHasInteracted(true);
-    playAudioElement(el, { ignoreNotAllowed: true, clearWaiting: true });
-  }, [hasLiveStream, liveStreamUrl, isUser, pinnedLiveSrc, playing, audioBuffering, hasInteracted, instanceId, playAudioElement]);
-
-  useEffect(() => {
-    if (isAudioPending) {
-      sawPendingAudioRef.current = true;
-      return;
-    }
-    if (isSynthesisFailed) {
-      sawPendingAudioRef.current = false;
-      suppressedAutoPlayRef.current = false;
-      setPinnedLiveSrc(null);
-      if (waitingForAudio) {
-        setWaitingForAudio(false);
-        audioPlaybackCoordinator.deactivate(instanceId);
-      }
-      return;
-    }
-    if (!src) return;
-    if (pinnedLiveSrcRef.current && (playingRef.current || audioBufferingRef.current)) {
-      // Do not cut off an actively playing live stream when finalized src arrives.
-      sawPendingAudioRef.current = false;
-      return;
-    }
-
-    const wasPending = sawPendingAudioRef.current;
-    sawPendingAudioRef.current = false;
-    const wasSuppressed = suppressedAutoPlayRef.current;
-    suppressedAutoPlayRef.current = false;
-
-    const claimedAutoPlay =
-      !waitingForAudio &&
-      voiceMemo &&
-      !isUser &&
-      wasPending &&
-      !wasSuppressed &&
-      audioPlaybackCoordinator.claimAutoPlayIfIdle(instanceId);
-
-    if (!waitingForAudio && !claimedAutoPlay) return;
-
-    const el = audioRef.current;
-    if (!el) {
-      if (claimedAutoPlay) {
-        audioPlaybackCoordinator.deactivate(instanceId);
-      }
-      return;
-    }
-    setAudioError(false);
-    setSynthesisRetryError(null);
-    setHasInteracted(true);
-    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
-    if (pendingSeekRatioRef.current !== null && total > 0) {
-      const target = Math.min(total, Math.max(0, pendingSeekRatioRef.current * total));
-      el.currentTime = target;
-      setCurrentTime(target);
-      pendingSeekRatioRef.current = null;
-    }
-    if (waitingForAudio) {
-      audioPlaybackCoordinator.activate(instanceId);
-    }
-    playAudioElement(el, { ignoreNotAllowed: true, clearWaiting: true });
-  }, [
-    src,
-    waitingForAudio,
-    isAudioPending,
-    isSynthesisFailed,
-    voiceMemo,
-    isUser,
-    instanceId,
-    playAudioElement,
-  ]);
 
   const resolvedBars = useMemo(() => resampleWaveformBars(peaks, 44), [peaks]);
   const canPlay = Boolean(effectiveSrc || isAudioPending || (isSynthesisFailed && onRetrySynthesis));
@@ -1172,19 +2090,13 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     if (!onRetrySynthesis || retryingSynthesis) return;
     setRetryingSynthesis(true);
     setSynthesisRetryError(null);
-    setAudioError(false);
-    setPinnedLiveSrc(null);
     if (autoPlayAfter) {
-      suppressedAutoPlayRef.current = false;
-      setHasInteracted(true);
-      setWaitingForAudio(true);
-      audioPlaybackCoordinator.activate(instanceId);
+      audioPlaybackCoordinator.setWaitingForRetry(sessionId, true);
     }
     try {
       await onRetrySynthesis();
     } catch (err) {
-      setWaitingForAudio(false);
-      audioPlaybackCoordinator.deactivate(instanceId);
+      audioPlaybackCoordinator.setWaitingForRetry(sessionId, false);
       setSynthesisRetryError(err instanceof Error ? err.message : String(err));
     } finally {
       setRetryingSynthesis(false);
@@ -1192,90 +2104,25 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   };
 
   const togglePlay = () => {
-    if (isAudioPending) {
-      if (waitingForAudio) {
-        suppressedAutoPlayRef.current = true;
-        setWaitingForAudio(false);
-        audioPlaybackCoordinator.deactivate(instanceId);
-      } else {
-        suppressedAutoPlayRef.current = false;
-        setHasInteracted(true);
-        setWaitingForAudio(true);
-        audioPlaybackCoordinator.activate(instanceId);
-      }
-      return;
-    }
     if (isSynthesisFailed) {
       if (onRetrySynthesis) {
         void handleRetrySynthesis(true);
       }
       return;
     }
-    const el = audioRef.current;
-    if (!el || !effectiveSrc) return;
-    setAudioError(false);
-    setHasInteracted(true);
-    if (el.paused && !audioBuffering) {
-      if (hasLiveStream && liveStreamUrl && !pinnedLiveSrc) {
-        suppressedAutoPlayRef.current = false;
-        setPinnedLiveSrc(liveStreamUrl);
-      }
-      audioPlaybackCoordinator.activate(instanceId);
-      playAudioElement(el);
-    } else {
-      playAttemptSeqRef.current += 1;
-      setAudioBuffering(false);
-      el.pause();
-      setPlaying(false);
-      audioPlaybackCoordinator.deactivate(instanceId);
-    }
+    audioPlaybackCoordinator.togglePlay(sessionId);
   };
 
   const retryAudioLoad = () => {
-    const el = audioRef.current;
-    if (!el || !effectiveSrc) return;
-    setAudioError(false);
-    setHasInteracted(true);
-    if (pinnedLiveSrc && src) {
-      setPinnedLiveSrc(null);
-      shouldReplayFinalizedRef.current = true;
-      return;
-    }
-    audioPlaybackCoordinator.activate(instanceId);
-    el.load();
-    playAudioElement(el);
+    audioPlaybackCoordinator.retryLoad(sessionId);
   };
 
   const handleCycleSpeed = () => {
-    const next = cycleWaveformSpeed(speed);
-    setSpeed(next);
-    if (audioRef.current) audioRef.current.playbackRate = next;
+    audioPlaybackCoordinator.cycleSpeed(sessionId);
   };
 
   const seekByRatio = (ratio: number) => {
-    const clamped = Math.min(1, Math.max(0, ratio));
-    const el = audioRef.current;
-    if (!el || !effectiveSrc) return;
-    if (pinnedLiveSrc && src) {
-      pendingSeekRatioRef.current = clamped;
-      setPinnedLiveSrc(null);
-      if (effectiveDuration > 0) {
-        setCurrentTime(clamped * effectiveDuration);
-      }
-      return;
-    }
-    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
-    if (total > 0) {
-      const target = Math.min(total, Math.max(0, clamped * total));
-      pendingSeekRatioRef.current = null;
-      el.currentTime = target;
-      setCurrentTime(target);
-      return;
-    }
-    pendingSeekRatioRef.current = clamped;
-    if (effectiveDuration > 0) {
-      setCurrentTime(clamped * effectiveDuration);
-    }
+    audioPlaybackCoordinator.seekByRatio(sessionId, ratio, effectiveDuration);
   };
 
   const seekToTokenAndPlay = (tok: TranscriptSeekToken, clickDetail?: number) => {
@@ -1285,53 +2132,14 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     if (typeof window !== 'undefined' && window.getSelection()?.toString()) return;
     if (clickDetail && clickDetail >= 2) return;
     const clamped = Math.min(1, Math.max(0, tok.startFraction));
-    if (isAudioPending) {
-      suppressedAutoPlayRef.current = false;
-      pendingSeekRatioRef.current = clamped;
-      setHasInteracted(true);
-      if (effectiveDuration > 0) {
-        setCurrentTime(clamped * effectiveDuration);
-      }
-      setWaitingForAudio(true);
-      audioPlaybackCoordinator.activate(instanceId);
-      return;
-    }
     if (isSynthesisFailed) {
       if (onRetrySynthesis) {
-        pendingSeekRatioRef.current = clamped;
+        audioPlaybackCoordinator.seekToRatioAndPlay(sessionId, clamped, effectiveDuration);
         void handleRetrySynthesis(true);
       }
       return;
     }
-    const el = audioRef.current;
-    if (!el || !effectiveSrc) return;
-    setAudioError(false);
-    setHasInteracted(true);
-    if (pinnedLiveSrc && src) {
-      pendingSeekRatioRef.current = clamped;
-      shouldReplayFinalizedRef.current = true;
-      setPinnedLiveSrc(null);
-      if (effectiveDuration > 0) {
-        setCurrentTime(clamped * effectiveDuration);
-      }
-      return;
-    }
-    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
-    if (total > 0) {
-      const target = Math.min(total, Math.max(0, clamped * total));
-      pendingSeekRatioRef.current = null;
-      el.currentTime = target;
-      setCurrentTime(target);
-    } else {
-      pendingSeekRatioRef.current = clamped;
-      if (effectiveDuration > 0) {
-        setCurrentTime(clamped * effectiveDuration);
-      }
-    }
-    audioPlaybackCoordinator.activate(instanceId);
-    if (el.paused && !audioBuffering) {
-      playAudioElement(el);
-    }
+    audioPlaybackCoordinator.seekToRatioAndPlay(sessionId, clamped, effectiveDuration);
   };
 
   const handleCopyInlineTranscript = async () => {
@@ -1390,8 +2198,8 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     const speedHighlighted = speed > 1;
     const showAutoAdvanceChip =
       effectivePlaying ||
-      coordSnap.activeId === instanceId ||
-      (hasInteracted && !effectivePlaying && coordSnap.lastInteractedId === instanceId);
+      coordSnap.activeId === sessionId ||
+      (hasInteracted && !effectivePlaying && coordSnap.lastInteractedId === sessionId);
 
     return (
       <div
@@ -1404,83 +2212,6 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
         data-waiting-for-audio={waitingForAudio || audioBuffering ? 'true' : undefined}
         className="flex flex-col gap-1 min-w-[260px] max-w-[360px]"
       >
-        {effectiveSrc && (
-          <audio
-            ref={audioRef}
-            src={effectiveSrc}
-            preload={
-              hasLiveStream && !pinnedLiveSrc && !hasInteracted
-                ? 'none'
-                : hasInteracted || effectivePlaying || (!hasLiveStream && effectiveDuration <= 0)
-                  ? 'metadata'
-                  : 'none'
-            }
-            onLoadedMetadata={(e) => {
-              const d = e.currentTarget.duration;
-              if (Number.isFinite(d) && d > 0) {
-                setDuration(d);
-                if (pendingSeekRatioRef.current !== null) {
-                  const target = Math.min(d, Math.max(0, pendingSeekRatioRef.current * d));
-                  e.currentTarget.currentTime = target;
-                  setCurrentTime(target);
-                  pendingSeekRatioRef.current = null;
-                }
-              }
-            }}
-            onTimeUpdate={(e) => {
-              if (!isScrubbingRef.current && pendingSeekRatioRef.current === null) {
-                setCurrentTime(e.currentTarget.currentTime);
-              }
-            }}
-            onWaiting={() => {
-              setAudioBuffering(true);
-            }}
-            onCanPlay={() => {
-              setAudioBuffering(false);
-            }}
-            onPlaying={() => {
-              setAudioBuffering(false);
-              setPlaying(true);
-            }}
-            onPlay={() => {
-              setHasInteracted(true);
-              audioPlaybackCoordinator.activate(instanceId);
-              setAudioError(false);
-              setPlaying(true);
-            }}
-            onPause={() => {
-              playAttemptSeqRef.current += 1;
-              setAudioBuffering(false);
-              setPlaying(false);
-              audioPlaybackCoordinator.deactivate(instanceId);
-            }}
-            onError={() => {
-              playAttemptSeqRef.current += 1;
-              setAudioBuffering(false);
-              setPlaying(false);
-              if (pinnedLiveSrc && src && !retriedFinalizedSrcRef.current) {
-                retriedFinalizedSrcRef.current = true;
-                shouldReplayFinalizedRef.current = true;
-                setPinnedLiveSrc(null);
-                return;
-              }
-              setAudioError(true);
-              pendingSeekRatioRef.current = null;
-              audioPlaybackCoordinator.deactivate(instanceId);
-            }}
-            onEnded={() => {
-              playAttemptSeqRef.current += 1;
-              setAudioBuffering(false);
-              setPlaying(false);
-              setCurrentTime(0);
-              pendingSeekRatioRef.current = null;
-              if (pinnedLiveSrc) {
-                setPinnedLiveSrc(null);
-              }
-              audioPlaybackCoordinator.onPlaybackEnded(instanceId);
-            }}
-          />
-        )}
 
         {/* Voice Pellet matching Android */}
         <div
@@ -1534,15 +2265,14 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
               heightClass="h-9"
               onSeekRatio={src ? seekByRatio : undefined}
               onScrubStart={() => {
-                isScrubbingRef.current = true;
-                pendingSeekRatioRef.current = null;
+                audioPlaybackCoordinator.setScrubbing(sessionId, true);
                 setIsScrubbing(true);
               }}
               onScrubChange={(ratio) => {
                 setScrubFraction(ratio);
               }}
               onScrubEnd={(ratio) => {
-                isScrubbingRef.current = false;
+                audioPlaybackCoordinator.setScrubbing(sessionId, false);
                 setIsScrubbing(false);
                 if (src) seekByRatio(ratio);
               }}
@@ -1716,8 +2446,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
               onClick={() => {
                 const enabledNow = audioPlaybackCoordinator.toggleAutoAdvance();
                 if (enabledNow && !effectivePlaying) {
-                  audioPlaybackCoordinator.activate(instanceId);
-                  startInstance();
+                  audioPlaybackCoordinator.togglePlay(sessionId);
                 }
               }}
               className={`h-6 px-[9px] rounded-full text-[11px] font-medium inline-flex items-center gap-[3px] cursor-pointer transition ${
@@ -1785,39 +2514,6 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
         data-testid="audio-waveform-bubble"
         className="flex items-center gap-2.5 px-2.5 py-2 rounded-[26px] w-fit min-w-[244px] max-w-[356px] border bg-[var(--rok-bg-card)] border-[var(--rok-border)] text-[var(--rok-text-primary)] shadow-xs"
       >
-        {src && (
-          <audio
-            ref={audioRef}
-            src={src}
-            preload={hasInteracted || effectivePlaying || effectiveDuration <= 0 ? 'metadata' : 'none'}
-            onLoadedMetadata={(e) => {
-              const d = e.currentTarget.duration;
-              if (Number.isFinite(d) && d > 0) setDuration(d);
-            }}
-            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-            onPlay={() => {
-              audioPlaybackCoordinator.activate(instanceId);
-              setPlaying(true);
-            }}
-            onPause={() => {
-              setPlaying(false);
-              audioPlaybackCoordinator.deactivate(instanceId);
-            }}
-            onError={() => {
-              setPlaying(false);
-              setAudioError(true);
-              audioPlaybackCoordinator.deactivate(instanceId);
-            }}
-            onEnded={() => {
-              setPlaying(false);
-              setCurrentTime(0);
-              audioPlaybackCoordinator.deactivate(instanceId);
-              if (autoPlayNextRef.current) {
-                audioPlaybackCoordinator.playNext(instanceId);
-              }
-            }}
-          />
-        )}
 
         <button
           type="button"

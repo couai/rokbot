@@ -1,10 +1,13 @@
 package dev.rokbot.app.ui.detail
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -32,6 +35,9 @@ import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.CircleIconButton
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
 import dev.rokbot.app.ui.components.selectEffectiveHttpGatewayUrl
+import dev.rokbot.app.ui.plugins.WebViewDownloadHelper
+import dev.rokbot.app.ui.plugins.extractHttpOrigin
+import dev.rokbot.app.ui.plugins.isValidHttpOrHttpsPanelUrl
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
@@ -39,6 +45,43 @@ import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
 import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.launch
+import java.util.Locale
+
+internal fun isValidCanvasAppUrl(url: String?): Boolean = isValidHttpOrHttpsPanelUrl(url)
+
+internal fun isAllowedCanvasNavigation(
+    targetUrl: String?,
+    gatewayOrigin: String?,
+    initialAppUrl: String?
+): Boolean {
+    val trimmed = targetUrl?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.equals("about:blank", ignoreCase = true)) return true
+    if (!isValidCanvasAppUrl(trimmed)) return false
+
+    val usesGatewayOrigin = initialAppUrl.isNullOrBlank() ||
+        WebViewDownloadHelper.shouldAttachBearerAuth(initialAppUrl, gatewayOrigin)
+    return if (usesGatewayOrigin) {
+        !gatewayOrigin.isNullOrBlank() && WebViewDownloadHelper.shouldAttachBearerAuth(trimmed, gatewayOrigin)
+    } else {
+        val initialOrigin = extractHttpOrigin(initialAppUrl) ?: return false
+        WebViewDownloadHelper.shouldAttachBearerAuth(trimmed, initialOrigin)
+    }
+}
+
+internal fun buildCanvasLoadHeaders(
+    appUrl: String?,
+    gatewayOrigin: String?,
+    authToken: String?
+): Map<String, String> {
+    val token = authToken?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyMap()
+    if (!isValidCanvasAppUrl(appUrl)) return emptyMap()
+    return if (WebViewDownloadHelper.shouldAttachBearerAuth(appUrl!!, gatewayOrigin)) {
+        mapOf("Authorization" to "Bearer $token")
+    } else {
+        emptyMap()
+    }
+}
 
 internal fun appendCanvasThemeQuery(url: String, isDark: Boolean): String {
     val clean = url.trim()
@@ -291,7 +334,12 @@ fun CanvasScreen(
                 canvas != null -> {
                     val cur = canvas!!
                     val isDark = colors.isDark
-                    val themedAppUrl = cur.appUrl?.takeIf { it.isNotBlank() }?.let { appendCanvasThemeQuery(it, isDark) }
+                    val themedAppUrl = cur.appUrl
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { appendCanvasThemeQuery(it, isDark) }
+                        ?.takeIf { isValidCanvasAppUrl(it) }
+                    val latestGatewayOrigin by rememberUpdatedState(effectiveGateway.takeIf { it.isNotBlank() })
+                    val latestInitialAppUrl by rememberUpdatedState(if (cur.html.isNotBlank()) null else themedAppUrl)
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
@@ -310,14 +358,32 @@ fun CanvasScreen(
                                     displayZoomControls = false
                                     textZoom = textZoomPct
                                 }
+                                CookieManager.getInstance().setAcceptCookie(true)
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                                 webViewClient = object : WebViewClient() {
                                     override fun shouldOverrideUrlLoading(
                                         view: WebView?,
                                         request: WebResourceRequest?
                                     ): Boolean {
-                                        val reqUrl = request?.url?.toString().orEmpty()
-                                        if (reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) {
+                                        val uri = request?.url ?: return true
+                                        val reqUrl = uri.toString()
+                                        if (isAllowedCanvasNavigation(reqUrl, latestGatewayOrigin, latestInitialAppUrl)) {
                                             return false
+                                        }
+                                        val scheme = uri.scheme?.lowercase(Locale.US)
+                                        if (request.isForMainFrame && request.hasGesture() &&
+                                            (scheme == "http" || scheme == "https") &&
+                                            isValidCanvasAppUrl(reqUrl)
+                                        ) {
+                                            runCatching {
+                                                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                                    putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
+                                                    if (ctx !is Activity) {
+                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    }
+                                                }
+                                                ctx.startActivity(intent)
+                                            }
                                         }
                                         return true
                                     }
@@ -344,12 +410,12 @@ fun CanvasScreen(
                                         null
                                     )
                                 } else if (!themedAppUrl.isNullOrBlank()) {
-                                    val headers = if (authToken.isNotBlank()) {
-                                        mapOf("Authorization" to "Bearer $authToken")
+                                    val headers = buildCanvasLoadHeaders(themedAppUrl, effectiveGateway, authToken)
+                                    if (headers.isNotEmpty()) {
+                                        webView.loadUrl(themedAppUrl, headers)
                                     } else {
-                                        emptyMap()
+                                        webView.loadUrl(themedAppUrl)
                                     }
-                                    webView.loadUrl(themedAppUrl, headers)
                                 }
                             }
                         }

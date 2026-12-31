@@ -227,6 +227,11 @@ describe('Round 28: Colorful Usage & Context, Fluid Orb, Shapes & Silky Chat', (
     expect(formatCacheHitPct(0)).toBe('0%');
     expect(formatCacheHitPct(null)).toBe('—');
     expect(resolveRequestOutputTps({ output: 120, generationMs: 1, durationMs: 1200 })).toBe(100);
+    expect(resolveRequestOutputTps({ output: 426, generationMs: 5, durationMs: 7800, outputTokensPerSec: null })).toBeNull();
+    expect(resolveRequestOutputTps({ output: 1065, reasoning: 943, generationMs: 10, durationMs: 5051 })).toBe(24.2);
+    expect(resolveRequestOutputTps({ output: 426, generationMs: 5, durationMs: null })).toBeNull();
+    expect(resolveRequestOutputTps({ output: 500, reasoning: 500, generationMs: 2000, durationMs: 3000 })).toBeNull();
+    expect(resolveRequestOutputTps({ output: 200, generationMs: 50, durationMs: 2000 })).toBe(100);
 
     vi.spyOn(api, 'getUsageReport').mockResolvedValue({
       ...SAMPLE_USAGE_REPORT,

@@ -1,4 +1,5 @@
 import { isHostOnlyConnectorMeta, type ConnectorsManager } from '../../connectors/manager.js';
+import { assertCallerCanSetBotToolPermissions } from '../../connectors/manager/permissions.js';
 import { notFound, optBool, optStr, str } from '../../util/http.js';
 import type { RpcCall } from './context.js';
 
@@ -7,10 +8,9 @@ type ConnectorCall = RpcCall<{ connectors: ConnectorsManager }>;
 export function setMcpToolPermissions({ deps, method, args, auth }: ConnectorCall): unknown {
   const agentId = optStr(args, 'agentId', method) ?? optStr(args, 'id', method) ?? 'main';
   deps.auth.assertAgentAccess(auth, agentId);
-  const permissions = deps.connectors.setBotToolPermissions(
-    agentId,
-    args as Parameters<ConnectorsManager['setBotToolPermissions']>[1],
-  );
+  const patch = args as Parameters<ConnectorsManager['setBotToolPermissions']>[1];
+  assertCallerCanSetBotToolPermissions(deps.db, auth.user.role, patch);
+  const permissions = deps.connectors.setBotToolPermissions(agentId, patch);
   return { ok: true, permissions };
 }
 
@@ -126,10 +126,9 @@ export function agentsToolPermissionsGet({ deps, method, args, auth }: Connector
 export function agentsToolPermissionsSet({ deps, method, args, auth }: ConnectorCall): unknown {
   const agentId = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, agentId);
-  return deps.connectors.setBotToolPermissions(
-    agentId,
-    args as Parameters<ConnectorsManager['setBotToolPermissions']>[1],
-  );
+  const patch = args as Parameters<ConnectorsManager['setBotToolPermissions']>[1];
+  assertCallerCanSetBotToolPermissions(deps.db, auth.user.role, patch);
+  return deps.connectors.setBotToolPermissions(agentId, patch);
 }
 
 export function getMcpState({ deps, auth }: ConnectorCall): unknown {

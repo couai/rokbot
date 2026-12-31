@@ -118,7 +118,7 @@ describe('Milestone M1: OAuth, Hot-Reload, Per-Bot Model Switching, Webhooks & F
       'custom-oauth',
     ]);
 
-    // 2. SSRF guard blocks metadata/link-local/private/non-https URLs, allows loopback http
+    // 2. SSRF guard blocks metadata/link-local/private/non-https URLs
     for (const badUrl of [
       'http://169.254.169.254/latest/meta-data/',
       'https://169.254.10.20/oauth',
@@ -148,11 +148,11 @@ describe('Milestone M1: OAuth, Hot-Reload, Per-Bot Model Switching, Webhooks & F
       body: JSON.stringify({
         oauthProviderId: 'custom-oauth',
         providerId: 'prov-custom-oa',
-        providerName: 'Custom Loopback OAuth',
+        providerName: 'Custom HTTPS OAuth',
         apiFormat: 'openai-chat',
-        baseUrl: 'http://127.0.0.1:9999/v1',
-        authUrl: 'http://localhost:9999/oauth/authorize',
-        tokenUrl: 'http://127.0.0.1:9999/oauth/token',
+        baseUrl: 'https://custom-oauth.example.com/v1',
+        authUrl: 'https://custom-oauth.example.com/oauth/authorize',
+        tokenUrl: 'https://custom-oauth.example.com/oauth/token',
         clientId: 'cid-custom',
         clientSecret: 'super-client-secret-999',
         models: ['custom-model-1'],

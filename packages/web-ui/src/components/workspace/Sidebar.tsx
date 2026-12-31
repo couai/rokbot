@@ -386,6 +386,15 @@ const SidebarPinnedTile: React.FC<SidebarPinnedTileProps> = React.memo(({
   const groupKey = classifyAgentGroup(agent);
   const isUnread = agent.hasUnread || (agent.unreadCount ?? 0) > 0;
 
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+  }, []);
+
   return (
     <div
       data-testid={`sidebar-agent-${agent.id}`}
@@ -425,23 +434,37 @@ const SidebarPinnedTile: React.FC<SidebarPinnedTileProps> = React.memo(({
         onContextMenuOpen(agent, e.clientX, e.clientY);
       }}
       onTouchStart={(e) => {
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
         longPressFiredRef.current = false;
         const touch = e.touches[0];
         if (!touch) return;
         const { clientX, clientY } = touch;
         longPressTimerRef.current = setTimeout(() => {
+          longPressTimerRef.current = null;
           longPressFiredRef.current = true;
           onContextMenuOpen(agent, clientX, clientY);
         }, 450);
       }}
       onTouchEnd={() => {
-        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
       }}
       onTouchCancel={() => {
-        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
       }}
       onTouchMove={() => {
-        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
       }}
       className={`w-full max-w-[104px] mx-auto rounded-[14px] px-2 py-3 flex flex-col items-center justify-center gap-1.5 cursor-pointer transition-colors relative ${
         isSelected
@@ -538,6 +561,15 @@ const SidebarAgentRow: React.FC<SidebarAgentRowProps> = React.memo(({
   const longPressFiredRef = useRef(false);
   const isUnread =
     groupKey === 'unread' || agent.hasUnread || (agent.unreadCount ?? 0) > 0;
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+  }, []);
   const preview = useMemo(
     () => renderPreviewText(agent, groupKey, draftText, authorName, lang),
     [agent, groupKey, draftText, authorName, lang],
@@ -582,23 +614,37 @@ const SidebarAgentRow: React.FC<SidebarAgentRowProps> = React.memo(({
         onContextMenuOpen(agent, e.clientX, e.clientY);
       }}
       onTouchStart={(e) => {
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
         longPressFiredRef.current = false;
         const touch = e.touches[0];
         if (!touch) return;
         const { clientX, clientY } = touch;
         longPressTimerRef.current = setTimeout(() => {
+          longPressTimerRef.current = null;
           longPressFiredRef.current = true;
           onContextMenuOpen(agent, clientX, clientY);
         }, 450);
       }}
       onTouchEnd={() => {
-        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
       }}
       onTouchCancel={() => {
-        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
       }}
       onTouchMove={() => {
-        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
       }}
       className={`rok-sidebar-row mx-1 px-2.5 py-2 rounded-[12px] flex items-center gap-2.5 cursor-pointer transition-colors ${
         isSelected
@@ -2016,7 +2062,11 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
             } else if (bridge?.openPopout) {
               void bridge.openPopout(targetId);
             } else if (typeof window !== 'undefined') {
-              window.open(`?popout=1&agentId=${encodeURIComponent(targetId)}`, '_blank', 'width=520,height=720');
+              window.open(
+                `?popout=1&agentId=${encodeURIComponent(targetId)}`,
+                '_blank',
+                'width=520,height=720,noopener,noreferrer',
+              );
             }
             closeContextMenu();
           }}

@@ -6,10 +6,14 @@ import { uuid } from '../util/ids.js';
 import { detectHostGuiCapabilities, HostLocalBoxClient, type BoxClientLike } from './host-local-box.js';
 import type { BoxdFork } from './boxd-types.js';
 import {
+  BOX_QUOTA_PRESETS,
   deriveEndpointsFromBox,
+  isLocalHostUrl,
+  publicBoxRecord,
   redactBoxSecrets,
   type PublicRegisteredBoxRecord,
   type RegisteredBoxKind,
+  type RegisteredBoxRecord,
   type RegisteredBoxStatus,
   type TenantBoxPolicy,
   type UserBoxConfig,
@@ -51,6 +55,16 @@ export type * from './client/types.js';
 
 const MAX_HOST_CLIENTS = 16;
 const HOST_CLIENT_IDLE_MS = 10 * 60_000;
+const MAX_AGENT_DELETION_GEN_ENTRIES = 4096;
+
+interface EnsuredBoxResult {
+  status: ForeverBoxStatus;
+  issueTicket: boolean;
+  startGen: number;
+  vncSlot?: 'desktop' | 'fork';
+  vncToken?: string;
+  boxIdForTicket?: string;
+}
 
 /**
  * Identify Instabox cloud machines by explicit provider kind (including custom gateways)
@@ -77,8 +91,13 @@ export class BoxManager {
   private readonly bootstrappedForks = new Set<number>();
   private readonly hostClients = new Map<string, HostLocalBoxClient>();
   private readonly hostClientLastUse = new WeakMap<HostLocalBoxClient, number>();
-  private readonly ensuringBoxes = new Map<string, Promise<ForeverBoxStatus>>();
+  private readonly ensuringBoxes = new Map<string, Promise<EnsuredBoxResult>>();
+  private readonly agentDeletionGen = new Map<string, number>();
   private readonly verifiedForks = new Map<string, { execUrl: string; verifiedAtMs: number }>();
+  private forkOriginsCache: Map<
+    string,
+    { boxId?: string; primaryExecOrigin: string; forkExecUrl: string; forkId: number }
+  > | null = null;
 
   private static readonly FORK_HEALTH_CACHE_TTL_MS = 10_000;
 
@@ -166,6 +185,7 @@ export class BoxManager {
     this.db.setJsonScope('box_config', next);
     this.releaseAllHostClients();
     this.verifiedForks.clear();
+    this.clearForkOrigins();
     try {
       this.db.db.prepare('DELETE FROM boxes').run();
     } catch {
@@ -218,7 +238,37 @@ export class BoxManager {
     return this.registry.setDefaultRegisteredBox(id);
   }
 
-  testRegisteredBox(id: string): Promise<{
+  private isPrivateNetworkBox(
+    boxId?: string,
+    boxKind?: RegisteredBoxKind | 'host' | 'none',
+    endpoint?: Pick<BoxdEndpoint, 'execBaseUrl'> | null,
+  ): boolean {
+    if (boxKind === 'local') return true;
+    if (boxId) {
+      if (boxId.startsWith('user-') && endpoint?.execBaseUrl) {
+        return isLocalHostUrl(endpoint.execBaseUrl);
+      }
+      const eff = this.registry.getEffectiveRegistryState();
+      const entry = eff.boxes.find((b) => b.id === boxId);
+      if (entry) {
+        return Boolean(entry.endpoint?.privateNetwork || entry.kind === 'local');
+      }
+    }
+    return false;
+  }
+
+  private withPrivateFlag(
+    endpoint: BoxdEndpoint,
+    boxId?: string,
+    boxKind?: RegisteredBoxKind | 'host' | 'none',
+  ): BoxdEndpoint & { privateNetwork?: boolean } {
+    return {
+      ...endpoint,
+      privateNetwork: this.isPrivateNetworkBox(boxId, boxKind, endpoint),
+    };
+  }
+
+  async testRegisteredBox(id: string): Promise<{
     ok: boolean;
     id: string;
     status: RegisteredBoxStatus;
@@ -226,7 +276,48 @@ export class BoxManager {
     error?: string;
     box: PublicRegisteredBoxRecord;
   }> {
-    return this.registry.testRegisteredBox(id);
+    const eff = this.registry.getEffectiveRegistryState();
+    const entry = eff.boxes.find((b) => b.id === id);
+    if (!entry) return this.registry.testRegisteredBox(id);
+    const derived = deriveEndpointsFromBox(entry, this.getConfig().remoteToken);
+    if (!derived) return this.registry.testRegisteredBox(id);
+    const secrets = [derived.token, derived.edgeCookie].filter((s): s is string => Boolean(s));
+    const client = new BoxdClient(
+      this.withPrivateFlag(derived, entry.id, entry.kind),
+      this.getFetchImpl(),
+    );
+    const persistTestStatus = (updated: RegisteredBoxRecord): void => {
+      const state = this.registry.readRegistryState();
+      const idx = state.boxes.findIndex((b) => b.id === updated.id);
+      if (idx >= 0) state.boxes[idx] = updated;
+      else state.boxes.push(updated);
+      this.registry.writeRegistryState(state);
+    };
+    try {
+      const health = await client.health(Boolean(derived.token), 4000);
+      const ready = health.ready !== false && health.ok !== false;
+      const status: RegisteredBoxStatus = ready ? 'running' : 'starting';
+      const updated: RegisteredBoxRecord = {
+        ...entry,
+        status,
+        lastCheckedAtMs: Date.now(),
+        lastError: null,
+        updatedAtMs: Date.now(),
+      };
+      persistTestStatus(updated);
+      return { ok: ready, id, status, health, box: publicBoxRecord(updated) };
+    } catch (err) {
+      const msg = redactBoxSecrets(err instanceof Error ? err.message : String(err), secrets);
+      const updated: RegisteredBoxRecord = {
+        ...entry,
+        status: 'unavailable',
+        lastCheckedAtMs: Date.now(),
+        lastError: msg,
+        updatedAtMs: Date.now(),
+      };
+      persistTestStatus(updated);
+      return { ok: false, id, status: 'unavailable', error: msg, box: publicBoxRecord(updated) };
+    }
   }
 
   listBotBindings(): Record<string, string> {
@@ -470,40 +561,138 @@ export class BoxManager {
     return this.resolver.getDefaultEndpoint();
   }
 
+  private getForkOriginsMap(): Map<
+    string,
+    { boxId?: string; primaryExecOrigin: string; forkExecUrl: string; forkId: number }
+  > {
+    if (!this.forkOriginsCache) {
+      const stored = this.db.getJsonScope<
+        Record<string, { boxId?: string; primaryExecOrigin: string; forkExecUrl: string; forkId: number }>
+      >('box_fork_origins', {});
+      this.forkOriginsCache = new Map(Object.entries(stored));
+    }
+    return this.forkOriginsCache;
+  }
+
+  private setForkOriginRecord(
+    agentId: string,
+    record: { boxId?: string; primaryExecOrigin: string; forkExecUrl: string; forkId: number } | null,
+  ): void {
+    const map = this.getForkOriginsMap();
+    if (!record) {
+      if (!map.delete(agentId)) return;
+    } else {
+      const cur = map.get(agentId);
+      if (
+        cur &&
+        cur.boxId === record.boxId &&
+        cur.primaryExecOrigin === record.primaryExecOrigin &&
+        cur.forkExecUrl === record.forkExecUrl &&
+        cur.forkId === record.forkId
+      ) {
+        return;
+      }
+      map.set(agentId, record);
+    }
+    try {
+      this.db.setJsonScope('box_fork_origins', Object.fromEntries(map));
+    } catch {
+      // best-effort persistence
+    }
+  }
+
+  private clearForkOrigins(): void {
+    this.forkOriginsCache = new Map();
+    try {
+      this.db.setJsonScope('box_fork_origins', {});
+    } catch {
+      // ignore
+    }
+  }
+
+  private isSameCachedForkTarget(
+    agentId: string,
+    row: Record<string, unknown>,
+    targetEndpoint: BoxdEndpoint,
+    resolved: ResolvedAgentBox,
+  ): boolean {
+    try {
+      const rowExecUrl = String(row.exec_url || '');
+      if (!rowExecUrl || rowExecUrl === 'host://local') return false;
+      const rowUrl = new URL(rowExecUrl);
+      const targetUrl = new URL(targetEndpoint.execBaseUrl);
+      if (rowUrl.protocol !== targetUrl.protocol || rowUrl.hostname !== targetUrl.hostname) {
+        return false;
+      }
+      const forkPort = row.fork_port ? Number(row.fork_port) : null;
+      const isSeparateForkPort = Boolean(
+        forkPort &&
+          Number.isFinite(forkPort) &&
+          rowUrl.port === String(forkPort) &&
+          rowUrl.port !== targetUrl.port,
+      );
+      if (!isSeparateForkPort && rowUrl.origin !== targetUrl.origin) {
+        return false;
+      }
+      if (row.vnc_url && targetEndpoint.vncBaseUrl) {
+        if (new URL(String(row.vnc_url)).origin !== new URL(targetEndpoint.vncBaseUrl).origin) {
+          return false;
+        }
+      }
+      if (row.token && targetEndpoint.token && String(row.token) !== targetEndpoint.token) {
+        return false;
+      }
+      if (
+        resolved.boxName &&
+        row.name &&
+        String(row.name) !== `box-${agentId}` &&
+        String(row.name) !== resolved.boxName
+      ) {
+        return false;
+      }
+      const recorded = this.getForkOriginsMap().get(agentId);
+      if (recorded && recorded.forkExecUrl === rowExecUrl && recorded.forkId === Number(row.fork_id)) {
+        if (recorded.primaryExecOrigin !== targetUrl.origin) {
+          return false;
+        }
+        if (resolved.boxId && recorded.boxId && recorded.boxId !== resolved.boxId) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   getClientForAgent(agentId: string, userId?: string): BoxClientLike | null {
     const resolved = this.resolveBoxForAgent(agentId, userId);
     if (resolved.kind === 'none' || resolved.kind === 'unavailable') return null;
     if (resolved.kind === 'host') return this.getOrCreateHostClient(agentId);
     const targetEndpoint = resolved.endpoint;
     if (!targetEndpoint) return null;
+    const targetWithPrivate = this.withPrivateFlag(targetEndpoint, resolved.boxId, resolved.boxKind);
 
     // Only reuse a per-agent fork row when it belongs to the exact same resolved Box host/endpoint
     const row = this.db.db.prepare('SELECT * FROM boxes WHERE agent_id = ?').get(agentId) as
       | Record<string, unknown>
       | undefined;
-    if (row && row.fork_id && String(row.exec_url) && String(row.exec_url) !== 'host://local') {
-      try {
-        const rowHost = new URL(String(row.exec_url)).hostname;
-        const targetHost = new URL(targetEndpoint.execBaseUrl).hostname;
-        if (rowHost === targetHost) {
-          return new BoxdClient(
-            {
-              execBaseUrl: String(row.exec_url),
-              windowBaseUrl: String(row.gui_url || String(row.exec_url).replace(':1337', ':1339')),
-              vncBaseUrl: String(row.vnc_url || targetEndpoint.vncBaseUrl || String(row.exec_url).replace(':1337', ':6081')),
-              ...(targetEndpoint.desktopVncBaseUrl ? { desktopVncBaseUrl: targetEndpoint.desktopVncBaseUrl } : {}),
-              token: String(targetEndpoint.token || row.token || ''),
-              ...(targetEndpoint.edgeCookie ? { edgeCookie: targetEndpoint.edgeCookie } : {}),
-            },
-            this.getFetchImpl(),
-            String(row.fork_id),
-          );
-        }
-      } catch {
-        // ignore URL parse error and fall through to resolved endpoint
-      }
+    if (row && row.fork_id && this.isSameCachedForkTarget(agentId, row, targetEndpoint, resolved)) {
+      return new BoxdClient(
+        {
+          execBaseUrl: String(row.exec_url),
+          windowBaseUrl: String(row.gui_url || String(row.exec_url).replace(':1337', ':1339')),
+          vncBaseUrl: String(row.vnc_url || targetEndpoint.vncBaseUrl || String(row.exec_url).replace(':1337', ':6081')),
+          ...(targetEndpoint.desktopVncBaseUrl ? { desktopVncBaseUrl: targetEndpoint.desktopVncBaseUrl } : {}),
+          token: String(targetEndpoint.token || row.token || ''),
+          ...(targetEndpoint.edgeCookie ? { edgeCookie: targetEndpoint.edgeCookie } : {}),
+          privateNetwork: targetWithPrivate.privateNetwork,
+        },
+        this.getFetchImpl(),
+        String(row.fork_id),
+      );
     }
-    return new BoxdClient(targetEndpoint, this.getFetchImpl());
+    return new BoxdClient(targetWithPrivate, this.getFetchImpl());
   }
 
   issueVncTicket(
@@ -638,7 +827,10 @@ export class BoxManager {
           String(row.exec_url) !== resolved.endpoint.execBaseUrl
         ) {
           try {
-            const primaryClient = new BoxdClient(resolved.endpoint, this.getFetchImpl());
+            const primaryClient = new BoxdClient(
+              this.withPrivateFlag(resolved.endpoint, resolved.boxId, resolved.boxKind),
+              this.getFetchImpl(),
+            );
             const primaryHealth = await primaryClient.health(Boolean(resolved.endpoint.token), 1500);
             if (primaryHealth.ready !== false) {
               this.verifiedForks.delete(agentId);
@@ -717,22 +909,108 @@ export class BoxManager {
     return this.getClientForAgent(agentId, userId);
   }
 
-  async ensureBox(agentId: string, binding?: { deviceId?: string; userId?: string }): Promise<ForeverBoxStatus> {
-    const inflight = this.ensuringBoxes.get(agentId);
-    if (inflight) return inflight;
-    const task = this.ensureBoxInner(agentId, binding).finally(() => {
-      if (this.ensuringBoxes.get(agentId) === task) {
-        this.ensuringBoxes.delete(agentId);
-      }
-    });
-    this.ensuringBoxes.set(agentId, task);
-    return task;
+  private getAgentDeletionGen(agentId: string): number {
+    return this.agentDeletionGen.get(agentId) ?? 0;
   }
 
-  private async ensureBoxInner(agentId: string, binding?: { deviceId?: string; userId?: string }): Promise<ForeverBoxStatus> {
-    const resolved = this.resolveBoxForAgent(agentId, binding?.userId);
+  private bumpAgentDeletionGen(agentId: string): number {
+    const next = this.getAgentDeletionGen(agentId) + 1;
+    if (this.agentDeletionGen.has(agentId)) {
+      this.agentDeletionGen.delete(agentId);
+    } else if (this.agentDeletionGen.size >= MAX_AGENT_DELETION_GEN_ENTRIES) {
+      const oldest = this.agentDeletionGen.keys().next().value;
+      if (oldest !== undefined) this.agentDeletionGen.delete(oldest);
+    }
+    this.agentDeletionGen.set(agentId, next);
+    return next;
+  }
+
+  private isAgentDeletedOrStale(agentId: string, startGen: number): boolean {
+    if (this.getAgentDeletionGen(agentId) !== startGen) return true;
+    try {
+      return !this.db.getAgentRecord(agentId);
+    } catch {
+      return true;
+    }
+  }
+
+  private abortedEnsureResult(
+    agentId: string,
+    startGen: number,
+    resolved?: ResolvedAgentBox,
+  ): EnsuredBoxResult {
+    return {
+      issueTicket: false,
+      startGen,
+      status: {
+        agentId,
+        state: 'stopped',
+        mode: resolved?.mode ?? this.getMode(),
+        boxId: resolved?.boxId ?? null,
+        boxName: resolved?.boxName ?? null,
+        boxKind: resolved?.boxKind ?? 'none',
+        vncAvailable: false,
+        vncUrl: '',
+        windows: [],
+        imageUpdateAvailable: false,
+        hostVersion: this.opts.hostVersion ?? '0.0.0',
+        hostUpdateAvailable: false,
+        handoff: null,
+      },
+    };
+  }
+
+  async ensureBox(agentId: string, binding?: { deviceId?: string; userId?: string }): Promise<ForeverBoxStatus> {
+    let task = this.ensuringBoxes.get(agentId);
+    if (!task) {
+      const startGen = this.getAgentDeletionGen(agentId);
+      task = this.ensureBoxInner(agentId, startGen, binding?.userId).finally(() => {
+        if (this.ensuringBoxes.get(agentId) === task) {
+          this.ensuringBoxes.delete(agentId);
+        }
+      });
+      this.ensuringBoxes.set(agentId, task);
+    }
+    const ensured = await task;
+    if (!ensured.issueTicket) {
+      return ensured.status;
+    }
+    if (this.isAgentDeletedOrStale(agentId, ensured.startGen)) {
+      return {
+        ...ensured.status,
+        state: 'stopped',
+        vncAvailable: false,
+        vncUrl: '',
+        windows: [],
+      };
+    }
+    const slot = ensured.vncSlot ?? 'desktop';
+    const vncToken = ensured.vncToken ?? '1';
+    const ticket = this.issueVncTicket(agentId, slot, vncToken, {
+      ...binding,
+      ...(ensured.boxIdForTicket ? { boxId: ensured.boxIdForTicket } : {}),
+    });
+    const vncUrl = buildVncUrl(ticket, slot, slot === 'fork' ? vncToken : undefined);
+    return {
+      ...ensured.status,
+      vncUrl,
+      windows: [{ windowIndex: 1, vncUrl, width: 1280, height: 800 }],
+    };
+  }
+
+  private async ensureBoxInner(
+    agentId: string,
+    startGen: number,
+    userId?: string,
+  ): Promise<EnsuredBoxResult> {
+    const resolved = this.resolveBoxForAgent(agentId, userId);
+    if (this.isAgentDeletedOrStale(agentId, startGen)) {
+      return this.abortedEnsureResult(agentId, startGen, resolved);
+    }
     const blocked = blockedBoxStatus(agentId, resolved, this.opts.hostVersion ?? '0.0.0');
-    if (blocked) return blocked;
+    if (blocked) {
+      return { status: blocked, issueTicket: false, startGen };
+    }
 
     const now = Date.now();
     const existing = this.db.db.prepare('SELECT * FROM boxes WHERE agent_id = ?').get(agentId) as
@@ -740,11 +1018,15 @@ export class BoxManager {
       | undefined;
 
     if (resolved.kind === 'host') {
+      if (this.isAgentDeletedOrStale(agentId, startGen)) {
+        return this.abortedEnsureResult(agentId, startGen, resolved);
+      }
       const cfg = this.getConfig();
       const client = this.getOrCreateHostClient(agentId);
       const workspaceRoot = client.getWorkspaceRoot();
       const gui = client.getGuiCapability();
       const vncAvailable = Boolean(cfg.hostVncUrl);
+      this.setForkOriginRecord(agentId, null);
       this.db.db
         .prepare(
           `INSERT INTO boxes (id, agent_id, name, exec_url, gui_url, vnc_url, token, state, fork_id, fork_port, vnc_token, handoff_json, updated_at_ms)
@@ -762,25 +1044,29 @@ export class BoxManager {
         )
         .run(existing?.id ? String(existing.id) : uuid(), agentId, `host-${agentId}`, cfg.hostVncUrl, now);
 
-      const ticket = vncAvailable ? this.issueVncTicket(agentId, 'desktop', '1', binding) : '';
-      const vncUrl = vncAvailable ? buildVncUrl(ticket, 'desktop') : '';
       return {
-        agentId,
-        state: 'running',
-        mode: 'host',
-        boxId: 'host',
-        boxName: os.hostname(),
-        boxKind: 'host',
-        workspaceRoot,
-        hostname: os.hostname(),
-        guiAvailable: gui.available,
-        vncAvailable,
-        vncUrl,
-        windows: vncAvailable ? [{ windowIndex: 1, vncUrl, width: 1280, height: 800 }] : [],
-        imageUpdateAvailable: false,
-        hostVersion: this.opts.hostVersion ?? '0.0.0',
-        hostUpdateAvailable: false,
-        handoff: existing?.handoff_json ? (JSON.parse(String(existing.handoff_json)) as Record<string, unknown>) : null,
+        issueTicket: vncAvailable,
+        startGen,
+        vncSlot: 'desktop',
+        vncToken: '1',
+        status: {
+          agentId,
+          state: 'running',
+          mode: 'host',
+          boxId: 'host',
+          boxName: os.hostname(),
+          boxKind: 'host',
+          workspaceRoot,
+          hostname: os.hostname(),
+          guiAvailable: gui.available,
+          vncAvailable,
+          vncUrl: '',
+          windows: [],
+          imageUpdateAvailable: false,
+          hostVersion: this.opts.hostVersion ?? '0.0.0',
+          hostUpdateAvailable: false,
+          handoff: existing?.handoff_json ? (JSON.parse(String(existing.handoff_json)) as Record<string, unknown>) : null,
+        },
       };
     }
 
@@ -793,11 +1079,29 @@ export class BoxManager {
     let forkId: number | null = existing?.fork_id ? Number(existing.fork_id) : null;
     let forkPort: number | null = existing?.fork_port ? Number(existing.fork_port) : null;
     let vncToken: string | null = existing?.vnc_token ? String(existing.vnc_token) : '1';
+    let createdOrAdoptedForkId: number | null = null;
 
     if (def) {
-      const client = new BoxdClient(def, this.getFetchImpl());
+      const defWithPrivate = this.withPrivateFlag(def, resolved.boxId, resolved.boxKind);
+      const client = new BoxdClient(defWithPrivate, this.getFetchImpl());
+      const cleanupCreatedForkIfAborted = async (): Promise<boolean> => {
+        if (!this.isAgentDeletedOrStale(agentId, startGen)) return false;
+        const forkToDelete = createdOrAdoptedForkId;
+        if (forkToDelete !== null) {
+          this.bootstrappedForks.delete(forkToDelete);
+          try {
+            await client.deleteFork(forkToDelete, true);
+          } catch {
+            // best-effort cleanup
+          }
+        }
+        return true;
+      };
       try {
         await client.health(Boolean(def.token), 2500);
+        if (await cleanupCreatedForkIfAborted()) {
+          return this.abortedEnsureResult(agentId, startGen, resolved);
+        }
         // Only try boxd forks on local/multi-port boxd (skip on single-port instabox gateways)
         const allowFork = resolved.boxKind !== 'instabox' && agentId !== 'main';
         if (!allowFork) {
@@ -807,13 +1111,8 @@ export class BoxManager {
         } else if (forkId && existing?.exec_url && String(existing.exec_url) !== def.execBaseUrl) {
           const existingForkExec = String(existing.exec_url);
           const existingForkGui = String(existing.gui_url || existingForkExec);
-          let sameHost = false;
-          try {
-            sameHost = new URL(existingForkExec).hostname === new URL(def.execBaseUrl).hostname;
-          } catch {
-            sameHost = false;
-          }
-          if (!sameHost) {
+          const sameTarget = this.isSameCachedForkTarget(agentId, existing, def, resolved);
+          if (!sameTarget) {
             this.bootstrappedForks.delete(forkId);
             forkId = null;
             forkPort = null;
@@ -825,13 +1124,20 @@ export class BoxManager {
                 windowBaseUrl: existingForkGui,
                 token: def.token,
                 ...(def.edgeCookie ? { edgeCookie: def.edgeCookie } : {}),
+                privateNetwork: defWithPrivate.privateNetwork,
               },
               this.getFetchImpl(),
             );
             await forkClient.health(false, 1500);
+            if (await cleanupCreatedForkIfAborted()) {
+              return this.abortedEnsureResult(agentId, startGen, resolved);
+            }
             execUrl = existingForkExec;
             guiUrl = existingForkGui;
             await this.bootstrapForkDesktop(forkId, forkClient);
+            if (await cleanupCreatedForkIfAborted()) {
+              return this.abortedEnsureResult(agentId, startGen, resolved);
+            }
           } catch {
             this.bootstrappedForks.delete(forkId);
             forkId = null;
@@ -843,6 +1149,9 @@ export class BoxManager {
           // Try adopting an existing fork with the same agentId before creating a new one
           try {
             const listed = await client.listForks();
+            if (await cleanupCreatedForkIfAborted()) {
+              return this.abortedEnsureResult(agentId, startGen, resolved);
+            }
             const match = Array.isArray(listed?.forks)
               ? listed.forks.find((f) => f && f.name === agentId && f.gui && f.port)
               : undefined;
@@ -856,24 +1165,44 @@ export class BoxManager {
                   windowBaseUrl: existingExecUrl,
                   token: def.token,
                   ...(def.edgeCookie ? { edgeCookie: def.edgeCookie } : {}),
+                  privateNetwork: defWithPrivate.privateNetwork,
                 },
                 this.getFetchImpl(),
               );
               await existingClient.health(false, 1500);
+              if (this.isAgentDeletedOrStale(agentId, startGen)) {
+                try {
+                  await client.deleteFork(match.id, true);
+                } catch {
+                  // best-effort cleanup
+                }
+                return this.abortedEnsureResult(agentId, startGen, resolved);
+              }
+              createdOrAdoptedForkId = match.id;
               forkId = match.id;
               forkPort = match.port;
               vncToken = match.vncToken ?? String(10 + match.id);
               execUrl = existingExecUrl;
               guiUrl = existingExecUrl;
               await this.bootstrapForkDesktop(match.id, existingClient);
+              if (await cleanupCreatedForkIfAborted()) {
+                return this.abortedEnsureResult(agentId, startGen, resolved);
+              }
             }
           } catch {
+            if (await cleanupCreatedForkIfAborted()) {
+              return this.abortedEnsureResult(agentId, startGen, resolved);
+            }
             // listForks unavailable or existing fork unhealthy; fall through to createFork
           }
         }
         if (allowFork && !forkId) {
           try {
             const fork = await client.createFork({ name: agentId, gui: true });
+            createdOrAdoptedForkId = fork.id;
+            if (await cleanupCreatedForkIfAborted()) {
+              return this.abortedEnsureResult(agentId, startGen, resolved);
+            }
             const u = new URL(def.execBaseUrl);
             u.port = String(fork.port);
             const forkExecUrl = u.toString().replace(/\/+$/, '');
@@ -884,44 +1213,80 @@ export class BoxManager {
                   windowBaseUrl: forkExecUrl,
                   token: def.token,
                   ...(def.edgeCookie ? { edgeCookie: def.edgeCookie } : {}),
+                  privateNetwork: defWithPrivate.privateNetwork,
                 },
                 this.getFetchImpl(),
               );
               await newForkClient.health(false, 1500);
+              if (await cleanupCreatedForkIfAborted()) {
+                return this.abortedEnsureResult(agentId, startGen, resolved);
+              }
               forkId = fork.id;
               forkPort = fork.port;
               vncToken = fork.vncToken ?? String(10 + fork.id);
               execUrl = forkExecUrl;
               guiUrl = forkExecUrl;
               await this.bootstrapForkDesktop(fork.id, newForkClient);
+              if (await cleanupCreatedForkIfAborted()) {
+                return this.abortedEnsureResult(agentId, startGen, resolved);
+              }
             } catch {
               try {
                 await client.deleteFork(fork.id, true);
               } catch {
                 // ignore cleanup failure
               }
+              createdOrAdoptedForkId = null;
               forkId = null;
               forkPort = null;
               vncToken = '1';
               execUrl = def.execBaseUrl;
               guiUrl = def.windowBaseUrl;
+              if (this.isAgentDeletedOrStale(agentId, startGen)) {
+                return this.abortedEnsureResult(agentId, startGen, resolved);
+              }
             }
           } catch {
+            if (await cleanupCreatedForkIfAborted()) {
+              return this.abortedEnsureResult(agentId, startGen, resolved);
+            }
             // Fall back to main box if fork creation fails or limit reached
           }
         }
+        if (await cleanupCreatedForkIfAborted()) {
+          return this.abortedEnsureResult(agentId, startGen, resolved);
+        }
         if (forkId) {
           this.verifiedForks.set(agentId, { execUrl, verifiedAtMs: Date.now() });
+          try {
+            this.setForkOriginRecord(agentId, {
+              ...(resolved.boxId ? { boxId: resolved.boxId } : {}),
+              primaryExecOrigin: new URL(def.execBaseUrl).origin,
+              forkExecUrl: execUrl,
+              forkId,
+            });
+          } catch {
+            this.setForkOriginRecord(agentId, null);
+          }
         } else {
           this.verifiedForks.delete(agentId);
+          this.setForkOriginRecord(agentId, null);
         }
         state = 'running';
       } catch {
+        if (await cleanupCreatedForkIfAborted()) {
+          return this.abortedEnsureResult(agentId, startGen, resolved);
+        }
         this.verifiedForks.delete(agentId);
+        this.setForkOriginRecord(agentId, null);
         state = 'error';
       }
     } else {
       state = 'running';
+    }
+
+    if (this.isAgentDeletedOrStale(agentId, startGen)) {
+      return this.abortedEnsureResult(agentId, startGen, resolved);
     }
 
     this.db.db
@@ -955,23 +1320,27 @@ export class BoxManager {
       );
 
     const slot: 'desktop' | 'fork' = forkId ? 'fork' : 'desktop';
-    const ticket = this.issueVncTicket(agentId, slot, vncToken ?? '1', { ...binding, ...(resolved.boxId ? { boxId: resolved.boxId } : {}) });
-    const vncUrl = buildVncUrl(ticket, slot, slot === 'fork' ? (vncToken ?? undefined) : undefined);
-
     return {
-      agentId,
-      state,
-      mode: resolved.mode,
-      boxId: resolved.boxId ?? null,
-      boxName: resolved.boxName ?? null,
-      boxKind: resolved.boxKind,
-      vncAvailable: Boolean(resolveVncOriginForEndpoint(def, slot)),
-      vncUrl,
-      windows: [{ windowIndex: 1, vncUrl, width: 1280, height: 800 }],
-      imageUpdateAvailable: false,
-      hostVersion: this.opts.hostVersion ?? '0.0.0',
-      hostUpdateAvailable: false,
-      handoff: existing?.handoff_json ? (JSON.parse(String(existing.handoff_json)) as Record<string, unknown>) : null,
+      issueTicket: true,
+      startGen,
+      vncSlot: slot,
+      vncToken: vncToken ?? '1',
+      ...(resolved.boxId ? { boxIdForTicket: resolved.boxId } : {}),
+      status: {
+        agentId,
+        state,
+        mode: resolved.mode,
+        boxId: resolved.boxId ?? null,
+        boxName: resolved.boxName ?? null,
+        boxKind: resolved.boxKind,
+        vncAvailable: Boolean(resolveVncOriginForEndpoint(def, slot)),
+        vncUrl: '',
+        windows: [],
+        imageUpdateAvailable: false,
+        hostVersion: this.opts.hostVersion ?? '0.0.0',
+        hostUpdateAvailable: false,
+        handoff: existing?.handoff_json ? (JSON.parse(String(existing.handoff_json)) as Record<string, unknown>) : null,
+      },
     };
   }
 
@@ -1016,7 +1385,8 @@ export class BoxManager {
           isHost: false,
           isDisabled: false,
           boxId: resolved.boxId,
-        };
+          privateNetwork: this.isPrivateNetworkBox(resolved.boxId, resolved.boxKind, resolved.endpoint),
+        } as VncTargetResult;
       }
     }
     const resolved = this.resolveBoxForAgent(ticket.agentId, ticket.userId);
@@ -1029,9 +1399,10 @@ export class BoxManager {
         isHost: true,
         isDisabled: false,
         boxId: 'host',
+        ...(cfg.hostVncUrl ? { privateNetwork: isLocalHostUrl(cfg.hostVncUrl) } : {}),
         ...(cfg.hostVncUsername ? { vncUsername: cfg.hostVncUsername } : {}),
         ...(cfg.hostVncPassword ? { vncPassword: cfg.hostVncPassword } : {}),
-      };
+      } as VncTargetResult;
     }
     if (resolved.kind === 'unavailable' || !resolved.endpoint) {
       return { origin: null, isHost: false, isDisabled: true, boxId: resolved.boxId, reason: resolved.reason };
@@ -1043,7 +1414,8 @@ export class BoxManager {
       isHost: false,
       isDisabled: false,
       boxId: resolved.boxId,
-    };
+      privateNetwork: this.isPrivateNetworkBox(resolved.boxId, resolved.boxKind, resolved.endpoint),
+    } as VncTargetResult;
   }
 
   getRemoteVncOrigin(slot: 'desktop' | 'fork'): string | null {
@@ -1156,7 +1528,120 @@ export class BoxManager {
     if (resolved.kind !== 'box' || !resolved.endpoint) {
       return { ok: true, parked: false };
     }
-    const primaryClient = new BoxdClient(resolved.endpoint, this.getFetchImpl());
+    const primaryClient = new BoxdClient(
+      this.withPrivateFlag(resolved.endpoint, resolved.boxId, resolved.boxKind),
+      this.getFetchImpl(),
+    );
     return primaryClient.parkFork(Number(row.fork_id), parked);
+  }
+
+  /** Clean up all per-agent box/fork/VNC/workspace state when an agent is deleted. */
+  async cleanupDeletedAgent(
+    agentId: string,
+    opts?: { ownerUserId?: string; forkId?: number | null },
+  ): Promise<void> {
+    this.bumpAgentDeletionGen(agentId);
+
+    let rowForkId: number | null = null;
+    try {
+      const row = this.db.db
+        .prepare('SELECT fork_id FROM boxes WHERE agent_id = ?')
+        .get(agentId) as { fork_id?: number | null } | undefined;
+      if (typeof row?.fork_id === 'number' && Number.isFinite(row.fork_id)) {
+        rowForkId = row.fork_id;
+      }
+    } catch {
+      // ignore if boxes table is unavailable
+    }
+
+    const originRecord = this.getForkOriginsMap().get(agentId);
+    let forkId =
+      typeof opts?.forkId === 'number' && Number.isFinite(opts.forkId)
+        ? opts.forkId
+        : rowForkId ?? originRecord?.forkId ?? null;
+
+    // Resolve endpoint BEFORE waiting/clearing botBindings / box_fork_origins so deleteFork reaches the right box
+    let forkBoxEndpoint: (BoxdEndpoint & { privateNetwork?: boolean }) | null = null;
+    const resolveEndpointForFork = (): (BoxdEndpoint & { privateNetwork?: boolean }) | null => {
+      try {
+        const resolved = this.resolveBoxForAgent(agentId, opts?.ownerUserId);
+        if (resolved.kind === 'box' && resolved.endpoint) {
+          return this.withPrivateFlag(resolved.endpoint, resolved.boxId, resolved.boxKind);
+        }
+        const rec = this.getForkOriginsMap().get(agentId) ?? originRecord;
+        if (rec?.primaryExecOrigin) {
+          const eff = this.registry.getEffectiveRegistryState();
+          const boxEntry = rec.boxId ? eff.boxes.find((b) => b.id === rec.boxId) : undefined;
+          const derived = boxEntry ? deriveEndpointsFromBox(boxEntry, this.getConfig().remoteToken) : null;
+          return derived
+            ? this.withPrivateFlag(derived, boxEntry?.id, boxEntry?.kind)
+            : {
+                execBaseUrl: rec.primaryExecOrigin,
+                windowBaseUrl: rec.primaryExecOrigin,
+                token: this.getConfig().remoteToken,
+                privateNetwork: isLocalHostUrl(rec.primaryExecOrigin),
+              };
+        }
+      } catch {
+        // ignore endpoint resolution errors during deletion cleanup
+      }
+      return null;
+    };
+    if (forkId !== null) {
+      forkBoxEndpoint = resolveEndpointForFork();
+    }
+
+    // Wait for any in-flight ensureBox promise to observe the bumped deletion generation and settle
+    const inflight = this.ensuringBoxes.get(agentId);
+    if (inflight) {
+      await inflight.catch(() => {});
+      if (forkId === null) {
+        try {
+          const row = this.db.db
+            .prepare('SELECT fork_id FROM boxes WHERE agent_id = ?')
+            .get(agentId) as { fork_id?: number | null } | undefined;
+          if (typeof row?.fork_id === 'number' && Number.isFinite(row.fork_id)) {
+            forkId = row.fork_id;
+          }
+        } catch {
+          // ignore
+        }
+        if (forkId === null) {
+          forkId = this.getForkOriginsMap().get(agentId)?.forkId ?? null;
+        }
+        if (forkId !== null) {
+          forkBoxEndpoint = resolveEndpointForFork();
+        }
+      }
+    }
+
+    // Synchronous cleanup of all local/DB/VNC state
+    this.releaseHostClient(agentId);
+    try {
+      this.clearBotBinding(agentId);
+    } catch {
+      this.verifiedForks.delete(agentId);
+      try {
+        this.db.db.prepare('DELETE FROM boxes WHERE agent_id = ?').run(agentId);
+      } catch {
+        // ignore
+      }
+    }
+    this.setForkOriginRecord(agentId, null);
+    this.verifiedForks.delete(agentId);
+    if (forkId !== null) {
+      this.bootstrappedForks.delete(Number(forkId));
+    }
+    this.vnc.cleanupAgent(agentId);
+
+    // Best-effort remote boxd fork deletion
+    if (forkId !== null && forkBoxEndpoint) {
+      try {
+        const client = new BoxdClient(forkBoxEndpoint, this.getFetchImpl());
+        await client.deleteFork(Number(forkId), true);
+      } catch {
+        // best-effort remote cleanup
+      }
+    }
   }
 }

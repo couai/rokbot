@@ -123,7 +123,10 @@ export function migrateSnapshotAndMemoryColumns(db: Database.Database): void {
   ensureColumn(db, 'memory_items', 'invalid_at_ms', 'INTEGER');
   ensureColumn(db, 'memory_items', 'source_entry_ids_json', "TEXT NOT NULL DEFAULT '[]'");
   try {
-    db.exec('CREATE INDEX IF NOT EXISTS idx_memory_items_status ON memory_items(scope, owner_id, status, updated_at_ms DESC)');
+    db.exec('DROP INDEX IF EXISTS idx_memory_items_status');
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_memory_items_status_pinned ON memory_items(scope, owner_id, status, pinned DESC, updated_at_ms DESC)',
+    );
   } catch {
     // non-fatal
   }

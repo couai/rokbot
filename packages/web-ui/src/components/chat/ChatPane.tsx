@@ -131,11 +131,9 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
   const openChat = useChatStore((s) => s.openChat);
   const refreshTail = useChatStore((s) => s.refreshTail);
   const startFresh = useChatStore((s) => s.startFresh);
-  const entries = useChatStore((s) =>
-    selectedAgentId ? (s.entriesByAgent[selectedAgentId] ?? EMPTY_ENTRIES) : EMPTY_ENTRIES,
+  const hasEntries = useChatStore((s) =>
+    Boolean(selectedAgentId && (s.entriesByAgent[selectedAgentId]?.length ?? 0) > 0),
   );
-  const entriesRef = useRef(entries);
-  entriesRef.current = entries;
   const multiSelectMode = useChatStore((s) => s.multiSelectMode);
   const selectedEntryIds = useChatStore((s) => s.selectedEntryIds);
   const enterMultiSelect = useChatStore((s) => s.enterMultiSelect);
@@ -181,6 +179,22 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
   const [confirmFreshOpen, setConfirmFreshOpen] = useState(false);
   const [carrySummaryChecked, setCarrySummaryChecked] = useState(false);
   const [confirmHardDeleteStep, setConfirmHardDeleteStep] = useState(false);
+  const handleConfirmStartFresh = useCallback(
+    (targetAgentId: string, opts: { carrySummary?: boolean; hardDelete?: boolean }) => {
+      setConfirmFreshOpen(false);
+      setCarrySummaryChecked(false);
+      setConfirmHardDeleteStep(false);
+      void startFresh(targetAgentId, opts).catch((err) => {
+        pushToast(
+          err instanceof Error
+            ? err.message
+            : bi('开启新话题失败', 'Failed to start new topic', lang),
+          'danger',
+        );
+      });
+    },
+    [lang, pushToast, startFresh],
+  );
   const [forwardModalOpen, setForwardModalOpen] = useState(false);
   const [forwardingBusy, setForwardingBusy] = useState(false);
   const [retryingConnection, setRetryingConnection] = useState(false);
@@ -201,6 +215,17 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
   } | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [toolSteps, setToolSteps] = useState<RunInspectorStep[]>([]);
+  const findEntriesCount = useChatStore((s) =>
+    findOpen && selectedAgentId ? (s.entriesByAgent[selectedAgentId]?.length ?? 0) : 0,
+  );
+  const menuEntries = useChatStore((s) =>
+    menuOpen && selectedAgentId ? (s.entriesByAgent[selectedAgentId] ?? EMPTY_ENTRIES) : EMPTY_ENTRIES,
+  );
+  const inspectorEntries = useChatStore((s) =>
+    inspectorOpen && selectedAgentId
+      ? (s.entriesByAgent[selectedAgentId] ?? EMPTY_ENTRIES)
+      : EMPTY_ENTRIES,
+  );
 
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const agent = useMemo(
@@ -421,7 +446,9 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
           // Local fallback across loaded entries if host RPC is unreachable
           const lower = trimmed.toLowerCase();
           const localHits: SearchConversationItem[] = [];
-          for (const e of entriesRef.current) {
+          const currentEntries =
+            useChatStore.getState().entriesByAgent[activeSearchAgentId] ?? EMPTY_ENTRIES;
+          for (const e of currentEntries) {
             if (!e.id) continue;
             const raw = e as {
               content?: string;
@@ -467,7 +494,7 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
     return () => {
       clearChatFindHighlights();
     };
-  }, [findOpen, findQuery, findIndex, entries.length]);
+  }, [findOpen, findQuery, findIndex, findEntriesCount]);
 
   const stepFind = useCallback(
     (delta: number) => {
@@ -484,7 +511,10 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
 
   const buildSelectedPlainText = useCallback((): string => {
     const selectedSet = new Set(selectedEntryIds);
-    const picked = entries.filter((e) => e.id && selectedSet.has(e.id));
+    const currentEntries = agent?.id
+      ? (useChatStore.getState().entriesByAgent[agent.id] ?? EMPTY_ENTRIES)
+      : EMPTY_ENTRIES;
+    const picked = currentEntries.filter((e) => e.id && selectedSet.has(e.id));
     const lines: string[] = [];
     for (const e of picked) {
       const rec = e as {
@@ -515,7 +545,7 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
       }
     }
     return lines.join('\n\n');
-  }, [agent?.name, agents, entries, lang, selectedEntryIds]);
+  }, [agent?.id, agent?.name, agents, lang, selectedEntryIds]);
 
   const handleCopySelected = useCallback(async () => {
     const text = buildSelectedPlainText();
@@ -583,7 +613,7 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
   const chatImages = useMemo(() => {
     if (!menuOpen) return [] as LightboxImageItem[];
     const imgs: LightboxImageItem[] = [];
-    for (const e of entries) {
+    for (const e of menuEntries) {
       for (const [attIdx, att] of extractEntryAttachments(e).entries()) {
         if (att.kind === 'image') {
           imgs.push({
@@ -596,7 +626,7 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
       }
     }
     return imgs;
-  }, [entries, menuOpen]);
+  }, [menuEntries, menuOpen]);
 
   const handleOpenToolDrawer = useCallback(
     (call: ToolCallTranscriptEntry, result?: ToolResultTranscriptEntry) => {
@@ -634,10 +664,14 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
   );
 
   const activeBackgroundTasks = agent ? computeActiveBackgroundTaskCount(agent) : 0;
-  const botCuaTask = useMemo(
-    () => selectBotCuaTask({ status: cuaStatus, agentId: agent?.id, entries }),
-    [cuaStatus, agent?.id, entries],
-  );
+  const botCuaTask = useChatStore((s) => {
+    if (!cuaIndicatorEnabled || !agent?.id) return null;
+    return selectBotCuaTask({
+      status: cuaStatus,
+      agentId: agent.id,
+      entries: s.entriesByAgent[agent.id] ?? EMPTY_ENTRIES,
+    });
+  });
   const visibleBotCuaTask = useLongRunningCuaTask(cuaIndicatorEnabled ? botCuaTask : null);
 
   useEffect(() => {
@@ -1433,7 +1467,7 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
                 agentId={paneAgent.id}
                 agentName={paneAgent.name}
                 agentPreviewText={
-                  isActivePane && entries.length > 0
+                  isActivePane && hasEntries
                     ? undefined
                     : (paneAgent.lastMessagePreview ?? undefined)
                 }
@@ -1567,7 +1601,7 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
         open={inspectorOpen}
         onClose={() => setInspectorOpen(false)}
         steps={toolSteps}
-        entries={entries}
+        entries={inspectorEntries}
         onInspectTool={(call, result) => setDrawerTool({ call, result })}
         onJumpToEntry={(entryId) => setPendingJumpEntryId(entryId)}
       />
@@ -1690,12 +1724,7 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
                 <button
                   type="button"
                   data-testid="fresh-hard-delete-confirm-btn"
-                  onClick={() => {
-                    setConfirmFreshOpen(false);
-                    setCarrySummaryChecked(false);
-                    setConfirmHardDeleteStep(false);
-                    void startFresh(agent.id, { hardDelete: true });
-                  }}
+                  onClick={() => handleConfirmStartFresh(agent.id, { hardDelete: true })}
                   className="h-8 px-3 rounded-full bg-[var(--rok-danger)] text-white text-[12.5px] font-semibold cursor-pointer"
                 >
                   {bi('确认彻底删除？', 'Confirm delete?', lang)}
@@ -1716,13 +1745,7 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
                 <button
                   type="button"
                   data-testid="fresh-confirm-new-topic-btn"
-                  onClick={() => {
-                    const carry = carrySummaryChecked;
-                    setConfirmFreshOpen(false);
-                    setCarrySummaryChecked(false);
-                    setConfirmHardDeleteStep(false);
-                    void startFresh(agent.id, { carrySummary: carry });
-                  }}
+                  onClick={() => handleConfirmStartFresh(agent.id, { carrySummary: carrySummaryChecked })}
                   className="h-9 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[14px] font-semibold cursor-pointer"
                 >
                   {bi('开启新话题', 'New topic', lang)}

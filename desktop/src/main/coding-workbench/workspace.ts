@@ -63,6 +63,44 @@ export async function listGitBranches(repoPath: string): Promise<{ current?: str
   }
 }
 
+export function validateGitBranchName(raw: string): string {
+  if (typeof raw !== 'string') {
+    throw new Error('Invalid git branch name');
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error('Invalid git branch name: control characters are not allowed');
+  }
+  const name = raw.trim();
+  if (!name) {
+    throw new Error('Invalid git branch name: empty');
+  }
+  if (name.startsWith('-')) {
+    throw new Error('Invalid git branch name: cannot start with "-"');
+  }
+  if (/\s/.test(name)) {
+    throw new Error('Invalid git branch name: whitespace is not allowed');
+  }
+  if (
+    name === '@' ||
+    name.includes('..') ||
+    name.includes('@{') ||
+    name.includes('//') ||
+    name.startsWith('/') ||
+    name.endsWith('/') ||
+    name.startsWith('.') ||
+    name.endsWith('.') ||
+    /[~^:?*[\\]/.test(name)
+  ) {
+    throw new Error('Invalid git branch name');
+  }
+  for (const seg of name.split('/')) {
+    if (!seg || seg.startsWith('.') || seg.endsWith('.lock')) {
+      throw new Error('Invalid git branch name');
+    }
+  }
+  return name;
+}
+
 export async function createGitWorktree(
   repoPath: string,
   shortId: string,
@@ -70,7 +108,14 @@ export async function createGitWorktree(
   options?: { baseBranch?: string; worktreesBaseDir?: string },
 ): Promise<{ worktreePath: string; branch: string }> {
   const safeId = shortId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'task';
-  const branch = customBranch?.trim() || `rokbot/${safeId}`;
+  const branch =
+    customBranch !== undefined && customBranch !== ''
+      ? validateGitBranchName(customBranch)
+      : `rokbot/${safeId}`;
+  const baseBranch =
+    options?.baseBranch !== undefined && options.baseBranch !== ''
+      ? validateGitBranchName(options.baseBranch)
+      : undefined;
   const repoSlug = path.basename(repoPath).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 24) || 'repo';
   const worktreeRoot = options?.worktreesBaseDir
     ? path.resolve(options.worktreesBaseDir)
@@ -80,8 +125,8 @@ export async function createGitWorktree(
     : path.join(worktreeRoot, safeId);
   await fs.mkdir(worktreeRoot, { recursive: true });
   const args = ['worktree', 'add', '-b', branch, worktreePath];
-  if (options?.baseBranch?.trim()) {
-    args.push(options.baseBranch.trim());
+  if (baseBranch) {
+    args.push(baseBranch);
   }
   await execFileAsync('git', args, {
     cwd: repoPath,
@@ -96,8 +141,12 @@ export async function removeGitWorktree(
   options?: { branch?: string; deleteBranch?: boolean },
 ): Promise<void> {
   if (!worktreePath?.trim()) return;
+  const branchToDelete =
+    options?.deleteBranch && options.branch !== undefined && options.branch !== ''
+      ? validateGitBranchName(options.branch)
+      : undefined;
   try {
-    await execFileAsync('git', ['worktree', 'remove', '--force', worktreePath], {
+    await execFileAsync('git', ['worktree', 'remove', '--force', '--', worktreePath], {
       cwd: repoPath,
       timeout: 15_000,
     });
@@ -106,8 +155,8 @@ export async function removeGitWorktree(
     await fs.rm(worktreePath, { recursive: true, force: true }).catch(() => {});
   }
   await execFileAsync('git', ['worktree', 'prune'], { cwd: repoPath, timeout: 8000 }).catch(() => {});
-  if (options?.deleteBranch && options.branch?.trim()) {
-    await execFileAsync('git', ['branch', '-D', options.branch.trim()], { cwd: repoPath, timeout: 8000 }).catch(() => {});
+  if (branchToDelete) {
+    await execFileAsync('git', ['branch', '-D', '--', branchToDelete], { cwd: repoPath, timeout: 8000 }).catch(() => {});
   }
 }
 
@@ -369,7 +418,7 @@ export async function pushGitBranch(cwd: string, setUpstream = true): Promise<{ 
   if (!branch || branch === 'HEAD') {
     throw new Error('Cannot push from a detached HEAD');
   }
-  const args = setUpstream ? ['push', '-u', 'origin', branch] : ['push'];
+  const args = setUpstream ? ['push', '-u', 'origin', '--', branch] : ['push'];
   const { stdout, stderr } = await execFileAsync('git', args, {
     cwd,
     env: enrichedGitEnv(),
@@ -384,6 +433,10 @@ export async function createGitPullRequest(
 ): Promise<{ url?: string; output: string }> {
   const title = input.title.trim();
   if (!title) throw new Error('PR title is required');
+  const base =
+    input.base !== undefined && input.base !== ''
+      ? validateGitBranchName(input.base)
+      : undefined;
   // Ensure branch is pushed first
   try {
     await execFileAsync('git', ['rev-parse', '--abbrev-ref', '@{upstream}'], { cwd, timeout: 4000 });
@@ -391,7 +444,7 @@ export async function createGitPullRequest(
     await pushGitBranch(cwd, true);
   }
   const args = ['pr', 'create', '--title', title, '--body', input.body?.trim() ?? ''];
-  if (input.base?.trim()) args.push('--base', input.base.trim());
+  if (base) args.push('--base', base);
   if (input.draft) args.push('--draft');
   const { stdout, stderr } = await execFileAsync('gh', args, {
     cwd,
@@ -406,39 +459,53 @@ export async function createGitPullRequest(
 export async function openPathInApp(
   targetPath: string,
   target: 'cursor' | 'vscode' | 'finder' | 'terminal',
+  options?: {
+    platform?: NodeJS.Platform;
+    spawnFn?: typeof spawn;
+    execFileFn?: (file: string, args: string[], opts: { timeout?: number }) => Promise<unknown>;
+  },
 ): Promise<void> {
-  const resolved = path.resolve(targetPath);
-  if (process.platform === 'darwin') {
+  if (typeof targetPath !== 'string' || !targetPath.trim() || /[\x00-\x1f\x7f]/.test(targetPath)) {
+    throw new Error('Invalid target path');
+  }
+  const platform = options?.platform ?? process.platform;
+  if (platform === 'win32' && targetPath.includes('"')) {
+    throw new Error('Invalid target path');
+  }
+  const spawnFn = options?.spawnFn ?? spawn;
+  const execFileFn = options?.execFileFn ?? ((file, args, opts) => execFileAsync(file, args, opts));
+  const resolved = platform === 'win32' ? path.win32.resolve(targetPath) : path.resolve(targetPath);
+  if (platform === 'darwin') {
     if (target === 'cursor') {
-      await execFileAsync('open', ['-a', 'Cursor', resolved], { timeout: 5000 });
+      await execFileFn('open', ['-a', 'Cursor', resolved], { timeout: 5000 });
       return;
     }
     if (target === 'vscode') {
-      await execFileAsync('open', ['-a', 'Visual Studio Code', resolved], { timeout: 5000 });
+      await execFileFn('open', ['-a', 'Visual Studio Code', resolved], { timeout: 5000 });
       return;
     }
     if (target === 'terminal') {
-      await execFileAsync('open', ['-a', 'Terminal', resolved], { timeout: 5000 });
+      await execFileFn('open', ['-a', 'Terminal', resolved], { timeout: 5000 });
       return;
     }
-    await execFileAsync('open', [resolved], { timeout: 5000 });
+    await execFileFn('open', [resolved], { timeout: 5000 });
     return;
   }
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     if (target === 'cursor') {
-      spawn('cursor', [resolved], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      spawnFn('cursor', [resolved], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
     } else if (target === 'vscode') {
-      spawn('code', [resolved], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      spawnFn('code', [resolved], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
     } else if (target === 'terminal') {
-      spawn('cmd.exe', ['/c', 'start', 'cmd.exe', '/K', `cd /d "${resolved}"`], { detached: true, stdio: 'ignore' }).unref();
+      spawnFn('cmd.exe', ['/K'], { cwd: resolved, detached: true, stdio: 'ignore' }).unref();
     } else {
-      spawn('explorer.exe', [resolved], { detached: true, stdio: 'ignore' }).unref();
+      spawnFn('explorer.exe', [resolved], { detached: true, stdio: 'ignore' }).unref();
     }
     return;
   }
   // Linux
   const cmd = target === 'cursor' ? 'cursor' : target === 'vscode' ? 'code' : target === 'terminal' ? 'x-terminal-emulator' : 'xdg-open';
-  spawn(cmd, [resolved], { detached: true, stdio: 'ignore' }).unref();
+  spawnFn(cmd, [resolved], { detached: true, stdio: 'ignore' }).unref();
 }
 
 export async function browseLocalDirectory(dirPath?: string): Promise<{

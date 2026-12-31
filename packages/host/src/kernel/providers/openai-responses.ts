@@ -19,7 +19,7 @@ import {
   isLoopbackBaseUrl,
   sortToolsDeterministically,
 } from './canonical-json.js';
-import { isReplayRejectedError, isValidFunctionName } from './model-errors.js';
+import { isReplayRejectedError, isValidFunctionName, redactApiKey } from './model-errors.js';
 import { explicitEffort } from './model-policy.js';
 import {
   driveSseStream,
@@ -44,8 +44,371 @@ import {
   type StreamEvent,
   type StreamRequest,
   type ThinkingBlock,
+  type ToolSpec,
   type Usage,
 } from './types.js';
+
+const CHILD_SLOT = Symbol('child');
+const MAX_MEMO_NODES = 256;
+const MAX_MEMO_KEYS_PER_NODE = 64;
+
+type TreeNodeCheck =
+  | {
+      kind: 'array';
+      node: unknown[];
+      proto: object | null;
+      length: number;
+      values: unknown[];
+      children: object[];
+    }
+  | {
+      kind: 'object';
+      node: Record<string, unknown>;
+      proto: object | null;
+      keys: string[];
+      values: unknown[];
+      children: object[];
+    };
+
+interface CanonicalStringifyMemo {
+  frozen: boolean;
+  checks: TreeNodeCheck[];
+  json: string;
+}
+
+interface OpenAiResponsesMappedTool {
+  type: 'function';
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+interface CachedToolBundle {
+  toolOrder?: 'session';
+  baseToolCount?: number;
+  arrayFrozen: boolean;
+  snapshot: ToolSpec[];
+  allFrozen: boolean;
+  toolChecks: Array<{ frozen: boolean; checks: TreeNodeCheck[] }> | null;
+  mappedTools: OpenAiResponsesMappedTool[];
+  toolsDigest?: string;
+}
+
+const canonicalArgsMemo = new WeakMap<object, CanonicalStringifyMemo>();
+const frozenTreeCache = new WeakMap<object, boolean>();
+const mappedWireToolCache = new WeakMap<ToolSpec, OpenAiResponsesMappedTool>();
+const toolBundleCache = new WeakMap<readonly ToolSpec[], CachedToolBundle>();
+const COHORT_KEY_CACHE_MAX_BUCKETS = 64;
+const COHORT_KEY_CACHE_MAX_PER_BUCKET = 4;
+const cohortKeyCache = new Map<string, Array<{ staticSys: string; key: string }>>();
+
+function isSafeMemoScalar(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  );
+}
+
+function captureTreeChecks(root: object): { frozen: boolean; checks: TreeNodeCheck[] } | null {
+  const checks: TreeNodeCheck[] = [];
+  const ancestors = new Set<object>();
+  const visited = new Set<object>();
+  let allFrozen = true;
+
+  const visit = (node: object): boolean => {
+    if (ancestors.has(node)) return false;
+    if (visited.has(node)) return true;
+    if (checks.length >= MAX_MEMO_NODES) return false;
+    const proto = Object.getPrototypeOf(node);
+    if (Array.isArray(node)) {
+      if (proto !== Array.prototype) return false;
+      const keys = Object.keys(node);
+      if (keys.length !== node.length) return false;
+      ancestors.add(node);
+      visited.add(node);
+      if (!Object.isFrozen(node)) allFrozen = false;
+      const values: unknown[] = new Array(node.length);
+      const children: object[] = [];
+      checks.push({ kind: 'array', node, proto, length: node.length, values, children });
+      for (let i = 0; i < node.length; i++) {
+        const desc = Object.getOwnPropertyDescriptor(node, i);
+        if (!desc || desc.get || desc.set) {
+          ancestors.delete(node);
+          return false;
+        }
+        const item = desc.value;
+        if (isSafeMemoScalar(item)) {
+          values[i] = item;
+        } else if (item && typeof item === 'object') {
+          values[i] = CHILD_SLOT;
+          children.push(item as object);
+          if (!visit(item as object)) {
+            ancestors.delete(node);
+            return false;
+          }
+        } else {
+          ancestors.delete(node);
+          return false;
+        }
+      }
+      ancestors.delete(node);
+      return true;
+    }
+
+    if (proto !== Object.prototype && proto !== null) return false;
+    const rec = node as Record<string, unknown>;
+    if (typeof rec.toJSON === 'function') return false;
+    const keys = Object.keys(rec);
+    if (keys.length > MAX_MEMO_KEYS_PER_NODE) return false;
+    ancestors.add(node);
+    visited.add(node);
+    if (!Object.isFrozen(node)) allFrozen = false;
+    const values: unknown[] = new Array(keys.length);
+    const children: object[] = [];
+    checks.push({ kind: 'object', node: rec, proto, keys, values, children });
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const desc = Object.getOwnPropertyDescriptor(rec, k);
+      if (!desc || desc.get || desc.set) {
+        ancestors.delete(node);
+        return false;
+      }
+      const prop = desc.value;
+      if (isSafeMemoScalar(prop)) {
+        values[i] = prop;
+      } else if (prop && typeof prop === 'object') {
+        values[i] = CHILD_SLOT;
+        children.push(prop as object);
+        if (!visit(prop as object)) {
+          ancestors.delete(node);
+          return false;
+        }
+      } else {
+        ancestors.delete(node);
+        return false;
+      }
+    }
+    ancestors.delete(node);
+    return true;
+  };
+
+  if (!visit(root)) return null;
+  return { frozen: allFrozen, checks };
+}
+
+function verifyTreeChecks(checks: TreeNodeCheck[]): boolean {
+  for (let i = 0; i < checks.length; i++) {
+    const check = checks[i]!;
+    if (Object.getPrototypeOf(check.node) !== check.proto) return false;
+    if (check.kind === 'array') {
+      const arr = check.node;
+      if (arr.length !== check.length) return false;
+      let childIdx = 0;
+      for (let j = 0; j < check.length; j++) {
+        const expected = check.values[j];
+        const actual = arr[j];
+        if (expected === CHILD_SLOT) {
+          if (actual !== check.children[childIdx++]) return false;
+        } else if (!Object.is(actual, expected)) {
+          return false;
+        }
+      }
+    } else {
+      const obj = check.node;
+      const keys = Object.keys(obj);
+      if (keys.length !== check.keys.length) return false;
+      let childIdx = 0;
+      for (let j = 0; j < keys.length; j++) {
+        const k = keys[j]!;
+        if (k !== check.keys[j]) return false;
+        const expected = check.values[j];
+        const actual = obj[k];
+        if (expected === CHILD_SLOT) {
+          if (actual !== check.children[childIdx++]) return false;
+        } else if (!Object.is(actual, expected)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+/** Memoize canonical JSON stringification for immutable or verified-unchanged argument trees. */
+function cachedCanonicalJsonStringify(value: unknown): string {
+  if (!value || typeof value !== 'object') {
+    return canonicalJsonStringify(value);
+  }
+  const cached = canonicalArgsMemo.get(value);
+  if (cached && (cached.frozen || verifyTreeChecks(cached.checks))) {
+    return cached.json;
+  }
+  const json = canonicalJsonStringify(value);
+  const captured = captureTreeChecks(value);
+  if (captured) {
+    canonicalArgsMemo.set(value, { frozen: captured.frozen, checks: captured.checks, json });
+  }
+  return json;
+}
+
+function isDeeplyFrozen(value: unknown, seen = new Set<object>()): boolean {
+  if (!value || typeof value !== 'object') return true;
+  if (frozenTreeCache.get(value) === true) return true;
+  if (seen.has(value)) return true;
+  if (!Object.isFrozen(value)) return false;
+  seen.add(value);
+  for (const child of Object.values(value)) {
+    if (!isDeeplyFrozen(child, seen)) return false;
+  }
+  seen.delete(value);
+  frozenTreeCache.set(value, true);
+  return true;
+}
+
+function mapWireTool(t: ToolSpec): OpenAiResponsesMappedTool {
+  if (Object.isFrozen(t)) {
+    const cached = mappedWireToolCache.get(t);
+    if (cached) return cached;
+    const mapped: OpenAiResponsesMappedTool = {
+      type: 'function',
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+    };
+    mappedWireToolCache.set(t, mapped);
+    return mapped;
+  }
+  return {
+    type: 'function',
+    name: t.name,
+    description: t.description,
+    parameters: t.parameters,
+  };
+}
+
+function resolveMappedToolsAndDigest(
+  tools: readonly ToolSpec[] | undefined,
+  toolOrder: 'session' | undefined,
+  baseToolCount: number | undefined,
+  needDigest: boolean,
+): { mappedTools: OpenAiResponsesMappedTool[] | undefined; toolsDigest: string | undefined } {
+  if (!tools || tools.length === 0) {
+    return { mappedTools: undefined, toolsDigest: undefined };
+  }
+  const effectiveBaseCount =
+    toolOrder === 'session' &&
+    typeof baseToolCount === 'number' &&
+    Number.isInteger(baseToolCount) &&
+    baseToolCount > 0 &&
+    baseToolCount <= tools.length
+      ? baseToolCount
+      : undefined;
+  const cached = toolBundleCache.get(tools);
+  if (
+    cached &&
+    cached.toolOrder === toolOrder &&
+    cached.baseToolCount === effectiveBaseCount &&
+    (cached.arrayFrozen ||
+      (cached.snapshot.length === tools.length &&
+        cached.snapshot.every((t, i) => t === tools[i]))) &&
+    (cached.allFrozen ||
+      (cached.toolChecks !== null &&
+        cached.toolChecks.every((tc) => tc.frozen || verifyTreeChecks(tc.checks))))
+  ) {
+    if (needDigest && cached.toolsDigest === undefined) {
+      const digestTarget =
+        effectiveBaseCount !== undefined
+          ? cached.mappedTools.slice(0, effectiveBaseCount)
+          : cached.mappedTools;
+      cached.toolsDigest = createHash('sha256')
+        .update(JSON.stringify(digestTarget))
+        .digest('hex')
+        .slice(0, 24);
+    }
+    return {
+      mappedTools: cached.mappedTools,
+      toolsDigest: needDigest ? cached.toolsDigest : undefined,
+    };
+  }
+
+  const mappedTools = sortToolsDeterministically(tools, toolOrder).map(mapWireTool);
+  const arrayFrozen = Object.isFrozen(tools);
+  const allFrozen = tools.every((t) => isDeeplyFrozen(t));
+  let toolChecks: Array<{ frozen: boolean; checks: TreeNodeCheck[] }> | null = null;
+  if (!allFrozen) {
+    const capturedList: Array<{ frozen: boolean; checks: TreeNodeCheck[] }> = [];
+    let ok = true;
+    for (const t of tools) {
+      const cap = captureTreeChecks(t);
+      if (!cap) {
+        ok = false;
+        break;
+      }
+      capturedList.push(cap);
+    }
+    if (ok) toolChecks = capturedList;
+  }
+
+  const digestTarget =
+    effectiveBaseCount !== undefined ? mappedTools.slice(0, effectiveBaseCount) : mappedTools;
+  const toolsDigest = needDigest
+    ? createHash('sha256').update(JSON.stringify(digestTarget)).digest('hex').slice(0, 24)
+    : undefined;
+
+  if (allFrozen || toolChecks !== null) {
+    toolBundleCache.set(tools, {
+      toolOrder,
+      baseToolCount: effectiveBaseCount,
+      arrayFrozen,
+      snapshot: arrayFrozen ? [] : tools.slice(),
+      allFrozen,
+      toolChecks,
+      mappedTools,
+      ...(toolsDigest !== undefined ? { toolsDigest } : {}),
+    });
+  }
+
+  return { mappedTools, toolsDigest };
+}
+
+function getCachedCohortPromptCacheKey(
+  model: string,
+  staticSys: string,
+  metadata: Record<string, unknown> | undefined,
+  tenantKey: string,
+  toolsDigest: string | undefined,
+): string {
+  const mode = metadata?.voiceCall ? 'voice' : 'chat';
+  const bucketKey = `${model}\0${mode}\0${tenantKey}\0${toolsDigest ?? ''}`;
+  let bucket = cohortKeyCache.get(bucketKey);
+  if (bucket) {
+    for (let i = 0; i < bucket.length; i++) {
+      const entry = bucket[i]!;
+      if (entry.staticSys === staticSys) {
+        cohortKeyCache.delete(bucketKey);
+        cohortKeyCache.set(bucketKey, bucket);
+        return entry.key;
+      }
+    }
+  }
+  const key = computeCohortPromptCacheKey(model, staticSys, metadata, toolsDigest);
+  if (!bucket) {
+    bucket = [];
+    if (cohortKeyCache.size >= COHORT_KEY_CACHE_MAX_BUCKETS) {
+      const oldest = cohortKeyCache.keys().next().value;
+      if (oldest !== undefined) cohortKeyCache.delete(oldest);
+    }
+    cohortKeyCache.set(bucketKey, bucket);
+  }
+  bucket.push({ staticSys, key });
+  if (bucket.length > COHORT_KEY_CACHE_MAX_PER_BUCKET) {
+    bucket.shift();
+  }
+  return key;
+}
 
 const OPTIONAL_PARAMS = [
   'reasoning.summary',
@@ -195,7 +558,7 @@ function buildInputAndInstructions(
             type: 'function_call',
             call_id: tc.id,
             name: tc.name,
-            arguments: canonicalJsonStringify(tc.arguments),
+            arguments: cachedCanonicalJsonStringify(tc.arguments),
           });
         }
         // A reasoning item must be followed by the output it led to.
@@ -259,6 +622,7 @@ class OpenAiResponsesDecoder implements StreamDecoder {
   private readonly thinkSplitter = new ThinkTagSplitter();
   private emittedToolCalls = 0;
   private stopReason: DoneReason | undefined;
+  private sawRefusal = false;
   private responseModel: string;
   private toolCallStartEmitted = false;
   private pendingToolCallStartName?: string;
@@ -266,6 +630,7 @@ class OpenAiResponsesDecoder implements StreamDecoder {
   constructor(
     private readonly providerId: string,
     initialModel: string,
+    private readonly apiKey?: string,
   ) {
     this.responseModel = initialModel;
   }
@@ -346,6 +711,10 @@ class OpenAiResponsesDecoder implements StreamDecoder {
       case 'response.content_part.added': {
         const part = data.part as Record<string, unknown> | undefined;
         const partType = typeof part?.type === 'string' ? part.type.toLowerCase() : '';
+        if (partType === 'refusal') {
+          this.sawRefusal = true;
+          return [];
+        }
         if (
           partType === 'reasoning_text' ||
           partType === 'summary_text' ||
@@ -363,17 +732,33 @@ class OpenAiResponsesDecoder implements StreamDecoder {
         return [];
       }
 
+      case 'response.refusal.delta': {
+        this.sawRefusal = true;
+        if (typeof data.delta === 'string' && data.delta.length > 0) {
+          return [{ type: 'text', delta: data.delta }];
+        }
+        return [];
+      }
+
+      case 'response.refusal.done': {
+        this.sawRefusal = true;
+        return [];
+      }
+
       case 'response.output_text.delta': {
         if (typeof data.delta !== 'string' || data.delta.length === 0) return [];
         const itemId = typeof data.item_id === 'string' && data.item_id ? data.item_id : undefined;
         const outputIndex = typeof data.output_index === 'number' ? data.output_index : undefined;
-        const contentIndex = typeof data.content_index === 'number' ? data.content_index : 0;
         const meta =
           (itemId ? this.itemMetaById.get(itemId) : undefined) ??
           (outputIndex !== undefined ? this.itemMetaByIndex.get(outputIndex) : undefined);
-        const isReasoningPart =
-          (itemId !== undefined && this.reasoningPartKeys.has(`${itemId}:${contentIndex}`)) ||
-          (outputIndex !== undefined && this.reasoningPartKeys.has(`idx:${outputIndex}:${contentIndex}`));
+        let isReasoningPart = false;
+        if (this.reasoningPartKeys.size > 0) {
+          const contentIndex = typeof data.content_index === 'number' ? data.content_index : 0;
+          isReasoningPart =
+            (itemId !== undefined && this.reasoningPartKeys.has(`${itemId}:${contentIndex}`)) ||
+            (outputIndex !== undefined && this.reasoningPartKeys.has(`idx:${outputIndex}:${contentIndex}`));
+        }
         if (meta?.type === 'reasoning' || meta?.phase === 'commentary' || isReasoningPart) {
           return [{ type: 'reasoning', delta: data.delta }];
         }
@@ -428,7 +813,7 @@ class OpenAiResponsesDecoder implements StreamDecoder {
         };
         this.callsByItemId.set(itemId, entry);
         this.callsByIndex.set(outputIndex, entry);
-        if (!this.toolCallStartEmitted) {
+        if (!this.toolCallStartEmitted && isValidFunctionName(name)) {
           this.toolCallStartEmitted = true;
           this.pendingToolCallStartName = name;
           return this.thinkSplitter.finish();
@@ -488,6 +873,9 @@ class OpenAiResponsesDecoder implements StreamDecoder {
           return this.thinkSplitter.finish();
         }
         if (item.type !== 'function_call') return [];
+        if (item.status === 'incomplete' || item.status === 'failed' || item.status === 'cancelled') {
+          return [];
+        }
         const itemId = typeof item.id === 'string' ? item.id : undefined;
         const outputIndex = typeof data.output_index === 'number' ? data.output_index : undefined;
         const entry =
@@ -556,6 +944,12 @@ class OpenAiResponsesDecoder implements StreamDecoder {
                   ),
                 );
               }
+            } else if (outputItem?.type === 'message' && Array.isArray(outputItem.content)) {
+              for (const part of outputItem.content as Array<Record<string, unknown>>) {
+                if (part && part.type === 'refusal') {
+                  this.sawRefusal = true;
+                }
+              }
             }
           }
         }
@@ -563,11 +957,27 @@ class OpenAiResponsesDecoder implements StreamDecoder {
           out.push({ type: 'usage', usage: parseResponsesUsage(resp.usage as Record<string, unknown>) });
         }
         const incompleteDetails = resp?.incomplete_details as Record<string, unknown> | undefined;
-        if (
+        const incompleteReason =
+          typeof incompleteDetails?.reason === 'string' ? incompleteDetails.reason : undefined;
+        if (resp?.status === 'failed') {
+          this.stopReason = 'error';
+        } else if (resp?.status === 'cancelled') {
+          this.stopReason = 'cancelled';
+        } else if (
+          incompleteReason === 'content_filter' ||
+          incompleteReason === 'refusal' ||
+          incompleteReason === 'safety' ||
+          incompleteReason === 'pause_turn'
+        ) {
+          this.stopReason = 'error';
+        } else if (
           eventType === 'response.incomplete' ||
-          (resp?.status === 'incomplete' && incompleteDetails?.reason === 'max_output_tokens')
+          resp?.status === 'incomplete' ||
+          incompleteReason === 'max_output_tokens'
         ) {
           this.stopReason = 'length';
+        } else if (this.sawRefusal) {
+          this.stopReason = 'error';
         }
         this.finished = true;
         return out;
@@ -577,7 +987,7 @@ class OpenAiResponsesDecoder implements StreamDecoder {
       case 'error': {
         const resp = data.response as Record<string, unknown> | undefined;
         const errPayload = resp?.error ?? data.error ?? data;
-        const msg = pickErrorMessage(errPayload) ?? 'Responses stream error';
+        const msg = redactApiKey(pickErrorMessage(errPayload) ?? 'Responses stream error', this.apiKey);
         throw new ProviderError(msg, null, true, this.providerId);
       }
 
@@ -588,26 +998,36 @@ class OpenAiResponsesDecoder implements StreamDecoder {
 
   finish(): { events: StreamEvent[]; stopReason: DoneReason } {
     const events: StreamEvent[] = [...this.thinkSplitter.finish()];
-    const remaining = [...this.callsByIndex.values()]
-      .filter((c) => !c.emitted)
-      .sort((a, b) => a.outputIndex - b.outputIndex);
-    for (const c of remaining) {
-      if (!isValidFunctionName(c.name)) {
-        throw new ProviderError('Model response included an invalid function name', 502, false, this.providerId);
+    const truncatedEof = !this.finished && !this.stopReason;
+    if (!truncatedEof && this.stopReason !== 'length' && this.stopReason !== 'error' && this.stopReason !== 'cancelled') {
+      const remaining = [...this.callsByIndex.values()]
+        .filter((c) => !c.emitted)
+        .sort((a, b) => a.outputIndex - b.outputIndex);
+      for (const c of remaining) {
+        if (!isValidFunctionName(c.name)) {
+          throw new ProviderError('Model response included an invalid function name', 502, false, this.providerId);
+        }
+        c.emitted = true;
+        this.emittedToolCalls++;
+        events.push({
+          type: 'tool-call',
+          call: {
+            id: c.callId || makeCallId(),
+            name: c.name,
+            arguments: parseToolArgs(c.args),
+          },
+        });
       }
-      c.emitted = true;
-      this.emittedToolCalls++;
-      events.push({
-        type: 'tool-call',
-        call: {
-          id: c.callId || makeCallId(),
-          name: c.name,
-          arguments: parseToolArgs(c.args),
-        },
-      });
     }
     const stopReason: DoneReason =
-      this.stopReason ?? (this.emittedToolCalls > 0 ? 'tool_calls' : 'stop');
+      this.stopReason ??
+      (truncatedEof
+        ? 'error'
+        : this.sawRefusal
+          ? 'error'
+          : this.emittedToolCalls > 0
+            ? 'tool_calls'
+            : 'stop');
     return { events, stopReason };
   }
 }
@@ -707,15 +1127,62 @@ export function createOpenAiResponsesProvider(
         } else if (instructions !== undefined) {
           payload.instructions = instructions;
         }
-        const sortedPayloadTools =
-          req.tools && req.tools.length > 0
-            ? sortToolsDeterministically(req.tools, req.toolOrder).map((t) => ({
-                type: 'function',
-                name: t.name,
-                description: t.description,
-                parameters: t.parameters,
-              }))
-            : undefined;
+        const hasStrippableSystem = req.messages.some(
+          (m) =>
+            m.role === 'system' &&
+            (m.volatileTail === true ||
+              isCompactionSummarySystemContent(m.content) ||
+              (typeof m.cachePrefixLength === 'number' &&
+                m.cachePrefixLength > 0 &&
+                m.cachePrefixLength < m.content.length)),
+        );
+        const staticSys = extractStaticSystemPrompt(req.messages);
+        const keyInstructions = hasStrippableSystem ? (staticSys || instructions) : instructions;
+        const firstUser = req.messages.find((m): m is Extract<ChatMessage, { role: 'user' }> => m.role === 'user');
+        const firstUserKeyInput = !firstUser
+          ? null
+          : !firstUser.images || firstUser.images.length === 0
+            ? firstUser.content
+            : {
+                content: firstUser.content,
+                images: firstUser.images.map((img) => ({
+                  mimeType: img.mimeType,
+                  sha256: createHash('sha256').update(img.base64).digest('hex').slice(0, 16),
+                })),
+              };
+        const tenantKey =
+          typeof req.metadata?.tenantKey === 'string' && req.metadata.tenantKey.trim()
+            ? req.metadata.tenantKey.trim()
+            : typeof req.metadata?.userId === 'string' && req.metadata.userId.trim()
+              ? req.metadata.userId.trim()
+              : '';
+        const rawAgentId = typeof req.metadata?.agentId === 'string' ? req.metadata.agentId.trim() : '';
+        const rawBotId = typeof req.metadata?.botId === 'string' ? req.metadata.botId.trim() : '';
+        const hasAgentId = rawAgentId.length > 0;
+        const isGroupSpeaker = Boolean(rawBotId && rawAgentId && rawBotId !== rawAgentId);
+        const reqScenario = typeof req.metadata?.scenario === 'string' ? req.metadata.scenario : '';
+        const isCohortEligibleScenario = !reqScenario || reqScenario === 'chat' || reqScenario === 'voiceCall';
+        const isIsolatedWorker =
+          typeof req.metadata?.subagentId === 'string' &&
+          req.metadata.subagentId.trim().length > 0 &&
+          req.metadata?.forkShareParentCache !== true;
+        const useCohortKey =
+          Boolean(req.promptCache) &&
+          !isCodexBackend &&
+          process.env.ROKBOT_COHORT_CACHE_KEY !== '0' &&
+          tenantKey.length > 0 &&
+          req.metadata?.sidecar !== true &&
+          !isIsolatedWorker &&
+          !isGroupSpeaker &&
+          isCohortEligibleScenario &&
+          hasAgentId &&
+          staticSys.length >= 512;
+        const { mappedTools: sortedPayloadTools, toolsDigest } = resolveMappedToolsAndDigest(
+          req.tools,
+          req.toolOrder,
+          req.baseToolCount,
+          useCohortKey,
+        );
         if (sortedPayloadTools) {
           payload.tools = sortedPayloadTools;
         }
@@ -740,44 +1207,15 @@ export function createOpenAiResponsesProvider(
           payload.reasoning = { effort: level };
         }
 
-        const hasStrippableSystem = req.messages.some(
-          (m) => m.role === 'system' && (m.volatileTail === true || isCompactionSummarySystemContent(m.content)),
-        );
-        const staticSys = extractStaticSystemPrompt(req.messages);
-        const keyInstructions = hasStrippableSystem ? (staticSys || instructions) : instructions;
-        const firstUser = input.find((item) => item.type === 'message' && item.role === 'user');
-        const tenantKey =
-          typeof req.metadata?.tenantKey === 'string' && req.metadata.tenantKey.trim()
-            ? req.metadata.tenantKey.trim()
-            : typeof req.metadata?.userId === 'string' && req.metadata.userId.trim()
-              ? req.metadata.userId.trim()
-              : '';
-        const hasAgentId =
-          typeof req.metadata?.agentId === 'string' && req.metadata.agentId.trim().length > 0;
-        const reqScenario = typeof req.metadata?.scenario === 'string' ? req.metadata.scenario : '';
-        const isCohortEligibleScenario = !reqScenario || reqScenario === 'chat' || reqScenario === 'voiceCall';
-        const isIsolatedWorker =
-          typeof req.metadata?.subagentId === 'string' &&
-          req.metadata.subagentId.trim().length > 0 &&
-          req.metadata?.forkShareParentCache !== true;
-        const toolsDigest = sortedPayloadTools
-          ? createHash('sha256').update(JSON.stringify(sortedPayloadTools)).digest('hex').slice(0, 24)
-          : undefined;
         if (req.promptCache) {
           const cacheKey = isCodexBackend
-            ? computeCodexSessionId(req.model, keyInstructions, firstUser?.content ?? null, req.metadata)
-            : process.env.ROKBOT_COHORT_CACHE_KEY !== '0' &&
-                tenantKey.length > 0 &&
-                req.metadata?.sidecar !== true &&
-                !isIsolatedWorker &&
-                isCohortEligibleScenario &&
-                hasAgentId &&
-                staticSys.length >= 512
-              ? computeCohortPromptCacheKey(req.model, staticSys, req.metadata, toolsDigest)
+            ? computeCodexSessionId(req.model, keyInstructions, firstUserKeyInput, req.metadata)
+            : useCohortKey
+              ? getCachedCohortPromptCacheKey(req.model, staticSys, req.metadata, tenantKey, toolsDigest)
               : computeSessionPromptCacheKey(
                   req.model,
                   keyInstructions,
-                  firstUser?.content ?? null,
+                  firstUserKeyInput,
                   req.metadata,
                 );
           payload.prompt_cache_key = cacheKey;
@@ -794,7 +1232,7 @@ export function createOpenAiResponsesProvider(
           }
         } else {
           lastSessionId = isCodexBackend
-            ? computeCodexSessionId(req.model, keyInstructions, firstUser?.content ?? null, req.metadata)
+            ? computeCodexSessionId(req.model, keyInstructions, firstUserKeyInput, req.metadata)
             : undefined;
         }
 
@@ -963,7 +1401,7 @@ export function createOpenAiResponsesProvider(
             }
           },
         },
-        new OpenAiResponsesDecoder(cfg.id, req.model),
+        new OpenAiResponsesDecoder(cfg.id, req.model, cfg.apiKey),
       );
     },
   };

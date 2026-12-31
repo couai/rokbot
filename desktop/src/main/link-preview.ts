@@ -1,5 +1,9 @@
+import type { LookupAddress } from 'node:dns';
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
+import { Readable } from 'node:stream';
 
 export interface DesktopLinkPreviewResult {
   url: string;
@@ -10,6 +14,13 @@ export interface DesktopLinkPreviewResult {
   hostname: string;
   imageDataUrl?: string;
   faviconDataUrl?: string;
+}
+
+export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+
+export interface SafePublicUrlResult {
+  url: URL;
+  addresses: LookupAddress[];
 }
 
 const PREVIEW_TTL_MS = 15 * 60_000;
@@ -34,6 +45,64 @@ const USER_AGENT =
 
 const previewCache = new Map<string, { expiresAt: number; value: { ok: boolean; preview: DesktopLinkPreviewResult | null } }>();
 
+export function clearLinkPreviewCache(): void {
+  previewCache.clear();
+}
+
+function parseIpv6Groups(ip: string): number[] | null {
+  let addr = ip.trim().toLowerCase();
+  const zoneIdx = addr.indexOf('%');
+  if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx);
+  if (!addr) return null;
+
+  let ipv4Tail: [number, number] | null = null;
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const v4Part = addr.slice(lastColon + 1);
+    if (!net.isIPv4(v4Part)) return null;
+    const octets = v4Part.split('.').map(Number);
+    ipv4Tail = [(octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!];
+    addr = addr.slice(0, lastColon);
+    if (addr.endsWith(':')) addr += '0';
+  }
+
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+      out.push(Number.parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  const left = parsePart(halves[0]!);
+  if (!left) return null;
+  const right = halves.length === 2 ? parsePart(halves[1]!) : [];
+  if (!right) return null;
+
+  const targetLen = ipv4Tail ? 6 : 8;
+  let groups: number[];
+  if (halves.length === 2) {
+    const missing = targetLen - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    if (left.length !== targetLen) return null;
+    groups = left;
+  }
+
+  return ipv4Tail ? [...groups, ipv4Tail[0], ipv4Tail[1]] : groups;
+}
+
+function groupsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map((p) => Number(p));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
@@ -44,18 +113,45 @@ function isPrivateIpv4(ip: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 192 && b === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
   if (a >= 224) return true;
   return false;
 }
 
 function isPrivateIpv6(rawIp: string): boolean {
-  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, '');
-  if (ip === '::' || ip === '::1') return true;
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice('::ffff:'.length);
-    if (net.isIPv4(mapped)) return isPrivateIpv4(mapped);
+  const cleaned = rawIp.toLowerCase().replace(/^\[|\]$/g, '');
+  const groups = parseIpv6Groups(cleaned);
+  if (!groups || groups.length !== 8) return true;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return isPrivateIpv4(groupsToIpv4(g6, g7));
   }
-  if (/^fc|^fd|^fe8|^fe9|^fea|^feb/.test(ip)) return true;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    if (g6 === 0 && (g7 === 0 || g7 === 1)) return true;
+    return isPrivateIpv4(groupsToIpv4(g6, g7));
+  }
+  if (g0 === 0x0064 && g1 === 0xff9b) {
+    if (g2 === 1) return true;
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      return isPrivateIpv4(groupsToIpv4(g6, g7));
+    }
+  }
+  if (g0 === 0x2002) {
+    return isPrivateIpv4(groupsToIpv4(g1, g2));
+  }
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  if ((g0 & 0xfe00) === 0xfc00) return true;
   return false;
 }
 
@@ -67,7 +163,26 @@ function isBlockedIpAddress(ip: string): boolean {
   return true;
 }
 
-async function assertSafePublicUrl(rawUrl: string): Promise<URL | null> {
+function isFakeIpDnsEntry(entry: { address: string; family?: number }): boolean {
+  const cleaned = entry.address.trim();
+  if (!net.isIPv4(cleaned)) return false;
+  const parts = cleaned.split('.').map(Number);
+  return parts[0] === 198 && (parts[1] === 18 || parts[1] === 19);
+}
+
+function toLookupAddress(entry: { address: string; family?: number }): LookupAddress {
+  const family = entry.family === 4 || entry.family === 6 ? entry.family : net.isIPv6(entry.address) ? 6 : 4;
+  return { address: entry.address, family };
+}
+
+function normalizeUrlHostname(parsed: URL): string {
+  return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+}
+
+export async function assertSafePublicUrl(
+  rawUrl: string,
+  lookupFn?: DnsLookupFn,
+): Promise<SafePublicUrlResult | null> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -76,23 +191,104 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL | null> {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   if (parsed.username || parsed.password) return null;
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+  const host = normalizeUrlHostname(parsed);
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host.endsWith('.internal')
+  ) {
     return null;
   }
   if (net.isIP(host)) {
-    return isBlockedIpAddress(host) ? null : parsed;
+    if (isBlockedIpAddress(host)) return null;
+    return {
+      url: parsed,
+      addresses: [{ address: host, family: net.isIPv6(host) ? 6 : 4 }],
+    };
   }
   try {
-    const records = await dns.lookup(host, { all: true, verbatim: true });
+    const records = lookupFn
+      ? await lookupFn(host)
+      : await dns.lookup(host, { all: true, verbatim: true });
     if (!records.length) return null;
+    const allFakeIpDns = records.every(isFakeIpDnsEntry);
+    const addresses: LookupAddress[] = [];
     for (const rec of records) {
-      if (isBlockedIpAddress(rec.address)) return null;
+      if (!allFakeIpDns && isBlockedIpAddress(rec.address)) return null;
+      addresses.push(toLookupAddress(rec));
     }
-    return parsed;
+    return { url: parsed, addresses };
   } catch {
     return null;
   }
+}
+
+export function createPinnedFetch(
+  addresses: LookupAddress[],
+): (input: string | URL, init?: RequestInit) => Promise<Response> {
+  return async (input, init = {}) => {
+    if (init.signal?.aborted) {
+      throw init.signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
+    }
+    const parsed = input instanceof URL ? input : new URL(input);
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const requestHeaders: http.OutgoingHttpHeaders = {};
+    new Headers(init.headers).forEach((value, key) => {
+      requestHeaders[key] = value;
+    });
+
+    const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      const req = transport.request(
+        parsed,
+        {
+          method: init.method ?? 'GET',
+          agent: false,
+          signal: init.signal ?? undefined,
+          headers: requestHeaders,
+          ...(addresses.length > 0
+            ? {
+                lookup: (_host, options, cb) => {
+                  if (options.all) {
+                    cb(null, addresses);
+                    return;
+                  }
+                  const preferred =
+                    options.family === 4 || options.family === 6
+                      ? addresses.find((addr) => addr.family === options.family) ?? addresses[0]!
+                      : addresses[0]!;
+                  cb(null, preferred.address, preferred.family);
+                },
+              }
+            : {}),
+        },
+        resolve,
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+    const status = res.statusCode ?? 502;
+    const headers = new Headers();
+    for (const [key, val] of Object.entries(res.headers)) {
+      if (Array.isArray(val)) {
+        for (const item of val) headers.append(key, item);
+      } else if (typeof val === 'string') {
+        headers.set(key, val);
+      }
+    }
+
+    if ((status >= 300 && status < 400) || status === 204 || status === 205 || status === 304) {
+      res.destroy();
+      return new Response(null, { status, headers });
+    }
+
+    const body = Readable.toWeb(res) as ReadableStream<Uint8Array<ArrayBuffer>>;
+    return new Response(body, { status, headers });
+  };
 }
 
 async function readBodyCapped(resp: Response, maxBytes: number): Promise<Buffer | null> {
@@ -124,20 +320,29 @@ async function readBodyCapped(resp: Response, maxBytes: number): Promise<Buffer 
   return Buffer.concat(chunks);
 }
 
-async function fetchSafeWithRedirects(
-  initialUrl: string,
+export async function fetchSafeWithRedirects(
+  initialTarget: string | SafePublicUrlResult,
   timeoutMs: number,
   maxBytes: number,
   accept: string,
+  opts?: {
+    lookupFn?: DnsLookupFn;
+    pinnedFetchFactory?: (addresses: LookupAddress[]) => (input: string | URL, init?: RequestInit) => Promise<Response>;
+  },
 ): Promise<{ finalUrl: string; contentType: string; buffer: Buffer } | null> {
-  let current = initialUrl;
+  let current: string | SafePublicUrlResult = initialTarget;
+  const makeFetch = opts?.pinnedFetchFactory ?? createPinnedFetch;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const safeUrl = await assertSafePublicUrl(current);
-    if (!safeUrl) return null;
+    const safeTarget =
+      typeof current === 'string'
+        ? await assertSafePublicUrl(current, opts?.lookupFn)
+        : current;
+    if (!safeTarget) return null;
+    const pinnedFetch = makeFetch(safeTarget.addresses);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const resp = await fetch(safeUrl.toString(), {
+      const resp = await pinnedFetch(safeTarget.url.toString(), {
         method: 'GET',
         redirect: 'manual',
         signal: ctrl.signal,
@@ -151,7 +356,7 @@ async function fetchSafeWithRedirects(
         const loc = resp.headers.get('location');
         await resp.body?.cancel().catch(() => undefined);
         if (!loc || hop === MAX_REDIRECTS) return null;
-        current = new URL(loc, safeUrl).toString();
+        current = new URL(loc, safeTarget.url).toString();
         continue;
       }
       if (!resp.ok) {
@@ -161,7 +366,7 @@ async function fetchSafeWithRedirects(
       const contentType = (resp.headers.get('content-type') || '').toLowerCase();
       const buffer = await readBodyCapped(resp, maxBytes);
       if (!buffer) return null;
-      return { finalUrl: safeUrl.toString(), contentType, buffer };
+      return { finalUrl: safeTarget.url.toString(), contentType, buffer };
     } catch {
       return null;
     } finally {
@@ -171,15 +376,22 @@ async function fetchSafeWithRedirects(
   return null;
 }
 
-function decodeHtmlEntities(raw: string): string {
+function safeFromCodePoint(cp: number): string {
+  if (!Number.isInteger(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    return '\uFFFD';
+  }
+  return String.fromCodePoint(cp);
+}
+
+export function decodeHtmlEntities(raw: string): string {
   return raw
     .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => safeFromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => safeFromCodePoint(parseInt(dec, 10)))
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -207,8 +419,15 @@ function resolveMaybeUrl(candidate: string | undefined, baseUrl: string): string
   }
 }
 
-async function fetchImageAsDataUrl(url: string, maxBytes: number): Promise<string | undefined> {
-  const fetched = await fetchSafeWithRedirects(url, 3000, maxBytes, 'image/*,*/*;q=0.5');
+async function fetchImageAsDataUrl(
+  url: string,
+  maxBytes: number,
+  fetchOpts?: {
+    lookupFn?: DnsLookupFn;
+    pinnedFetchFactory?: (addresses: LookupAddress[]) => (input: string | URL, init?: RequestInit) => Promise<Response>;
+  },
+): Promise<string | undefined> {
+  const fetched = await fetchSafeWithRedirects(url, 3000, maxBytes, 'image/*,*/*;q=0.5', fetchOpts);
   if (!fetched || fetched.buffer.length === 0) return undefined;
   const rawMime = fetched.contentType.split(';')[0]?.trim() || '';
   let mime = rawMime;
@@ -256,6 +475,10 @@ function putCache(url: string, value: { ok: boolean; preview: DesktopLinkPreview
 
 export async function fetchDesktopLinkPreview(
   rawUrl: string,
+  opts?: {
+    lookupFn?: DnsLookupFn;
+    pinnedFetchFactory?: (addresses: LookupAddress[]) => (input: string | URL, init?: RequestInit) => Promise<Response>;
+  },
 ): Promise<{ ok: boolean; preview: DesktopLinkPreviewResult | null }> {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
   if (!trimmed) return { ok: false, preview: null };
@@ -265,17 +488,18 @@ export async function fetchDesktopLinkPreview(
     return cached.value;
   }
 
-  const safeTarget = await assertSafePublicUrl(trimmed);
+  const safeTarget = await assertSafePublicUrl(trimmed, opts?.lookupFn);
   if (!safeTarget) {
     return { ok: false, preview: null };
   }
 
-  const hostname = safeTarget.hostname.replace(/^www\./i, '');
+  const hostname = safeTarget.url.hostname.replace(/^www\./i, '');
   const htmlFetch = await fetchSafeWithRedirects(
-    safeTarget.toString(),
+    safeTarget,
     4500,
     MAX_HTML_BYTES,
     'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+    opts,
   );
 
   if (!htmlFetch) {
@@ -350,12 +574,12 @@ export async function fetchDesktopLinkPreview(
   const [faviconDataUrl, imageDataUrl] = await Promise.all([
     (async () => {
       for (const iconUrl of uniqueIcons) {
-        const data = await fetchImageAsDataUrl(iconUrl, MAX_FAVICON_BYTES);
+        const data = await fetchImageAsDataUrl(iconUrl, MAX_FAVICON_BYTES, opts);
         if (data) return data;
       }
       return undefined;
     })(),
-    imageCandidate ? fetchImageAsDataUrl(imageCandidate, MAX_IMAGE_BYTES) : Promise.resolve(undefined),
+    imageCandidate ? fetchImageAsDataUrl(imageCandidate, MAX_IMAGE_BYTES, opts) : Promise.resolve(undefined),
   ]);
 
   const preview: DesktopLinkPreviewResult = {

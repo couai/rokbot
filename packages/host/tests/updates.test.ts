@@ -653,7 +653,7 @@ describe('HostUpdatesService', () => {
       body: JSON.stringify({
         locale: 'ja-JP',
         pushCapable: true,
-        push: { provider: 'webhook', webhookUrl: `${pushBase}/admin-ja` },
+        push: { provider: 'fcm', deviceToken: 'tok-ja' },
       }),
     });
     expect(devPutAdmin.status).toBe(200);
@@ -666,7 +666,7 @@ describe('HostUpdatesService', () => {
       body: JSON.stringify({
         locale: 'en-US',
         pushCapable: true,
-        push: { provider: 'webhook', webhookUrl: `${pushBase}/member-en` },
+        push: { provider: 'fcm', deviceToken: 'tok-en' },
       }),
     });
     expect(devPutMember.status).toBe(200);

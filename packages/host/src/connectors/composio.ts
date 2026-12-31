@@ -2,7 +2,7 @@ import type { ConnectorToolDef } from '@rokbot/protocol';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest } from '../util/http.js';
-import { assertSafeEndpointUrlSync, assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
+import { assertSafeEndpointUrlSync, assertSafeFetchUrl, readBoundedResponseText, type DnsLookupFn } from '../util/ssrf.js';
 import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from '../util/vault-crypto.js';
 
 const DEFAULT_COMPOSIO_BASE_URL = 'https://backend.composio.dev/api/v3.1';
@@ -164,8 +164,18 @@ export class ComposioGatewayManager {
 
   private async requestJson(
     pathAndQuery: string,
-    init: { method?: string; body?: unknown } = {},
+    init: { method?: string; body?: unknown; signal?: AbortSignal } = {},
   ): Promise<unknown> {
+    if (init.signal?.aborted) {
+      const reason = init.signal.reason;
+      if (reason instanceof Error && (reason.name === 'AbortError' || reason.name === 'TimeoutError')) {
+        throw reason;
+      }
+      throw Object.assign(
+        new Error(typeof reason === 'string' && reason.trim() ? reason : 'Composio request aborted'),
+        { name: 'AbortError' },
+      );
+    }
     const cfg = this.readResolvedConfig();
     if (!cfg.apiKey) {
       throw badRequest('Composio API key is not configured');
@@ -185,13 +195,19 @@ export class ComposioGatewayManager {
       headers['Content-Type'] = 'application/json';
       bodyStr = JSON.stringify(init.body);
     }
+    const timeoutSignal = AbortSignal.timeout(30_000);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
     const resp = await this.fetchImpl(url, {
       method: init.method ?? 'GET',
       headers,
       ...(bodyStr !== undefined ? { body: bodyStr } : {}),
       redirect: 'error',
+      signal,
     });
-    const text = await resp.text();
+    const { text } = await readBoundedResponseText(resp, 2 * 1024 * 1024, {
+      throwOnExceed: true,
+      label: 'Composio response',
+    });
     let parsed: unknown = null;
     try {
       parsed = text ? JSON.parse(text) : null;
@@ -363,6 +379,7 @@ export class ComposioGatewayManager {
     userId: string;
     connectedAccountId?: string;
     args: Record<string, unknown>;
+    signal?: AbortSignal;
   }): Promise<{ output: unknown; isError?: boolean }> {
     const resp = (await this.requestJson(`/tools/execute/${encodeURIComponent(params.toolSlug)}`, {
       method: 'POST',
@@ -371,6 +388,7 @@ export class ComposioGatewayManager {
         ...(params.connectedAccountId ? { connected_account_id: params.connectedAccountId } : {}),
         arguments: params.args,
       },
+      signal: params.signal,
     })) as Record<string, unknown>;
     const successful = resp?.successful !== false;
     const data = resp?.data !== undefined ? resp.data : resp;

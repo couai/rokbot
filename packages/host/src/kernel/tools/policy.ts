@@ -377,7 +377,16 @@ export function adaptToolSpecForExecutionEnv(spec: ToolSpec, caps: ResolvedExecu
       return spec;
   }
 }
-export const BOX_MUTATING_TOOLS = new Set(['box_exec', 'await_shell', 'box_write_file', 'box_edit_file', 'box_apply_patch', 'box_apply_edits', 'box_mkdir']);
+export const BOX_MUTATING_TOOLS = new Set([
+  'box_exec',
+  'await_shell',
+  'box_write_file',
+  'box_edit_file',
+  'box_apply_patch',
+  'box_apply_edits',
+  'box_mkdir',
+  'RollbackTurnFiles',
+]);
 export const BOX_READ_ONLY_TOOLS = new Set([
   'box_list_files',
   'box_read_file',

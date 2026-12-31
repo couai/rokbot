@@ -154,8 +154,88 @@ function extractEntryIndexData(entry: TolerantTranscriptEntry): {
   return { role, bodyText: clean, mediaItems };
 }
 
+const CJK_CHAR_RE = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+const BACKFILL_BATCH_SIZE = 500;
+const KNOWN_MEDIA_KINDS = ['image', 'video', 'audio'] as const;
+const MAX_SEARCH_QUERY_CHARS = 2048;
+const MAX_SEARCH_QUERY_TOKENS = 32;
+
+function escapeLikePattern(token: string): string {
+  return token.replace(/[\\%_]/g, '\\$&');
+}
+
+type MessageRow = {
+  agent_id: string;
+  entry_id: string;
+  seq: number;
+  role: string;
+  clean_text: string;
+  timestamp_ms: number;
+  topic_epoch: number;
+  current_topic_epoch: number;
+};
+
+type MediaRow = {
+  agent_id: string;
+  entry_id: string;
+  file_path: string;
+  file_name: string;
+  mime_type: string;
+  media_kind: string;
+  timestamp_ms: number;
+};
+
+function tokenizeQuery(raw: string): { tokens: string[]; hasCjk: boolean } {
+  const trimmed = raw.trim().slice(0, MAX_SEARCH_QUERY_CHARS);
+  if (!trimmed) return { tokens: [], hasCjk: false };
+  const tokens = trimmed
+    .toLowerCase()
+    .split(/\s+/)
+    .map((t) => t.replace(/["'*^(){}[\]]/g, ''))
+    .filter(Boolean)
+    .slice(0, MAX_SEARCH_QUERY_TOKENS);
+  const hasCjk = tokens.some((t) => CJK_CHAR_RE.test(t));
+  return { tokens, hasCjk };
+}
+
+function buildFtsPrefixQuery(tokens: string[]): string {
+  return tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' AND ');
+}
+
+function buildMediaKindClause(kinds?: Set<string> | null): { empty: boolean; sql: string; args: unknown[] } {
+  if (!kinds) return { empty: false, sql: '', args: [] };
+  if (kinds.size === 0) return { empty: true, sql: '', args: [] };
+
+  const includesFile = kinds.has('file');
+  const includedKnown = KNOWN_MEDIA_KINDS.filter((k) => kinds.has(k));
+  if (!includesFile) {
+    if (includedKnown.length === 0) return { empty: true, sql: '', args: [] };
+    return {
+      empty: false,
+      sql: ` AND media_kind IN (${includedKnown.map(() => '?').join(',')})`,
+      args: [...includedKnown],
+    };
+  }
+
+  const excludedKnown = KNOWN_MEDIA_KINDS.filter((k) => !kinds.has(k));
+  if (excludedKnown.length === 0) {
+    return { empty: false, sql: '', args: [] };
+  }
+  return {
+    empty: false,
+    sql: ` AND media_kind NOT IN (${excludedKnown.map(() => '?').join(',')})`,
+    args: [...excludedKnown],
+  };
+}
+
 export class SearchIndex {
   private ftsAvailable = false;
+  private insertMessageStmt!: Database.Statement;
+  private insertMediaStmt!: Database.Statement;
+  private deleteMessageStmt!: Database.Statement;
+  private deleteMediaStmt!: Database.Statement;
+  private deleteAgentMessagesStmt!: Database.Statement;
+  private deleteAgentMediaStmt!: Database.Statement;
 
   constructor(private readonly db: Database.Database) {
     this.initSchema();
@@ -293,7 +373,35 @@ export class SearchIndex {
       // ignore if attachments table not created yet
     }
 
+    this.prepareStatements();
     this.backfillIfNeeded();
+  }
+
+  private prepareStatements(): void {
+    this.insertMessageStmt = this.db.prepare(
+      `INSERT INTO search_messages (agent_id, entry_id, seq, role, clean_text, timestamp_ms, content_hash, topic_epoch)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(agent_id, entry_id) DO UPDATE SET
+         seq = excluded.seq,
+         role = excluded.role,
+         clean_text = excluded.clean_text,
+         timestamp_ms = excluded.timestamp_ms,
+         content_hash = excluded.content_hash,
+         topic_epoch = excluded.topic_epoch`,
+    );
+    this.insertMediaStmt = this.db.prepare(
+      `INSERT INTO search_media (agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(agent_id, entry_id, file_path) DO UPDATE SET
+         file_name = excluded.file_name,
+         mime_type = excluded.mime_type,
+         media_kind = excluded.media_kind,
+         timestamp_ms = excluded.timestamp_ms`,
+    );
+    this.deleteMessageStmt = this.db.prepare('DELETE FROM search_messages WHERE agent_id = ? AND entry_id = ?');
+    this.deleteMediaStmt = this.db.prepare('DELETE FROM search_media WHERE agent_id = ? AND entry_id = ?');
+    this.deleteAgentMessagesStmt = this.db.prepare('DELETE FROM search_messages WHERE agent_id = ?');
+    this.deleteAgentMediaStmt = this.db.prepare('DELETE FROM search_media WHERE agent_id = ?');
   }
 
   private backfillIfNeeded(): void {
@@ -323,17 +431,26 @@ export class SearchIndex {
     }
     const existingCnt = (this.db.prepare('SELECT COUNT(*) AS cnt FROM search_messages').get() as { cnt: number }).cnt;
     if (existingCnt > 0) return;
-    const rows = this.db
-      .prepare(
-        `SELECT agent_id, id, seq, timestamp_ms, COALESCE(topic_epoch, 0) AS topic_epoch, payload_json
-         FROM transcript_entries
-         WHERE branched = 0 AND kind IN ('message', 'send-message', 'agent-message', 'user-attachment')
-         ORDER BY seq ASC`,
-      )
-      .all() as { agent_id: string; id: string; seq: number; timestamp_ms: number; topic_epoch: number; payload_json: string }[];
-    if (rows.length === 0) return;
-    const tx = this.db.transaction(() => {
-      for (const r of rows) {
+    type BackfillRow = {
+      _rowid: number;
+      agent_id: string;
+      id: string;
+      seq: number;
+      timestamp_ms: number;
+      topic_epoch: number;
+      payload_json: string;
+    };
+    const selectStmt = this.db.prepare(
+      `SELECT rowid AS _rowid, agent_id, id, seq, timestamp_ms, COALESCE(topic_epoch, 0) AS topic_epoch, payload_json
+       FROM transcript_entries
+       WHERE rowid > ?
+         AND branched = 0
+         AND kind IN ('message', 'send-message', 'agent-message', 'user-attachment')
+       ORDER BY rowid ASC
+       LIMIT ?`,
+    );
+    const batchTx = this.db.transaction((batch: BackfillRow[]) => {
+      for (const r of batch) {
         try {
           const entry = JSON.parse(r.payload_json) as TolerantTranscriptEntry;
           this.indexTranscriptEntry(
@@ -346,7 +463,20 @@ export class SearchIndex {
         }
       }
     });
-    tx();
+
+    // Stream transcript_entries in bounded keyset batches so boot never buffers the entire table
+    // and each write transaction releases the iterate() cursor before committing.
+    let lastRowid = Number.MIN_SAFE_INTEGER;
+    for (;;) {
+      const batch: BackfillRow[] = [];
+      for (const r of selectStmt.iterate(lastRowid, BACKFILL_BATCH_SIZE) as IterableIterator<BackfillRow>) {
+        batch.push(r);
+        lastRowid = r._rowid;
+      }
+      if (batch.length === 0) break;
+      batchTx(batch);
+      if (batch.length < BACKFILL_BATCH_SIZE) break;
+    }
   }
 
   indexTranscriptEntry(agentId: string, entry: TolerantTranscriptEntry, topicEpoch?: number): void {
@@ -369,19 +499,7 @@ export class SearchIndex {
     const hash = sha256Hex(Buffer.from(extracted.bodyText, 'utf8'));
 
     if (extracted.bodyText) {
-      this.db
-        .prepare(
-          `INSERT INTO search_messages (agent_id, entry_id, seq, role, clean_text, timestamp_ms, content_hash, topic_epoch)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(agent_id, entry_id) DO UPDATE SET
-             seq = excluded.seq,
-             role = excluded.role,
-             clean_text = excluded.clean_text,
-             timestamp_ms = excluded.timestamp_ms,
-             content_hash = excluded.content_hash,
-             topic_epoch = excluded.topic_epoch`,
-        )
-        .run(agentId, entryId, seq, extracted.role, extracted.bodyText, ts, hash, epoch);
+      this.insertMessageStmt.run(agentId, entryId, seq, extracted.role, extracted.bodyText, ts, hash, epoch);
     }
 
     for (const m of extracted.mediaItems) {
@@ -392,28 +510,165 @@ export class SearchIndex {
           : m.mime.startsWith('audio/')
             ? 'audio'
             : 'file';
-      this.db
-        .prepare(
-          `INSERT INTO search_media (agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(agent_id, entry_id, file_path) DO UPDATE SET
-             file_name = excluded.file_name,
-             mime_type = excluded.mime_type,
-             media_kind = excluded.media_kind,
-             timestamp_ms = excluded.timestamp_ms`,
-        )
-        .run(agentId, entryId, m.path, m.name, m.mime, kind, ts);
+      this.insertMediaStmt.run(agentId, entryId, m.path, m.name, m.mime, kind, ts);
     }
   }
 
   removeTranscriptEntry(agentId: string, entryId: string): void {
-    this.db.prepare('DELETE FROM search_messages WHERE agent_id = ? AND entry_id = ?').run(agentId, entryId);
-    this.db.prepare('DELETE FROM search_media WHERE agent_id = ? AND entry_id = ?').run(agentId, entryId);
+    this.deleteMessageStmt.run(agentId, entryId);
+    this.deleteMediaStmt.run(agentId, entryId);
   }
 
   removeAgent(agentId: string): void {
-    this.db.prepare('DELETE FROM search_messages WHERE agent_id = ?').run(agentId);
-    this.db.prepare('DELETE FROM search_media WHERE agent_id = ?').run(agentId);
+    this.deleteAgentMessagesStmt.run(agentId);
+    this.deleteAgentMediaStmt.run(agentId);
+  }
+
+  private queryMessagesFts(opts: {
+    ftsExpr: string;
+    placeholders: string;
+    seqFilter: string;
+    agentJoin: string;
+    currentEpochExpr: string;
+    epochFilter: string;
+    baseArgs: unknown[];
+    singleAgentId?: string;
+    perBotCap: number;
+    limit: number;
+    offset: number;
+  }): { rows: MessageRow[]; ok: boolean } {
+    try {
+      const applyCap = !opts.singleAgentId && Number.isFinite(opts.perBotCap);
+      if (applyCap) {
+        // Compute bm25() in fts_hits first; SQLite forbids FTS auxiliary functions inside OVER (...).
+        const sql = `
+          WITH fts_hits AS (
+            SELECT
+              m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms,
+              COALESCE(m.topic_epoch, 0) AS topic_epoch,
+              ${opts.currentEpochExpr} AS current_topic_epoch,
+              bm25(messages_fts) AS rank_score
+            FROM messages_fts f
+            JOIN search_messages m ON m.row_id = f.rowid${opts.agentJoin}
+            WHERE messages_fts MATCH ? AND m.agent_id IN (${opts.placeholders})${opts.seqFilter}${opts.epochFilter}
+          ),
+          ranked AS (
+            SELECT
+              agent_id, entry_id, seq, role, clean_text, timestamp_ms, topic_epoch, current_topic_epoch, rank_score,
+              ROW_NUMBER() OVER (
+                PARTITION BY agent_id
+                ORDER BY rank_score, timestamp_ms DESC, seq DESC
+              ) AS rn
+            FROM fts_hits
+          )
+          SELECT agent_id, entry_id, seq, role, clean_text, timestamp_ms, topic_epoch, current_topic_epoch
+          FROM ranked
+          WHERE rn <= ?
+          ORDER BY rank_score, timestamp_ms DESC, seq DESC
+          LIMIT ? OFFSET ?`;
+        const rows = this.db
+          .prepare(sql)
+          .all(opts.ftsExpr, ...opts.baseArgs, opts.perBotCap, opts.limit, opts.offset) as MessageRow[];
+        return { rows, ok: true };
+      }
+
+      const orderClause = opts.singleAgentId
+        ? 'ORDER BY m.seq DESC'
+        : 'ORDER BY bm25(messages_fts), m.timestamp_ms DESC, m.seq DESC';
+      const rows = this.db
+        .prepare(
+          `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms,
+                  COALESCE(m.topic_epoch, 0) AS topic_epoch,
+                  ${opts.currentEpochExpr} AS current_topic_epoch
+           FROM messages_fts f
+           JOIN search_messages m ON m.row_id = f.rowid${opts.agentJoin}
+           WHERE messages_fts MATCH ? AND m.agent_id IN (${opts.placeholders})${opts.seqFilter}${opts.epochFilter}
+           ${orderClause}
+           LIMIT ? OFFSET ?`,
+        )
+        .all(opts.ftsExpr, ...opts.baseArgs, opts.limit, opts.offset) as MessageRow[];
+      return { rows, ok: true };
+    } catch {
+      return { rows: [], ok: false };
+    }
+  }
+
+  private hasAnyMessagesFtsMatch(opts: {
+    ftsExpr: string;
+    placeholders: string;
+    seqFilter: string;
+    agentJoin: string;
+    epochFilter: string;
+    baseArgs: unknown[];
+  }): boolean {
+    try {
+      return Boolean(
+        this.db
+          .prepare(
+            `SELECT 1 FROM messages_fts f
+             JOIN search_messages m ON m.row_id = f.rowid${opts.agentJoin}
+             WHERE messages_fts MATCH ? AND m.agent_id IN (${opts.placeholders})${opts.seqFilter}${opts.epochFilter}
+             LIMIT 1`,
+          )
+          .get(opts.ftsExpr, ...opts.baseArgs),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private queryMessagesLike(opts: {
+    tokens: string[];
+    placeholders: string;
+    seqFilter: string;
+    agentJoin: string;
+    currentEpochExpr: string;
+    epochFilter: string;
+    baseArgs: unknown[];
+    singleAgentId?: string;
+    perBotCap: number;
+    limit: number;
+    offset: number;
+  }): MessageRow[] {
+    const likeClauses = opts.tokens.map(() => "LOWER(m.clean_text) LIKE ? ESCAPE '\\'").join(' AND ');
+    const likeParams = opts.tokens.map((t) => `%${escapeLikePattern(t)}%`);
+    const applyCap = !opts.singleAgentId && Number.isFinite(opts.perBotCap);
+    if (applyCap) {
+      const sql = `
+        WITH ranked AS (
+          SELECT
+            m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms,
+            COALESCE(m.topic_epoch, 0) AS topic_epoch,
+            ${opts.currentEpochExpr} AS current_topic_epoch,
+            ROW_NUMBER() OVER (
+              PARTITION BY m.agent_id
+              ORDER BY m.timestamp_ms DESC, m.seq DESC
+            ) AS rn
+          FROM search_messages m${opts.agentJoin}
+          WHERE m.agent_id IN (${opts.placeholders})${opts.seqFilter}${opts.epochFilter} AND ${likeClauses}
+        )
+        SELECT agent_id, entry_id, seq, role, clean_text, timestamp_ms, topic_epoch, current_topic_epoch
+        FROM ranked
+        WHERE rn <= ?
+        ORDER BY timestamp_ms DESC, seq DESC
+        LIMIT ? OFFSET ?`;
+      return this.db
+        .prepare(sql)
+        .all(...opts.baseArgs, ...likeParams, opts.perBotCap, opts.limit, opts.offset) as MessageRow[];
+    }
+
+    const orderClause = opts.singleAgentId ? 'ORDER BY m.seq DESC' : 'ORDER BY m.timestamp_ms DESC, m.seq DESC';
+    return this.db
+      .prepare(
+        `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms,
+                COALESCE(m.topic_epoch, 0) AS topic_epoch,
+                ${opts.currentEpochExpr} AS current_topic_epoch
+         FROM search_messages m${opts.agentJoin}
+         WHERE m.agent_id IN (${opts.placeholders})${opts.seqFilter}${opts.epochFilter} AND ${likeClauses}
+         ${orderClause}
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...opts.baseArgs, ...likeParams, opts.limit, opts.offset) as MessageRow[];
   }
 
   searchMessages(params: {
@@ -427,20 +682,21 @@ export class SearchIndex {
     includeArchived?: boolean;
   }): { matches: SearchMessageHit[]; nextCursor?: string; scannedUntilMs?: number; isComplete: boolean; nextBeforeSeq?: number } {
     const allowedIds = [...params.agentNamesById.keys()];
-    const trimmed = params.query.trim();
-    if (!trimmed || allowedIds.length === 0) {
+    const { tokens, hasCjk } = tokenizeQuery(params.query);
+    if (tokens.length === 0 || allowedIds.length === 0 || params.limit <= 0) {
       return { matches: [], isComplete: true };
     }
-    const tokens = trimmed
-      .toLowerCase()
-      .split(/\s+/)
-      .map((t) => t.replace(/["'*^(){}[\]]/g, ''))
-      .filter(Boolean);
-    if (tokens.length === 0) return { matches: [], isComplete: true };
 
+    const perBotCap = params.singleAgentId ? Number.POSITIVE_INFINITY : (params.perBotCap ?? 5);
+    if (perBotCap <= 0) {
+      return { matches: [], isComplete: true };
+    }
+
+    const offset = Math.max(0, params.cursorOffset);
+    const limit = params.limit;
     const placeholders = allowedIds.map(() => '?').join(',');
     const seqFilter = params.beforeSeq !== undefined ? ' AND m.seq < ?' : '';
-    const extraArgs: unknown[] = params.beforeSeq !== undefined ? [...allowedIds, params.beforeSeq] : [...allowedIds];
+    const baseArgs: unknown[] = params.beforeSeq !== undefined ? [...allowedIds, params.beforeSeq] : [...allowedIds];
     const hasAgentsTable = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get(),
     );
@@ -448,91 +704,152 @@ export class SearchIndex {
     const currentEpochExpr = hasAgentsTable ? 'COALESCE(a.current_topic_epoch, 0)' : '0';
     const epochFilter = params.includeArchived === true ? '' : ` AND m.topic_epoch = ${currentEpochExpr}`;
 
-    let rows: Array<{
-      agent_id: string;
-      entry_id: string;
-      seq: number;
-      role: string;
-      clean_text: string;
-      timestamp_ms: number;
-      topic_epoch: number;
-      current_topic_epoch: number;
-    }> = [];
-
+    let pageRows: MessageRow[] = [];
+    let hasMore = false;
     let usedFtsOrder = false;
-    if (this.ftsAvailable) {
-      try {
-        // Multi-token AND prefix match via FTS5, supplemented by LIKE if CJK/substring tokens require it.
-        // Single-agent conversation search orders strictly by seq DESC so beforeSeq pagination stays monotonic.
-        const ftsExpr = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' AND ');
-        const orderClause = params.singleAgentId
-          ? 'ORDER BY m.seq DESC'
-          : 'ORDER BY bm25(messages_fts), m.timestamp_ms DESC, m.seq DESC';
-        rows = this.db
-          .prepare(
-            `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms,
-                    COALESCE(m.topic_epoch, 0) AS topic_epoch,
-                    ${currentEpochExpr} AS current_topic_epoch
-             FROM messages_fts f
-             JOIN search_messages m ON m.row_id = f.rowid${agentJoin}
-             WHERE messages_fts MATCH ? AND m.agent_id IN (${placeholders})${seqFilter}${epochFilter}
-             ${orderClause}
-             LIMIT 1000`,
-          )
-          .all(ftsExpr, ...extraArgs) as typeof rows;
-        if (rows.length > 0 && !params.singleAgentId) usedFtsOrder = true;
-      } catch {
-        rows = [];
-      }
-    }
 
-    const hasCjkToken = tokens.some((t) => /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(t));
-    // Substring / CJK multi-token AND fallback when FTS returned empty, is disabled, or query contains CJK chars
-    if (rows.length === 0 || hasCjkToken) {
-      const likeClauses = tokens.map(() => 'LOWER(m.clean_text) LIKE ?').join(' AND ');
-      const likeParams = tokens.map((t) => `%${t}%`);
-      const likeRows = this.db
-        .prepare(
-          `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms,
-                  COALESCE(m.topic_epoch, 0) AS topic_epoch,
-                  ${currentEpochExpr} AS current_topic_epoch
-           FROM search_messages m${agentJoin}
-           WHERE m.agent_id IN (${placeholders})${seqFilter}${epochFilter} AND ${likeClauses}
-           ORDER BY m.timestamp_ms DESC, m.seq DESC
-           LIMIT 1000`,
-        )
-        .all(...extraArgs, ...likeParams) as typeof rows;
-      if (rows.length === 0) {
-        rows = likeRows;
-        usedFtsOrder = false;
+    if (!this.ftsAvailable) {
+      const likeRows = this.queryMessagesLike({
+        tokens,
+        placeholders,
+        seqFilter,
+        agentJoin,
+        currentEpochExpr,
+        epochFilter,
+        baseArgs,
+        singleAgentId: params.singleAgentId,
+        perBotCap,
+        limit: limit + 1,
+        offset,
+      });
+      hasMore = likeRows.length > limit;
+      pageRows = likeRows.slice(0, limit);
+    } else if (!hasCjk) {
+      const ftsExpr = buildFtsPrefixQuery(tokens);
+      const fts = this.queryMessagesFts({
+        ftsExpr,
+        placeholders,
+        seqFilter,
+        agentJoin,
+        currentEpochExpr,
+        epochFilter,
+        baseArgs,
+        singleAgentId: params.singleAgentId,
+        perBotCap,
+        limit: limit + 1,
+        offset,
+      });
+      if (fts.ok && fts.rows.length > 0) {
+        usedFtsOrder = !params.singleAgentId;
+        hasMore = fts.rows.length > limit;
+        pageRows = fts.rows.slice(0, limit);
+      } else if (
+        !fts.ok ||
+        offset === 0 ||
+        !this.hasAnyMessagesFtsMatch({ ftsExpr, placeholders, seqFilter, agentJoin, epochFilter, baseArgs })
+      ) {
+        const likeRows = this.queryMessagesLike({
+          tokens,
+          placeholders,
+          seqFilter,
+          agentJoin,
+          currentEpochExpr,
+          epochFilter,
+          baseArgs,
+          singleAgentId: params.singleAgentId,
+          perBotCap,
+          limit: limit + 1,
+          offset,
+        });
+        hasMore = likeRows.length > limit;
+        pageRows = likeRows.slice(0, limit);
+      }
+    } else {
+      // CJK query: try FTS5 up to needed = offset + limit + 1; only fall back to LIKE when FTS5
+      // returns fewer than needed rows (e.g. unsegmented mid-string CJK substrings).
+      const needed = offset + limit + 1;
+      const ftsExpr = buildFtsPrefixQuery(tokens);
+      const fts = this.queryMessagesFts({
+        ftsExpr,
+        placeholders,
+        seqFilter,
+        agentJoin,
+        currentEpochExpr,
+        epochFilter,
+        baseArgs,
+        singleAgentId: params.singleAgentId,
+        perBotCap,
+        limit: needed,
+        offset: 0,
+      });
+      if (fts.ok && fts.rows.length >= needed) {
+        usedFtsOrder = !params.singleAgentId;
+        hasMore = fts.rows.length > offset + limit;
+        pageRows = fts.rows.slice(offset, offset + limit);
+      } else if (!fts.ok || fts.rows.length === 0) {
+        const likeRows = this.queryMessagesLike({
+          tokens,
+          placeholders,
+          seqFilter,
+          agentJoin,
+          currentEpochExpr,
+          epochFilter,
+          baseArgs,
+          singleAgentId: params.singleAgentId,
+          perBotCap,
+          limit: limit + 1,
+          offset,
+        });
+        hasMore = likeRows.length > limit;
+        pageRows = likeRows.slice(0, limit);
       } else {
-        const seenKeys = new Set(rows.map((r) => `${r.agent_id}\0${r.entry_id}`));
-        for (const lr of likeRows) {
-          const k = `${lr.agent_id}\0${lr.entry_id}`;
-          if (!seenKeys.has(k)) {
-            seenKeys.add(k);
-            rows.push(lr);
-          }
+        const likeRows = this.queryMessagesLike({
+          tokens,
+          placeholders,
+          seqFilter,
+          agentJoin,
+          currentEpochExpr,
+          epochFilter,
+          baseArgs,
+          singleAgentId: params.singleAgentId,
+          perBotCap,
+          limit: needed,
+          offset: 0,
+        });
+        const merged: MessageRow[] = [];
+        const seenKeys = new Set<string>();
+        const countPerBot = new Map<string, number>();
+        for (const r of fts.rows) {
+          const k = `${r.agent_id}\0${r.entry_id}`;
+          if (seenKeys.has(k)) continue;
+          seenKeys.add(k);
+          countPerBot.set(r.agent_id, (countPerBot.get(r.agent_id) ?? 0) + 1);
+          merged.push(r);
+        }
+        for (const r of likeRows) {
+          const k = `${r.agent_id}\0${r.entry_id}`;
+          if (seenKeys.has(k)) continue;
+          const seen = countPerBot.get(r.agent_id) ?? 0;
+          if (seen >= perBotCap) continue;
+          seenKeys.add(k);
+          countPerBot.set(r.agent_id, seen + 1);
+          merged.push(r);
         }
         if (params.singleAgentId) {
-          rows.sort((a, b) => b.seq - a.seq);
+          merged.sort((a, b) => b.seq - a.seq);
         }
+        usedFtsOrder = !params.singleAgentId;
+        hasMore = offset + limit < merged.length;
+        pageRows = merged.slice(offset, offset + limit);
       }
     }
 
-    const hits: SearchMessageHit[] = [];
-    const countPerBot = new Map<string, number>();
-    const perBotCap = params.singleAgentId ? Number.POSITIVE_INFINITY : (params.perBotCap ?? 5);
     let scannedUntilMs: number | undefined;
-
-    for (const r of rows) {
+    const matches: SearchMessageHit[] = pageRows.map((r) => {
       scannedUntilMs = scannedUntilMs === undefined ? r.timestamp_ms : Math.min(scannedUntilMs, r.timestamp_ms);
-      const seen = countPerBot.get(r.agent_id) ?? 0;
-      if (seen >= perBotCap) continue;
-      countPerBot.set(r.agent_id, seen + 1);
       const { snippet, matchStart, matchEnd } = buildSnippet(r.clean_text, tokens);
       const archived = r.topic_epoch < r.current_topic_epoch;
-      hits.push({
+      return {
         kind: 'message',
         agentId: r.agent_id,
         agentName: params.agentNamesById.get(r.agent_id) ?? r.agent_id,
@@ -546,25 +863,100 @@ export class SearchIndex {
         timestampMs: r.timestamp_ms,
         topicEpoch: r.topic_epoch,
         ...(archived ? { archived: true } : {}),
-      });
-    }
+      };
+    });
 
-    const offset = Math.max(0, params.cursorOffset);
-    const page = hits.slice(offset, offset + params.limit);
-    const hasMore = offset + params.limit < hits.length;
-    const nextCursor = hasMore ? String(offset + params.limit) : undefined;
+    const nextCursor = hasMore ? String(offset + limit) : undefined;
     const nextBeforeSeq =
-      hasMore && page.length > 0 && params.singleAgentId && !usedFtsOrder
-        ? page[page.length - 1]!.seq
+      hasMore && matches.length > 0 && params.singleAgentId && !usedFtsOrder
+        ? matches[matches.length - 1]!.seq
         : undefined;
 
     return {
-      matches: page,
+      matches,
       ...(nextCursor ? { nextCursor } : {}),
       ...(scannedUntilMs !== undefined ? { scannedUntilMs } : {}),
       isComplete: !hasMore,
       ...(nextBeforeSeq !== undefined ? { nextBeforeSeq } : {}),
     };
+  }
+
+  private queryMediaFts(opts: {
+    ftsExpr: string;
+    placeholders: string;
+    kindSql: string;
+    kindArgs: unknown[];
+    allowedAgentIds: string[];
+    limit: number;
+    offset: number;
+  }): { rows: MediaRow[]; ok: boolean } {
+    try {
+      const kindSqlAliased = opts.kindSql.replace(/\bmedia_kind\b/g, 'm.media_kind');
+      const rows = this.db
+        .prepare(
+          `SELECT m.agent_id, m.entry_id, m.file_path, m.file_name, m.mime_type, m.media_kind, m.timestamp_ms
+           FROM media_fts f
+           JOIN search_media m ON m.row_id = f.rowid
+           WHERE media_fts MATCH ? AND m.agent_id IN (${opts.placeholders})${kindSqlAliased}
+           ORDER BY m.timestamp_ms DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(opts.ftsExpr, ...opts.allowedAgentIds, ...opts.kindArgs, opts.limit, opts.offset) as MediaRow[];
+      return { rows, ok: true };
+    } catch {
+      return { rows: [], ok: false };
+    }
+  }
+
+  private hasAnyMediaFtsMatch(opts: {
+    ftsExpr: string;
+    placeholders: string;
+    kindSql: string;
+    kindArgs: unknown[];
+    allowedAgentIds: string[];
+  }): boolean {
+    try {
+      const kindSqlAliased = opts.kindSql.replace(/\bmedia_kind\b/g, 'm.media_kind');
+      return Boolean(
+        this.db
+          .prepare(
+            `SELECT 1 FROM media_fts f
+             JOIN search_media m ON m.row_id = f.rowid
+             WHERE media_fts MATCH ? AND m.agent_id IN (${opts.placeholders})${kindSqlAliased}
+             LIMIT 1`,
+          )
+          .get(opts.ftsExpr, ...opts.allowedAgentIds, ...opts.kindArgs),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private queryMediaLike(opts: {
+    tokens: string[];
+    placeholders: string;
+    kindSql: string;
+    kindArgs: unknown[];
+    allowedAgentIds: string[];
+    limit: number;
+    offset: number;
+  }): MediaRow[] {
+    const likeClauses = opts.tokens
+      .map(() => "(LOWER(file_name) LIKE ? ESCAPE '\\' OR LOWER(mime_type) LIKE ? ESCAPE '\\')")
+      .join(' AND ');
+    const likeParams = opts.tokens.flatMap((t) => {
+      const escaped = `%${escapeLikePattern(t)}%`;
+      return [escaped, escaped];
+    });
+    return this.db
+      .prepare(
+        `SELECT agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms
+         FROM search_media
+         WHERE agent_id IN (${opts.placeholders})${opts.kindSql} AND ${likeClauses}
+         ORDER BY timestamp_ms DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...opts.allowedAgentIds, ...opts.kindArgs, ...likeParams, opts.limit, opts.offset) as MediaRow[];
   }
 
   searchMedia(params: {
@@ -574,92 +966,140 @@ export class SearchIndex {
     limit: number;
     cursorOffset: number;
   }): { items: SearchMediaHit[]; nextCursor?: string } {
-    if (params.allowedAgentIds.length === 0) {
+    if (params.allowedAgentIds.length === 0 || params.limit <= 0) {
       return { items: [] };
     }
+    const kindClause = buildMediaKindClause(params.kinds);
+    if (kindClause.empty) {
+      return { items: [] };
+    }
+
     const placeholders = params.allowedAgentIds.map(() => '?').join(',');
-    const trimmed = (params.query ?? '').trim();
-    const tokens = trimmed
-      ? trimmed
-          .toLowerCase()
-          .split(/\s+/)
-          .map((t) => t.replace(/["'*^(){}[\]]/g, ''))
-          .filter(Boolean)
-      : [];
+    const { tokens, hasCjk } = tokenizeQuery(params.query ?? '');
+    const offset = Math.max(0, params.cursorOffset);
+    const limit = params.limit;
 
-    type MediaRow = {
-      agent_id: string;
-      entry_id: string;
-      file_path: string;
-      file_name: string;
-      mime_type: string;
-      media_kind: string;
-      timestamp_ms: number;
-    };
+    let pageRows: MediaRow[] = [];
+    let hasMore = false;
 
-    let rows: MediaRow[] = [];
     if (tokens.length === 0) {
-      rows = this.db
+      const rows = this.db
         .prepare(
           `SELECT agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms
            FROM search_media
-           WHERE agent_id IN (${placeholders})
+           WHERE agent_id IN (${placeholders})${kindClause.sql}
            ORDER BY timestamp_ms DESC
-           LIMIT 1000`,
+           LIMIT ? OFFSET ?`,
         )
-        .all(...params.allowedAgentIds) as MediaRow[];
-    } else {
-      if (this.ftsAvailable) {
-        try {
-          const ftsExpr = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' AND ');
-          rows = this.db
-            .prepare(
-              `SELECT m.agent_id, m.entry_id, m.file_path, m.file_name, m.mime_type, m.media_kind, m.timestamp_ms
-               FROM media_fts f
-               JOIN search_media m ON m.row_id = f.rowid
-               WHERE media_fts MATCH ? AND m.agent_id IN (${placeholders})
-               ORDER BY m.timestamp_ms DESC
-               LIMIT 1000`,
-            )
-            .all(ftsExpr, ...params.allowedAgentIds) as MediaRow[];
-        } catch {
-          rows = [];
-        }
+        .all(...params.allowedAgentIds, ...kindClause.args, limit + 1, offset) as MediaRow[];
+      hasMore = rows.length > limit;
+      pageRows = rows.slice(0, limit);
+    } else if (!this.ftsAvailable) {
+      const likeRows = this.queryMediaLike({
+        tokens,
+        placeholders,
+        kindSql: kindClause.sql,
+        kindArgs: kindClause.args,
+        allowedAgentIds: params.allowedAgentIds,
+        limit: limit + 1,
+        offset,
+      });
+      hasMore = likeRows.length > limit;
+      pageRows = likeRows.slice(0, limit);
+    } else if (!hasCjk) {
+      const ftsExpr = buildFtsPrefixQuery(tokens);
+      const fts = this.queryMediaFts({
+        ftsExpr,
+        placeholders,
+        kindSql: kindClause.sql,
+        kindArgs: kindClause.args,
+        allowedAgentIds: params.allowedAgentIds,
+        limit: limit + 1,
+        offset,
+      });
+      if (fts.ok && fts.rows.length > 0) {
+        hasMore = fts.rows.length > limit;
+        pageRows = fts.rows.slice(0, limit);
+      } else if (
+        !fts.ok ||
+        offset === 0 ||
+        !this.hasAnyMediaFtsMatch({
+          ftsExpr,
+          placeholders,
+          kindSql: kindClause.sql,
+          kindArgs: kindClause.args,
+          allowedAgentIds: params.allowedAgentIds,
+        })
+      ) {
+        const likeRows = this.queryMediaLike({
+          tokens,
+          placeholders,
+          kindSql: kindClause.sql,
+          kindArgs: kindClause.args,
+          allowedAgentIds: params.allowedAgentIds,
+          limit: limit + 1,
+          offset,
+        });
+        hasMore = likeRows.length > limit;
+        pageRows = likeRows.slice(0, limit);
       }
-      const hasCjk = tokens.some((t) => /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(t));
-      if (rows.length === 0 || hasCjk) {
-        const likeClauses = tokens
-          .map(() => '(LOWER(file_name) LIKE ? OR LOWER(mime_type) LIKE ?)')
-          .join(' AND ');
-        const likeParams = tokens.flatMap((t) => [`%${t}%`, `%${t}%`]);
-        const likeRows = this.db
-          .prepare(
-            `SELECT agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms
-             FROM search_media
-             WHERE agent_id IN (${placeholders}) AND ${likeClauses}
-             ORDER BY timestamp_ms DESC
-             LIMIT 1000`,
-          )
-          .all(...params.allowedAgentIds, ...likeParams) as MediaRow[];
-        const seen = new Set(rows.map((r) => `${r.agent_id}\0${r.entry_id}\0${r.file_path}`));
+    } else {
+      const needed = offset + limit + 1;
+      const ftsExpr = buildFtsPrefixQuery(tokens);
+      const fts = this.queryMediaFts({
+        ftsExpr,
+        placeholders,
+        kindSql: kindClause.sql,
+        kindArgs: kindClause.args,
+        allowedAgentIds: params.allowedAgentIds,
+        limit: needed,
+        offset: 0,
+      });
+      if (fts.ok && fts.rows.length >= needed) {
+        hasMore = fts.rows.length > offset + limit;
+        pageRows = fts.rows.slice(offset, offset + limit);
+      } else if (!fts.ok || fts.rows.length === 0) {
+        const likeRows = this.queryMediaLike({
+          tokens,
+          placeholders,
+          kindSql: kindClause.sql,
+          kindArgs: kindClause.args,
+          allowedAgentIds: params.allowedAgentIds,
+          limit: limit + 1,
+          offset,
+        });
+        hasMore = likeRows.length > limit;
+        pageRows = likeRows.slice(0, limit);
+      } else {
+        const likeRows = this.queryMediaLike({
+          tokens,
+          placeholders,
+          kindSql: kindClause.sql,
+          kindArgs: kindClause.args,
+          allowedAgentIds: params.allowedAgentIds,
+          limit: needed,
+          offset: 0,
+        });
+        const merged: MediaRow[] = [...fts.rows];
+        const seen = new Set(fts.rows.map((r) => `${r.agent_id}\0${r.entry_id}\0${r.file_path}`));
         for (const lr of likeRows) {
           const k = `${lr.agent_id}\0${lr.entry_id}\0${lr.file_path}`;
           if (!seen.has(k)) {
             seen.add(k);
-            rows.push(lr);
+            merged.push(lr);
           }
         }
+        hasMore = offset + limit < merged.length;
+        pageRows = merged.slice(offset, offset + limit);
       }
     }
 
-    const filtered: SearchMediaHit[] = [];
-    for (const r of rows) {
+    const items: SearchMediaHit[] = pageRows.map((r) => {
       const kind =
         r.media_kind === 'image' || r.media_kind === 'video' || r.media_kind === 'audio'
           ? r.media_kind
           : 'file';
-      if (params.kinds && !params.kinds.has(kind)) continue;
-      filtered.push({
+      return {
         agentId: r.agent_id,
         entryId: r.entry_id,
         path: r.file_path,
@@ -668,14 +1108,12 @@ export class SearchIndex {
         kind,
         timestamp: r.timestamp_ms,
         timestampMs: r.timestamp_ms,
-      });
-    }
+      };
+    });
 
-    const offset = Math.max(0, params.cursorOffset);
-    const page = filtered.slice(offset, offset + params.limit);
-    const nextCursor = offset + params.limit < filtered.length ? String(offset + params.limit) : undefined;
+    const nextCursor = hasMore ? String(offset + limit) : undefined;
     return {
-      items: page,
+      items,
       ...(nextCursor ? { nextCursor } : {}),
     };
   }

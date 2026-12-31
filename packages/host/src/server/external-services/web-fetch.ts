@@ -5,8 +5,41 @@ import net from 'node:net';
 import { Readable } from 'node:stream';
 import type { FetchLike } from '../../kernel/providers/types.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
+import { readBoundedResponseText } from '../../util/ssrf.js';
 import { isBlockedIpv4, isBlockedIpv6, isBlockedWebDnsAddress } from '../link-preview.js';
 import { readWebServicesConfig, resolveWebProvider } from './config.js';
+import { createSafeExternalFetch, readBoundedExternalJson } from './http.js';
+
+const MAX_WEB_FETCH_DECOMPRESSED_BYTES = 1024 * 1024;
+const MAX_PINNED_WEB_DECOMPRESSED_BYTES = 2 * 1024 * 1024;
+const MAX_WEB_FETCH_PROVIDER_JSON_BYTES = 4 * 1024 * 1024;
+
+function limitStreamBytes(
+  stream: ReadableStream<Uint8Array<ArrayBuffer>>,
+  maxBytes: number,
+  onLimit?: () => void,
+): ReadableStream<Uint8Array<ArrayBuffer>> {
+  let total = 0;
+  return stream.pipeThrough(
+    new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+      transform(chunk, controller) {
+        if (!chunk || chunk.byteLength === 0) return;
+        if (total + chunk.byteLength > maxBytes) {
+          const remaining = maxBytes - total;
+          if (remaining > 0) {
+            controller.enqueue(chunk.subarray(0, remaining) as Uint8Array<ArrayBuffer>);
+          }
+          total = maxBytes;
+          onLimit?.();
+          controller.terminate();
+          return;
+        }
+        total += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+}
 
 // A second DNS lookup in fetch() would allow rebinding after validation. Keep the
 // original URL for Host and TLS, and use only this hop's checked answers on retries.
@@ -32,6 +65,7 @@ function pinnedWebGet(addresses: dns.LookupAddress[]): FetchLike {
         resolve,
       ).on('error', reject);
     });
+    res.on('error', () => {});
     const status = res.statusCode ?? 502;
     const headers = new Headers();
     if (res.headers.location) headers.set('location', res.headers.location);
@@ -41,11 +75,15 @@ function pinnedWebGet(addresses: dns.LookupAddress[]): FetchLike {
       return new Response(null, { status, headers });
     }
     const encoding = res.headers['content-encoding']?.toLowerCase();
-    const body = Readable.toWeb(res) as ReadableStream<Uint8Array<ArrayBuffer>>;
-    return new Response(
-      encoding === 'gzip' || encoding === 'deflate' ? body.pipeThrough(new DecompressionStream(encoding)) : body,
-      { status, headers },
-    );
+    const rawStream = Readable.toWeb(res) as ReadableStream<Uint8Array<ArrayBuffer>>;
+    const decodedStream =
+      encoding === 'gzip' || encoding === 'deflate'
+        ? (rawStream.pipeThrough(new DecompressionStream(encoding)) as ReadableStream<Uint8Array<ArrayBuffer>>)
+        : rawStream;
+    const boundedStream = limitStreamBytes(decodedStream, MAX_PINNED_WEB_DECOMPRESSED_BYTES, () => {
+      res.destroy();
+    });
+    return new Response(boundedStream, { status, headers });
   };
 }
 
@@ -129,7 +167,6 @@ export async function runWebFetch(
   }
 
   const targetUrl = target.url;
-  const fetchFn: FetchLike = fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
   const cfg = readWebServicesConfig(dataDir);
   const provider = resolveWebProvider(cfg, 'fetch');
   const signal = AbortSignal.timeout(30_000);
@@ -138,8 +175,9 @@ export async function runWebFetch(
     try {
       const base = provider.baseUrl.replace(/\/+$/, '');
       const endpointPath = provider.adapter === 'deepseek-tools' ? '/v1/tools/fetch' : '/fetch';
+      const safeProviderFetch = createSafeExternalFetch({ fetchImpl, allowLocalhost: true });
       const resp = await fetchWithTransientRetry(
-        fetchFn,
+        safeProviderFetch,
         `${base}${endpointPath}`,
         {
           method: 'POST',
@@ -153,7 +191,11 @@ export async function runWebFetch(
         { delaysMs: [350], signal },
       );
       if (resp.ok) {
-        const json = (await resp.json()) as { content?: string; title?: string };
+        const json = await readBoundedExternalJson<{ content?: string; title?: string }>(
+          resp,
+          MAX_WEB_FETCH_PROVIDER_JSON_BYTES,
+          'WebFetch provider response',
+        );
         if (typeof json.content === 'string') {
           const truncated = json.content.length > maxChars;
           return {
@@ -164,6 +206,8 @@ export async function runWebFetch(
             truncated,
           };
         }
+      } else {
+        await resp.body?.cancel?.().catch(() => {});
       }
     } catch {
       // fall back to direct fetch
@@ -190,6 +234,7 @@ export async function runWebFetch(
       );
       if (resp.status >= 300 && resp.status < 400) {
         const loc = resp.headers.get('location');
+        await resp.body?.cancel?.().catch(() => {});
         if (!loc) break;
         current = await assertSafePublicUrl(new URL(loc, current.url).toString(), fetchImpl);
         continue;
@@ -197,12 +242,17 @@ export async function runWebFetch(
       break;
     }
     if (!resp || !resp.ok) {
+      await resp?.body?.cancel?.().catch(() => {});
       return { ok: false, url: current.url.toString(), content: '', error: `HTTP ${resp?.status ?? 0}` };
     }
     const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
-    const raw = (await resp.text()).slice(0, 1024 * 1024);
+    const { text: raw, truncated: bodyTruncated } = await readBoundedResponseText(
+      resp,
+      MAX_WEB_FETCH_DECOMPRESSED_BYTES,
+      { throwOnExceed: false, label: 'WebFetch response' },
+    );
     const { title, text } = ct.includes('html') ? htmlToCleanText(raw) : { title: '', text: raw.trim() };
-    const truncated = text.length > maxChars;
+    const truncated = bodyTruncated || text.length > maxChars;
     return {
       ok: true,
       url: current.url.toString(),

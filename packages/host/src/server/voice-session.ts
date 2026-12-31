@@ -11,7 +11,12 @@ import type {
 import { VoiceResponse } from './voice-playback.js';
 import { createVoiceSessionVision } from './voice-session-vision.js';
 import { SAMPLE_RATE, estimateSpokenVoiceDurationMs, normalizeVoicePreference, stripMarkdownForSpeech } from './voice-synthesis.js';
-import type { VoiceTurnProcessor, VoiceTurnServices } from './voice-turn.js';
+import {
+  MAX_IN_MEMORY_CALL_TURNS,
+  appendCallTurns,
+  type VoiceTurnProcessor,
+  type VoiceTurnServices,
+} from './voice-turn.js';
 import {
   DEFAULT_VAD_ONSET_MS,
   DEFAULT_VAD_SILENCE_MS,
@@ -25,6 +30,10 @@ import {
 } from './voice-vad.js';
 
 const ECHO_FILTER_WINDOW_MS = 18_000;
+export const MAX_QUEUED_VOICE_TURNS = 8;
+export const VOICE_WS_AUDIO_DROP_BUFFERED_BYTES = 2 * 1024 * 1024;
+export const VOICE_WS_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
+const NON_CRITICAL_AUDIO_EVENT_TYPES = new Set(['response.audio.delta', 'response.audio.mp3']);
 
 interface VoiceSessionServices extends VoiceTurnProcessor, Pick<VoiceTurnServices, 'db' | 'kernel'> {
   transfer(toAgentId: string, reason: string | undefined, turns: VoiceCallTurnRecord[]): void;
@@ -69,9 +78,34 @@ export function startVoiceSession(
 ): void {
   const { callId, ws } = activeCall;
   const { db, kernel } = services;
+  let closedHandled = false;
+  let displaced = false;
+  let sessionHalted = false;
+  let onBackpressureHalt: (() => void) | null = null;
   const sendEvent = (type: string, payload: Record<string, unknown> = {}) => {
-    if (ws.readyState === ws.OPEN) {
+    if (displaced || closedHandled || sessionHalted || ws.readyState !== ws.OPEN) return;
+    const buffered = typeof ws.bufferedAmount === 'number' && Number.isFinite(ws.bufferedAmount) ? ws.bufferedAmount : 0;
+    if (buffered >= VOICE_WS_MAX_BUFFERED_BYTES) {
+      sessionHalted = true;
+      onBackpressureHalt?.();
+      try {
+        ws.close(1013, 'Slow consumer backpressure');
+      } catch {
+        try {
+          ws.terminate?.();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    if (buffered >= VOICE_WS_AUDIO_DROP_BUFFERED_BYTES && NON_CRITICAL_AUDIO_EVENT_TYPES.has(type)) {
+      return;
+    }
+    try {
       ws.send(JSON.stringify({ event_id: uuid(), type, ...payload }));
+    } catch {
+      // Ignore send errors on closing/broken sockets
     }
   };
 
@@ -131,6 +165,7 @@ export function startVoiceSession(
   let bargeInCaptureBuffers: Buffer[] = [];
   let bargeInCaptureBytes = 0;
   const BARGE_IN_CAPTURE_MAX_MS = 4_000;
+  const BARGE_IN_CAPTURE_MAX_BYTES = (BARGE_IN_CAPTURE_MAX_MS * SAMPLE_RATE * 2) / 1000;
   const cancelledOutputItemIds = new Set<string>();
   let suppressPlaybackDoneUntilNextResponse = false;
   let inSpeech = false;
@@ -175,7 +210,7 @@ export function startVoiceSession(
 
   const setActiveResponseState = (next: VoiceResponse | null) => {
     if (next) {
-      if (closedHandled || displaced) {
+      if (closedHandled || displaced || sessionHalted) {
         next.interrupt();
         return;
       }
@@ -187,11 +222,10 @@ export function startVoiceSession(
     activeResponse = next;
   };
 
-  const callTurns: VoiceCallTurnRecord[] = activeCall.liveTurns ? [...activeCall.liveTurns] : [];
+  const callTurns: VoiceCallTurnRecord[] = activeCall.liveTurns
+    ? activeCall.liveTurns.slice(-MAX_IN_MEMORY_CALL_TURNS)
+    : [];
   activeCall.liveTurns = callTurns;
-  let closedHandled = false;
-  let displaced = false;
-  let sessionHalted = false;
   let callEnding: string | undefined;
   let pendingHangup: {
     reason?: string;
@@ -382,12 +416,21 @@ export function startVoiceSession(
     const openingDelayMs = session.pregenOpening ? 80 : 150;
     openingLineTimer = setTimeout(() => {
       openingLineTimer = null;
-      if (closedHandled || pendingHangup || ws.readyState !== ws.OPEN || inSpeech || callTurns.length > 0) {
+      if (
+        displaced ||
+        closedHandled ||
+        sessionHalted ||
+        pendingHangup ||
+        ws.readyState !== ws.OPEN ||
+        inSpeech ||
+        callTurns.length > 0
+      ) {
         session.pregenOpening?.abortController.abort();
         return;
       }
       turnQueue = turnQueue
         .then(async () => {
+          if (displaced || closedHandled || sessionHalted || pendingHangup) return;
           await speakSystemNotice(openingText, session.pregenOpening);
         })
         .catch(() => undefined);
@@ -449,14 +492,18 @@ export function startVoiceSession(
 
   let recentNoticeNorm = '';
   let recentNoticeAtMs = 0;
-  const haltActiveSession = () => {
-    displaced = true;
+  const haltActiveSession = (isDisplacement = false) => {
+    if (isDisplacement) displaced = true;
     clearPendingHangupTimer();
     if (sessionHalted) return;
     sessionHalted = true;
+    activeCall.onDisplaced = undefined;
+    activeCall.onEndRequested = undefined;
+    activeCall.onMainThreadNotice = undefined;
     cancelOpeningLineTimer();
     vision.dispose();
     for (const q of pendingQueuedResponses) q.interrupt();
+    pendingQueuedResponses.length = 0;
     if (activeResponse && !activeResponse.completed) activeResponse.interrupt();
     if (latestOutput && !latestOutput.cancelled && !latestOutput.drained && (!latestOutput.completed || latestOutput.playbackPending)) {
       latestOutput.interrupt();
@@ -466,14 +513,36 @@ export function startVoiceSession(
         out.interrupt();
       }
     }
+    outputs.clear();
+    cancelledOutputItemIds.clear();
+    userPcmBuffers = [];
+    userPcmBytes = 0;
+    preRollFrames = [];
+    bargeInCaptureActive = false;
+    bargeInCaptureBuffers = [];
+    bargeInCaptureBytes = 0;
   };
-  activeCall.onDisplaced = haltActiveSession;
+  onBackpressureHalt = () => haltActiveSession(false);
+  activeCall.onDisplaced = () => haltActiveSession(true);
+
+  const rejectIfTurnQueueFull = (): boolean => {
+    if (pendingQueuedResponses.length < MAX_QUEUED_VOICE_TURNS) return false;
+    sendEvent('error', {
+      error: {
+        type: 'invalid_request_error',
+        code: 'queue_full',
+        message: `Voice turn queue is full (max ${MAX_QUEUED_VOICE_TURNS})`,
+      },
+    });
+    return true;
+  };
 
   const enqueueTurn = (itemId: string, userText: string, userPcm: Buffer | null) => {
     recentNoticeNorm = '';
     recentNoticeAtMs = 0;
+    if (displaced || closedHandled || sessionHalted || pendingHangup) return;
+    if (rejectIfTurnQueueFull()) return;
     const generation = new VoiceResponse();
-    if (displaced || closedHandled || pendingHangup) return;
     pendingQueuedResponses.push(generation);
     turnQueue = turnQueue
       .then(async () => {
@@ -515,7 +584,7 @@ export function startVoiceSession(
   };
 
   activeCall.onMainThreadNotice = (notice) => {
-    if (pendingHangup) return;
+    if (displaced || closedHandled || sessionHalted || pendingHangup) return;
     const cleanSummary = notice.summary.replace(/\s+/g, ' ').trim().slice(0, 140);
     const isZh = (activeCall.voice.language ?? '').toLowerCase().startsWith('zh') || /[\u4e00-\u9fff]/.test(cleanSummary);
     const spoken =
@@ -562,11 +631,12 @@ export function startVoiceSession(
 
     if (inSpeech || (activeResponse && !activeResponse.completed && !activeResponse.cancelled)) {
       // Keep the UI notice, but never present unplayed speech as something the caller heard.
-      callTurns.push({ speaker: 'assistant', text: spoken, modelFacingText: '', timestampMs: Date.now(), hasCachedAudio: false });
+      appendCallTurns(callTurns, { speaker: 'assistant', text: spoken, modelFacingText: '', timestampMs: Date.now(), hasCachedAudio: false });
       return;
     }
     turnQueue = turnQueue
       .then(async () => {
+        if (displaced || closedHandled || sessionHalted || pendingHangup) return;
         await speakSystemNotice(spoken);
       })
       .catch(() => {
@@ -575,19 +645,24 @@ export function startVoiceSession(
   };
 
   ws.on('message', (data, isBinary) => {
-    if (displaced || closedHandled) return;
+    if (displaced || closedHandled || sessionHalted) return;
     if (isBinary) {
       sendEvent('error', { error: { type: 'invalid_request_error', code: 'binary_not_allowed', message: 'Frames must be JSON text only' } });
       ws.close(1003, 'binary frame rejected');
       return;
     }
-    let msg: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+      parsed = JSON.parse(data.toString('utf8'));
     } catch {
       sendEvent('error', { error: { type: 'invalid_request_error', code: 'invalid_json', message: 'Invalid JSON frame' } });
       return;
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      sendEvent('error', { error: { type: 'invalid_request_error', code: 'invalid_frame', message: 'Frame must be a JSON object' } });
+      return;
+    }
+    const msg = parsed as Record<string, unknown>;
 
     const type = String(msg.type ?? '');
     if (type === 'session.update') {
@@ -690,7 +765,7 @@ export function startVoiceSession(
               bargeInCaptureActive = false;
               bargeInCaptureBuffers = [];
               bargeInCaptureBytes = 0;
-            } else if (bargeInCaptureBytes + frame.length <= MAX_USER_PCM_BYTES) {
+            } else if (bargeInCaptureBytes + frame.length <= BARGE_IN_CAPTURE_MAX_BYTES) {
               bargeInCaptureBuffers.push(frame);
               bargeInCaptureBytes += frame.length;
             }
@@ -773,7 +848,13 @@ export function startVoiceSession(
         return;
       }
       postPlaybackCooldownUntilMs = 0;
-      cancelActiveResponse(Boolean(latestOutput?.playbackPending));
+      if (pendingQueuedResponses.length >= MAX_QUEUED_VOICE_TURNS) {
+        resetTurnAudioState();
+        pendingAutoCommitDedup = false;
+        rejectIfTurnQueueFull();
+        return;
+      }
+      cancelActiveResponse(Boolean(latestOutput?.playbackPending), undefined, undefined, true);
       const itemId = reqItemId || `item-${uuid().slice(0, 8)}`;
       const audioEndMs = totalBufferMs > 0 ? Math.round(totalBufferMs) : speechChunks * 20;
       sendEvent('input_audio_buffer.speech_stopped', { item_id: itemId, audio_end_ms: audioEndMs });
@@ -821,7 +902,9 @@ export function startVoiceSession(
       if (target && contentIndex === 0) {
         // A late client playhead can correct an older receipt, but must never
         // cancel a newer response or clear its microphone buffer.
-        if (target === latestOutput && pendingQueuedResponses.length === 0) beginBargeInAudioCapture(target.outItemId);
+        if (!target.drained && !target.cancelled && target === latestOutput && pendingQueuedResponses.length === 0) {
+          beginBargeInAudioCapture(target.outItemId);
+        }
         target.interrupt(audioEndMs);
         recordCancelledOutputItemId(target.outItemId);
       }
@@ -979,7 +1062,7 @@ export function startVoiceSession(
   ws.on('close', () => {
     if (closedHandled) return;
     closedHandled = true;
-    haltActiveSession();
+    haltActiveSession(false);
     services.onClose(callTurns, callEnding);
   });
 }

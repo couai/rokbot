@@ -954,7 +954,7 @@ struct PluginSandboxedPanelSheet: View {
                         Button(L10n.t("关闭", "Close")) { dismiss() }
                     }
                     ToolbarItem(placement: .primaryAction) {
-                        Link(destination: url) {
+                        Link(destination: WebViewURLPolicy.externalSanitizedURL(url)) {
                             Image(systemName: "safari")
                         }
                     }
@@ -966,6 +966,10 @@ struct PluginSandboxedPanelSheet: View {
 private struct PluginSandboxedWebView: UIViewRepresentable {
     let url: URL
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator(allowedOriginURL: url)
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         if url.path.contains("/plugins/agy-remote") || url.path.contains("/plugins/coding-workbench") {
@@ -975,11 +979,41 @@ private struct PluginSandboxedWebView: UIViewRepresentable {
             cfg.websiteDataStore = .nonPersistent()
         }
         let webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.navigationDelegate = context.coordinator
+        context.coordinator.loadedURL = url
         webView.load(URLRequest(url: url))
         return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.allowedOriginURL = url
+        if context.coordinator.loadedURL != url {
+            context.coordinator.loadedURL = url
+            uiView.load(URLRequest(url: url))
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var allowedOriginURL: URL
+        var loadedURL: URL?
+
+        init(allowedOriginURL: URL) {
+            self.allowedOriginURL = allowedOriginURL
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+        ) {
+            let allowed = WebViewURLPolicy.isAllowedNavigation(
+                url: navigationAction.request.url,
+                pairedOrigin: loadedURL ?? allowedOriginURL
+            )
+            decisionHandler(allowed ? .allow : .cancel)
+        }
+    }
 }
 
 // MARK: - Unified Plugin Marketplace View

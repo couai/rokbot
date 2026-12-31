@@ -28,15 +28,56 @@ const IGNORED_ENV_KEYS = new Set([
   'SHELL',
 ]);
 
+export interface PersistentShellTrackerOptions {
+  maxSessions?: number;
+  sessionTtlMs?: number;
+  now?: () => number;
+}
+
+const DEFAULT_MAX_SHELL_SESSIONS = 64;
+const DEFAULT_SHELL_SESSION_TTL_MS = 30 * 60_000;
+
 export class PersistentShellTracker {
   private readonly sessions = new Map<string, PersistentShellState>();
+  private readonly maxSessions: number;
+  private readonly sessionTtlMs: number;
+  private readonly now: () => number;
+
+  constructor(opts: PersistentShellTrackerOptions = {}) {
+    this.maxSessions = Math.max(1, Math.floor(opts.maxSessions ?? DEFAULT_MAX_SHELL_SESSIONS));
+    this.sessionTtlMs = Math.max(1, Math.floor(opts.sessionTtlMs ?? DEFAULT_SHELL_SESSION_TTL_MS));
+    this.now = opts.now ?? (() => Date.now());
+  }
 
   private key(agentId: string, sessionId: string): string {
     return `${agentId}\0${sessionId}`;
   }
 
+  cleanup(nowMs = this.now()): number {
+    let removed = 0;
+    for (const [k, state] of this.sessions.entries()) {
+      if (nowMs - state.updatedAtMs > this.sessionTtlMs) {
+        this.sessions.delete(k);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  get size(): number {
+    this.cleanup();
+    return this.sessions.size;
+  }
+
   get(agentId: string, sessionId: string): PersistentShellState | undefined {
-    return this.sessions.get(this.key(agentId, sessionId));
+    const k = this.key(agentId, sessionId);
+    const state = this.sessions.get(k);
+    if (!state) return undefined;
+    if (this.now() - state.updatedAtMs > this.sessionTtlMs) {
+      this.sessions.delete(k);
+      return undefined;
+    }
+    return state;
   }
 
   reset(agentId: string, sessionId: string): void {
@@ -51,7 +92,15 @@ export class PersistentShellTracker {
   }
 
   wrapCommand(agentId: string, sessionId: string, command: string): { wrappedCommand: string; cwd?: string; env: Record<string, string> } {
-    const state = this.sessions.get(this.key(agentId, sessionId));
+    const nowMs = this.now();
+    this.cleanup(nowMs);
+    const k = this.key(agentId, sessionId);
+    const state = this.sessions.get(k);
+    if (state) {
+      state.updatedAtMs = nowMs;
+      this.sessions.delete(k);
+      this.sessions.set(k, state);
+    }
     const env = state?.env ? { ...state.env } : {};
     const wrappedCommand = [
       command,
@@ -108,14 +157,23 @@ export class PersistentShellTracker {
       return { cleanStdout: clean, envCount: 0 };
     }
 
-    const prev = this.sessions.get(this.key(agentId, sessionId));
+    const nowMs = this.now();
+    this.cleanup(nowMs);
+    const k = this.key(agentId, sessionId);
+    const prev = this.sessions.get(k);
     const mergedCwd = nextCwd ?? prev?.cwd;
     const mergedEnv = envMatch ? nextEnv : prev?.env ?? {};
-    this.sessions.set(this.key(agentId, sessionId), {
+    this.sessions.delete(k);
+    this.sessions.set(k, {
       ...(mergedCwd ? { cwd: mergedCwd } : {}),
       env: mergedEnv,
-      updatedAtMs: Date.now(),
+      updatedAtMs: nowMs,
     });
+    while (this.sessions.size > this.maxSessions) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.sessions.delete(oldestKey);
+    }
     return {
       cleanStdout: clean,
       ...(mergedCwd ? { cwd: mergedCwd } : {}),
@@ -143,20 +201,40 @@ export interface BackgroundJobSnapshot {
 interface InternalJob {
   snapshot: BackgroundJobSnapshot;
   proc: ChildProcess;
+  detached: boolean;
   outputChunks: string[];
   bufferedChars: number;
   allOutputForSpill: string;
   spilled: boolean;
   secretsToScrub: string[];
   timer?: ReturnType<typeof setTimeout>;
+  killTimer?: ReturnType<typeof setTimeout>;
 }
 
 const MAX_BUFFERED_CHARS = 128_000;
 const MAX_RETAINED_FINISHED_JOBS = 60;
 const DEFAULT_JOB_TIMEOUT_MS = 30 * 60_000;
 
+function signalJobProcess(proc: ChildProcess, detached: boolean, signal: 'SIGTERM' | 'SIGKILL'): void {
+  if (!proc.pid) return;
+  if (detached && process.platform !== 'win32') {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {
+      // Fallback to direct child signal if process group already exited
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // ignore
+  }
+}
+
 export class BackgroundJobManager {
   private readonly jobs = new Map<string, InternalJob>();
+  private readonly inlineCancels = new Set<() => void>();
   private readonly onJobExited?: (job: BackgroundJobSnapshot) => void;
   private readonly spillStore?: ToolSpillStore;
 
@@ -209,6 +287,7 @@ export class BackgroundJobManager {
     const internal: InternalJob = {
       snapshot,
       proc,
+      detached: false,
       outputChunks: [],
       bufferedChars: 0,
       allOutputForSpill: '',
@@ -338,13 +417,14 @@ export class BackgroundJobManager {
     delete childEnv.ROKBOT_ADMIN_PASSWORD;
     delete childEnv.ROKBOT_BOOTSTRAP_TOKEN;
 
+    const detached = process.platform !== 'win32';
     const proc = spawn(spawnCmd, spawnArgs, {
       cwd: params.cwd || process.cwd(),
       env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       // Own a process group while the job is inline. A shell may exit before
       // a grandchild closes its pipes or finishes an external write.
-      detached: process.platform !== 'win32',
+      detached,
     });
 
     const secretsToScrub = params.secretsToScrub ? [...params.secretsToScrub] : [];
@@ -370,6 +450,7 @@ export class BackgroundJobManager {
     const internal: InternalJob = {
       snapshot,
       proc,
+      detached,
       outputChunks: [],
       bufferedChars: 0,
       allOutputForSpill: '',
@@ -444,6 +525,7 @@ export class BackgroundJobManager {
           clearTimeout(prePromoteTimeoutTimer);
           prePromoteTimeoutTimer = undefined;
         }
+        this.inlineCancels.delete(onOuterAbort);
         params.signal?.removeEventListener('abort', onOuterAbort);
         params.promoteSignal?.removeEventListener('abort', doPromote);
       };
@@ -456,19 +538,11 @@ export class BackgroundJobManager {
         if (partial) appendToJob(partial);
         internal.timer = setTimeout(() => {
           if (internal.snapshot.status !== 'running') return;
-          try {
-            proc.kill('SIGTERM');
-          } catch {
-            // ignore
-          }
-          const killTimer = setTimeout(() => {
-            try {
-              if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
-            } catch {
-              // ignore
-            }
+          signalJobProcess(proc, detached, 'SIGTERM');
+          internal.killTimer = setTimeout(() => {
+            signalJobProcess(proc, detached, 'SIGKILL');
           }, 2_000);
-          killTimer.unref?.();
+          internal.killTimer.unref?.();
           finalizePromoted('timed_out', -1);
         }, Math.max(1_000, timeoutMs - (Date.now() - startedAtMs)));
         internal.timer.unref?.();
@@ -486,15 +560,7 @@ export class BackgroundJobManager {
         // behind a timer or an explicit promote request from another listener.
         settled = true;
         cleanupListeners();
-        const stop = (signal: 'SIGTERM' | 'SIGKILL') => {
-          if (!proc.pid) return;
-          try {
-            if (process.platform !== 'win32') process.kill(-proc.pid, signal);
-            else proc.kill(signal);
-          } catch {
-            // Spawn failed or the process group has already exited.
-          }
-        };
+        const stop = (signal: 'SIGTERM' | 'SIGKILL') => signalJobProcess(proc, detached, signal);
         const finish = () => {
           clearTimeout(grace);
           proc.removeListener('close', finish);
@@ -513,10 +579,12 @@ export class BackgroundJobManager {
         // Bound cancellation even when a descendant ignores TERM or holds
         // stdout open after the shell exits. Never publish an aborted buffer.
         const grace = setTimeout(finish, 150);
+        grace.unref?.();
         proc.once('close', finish);
         stop('SIGTERM');
       };
       const onOuterAbort = () => cancelInline(false);
+      this.inlineCancels.add(onOuterAbort);
 
       proc.once('error', (err) => {
         if (promoted) {
@@ -636,19 +704,12 @@ export class BackgroundJobManager {
     if (job.snapshot.status !== 'running') {
       return { ok: true, job: { ...job.snapshot } };
     }
-    try {
-      job.proc.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
-    const forceTimer = setTimeout(() => {
-      try {
-        job.proc.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
+    signalJobProcess(job.proc, job.detached, 'SIGTERM');
+    if (job.killTimer) clearTimeout(job.killTimer);
+    job.killTimer = setTimeout(() => {
+      signalJobProcess(job.proc, job.detached, 'SIGKILL');
     }, 1_500);
-    forceTimer.unref?.();
+    job.killTimer.unref?.();
     if (job.timer) {
       clearTimeout(job.timer);
       job.timer = undefined;
@@ -664,17 +725,25 @@ export class BackgroundJobManager {
   }
 
   shutdownAll(): void {
+    for (const cancel of [...this.inlineCancels]) {
+      try {
+        cancel();
+      } catch {
+        // ignore
+      }
+    }
     for (const job of this.jobs.values()) {
       if (job.timer) {
         clearTimeout(job.timer);
         job.timer = undefined;
       }
       if (job.snapshot.status === 'running') {
-        try {
-          job.proc.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
+        signalJobProcess(job.proc, job.detached, 'SIGTERM');
+        if (job.killTimer) clearTimeout(job.killTimer);
+        job.killTimer = setTimeout(() => {
+          signalJobProcess(job.proc, job.detached, 'SIGKILL');
+        }, 1_500);
+        job.killTimer.unref?.();
         job.snapshot.status = 'killed';
         job.snapshot.endedAtMs = Date.now();
       }

@@ -5,11 +5,23 @@
  * marketplace, custom JSON manifests, or SSRF-guarded HTTPS manifest URLs.
  */
 
+import dns from 'node:dns/promises';
 import { sanitizeInlineSvg } from '../server/provider-icons.js';
 import type { HostDatabase } from '../storage/db.js';
-import { badRequest, notFound } from '../util/http.js';
+import { badRequest, forbidden, notFound } from '../util/http.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseText,
+  type DnsLookupFn,
+} from '../util/ssrf.js';
 import { validateOAuthUrl } from './oauth-providers.js';
 import type { FetchLike } from './providers/types.js';
+
+const NATIVE_FETCH = globalThis.fetch;
+const NATIVE_DNS_LOOKUP = dns.lookup;
+const MAX_PLUGIN_MANIFEST_BYTES = 256 * 1024;
 
 export type ProviderPluginCategory =
   | 'subscription'
@@ -448,13 +460,13 @@ export function validateAndNormalizeManifest(raw: unknown): ProviderPluginManife
 }
 
 export class ProviderPluginManager {
-  private readonly fetchImpl: FetchLike;
+  private readonly injectedFetch?: FetchLike;
 
   constructor(
     private readonly db: HostDatabase,
     fetchImpl?: FetchLike,
   ) {
-    this.fetchImpl = fetchImpl ?? (globalThis.fetch as FetchLike);
+    this.injectedFetch = fetchImpl;
   }
 
   listInstalled(): InstalledProviderPlugin[] {
@@ -494,26 +506,64 @@ export class ProviderPluginManager {
     return this.upsertPlugin(manifest, source, sourceUrl);
   }
 
-  async installFromUrl(rawUrl: string): Promise<InstalledProviderPlugin> {
-    // validateOAuthUrl enforces HTTPS/public host and blocks loopback/RFC1918/metadata SSRF
+  async installFromUrl(
+    rawUrl: string,
+    opts?: { lookupFn?: DnsLookupFn },
+  ): Promise<InstalledProviderPlugin> {
+    // Enforce HTTPS/public host and block loopback/RFC1918/IPv6-tunneled/metadata SSRF
     const safeUrl = validateOAuthUrl(rawUrl.trim(), 'pluginUrl');
+    const activeFetch = this.injectedFetch ?? (globalThis.fetch as FetchLike);
+    const isCustomFetch = activeFetch !== NATIVE_FETCH;
+    const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+
+    let transportFetch: FetchLike;
+    try {
+      if (!isCustomFetch || opts?.lookupFn || isMockedDns) {
+        const { addresses } = await assertSafeFetchAddresses(safeUrl, false, opts?.lookupFn);
+        transportFetch = isCustomFetch
+          ? activeFetch
+          : (createPinnedFetch(addresses, { defaultMethod: 'GET' }) as FetchLike);
+      } else {
+        assertSafeEndpointUrlSync(safeUrl, false);
+        transportFetch = activeFetch;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/SSRF blocked/i.test(msg)) throw forbidden(msg);
+      throw badRequest(msg);
+    }
+
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10_000);
     timer.unref?.();
     let resp: Response;
     try {
-      resp = await this.fetchImpl(safeUrl, {
+      resp = await transportFetch(safeUrl, {
         method: 'GET',
         headers: { Accept: 'application/json' },
+        redirect: 'error',
         signal: ctrl.signal,
       });
     } finally {
       clearTimeout(timer);
     }
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel?.().catch(() => {});
+      throw badRequest(`unexpected redirect (HTTP ${resp.status})`);
+    }
     if (!resp.ok) {
+      await resp.body?.cancel?.().catch(() => {});
       throw badRequest(`failed to fetch plugin manifest (${resp.status})`);
     }
-    const text = (await resp.text()).slice(0, 256 * 1024);
+    let text: string;
+    try {
+      ({ text } = await readBoundedResponseText(resp, MAX_PLUGIN_MANIFEST_BYTES, {
+        throwOnExceed: true,
+        label: 'Plugin manifest',
+      }));
+    } catch (err) {
+      throw badRequest(err instanceof Error ? err.message : String(err));
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);

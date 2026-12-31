@@ -1,10 +1,42 @@
+import type { LookupAddress } from 'node:dns';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FetchLike } from '../../../kernel/providers/types.js';
 import { HostDatabase } from '../../../storage/db.js';
+import { forbidden } from '../../../util/http.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseBuffer,
+  type DnsLookupFn,
+} from '../../../util/ssrf.js';
+import { uuid } from '../../../util/ids.js';
 import { clearExternalServiceConfigCache } from '../../external-services.js';
 import { MEDIA_SECTION_KEYS, type MediaSectionKey, resolveAllAdminMediaSectionsLive } from '../../admin-media-config.js';
 import { generationDefaults, getMediaProviderDescriptor, getWebSearchProviderDescriptor, KEY_OPTIONAL_MEDIA_PROVIDERS, normalizeWebSearchBaseUrl, resolveImageProviderEntry, resolveMediaProviderId, resolveVideoProviderEntry, SUPPORTED_WEB_SEARCH_ADAPTERS } from '../../media-provider-registry.js';
+
+const NATIVE_FETCH = globalThis.fetch;
+const NATIVE_DNS_LOOKUP = dns.lookup;
+
+function isLiteralLoopbackUrl(parsed: URL): boolean {
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  return host === '127.0.0.1' || host === '::1' || host === 'localhost' || host.endsWith('.localhost');
+}
+
+function wrapNoRedirectFetch(fetchFn: FetchLike): FetchLike {
+  return async (target, init = {}) => {
+    const res = await fetchFn(target, { ...init, redirect: 'error' });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
+}
 
 export function syncBoundMediaFromModelConfig(db: HostDatabase): void {
   const raw = db.getJsonScope<Record<string, unknown>>('media_config', {});
@@ -31,13 +63,30 @@ export function syncBoundMediaFromModelConfig(db: HostDatabase): void {
   clearExternalServiceConfigCache();
 }
 
+export function writeJsonFileAtomic(filePath: string, data: unknown): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.rokbot-tmp-${uuid().slice(0, 8)}`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
 export function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unknown>): void {
   const syncJsonFile = (filename: string, mutator: (obj: Record<string, unknown>) => void) => {
     try {
       const fp = path.join(dataDir, filename);
       const existing = fs.existsSync(fp) ? (JSON.parse(fs.readFileSync(fp, 'utf8')) as Record<string, unknown>) : {};
       mutator(existing);
-      fs.writeFileSync(fp, JSON.stringify(existing, null, 2), 'utf8');
+      writeJsonFileAtomic(fp, existing);
     } catch {
       // non-fatal if read-only or malformed
     }
@@ -489,6 +538,7 @@ export async function testMediaSection(
   kind: MediaSectionKey,
   cfg: Record<string, unknown>,
   fetchImpl?: FetchLike,
+  lookupFn?: DnsLookupFn,
 ): Promise<{ ok: boolean; kind: MediaSectionKey; latencyMs: number; message: string; detail: Record<string, unknown> }> {
   const fetchFn = fetchImpl ?? (globalThis.fetch as FetchLike);
   const start = Date.now();
@@ -545,7 +595,16 @@ export async function testMediaSection(
         detail: { provider, protocol: parsed.protocol },
       };
     }
-    const isLocalHost = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1';
+    if (parsed.username || parsed.password) {
+      return {
+        ok: false,
+        kind,
+        latencyMs: Date.now() - start,
+        message: 'URL credentials are not allowed',
+        detail: { provider, origin: parsed.origin },
+      };
+    }
+    const isLocalHost = isLiteralLoopbackUrl(parsed);
     const hasOAuth = typeof cfg.oauthAccountId === 'string' && cfg.oauthAccountId.trim().length > 0;
     if (apiKey && /^https?:\/\//i.test(apiKey)) {
       return {
@@ -565,6 +624,97 @@ export async function testMediaSection(
         detail: { provider, hasApiKey: false, url: parsed.origin },
       };
     }
+    if (isWs) {
+      try {
+        assertSafeEndpointUrlSync(rawUrl.replace(/^ws/i, 'http'), isLocalHost);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/SSRF blocked/i.test(msg)) throw forbidden(msg);
+        return {
+          ok: false,
+          kind,
+          latencyMs: Date.now() - start,
+          message: msg,
+          detail: { provider, url: rawUrl },
+        };
+      }
+      if (hasOAuth && !apiKey) {
+        return {
+          ok: true,
+          kind,
+          latencyMs: Date.now() - start,
+          message: 'OAuth-managed provider ready',
+          detail: { provider, hasOAuth: true, origin: parsed.origin },
+        };
+      }
+      return {
+        ok: true,
+        kind,
+        latencyMs: Date.now() - start,
+        message: 'Realtime WebSocket URL valid',
+        detail: { provider, protocol: parsed.protocol, origin: parsed.host, hasApiKey: Boolean(apiKey) },
+      };
+    }
+
+    const resolvedProvId = resolveMediaProviderId(provider, rawUrl);
+    const probeCfg =
+      kind === 'webSearch'
+        ? getWebSearchProviderDescriptor(provider)?.probe
+        : getMediaProviderDescriptor(resolvedProvId)?.probe;
+    const isSttTranscriptionsRelay = kind === 'stt' && /\/transcriptions$/i.test(parsed.pathname);
+    const headers: Record<string, string> = {};
+    let probeUrl = parsed.toString();
+    let probeMethod: 'HEAD' | 'GET' = 'HEAD';
+    if (probeCfg?.strategy === 'openrouter-key-or-models') {
+      probeUrl = apiKey
+        ? `${parsed.origin}/api/v1/key`
+        : kind === 'videoGen'
+          ? `${parsed.origin}/api/v1/videos/models`
+          : kind === 'tts'
+            ? `${parsed.origin}/api/v1/audio/speech/models`
+            : kind === 'stt'
+              ? `${parsed.origin}/api/v1/audio/transcriptions/models`
+              : `${parsed.origin}/api/v1/models`;
+      probeMethod = 'GET';
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    } else if (probeCfg?.strategy === 'origin-get' && probeCfg.path) {
+      probeUrl = `${parsed.origin}${probeCfg.path}`;
+      probeMethod = 'GET';
+      if (apiKey) {
+        if (probeCfg.authHeader === 'xi-api-key') headers['xi-api-key'] = apiKey;
+        else headers.Authorization = `Bearer ${apiKey}`;
+      }
+    } else if (kind === 'tts' && getMediaProviderDescriptor(resolvedProvId)?.tts?.protocol === 'volcengine-tts') {
+      if (apiKey) headers['X-Api-Key'] = apiKey;
+      headers['X-Api-Resource-Id'] = 'seed-tts-2.0';
+    } else if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+
+    const isCustomFetch = Boolean(fetchImpl && fetchImpl !== NATIVE_FETCH);
+    const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+    let resolvedAddresses: LookupAddress[] = [];
+    try {
+      if (!isCustomFetch || lookupFn || isMockedDns) {
+        const checked = await assertSafeFetchAddresses(probeUrl, isLocalHost, lookupFn);
+        resolvedAddresses = checked.addresses;
+      } else {
+        assertSafeEndpointUrlSync(probeUrl, isLocalHost);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/SSRF blocked/i.test(msg)) {
+        throw forbidden(msg);
+      }
+      return {
+        ok: false,
+        kind,
+        latencyMs: Date.now() - start,
+        message: msg,
+        detail: { provider, url: rawUrl },
+      };
+    }
+
     if (hasOAuth && !apiKey) {
       return {
         ok: true,
@@ -574,68 +724,44 @@ export async function testMediaSection(
         detail: { provider, hasOAuth: true, origin: parsed.origin },
       };
     }
-    if (isWs) {
-      return {
-        ok: true,
-        kind,
-        latencyMs: Date.now() - start,
-        message: 'Realtime WebSocket URL valid',
-        detail: { provider, protocol: parsed.protocol, origin: parsed.host, hasApiKey: Boolean(apiKey) },
-      };
-    }
+
+    const transportFetch: FetchLike = !isCustomFetch
+      ? (createPinnedFetch(resolvedAddresses, { defaultMethod: probeMethod }) as FetchLike)
+      : wrapNoRedirectFetch(fetchFn);
+
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 3500);
     timer.unref?.();
     try {
-      const resolvedProvId = resolveMediaProviderId(provider, rawUrl);
-      const probeCfg =
-        kind === 'webSearch'
-          ? getWebSearchProviderDescriptor(provider)?.probe
-          : getMediaProviderDescriptor(resolvedProvId)?.probe;
-      const isSttTranscriptionsRelay = kind === 'stt' && /\/transcriptions$/i.test(parsed.pathname);
-      const headers: Record<string, string> = {};
-      let probeUrl = parsed.toString();
-      let probeMethod: 'HEAD' | 'GET' = 'HEAD';
-      if (probeCfg?.strategy === 'openrouter-key-or-models') {
-        probeUrl = apiKey
-          ? `${parsed.origin}/api/v1/key`
-          : kind === 'videoGen'
-            ? `${parsed.origin}/api/v1/videos/models`
-            : kind === 'tts'
-              ? `${parsed.origin}/api/v1/audio/speech/models`
-              : kind === 'stt'
-                ? `${parsed.origin}/api/v1/audio/transcriptions/models`
-                : `${parsed.origin}/api/v1/models`;
-        probeMethod = 'GET';
-        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      } else if (probeCfg?.strategy === 'origin-get' && probeCfg.path) {
-        probeUrl = `${parsed.origin}${probeCfg.path}`;
-        probeMethod = 'GET';
-        if (apiKey) {
-          if (probeCfg.authHeader === 'xi-api-key') headers['xi-api-key'] = apiKey;
-          else headers.Authorization = `Bearer ${apiKey}`;
-        }
-      } else if (kind === 'tts' && getMediaProviderDescriptor(resolvedProvId)?.tts?.protocol === 'volcengine-tts') {
-        if (apiKey) headers['X-Api-Key'] = apiKey;
-        headers['X-Api-Resource-Id'] = 'seed-tts-2.0';
-      } else if (apiKey) {
-        headers.Authorization = `Bearer ${apiKey}`;
-      }
-      let resp = await fetchFn(probeUrl, { method: probeMethod, headers, signal: ac.signal });
+      let resp = await transportFetch(probeUrl, {
+        method: probeMethod,
+        headers,
+        redirect: 'error',
+        signal: ac.signal,
+      });
       if (probeMethod === 'HEAD' && resp.status === 405) {
-        resp = await fetchFn(probeUrl, { method: 'GET', headers, signal: ac.signal });
+        await resp.body?.cancel?.().catch(() => {});
+        resp = await transportFetch(probeUrl, {
+          method: 'GET',
+          headers,
+          redirect: 'error',
+          signal: ac.signal,
+        });
       }
       let postRelayProbe = false;
       if (isSttTranscriptionsRelay && (resp.status === 404 || resp.status === 405)) {
+        await resp.body?.cancel?.().catch(() => {});
         const postHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
-        resp = await fetchFn(parsed.toString(), {
+        resp = await transportFetch(parsed.toString(), {
           method: 'POST',
           headers: postHeaders,
           body: new FormData() as unknown as RequestInit['body'],
+          redirect: 'error',
           signal: ac.signal,
         });
         postRelayProbe = true;
       }
+      await readBoundedResponseBuffer(resp, 64 * 1024).catch(() => {});
       const reachable = probeCfg?.require2xx
         ? (resp.status >= 200 && resp.status < 300)
         : postRelayProbe

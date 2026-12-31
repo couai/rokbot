@@ -23,7 +23,7 @@ import {
   type I18nText,
   type PluginWorkbenchTabItem,
 } from '@/transport';
-import { resolvePluginPanelUrl, usePluginRuntime } from './PluginSlotRenderer';
+import { parseSafePluginDrawerUrl, resolvePluginPanelUrl, usePluginRuntime } from './PluginSlotRenderer';
 import { usePluginIframeBridge } from './usePluginIframeBridge';
 
 function tI18n(text: I18nText | string | undefined, lang: Lang): string {
@@ -141,13 +141,22 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   langRef.current = lang;
 
   const pluginId = tab.pluginId;
+  const parsedResolvedUrl = useMemo(
+    () => (resolvedUrl ? parseSafePluginDrawerUrl(resolvedUrl) : null),
+    [resolvedUrl],
+  );
+  const isFirstPartyInteractiveApp = Boolean(
+    parsedResolvedUrl &&
+      ((pluginId === 'agy-remote' && parsedResolvedUrl.pathname.startsWith('/plugins/agy-remote/')) ||
+        (pluginId === 'coding-workbench' && parsedResolvedUrl.pathname.startsWith('/plugins/coding-workbench/'))),
+  );
   usePluginIframeBridge({
     iframeRef,
     pluginId,
     agentId: selectedAgentId,
     theme: effectiveTheme,
     lang,
-    enabled: Boolean(pluginId && resolvedUrl),
+    enabled: Boolean(pluginId && parsedResolvedUrl && !isFirstPartyInteractiveApp),
   });
   const basePath = getTabBasePath(tab);
   const queryKey = useMemo(() => JSON.stringify(query ?? null), [query]);
@@ -157,12 +166,12 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
 
   const resolvePostMessageOrigin = useCallback((): string => {
     try {
-      const target = resolvedUrl || window.location.href;
+      const target = parsedResolvedUrl?.safeUrl || window.location.href;
       return new URL(target, window.location.href).origin;
     } catch {
       return window.location.origin;
     }
-  }, [resolvedUrl]);
+  }, [parsedResolvedUrl]);
 
   const postPrefillPrompt = useCallback(() => {
     const p = promptRef.current;
@@ -196,6 +205,27 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
         initialQuery.prompt = promptRef.current.prompt;
       }
       const hasInitialQuery = Object.keys(initialQuery).length > 0 ? initialQuery : undefined;
+      const applyResolvedTarget = async (rawCandidate: string) => {
+        if (!parseSafePluginDrawerUrl(rawCandidate)) {
+          setResolvedUrl('');
+          setLoading(false);
+          setErrorMsg(
+            bi('无效或不安全的插件地址', 'Invalid or unsafe plugin URL', langRef.current),
+          );
+          return;
+        }
+        const resolved = await resolvePluginPanelUrl(rawCandidate);
+        const parsedResolved = parseSafePluginDrawerUrl(resolved);
+        if (!parsedResolved) {
+          setResolvedUrl('');
+          setLoading(false);
+          setErrorMsg(
+            bi('无效或不安全的插件地址', 'Invalid or unsafe plugin URL', langRef.current),
+          );
+          return;
+        }
+        setResolvedUrl(parsedResolved.safeUrl);
+      };
       try {
         const ticketRes = await api.issuePluginUiTicket(pluginId);
         const rawTarget = mergeWorkbenchUiUrl(ticketRes.uiUrl || basePath, {
@@ -209,7 +239,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
           machineId,
           ticket: ticketRes.ticket || undefined,
         });
-        setResolvedUrl(await resolvePluginPanelUrl(rawTarget));
+        await applyResolvedTarget(rawTarget);
       } catch (err) {
         if (isUnavailableWorkbenchError(err)) {
           setResolvedUrl('');
@@ -233,7 +263,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
           lang: langRef.current === 'en' ? 'en' : 'zh',
           machineId,
         });
-        setResolvedUrl(await resolvePluginPanelUrl(rawUrl));
+        await applyResolvedTarget(rawUrl);
       }
     },
     [basePath, conversationId, machineId, pluginId, projectId, queryKey, subPath, targetKey, waitForReady],
@@ -308,12 +338,18 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
               </div>
             </div>
           )}
-          {resolvedUrl && (
+          {parsedResolvedUrl && (
             <iframe
               ref={iframeRef}
-              src={resolvedUrl}
+              src={parsedResolvedUrl.safeUrl}
               title={tI18n(tab.title, lang)}
-              allow="clipboard-read; clipboard-write; microphone; camera; fullscreen"
+              {...(isFirstPartyInteractiveApp
+                ? {
+                    allow: 'clipboard-read; clipboard-write; microphone; camera; fullscreen',
+                    sandbox:
+                      'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-storage-access-by-user-activation',
+                  }
+                : { sandbox: 'allow-scripts allow-forms' })}
               onLoad={() => {
                 setLoading(false);
                 try {
@@ -331,7 +367,6 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
                 }
               }}
               className="w-full h-full border-0 bg-[var(--rok-bg-paper)]"
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-storage-access-by-user-activation"
             />
           )}
         </>
@@ -632,12 +667,16 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
         ...mergeOpts,
         ticket: ticketRes.ticket || undefined,
       });
+      if (!parseSafePluginDrawerUrl(rawUrl)) return;
       const url = await resolvePluginPanelUrl(rawUrl);
-      if (url) window.open(url, '_blank', 'noopener,noreferrer');
+      const safe = parseSafePluginDrawerUrl(url);
+      if (safe) window.open(safe.safeUrl, '_blank', 'noopener,noreferrer');
     } catch {
       const rawUrl = mergeWorkbenchUiUrl(basePath, mergeOpts);
+      if (!parseSafePluginDrawerUrl(rawUrl)) return;
       const url = await resolvePluginPanelUrl(rawUrl);
-      if (url) window.open(url, '_blank', 'noopener,noreferrer');
+      const safe = parseSafePluginDrawerUrl(url);
+      if (safe) window.open(safe.safeUrl, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -921,8 +960,10 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
                     if (ticket) qs.set('ticket', ticket);
                     const suffix = qs.toString();
                     const targetUrl = `/plugins/agy-remote${lanPath}${suffix ? `${lanPath.includes('?') ? '&' : '?'}${suffix}` : ''}`;
+                    if (!parseSafePluginDrawerUrl(targetUrl)) return;
                     const url = await resolvePluginPanelUrl(targetUrl);
-                    if (url) window.open(url, '_blank', 'noopener,noreferrer');
+                    const safe = parseSafePluginDrawerUrl(url);
+                    if (safe) window.open(safe.safeUrl, '_blank', 'noopener,noreferrer');
                   };
                   void openWithTicket();
                 }}

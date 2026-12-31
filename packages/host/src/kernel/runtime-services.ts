@@ -50,6 +50,7 @@ export function createIdleCompaction(deps: {
     ownerUserId: string;
     estimatedTokens: number;
     summaryThresholdTokens: number;
+    signal?: AbortSignal;
   }) => Promise<CompactionCheckResult>;
   invalidateSentPrefixState: (id: string) => void;
   compactIdleWorkersForAgent: (id: string, percent: number) => Promise<number>;
@@ -62,7 +63,8 @@ export function createIdleCompaction(deps: {
     Number.isFinite(idlePollEnvRaw) && idlePollEnvRaw > 0 ? Math.max(250, Math.floor(idlePollEnvRaw)) : null;
   // Routers in unit tests may be plain doubles without the defaults accessor.
   const compactionDefaults = () => deps.router.getCompactionDefaults?.();
-  return new IdleCompactionScheduler(
+  let scheduler!: IdleCompactionScheduler;
+  scheduler = new IdleCompactionScheduler(
     {
       isRunning: (agentId) => deps.turns.busy(agentId),
       getContextWindowTokens: (agentId) => {
@@ -87,8 +89,12 @@ export function createIdleCompaction(deps: {
       },
       hasMicroCompactableBloat: (agentId) => hasMicroCompactableBloat(deps.db, agentId),
       compactAgent: async (agentId, estimatedTokens) => {
+        const signal = scheduler.getAbortSignal(agentId);
+        const isCancelled = () => Boolean(signal?.aborted || deps.turns.busy(agentId) || !deps.db.db.open);
+        if (isCancelled()) return false;
         const rec = deps.db.getAgentRecord(agentId);
-        if (!rec || !deps.db.db.open || autoCompactionThreshold(deps.router.resolveCandidates(agentId)[0], compactionDefaults()) === 0) return false;
+        if (!rec || autoCompactionThreshold(deps.router.resolveCandidates(agentId)[0], compactionDefaults()) === 0) return false;
+        if (isCancelled()) return false;
         const micro = microCompactTranscript({
           db: deps.db,
           spillStore: deps.toolSpills,
@@ -104,7 +110,9 @@ export function createIdleCompaction(deps: {
           });
         }
         const remainingEstimated = Math.max(0, estimatedTokens - micro.estimatedSavedTokens);
-        await deps.memoryExtractor.flushBeforeCompaction(agentId);
+        if (isCancelled()) return micro.compacted;
+        await deps.memoryExtractor.flushBeforeCompaction(agentId, signal ? { signal } : undefined);
+        if (isCancelled() || !deps.db.getAgentRecord(agentId)) return micro.compacted;
         const candidate = deps.router.resolveCandidates(agentId)[0];
         if (autoCompactionThreshold(candidate, compactionDefaults()) === 0) return micro.compacted;
         const win = candidate?.contextWindowTokens ?? 128_000;
@@ -119,6 +127,7 @@ export function createIdleCompaction(deps: {
                 ownerUserId: rec.ownerUserId,
                 estimatedTokens: remainingEstimated,
                 summaryThresholdTokens: threshold,
+                ...(signal ? { signal } : {}),
               })
             : deps.compactIfNeeded
               ? deps.compactIfNeeded({
@@ -128,11 +137,12 @@ export function createIdleCompaction(deps: {
                   summaryThresholdTokens: threshold,
                 })
               : { compacted: false };
-        const res = remainingEstimated >= threshold ? await runCompaction() : { compacted: false };
+        const res = !isCancelled() && remainingEstimated >= threshold ? await runCompaction() : { compacted: false };
         if (res.compacted) {
           deps.observations.lastObservedContext?.delete(agentId);
           deps.invalidateSentPrefixState(agentId);
         }
+        if (isCancelled()) return micro.compacted || res.compacted;
         const compactedWorkers = await deps.compactIdleWorkersForAgent(agentId, 65).catch(() => 0);
         return micro.compacted || res.compacted || compactedWorkers > 0;
       },
@@ -142,6 +152,7 @@ export function createIdleCompaction(deps: {
       ...(idlePollOverrideMs !== null ? { pollIntervalMs: idlePollOverrideMs } : {}),
     },
   );
+  return scheduler;
 }
 
 /** Wake the owning conversation when work ends or stalls. */

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import type { FetchLike } from '../../kernel/providers/types.js';
 import { getPluginEngine } from '../../plugins/engine.js';
-import { sendJson } from '../../util/http.js';
+import { sendJson, validateSameOriginCookieRequest } from '../../util/http.js';
 import { RateLimiter } from '../../util/rate-limit.js';
 import { normalizeVncUpgradeUrl } from '../vnc.js';
 import { optionalDeviceAuth } from './auth.js';
@@ -57,6 +57,12 @@ export function createHostHttpServer(services: HttpServices, webDistDir: string,
       const authCtx = optionalDeviceAuth(services.auth, req);
       if (!authCtx) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const csrfErr = validateSameOriginCookieRequest(req, { isBearerAuth: authCtx.via === 'bearer' });
+      if (csrfErr) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }

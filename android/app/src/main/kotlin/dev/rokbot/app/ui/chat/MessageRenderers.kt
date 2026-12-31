@@ -1655,6 +1655,7 @@ fun UserAttachmentTileView(
                 onOpenImage = onOpenImage,
                 onOpenImageGallery = onOpenImageGallery,
                 entryId = item.entryId,
+                isUser = true,
                 isVoiceMemo = item.voiceMemo,
                 isMediaOnlyEntry = !item.voiceMemo && allRefs.all { isImageAttachment(it) || isVideoAttachment(it) },
                 transcriptOverride = item.transcript,

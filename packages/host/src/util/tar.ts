@@ -52,28 +52,79 @@ function isZeroBlock(buf: Buffer, offset: number): boolean {
 
 function parsePaxRecords(data: Buffer): Record<string, string> {
   const out: Record<string, string> = {};
-  const text = data.toString('utf8');
-  let pos = 0;
-  while (pos < text.length) {
-    const spaceIdx = text.indexOf(' ', pos);
+  let offset = 0;
+  while (offset < data.length) {
+    const spaceIdx = data.indexOf(0x20 /* ' ' */, offset);
     if (spaceIdx < 0) break;
-    const lenStr = text.slice(pos, spaceIdx);
+    const lenStr = data.subarray(offset, spaceIdx).toString('ascii');
+    if (!/^\d+$/.test(lenStr)) break;
     const len = Number.parseInt(lenStr, 10);
-    if (!Number.isFinite(len) || len <= spaceIdx - pos + 1) break;
-    const recordEnd = pos + len;
-    const body = text.slice(spaceIdx + 1, recordEnd).replace(/\n$/, '');
-    const eqIdx = body.indexOf('=');
-    if (eqIdx > 0) {
-      out[body.slice(0, eqIdx)] = body.slice(eqIdx + 1);
+    const headerLen = spaceIdx - offset + 1;
+    if (!Number.isFinite(len) || len <= headerLen) break;
+    const recordEnd = offset + len;
+    if (recordEnd > data.length) break;
+    const contentEnd = data[recordEnd - 1] === 0x0a ? recordEnd - 1 : recordEnd;
+    const eqIdx = data.indexOf(0x3d /* '=' */, spaceIdx + 1);
+    if (eqIdx > spaceIdx + 1 && eqIdx < contentEnd) {
+      const key = data.subarray(spaceIdx + 1, eqIdx).toString('utf8');
+      const val = data.subarray(eqIdx + 1, contentEnd).toString('utf8');
+      out[key] = val;
     }
-    // Note: PAX length is in UTF-8 bytes; handle multi-byte safely using Buffer length
-    const byteEnd = Buffer.byteLength(text.slice(0, pos), 'utf8') + len;
-    const nextBuf = data.subarray(byteEnd);
-    const nextText = nextBuf.toString('utf8');
-    if (!nextText) break;
-    pos = text.length - nextText.length;
+    offset = recordEnd;
   }
   return out;
+}
+
+function lstatSafe(target: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(target);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function ensureSafeTarDirectory(
+  absRoot: string,
+  realRoot: string,
+  relParts: string[],
+  entryName: string,
+): void {
+  let cur = absRoot;
+  for (const seg of relParts) {
+    cur = path.join(cur, seg);
+    const lst = lstatSafe(cur);
+    if (lst) {
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Tar entry traverses symlinked directory: ${entryName}`);
+      }
+      if (!lst.isDirectory()) {
+        throw new Error(`Tar entry parent is not a directory: ${entryName}`);
+      }
+    } else {
+      fs.mkdirSync(cur);
+    }
+    const realCur = fs.realpathSync(cur);
+    if (realCur !== realRoot && !realCur.startsWith(realRoot + path.sep)) {
+      throw new Error(`Tar entry escapes target directory: ${entryName}`);
+    }
+  }
+}
+
+function prepareSafeTarFileParentAndTarget(
+  absRoot: string,
+  realRoot: string,
+  safeRel: string,
+  targetPath: string,
+  entryName: string,
+): void {
+  const parts = safeRel.split('/');
+  ensureSafeTarDirectory(absRoot, realRoot, parts.slice(0, -1), entryName);
+  // Check with lstatSafe (unlike existsSync) so dangling symlinks are also detected and never followed
+  const lst = lstatSafe(targetPath);
+  if (lst?.isSymbolicLink()) {
+    fs.rmSync(targetPath, { force: true });
+  }
 }
 
 export function normalizeSafeTarPath(rawName: string): string | null {
@@ -107,6 +158,7 @@ export function extractTarArchiveToDir(
   const maxTotalBytes = opts.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
   const absRoot = path.resolve(destDir);
   fs.mkdirSync(absRoot, { recursive: true });
+  const realRoot = fs.realpathSync(absRoot);
 
   let offset = 0;
   let filesExtracted = 0;
@@ -182,7 +234,7 @@ export function extractTarArchiveToDir(
     }
 
     if (typeFlag === '5' || entryName.endsWith('/')) {
-      fs.mkdirSync(targetPath, { recursive: true });
+      ensureSafeTarDirectory(absRoot, realRoot, safeRel.split('/'), entryName);
       continue;
     }
 
@@ -200,14 +252,7 @@ export function extractTarArchiveToDir(
       throw new Error(`Tar archive exceeds maxTotalBytes limit (${maxTotalBytes})`);
     }
 
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    // Ensure we never write through a pre-existing symlink
-    if (fs.existsSync(targetPath)) {
-      const lst = fs.lstatSync(targetPath);
-      if (lst.isSymbolicLink()) {
-        fs.rmSync(targetPath, { force: true });
-      }
-    }
+    prepareSafeTarFileParentAndTarget(absRoot, realRoot, safeRel, targetPath, entryName);
     fs.writeFileSync(targetPath, data);
   }
 
@@ -227,6 +272,7 @@ export async function extractTarFileToDir(
   const maxTotalBytes = opts.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
   const absRoot = path.resolve(destDir);
   fs.mkdirSync(absRoot, { recursive: true });
+  const realRoot = fs.realpathSync(absRoot);
 
   const magic = Buffer.alloc(2);
   const fd = fs.openSync(archivePath, 'r');
@@ -274,6 +320,7 @@ function extractTarFileStreamToDir(
   let skippedEntries = 0;
   let offset = 0;
   const fileSize = fs.fstatSync(fd).size;
+  const realRoot = fs.realpathSync(absRoot);
 
   let pendingGnuLongName: string | null = null;
   let pendingPax: Record<string, string> = {};
@@ -340,7 +387,7 @@ function extractTarFileStreamToDir(
       }
 
       if (typeFlag === '5' || entryName.endsWith('/')) {
-        fs.mkdirSync(targetPath, { recursive: true });
+        ensureSafeTarDirectory(absRoot, realRoot, safeRel.split('/'), entryName);
         offset += paddedSize;
         continue;
       }
@@ -360,10 +407,7 @@ function extractTarFileStreamToDir(
         throw new Error(`Tar archive exceeds maxTotalBytes limit (${maxTotalBytes})`);
       }
 
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      if (fs.existsSync(targetPath) && fs.lstatSync(targetPath).isSymbolicLink()) {
-        fs.rmSync(targetPath, { force: true });
-      }
+      prepareSafeTarFileParentAndTarget(absRoot, realRoot, safeRel, targetPath, entryName);
 
       const outFd = fs.openSync(targetPath, 'w');
       try {

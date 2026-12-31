@@ -39,7 +39,13 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
     typeof entry.seq === 'number' && entry.seq > max ? entry.seq : max
   ), 0);
   const enqueueAdmitted = (regeneratedFromEntryId?: string) => {
-    if (!deps.db.db.open || deps.pendingWorkLedger.shuttingDown) return;
+    if (!deps.db.db.open || deps.pendingWorkLedger.shuttingDown) {
+      deps.pendingWorkLedger.endTurn(pendingWorkKey, {
+        interrupted: true,
+        reason: 'host-stop-queued',
+      });
+      return;
+    }
     // Prompts admitted *after* a discarding seal always belong to the next generation.
     if (admittedWhileActive && generation.steeringDiscarded) return finishAdmitted();
     void deps.executeTurn(input.agentId, input.userId, promptText, regeneratedFromEntryId, {

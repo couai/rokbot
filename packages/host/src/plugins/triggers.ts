@@ -10,6 +10,8 @@ export const MAX_TRIGGERS = 500;
 export const MAX_TRIGGERS_PER_USER = 50;
 const MAX_HISTORY = 200;
 const DEFAULT_COOLDOWN_MS = 30_000;
+const DEFAULT_MAX_COOLDOWN_ENTRIES = 2000;
+const DEFAULT_COOLDOWN_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 const VALID_ACTIONS = new Set<TriggerAction>(['wake', 'notify', 'both']);
 const PLUGIN_ID_RE = /^(\*|[a-z0-9][a-z0-9_-]{0,63})$/i;
 const AGENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -72,7 +74,7 @@ interface PluginTriggerStore {
   version: 1;
   triggers: PluginTriggerRecord[];
   history: PluginTriggerHistoryEntry[];
-  defaultAgentByPlugin: Record<string, string>;
+  defaultAgentByPlugin: Record<string, string | Record<string, string>>;
 }
 
 export interface PluginTriggerMeta {
@@ -240,20 +242,92 @@ export class PluginTriggerEngine {
   private readonly enrichers = new Map<string, PluginTriggerEnricher>();
   private readonly pluginMeta = new Map<string, PluginTriggerMeta>();
   private readonly cooldowns = new Map<string, number>();
+  private readonly triggerLocks = new Map<string, Promise<void>>();
   private readonly changeListeners = new Set<(affectedAgentIds: string[]) => void>();
   private readonly now: () => number;
+  private readonly maxCooldownEntries: number;
+  private readonly cooldownIdleTtlMs: number;
   private bus?: EventBus;
   private wakeBotFn?: WakeBotFn;
   private pluginLookup?: PluginLookupFn;
 
   constructor(
     private readonly db: HostDatabase,
-    opts: { bus?: EventBus; wakeBot?: WakeBotFn; pluginLookup?: PluginLookupFn; now?: () => number } = {},
+    opts: {
+      bus?: EventBus;
+      wakeBot?: WakeBotFn;
+      pluginLookup?: PluginLookupFn;
+      now?: () => number;
+      maxCooldownEntries?: number;
+      cooldownIdleTtlMs?: number;
+    } = {},
   ) {
     this.bus = opts.bus;
     this.wakeBotFn = opts.wakeBot;
     this.pluginLookup = opts.pluginLookup;
     this.now = opts.now ?? (() => Date.now());
+    this.maxCooldownEntries =
+      typeof opts.maxCooldownEntries === 'number' && Number.isFinite(opts.maxCooldownEntries)
+        ? Math.max(1, Math.floor(opts.maxCooldownEntries))
+        : DEFAULT_MAX_COOLDOWN_ENTRIES;
+    this.cooldownIdleTtlMs =
+      typeof opts.cooldownIdleTtlMs === 'number' && Number.isFinite(opts.cooldownIdleTtlMs)
+        ? Math.max(0, Math.floor(opts.cooldownIdleTtlMs))
+        : DEFAULT_COOLDOWN_IDLE_TTL_MS;
+  }
+
+  private async withTriggerLock<T>(triggerId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.triggerLocks.get(triggerId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(
+      () => current,
+      () => current,
+    );
+    this.triggerLocks.set(triggerId, tail);
+    try {
+      await prev;
+      return await fn();
+    } finally {
+      release();
+      if (this.triggerLocks.get(triggerId) === tail) {
+        this.triggerLocks.delete(triggerId);
+      }
+    }
+  }
+
+  private pruneExpiredCooldowns(nowMs: number, scanAll = false): void {
+    if (this.cooldowns.size === 0) return;
+    for (const [key, ts] of this.cooldowns) {
+      if (nowMs - ts >= this.cooldownIdleTtlMs) {
+        this.cooldowns.delete(key);
+      } else if (!scanAll) {
+        break;
+      }
+    }
+  }
+
+  private isOnCooldown(cooldownKey: string, cooldownMs: number, nowMs: number): boolean {
+    const prev = this.cooldowns.get(cooldownKey);
+    if (prev === undefined) return false;
+    if (nowMs - prev >= this.cooldownIdleTtlMs) {
+      this.cooldowns.delete(cooldownKey);
+      return false;
+    }
+    return cooldownMs > 0 && nowMs - prev < cooldownMs;
+  }
+
+  private recordCooldown(cooldownKey: string, nowMs: number): void {
+    this.pruneExpiredCooldowns(nowMs, this.cooldowns.size >= this.maxCooldownEntries);
+    this.cooldowns.delete(cooldownKey);
+    this.cooldowns.set(cooldownKey, nowMs);
+    while (this.cooldowns.size > this.maxCooldownEntries) {
+      const oldestKey = this.cooldowns.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.cooldowns.delete(oldestKey);
+    }
   }
 
   attachBus(bus: EventBus): void {
@@ -294,9 +368,67 @@ export class PluginTriggerEngine {
       triggers: Array.isArray(raw?.triggers) ? raw.triggers.slice(0, MAX_TRIGGERS) : [],
       history: Array.isArray(raw?.history) ? raw.history.slice(-MAX_HISTORY) : [],
       defaultAgentByPlugin: isPlainObject(raw?.defaultAgentByPlugin)
-        ? (raw.defaultAgentByPlugin as Record<string, string>)
+        ? (raw.defaultAgentByPlugin as Record<string, string | Record<string, string>>)
         : {},
     };
+  }
+
+  private resolveDefaultAgentForPlugin(
+    store: PluginTriggerStore,
+    ownerUserId: string,
+    pluginId: string,
+    ownerRole: 'admin' | 'member' = 'member',
+  ): string {
+    if (!ownerUserId || !pluginId) return '';
+    const map = store.defaultAgentByPlugin;
+    if (!isPlainObject(map)) return '';
+
+    const compositeKey = `${ownerUserId}:${pluginId}`;
+    const nestedBucket = map[ownerUserId];
+    const nestedAgentId = isPlainObject(nestedBucket) ? clampString(nestedBucket[pluginId], 128) : '';
+    const compositeAgentId = typeof map[compositeKey] === 'string' ? clampString(map[compositeKey], 128) : '';
+    const scopedCandidate = nestedAgentId || compositeAgentId;
+    if (scopedCandidate) {
+      if (!AGENT_ID_RE.test(scopedCandidate)) return '';
+      return this.db.canUserAccessAgent(ownerUserId, ownerRole, scopedCandidate) ? scopedCandidate : '';
+    }
+
+    // Backward-compatible legacy flat key fallback ONLY when the owner owns/can access the agent.
+    const legacyCandidate = typeof map[pluginId] === 'string' ? clampString(map[pluginId], 128) : '';
+    if (legacyCandidate && AGENT_ID_RE.test(legacyCandidate)) {
+      return this.db.canUserAccessAgent(ownerUserId, ownerRole, legacyCandidate) ? legacyCandidate : '';
+    }
+    return '';
+  }
+
+  setDefaultAgentForPlugin(ownerUserId: string, pluginId: string, agentId: string): void {
+    const uid = clampString(ownerUserId, 128);
+    const pid = clampString(pluginId, 64).toLowerCase();
+    const aid = clampString(agentId, 128);
+    if (!uid || !pid || !PLUGIN_ID_RE.test(pid)) {
+      throw badRequest('Invalid ownerUserId or pluginId');
+    }
+    if (!aid) {
+      this.mutateStore((store) => {
+        delete store.defaultAgentByPlugin[`${uid}:${pid}`];
+        const bucket = store.defaultAgentByPlugin[uid];
+        if (isPlainObject(bucket)) {
+          delete bucket[pid];
+          if (Object.keys(bucket).length === 0) delete store.defaultAgentByPlugin[uid];
+        }
+      });
+      return;
+    }
+    if (!AGENT_ID_RE.test(aid)) {
+      throw badRequest(`Invalid agentId: ${aid}`);
+    }
+    const ownerRole = this.db.getUserById(uid)?.role ?? 'member';
+    if (!this.db.canUserAccessAgent(uid, ownerRole, aid)) {
+      throw forbidden(`Access denied to target bot: ${aid}`);
+    }
+    this.mutateStore((store) => {
+      store.defaultAgentByPlugin[`${uid}:${pid}`] = aid;
+    });
   }
 
   private writeStore(store: PluginTriggerStore): void {
@@ -306,6 +438,15 @@ export class PluginTriggerEngine {
       history: store.history.slice(-MAX_HISTORY),
       defaultAgentByPlugin: store.defaultAgentByPlugin,
     });
+  }
+
+  private mutateStore<T>(fn: (store: PluginTriggerStore) => T): T {
+    return this.db.db.transaction(() => {
+      const store = this.readStore();
+      const result = fn(store);
+      this.writeStore(store);
+      return result;
+    })();
   }
 
   private pushHistory(store: PluginTriggerStore, entry: Omit<PluginTriggerHistoryEntry, 'id' | 'ts'> & { id?: string; ts?: number }): void {
@@ -425,11 +566,16 @@ export class PluginTriggerEngine {
       throw notFound(`Bot not found matching "${explicitName}"`);
     }
     const store = this.readStore();
-    const pluginDefault = opts.pluginId ? store.defaultAgentByPlugin[opts.pluginId] : '';
+    const pluginDefault = opts.pluginId
+      ? this.resolveDefaultAgentForPlugin(store, opts.userId, opts.pluginId, opts.role ?? 'member')
+      : '';
     const fallback = clampString(opts.fallbackAgentId, 128) || clampString(pluginDefault, 128);
     if (fallback) {
       const match = bots.find((b) => b.id === fallback);
-      return { agentId: fallback, agentName: match?.name || fallback };
+      if (!match) {
+        throw forbidden(`Access denied to target bot: ${fallback}`);
+      }
+      return { agentId: fallback, agentName: match.name || fallback };
     }
     return { agentId: '', agentName: '' };
   }
@@ -480,7 +626,7 @@ export class PluginTriggerEngine {
     const agentId =
       input.agentId !== undefined
         ? clampString(input.agentId, 128)
-        : existing?.agentId ?? store.defaultAgentByPlugin[pluginId] ?? '';
+        : existing?.agentId ?? this.resolveDefaultAgentForPlugin(store, ownerUserId, pluginId);
     if (agentId && !AGENT_ID_RE.test(agentId)) throw badRequest(`Invalid trigger agentId: ${agentId}`);
     const dataFilter: Record<string, unknown> = {
       ...(existing?.dataFilter ?? {}),
@@ -580,24 +726,6 @@ export class PluginTriggerEngine {
     input: PluginTriggerInput,
     opts: { userId: string; role?: 'admin' | 'member'; createdByAgentId?: string },
   ): PluginTriggerRecord {
-    const store = this.readStore();
-    const nowMs = this.now();
-    const pruned = this.pruneInactiveTriggers(store, nowMs);
-    const existingIdx = input.id ? store.triggers.findIndex((t) => t.id === input.id) : -1;
-    const isUpdatingExisting = Boolean(
-      existingIdx >= 0 && store.triggers[existingIdx]?.ownerUserId === opts.userId,
-    );
-    if (!isUpdatingExisting) {
-      if (store.triggers.length >= MAX_TRIGGERS) {
-        if (pruned > 0) this.writeStore(store);
-        throw badRequest(`Maximum trigger count (${MAX_TRIGGERS}) reached`);
-      }
-      const userTriggerCount = store.triggers.filter((t) => t.ownerUserId === opts.userId).length;
-      if (userTriggerCount >= MAX_TRIGGERS_PER_USER) {
-        if (pruned > 0) this.writeStore(store);
-        throw badRequest(`Maximum trigger count per user (${MAX_TRIGGERS_PER_USER}) reached`);
-      }
-    }
     const role = opts.role ?? 'member';
     const pluginId = clampString(input.pluginId ?? '*', 64).toLowerCase() || '*';
     const resolved =
@@ -616,20 +744,39 @@ export class PluginTriggerEngine {
       agentId: resolved.agentId || input.agentId,
       agentName: resolved.agentName || input.agentName,
     };
-    if (existingIdx >= 0) {
-      const existing = store.triggers[existingIdx]!;
-      if (!this.canAccess(existing.ownerUserId, opts.userId, role)) throw notFound(`Trigger not found: ${input.id}`);
-      const updated = this.sanitizeTrigger(enrichedInput, opts.userId, store, existing);
-      store.triggers[existingIdx] = updated;
-      this.writeStore(store);
-      this.notifyChange([existing.agentId, updated.agentId]);
-      return updated;
-    }
-    const trigger = this.sanitizeTrigger(enrichedInput, opts.userId, store);
-    store.triggers.push(trigger);
-    this.writeStore(store);
-    this.notifyChange([trigger.agentId]);
-    return trigger;
+
+    const outcome = this.mutateStore<{ error?: Error; record?: PluginTriggerRecord; notifyAgents: Array<string | undefined> }>((store) => {
+      const nowMs = this.now();
+      this.pruneInactiveTriggers(store, nowMs);
+      const existingIdx = input.id ? store.triggers.findIndex((t) => t.id === input.id) : -1;
+      const isUpdatingExisting = Boolean(
+        existingIdx >= 0 && store.triggers[existingIdx]?.ownerUserId === opts.userId,
+      );
+      if (!isUpdatingExisting) {
+        if (store.triggers.length >= MAX_TRIGGERS) {
+          return { error: badRequest(`Maximum trigger count (${MAX_TRIGGERS}) reached`), notifyAgents: [] };
+        }
+        const userTriggerCount = store.triggers.filter((t) => t.ownerUserId === opts.userId).length;
+        if (userTriggerCount >= MAX_TRIGGERS_PER_USER) {
+          return { error: badRequest(`Maximum trigger count per user (${MAX_TRIGGERS_PER_USER}) reached`), notifyAgents: [] };
+        }
+      }
+      if (existingIdx >= 0) {
+        const existing = store.triggers[existingIdx]!;
+        if (!this.canAccess(existing.ownerUserId, opts.userId, role)) {
+          throw notFound(`Trigger not found: ${input.id}`);
+        }
+        const updated = this.sanitizeTrigger(enrichedInput, opts.userId, store, existing);
+        store.triggers[existingIdx] = updated;
+        return { record: updated, notifyAgents: [existing.agentId, updated.agentId] };
+      }
+      const trigger = this.sanitizeTrigger(enrichedInput, opts.userId, store);
+      store.triggers.push(trigger);
+      return { record: trigger, notifyAgents: [trigger.agentId] };
+    });
+    if (outcome.error) throw outcome.error;
+    this.notifyChange(outcome.notifyAgents);
+    return outcome.record!;
   }
 
   updateTrigger(
@@ -637,40 +784,46 @@ export class PluginTriggerEngine {
     patch: PluginTriggerInput,
     opts: { userId: string; role?: 'admin' | 'member' },
   ): PluginTriggerRecord {
-    const store = this.readStore();
     const role = opts.role ?? 'member';
-    const idx = store.triggers.findIndex((t) => t.id === id);
-    if (idx < 0) throw notFound(`Trigger not found: ${id}`);
-    const existing = store.triggers[idx]!;
-    if (!this.canAccess(existing.ownerUserId, opts.userId, role)) throw notFound(`Trigger not found: ${id}`);
-    let nextPatch = patch;
-    if (patch.agentId !== undefined || patch.agentName !== undefined) {
-      const resolved = this.resolveTargetBot({
-        agentId: patch.agentId,
-        agentName: patch.agentName,
-        pluginId: existing.pluginId,
-        userId: opts.userId,
-        role,
-      });
-      nextPatch = { ...patch, agentId: resolved.agentId, agentName: resolved.agentName };
-    }
-    const updated = this.sanitizeTrigger(nextPatch, existing.ownerUserId, store, existing);
-    store.triggers[idx] = updated;
-    this.writeStore(store);
-    this.notifyChange([existing.agentId, updated.agentId]);
-    return updated;
+    const outcome = this.mutateStore<{ updated: PluginTriggerRecord; notifyAgents: Array<string | undefined> }>((store) => {
+      const idx = store.triggers.findIndex((t) => t.id === id);
+      if (idx < 0) throw notFound(`Trigger not found: ${id}`);
+      const existing = store.triggers[idx]!;
+      if (!this.canAccess(existing.ownerUserId, opts.userId, role)) throw notFound(`Trigger not found: ${id}`);
+      let nextPatch = patch;
+      if (patch.agentId !== undefined || patch.agentName !== undefined) {
+        const resolved = this.resolveTargetBot({
+          agentId: patch.agentId,
+          agentName: patch.agentName,
+          pluginId: existing.pluginId,
+          userId: opts.userId,
+          role,
+        });
+        nextPatch = { ...patch, agentId: resolved.agentId, agentName: resolved.agentName };
+      }
+      const updated = this.sanitizeTrigger(nextPatch, existing.ownerUserId, store, existing);
+      store.triggers[idx] = updated;
+      return { updated, notifyAgents: [existing.agentId, updated.agentId] };
+    });
+    this.notifyChange(outcome.notifyAgents);
+    return outcome.updated;
   }
 
   deleteTrigger(id: string, opts: { userId: string; role?: 'admin' | 'member' }): { ok: true; deleted: boolean; id: string } {
-    const store = this.readStore();
     const role = opts.role ?? 'member';
-    const idx = store.triggers.findIndex((t) => t.id === id);
-    if (idx < 0) return { ok: true, deleted: false, id };
-    const existing = store.triggers[idx]!;
-    if (!this.canAccess(existing.ownerUserId, opts.userId, role)) throw notFound(`Trigger not found: ${id}`);
-    store.triggers.splice(idx, 1);
-    this.writeStore(store);
-    this.notifyChange([existing.agentId]);
+    const existingAgentId = this.mutateStore<string | null>((store) => {
+      const idx = store.triggers.findIndex((t) => t.id === id);
+      if (idx < 0) return null;
+      const existing = store.triggers[idx]!;
+      if (!this.canAccess(existing.ownerUserId, opts.userId, role)) throw notFound(`Trigger not found: ${id}`);
+      store.triggers.splice(idx, 1);
+      return existing.agentId;
+    });
+    if (existingAgentId === null) return { ok: true, deleted: false, id };
+    for (const key of this.cooldowns.keys()) {
+      if (key.startsWith(`${id}:`)) this.cooldowns.delete(key);
+    }
+    this.notifyChange([existingAgentId]);
     return { ok: true, deleted: true, id };
   }
 
@@ -706,7 +859,7 @@ export class PluginTriggerEngine {
     trigger: PluginTriggerRecord,
     evt: { pluginId: string; event: string; data: Record<string, unknown> },
     enriched: PluginTriggerEnrichedContext,
-    defaultAgentByPlugin: Record<string, string>,
+    defaultAgentByPlugin: Record<string, string | Record<string, string>>,
     opts: { isManualTest?: boolean } = {},
   ): Promise<{ triggerId: string; ok: boolean; results: Record<string, unknown> }> {
     const vars: Record<string, unknown> = {
@@ -729,7 +882,32 @@ export class PluginTriggerEngine {
 
     const results: Record<string, unknown> = {};
     let ok = true;
-    const agentId = trigger.agentId || defaultAgentByPlugin[evt.pluginId] || '';
+    const ownerRole = this.db.getUserById(trigger.ownerUserId)?.role ?? 'member';
+    const agentId =
+      trigger.agentId ||
+      this.resolveDefaultAgentForPlugin(
+        { version: 1, triggers: [], history: [], defaultAgentByPlugin },
+        trigger.ownerUserId,
+        evt.pluginId,
+        ownerRole,
+      ) ||
+      '';
+
+    // Atomically claim oneShot triggers in the store before awaiting async dispatch
+    // so concurrent readers/handlers immediately see enabled=false; roll back if dispatch fails.
+    let claimedOneShot = false;
+    if (trigger.oneShot && !opts.isManualTest) {
+      const claimed = this.mutateStore<boolean>((claimStore) => {
+        const claimRecord = claimStore.triggers.find((t) => t.id === trigger.id);
+        if (!claimRecord || !claimRecord.enabled) return false;
+        claimRecord.enabled = false;
+        return true;
+      });
+      if (!claimed) {
+        return { triggerId: trigger.id, ok: false, results: { skipped: 'already_claimed' } };
+      }
+      claimedOneShot = true;
+    }
 
     if (trigger.action === 'wake' || trigger.action === 'both') {
       if (!opts.isManualTest && !this.canPluginWakeBot(evt.pluginId)) {
@@ -737,6 +915,9 @@ export class PluginTriggerEngine {
         ok = false;
       } else if (!agentId) {
         results.wake = { ok: false, reason: 'no_target_agent' };
+        ok = false;
+      } else if (!AGENT_ID_RE.test(agentId) || !this.db.canUserAccessAgent(trigger.ownerUserId, ownerRole, agentId)) {
+        results.wake = { ok: false, reason: 'access_denied', agentId };
         ok = false;
       } else if (!this.wakeBotFn) {
         results.wake = { ok: false, reason: 'wake_unavailable', agentId };
@@ -775,28 +956,33 @@ export class PluginTriggerEngine {
       }
     }
 
-    // Re-read the store after async wake/notify so concurrent trigger CRUD during runHiddenTurn is preserved.
-    const freshStore = this.readStore();
-    const targetRecord = freshStore.triggers.find((t) => t.id === trigger.id) ?? trigger;
-    targetRecord.lastFiredAt = new Date(this.now()).toISOString();
-    targetRecord.firedCount = Number(targetRecord.firedCount ?? 0) + 1;
-    if (targetRecord.oneShot && ok) targetRecord.enabled = false;
+    // Re-read the store after async wake/notify inside an atomic store mutation so concurrent trigger CRUD during runHiddenTurn is preserved.
+    const notifiedAgentId = this.mutateStore<string>((freshStore) => {
+      const targetRecord = freshStore.triggers.find((t) => t.id === trigger.id) ?? trigger;
+      targetRecord.lastFiredAt = new Date(this.now()).toISOString();
+      targetRecord.firedCount = Number(targetRecord.firedCount ?? 0) + 1;
+      if (claimedOneShot) {
+        targetRecord.enabled = ok ? false : true;
+      } else if (targetRecord.oneShot && ok) {
+        targetRecord.enabled = false;
+      }
 
-    this.pushHistory(freshStore, {
-      ownerUserId: trigger.ownerUserId,
-      pluginId: evt.pluginId,
-      event: evt.event,
-      triggerId: trigger.id,
-      triggerName: trigger.name,
-      agentId: agentId || null,
-      action: trigger.action,
-      ok,
-      title,
-      summary: clampString(body, 500),
-      results,
+      this.pushHistory(freshStore, {
+        ownerUserId: trigger.ownerUserId,
+        pluginId: evt.pluginId,
+        event: evt.event,
+        triggerId: trigger.id,
+        triggerName: trigger.name,
+        agentId: agentId || null,
+        action: trigger.action,
+        ok,
+        title,
+        summary: clampString(body, 500),
+        results,
+      });
+      return targetRecord.agentId;
     });
-    this.writeStore(freshStore);
-    this.notifyChange([targetRecord.agentId, agentId]);
+    this.notifyChange([notifiedAgentId, agentId]);
     if (!ok) {
       console.warn(
         `[plugin-triggers] trigger ${trigger.id} (${trigger.pluginId}:${evt.event}) finished with ok=false: ${JSON.stringify(results)}`,
@@ -815,11 +1001,23 @@ export class PluginTriggerEngine {
     const eventName = clampString(rawEvent?.event, 128);
     if (!pluginId || !eventName) return { ok: false, reason: 'missing_plugin_or_event' };
     const data = isPlainObject(rawEvent.data) ? rawEvent.data : {};
-    const store = this.readStore();
 
     if (eventName === 'trigger.register' || eventName === 'watch_request') {
       const targetPlugin = clampString(data.pluginId || pluginId, 64).toLowerCase();
-      const ownerUserId = rawEvent.ownerUserId || this.defaultOwnerUserId();
+      const ownerUserId = clampString(rawEvent.ownerUserId, 128);
+      if (!ownerUserId) {
+        this.mutateStore((store) => {
+          this.pushHistory(store, {
+            pluginId,
+            event: eventName,
+            ok: false,
+            reason: 'missing_owner',
+            summary: `${eventName} requires explicit ownerUserId`,
+          });
+        });
+        return { ok: false, reason: 'missing_owner' };
+      }
+      const ownerRole = this.db.getUserById(ownerUserId)?.role ?? 'member';
       const rawEvents =
         data.events ?? (data.event ? [data.event] : eventName === 'watch_request' ? ['task_done', 'waiting_for_user'] : ['*']);
       const trigger = this.createTrigger(
@@ -841,49 +1039,94 @@ export class PluginTriggerEngine {
           expiresAt: typeof data.expiresAt === 'string' || typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
           ttlMs: typeof data.ttlMs === 'number' ? data.ttlMs : undefined,
         },
-        { userId: ownerUserId, role: 'admin' },
+        { userId: ownerUserId, role: ownerRole },
       );
       return { ok: true, registeredTrigger: trigger };
     }
 
     if (eventName === 'bot.wake') {
-      const ownerUserId = rawEvent.ownerUserId || this.defaultOwnerUserId();
-      if (!this.canPluginWakeBot(pluginId)) {
-        this.pushHistory(store, {
-          ownerUserId,
-          pluginId,
-          event: eventName,
-          ok: false,
-          reason: 'permission_denied',
-          summary: `Plugin ${pluginId} lacks permissions.botWake`,
+      const ownerUserId = clampString(rawEvent.ownerUserId, 128);
+      if (!ownerUserId) {
+        this.mutateStore((store) => {
+          this.pushHistory(store, {
+            pluginId,
+            event: eventName,
+            ok: false,
+            reason: 'missing_owner',
+            summary: 'bot.wake requires explicit ownerUserId',
+          });
         });
-        this.writeStore(store);
+        return { ok: false, reason: 'missing_owner' };
+      }
+      if (!this.canPluginWakeBot(pluginId)) {
+        this.mutateStore((store) => {
+          this.pushHistory(store, {
+            ownerUserId,
+            pluginId,
+            event: eventName,
+            ok: false,
+            reason: 'permission_denied',
+            summary: `Plugin ${pluginId} lacks permissions.botWake`,
+          });
+        });
         return { ok: false, reason: 'permission_denied' };
       }
-      const agentId = clampString(data.agentId || store.defaultAgentByPlugin[pluginId] || '', 128);
+      const ownerRole = this.db.getUserById(ownerUserId)?.role ?? 'member';
+      const explicitAgentId = clampString(data.agentId, 128);
+      const agentId =
+        explicitAgentId ||
+        this.resolveDefaultAgentForPlugin(this.readStore(), ownerUserId, pluginId, ownerRole);
       const prompt = clampString(data.prompt || data.message || '', 16_000);
       if (!agentId || !prompt) return { ok: false, reason: 'invalid_wake_payload' };
+      if (!AGENT_ID_RE.test(agentId) || !this.db.canUserAccessAgent(ownerUserId, ownerRole, agentId)) {
+        this.mutateStore((store) => {
+          this.pushHistory(store, {
+            ownerUserId,
+            pluginId,
+            event: eventName,
+            agentId,
+            ok: false,
+            reason: 'access_denied',
+            summary: clampString(prompt, 300),
+          });
+        });
+        return { ok: false, reason: 'access_denied' };
+      }
       const res = this.wakeBotFn
         ? await this.wakeBotFn(agentId, ownerUserId, prompt, { source: `plugin:${pluginId}:bot.wake` })
         : { ok: false, reason: 'wake_unavailable' };
-      this.pushHistory(store, {
-        ownerUserId,
-        pluginId,
-        event: eventName,
-        agentId,
-        ok: res.ok,
-        reason: res.reason,
-        summary: clampString(prompt, 300),
+      this.mutateStore((freshStore) => {
+        this.pushHistory(freshStore, {
+          ownerUserId,
+          pluginId,
+          event: eventName,
+          agentId,
+          ok: res.ok,
+          reason: res.reason,
+          summary: clampString(prompt, 300),
+        });
       });
-      this.writeStore(store);
       return res;
     }
 
     if (eventName === 'notify') {
-      const ownerUserId = rawEvent.ownerUserId || this.defaultOwnerUserId();
+      const ownerUserId = clampString(rawEvent.ownerUserId, 128);
+      if (!ownerUserId) {
+        this.mutateStore((store) => {
+          this.pushHistory(store, {
+            pluginId,
+            event: eventName,
+            ok: false,
+            reason: 'missing_owner',
+            summary: 'notify requires explicit ownerUserId',
+          });
+        });
+        return { ok: false, reason: 'missing_owner' };
+      }
       if (!this.canPluginNotify(pluginId)) {
-        this.pushHistory(store, { ownerUserId, pluginId, event: eventName, ok: false, reason: 'permission_denied' });
-        this.writeStore(store);
+        this.mutateStore((store) => {
+          this.pushHistory(store, { ownerUserId, pluginId, event: eventName, ok: false, reason: 'permission_denied' });
+        });
         return { ok: false, reason: 'permission_denied' };
       }
       this.publishNotification([ownerUserId], {
@@ -891,14 +1134,15 @@ export class PluginTriggerEngine {
         title: clampString(data.title || `[${pluginId}]`, 160),
         body: clampString(data.body || data.message || '', 2000),
       });
-      this.pushHistory(store, {
-        ownerUserId,
-        pluginId,
-        event: eventName,
-        ok: true,
-        summary: clampString(data.body || data.message || '', 300),
+      this.mutateStore((store) => {
+        this.pushHistory(store, {
+          ownerUserId,
+          pluginId,
+          event: eventName,
+          ok: true,
+          summary: clampString(data.body || data.message || '', 300),
+        });
       });
-      this.writeStore(store);
       return { ok: true };
     }
 
@@ -917,25 +1161,60 @@ export class PluginTriggerEngine {
     }
 
     const fired: Array<{ triggerId: string; ok: boolean; results: Record<string, unknown> }> = [];
-    const tsNow = this.now();
-    for (const trigger of store.triggers) {
-      if (!this.matchesTrigger(trigger, {
-        pluginId,
-        event: eventName,
-        data,
-        ownerUserId: rawEvent.ownerUserId,
-        explicitConversationOnly: rawEvent.explicitConversationOnly,
-      }, enriched)) {
-        continue;
-      }
-      const convKey =
-        (enriched.conversationId && enriched.conversationId.trim()) ||
-        (typeof data.conversationId === 'string' ? data.conversationId.trim() : '');
-      const cooldownKey = `${trigger.id}:${pluginId}:${eventName}:${convKey}`;
-      const prev = this.cooldowns.get(cooldownKey) ?? 0;
-      if (trigger.cooldownMs > 0 && tsNow - prev < trigger.cooldownMs) continue;
-      this.cooldowns.set(cooldownKey, tsNow);
-      fired.push(await this.executeTrigger(trigger, { pluginId, event: eventName, data }, enriched, store.defaultAgentByPlugin));
+    const candidateIds = this.readStore().triggers
+      .filter((trigger) =>
+        this.matchesTrigger(
+          trigger,
+          {
+            pluginId,
+            event: eventName,
+            data,
+            ownerUserId: rawEvent.ownerUserId,
+            explicitConversationOnly: rawEvent.explicitConversationOnly,
+          },
+          enriched,
+        ),
+      )
+      .map((trigger) => trigger.id);
+
+    for (const triggerId of candidateIds) {
+      const outcome = await this.withTriggerLock(triggerId, async () => {
+        // Re-read inside the per-trigger lock so concurrent oneShot/CRUD updates are respected.
+        const latestStore = this.readStore();
+        const latestTrigger = latestStore.triggers.find((t) => t.id === triggerId);
+        if (
+          !latestTrigger ||
+          !this.matchesTrigger(
+            latestTrigger,
+            {
+              pluginId,
+              event: eventName,
+              data,
+              ownerUserId: rawEvent.ownerUserId,
+              explicitConversationOnly: rawEvent.explicitConversationOnly,
+            },
+            enriched,
+          )
+        ) {
+          return null;
+        }
+        const convKey =
+          (enriched.conversationId && enriched.conversationId.trim()) ||
+          (typeof data.conversationId === 'string' ? data.conversationId.trim() : '');
+        const cooldownKey = `${latestTrigger.id}:${pluginId}:${eventName}:${convKey}`;
+        const tsNow = this.now();
+        if (this.isOnCooldown(cooldownKey, latestTrigger.cooldownMs, tsNow)) {
+          return null;
+        }
+        this.recordCooldown(cooldownKey, tsNow);
+        return await this.executeTrigger(
+          latestTrigger,
+          { pluginId, event: eventName, data },
+          enriched,
+          latestStore.defaultAgentByPlugin,
+        );
+      });
+      if (outcome) fired.push(outcome);
     }
     return { ok: true, fired };
   }
@@ -944,25 +1223,27 @@ export class PluginTriggerEngine {
     id: string,
     opts: { userId: string; role?: 'admin' | 'member' },
   ): Promise<{ ok: boolean; triggerId: string; results: Record<string, unknown> }> {
-    const store = this.readStore();
     const role = opts.role ?? 'member';
-    const trigger = store.triggers.find((t) => t.id === id);
-    if (!trigger || !this.canAccess(trigger.ownerUserId, opts.userId, role)) {
-      throw notFound(`Trigger not found: ${id}`);
-    }
-    const pluginId = trigger.pluginId === '*' ? 'test-plugin' : trigger.pluginId;
-    const event = trigger.events[0] === '*' ? 'test' : trigger.events[0]!;
-    return await this.executeTrigger(
-      trigger,
-      { pluginId, event, data: { test: true, message: `测试触发: ${trigger.name}` } },
-      {
-        title: `[测试] ${trigger.name}`,
-        summary: `来自插件触发器 ${trigger.id} 的手动测试通知。`,
-        promptContext: `触发器 ${trigger.name} (${trigger.pluginId}:${trigger.events.join(',')}) 手动测试。`,
-      },
-      store.defaultAgentByPlugin,
-      { isManualTest: true },
-    );
+    return await this.withTriggerLock(id, async () => {
+      const store = this.readStore();
+      const trigger = store.triggers.find((t) => t.id === id);
+      if (!trigger || !this.canAccess(trigger.ownerUserId, opts.userId, role)) {
+        throw notFound(`Trigger not found: ${id}`);
+      }
+      const pluginId = trigger.pluginId === '*' ? 'test-plugin' : trigger.pluginId;
+      const event = trigger.events[0] === '*' ? 'test' : trigger.events[0]!;
+      return await this.executeTrigger(
+        trigger,
+        { pluginId, event, data: { test: true, message: `测试触发: ${trigger.name}` } },
+        {
+          title: `[测试] ${trigger.name}`,
+          summary: `来自插件触发器 ${trigger.id} 的手动测试通知。`,
+          promptContext: `触发器 ${trigger.name} (${trigger.pluginId}:${trigger.events.join(',')}) 手动测试。`,
+        },
+        store.defaultAgentByPlugin,
+        { isManualTest: true },
+      );
+    });
   }
 
   hasRegisteredEvents(): boolean {
@@ -1068,15 +1349,6 @@ export class PluginTriggerEngine {
       return { output: { ok: false, error: `Unknown trigger action: ${act}` }, isError: true };
     } catch (err) {
       return { output: { ok: false, error: err instanceof Error ? err.message : String(err) }, isError: true };
-    }
-  }
-
-  private defaultOwnerUserId(): string {
-    try {
-      const row = this.db.db.prepare('SELECT id FROM users ORDER BY rowid ASC LIMIT 1').get() as { id: string } | undefined;
-      return row?.id ?? 'admin';
-    } catch {
-      return 'admin';
     }
   }
 }

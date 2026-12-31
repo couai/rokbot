@@ -1,8 +1,59 @@
 import { spawn } from 'node:child_process';
+import { sanitizeHostChildEnv } from '../local/launch.js';
 import { buildLinuxWaylandCommand, buildLinuxXdotoolCommand } from './linux-input.js';
 import type { PlatformContext, PlatformDriver } from './platform.js';
 import { fileCaptureOutput } from './screenshots.js';
 import type { HostDisplayInfo, HostOsDriverOptions, HostWindowInfo } from './types.js';
+
+const EXTRA_SCRUBBED_ENV_KEYS = new Set([
+  'DATABASE_URL',
+  'DB_URL',
+  'REDIS_URL',
+]);
+
+const SCRUBBED_SECRET_ENV_RE =
+  /(?:^ROKBOT_(?:DB|ADMIN|AUTH|JWT|COOKIE|SESSION|SIGNING|MCP|VAULT)_|^.*(?:_(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)|_API_KEY|_ACCESS_KEY|_PRIVATE_KEY|_SIGNING_SECRET|_SESSION_SECRET|_JWT_SECRET)(?:_FILE)?$)/i;
+
+/**
+ * Scrub Host credentials, API keys, auth tokens, and internal secrets before
+ * passing environment variables to OS helpers or detached GUI applications.
+ */
+export function sanitizeHostOsEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const base = sanitizeHostChildEnv(env);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (EXTRA_SCRUBBED_ENV_KEYS.has(k.toUpperCase())) continue;
+    if (SCRUBBED_SECRET_ENV_RE.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function spawnDetached(
+  command: string,
+  args: string[],
+  childEnv: Record<string, string>,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, {
+      env: childEnv,
+      stdio: 'ignore',
+      detached: true,
+    });
+    let settled = false;
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      child.unref();
+      resolve();
+    });
+  });
+}
 
 export function createLinuxDriver(
   context: PlatformContext,
@@ -348,12 +399,7 @@ export function createLinuxDriver(
     },
 
     async launchApp(target, launchArgs) {
-      const child = spawn(target, launchArgs, {
-        env,
-        stdio: 'ignore',
-        detached: true,
-      });
-      child.unref();
+      await spawnDetached(target, launchArgs, sanitizeHostOsEnv(env));
       return { launched: true, appName: target };
     },
 
@@ -414,15 +460,14 @@ export function createLinuxDriver(
     },
 
     async openUrl(safeUrl, caps) {
+      const childEnv = sanitizeHostOsEnv(env);
       if (caps.hasXdgOpen) {
-        const child = spawn('xdg-open', [safeUrl], { env, stdio: 'ignore', detached: true });
-        child.unref();
+        await spawnDetached('xdg-open', [safeUrl], childEnv);
         return { ok: true, url: safeUrl };
       }
       const fallback = ['chromium', 'chromium-browser', 'google-chrome', 'firefox'].find((b) => commandExists(b));
       if (fallback) {
-        const child = spawn(fallback, [safeUrl], { env, stdio: 'ignore', detached: true });
-        child.unref();
+        await spawnDetached(fallback, [safeUrl], childEnv);
         return { ok: true, url: safeUrl };
       }
       throw new Error('No URL opener available on Linux (install xdg-open or a browser)');

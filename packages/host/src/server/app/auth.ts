@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { hashPassword, verifyPassword } from '../../auth/passwords.js';
+import { hashPasswordAsync, verifyPasswordAsync } from '../../auth/passwords.js';
 import { WEB_COOKIE_NAME, type AuthContext, type AuthService } from '../../auth/service.js';
 import { badRequest, cookie, forbidden, HttpError, isHttpsRequest, parseCookies, readJson, sendJson } from '../../util/http.js';
 import { sha256Hex, TOKEN_RE } from '../../util/ids.js';
@@ -29,7 +29,7 @@ export async function handleAuthRoutes(ctx: RequestContext): Promise<boolean> {
       existingWebToken && TOKEN_RE.test(existingWebToken)
         ? services.db.getDeviceByTokenHash(sha256Hex(existingWebToken))
         : null;
-    const result = services.auth.login(
+    const result = await services.auth.loginAsync(
       {
         deviceName: String(body.deviceName ?? ''),
         platform: String(body.platform ?? 'desktop'),
@@ -81,7 +81,7 @@ export async function handleAuthRoutes(ctx: RequestContext): Promise<boolean> {
   }
 
   if (pathname === '/connect/status' && method === 'GET') {
-    const auth = services.auth.authenticateDeviceRequest(req);
+    const auth = await services.auth.authenticateDeviceRequestAsync(req);
     sendJson(res, 200, {
       deviceId: auth.device?.id ?? 'web',
       deviceName: auth.device?.deviceName ?? auth.user.displayName,
@@ -103,7 +103,7 @@ export async function handleAuthRoutes(ctx: RequestContext): Promise<boolean> {
   }
 
   if (pathname === '/connect/attachment' && method === 'POST') {
-    const auth = services.auth.authenticateDeviceRequest(req);
+    const auth = await services.auth.authenticateDeviceRequestAsync(req);
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const fileUrl = typeof body.url === 'string' ? body.url : '';
     const explicitAgentId =
@@ -138,7 +138,7 @@ export async function handleAuthRoutes(ctx: RequestContext): Promise<boolean> {
 
   if (pathname === '/web/api/session' && method === 'GET') {
     try {
-      const auth = services.auth.authenticateDeviceRequest(req);
+      const auth = await services.auth.authenticateDeviceRequestAsync(req);
       sendJson(res, 200, {
         authenticated: true,
         deviceId: auth.device?.id ?? null,
@@ -156,20 +156,25 @@ export async function handleAuthRoutes(ctx: RequestContext): Promise<boolean> {
   }
 
   if (pathname === '/web/api/logout' && method === 'POST') {
+    let authenticated = false;
     try {
-      const auth = services.auth.authenticateDeviceRequest(req);
+      const auth = await services.auth.authenticateDeviceRequestAsync(req);
+      authenticated = true;
       if (auth.device) {
         services.db.revokeDevice(auth.device.id);
         services.boxManager.revokeTicketsForDevice(auth.device.id);
+        services.bus.disconnectDevice(auth.device.id);
       }
     } catch {
-      // clear cookie regardless
+      // Only clear cookie when authenticateDeviceRequestAsync succeeded.
     }
     sendJson(
       res,
       200,
       { ok: true },
-      { 'Set-Cookie': cookie(WEB_COOKIE_NAME, '', { maxAgeSec: 0, sameSite: 'Strict', secure: isHttpsRequest(req) }) },
+      authenticated
+        ? { 'Set-Cookie': cookie(WEB_COOKIE_NAME, '', { maxAgeSec: 0, sameSite: 'Strict', secure: isHttpsRequest(req) }) }
+        : undefined,
     );
     return true;
   }
@@ -188,16 +193,28 @@ export async function handleChangePassword(ctx: RequestContext, auth: AuthContex
   const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
   const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
   const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
-  if (!verifyPassword(currentPassword, auth.user.passwordHash)) {
+  if (!(await verifyPasswordAsync(currentPassword, auth.user.passwordHash))) {
     throw new HttpError(403, 'current password is incorrect');
   }
   if (newPassword.length < 8 || newPassword.length > 128) {
     throw badRequest('newPassword must be 8..128 characters');
   }
-  services.db.updateUserPassword(auth.user.id, hashPassword(newPassword));
+  services.db.updateUserPassword(auth.user.id, await hashPasswordAsync(newPassword));
   services.db.deleteAdminSessionsForUser(auth.user.id, null);
-  if (body.revokeOtherDevices === true && auth.device?.id) {
-    services.db.revokeOtherDevices(auth.user.id, auth.device.id);
+  if (body.revokeOtherDevices === true) {
+    const keepDeviceId = auth.device?.id ?? null;
+    const otherDevices = services.db
+      .listDevices(auth.user.id)
+      .filter((d) => d.id !== keepDeviceId);
+    services.db.revokeOtherDevices(auth.user.id, keepDeviceId);
+    if (!keepDeviceId) {
+      services.boxManager.revokeTicketsForUser(auth.user.id);
+    } else {
+      for (const dev of otherDevices) {
+        services.boxManager.revokeTicketsForDevice(dev.id);
+      }
+    }
+    services.bus.disconnectOtherUserDevices(auth.user.id, keepDeviceId);
   }
   sendJson(res, 200, { ok: true });
 }

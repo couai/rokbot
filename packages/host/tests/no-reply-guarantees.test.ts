@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HostHttpClient } from '@rokbot/protocol';
 import { createReplyBuffer } from '../src/kernel/turn-reply-buffer.js';
+import { resolveCatchUpReplyTarget } from '../src/kernel/turn-kickoff.js';
 import { TurnDelivery } from '../src/kernel/turn-delivery.js';
 import { TurnLifecycle } from '../src/kernel/turn-lifecycle.js';
 import { buildBasePromptForRole } from '../src/kernel/prompt-assembler.js';
@@ -542,5 +543,336 @@ describe('No-reply guarantees, catch-up replyTo, and non-disappearing message re
     expect(
       server.db.getTranscriptWindowForDisplay(agentId, undefined, 80).entries.some((e) => e.id === finalizedId),
     ).toBe(true);
+  });
+
+  it('6. replyTo dedupe & catch-up precision: avoids repeated quotes on multi-step/handoff/consecutive bubbles and preserves streaming replyTo', async () => {
+    const mock = await startMockOpenAi(async () => ({ text: 'ok' }));
+    const { server, client } = await bootServer(mock.url, { streamingReplies: true });
+    const created = await createCleanAgent(client, server, 'ReplyQuotePrecisionBot');
+    const agentId = created.id;
+    const conversation = server.db.getAgentRecord(agentId)!;
+
+    // (a) Multi-step turn with no intervening message -> 0 replyTo
+    const u1 = server.db.appendTranscriptEntry(agentId, {
+      kind: 'message',
+      id: 'user-m1',
+      role: 'user',
+      content: '第一条任务',
+      timestampMs: Date.now(),
+    });
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: 'reply-step-1',
+      streaming: false,
+      requestId: 'req-1',
+      message: { type: 'text', content: '先查一下。' },
+      timestampMs: Date.now() + 1,
+    });
+    expect(
+      resolveCatchUpReplyTarget(server.db, agentId, u1.id, u1.seq, {
+        currentRequestId: 'req-1',
+      }),
+    ).toBeUndefined();
+
+    // (b) Handed-off turn with opening prose -> worker wakeup with no intervening message -> 0 replyTo
+    expect(
+      resolveCatchUpReplyTarget(server.db, agentId, u1.id, u1.seq, {
+        currentRequestId: 'req-wake-1',
+        originRequestIds: ['req-1'],
+        originSubagentIds: ['sub-1'],
+      }),
+    ).toBeUndefined();
+
+    // (b2) Multi-hop handoff chain (req-1 -> req-2 -> req-3), approval card, and same-target voice note -> 0 replyTo
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'turn-started',
+      id: 'ts-req-2',
+      turnId: 't-2',
+      requestId: 'req-2',
+      targetUserSeq: u1.seq,
+      timestampMs: Date.now() + 1,
+    });
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: 'apr-1',
+      streaming: false,
+      requestId: 'req-2',
+      message: { type: 'approval', title: 'Approve' },
+      timestampMs: Date.now() + 1,
+    });
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: 'voice-1',
+      streaming: false,
+      requestId: 'req-2',
+      voice_memo: true,
+      message: { type: 'voice', voice_memo: true, content: '收到，处理中' },
+      timestampMs: Date.now() + 1,
+    });
+    expect(
+      resolveCatchUpReplyTarget(server.db, agentId, u1.id, u1.seq, {
+        currentRequestId: 'req-3',
+        originRequestIds: ['req-1', 'req-2'],
+        originSubagentIds: ['sub-1', 'sub-2'],
+      }),
+    ).toBeUndefined();
+
+    // (b3) Proactive/routine turn-started interrupting u1 -> quotes u1 once
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'turn-started',
+      id: 'ts-proactive-1',
+      turnId: 't-proactive-1',
+      requestId: 'req-proactive-1',
+      proactive: true,
+      timestampMs: Date.now() + 1,
+    });
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: 'reply-proactive-1',
+      streaming: false,
+      requestId: 'req-proactive-1',
+      message: { type: 'text', content: '定时提醒：喝水啦。' },
+      timestampMs: Date.now() + 1,
+    });
+    expect(
+      resolveCatchUpReplyTarget(server.db, agentId, u1.id, u1.seq, {
+        currentRequestId: 'req-after-proactive',
+        originRequestIds: ['req-1', 'req-2'],
+      }),
+    ).toBe(u1.id);
+
+    // (b4) Kickoff already quoted u1 -> final reply must NOT double-quote u1
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: 'kickoff-u1',
+      streaming: false,
+      requestId: 'req-after-proactive',
+      replyTo: u1.id,
+      message: { type: 'text', content: '我继续查第一条。' },
+      timestampMs: Date.now() + 1,
+    });
+    expect(
+      resolveCatchUpReplyTarget(server.db, agentId, u1.id, u1.seq, {
+        currentRequestId: 'req-after-proactive',
+        originRequestIds: ['req-1', 'req-2'],
+      }),
+    ).toBeUndefined();
+
+    // (c) Intervening M2 -> replyTo = M1 on first catch-up bubble only, not second consecutive
+    const m2 = server.db.appendTranscriptEntry(agentId, {
+      kind: 'message',
+      id: 'user-m2',
+      role: 'user',
+      content: '顺便问个别的',
+      timestampMs: Date.now() + 2,
+    });
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: 'reply-m2',
+      streaming: false,
+      requestId: 'req-m2',
+      message: { type: 'text', content: '好呀。' },
+      timestampMs: Date.now() + 3,
+    });
+    expect(
+      resolveCatchUpReplyTarget(server.db, agentId, u1.id, u1.seq, {
+        currentRequestId: 'req-wake-2',
+        originRequestIds: ['req-1'],
+        originSubagentIds: ['sub-1'],
+      }),
+    ).toBe(u1.id);
+
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: 'reply-catchup-1',
+      streaming: false,
+      requestId: 'req-wake-2',
+      replyTo: u1.id,
+      message: { type: 'text', content: '回到第一条，第一句进展。' },
+      timestampMs: Date.now() + 4,
+    });
+    expect(
+      resolveCatchUpReplyTarget(server.db, agentId, u1.id, u1.seq, {
+        currentRequestId: 'req-wake-2',
+        originRequestIds: ['req-1'],
+        originSubagentIds: ['sub-1'],
+      }),
+    ).toBeUndefined();
+
+    // (d) Intervening unrelated turn quoting U0 -> replyTo = U1 once then none
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: 'reply-other-quote',
+      streaming: false,
+      requestId: 'req-other',
+      replyTo: 'user-u0',
+      message: { type: 'text', content: '补充另一条。' },
+      timestampMs: Date.now() + 5,
+    });
+    expect(
+      resolveCatchUpReplyTarget(server.db, agentId, m2.id, m2.seq, {
+        currentRequestId: 'req-m2-follow',
+      }),
+    ).toBe(m2.id);
+    server.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: 'reply-m2-anchor',
+      streaming: false,
+      requestId: 'req-m2-follow',
+      replyTo: m2.id,
+      message: { type: 'text', content: '回答 M2。' },
+      timestampMs: Date.now() + 6,
+    });
+    expect(
+      resolveCatchUpReplyTarget(server.db, agentId, m2.id, m2.seq, {
+        currentRequestId: 'req-m2-follow',
+      }),
+    ).toBeUndefined();
+
+    // (e) Explicit SendToUser replyTo: non-adjacent repeat stripped, switching to m2 preserved,
+    //     hallucinated/tool-call/branched targets stripped, immediate 1:1 reply stripped, group immediate preserved
+    const sendToUser = server.kernel.tools.hooks.sendToUserFn!;
+    const s1 = sendToUser({
+      agentId,
+      userId: conversation.ownerUserId,
+      content: '第一条显式引用。',
+      requestId: 'req-explicit',
+      replyTo: u1.id,
+    });
+    // Insert an unquoted middle bubble; repeating u1 right after should STILL be stripped!
+    sendToUser({
+      agentId,
+      userId: conversation.ownerUserId,
+      content: '中间一条普通跟进。',
+      requestId: 'req-explicit',
+    });
+    const s2 = sendToUser({
+      agentId,
+      userId: conversation.ownerUserId,
+      content: '隔了一条同目标引用仍应去重。',
+      requestId: 'req-explicit',
+      replyTo: u1.id,
+    });
+    const s3 = sendToUser({
+      agentId,
+      userId: conversation.ownerUserId,
+      content: '切换到新目标引用应保留。',
+      requestId: 'req-explicit',
+      replyTo: m2.id,
+    });
+    const sHallucinated = sendToUser({
+      agentId,
+      userId: conversation.ownerUserId,
+      content: '幻觉 ID 应被去掉。',
+      requestId: 'req-explicit',
+      replyTo: 'non-existent-id-999',
+    });
+    const toolCallEntry = server.db.appendTranscriptEntry(agentId, {
+      kind: 'tool-call',
+      id: 'tc-internal-1',
+      name: 'box_exec',
+      callId: 'c1',
+      args: {},
+      timestampMs: Date.now() + 7,
+    });
+    const sToolTarget = sendToUser({
+      agentId,
+      userId: conversation.ownerUserId,
+      content: '内部条目不可引用。',
+      requestId: 'req-explicit',
+      replyTo: toolCallEntry.id,
+    });
+    const uImmediate = server.db.appendTranscriptEntry(agentId, {
+      kind: 'message',
+      id: 'user-immediate',
+      role: 'user',
+      content: '刚发的一条',
+      timestampMs: Date.now() + 8,
+    });
+    const sImmediate = sendToUser({
+      agentId,
+      userId: conversation.ownerUserId,
+      content: '紧接着回复不要引用。',
+      requestId: 'req-immediate',
+      replyTo: uImmediate.id,
+    });
+    expect((server.db.getTranscriptEntry(agentId, s1.entryId!) as { replyTo?: string }).replyTo).toBe(u1.id);
+    expect((server.db.getTranscriptEntry(agentId, s2.entryId!) as { replyTo?: string }).replyTo).toBeUndefined();
+    expect((server.db.getTranscriptEntry(agentId, s3.entryId!) as { replyTo?: string }).replyTo).toBe(m2.id);
+    expect((server.db.getTranscriptEntry(agentId, sHallucinated.entryId!) as { replyTo?: string }).replyTo).toBeUndefined();
+    expect((server.db.getTranscriptEntry(agentId, sToolTarget.entryId!) as { replyTo?: string }).replyTo).toBeUndefined();
+    expect((server.db.getTranscriptEntry(agentId, sImmediate.entryId!) as { replyTo?: string }).replyTo).toBeUndefined();
+
+    // Group chat preserves explicit replyTo even for immediately preceding message
+    const peerBot = await createCleanAgent(client, server, 'GroupPeerBot');
+    const grp = (await client.createGroup({ name: 'QuoteGroup', memberAgentIds: [agentId, peerBot.id] })).agent;
+    const grpUser = server.db.appendTranscriptEntry(grp.id, {
+      kind: 'message',
+      id: 'grp-user-1',
+      role: 'user',
+      content: '群里刚发的消息',
+      timestampMs: Date.now() + 9,
+    });
+    const grpReply = sendToUser({
+      agentId: grp.id,
+      userId: conversation.ownerUserId,
+      content: '群里紧接着引用保留。',
+      requestId: 'req-grp-1',
+      replyTo: grpUser.id,
+    });
+    expect((server.db.getTranscriptEntry(grp.id, grpReply.entryId!) as { replyTo?: string }).replyTo).toBe(grpUser.id);
+
+    // (f) Streaming createReplyBuffer preserves replyTo across append() -> emitUpdate() -> finalize()
+    const publishedUpdates: Array<{ replyTo?: string; streaming?: boolean }> = [];
+    const origPublish = server.bus.publish.bind(server.bus);
+    vi.spyOn(server.bus, 'publish').mockImplementation((channel, payload, scope) => {
+      if (channel === 'transcript') {
+        const p = payload as { type?: string; agentId?: string; entry?: { replyTo?: string; streaming?: boolean } };
+        if (p.agentId === agentId && p.type === 'updated' && p.entry) {
+          publishedUpdates.push({ replyTo: p.entry.replyTo, streaming: p.entry.streaming });
+        }
+      }
+      return origPublish(channel, payload, scope);
+    });
+    const delivery = new TurnDelivery(server.kernel.turns, agentId, false);
+    const buf = createReplyBuffer(
+      { db: server.db, bus: server.bus },
+      {
+        conversation,
+        speaker: conversation,
+        userId: conversation.ownerUserId,
+        requestId: 'req-stream-quote',
+        author: undefined,
+        streamingRepliesEnabled: true,
+        isSilenceAllowedTurn: false,
+        delivery,
+        verifyingReply: false,
+        defaultReplyTo: () => u1.id,
+      },
+      new AbortController().signal,
+      () => {},
+    );
+    buf.append('前半句');
+    await new Promise((r) => setTimeout(r, 70));
+    buf.append('后半句');
+    await new Promise((r) => setTimeout(r, 70));
+    buf.finalize();
+    expect(publishedUpdates.length).toBeGreaterThanOrEqual(2);
+    for (const upd of publishedUpdates) {
+      expect(upd.replyTo).toBe(u1.id);
+    }
+    expect((server.db.getTranscriptEntry(agentId, buf.draft.entryId!) as { replyTo?: string }).replyTo).toBe(u1.id);
+
+    // (g) Deleted or branched target is never auto-attached
+    const branchedTarget = server.db.appendTranscriptEntry(agentId, {
+      kind: 'message',
+      id: 'user-branched-q',
+      role: 'user',
+      content: '已分叉消息',
+      branched: true,
+      timestampMs: Date.now() + 10,
+    });
+    expect(resolveCatchUpReplyTarget(server.db, agentId, branchedTarget.id, branchedTarget.seq)).toBeUndefined();
+    expect(resolveCatchUpReplyTarget(server.db, agentId, 'user-missing-q', 1)).toBeUndefined();
   });
 });

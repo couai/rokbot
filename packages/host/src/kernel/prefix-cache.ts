@@ -59,10 +59,12 @@ export function planRequestContext(
   maxContextTokens: number, signal: AbortSignal, scope: string, retentionMs: number,
   compactionSeq = 0,
 ) {
+  const effectiveRetentionMs =
+    contextCacheTracker.resolveEffectiveRetentionMs?.(scope, retentionMs) ?? retentionMs;
   return planContext(messages, {
     previous, maxContextTokens, signal, compactionSeq,
-    isCold: (prefixMessages) => retentionMs <= 0 ||
-      contextCacheTracker.predict({ scope, prefixMessages, retentionMs }) === 'likely-cold',
+    isCold: (prefixMessages) => effectiveRetentionMs <= 0 ||
+      contextCacheTracker.predict({ scope, prefixMessages, retentionMs: effectiveRetentionMs }) === 'likely-cold',
     onEvictOversized: (message) => {
       const record = toolSpills.save(agentId, message.name || 'tool', message.content);
       return toolSpills.formatPreview(message.content, record, { headChars: 400, tailChars: 200 });

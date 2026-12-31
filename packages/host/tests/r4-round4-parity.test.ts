@@ -161,8 +161,8 @@ describe('Round 4 Track A (Host Parity): Tool Permissions, Inbound Webhook Test,
       headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         agentId: bot.id,
-        connectorId: 'mcp-git',
-        toolName: 'mcp-git:git_status',
+        connectorId: 'mcp-github',
+        toolName: 'mcp-github:list_prs',
         permission: 'allow',
       }),
     });
@@ -171,7 +171,7 @@ describe('Round 4 Track A (Host Parity): Tool Permissions, Inbound Webhook Test,
       ok: boolean;
       permissions: { tools: Record<string, string>; connectors: Record<string, string> };
     };
-    expect(setToolJson.permissions.tools['mcp-git__git_status']).toBe('allow');
+    expect(setToolJson.permissions.tools['mcp-github__list_prs']).toBe('allow');
 
     // 2. Connector-only update via PUT /local/agents/:id/tool-permissions
     const setConnRes = await fetch(`${server.url}/local/agents/${bot.id}/tool-permissions`, {
@@ -193,7 +193,7 @@ describe('Round 4 Track A (Host Parity): Tool Permissions, Inbound Webhook Test,
     });
     expect(getMobRes.status).toBe(200);
     const getMobJson = (await getMobRes.json()) as { permissions: { tools: Record<string, string>; connectors: Record<string, string> } };
-    expect(getMobJson.permissions.tools['mcp-git__git_status']).toBe('allow');
+    expect(getMobJson.permissions.tools['mcp-github__list_prs']).toBe('allow');
     expect(getMobJson.permissions.connectors['mcp-fetch']).toBe('deny');
 
     const getRpcRes = await fetch(`${server.url}/api/GetRokBotMcpToolPermissions`, {
@@ -202,16 +202,16 @@ describe('Round 4 Track A (Host Parity): Tool Permissions, Inbound Webhook Test,
       body: JSON.stringify({ agentId: bot.id }),
     });
     expect(getRpcRes.status).toBe(200);
-    expect(((await getRpcRes.json()) as { permissions: { tools: Record<string, string> } }).permissions.tools['mcp-git__git_status']).toBe('allow');
+    expect(((await getRpcRes.json()) as { permissions: { tools: Record<string, string> } }).permissions.tools['mcp-github__list_prs']).toBe('allow');
 
     // 4. Delete override via 'inherit' / null / ''
     const clearToolRes = await fetch(`${server.url}/api/SetRokBotMcpToolPermissions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agentId: bot.id, toolName: 'mcp-git__git_status', permission: 'inherit' }),
+      body: JSON.stringify({ agentId: bot.id, toolName: 'mcp-github__list_prs', permission: 'inherit' }),
     });
     expect(clearToolRes.status).toBe(200);
-    expect(((await clearToolRes.json()) as { permissions: { tools: Record<string, string> } }).permissions.tools['mcp-git__git_status']).toBeUndefined();
+    expect(((await clearToolRes.json()) as { permissions: { tools: Record<string, string> } }).permissions.tools['mcp-github__list_prs']).toBeUndefined();
 
     // 5. Validation & prototype pollution guard
     const invalidLevelRes = await fetch(`${server.url}/local/agents/${bot.id}/tool-permissions`, {

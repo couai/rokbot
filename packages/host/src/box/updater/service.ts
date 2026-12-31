@@ -155,6 +155,7 @@ export class BoxUpdaterService {
       if (def?.edgeCookie) headers.Cookie = def.edgeCookie;
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 3_000);
+      timer.unref?.();
       let resp: Response;
       try {
         resp = await this.fetchImpl(`${execUrl}/health`, { method: 'GET', headers, signal: ctrl.signal });
@@ -325,6 +326,7 @@ export class BoxUpdaterService {
     const apiPath = imagePullPath(imageRef);
     const res = await this.dockerRequest(socketPath, 'POST', apiPath, {
       timeoutMs: 10 * 60_000,
+      rawStream: true,
     });
     assertImagePulled(res);
   }
@@ -344,7 +346,7 @@ export class BoxUpdaterService {
 
   private publishBoxUpdateEvent(payload: Record<string, unknown>): void {
     try {
-      this.bus.publish('box-updating', payload);
+      this.bus.publish('box-updating', payload, { adminOnly: true });
     } catch (err) {
       console.warn(
         '[rokbot-host] box updater: failed to publish box-updating event:',

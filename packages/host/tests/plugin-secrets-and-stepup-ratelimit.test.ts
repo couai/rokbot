@@ -82,9 +82,28 @@ describe('Plugin secret redaction & admin step-up rate-limit hardening', () => {
     expect(instRes.status).toBe(200);
     engine.togglePlugin(targetPluginId, true);
     engine.updateConfig(targetPluginId, {
-      apiKey: secretApiKey,
       webhookUrl: secretWebhook,
-      publicLabel: 'safe-visible-value',
+      secretToken: secretApiKey,
+    });
+    engine.createCustomPlugin({
+      manifest: {
+        id: 'secret-audit-plugin',
+        name: { zh: '密钥审计', en: 'Secret Audit' },
+        description: { zh: '密钥脱敏测试', en: 'Secret redaction test' },
+        version: '1.0.0',
+        category: 'productivity',
+        configSchema: [
+          { key: 'apiKey', label: { zh: 'API Key', en: 'API Key' }, type: 'string', defaultValue: '' },
+          { key: 'webhookUrl', label: { zh: 'Webhook', en: 'Webhook' }, type: 'string', defaultValue: '' },
+          { key: 'publicLabel', label: { zh: '标签', en: 'Label' }, type: 'string', defaultValue: '' },
+        ],
+      },
+      config: {
+        apiKey: secretApiKey,
+        webhookUrl: secretWebhook,
+        publicLabel: 'safe-visible-value',
+      },
+      enabled: true,
     });
 
     // 1. GET /local/plugins/runtime

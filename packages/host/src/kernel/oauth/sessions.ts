@@ -13,9 +13,19 @@ import {
   type StartModelOAuthInput,
 } from './session-context.js';
 import { decryptBlobJson, encryptBlobJson, parseTokenResponse } from './tokens.js';
-import { isLoopbackHostname, normalizeApiFormat, validateOAuthRedirectUri, validateOAuthUrl } from './validation.js';
+import {
+  isLoopbackHostname,
+  isOAuthRedirectOrSsrfError,
+  normalizeApiFormat,
+  prepareOAuthOutboundFetch,
+  validateOAuthRedirectUri,
+  validateOAuthUrl,
+} from './validation.js';
 
 export class OAuthSessions {
+  private readonly inflightDevicePolls = new Map<string, Promise<Record<string, unknown>>>();
+  private readonly inflightCursorPolls = new Map<string, Promise<Record<string, unknown>>>();
+
   constructor(
     private readonly ctx: OAuthSessionContext,
     private readonly loopback: OAuthLoopbackListeners,
@@ -253,8 +263,10 @@ export class OAuthSessions {
       deviceParams.set('code_challenge', pkce.codeChallenge);
       deviceParams.set('code_challenge_method', 'S256');
     }
-    const resp = await this.ctx.fetchImpl(authUrl, {
+    const safeFetch = await prepareOAuthOutboundFetch(authUrl, this.ctx.fetchImpl);
+    const resp = await safeFetch(authUrl, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json',
@@ -418,21 +430,67 @@ export class OAuthSessions {
   }
 
   private async pollCursorSessionOnce(row: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const { db } = this.ctx;
     const sessionId = String(row.session_id);
+    const existing = this.inflightCursorPolls.get(sessionId);
+    if (existing) return existing;
+
+    const p = this.runCursorPollOnce(sessionId).finally(() => {
+      if (this.inflightCursorPolls.get(sessionId) === p) {
+        this.inflightCursorPolls.delete(sessionId);
+      }
+    });
+    this.inflightCursorPolls.set(sessionId, p);
+    return p;
+  }
+
+  private async runCursorPollOnce(sessionId: string): Promise<Record<string, unknown>> {
+    const { db } = this.ctx;
+    const row = db.db
+      .prepare('SELECT * FROM model_oauth_sessions WHERE session_id = ?')
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row) {
+      throw notFound(`OAuth session not found: ${sessionId}`);
+    }
+    const curStatus = String(row.status);
+    if (curStatus === 'completed') {
+      return {
+        ok: true,
+        sessionId,
+        flow: 'cursor-poll',
+        status: 'completed',
+        providerId: row.provider_id ? String(row.provider_id) : undefined,
+        account: row.account_id ? this.ctx.getAccountSummary(String(row.account_id)) : null,
+      };
+    }
+    if (curStatus === 'failed' || curStatus === 'expired') {
+      return {
+        ok: true,
+        sessionId,
+        flow: 'cursor-poll',
+        status: curStatus,
+        error: row.error ? String(row.error) : undefined,
+      };
+    }
+    if (curStatus !== 'pending') {
+      return { ok: true, sessionId, flow: 'cursor-poll', status: 'pending' };
+    }
+
     const tokenUrl = String(row.token_url);
     const pollUuid = String(row.device_code ?? '');
     const codeVerifier = String(row.code_verifier ?? '');
     const pollUrl = `${tokenUrl}?uuid=${encodeURIComponent(pollUuid)}&verifier=${encodeURIComponent(codeVerifier)}`;
     const now = Date.now();
 
+    const safeFetch = await prepareOAuthOutboundFetch(pollUrl, this.ctx.fetchImpl);
     let resp: Response;
     try {
-      resp = await this.ctx.fetchImpl(pollUrl, {
+      resp = await safeFetch(pollUrl, {
         method: 'GET',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
       });
-    } catch {
+    } catch (err) {
+      if (isOAuthRedirectOrSsrfError(err)) throw err;
       return { ok: true, sessionId, flow: 'cursor-poll', status: 'pending', intervalSec: 2 };
     }
 
@@ -440,9 +498,12 @@ export class OAuthSessions {
       return { ok: true, sessionId, flow: 'cursor-poll', status: 'pending', intervalSec: 2 };
     }
     if (resp.status === 403) {
-      db.db
-        .prepare("UPDATE model_oauth_sessions SET status = 'failed', error = 'Cursor denied authorization (403)', updated_at_ms = ? WHERE session_id = ?")
+      const upd = db.db
+        .prepare("UPDATE model_oauth_sessions SET status = 'failed', error = 'Cursor denied authorization (403)', updated_at_ms = ? WHERE session_id = ? AND status = 'pending'")
         .run(now, sessionId);
+      if (upd.changes === 0) {
+        return this.readNonPendingPollFallback(sessionId, 'cursor-poll', 'Cursor denied authorization (403)');
+      }
       return { ok: true, sessionId, flow: 'cursor-poll', status: 'failed', error: 'Cursor denied authorization (403)' };
     }
     if (!resp.ok) {
@@ -503,16 +564,94 @@ export class OAuthSessions {
       const msg = err instanceof Error ? err.message : String(err);
       db.db
         .prepare(
-          "UPDATE model_oauth_sessions SET status = 'failed', error = ?, code_verifier = NULL, client_secret_enc = NULL, device_code = NULL, updated_at_ms = ? WHERE session_id = ?",
+          "UPDATE model_oauth_sessions SET status = 'failed', error = ?, code_verifier = NULL, client_secret_enc = NULL, device_code = NULL, updated_at_ms = ? WHERE session_id = ? AND status = 'exchanging'",
         )
         .run(msg.slice(0, 500), Date.now(), sessionId);
       return { ok: true, sessionId, flow: 'cursor-poll', status: 'failed', error: msg };
     }
   }
 
+  private readNonPendingPollFallback(sessionId: string, flow: string, fallbackError: string): Record<string, unknown> {
+    const latest = this.ctx.db.db
+      .prepare('SELECT * FROM model_oauth_sessions WHERE session_id = ?')
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (latest && latest.status === 'completed') {
+      return {
+        ok: true,
+        sessionId,
+        flow,
+        status: 'completed',
+        providerId: latest.provider_id ? String(latest.provider_id) : undefined,
+        account: latest.account_id ? this.ctx.getAccountSummary(String(latest.account_id)) : null,
+      };
+    }
+    if (latest && latest.status === 'exchanging') {
+      return { ok: true, sessionId, flow, status: 'pending' };
+    }
+    if (latest && (latest.status === 'failed' || latest.status === 'expired')) {
+      return {
+        ok: true,
+        sessionId,
+        flow,
+        status: String(latest.status),
+        error: latest.error ? String(latest.error) : fallbackError,
+      };
+    }
+    return { ok: true, sessionId, flow, status: 'failed', error: fallbackError };
+  }
+
   private async pollDeviceSessionOnce(row: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const { db } = this.ctx;
     const sessionId = String(row.session_id);
+    const existing = this.inflightDevicePolls.get(sessionId);
+    if (existing) return existing;
+
+    const p = this.runDevicePollOnce(sessionId).finally(() => {
+      if (this.inflightDevicePolls.get(sessionId) === p) {
+        this.inflightDevicePolls.delete(sessionId);
+      }
+    });
+    this.inflightDevicePolls.set(sessionId, p);
+    return p;
+  }
+
+  private async runDevicePollOnce(sessionId: string): Promise<Record<string, unknown>> {
+    const { db } = this.ctx;
+    const row = db.db
+      .prepare('SELECT * FROM model_oauth_sessions WHERE session_id = ?')
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row) {
+      throw notFound(`OAuth session not found: ${sessionId}`);
+    }
+    const curStatus = String(row.status);
+    if (curStatus === 'completed') {
+      return {
+        ok: true,
+        sessionId,
+        flow: 'device',
+        status: 'completed',
+        providerId: row.provider_id ? String(row.provider_id) : undefined,
+        account: row.account_id ? this.ctx.getAccountSummary(String(row.account_id)) : null,
+      };
+    }
+    if (curStatus === 'failed' || curStatus === 'expired') {
+      return {
+        ok: true,
+        sessionId,
+        flow: 'device',
+        status: curStatus,
+        error: row.error ? String(row.error) : undefined,
+      };
+    }
+    if (curStatus !== 'pending') {
+      return { ok: true, sessionId, flow: 'device', status: 'pending' };
+    }
+    if (Number(row.expires_at_ms) <= Date.now()) {
+      db.db
+        .prepare("UPDATE model_oauth_sessions SET status = 'expired', error = 'OAuth session expired', updated_at_ms = ? WHERE session_id = ? AND status = 'pending'")
+        .run(Date.now(), sessionId);
+      return { ok: true, sessionId, flow: 'device', status: 'expired', error: 'OAuth session expired' };
+    }
+
     const tokenUrl = String(row.token_url);
     const clientId = String(row.client_id ?? '');
     const deviceCode = String(row.device_code ?? '');
@@ -530,8 +669,10 @@ export class OAuthSessions {
       form.set('code_verifier', codeVerifier);
     }
 
-    const resp = await this.ctx.fetchImpl(tokenUrl, {
+    const safeFetch = await prepareOAuthOutboundFetch(tokenUrl, this.ctx.fetchImpl);
+    const resp = await safeFetch(tokenUrl, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json',
@@ -574,7 +715,7 @@ export class OAuthSessions {
         const msg = err instanceof Error ? err.message : String(err);
         db.db
           .prepare(
-            "UPDATE model_oauth_sessions SET status = 'failed', error = ?, code_verifier = NULL, client_secret_enc = NULL, device_code = NULL, updated_at_ms = ? WHERE session_id = ?",
+            "UPDATE model_oauth_sessions SET status = 'failed', error = ?, code_verifier = NULL, client_secret_enc = NULL, device_code = NULL, updated_at_ms = ? WHERE session_id = ? AND status = 'exchanging'",
           )
           .run(msg.slice(0, 500), Date.now(), sessionId);
         return {
@@ -593,7 +734,7 @@ export class OAuthSessions {
         errCode === 'slow_down' ? Number(row.interval_sec ?? 5) + 5 : Number(row.interval_sec ?? 5);
       if (errCode === 'slow_down') {
         db.db
-          .prepare('UPDATE model_oauth_sessions SET interval_sec = ?, updated_at_ms = ? WHERE session_id = ?')
+          .prepare("UPDATE model_oauth_sessions SET interval_sec = ?, updated_at_ms = ? WHERE session_id = ? AND status = 'pending'")
           .run(nextInterval, now, sessionId);
       }
       return {
@@ -609,9 +750,12 @@ export class OAuthSessions {
     }
 
     if (errCode === 'expired_token') {
-      db.db
-        .prepare("UPDATE model_oauth_sessions SET status = 'expired', error = 'Device code expired', updated_at_ms = ? WHERE session_id = ?")
+      const upd = db.db
+        .prepare("UPDATE model_oauth_sessions SET status = 'expired', error = 'Device code expired', updated_at_ms = ? WHERE session_id = ? AND status = 'pending'")
         .run(now, sessionId);
+      if (upd.changes === 0) {
+        return this.readNonPendingPollFallback(sessionId, 'device', 'Device code expired');
+      }
       return { ok: true, sessionId, flow: 'device', status: 'expired', error: 'Device code expired' };
     }
 
@@ -620,9 +764,12 @@ export class OAuthSessions {
         ? tokJson.error_description
         : errCode || `HTTP ${resp.status}`;
     if (!resp.ok || errCode) {
-      db.db
-        .prepare("UPDATE model_oauth_sessions SET status = 'failed', error = ?, updated_at_ms = ? WHERE session_id = ?")
+      const upd = db.db
+        .prepare("UPDATE model_oauth_sessions SET status = 'failed', error = ?, updated_at_ms = ? WHERE session_id = ? AND status = 'pending'")
         .run(errDesc, now, sessionId);
+      if (upd.changes === 0) {
+        return this.readNonPendingPollFallback(sessionId, 'device', errDesc);
+      }
       return { ok: true, sessionId, flow: 'device', status: 'failed', error: errDesc };
     }
 
@@ -787,6 +934,7 @@ export class OAuthSessions {
         const codeVerifier = String(row.code_verifier ?? '');
         const clientSecret = decryptBlobJson(db.dataDir, row.client_secret_enc as string | null);
 
+        const safeFetch = await prepareOAuthOutboundFetch(tokenUrl, this.ctx.fetchImpl);
         let resp: Response;
         if (tpl.usesJsonTokenExchange) {
           const jsonBody: Record<string, unknown> = {
@@ -798,8 +946,9 @@ export class OAuthSessions {
             code_verifier: codeVerifier,
           };
           if (clientSecret) jsonBody.client_secret = clientSecret;
-          resp = await this.ctx.fetchImpl(tokenUrl, {
+          resp = await safeFetch(tokenUrl, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               'Content-Type': 'application/json',
               Accept: 'application/json',
@@ -816,8 +965,9 @@ export class OAuthSessions {
             code_verifier: codeVerifier,
           });
           if (clientSecret) form.set('client_secret', clientSecret);
-          resp = await this.ctx.fetchImpl(tokenUrl, {
+          resp = await safeFetch(tokenUrl, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               'Content-Type': 'application/x-www-form-urlencoded',
               Accept: 'application/json',

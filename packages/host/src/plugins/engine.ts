@@ -1,5 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isValidToolFunctionName, sanitizeConnectorToolName } from '../connectors/tool-names.js';
+import type { ConnectorsManager } from '../connectors/manager.js';
 import type { EventBus } from '../events/bus.js';
 import type { McpStore } from '../mcp/store.js';
 import type { ToolExecutionResult } from '../kernel/tools/result.js';
@@ -7,7 +9,7 @@ import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound } from '../util/http.js';
 import { BUILTIN_PLUGIN_MAP } from './catalog.js';
-import { pluginInstallDir, removePluginFromDisk, type RemotePluginBundle } from './hot-plug.js';
+import { pluginInstallDir, removePluginFromDiskSync, type RemotePluginBundle } from './hot-plug.js';
 import { type CodingWorkbenchRuntimeContext } from './coding-workbench-remote.js';
 import { AGY_REMOTE_PLUGIN_ID, invalidateAgyUpstreamCache, type AgyRuntimeContext } from './agy-remote.js';
 import { normalizeAgyUpstreamInput, type AgyImageMediaInput } from './agy-remote-client.js';
@@ -22,7 +24,7 @@ import {
 import { listMarketplace, listMarketplaceWithRemote } from './engine/marketplace.js';
 import { defaultConfigFromSchema, mapPluginRow, validateConfigValues } from './engine/records.js';
 import { buildRuntime, collectPluginDeepLinks } from './engine/runtime.js';
-import { createPlatformTriggersTool, dispatchTool, findEnabledTool, listEnabledTools } from './engine/tool-dispatch.js';
+import { createPlatformTriggersTool, dispatchTool, PLATFORM_TRIGGERS_PLUGIN_RECORD } from './engine/tool-dispatch.js';
 import { findSyncedWorkspaceAttachment, readSafeAgentLocalFile, resolveAndLoadAgyImages } from './engine/tool-images.js';
 import { issueUiTicket, renderPluginUiHtml, verifyUiTicketDetails } from './engine/ui-tickets.js';
 import { fireWebhook, type WebhookResult } from './engine/webhook.js';
@@ -110,9 +112,21 @@ export class PluginEngine {
   private workbenchRuntime?: CodingWorkbenchRuntimeContext;
   private triggers?: PluginTriggerEngine;
   private mcpStore?: McpStore;
+  private connectorsManager?: ConnectorsManager;
   private agyTaskListener?: (ev: AgyTaskEvent) => void;
   private fetchImpl: FetchLike;
   private onConnectorsChanged?: () => void;
+  private installedSnapshot: {
+    epochKey: string;
+    installed: InstalledPluginRecord[];
+    enabled: InstalledPluginRecord[];
+    byId: Map<string, InstalledPluginRecord>;
+    enabledToolMap: Map<string, { plugin: InstalledPluginRecord; tool: PluginToolDef }>;
+    enabledToolList: Array<{ pluginId: string; tool: PluginToolDef }>;
+  } | null = null;
+  private tempEpochInitialized = false;
+  private tempEpochDisabled = false;
+  private stmtReadEpoch: ReturnType<HostDatabase['db']['prepare']> | null = null;
 
   constructor(
     private readonly db: HostDatabase,
@@ -122,6 +136,109 @@ export class PluginEngine {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.stateStore = new PluginStateStore(db);
     this.ensureDefaultSeededPlugins();
+    this.ensureTempEpochTracking();
+  }
+
+  private invalidateInstalledCache(): void {
+    this.installedSnapshot = null;
+  }
+
+  private ensureTempEpochTracking(): void {
+    if (this.tempEpochInitialized || this.tempEpochDisabled) return;
+    try {
+      this.db.db.exec(`
+        CREATE TEMP TABLE IF NOT EXISTS _rokbot_plugins_cache_epoch (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          epoch INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO temp._rokbot_plugins_cache_epoch (id, epoch) VALUES (1, 0);
+        CREATE TEMP TRIGGER IF NOT EXISTS _rokbot_plugins_cache_ins
+          AFTER INSERT ON plugins
+          BEGIN
+            UPDATE temp._rokbot_plugins_cache_epoch SET epoch = epoch + 1 WHERE id = 1;
+          END;
+        CREATE TEMP TRIGGER IF NOT EXISTS _rokbot_plugins_cache_upd
+          AFTER UPDATE ON plugins
+          BEGIN
+            UPDATE temp._rokbot_plugins_cache_epoch SET epoch = epoch + 1 WHERE id = 1;
+          END;
+        CREATE TEMP TRIGGER IF NOT EXISTS _rokbot_plugins_cache_del
+          AFTER DELETE ON plugins
+          BEGIN
+            UPDATE temp._rokbot_plugins_cache_epoch SET epoch = epoch + 1 WHERE id = 1;
+          END;
+      `);
+      this.stmtReadEpoch = this.db.db.prepare('SELECT epoch FROM temp._rokbot_plugins_cache_epoch WHERE id = ?');
+      this.tempEpochInitialized = true;
+    } catch {
+      this.tempEpochDisabled = true;
+      this.stmtReadEpoch = null;
+    }
+  }
+
+  private readCacheEpochKey(): string | null {
+    this.ensureTempEpochTracking();
+    if (this.tempEpochDisabled || !this.stmtReadEpoch) return null;
+    try {
+      const dv = this.db.db.pragma('data_version', { simple: true }) as number;
+      const row = this.stmtReadEpoch.get(1) as { epoch: number } | undefined;
+      return `${dv}:${row?.epoch ?? 0}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private getInstalledSnapshot() {
+    const epochKey = this.readCacheEpochKey();
+    if (epochKey !== null && this.installedSnapshot && this.installedSnapshot.epochKey === epochKey) {
+      return this.installedSnapshot;
+    }
+    const rows = this.db.db
+      .prepare("SELECT * FROM plugins WHERE id != 'cua-driver' ORDER BY name ASC")
+      .all() as Record<string, unknown>[];
+    const installed = rows.map((r) => this.mapPluginRow(r));
+    const enabled = installed.filter((p) => p.enabled);
+    const byId = new Map<string, InstalledPluginRecord>();
+    const enabledToolMap = new Map<string, { plugin: InstalledPluginRecord; tool: PluginToolDef }>();
+    const enabledToolList: Array<{ pluginId: string; tool: PluginToolDef }> = [];
+    for (const plugin of installed) {
+      byId.set(plugin.id, plugin);
+    }
+    for (const plugin of enabled) {
+      if (!plugin.manifest?.tools?.length) continue;
+      for (const tool of plugin.manifest.tools) {
+        enabledToolList.push({ pluginId: plugin.id, tool });
+        if (!enabledToolMap.has(tool.name)) {
+          enabledToolMap.set(tool.name, { plugin, tool });
+        }
+        if (!isValidToolFunctionName(tool.name)) {
+          const sanitized = sanitizeConnectorToolName(tool.name);
+          if (!enabledToolMap.has(sanitized)) {
+            enabledToolMap.set(sanitized, { plugin, tool });
+          }
+        }
+      }
+    }
+    const snapshot = {
+      epochKey: epochKey ?? '',
+      installed,
+      enabled,
+      byId,
+      enabledToolMap,
+      enabledToolList,
+    };
+    if (epochKey !== null) {
+      this.installedSnapshot = snapshot;
+    }
+    return snapshot;
+  }
+
+  attachConnectorsManager(connectors: ConnectorsManager): void {
+    this.connectorsManager = connectors;
+  }
+
+  getConnectorsManager(): ConnectorsManager | undefined {
+    return this.connectorsManager;
   }
 
   attachConnectorsReloader(cb: () => void): void {
@@ -140,6 +257,7 @@ export class PluginEngine {
     try {
       const placeholders = REMOVED_LEGACY_PLUGIN_IDS.map(() => '?').join(',');
       this.db.db.prepare(`DELETE FROM plugins WHERE id IN (${placeholders})`).run(...REMOVED_LEGACY_PLUGIN_IDS);
+      this.invalidateInstalledCache();
     } catch {
       // ignore on read-only or uninitialized DB
     }
@@ -210,13 +328,13 @@ export class PluginEngine {
   }
 
   listInstalled(): InstalledPluginRecord[] {
-    const rows = this.db.db
-      .prepare("SELECT * FROM plugins WHERE id != 'cua-driver' ORDER BY name ASC")
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => this.mapPluginRow(r));
+    return [...this.getInstalledSnapshot().installed];
   }
 
   getInstalled(pluginId: string): InstalledPluginRecord | null {
+    if (pluginId !== 'cua-driver') {
+      return this.getInstalledSnapshot().byId.get(pluginId) ?? null;
+    }
     const row = this.db.db.prepare('SELECT * FROM plugins WHERE id = ?').get(pluginId) as Record<string, unknown> | undefined;
     return row ? this.mapPluginRow(row) : null;
   }
@@ -273,6 +391,7 @@ export class PluginEngine {
       ...(opts.config ?? {}),
     });
     writeManifestPlugin(this.db, manifest, opts, mergedConfig, now, existing?.createdAtMs ?? now);
+    this.invalidateInstalledCache();
     const record = this.getInstalled(manifest.id)!;
     this.emitPluginEvent({
       type: opts.source === 'custom' ? 'custom_upserted' : 'installed',
@@ -306,8 +425,13 @@ export class PluginEngine {
     config?: Record<string, unknown>;
     enabled?: boolean;
     allowBuiltinId?: boolean;
+    allowBuiltinOverride?: boolean;
   }): InstalledPluginRecord {
     const manifest = validatePluginManifest(input.manifest, { allowBuiltinId: input.allowBuiltinId });
+    const allowOverride = Boolean(input.allowBuiltinOverride || input.allowBuiltinId);
+    if (!allowOverride && BUILTIN_PLUGIN_MAP.has(manifest.id)) {
+      throw forbidden(`Built-in plugin "${manifest.id}" override is disabled`);
+    }
     return this.upsertManifestPlugin(manifest, {
       source: 'custom',
       config: input.config,
@@ -341,9 +465,10 @@ export class PluginEngine {
     this.db.db
       .prepare('UPDATE plugins SET config_json = ?, updated_at_ms = ? WHERE id = ?')
       .run(JSON.stringify(nextConfig), now, pluginId);
+    this.invalidateInstalledCache();
     const updated = this.getInstalled(pluginId)!;
     if (pluginId === AGY_REMOTE_PLUGIN_ID) {
-      invalidateAgyUpstreamCache();
+      invalidateAgyUpstreamCache(this.agyRuntime);
     }
     this.emitPluginEvent({ type: 'configured', ok: true, pluginId, config: updated.config });
     return updated;
@@ -369,8 +494,9 @@ export class PluginEngine {
       } else {
         this.db.db.prepare('UPDATE plugins SET updated_at_ms = ? WHERE id = ?').run(now, p.id);
       }
-      if (p.id === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache();
+      if (p.id === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache(this.agyRuntime);
     }
+    this.invalidateInstalledCache();
     this.emitPluginEvent({ type: 'reloaded', ok: true, pluginId: pluginId ?? null });
     this.notifyConnectorsChanged();
     return { ok: true, pluginId: pluginId ?? null, plugins: this.listInstalled() };
@@ -416,6 +542,7 @@ export class PluginEngine {
     this.db.db
       .prepare('UPDATE plugins SET enabled = ?, running = ?, updated_at_ms = ? WHERE id = ?')
       .run(flag, flag, Date.now(), pluginId);
+    this.invalidateInstalledCache();
     const updated = this.getInstalled(pluginId)!;
     this.emitPluginEvent({ type: 'toggled', ok: true, pluginId, toggled: pluginId, enabled: Boolean(enabled) });
     if (existing.manifest?.connectors?.length) this.notifyConnectorsChanged();
@@ -430,13 +557,13 @@ export class PluginEngine {
     if (!existing) return {};
     if (existing.overridingBuiltin && BUILTIN_PLUGIN_MAP.has(pluginId)) {
       const builtin = BUILTIN_PLUGIN_MAP.get(pluginId)!;
-      void removePluginFromDisk(this.db.dataDir, pluginId);
+      removePluginFromDiskSync(this.db.dataDir, pluginId);
       this.upsertManifestPlugin(builtin, {
         source: 'marketplace',
         config: existing.config,
         enabled: existing.enabled,
       });
-      if (pluginId === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache();
+      if (pluginId === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache(this.agyRuntime);
       this.emitPluginEvent({ type: 'reverted', ok: true, pluginId });
       return { revertedToBuiltin: true };
     }
@@ -446,7 +573,8 @@ export class PluginEngine {
     this.stateStore.clearPlugin(pluginId);
     deletePluginSchedulesForPlugin(this.db, pluginId);
     this.db.db.prepare('DELETE FROM plugins WHERE id = ?').run(pluginId);
-    void removePluginFromDisk(this.db.dataDir, pluginId);
+    this.invalidateInstalledCache();
+    removePluginFromDiskSync(this.db.dataDir, pluginId);
     this.emitPluginEvent({ type: 'uninstalled', ok: true, pluginId, uninstalled: pluginId });
     if (existing.manifest?.connectors?.length) this.notifyConnectorsChanged();
     return {};
@@ -516,11 +644,21 @@ export class PluginEngine {
   private readonly platformTriggersTool = createPlatformTriggersTool();
 
   listEnabledTools(): Array<{ pluginId: string; tool: PluginToolDef }> {
-    return listEnabledTools(this.listInstalled(), this.triggers, this.platformTriggersTool);
+    const snap = this.getInstalledSnapshot();
+    if (this.triggers?.hasEventfulPlugins(snap.enabled)) {
+      return [...snap.enabledToolList, { pluginId: 'plugin-platform', tool: this.platformTriggersTool }];
+    }
+    return [...snap.enabledToolList];
   }
 
   findEnabledTool(toolName: string): { plugin: InstalledPluginRecord; tool: PluginToolDef } | null {
-    return findEnabledTool(this.listInstalled(), this.triggers, this.platformTriggersTool, toolName);
+    const snap = this.getInstalledSnapshot();
+    const found = snap.enabledToolMap.get(toolName);
+    if (found) return found;
+    if (toolName === 'plugin_platform_triggers' && this.triggers?.hasEventfulPlugins(snap.enabled)) {
+      return { plugin: PLATFORM_TRIGGERS_PLUGIN_RECORD, tool: this.platformTriggersTool };
+    }
+    return null;
   }
 
   async executeTool(
@@ -576,24 +714,27 @@ export class PluginEngine {
       stateStore: this.stateStore,
       triggers: this.triggers,
       agyRuntime: this.agyRuntime,
+      connectors: this.connectorsManager,
+      fetchImpl: this.fetchImpl,
       findEnabledTool: (name) => this.findEnabledTool(name),
       fireWebhook: this.fireWebhook.bind(this),
       executeAgyExtendedTool: (plugin) => this.executeAgyExtendedTool(plugin, agentId, userId, toolName, args, execCtx),
       executeCodingWorkbenchTool: (plugin) => this.executeCodingWorkbenchTool(plugin, agentId, userId, toolName, args, execCtx),
-    }, agentId, userId, toolName, args);
+    }, agentId, userId, toolName, args, execCtx?.signal);
   }
 
-  private readSafeAgentLocalFile(absCandidate: string, ownerAgentId: string, displayLabel: string): {
-    bytes: Buffer;
-    fileName: string;
-  } {
+  private readSafeAgentLocalFile(
+    absCandidate: string,
+    ownerAgentId: string,
+    displayLabel: string,
+  ) {
     return readSafeAgentLocalFile(this.db.agentsDir, absCandidate, ownerAgentId, displayLabel);
   }
 
   private findSyncedWorkspaceAttachment(
     fileName: string,
     scopedAgentIds: string[],
-  ): { absPath: string; ownerAgentId: string; displayName: string } | null {
+  ) {
     return findSyncedWorkspaceAttachment(this.db, fileName, scopedAgentIds);
   }
 
@@ -675,6 +816,8 @@ export class PluginEngine {
       agyRuntime: this.agyRuntime,
       workbenchRuntime: this.workbenchRuntime,
       mcpStore: this.mcpStore,
+      connectors: this.connectorsManager,
+      fetchImpl: this.fetchImpl,
       issueUiTicket: (id, userId) => this.issueUiTicket(id, userId),
       fireWebhook: this.fireWebhook.bind(this),
     }, plugin, pluginId, input);

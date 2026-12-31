@@ -37,12 +37,36 @@ public final class MediaDiskCache: @unchecked Sendable {
     private var writeCount = 0
     private var pruning = false
 
-    private let imageHighWaterBytes: Int64 = 256 * 1024 * 1024
-    private let imageLowWaterBytes: Int64 = 192 * 1024 * 1024
-    private let videoHighWaterBytes: Int64 = 512 * 1024 * 1024
-    private let videoLowWaterBytes: Int64 = 384 * 1024 * 1024
+    private let imageHighWaterBytes: Int64
+    private let imageLowWaterBytes: Int64
+    private let videoHighWaterBytes: Int64
+    private let videoLowWaterBytes: Int64
+    private let pruneIntervalWrites: Int
 
-    public init(rootDirectory: URL? = nil) {
+    public convenience init(rootDirectory: URL? = nil) {
+        self.init(
+            rootDirectory: rootDirectory,
+            imageHighWaterBytes: 256 * 1024 * 1024,
+            imageLowWaterBytes: 192 * 1024 * 1024,
+            videoHighWaterBytes: 512 * 1024 * 1024,
+            videoLowWaterBytes: 384 * 1024 * 1024,
+            pruneIntervalWrites: 20
+        )
+    }
+
+    package init(
+        rootDirectory: URL? = nil,
+        imageHighWaterBytes: Int64 = 256 * 1024 * 1024,
+        imageLowWaterBytes: Int64 = 192 * 1024 * 1024,
+        videoHighWaterBytes: Int64 = 512 * 1024 * 1024,
+        videoLowWaterBytes: Int64 = 384 * 1024 * 1024,
+        pruneIntervalWrites: Int = 20
+    ) {
+        self.imageHighWaterBytes = imageHighWaterBytes
+        self.imageLowWaterBytes = imageLowWaterBytes
+        self.videoHighWaterBytes = videoHighWaterBytes
+        self.videoLowWaterBytes = videoLowWaterBytes
+        self.pruneIntervalWrites = max(1, pruneIntervalWrites)
         let base: URL
         if let rootDirectory {
             base = rootDirectory
@@ -136,6 +160,8 @@ public final class MediaDiskCache: @unchecked Sendable {
     }
 
     public func readImageData(forKey key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
         let url = imagesDir.appendingPathComponent(hashedFilename(for: key, ext: "bin"))
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
         touch(url)
@@ -144,12 +170,19 @@ public final class MediaDiskCache: @unchecked Sendable {
 
     public func writeImageData(_ data: Data, forKey key: String) {
         guard !data.isEmpty else { return }
+        lock.lock()
         let url = imagesDir.appendingPathComponent(hashedFilename(for: key, ext: "bin"))
         atomicWrite(data, to: url)
-        recordWrite(kind: .images)
+        let shouldPrune = recordWriteLocked()
+        lock.unlock()
+        if shouldPrune {
+            schedulePrune(kind: .images)
+        }
     }
 
     public func readPosterData(forKey key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
         let url = postersDir.appendingPathComponent(hashedFilename(for: key, ext: "jpg"))
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
         touch(url)
@@ -158,9 +191,14 @@ public final class MediaDiskCache: @unchecked Sendable {
 
     public func writePosterData(_ data: Data, forKey key: String) {
         guard !data.isEmpty else { return }
+        lock.lock()
         let url = postersDir.appendingPathComponent(hashedFilename(for: key, ext: "jpg"))
         atomicWrite(data, to: url)
-        recordWrite(kind: .images)
+        let shouldPrune = recordWriteLocked()
+        lock.unlock()
+        if shouldPrune {
+            schedulePrune(kind: .images)
+        }
     }
 
     // MARK: - Sparse / Ranged Videos
@@ -239,21 +277,33 @@ public final class MediaDiskCache: @unchecked Sendable {
         contentType: String,
         fileExtension: String = "mp4"
     ) {
-        guard !data.isEmpty, offset >= 0, totalSize > 0 else { return }
-        let rangeEnd = min(totalSize - 1, offset + Int64(data.count) - 1)
-        var wroteMeta = false
+        guard !data.isEmpty, offset >= 0, totalSize > 0, offset < totalSize else { return }
+        let clampedCount = Int(min(Int64(data.count), totalSize - offset))
+        let writeData = clampedCount == data.count ? data : data.prefix(clampedCount)
+        let rangeEnd = offset + Int64(writeData.count) - 1
+        var shouldPrune = false
         lock.lock()
         let dataURL = videoDataURL(forKey: key, fileExtension: fileExtension)
         do {
             try fm.createDirectory(at: videosDir, withIntermediateDirectories: true)
+            let existing = readMetaLocked(forKey: key)
+            let resetRequired = existing == nil || existing?.totalSize != totalSize
+            if resetRequired {
+                try? fm.removeItem(at: videoMetaURL(forKey: key))
+                if fm.fileExists(atPath: dataURL.path) {
+                    try? fm.removeItem(at: dataURL)
+                }
+            }
             if !fm.fileExists(atPath: dataURL.path) {
                 fm.createFile(atPath: dataURL.path, contents: nil)
             }
             let fh = try FileHandle(forWritingTo: dataURL)
             defer { try? fh.close() }
+            if resetRequired {
+                try fh.truncate(atOffset: 0)
+            }
             try fh.seek(toOffset: UInt64(offset))
-            try fh.write(contentsOf: data)
-            let existing = readMetaLocked(forKey: key)
+            try fh.write(contentsOf: writeData)
             let baseRanges = (existing?.totalSize == totalSize) ? (existing?.ranges ?? []) : []
             let merged = Self.mergeRanges(baseRanges, adding: offset, end: rangeEnd)
             let complete = Self.isRangeCovered(merged, start: 0, end: totalSize - 1)
@@ -266,13 +316,13 @@ public final class MediaDiskCache: @unchecked Sendable {
             )
             let encoded = try JSONEncoder().encode(nextMeta)
             atomicWrite(encoded, to: videoMetaURL(forKey: key))
-            wroteMeta = true
+            shouldPrune = recordWriteLocked()
         } catch {
             // ignore best-effort disk cache errors
         }
         lock.unlock()
-        if wroteMeta {
-            recordWrite(kind: .videos)
+        if shouldPrune {
+            schedulePrune(kind: .videos)
         }
     }
 
@@ -308,30 +358,31 @@ public final class MediaDiskCache: @unchecked Sendable {
         }
     }
 
-    private func recordWrite(kind: PruneKind) {
-        lock.lock()
+    private func recordWriteLocked() -> Bool {
         writeCount += 1
-        let shouldPrune = (writeCount % 20 == 0) && !pruning
+        let shouldPrune = (writeCount % pruneIntervalWrites == 0) && !pruning
         if shouldPrune { pruning = true }
-        lock.unlock()
-        guard shouldPrune else { return }
+        return shouldPrune
+    }
+
+    private func schedulePrune(kind: PruneKind) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
+            self.lock.lock()
             defer {
-                self.lock.lock()
                 self.pruning = false
                 self.lock.unlock()
             }
             switch kind {
             case .images:
-                self.pruneDirectories([self.imagesDir, self.postersDir], highWater: self.imageHighWaterBytes, lowWater: self.imageLowWaterBytes)
+                self.pruneDirectoriesLocked([self.imagesDir, self.postersDir], highWater: self.imageHighWaterBytes, lowWater: self.imageLowWaterBytes)
             case .videos:
-                self.pruneDirectories([self.videosDir], highWater: self.videoHighWaterBytes, lowWater: self.videoLowWaterBytes)
+                self.pruneDirectoriesLocked([self.videosDir], highWater: self.videoHighWaterBytes, lowWater: self.videoLowWaterBytes)
             }
         }
     }
 
-    private func pruneDirectories(_ dirs: [URL], highWater: Int64, lowWater: Int64) {
+    private func pruneDirectoriesLocked(_ dirs: [URL], highWater: Int64, lowWater: Int64) {
         var entries: [(url: URL, size: Int64, mtime: Date)] = []
         var total: Int64 = 0
         for dir in dirs {

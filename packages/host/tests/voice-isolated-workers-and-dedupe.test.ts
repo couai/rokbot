@@ -382,7 +382,11 @@ describe('isolated voice workers, non-blocking execution, and zero stutter', () 
 
   it('runs step 1 cleanly when step 0 produces no speech and emits fallback only if step 1 is empty', async () => {
     let voiceCalls = 0;
-    const mock = await startMockOpenAi((_body, _idx, res) => {
+    const mock = await startMockOpenAi((body, _idx, res) => {
+      if (body.model !== 'voice-fast-chat') {
+        writeSseReply(res, 'worker done');
+        return;
+      }
       voiceCalls++;
       if (voiceCalls === 1) {
         writeSseTextAndToolCall(res, '', {
@@ -400,17 +404,23 @@ describe('isolated voice workers, non-blocking execution, and zero stutter', () 
       {
         version: 1,
         providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
-        profiles: [{ id: 'prof-voice', name: 'VoiceFast', providerId: 'p-mock', model: 'voice-fast-chat' }],
-        defaultRoute: { profileId: 'prof-voice', effort: 'default', fallbacks: [] },
+        profiles: [
+          { id: 'prof-primary', name: 'Primary', providerId: 'p-mock', model: 'gpt-4o' },
+          { id: 'prof-voice', name: 'VoiceFast', providerId: 'p-mock', model: 'voice-fast-chat' },
+        ],
+        defaultRoute: { profileId: 'prof-primary', effort: 'default', fallbacks: [] },
         botRoutes: {},
         botVoiceRoutes: {},
-        scenarioRoutes: {},
+        scenarioRoutes: { voiceCall: { profileId: 'prof-voice', effort: 'default' } },
       },
       'ok',
       null,
     );
 
     const res = await server.kernel.streamVoiceTurn('main', admin.id, '帮我查天气', () => {});
+    if (res.voiceWorkerId) {
+      await server.kernel.awaitSubagent(res.voiceWorkerId, 2_000).catch(() => {});
+    }
     expect(res.ok).toBe(true);
     expect(voiceCalls).toBe(2);
     expect(res.text).toBe('好，我帮你查着，你继续说。');

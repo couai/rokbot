@@ -1,5 +1,5 @@
 import type { BoxdExecRequest, BoxdExecResult, BoxdFork } from '../boxd-types.js';
-import type { HostOsDriver } from '../host-os-drivers.js';
+import type { HostOsDriver } from '../os-drivers/types.js';
 
 export interface BoxClientLike {
   health(authenticated?: boolean, timeoutMs?: number): Promise<Record<string, unknown>>;

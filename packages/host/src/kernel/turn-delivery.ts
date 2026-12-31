@@ -169,7 +169,7 @@ export type SilentToolContagionReason =
 
 export function detectRecentSilentToolContagion(
   messages: readonly ChatMessage[],
-  opts?: { estimatedTokens?: number; reusablePrefixMessages?: readonly ChatMessage[] },
+  opts?: { estimatedTokens?: number | (() => number); reusablePrefixMessages?: readonly ChatMessage[] },
 ): { shouldReinforce: boolean; reason?: SilentToolContagionReason } {
   let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -209,6 +209,7 @@ export function detectRecentSilentToolContagion(
     firstHadVisibleText: boolean;
     usedSendToUser: boolean;
     standaloneTurnAnchor: boolean;
+    silentToolSteps: number;
   }
   const turns: PriorTurnSummary[] = [];
   let current: PriorTurnSummary | null = null;
@@ -240,15 +241,22 @@ export function detectRecentSilentToolContagion(
     if (m.role === 'assistant') {
       const hasTools = Boolean(m.toolCalls && m.toolCalls.length > 0);
       if (!current) {
+        const firstVisible = hasVisibleText(messageTextOf(m));
         current = {
           hadToolCalls: hasTools,
-          firstHadVisibleText: hasVisibleText(messageTextOf(m)),
+          firstHadVisibleText: firstVisible,
           usedSendToUser: Boolean(m.toolCalls?.some((tc) => tc.name === 'SendToUser')),
           standaloneTurnAnchor: pendingStandaloneTurnAnchor,
+          silentToolSteps: hasTools && !firstVisible ? 1 : 0,
         };
         pendingStandaloneTurnAnchor = false;
       } else {
-        if (hasTools) current.hadToolCalls = true;
+        if (hasTools) {
+          current.hadToolCalls = true;
+          if (!current.firstHadVisibleText && !hasVisibleText(messageTextOf(m))) {
+            current.silentToolSteps += 1;
+          }
+        }
         if (m.toolCalls?.some((tc) => tc.name === 'SendToUser')) current.usedSendToUser = true;
       }
     }
@@ -264,10 +272,12 @@ export function detectRecentSilentToolContagion(
   }
   const recentToolTurns = turns.filter((t) => t.hadToolCalls).slice(-3);
   const silentCount = recentToolTurns.filter((t) => !t.firstHadVisibleText).length;
-  if (silentCount >= 2) {
+  if (silentCount >= 2 || prevTurn.silentToolSteps >= 2) {
     return { shouldReinforce: true, reason: 'silent_streak' };
   }
-  if ((opts?.estimatedTokens ?? 0) >= 100_000) {
+  const rawTokens = opts?.estimatedTokens;
+  const estimatedTokens = typeof rawTokens === 'function' ? rawTokens() : (rawTokens ?? 0);
+  if (estimatedTokens >= 100_000) {
     return { shouldReinforce: true, reason: 'long_context_silent_tail' };
   }
   return { shouldReinforce: false };
@@ -362,6 +372,10 @@ export class TurnDelivery {
     this.onVisibleCb?.();
   }
 
+  clearStreamingVisible(): void {
+    this.streamingVisible = false;
+  }
+
   recordInFlightKickoff(): void {
     this.inFlightKickoffSent = true;
   }
@@ -381,7 +395,10 @@ export class TurnDelivery {
     const suppressedSendToUser = tc.name === 'SendToUser' && outRec?.suppressedSilent === true;
     const suppressedSendVoiceNote =
       (tc.name === 'SendVoiceNote' || tc.name === 'send_voice_note') && outRec?.suppressedSilent === true;
+    const isReactionTool =
+      tc.name === 'ReactToMessage' || tc.name === 'react_to_message' || tc.name === 'add_reaction';
     if (
+      !isReactionTool &&
       !execRes.isError &&
       !suppressedSendToUser &&
       !suppressedSendVoiceNote &&
@@ -398,9 +415,6 @@ export class TurnDelivery {
         tc.name === 'render_card' ||
         tc.name === 'send_file' ||
         tc.name === 'box_send_file' ||
-        tc.name === 'ReactToMessage' ||
-        tc.name === 'react_to_message' ||
-        tc.name === 'add_reaction' ||
         Boolean(execRes.renderedCard) ||
         Boolean(execRes.voiceAttachment) ||
         Boolean(execRes.imageAttachment) ||
@@ -408,10 +422,8 @@ export class TurnDelivery {
     ) {
       this.toolDeliveries += 1;
       this.visible = true;
-      if (tc.name !== 'ReactToMessage' && tc.name !== 'react_to_message' && tc.name !== 'add_reaction') {
-        this.lastVisibleAtMs = Date.now();
-        this.stepsSinceVisible = 0;
-      }
+      this.lastVisibleAtMs = Date.now();
+      this.stepsSinceVisible = 0;
     }
   }
 
@@ -506,16 +518,21 @@ export class TurnDelivery {
 
     // Escalating mid-turn kickoff reminders while zero user-visible output has been delivered.
     if (eligible && !this.visible && this.invisibleAckNudges < 3) {
+      const hasOnlyBoxExec = toolCalls.length > 0 && toolCalls.every((tc) => tc.name === 'box_exec');
+      const elapsedTurnMs = nowMs - this.turnStartMs;
       const shouldNudge =
         this.invisibleAckNudges === 0
-          ? nowMs - this.turnStartMs >= 3_000 ||
-            turnState.stepIndex >= 1 ||
-            // A fast foreground shell command has already completed. Keep the
-            // user's question last unless time or another step warrants a nudge.
-            toolCalls.some((tc) => tc.name !== 'box_exec' && isLongTaskToolName(tc.name))
+          ? this.inFlightKickoffSent
+            ? turnState.stepIndex >= 2
+            : elapsedTurnMs >= 3_000 ||
+              (!hasOnlyBoxExec && toolCalls.length > 0 && elapsedTurnMs >= 1_500) ||
+              turnState.stepIndex >= 1 ||
+              // A fast foreground shell command has already completed. Keep the
+              // user's question last unless time or another step warrants a nudge.
+              toolCalls.some((tc) => tc.name !== 'box_exec' && isLongTaskToolName(tc.name))
           : this.invisibleAckNudges === 1
-            ? this.stepsSinceVisible >= 2 || nowMs - this.lastInvisibleNudgeAtMs >= 10_000
-            : this.stepsSinceVisible >= 3 || nowMs - this.lastInvisibleNudgeAtMs >= 15_000;
+            ? this.stepsSinceVisible >= 2 || nowMs - this.lastInvisibleNudgeAtMs >= 5_000
+            : this.stepsSinceVisible >= 3 || nowMs - this.lastInvisibleNudgeAtMs >= 10_000;
       if (shouldNudge) {
         const level = this.invisibleAckNudges;
         this.invisibleAckNudges += 1;

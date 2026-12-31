@@ -15,39 +15,93 @@ import { LiveAudioBuffer } from './live-audio-stream.js';
 import type { VoiceReplay } from './replay.js';
 
 const MAX_TICKETS = 256;
-const LIVE_TICKET_TTL_MS = 2 * 60 * 1000;
+export const MAX_TICKETS_PER_USER = 32;
+export const LIVE_TICKET_TTL_MS = 2 * 60 * 1000;
 const FILE_TICKET_TTL_MS = 5 * 60 * 1000;
 const LIVE_IDLE_ABORT_MS = 20_000;
 
 export type AudioStreamTicketEntry =
   | {
       kind: 'live';
+      userId: string;
       buffer: LiveAudioBuffer;
       expiresAtMs: number;
       idleTimer?: ReturnType<typeof setTimeout>;
+      ttlTimer?: ReturnType<typeof setTimeout>;
       touched: boolean;
     }
   | {
       kind: 'file';
+      userId: string;
       absPath: string;
       contentType: string;
       fileName: string;
       expiresAtMs: number;
+      readyPromise?: Promise<void>;
     };
 
 export class AudioStreamTicketStore {
   private readonly tickets = new Map<string, AudioStreamTicketEntry>();
+  private readonly maxTickets: number;
+  private readonly maxTicketsPerUser: number;
 
-  private prune(now = Date.now()): void {
+  constructor(opts: { maxTickets?: number; maxTicketsPerUser?: number } = {}) {
+    this.maxTickets = Math.max(1, opts.maxTickets ?? MAX_TICKETS);
+    this.maxTicketsPerUser = Math.max(1, opts.maxTicketsPerUser ?? MAX_TICKETS_PER_USER);
+  }
+
+  private normalizeUserId(userId?: string): string {
+    const clean = typeof userId === 'string' ? userId.trim() : '';
+    return clean || '__anonymous__';
+  }
+
+  private findOldestForUser(userId: string): [string, AudioStreamTicketEntry] | undefined {
+    for (const pair of this.tickets.entries()) {
+      if (pair[1].userId === userId) return pair;
+    }
+    return undefined;
+  }
+
+  private findEvictionFallback(): [string, AudioStreamTicketEntry] | undefined {
+    const counts = new Map<string, number>();
+    for (const entry of this.tickets.values()) {
+      counts.set(entry.userId, (counts.get(entry.userId) ?? 0) + 1);
+    }
+    let largestUser: string | undefined;
+    let largestCount = 0;
+    for (const [uid, count] of counts.entries()) {
+      if (count > largestCount) {
+        largestCount = count;
+        largestUser = uid;
+      }
+    }
+    return (largestUser ? this.findOldestForUser(largestUser) : undefined) ?? this.tickets.entries().next().value;
+  }
+
+  private prune(now = Date.now(), incomingUserId?: string): void {
     for (const [id, entry] of this.tickets.entries()) {
       if (entry.expiresAtMs <= now) {
         this.deleteEntry(id, entry);
       }
     }
-    while (this.tickets.size >= MAX_TICKETS) {
-      const oldest = this.tickets.entries().next().value;
-      if (!oldest) break;
-      this.deleteEntry(oldest[0], oldest[1]);
+    if (incomingUserId) {
+      let userCount = 0;
+      for (const entry of this.tickets.values()) {
+        if (entry.userId === incomingUserId) userCount += 1;
+      }
+      while (userCount >= this.maxTicketsPerUser) {
+        const oldestUserEntry = this.findOldestForUser(incomingUserId);
+        if (!oldestUserEntry) break;
+        this.deleteEntry(oldestUserEntry[0], oldestUserEntry[1]);
+        userCount -= 1;
+      }
+    }
+    while (this.tickets.size >= this.maxTickets) {
+      const candidate =
+        (incomingUserId ? this.findOldestForUser(incomingUserId) : undefined) ??
+        this.findEvictionFallback();
+      if (!candidate) break;
+      this.deleteEntry(candidate[0], candidate[1]);
     }
   }
 
@@ -57,47 +111,76 @@ export class AudioStreamTicketStore {
         clearTimeout(entry.idleTimer);
         entry.idleTimer = undefined;
       }
+      if (entry.ttlTimer) {
+        clearTimeout(entry.ttlTimer);
+        entry.ttlTimer = undefined;
+      }
       entry.buffer.abort();
     }
     this.tickets.delete(id);
   }
 
-  private registerLiveTicket(buffer: LiveAudioBuffer): { ticket: string; expiresAtMs: number } {
-    this.prune();
+  private registerLiveTicket(buffer: LiveAudioBuffer, userId?: string): { ticket: string; expiresAtMs: number } {
+    const ownerUserId = this.normalizeUserId(userId);
+    this.prune(Date.now(), ownerUserId);
     const ticket = newToken();
+    const existing = this.tickets.get(ticket);
+    if (existing) {
+      this.deleteEntry(ticket, existing);
+    }
     const expiresAtMs = Date.now() + LIVE_TICKET_TTL_MS;
     const entry: AudioStreamTicketEntry = {
       kind: 'live',
+      userId: ownerUserId,
       buffer,
       expiresAtMs,
       touched: false,
     };
     const idleTimer = setTimeout(() => {
-      if (!entry.touched) {
-        buffer.abort();
-        this.tickets.delete(ticket);
+      if (!entry.touched && this.tickets.get(ticket) === entry) {
+        this.deleteEntry(ticket, entry);
       }
     }, LIVE_IDLE_ABORT_MS);
     idleTimer.unref?.();
     entry.idleTimer = idleTimer;
+
+    const ttlTimer = setTimeout(() => {
+      if (this.tickets.get(ticket) === entry) {
+        this.deleteEntry(ticket, entry);
+      }
+    }, LIVE_TICKET_TTL_MS);
+    ttlTimer.unref?.();
+    entry.ttlTimer = ttlTimer;
+
     this.tickets.set(ticket, entry);
     return { ticket, expiresAtMs };
   }
 
-  private registerFileTicket(file: {
-    absPath: string;
-    contentType: string;
-    fileName: string;
-  }): { ticket: string; expiresAtMs: number } {
-    this.prune();
+  private registerFileTicket(
+    file: {
+      absPath: string;
+      contentType: string;
+      fileName: string;
+      readyPromise?: Promise<void>;
+    },
+    userId?: string,
+  ): { ticket: string; expiresAtMs: number } {
+    const ownerUserId = this.normalizeUserId(userId);
+    this.prune(Date.now(), ownerUserId);
     const ticket = newToken();
+    const existing = this.tickets.get(ticket);
+    if (existing) {
+      this.deleteEntry(ticket, existing);
+    }
     const expiresAtMs = Date.now() + FILE_TICKET_TTL_MS;
     this.tickets.set(ticket, {
       kind: 'file',
+      userId: ownerUserId,
       absPath: file.absPath,
       contentType: file.contentType,
       fileName: file.fileName,
       expiresAtMs,
+      readyPromise: file.readyPromise,
     });
     return { ticket, expiresAtMs };
   }
@@ -124,6 +207,7 @@ export class AudioStreamTicketStore {
     text: string;
     voice?: string;
     speed?: number;
+    userId?: string;
     dataDir: string;
     fetchImpl?: FetchLike;
   }): { ok: true; streamUrl: string; mimeType: string; expiresAtMs: number } {
@@ -131,7 +215,7 @@ export class AudioStreamTicketStore {
     const hasTts = hasAnyVoiceTtsConfigured(opts.dataDir);
     const buffer = new LiveAudioBuffer();
     buffer.setContentType(hasTts ? 'audio/mpeg' : 'audio/wav');
-    const { ticket, expiresAtMs } = this.registerLiveTicket(buffer);
+    const { ticket, expiresAtMs } = this.registerLiveTicket(buffer, opts.userId);
 
     void this.runSpeechStream(buffer, {
       text: cleaned,
@@ -313,6 +397,7 @@ export class AudioStreamTicketStore {
     speaker: 'user' | 'assistant';
     text: string;
     voice?: unknown;
+    userId?: string;
     replay: VoiceReplay;
     db: HostDatabase;
     fetchImpl?: FetchLike;
@@ -328,15 +413,21 @@ export class AudioStreamTicketStore {
     if (!trimmed) {
       throw new HttpError(400, 'text is required');
     }
+    const agent = opts.db.getAgentRecord(opts.agentId);
+    const ownerUserId = this.normalizeUserId(opts.userId ?? agent?.ownerUserId);
 
     const cached = opts.replay.resolveCachedTurnAudioFile(opts.agentId, opts.speaker, trimmed);
     if (cached) {
       const ext = cached.mimeType === 'audio/mpeg' ? 'mp3' : 'wav';
-      const { ticket, expiresAtMs } = this.registerFileTicket({
-        absPath: cached.filePath,
-        contentType: cached.mimeType,
-        fileName: `replay.${ext}`,
-      });
+      const { ticket, expiresAtMs } = this.registerFileTicket(
+        {
+          absPath: cached.filePath,
+          contentType: cached.mimeType,
+          fileName: `replay.${ext}`,
+          readyPromise: cached.pendingPromise,
+        },
+        ownerUserId,
+      );
       return {
         ok: true,
         source: 'cache',
@@ -355,15 +446,15 @@ export class AudioStreamTicketStore {
       });
     }
 
-    const agent = opts.db.getAgentRecord(opts.agentId);
     const resolvedVoice = normalizeVoicePreference(opts.voice, normalizeVoicePreference(agent?.voice));
     const hasTts = hasAnyVoiceTtsConfigured(opts.db.dataDir);
     const buffer = new LiveAudioBuffer();
     buffer.setContentType(hasTts ? 'audio/mpeg' : 'audio/wav');
-    const { ticket, expiresAtMs } = this.registerLiveTicket(buffer);
+    const { ticket, expiresAtMs } = this.registerLiveTicket(buffer, ownerUserId);
 
     void (async () => {
       const signal = buffer.abortController.signal;
+      let lastError = '';
       try {
         for await (const chunk of synthesizeSpeechRawStreamAudio({
           text: trimmed,
@@ -373,21 +464,28 @@ export class AudioStreamTicketStore {
           dataDir: opts.db.dataDir,
           fetchImpl: opts.fetchImpl,
           allowDemoFallback: true,
+          onError: (err) => {
+            if (!lastError) lastError = err;
+          },
         })) {
           if (signal.aborted) return;
+          if (chunk.data.length === 0) continue;
           if (buffer.totalBytes === 0 && chunk.contentType) {
             buffer.setContentType(chunk.contentType);
           }
           buffer.push(chunk.data);
         }
-        if (buffer.totalBytes > 0 && !signal.aborted) {
-          const full = buffer.concatBuffer();
-          const mimeType: 'audio/mpeg' | 'audio/wav' =
-            buffer.contentType.includes('mpeg') || buffer.contentType.includes('mp3')
-              ? 'audio/mpeg'
-              : 'audio/wav';
-          opts.replay.cacheTurnAudio(opts.agentId, 'assistant', trimmed, full, mimeType);
+        if (signal.aborted) return;
+        if (lastError || buffer.totalBytes === 0) {
+          buffer.fail(lastError || 'empty TTS audio stream');
+          return;
         }
+        const full = buffer.concatBuffer();
+        const mimeType: 'audio/mpeg' | 'audio/wav' =
+          buffer.contentType.includes('mpeg') || buffer.contentType.includes('mp3')
+            ? 'audio/mpeg'
+            : 'audio/wav';
+        opts.replay.cacheTurnAudio(opts.agentId, 'assistant', trimmed, full, mimeType);
         buffer.finish();
       } catch (err) {
         if (!signal.aborted) {

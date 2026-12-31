@@ -927,6 +927,39 @@ export const PluginSlotRenderer: React.FC<PluginSlotRendererProps> = ({
   );
 };
 
+export function parseSafePluginDrawerUrl(
+  rawUrl: string | undefined | null,
+): { safeUrl: string; pathname: string } | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F\\]/.test(trimmed)) return null;
+
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//')) return null;
+    try {
+      const parsed = new URL(trimmed, 'https://rokbot.local');
+      if (
+        !parsed.pathname.startsWith('/plugin-ui/') &&
+        !parsed.pathname.startsWith('/plugins/')
+      ) {
+        return null;
+      }
+      return { safeUrl: trimmed, pathname: parsed.pathname };
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:') return null;
+    return { safeUrl: parsed.toString(), pathname: parsed.pathname };
+  } catch {
+    return null;
+  }
+}
+
 export const PluginSandboxedDrawer: React.FC = () => {
   const drawer = useUiStore((s) => s.pluginDrawer);
   const setDrawer = useUiStore((s) => s.setPluginDrawer);
@@ -937,13 +970,21 @@ export const PluginSandboxedDrawer: React.FC = () => {
   const [loaded, setLoaded] = useState(false);
   const sandboxedIframeRef = useRef<HTMLIFrameElement>(null);
 
+  const parsedDrawerUrl = drawer ? parseSafePluginDrawerUrl(drawer.url) : null;
+  const isInteractiveApp = Boolean(
+    drawer &&
+      parsedDrawerUrl &&
+      drawer.pluginId === 'agy-remote' &&
+      parsedDrawerUrl.pathname.startsWith('/plugins/agy-remote/'),
+  );
+
   usePluginIframeBridge({
     iframeRef: sandboxedIframeRef,
     pluginId: drawer?.pluginId ?? '',
     agentId: selectedAgentId,
     theme: effectiveTheme === 'dark' ? 'dark' : 'light',
     lang,
-    enabled: Boolean(drawer && drawer.pluginId !== 'agy-remote' && !drawer.url.includes('/plugins/agy-remote')),
+    enabled: Boolean(drawer && parsedDrawerUrl && !isInteractiveApp),
   });
 
   useEffect(() => {
@@ -951,9 +992,6 @@ export const PluginSandboxedDrawer: React.FC = () => {
   }, [drawer?.url, reloadKey]);
 
   if (!drawer) return null;
-
-  const isInteractiveApp =
-    drawer.pluginId === 'agy-remote' || drawer.url.includes('/plugins/agy-remote');
 
   return (
     <div
@@ -992,15 +1030,17 @@ export const PluginSandboxedDrawer: React.FC = () => {
             >
               <RefreshCw className="w-4 h-4" />
             </button>
-            <a
-              href={drawer.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="w-8 h-8 rounded-full hover:bg-[var(--rok-bg-surface-2)] flex items-center justify-center text-[var(--rok-text-secondary)]"
-              title={bi('在新窗口打开', 'Open in new window', lang)}
-            >
-              <ExternalLink className="w-4 h-4" />
-            </a>
+            {parsedDrawerUrl && (
+              <a
+                href={parsedDrawerUrl.safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-8 h-8 rounded-full hover:bg-[var(--rok-bg-surface-2)] flex items-center justify-center text-[var(--rok-text-secondary)]"
+                title={bi('在新窗口打开', 'Open in new window', lang)}
+              >
+                <ExternalLink className="w-4 h-4" />
+              </a>
+            )}
             <button
               type="button"
               data-testid="plugin-drawer-close-btn"
@@ -1013,38 +1053,49 @@ export const PluginSandboxedDrawer: React.FC = () => {
           </div>
         </div>
         <div className="relative flex-1 w-full min-h-0 bg-[var(--rok-bg-card)]">
-          {isInteractiveApp && !loaded && (
+          {!parsedDrawerUrl ? (
             <div
-              data-testid="plugin-drawer-loading"
-              className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] pointer-events-none"
+              data-testid="plugin-drawer-invalid-url"
+              className="h-full w-full flex items-center justify-center p-6 text-center text-xs text-[var(--rok-text-muted)]"
             >
-              <Loader2 className="w-5 h-5 animate-spin text-[var(--rok-blue-accent)]" />
-              <span className="text-[13px] font-medium">
-                {bi('正在连接反重力远程…', 'Connecting to Antigravity Remote…', lang)}
-              </span>
+              {bi('无效或不安全的插件地址', 'Invalid or unsafe plugin URL', lang)}
             </div>
-          )}
-          {isInteractiveApp ? (
-            <iframe
-              key={`${drawer.url}#${reloadKey}`}
-              data-testid="plugin-interactive-iframe"
-              title={drawer.title}
-              allow="clipboard-read; clipboard-write; microphone; camera; fullscreen"
-              src={drawer.url}
-              onLoad={() => setLoaded(true)}
-              className="w-full h-full border-0 bg-[var(--rok-bg-paper)]"
-            />
           ) : (
-            <iframe
-              ref={sandboxedIframeRef}
-              key={`${drawer.url}#${reloadKey}`}
-              data-testid="plugin-sandboxed-iframe"
-              title={drawer.title}
-              sandbox="allow-scripts allow-forms"
-              src={drawer.url}
-              onLoad={() => setLoaded(true)}
-              className="w-full h-full border-0 bg-[var(--rok-bg-paper)]"
-            />
+            <>
+              {isInteractiveApp && !loaded && (
+                <div
+                  data-testid="plugin-drawer-loading"
+                  className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] pointer-events-none"
+                >
+                  <Loader2 className="w-5 h-5 animate-spin text-[var(--rok-blue-accent)]" />
+                  <span className="text-[13px] font-medium">
+                    {bi('正在连接反重力远程…', 'Connecting to Antigravity Remote…', lang)}
+                  </span>
+                </div>
+              )}
+              {isInteractiveApp ? (
+                <iframe
+                  key={`${parsedDrawerUrl.safeUrl}#${reloadKey}`}
+                  data-testid="plugin-interactive-iframe"
+                  title={drawer.title}
+                  allow="clipboard-read; clipboard-write; microphone; camera; fullscreen"
+                  src={parsedDrawerUrl.safeUrl}
+                  onLoad={() => setLoaded(true)}
+                  className="w-full h-full border-0 bg-[var(--rok-bg-paper)]"
+                />
+              ) : (
+                <iframe
+                  ref={sandboxedIframeRef}
+                  key={`${parsedDrawerUrl.safeUrl}#${reloadKey}`}
+                  data-testid="plugin-sandboxed-iframe"
+                  title={drawer.title}
+                  sandbox="allow-scripts allow-forms"
+                  src={parsedDrawerUrl.safeUrl}
+                  onLoad={() => setLoaded(true)}
+                  className="w-full h-full border-0 bg-[var(--rok-bg-paper)]"
+                />
+              )}
+            </>
           )}
         </div>
       </div>

@@ -5,6 +5,7 @@ import { buildWidgetDeck } from '../../../kernel/widget-deck.js';
 import { badRequest, HttpError, notFound, readBody, readJson, sendJson } from '../../../util/http.js';
 import { newToken, uuid } from '../../../util/ids.js';
 import { generateArtisticAvatarPng } from '../../../util/png.js';
+import { assertSafeEndpointUrlSync } from '../../../util/ssrf.js';
 
 import { serveStreamTicket, serveVoiceMemoStream } from '../../app/media.js';
 import { generateMediaImage, getVoiceOptions, transcribeAudio } from '../../external-services.js';
@@ -49,7 +50,36 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
   if (pathname === '/local/device' && method === 'PUT') {
     if (!auth.device) throw badRequest('no device bound to request');
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
-    const push = (body.push as Record<string, unknown> | undefined) ?? auth.device.pushConfig;
+    const rawPush = body.push !== undefined ? body.push : auth.device.pushConfig;
+    if (!rawPush || typeof rawPush !== 'object' || Array.isArray(rawPush)) {
+      throw badRequest('push must be an object');
+    }
+    const { topic: _strippedTopic, ...push } = rawPush as Record<string, unknown>;
+    for (const key of ['barkUrl', 'ntfyUrl', 'webhookUrl', 'endpoint', 'url', 'serverUrl'] as const) {
+      const val = push[key];
+      if (val === undefined || val === null) continue;
+      if (typeof val !== 'string') {
+        throw badRequest(`push.${key} must be a string`);
+      }
+      const trimmed = val.trim();
+      if (!trimmed) {
+        delete push[key];
+        continue;
+      }
+      if (trimmed.length > 2048) {
+        throw badRequest(`push.${key} exceeds maximum length`);
+      }
+      let parsedUrl: URL;
+      try {
+        parsedUrl = assertSafeEndpointUrlSync(trimmed, false, false);
+      } catch (err) {
+        throw badRequest(err instanceof Error ? err.message : `invalid push.${key}`);
+      }
+      if (parsedUrl.username || parsedUrl.password) {
+        throw badRequest(`push.${key} must not contain embedded credentials`);
+      }
+      push[key] = trimmed;
+    }
     const provider = String(push.provider ?? 'none');
     const harmony = auth.device.platform === 'harmonyos' || auth.device.clientKind === 'harmonyos';
     if (provider === 'huawei' && (!harmony || typeof push.huaweiToken !== 'string' || !push.huaweiToken ||
@@ -139,6 +169,9 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
   if (pathname === '/local/device/revoke' && method === 'POST') {
     if (!auth.device) throw badRequest('no device bound');
     deps.db.revokeDevice(auth.device.id);
+    deps.boxManager.revokeTicketsForDevice(auth.device.id);
+    deps.bus.disconnectDevice(auth.device.id);
+    deps.voice?.disconnectDevice(auth.device.id);
     sendJson(res, 200, { ok: true, deviceId: auth.device.id });
     return true;
   }
@@ -206,6 +239,7 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
 
   /* ------------------------- 57-63. Audio & Voice ------------------------- */
   if (pathname === '/local/audio/transcriptions' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
     const contentType = String(req.headers['content-type'] ?? '');
     let lang = '';
     let audioBuf: Buffer | null = null;
@@ -317,6 +351,7 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
   }
 
   if (pathname === '/local/audio/speech' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
     const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
     const rawText = typeof body.text === 'string' ? body.text : typeof body.input === 'string' ? body.input : '';
     const text = rawText.trim();

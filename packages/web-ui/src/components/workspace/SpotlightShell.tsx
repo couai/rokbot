@@ -201,18 +201,25 @@ export const SpotlightShell: React.FC = () => {
     void Promise.all([refreshHostContext(), loadAgents(), loadModelSummary()]);
     const unsubRealtime = startRealtimeSync();
 
-    const onWindowFocus = () => {
-      if (!pickerOpen) focusComposerInput();
-    };
-    window.addEventListener('focus', onWindowFocus);
     return () => {
-      window.removeEventListener('focus', onWindowFocus);
       unsubRealtime();
       stopRealtimeSync();
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       if (flashTimerRef.current !== null) clearTimeout(flashTimerRef.current);
     };
-  }, [refreshHostContext, loadAgents, loadModelSummary, focusComposerInput, pickerOpen]);
+  }, [refreshHostContext, loadAgents, loadModelSummary]);
+
+  // Focus the composer input on window focus when the Bot picker is closed.
+  useEffect(() => {
+    if (pickerOpen) return;
+    const onWindowFocus = () => {
+      focusComposerInput();
+    };
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, [pickerOpen, focusComposerInput]);
 
   const sortedAgents = useMemo(() => {
     const usage = readUsageCounts();

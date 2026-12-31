@@ -19,6 +19,37 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.13',
+    date: '2027-01-01',
+    highlightsZh: [
+      'Bot 活动面板重设计、自然引用与语音离屏续播（#747、#748）：重设计左下角 Bot 活动面板并过滤过期任务与失效验证摘要；语音条滑出屏幕后继续稳定播放，并将 1:1 replyTo 引用调整为克制自然的真人习惯。',
+      '声明式 HTTP 工具收口、ManageMemory 标签与插件调度（#740、#744、#746）：将声明式 HTTP 工具统一收口至 tools[].handler.op = http.request（保留 httpActions 兼容别名），支持 parameters/description/readOnlyHint 与 schedule.update，并为 ManageMemory 补齐 tags 参数。',
+      '性能、稳定与跨端安全全面打磨（#738、#741–#743、#745）：修复阻塞式 fs open 与 macOS TCC 路径卡顿、用量页缓冲推理 Token 速度失真、内嵌设置 App 目录卡片截断及 iOS 输入框打字乱序/光标跳动；全面加固 KV 前缀稳定性、流式延迟、沙箱隔离、IPC/URL/鉴权与并发竞态。',
+    ],
+    highlightsEn: [
+      'Bot Activity Panel Redesign, Natural Quoting & Off-Screen Voice Playback (#747, #748): Redesigns the bottom-left bot activity panel and filters stale tasks and outdated verification summaries; keeps voice memo playback alive across off-screen scrolling and makes 1:1 replyTo quotes natural like human chat.',
+      'Declarative HTTP Tools, ManageMemory Tags & Schedule Updates (#740, #744, #746): Unifies declarative HTTP tools under tools[].handler.op = http.request (preserving httpActions compatibility), adds parameters/description/readOnlyHint and schedule.update, and adds tags support to ManageMemory.',
+      'Performance, Stability & Cross-Platform Hardening (#738, #741-#743, #745): Fixes blocking fs open and macOS TCC event-loop stalls, buffered reasoning usage token speed distortion, embedded settings app catalog card truncation, and iOS composer text scrambling/caret jumps; hardens KV prefix stability, streaming latency, sandboxing, IPC/URL/auth checks, and concurrency races.',
+    ],
+    items: [
+      {
+        zh: '重设计左下角 Bot 活动面板并过滤过期任务，支持语音条离屏后继续播放（#747、#748）。',
+        en: 'Redesigned bottom-left bot activity panel with stale task filtering and persistent off-screen voice memo playback (#747, #748).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '插件工作台支持 tools[].handler.op = http.request 声明式配置，修复内嵌设置 App 目录卡片截断与用量页 Token 速度失真（#738、#743、#746）。',
+        en: 'Supports declarative tools[].handler.op = http.request editing in Plugin Studio, fixes embedded settings app catalog card truncation, and corrects usage token speeds (#738, #743, #746).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '新增 URL 安全校验、聊天/发件箱竞态修复与桌面端 IPC、回环源/CSRF、唤醒及更新器生命周期加固（#745）。',
+        en: 'Adds strict URL safety validation, chat/outbox race fixes, and Desktop IPC, loopback origin/CSRF, power-wake, and updater lifecycle hardening (#745).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
     version: '0.3.12',
     date: '2026-12-31',
     highlightsZh: [

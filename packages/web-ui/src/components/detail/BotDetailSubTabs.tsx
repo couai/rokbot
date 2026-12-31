@@ -86,6 +86,11 @@ import { Modal } from '@/components/common/Modal';
 import { RokBotSwitch } from '@/components/common/RokBotSwitch';
 import { BotScreenPreviewCard } from '@/components/computer/BotScreenPreviewCard';
 import { MarkdownDocumentEditor } from '@/components/common/MarkdownDocumentEditor';
+import { getSafeHttpUrl } from '@/lib/url-safety';
+
+function getSafeLibraryHttpUrl(rawUrl: string | undefined): string | null {
+  return getSafeHttpUrl(rawUrl);
+}
 
 function bytesToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -260,9 +265,21 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   // Per-routine serialization queue to prevent rapid toggle races
   const toggleQueueRef = useRef<Map<string, Promise<void>>>(new Map());
   const latestEnabledIntentRef = useRef<Map<string, boolean>>(new Map());
+  const routinesSeqRef = useRef(0);
+  const runsSeqRef = useRef(0);
+  const webhookLogsSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      routinesSeqRef.current += 1;
+      runsSeqRef.current += 1;
+      webhookLogsSeqRef.current += 1;
+    };
+  }, []);
 
   const load = useCallback(
     (force = false) => {
+      const seq = ++routinesSeqRef.current;
       const key = detailCacheKeys.routines(agentId);
       const cached = getBotDetailCacheValue<RoutineItem[]>(key);
       if (cached !== undefined) {
@@ -276,15 +293,18 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
             .then((list) => (Array.isArray(list) ? list : [])),
         { force },
       )
-        .then((list) => setRoutines(list))
+        .then((list) => {
+          if (seq === routinesSeqRef.current) setRoutines(list);
+        })
         .catch(() => {
-          if (cached === undefined) setRoutines([]);
+          if (seq === routinesSeqRef.current && cached === undefined) setRoutines([]);
         });
     },
     [agentId],
   );
 
   useEffect(() => {
+    let cancelled = false;
     setSelectedId(null);
     setFormMode('closed');
     setTestStatus(null);
@@ -294,6 +314,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
       void api
         .listConnectors()
         .then((list) => {
+          if (cancelled) return;
           const items = Array.isArray(list) ? (list as Array<Record<string, unknown>>) : [];
           const bad = items
             .filter((c) => {
@@ -307,8 +328,16 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
             }));
           setNeedsReconnectConnectors(bad);
         })
-        .catch(() => setNeedsReconnectConnectors([]));
+        .catch(() => {
+          if (!cancelled) setNeedsReconnectConnectors([]);
+        });
     }
+    return () => {
+      cancelled = true;
+      routinesSeqRef.current += 1;
+      runsSeqRef.current += 1;
+      webhookLogsSeqRef.current += 1;
+    };
   }, [agentId, load]);
 
   useEffect(() => {
@@ -322,22 +351,29 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
 
   const loadRuns = useCallback(
     (automationId: string, cursor?: string) => {
+      const seq = ++runsSeqRef.current;
       setRunsLoading(true);
       if (cursor) {
         void api
           .listAutomationRuns(automationId, { cursor, limit: 10 })
           .then((page) => {
+            if (seq !== runsSeqRef.current) return;
             const extra = (Array.isArray(page?.runs) ? page.runs : []) as unknown as RoutineRunRecord[];
             setRuns((prev) => [...prev, ...extra]);
             setRunsCursor(page?.nextCursor ?? null);
           })
-          .catch(() => setRunsCursor(null))
-          .finally(() => setRunsLoading(false));
+          .catch(() => {
+            if (seq === runsSeqRef.current) setRunsCursor(null);
+          })
+          .finally(() => {
+            if (seq === runsSeqRef.current) setRunsLoading(false);
+          });
         return;
       }
       void api
         .getAutomationRuns(agentId, automationId, 10)
         .then((list) => {
+          if (seq !== runsSeqRef.current) return;
           const items = Array.isArray(list) ? list : [];
           setRuns(items);
           setRunsCursor(null);
@@ -345,13 +381,19 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
             void api
               .listAutomationRuns(automationId, { limit: 10 })
               .then((page) => {
-                if (page?.nextCursor) setRunsCursor(page.nextCursor);
+                if (seq === runsSeqRef.current && page?.nextCursor) {
+                  setRunsCursor(page.nextCursor);
+                }
               })
               .catch(() => undefined);
           }
         })
-        .catch(() => setRuns([]))
-        .finally(() => setRunsLoading(false));
+        .catch(() => {
+          if (seq === runsSeqRef.current) setRuns([]);
+        })
+        .finally(() => {
+          if (seq === runsSeqRef.current) setRunsLoading(false);
+        });
     },
     [agentId],
   );
@@ -423,14 +465,21 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
 
   const loadWebhookLogs = useCallback(async (webhookId: string) => {
     if (!webhookId || typeof api.getWebhookLogs !== 'function') return;
+    const seq = ++webhookLogsSeqRef.current;
     setWebhookLogsLoading(true);
     try {
       const logs = await api.getWebhookLogs(webhookId);
-      setWebhookLogs(Array.isArray(logs) ? logs : []);
+      if (seq === webhookLogsSeqRef.current) {
+        setWebhookLogs(Array.isArray(logs) ? logs : []);
+      }
     } catch {
-      setWebhookLogs([]);
+      if (seq === webhookLogsSeqRef.current) {
+        setWebhookLogs([]);
+      }
     } finally {
-      setWebhookLogsLoading(false);
+      if (seq === webhookLogsSeqRef.current) {
+        setWebhookLogsLoading(false);
+      }
     }
   }, []);
 
@@ -2030,6 +2079,7 @@ export const LibrarySubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const openStageItem = useUiStore((s) => s.openStageItem);
   const [kindTab, setKindTab] = useState<'all' | 'file' | 'doc' | 'canvas' | 'link' | 'page'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [sortMode, setSortMode] = useState<'newest' | 'name' | 'size'>('newest');
   const libCacheKey = detailCacheKeys.library(agentId, kindTab, sortMode);
   const initialLib = getBotDetailCacheValue<
@@ -2052,10 +2102,27 @@ export const LibrarySubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const [audioPreview, setAudioPreview] = useState<{ file: LibraryFile; src: string } | null>(null);
   const [docPreview, setDocPreview] = useState<LibraryFile | null>(null);
   const [openingName, setOpeningName] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (searchQuery === debouncedSearchQuery) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, debouncedSearchQuery]);
 
   const load = useCallback(() => {
+    const seq = ++loadSeqRef.current;
+    const query = debouncedSearchQuery.trim();
     const key = detailCacheKeys.library(agentId, kindTab, sortMode);
-    const cacheable = searchQuery.trim() === '';
+    const cacheable = query === '';
     const cached = cacheable
       ? getBotDetailCacheValue<
           LibraryCachePayload<LibraryFile, LibraryUnifiedItem, LibraryLink, LibraryPage>
@@ -2093,6 +2160,7 @@ export const LibrarySubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     void api
       .listLibraryFiles(agentId)
       .then((res) => {
+        if (seq !== loadSeqRef.current) return;
         const nextFiles = res.files ?? [];
         const nextBytes = res.totalBytes ?? 0;
         const nextEdit = res.canEdit ?? true;
@@ -2102,7 +2170,7 @@ export const LibrarySubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         patchCache({ files: nextFiles, totalBytes: nextBytes, canEdit: nextEdit });
       })
       .catch(() => {
-        if (!cached) setFiles([]);
+        if (seq === loadSeqRef.current && !cached) setFiles([]);
       });
 
     if (typeof api.listUnifiedLibrary === 'function') {
@@ -2110,46 +2178,52 @@ export const LibrarySubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         .listUnifiedLibrary({
           agentId,
           ...(kindTab !== 'all' ? { kind: kindTab } : {}),
-          ...(searchQuery.trim() ? { q: searchQuery.trim() } : {}),
+          ...(query ? { q: query } : {}),
           sort: sortMode,
         })
         .then((res) => {
+          if (seq !== loadSeqRef.current) return;
           const items = Array.isArray(res?.items) ? res.items : [];
           setUnifiedItems(items);
           patchCache({ unifiedItems: items });
         })
         .catch(() => {
-          if (!cached) setUnifiedItems([]);
+          if (seq === loadSeqRef.current && !cached) setUnifiedItems([]);
         });
     }
     if ((kindTab === 'all' || kindTab === 'link') && typeof api.listLibraryLinks === 'function') {
       void api
         .listLibraryLinks({ agentId })
         .then((res) => {
+          if (seq !== loadSeqRef.current) return;
           const nextLinks = Array.isArray(res?.links) ? res.links : [];
           setLinks(nextLinks);
           patchCache({ links: nextLinks });
         })
         .catch(() => {
-          if (!cached) setLinks([]);
+          if (seq === loadSeqRef.current && !cached) setLinks([]);
         });
     }
     if ((kindTab === 'all' || kindTab === 'page') && typeof api.listLibraryPages === 'function') {
       void api
         .listLibraryPages({ agentId })
         .then((res) => {
+          if (seq !== loadSeqRef.current) return;
           const nextPages = Array.isArray(res?.pages) ? res.pages : [];
           setPages(nextPages);
           patchCache({ pages: nextPages });
         })
         .catch(() => {
-          if (!cached) setPages([]);
+          if (seq === loadSeqRef.current && !cached) setPages([]);
         });
     }
-  }, [agentId, kindTab, searchQuery, sortMode]);
+  }, [agentId, kindTab, debouncedSearchQuery, sortMode]);
 
   useEffect(() => {
     load();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [load]);
 
   const handleUpload = async (fileList: FileList | null) => {
@@ -2216,10 +2290,15 @@ export const LibrarySubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const handleCreateLink = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newLinkUrl.trim()) return;
+    const safeUrl = getSafeLibraryHttpUrl(newLinkUrl);
+    if (!safeUrl) {
+      pushToast(bi('仅支持 http:// 或 https:// 链接', 'Only http:// or https:// links are allowed', lang), 'warning');
+      return;
+    }
     try {
       await api.createLibraryLink({
         agentId,
-        url: newLinkUrl.trim(),
+        url: safeUrl,
         ...(newLinkTitle.trim() ? { title: newLinkTitle.trim() } : {}),
       });
       setNewLinkUrl('');
@@ -2417,30 +2496,39 @@ export const LibrarySubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
 
       {(kindTab === 'all' || kindTab === 'link') && links.length > 0 && (
         <div data-testid="library-links-list" className="space-y-1.5">
-          {links.map((lk) => (
-            <div
-              key={lk.id}
-              data-testid={`library-link-row-${lk.id}`}
-              className="px-3 py-2 rounded-[12px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] flex items-center justify-between gap-2"
-            >
-              <a
-                href={lk.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--rok-text-primary)] truncate"
+          {links.map((lk) => {
+            const safeUrl = getSafeLibraryHttpUrl(lk.url);
+            return (
+              <div
+                key={lk.id}
+                data-testid={`library-link-row-${lk.id}`}
+                className="px-3 py-2 rounded-[12px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] flex items-center justify-between gap-2"
               >
-                {lk.title || lk.url}
-              </a>
-              <button
-                type="button"
-                data-testid={`library-link-delete-${lk.id}`}
-                onClick={() => void api.deleteLibraryLink(lk.id).then(load)}
-                className="w-6 h-6 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer"
-              >
-                <Trash2 className="w-3 h-3" />
-              </button>
-            </div>
-          ))}
+                {safeUrl ? (
+                  <a
+                    href={safeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--rok-text-primary)] truncate"
+                  >
+                    {lk.title || lk.url}
+                  </a>
+                ) : (
+                  <span className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--rok-text-muted)] truncate">
+                    {lk.title || lk.url}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  data-testid={`library-link-delete-${lk.id}`}
+                  onClick={() => void api.deleteLibraryLink(lk.id).then(load)}
+                  className="w-6 h-6 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -2498,7 +2586,7 @@ export const LibrarySubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
                     kind: it.kind === 'canvas' ? 'canvas' : 'markdown',
                     title: it.title,
                     subtitle: it.subtitle,
-                    url: it.url ?? undefined,
+                    url: getSafeLibraryHttpUrl(it.url ?? undefined) ?? undefined,
                     agentId,
                   })
                 }
@@ -2638,17 +2726,36 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const [memoryExternalLabel, setMemoryExternalLabel] = useState('');
   const [memoryBudget, setMemoryBudget] = useState<{ usedChars: number; budgetChars: number; usagePct: number } | null>(null);
   const [memoryError, setMemoryError] = useState<string | null>(null);
+  const ctxSeqRef = useRef(0);
+  const memSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      ctxSeqRef.current += 1;
+      memSeqRef.current += 1;
+    };
+  }, []);
 
   const load = useCallback(() => {
-    void api.getContextDetail(agentId, true).then(setCtx).catch(() => setCtx(null));
+    const seq = ++ctxSeqRef.current;
+    void api
+      .getContextDetail(agentId, true)
+      .then((res) => {
+        if (seq === ctxSeqRef.current) setCtx(res);
+      })
+      .catch(() => {
+        if (seq === ctxSeqRef.current) setCtx(null);
+      });
   }, [agentId]);
 
   const loadMemory = useCallback(() => {
+    const seq = ++memSeqRef.current;
     setMemoryLoading(true);
     setMemoryError(null);
     void api
       .getAgentMemory(agentId)
       .then((res) => {
+        if (seq !== memSeqRef.current) return;
         setMemoryContent(res.content ?? '');
         setSavedMemoryContent(res.content ?? '');
         setMemoryEntries((res.entries ?? []) as BotMemoryEntry[]);
@@ -2671,9 +2778,13 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         }
       })
       .catch((err) => {
-        setMemoryError(err instanceof Error ? err.message : bi('读取记忆失败', 'Failed to load memory', lang));
+        if (seq === memSeqRef.current) {
+          setMemoryError(err instanceof Error ? err.message : bi('读取记忆失败', 'Failed to load memory', lang));
+        }
       })
-      .finally(() => setMemoryLoading(false));
+      .finally(() => {
+        if (seq === memSeqRef.current) setMemoryLoading(false);
+      });
   }, [agentId, lang]);
 
   const handleToggleLearn = async () => {
@@ -2765,6 +2876,10 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   useEffect(() => {
     load();
     loadMemory();
+    return () => {
+      ctxSeqRef.current += 1;
+      memSeqRef.current += 1;
+    };
   }, [load, loadMemory]);
 
   useEffect(() => {
@@ -3231,18 +3346,31 @@ export const CanvasSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const [canvases, setCanvases] = useState<CanvasMetadata[]>([]);
   const [viewerCanvas, setViewerCanvas] = useState<CanvasMetadata | null>(null);
   const [copiedCanvasId, setCopiedCanvasId] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1;
+    };
+  }, []);
 
   const load = useCallback(() => {
+    const seq = ++loadSeqRef.current;
     void api
       .listCanvases(agentId)
       .then((r) => {
-        setCanvases(r.canvases ?? []);
+        if (seq === loadSeqRef.current) setCanvases(r.canvases ?? []);
       })
-      .catch(() => setCanvases([]));
+      .catch(() => {
+        if (seq === loadSeqRef.current) setCanvases([]);
+      });
   }, [agentId]);
 
   useEffect(() => {
     load();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [load, taskProgressRevision]);
 
   const resolvePublicCanvasUrl = (publicUrl: string): string => {
@@ -3379,13 +3507,16 @@ export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   });
 
   useEffect(() => {
+    let cancelled = false;
     const permsKey = detailCacheKeys.toolPerms(agentId);
     const cachedPerms = getBotDetailCacheValue<BotToolPermissions>(permsKey);
     if (cachedPerms) setBotPerms(cachedPerms);
     void fetchWithSwr(permsKey, () => api.getBotToolPermissions(agentId))
-      .then(setBotPerms)
+      .then((res) => {
+        if (!cancelled) setBotPerms(res);
+      })
       .catch(() => {
-        if (!cachedPerms) {
+        if (!cancelled && !cachedPerms) {
           setBotPerms({ agentId, defaultLevel: 'ask', tools: {}, connectors: {} });
         }
       });
@@ -3394,10 +3525,15 @@ export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     const cachedConns = getBotDetailCacheValue<InstalledConnector[]>(connKey);
     if (cachedConns) setConnectors(cachedConns);
     void fetchWithSwr(connKey, () => api.listConnectors())
-      .then(setConnectors)
+      .then((res) => {
+        if (!cancelled) setConnectors(res);
+      })
       .catch(() => {
-        if (!cachedConns) setConnectors([]);
+        if (!cancelled && !cachedConns) setConnectors([]);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [agentId]);
 
   const persistPerms = async (

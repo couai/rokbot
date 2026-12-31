@@ -342,7 +342,12 @@ async function runWarmup(
     const results = await runJobs(jobs, config.concurrency, signal);
     return { metadata: { enabled: true, elapsedMs: Math.round(performance.now() - warmupStart), runners: results }, cleanupFailed };
   } finally {
-    fs.rmSync(warmupRoot, { recursive: true, force: true });
+    try {
+      fs.rmSync(warmupRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      cleanupFailed = true;
+      // Check cleanupFailed synchronously only if not already returned; ignore transient background child races.
+    }
   }
 }
 

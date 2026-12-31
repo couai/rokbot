@@ -328,11 +328,12 @@ describe('Coding Workbench', () => {
     const srv = new EmbeddedWorkbenchHttpServer({ service, port: 0 });
     try {
       const url = await srv.start();
-      const uiRes = await fetch(`${url}/`);
+      const authHeaders = { 'x-rokbot-local-token': srv.authToken };
+      const uiRes = await fetch(`${url}/`, { headers: authHeaders });
       expect(uiRes.status).toBe(200);
       expect(await uiRes.text()).toContain('RokBot Coding Workbench');
 
-      const healthRes = await fetch(`${url}/api/health`);
+      const healthRes = await fetch(`${url}/api/health`, { headers: authHeaders });
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { ok: boolean };
       expect(health.ok).toBe(true);
@@ -348,6 +349,7 @@ describe('Coding Workbench', () => {
       });
       const wsConn = connectRawWebSocket({
         url: `${url.replace('http://', 'ws://')}/api/terminal?threadId=${encodeURIComponent(thread.id)}&cols=80&rows=24`,
+        headers: authHeaders,
         onOpen: (client) => {
           setTimeout(() => {
             client.sendText(JSON.stringify({ type: 'input', data: 'echo ROKBOT_PTY_OK\r' }));

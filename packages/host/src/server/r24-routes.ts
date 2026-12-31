@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthContext } from '../auth/service.js';
-import type { HostDatabase } from '../storage/db.js';
+import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { normalizeAvatarStyle } from '../storage/db.js';
 import { VALID_ENV_VAR_RE, mapVaultSecretRow, sanitizeEnvVarName, stripTemplateSecrets, upsertVaultSecret } from '../storage/vault.js';
 import { badRequest, conflict, forbidden, notFound, readJson, sendJson } from '../util/http.js';
@@ -8,6 +8,10 @@ import { computeUnifiedDiff } from '../util/diff.js';
 import { newToken, uuid } from '../util/ids.js';
 import { decryptVaultSecret, encryptVaultSecret } from '../util/vault-crypto.js';
 import type { LocalDeps } from './route-deps.js';
+import { organicColorFor, organicShapeFor } from './rpc/agents.js';
+
+const MAX_TEMPLATE_IMPORT_SKILLS = 100;
+const MAX_TEMPLATE_IMPORT_SKILL_BYTES = 256 * 1024;
 
 export { getDecryptedEnvForAgent, mapVaultSecretRow, sanitizeEnvVarName, stripTemplateSecrets, upsertVaultSecret } from '../storage/vault.js';
 
@@ -594,12 +598,17 @@ export async function handleR24ParityRoute(
       const agentId = url.searchParams.get('agentId') ?? '';
       if (agentId) deps.auth.assertAgentAccess(auth, agentId);
       const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50));
-      const cursor = Number(url.searchParams.get('cursor') ?? 0) || 0;
-      const allRows = agentId
-        ? (deps.db.db.prepare('SELECT * FROM library_links WHERE agent_id = ? ORDER BY created_at_ms DESC').all(agentId) as Record<string, unknown>[])
-        : (deps.db.db.prepare('SELECT * FROM library_links WHERE user_id = ? ORDER BY created_at_ms DESC').all(auth.user.id) as Record<string, unknown>[]);
-      const slice = allRows.slice(cursor, cursor + limit);
-      const nextCursor = cursor + slice.length < allRows.length ? String(cursor + slice.length) : null;
+      const cursor = Math.max(0, Math.floor(Number(url.searchParams.get('cursor') ?? 0) || 0));
+      const rows = agentId
+        ? (deps.db.db
+            .prepare('SELECT * FROM library_links WHERE agent_id = ? ORDER BY created_at_ms DESC, id ASC LIMIT ? OFFSET ?')
+            .all(agentId, limit + 1, cursor) as Record<string, unknown>[])
+        : (deps.db.db
+            .prepare('SELECT * FROM library_links WHERE user_id = ? ORDER BY created_at_ms DESC, id ASC LIMIT ? OFFSET ?')
+            .all(auth.user.id, limit + 1, cursor) as Record<string, unknown>[]);
+      const hasMore = rows.length > limit;
+      const slice = hasMore ? rows.slice(0, limit) : rows;
+      const nextCursor = hasMore ? String(cursor + slice.length) : null;
       sendJson(res, 200, {
         ok: true,
         links: slice.map((r) => ({
@@ -625,12 +634,16 @@ export async function handleR24ParityRoute(
       deps.auth.assertAgentAccess(auth, agentId);
       const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
       if (!rawUrl) throw badRequest('url is required');
-      let hostname = '';
+      let parsedUrl: URL;
       try {
-        hostname = new URL(rawUrl).hostname;
+        parsedUrl = new URL(rawUrl);
       } catch {
         throw badRequest('invalid url');
       }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw badRequest('url must use http:// or https://');
+      }
+      const hostname = parsedUrl.hostname;
       let title = typeof body.title === 'string' ? body.title.trim() : '';
       let description = typeof body.description === 'string' ? body.description.trim() : '';
       let siteName = hostname;
@@ -705,12 +718,17 @@ export async function handleR24ParityRoute(
       const agentId = url.searchParams.get('agentId') ?? '';
       if (agentId) deps.auth.assertAgentAccess(auth, agentId);
       const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50));
-      const cursor = Number(url.searchParams.get('cursor') ?? 0) || 0;
+      const cursor = Math.max(0, Math.floor(Number(url.searchParams.get('cursor') ?? 0) || 0));
       const rows = agentId
-        ? (deps.db.db.prepare('SELECT * FROM library_pages WHERE agent_id = ? ORDER BY updated_at_ms DESC').all(agentId) as Record<string, unknown>[])
-        : (deps.db.db.prepare('SELECT * FROM library_pages WHERE user_id = ? ORDER BY updated_at_ms DESC').all(auth.user.id) as Record<string, unknown>[]);
-      const slice = rows.slice(cursor, cursor + limit);
-      const nextCursor = cursor + slice.length < rows.length ? String(cursor + slice.length) : null;
+        ? (deps.db.db
+            .prepare('SELECT * FROM library_pages WHERE agent_id = ? ORDER BY updated_at_ms DESC, id ASC LIMIT ? OFFSET ?')
+            .all(agentId, limit + 1, cursor) as Record<string, unknown>[])
+        : (deps.db.db
+            .prepare('SELECT * FROM library_pages WHERE user_id = ? ORDER BY updated_at_ms DESC, id ASC LIMIT ? OFFSET ?')
+            .all(auth.user.id, limit + 1, cursor) as Record<string, unknown>[]);
+      const hasMore = rows.length > limit;
+      const slice = hasMore ? rows.slice(0, limit) : rows;
+      const nextCursor = hasMore ? String(cursor + slice.length) : null;
       sendJson(res, 200, {
         ok: true,
         pages: slice.map((r) => ({
@@ -785,117 +803,217 @@ export async function handleR24ParityRoute(
     const q = (url.searchParams.get('q') ?? '').trim().toLowerCase();
     const sort = url.searchParams.get('sort') ?? 'recent';
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50));
-    const cursor = Number(url.searchParams.get('cursor') ?? 0) || 0;
+    const cursor = Math.max(0, Math.floor(Number(url.searchParams.get('cursor') ?? 0) || 0));
 
-    const agentList = agentId ? [agentId] : deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role).map((a) => a.id);
-    const items: Record<string, unknown>[] = [];
-    const pinSet = new Set<string>();
-    for (const aid of agentList) {
-      for (const pin of deps.db.listLibraryPins(aid)) {
-        pinSet.add(`${pin.targetKind}:${pin.targetId}`);
-      }
-      const filesRes = deps.attachments.listLibraryFiles(aid);
-      for (const f of filesRes.files) {
-        items.push({
-          id: f.name,
-          kind: 'file',
-          agentId: aid,
-          title: f.name,
-          subtitle: f.contentType,
-          pinned: pinSet.has(`file:${f.name}`),
-          mimeType: f.contentType,
-          sizeBytes: f.sizeBytes,
-          url: `${origin}/local/files/content?agentId=${encodeURIComponent(aid)}&name=${encodeURIComponent(f.name)}`,
-          createdAtMs: f.updatedAtMs,
-          updatedAtMs: f.updatedAtMs,
-        });
-      }
-      for (const doc of deps.db.listLibraryDocs(aid)) {
-        items.push({
-          id: doc.id,
-          kind: 'doc',
-          agentId: aid,
-          title: doc.title,
-          subtitle: doc.format,
-          pinned: pinSet.has(`doc:${doc.id}`),
-          createdAtMs: doc.createdAtMs,
-          updatedAtMs: doc.updatedAtMs,
-        });
-      }
-      const canvasRows = deps.db.db
-        .prepare('SELECT id, title, visibility, public_token, created_at_ms, updated_at_ms FROM canvases WHERE agent_id = ?')
-        .all(aid) as Record<string, unknown>[];
-      for (const c of canvasRows) {
-        items.push({
-          id: String(c.id),
-          kind: 'canvas',
-          agentId: aid,
-          title: String(c.title),
-          subtitle: String(c.visibility),
-          pinned: pinSet.has(`canvas:${String(c.id)}`),
-          url: `${origin}/canvas/app/${encodeURIComponent(String(c.id))}`,
-          createdAtMs: Number(c.created_at_ms),
-          updatedAtMs: Number(c.updated_at_ms),
-        });
-      }
-      const linkRows = deps.db.db
-        .prepare('SELECT * FROM library_links WHERE agent_id = ?')
-        .all(aid) as Record<string, unknown>[];
-      for (const l of linkRows) {
-        items.push({
-          id: String(l.id),
-          kind: 'link',
-          agentId: aid,
-          title: String(l.title || l.url),
-          subtitle: String(l.hostname || ''),
-          pinned: pinSet.has(`link:${String(l.id)}`),
-          url: String(l.url),
-          createdAtMs: Number(l.created_at_ms),
-          updatedAtMs: Number(l.created_at_ms),
-        });
-      }
-      const pageRows = deps.db.db
-        .prepare('SELECT * FROM library_pages WHERE agent_id = ?')
-        .all(aid) as Record<string, unknown>[];
-      for (const p of pageRows) {
-        items.push({
-          id: String(p.id),
-          kind: 'page',
-          agentId: aid,
-          title: String(p.title),
-          subtitle: String(p.slug),
-          pinned: false,
-          url: p.is_public && p.public_token ? `${origin}/canvas/${String(p.public_token)}` : null,
-          createdAtMs: Number(p.created_at_ms),
-          updatedAtMs: Number(p.updated_at_ms),
-        });
-      }
+    const agentWhere = (alias?: string) => {
+      const col = alias ? `${alias}.agent_id` : 'agent_id';
+      return agentId ? `${col} = ?` : `${col} IN (SELECT id FROM agents WHERE owner_user_id = ?)`;
+    };
+    const agentParam = agentId || auth.user.id;
+
+    const countRows = deps.db.db
+      .prepare(
+        `SELECT kind, COUNT(*) AS cnt FROM (
+           SELECT 'file' AS kind FROM library_files WHERE ${agentWhere()}
+           UNION ALL
+           SELECT 'doc' AS kind FROM library_docs WHERE ${agentWhere()}
+           UNION ALL
+           SELECT 'canvas' AS kind FROM canvases WHERE ${agentWhere()}
+           UNION ALL
+           SELECT 'link' AS kind FROM library_links WHERE ${agentWhere()}
+           UNION ALL
+           SELECT 'page' AS kind FROM library_pages WHERE ${agentWhere()}
+         )
+         GROUP BY kind`,
+      )
+      .all(agentParam, agentParam, agentParam, agentParam, agentParam) as Array<{ kind: string; cnt: number }>;
+
+    const counts: Record<string, number> = { all: 0, file: 0, doc: 0, canvas: 0, link: 0, page: 0 };
+    for (const r of countRows) {
+      const k = String(r.kind);
+      const cnt = Number(r.cnt ?? 0);
+      counts[k] = cnt;
+      counts.all = (counts.all ?? 0) + cnt;
     }
 
-    const counts: Record<string, number> = { all: items.length, file: 0, doc: 0, canvas: 0, link: 0, page: 0 };
-    for (const it of items) {
-      const k = String(it.kind);
-      counts[k] = (counts[k] ?? 0) + 1;
-    }
-
-    let filtered = items.filter((it) => {
-      if (kind !== 'all' && it.kind !== kind) return false;
-      if (q) {
-        const hay = `${String(it.title)} ${String(it.subtitle ?? '')} ${String(it.url ?? '')}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
+    const validKinds = new Set(['file', 'doc', 'canvas', 'link', 'page']);
+    if (kind !== 'all' && !validKinds.has(kind)) {
+      sendJson(res, 200, { ok: true, items: [], counts, nextCursor: null });
       return true;
-    });
-    if (sort === 'title' || sort === 'name') {
-      filtered.sort((a, b) => String(a.title).localeCompare(String(b.title)));
-    } else if (sort === 'pinned') {
-      filtered.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || Number(b.updatedAtMs) - Number(a.updatedAtMs));
-    } else {
-      filtered.sort((a, b) => Number(b.updatedAtMs) - Number(a.updatedAtMs));
     }
-    const slice = filtered.slice(cursor, cursor + limit);
-    const nextCursor = cursor + slice.length < filtered.length ? String(cursor + slice.length) : null;
-    sendJson(res, 200, { ok: true, items: slice, counts, nextCursor });
+
+    const unionParts: string[] = [];
+    const unionParams: unknown[] = [];
+
+    if (kind === 'all' || kind === 'file') {
+      unionParts.push(`
+        SELECT
+          f.name AS id,
+          'file' AS kind,
+          f.agent_id AS agent_id,
+          f.name AS title,
+          f.content_type AS subtitle,
+          EXISTS (SELECT 1 FROM library_pins p WHERE p.agent_id = f.agent_id AND p.target_kind = 'file' AND p.target_id = f.name) AS pinned,
+          f.content_type AS mime_type,
+          f.size_bytes AS size_bytes,
+          '/local/files/content?agentId=' || f.agent_id || '&name=' || f.name AS url,
+          NULL AS public_token,
+          0 AS is_public,
+          f.updated_at_ms AS created_at_ms,
+          f.updated_at_ms AS updated_at_ms
+        FROM library_files f
+        WHERE ${agentWhere('f')}`);
+      unionParams.push(agentParam);
+    }
+    if (kind === 'all' || kind === 'doc') {
+      unionParts.push(`
+        SELECT
+          d.id AS id,
+          'doc' AS kind,
+          d.agent_id AS agent_id,
+          d.title AS title,
+          d.format AS subtitle,
+          EXISTS (SELECT 1 FROM library_pins p WHERE p.agent_id = d.agent_id AND p.target_kind = 'doc' AND p.target_id = d.id) AS pinned,
+          NULL AS mime_type,
+          NULL AS size_bytes,
+          NULL AS url,
+          NULL AS public_token,
+          0 AS is_public,
+          d.created_at_ms AS created_at_ms,
+          d.updated_at_ms AS updated_at_ms
+        FROM library_docs d
+        WHERE ${agentWhere('d')}`);
+      unionParams.push(agentParam);
+    }
+    if (kind === 'all' || kind === 'canvas') {
+      unionParts.push(`
+        SELECT
+          c.id AS id,
+          'canvas' AS kind,
+          c.agent_id AS agent_id,
+          c.title AS title,
+          c.visibility AS subtitle,
+          EXISTS (SELECT 1 FROM library_pins p WHERE p.agent_id = c.agent_id AND p.target_kind = 'canvas' AND p.target_id = c.id) AS pinned,
+          NULL AS mime_type,
+          NULL AS size_bytes,
+          '/canvas/app/' || c.id AS url,
+          NULL AS public_token,
+          0 AS is_public,
+          c.created_at_ms AS created_at_ms,
+          c.updated_at_ms AS updated_at_ms
+        FROM canvases c
+        WHERE ${agentWhere('c')}`);
+      unionParams.push(agentParam);
+    }
+    if (kind === 'all' || kind === 'link') {
+      unionParts.push(`
+        SELECT
+          l.id AS id,
+          'link' AS kind,
+          l.agent_id AS agent_id,
+          CASE WHEN l.title != '' THEN l.title ELSE l.url END AS title,
+          l.hostname AS subtitle,
+          EXISTS (SELECT 1 FROM library_pins p WHERE p.agent_id = l.agent_id AND p.target_kind = 'link' AND p.target_id = l.id) AS pinned,
+          NULL AS mime_type,
+          NULL AS size_bytes,
+          l.url AS url,
+          NULL AS public_token,
+          0 AS is_public,
+          l.created_at_ms AS created_at_ms,
+          l.created_at_ms AS updated_at_ms
+        FROM library_links l
+        WHERE ${agentWhere('l')}`);
+      unionParams.push(agentParam);
+    }
+    if (kind === 'all' || kind === 'page') {
+      unionParts.push(`
+        SELECT
+          pg.id AS id,
+          'page' AS kind,
+          pg.agent_id AS agent_id,
+          pg.title AS title,
+          pg.slug AS subtitle,
+          0 AS pinned,
+          NULL AS mime_type,
+          NULL AS size_bytes,
+          CASE WHEN pg.is_public = 1 AND pg.public_token IS NOT NULL THEN '/canvas/' || pg.public_token ELSE NULL END AS url,
+          pg.public_token AS public_token,
+          pg.is_public AS is_public,
+          pg.created_at_ms AS created_at_ms,
+          pg.updated_at_ms AS updated_at_ms
+        FROM library_pages pg
+        WHERE ${agentWhere('pg')}`);
+      unionParams.push(agentParam);
+    }
+
+    let qClause = '';
+    if (q) {
+      const escapedQ = q.replace(/[\\%_]/g, '\\$&');
+      const likePattern = `%${escapedQ}%`;
+      qClause = `WHERE (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(subtitle, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(url, '')) LIKE ? ESCAPE '\\')`;
+      unionParams.push(likePattern, likePattern, likePattern);
+    }
+
+    const orderClause =
+      sort === 'title' || sort === 'name'
+        ? 'ORDER BY title COLLATE NOCASE ASC, updated_at_ms DESC, id ASC'
+        : sort === 'pinned'
+          ? 'ORDER BY pinned DESC, updated_at_ms DESC, id ASC'
+          : 'ORDER BY updated_at_ms DESC, id ASC';
+
+    unionParams.push(limit + 1, cursor);
+
+    const rows = deps.db.db
+      .prepare(`SELECT * FROM (${unionParts.join('\nUNION ALL\n')}) ${qClause} ${orderClause} LIMIT ? OFFSET ?`)
+      .all(...unionParams) as Record<string, unknown>[];
+
+    const hasMore = rows.length > limit;
+    const sliceRows = hasMore ? rows.slice(0, limit) : rows;
+    const items = sliceRows.map((r) => {
+      const itemKind = String(r.kind);
+      const id = String(r.id);
+      const aid = String(r.agent_id);
+      const base = {
+        id,
+        kind: itemKind,
+        agentId: aid,
+        title: String(r.title ?? ''),
+        subtitle: String(r.subtitle ?? ''),
+        pinned: Boolean(r.pinned),
+        createdAtMs: Number(r.created_at_ms),
+        updatedAtMs: Number(r.updated_at_ms),
+      };
+      if (itemKind === 'file') {
+        return {
+          ...base,
+          mimeType: String(r.mime_type ?? ''),
+          sizeBytes: Number(r.size_bytes ?? 0),
+          url: `${origin}/local/files/content?agentId=${encodeURIComponent(aid)}&name=${encodeURIComponent(id)}`,
+        };
+      }
+      if (itemKind === 'canvas') {
+        return {
+          ...base,
+          url: `${origin}/canvas/app/${encodeURIComponent(id)}`,
+        };
+      }
+      if (itemKind === 'link') {
+        return {
+          ...base,
+          url: String(r.url ?? ''),
+        };
+      }
+      if (itemKind === 'page') {
+        return {
+          ...base,
+          url: r.is_public && r.public_token ? `${origin}/canvas/${String(r.public_token)}` : null,
+        };
+      }
+      return base;
+    });
+
+    const nextCursor = hasMore ? String(cursor + items.length) : null;
+    sendJson(res, 200, { ok: true, items, counts, nextCursor });
     return true;
   }
 
@@ -962,40 +1080,93 @@ export async function handleR24ParityRoute(
     }
     if (!spec) throw notFound('template not found');
 
-    const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : String(spec.name ?? 'Imported Bot');
-    const created = (await deps.rpc.dispatch(
-      'createAgent',
-      {
-        name,
-        title: typeof spec.title === 'string' ? spec.title : '',
-        description: typeof spec.description === 'string' ? spec.description : '',
-        instructions: typeof spec.instructions === 'string' ? spec.instructions : '',
-        avatarShape: typeof spec.avatarShape === 'string' ? spec.avatarShape : undefined,
-        avatarColor: typeof spec.avatarColor === 'string' ? spec.avatarColor : undefined,
-        avatarStyle: normalizeAvatarStyle(typeof spec.avatarStyle === 'string' ? spec.avatarStyle : undefined),
-      },
-      auth,
-      req,
-    )) as { agent: { id: string } };
-    const newAgentId = created.agent.id;
-    const now = Date.now();
-    if (Array.isArray(spec.skills)) {
-      for (const sk of spec.skills) {
-        if (!sk || typeof sk !== 'object') continue;
-        const rec = sk as Record<string, unknown>;
-        const skId = uuid();
-        const skName = String(rec.name ?? 'Skill').trim() || 'Skill';
-        const skDesc = String(rec.description ?? '');
-        const skContent = String(rec.content ?? '');
-        deps.db.db
-          .prepare('INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, version, author_type, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 1, \'template\', ?, ?)')
-          .run(skId, newAgentId, skName, skDesc, skContent, auth.user.id, now, now);
-        deps.db.db
-          .prepare('INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, 1, ?, \'Imported from template\', ?, 0, ?)')
-          .run(uuid(), skId, skContent, auth.user.id, now);
-      }
+    const name = (typeof body.name === 'string' && body.name.trim() ? body.name.trim() : String(spec.name ?? 'Imported Bot')).slice(0, 120);
+    if (!name) throw badRequest('bot name is required');
+
+    const rawSkills = Array.isArray(spec.skills) ? spec.skills : [];
+    if (rawSkills.length > MAX_TEMPLATE_IMPORT_SKILLS) {
+      throw badRequest(`too many template skills (max ${MAX_TEMPLATE_IMPORT_SKILLS})`);
     }
-    sendJson(res, 201, { ok: true, ...created });
+    const validatedSkills: Array<{ name: string; description: string; content: string }> = [];
+    for (const sk of rawSkills) {
+      if (!sk || typeof sk !== 'object') continue;
+      const rec = sk as Record<string, unknown>;
+      const skName = String(rec.name ?? 'Skill').trim() || 'Skill';
+      const skDesc = String(rec.description ?? '');
+      const skContent = String(rec.content ?? '');
+      if (Buffer.byteLength(skContent, 'utf8') > MAX_TEMPLATE_IMPORT_SKILL_BYTES) {
+        throw badRequest(`template skill ${skName} exceeds ${MAX_TEMPLATE_IMPORT_SKILL_BYTES} bytes`);
+      }
+      validatedSkills.push({ name: skName, description: skDesc, content: skContent });
+    }
+
+    const now = Date.now();
+    const newAgentId = `bot-${uuid().slice(0, 12)}`;
+    const defaultStyleRaw = deps.db.getHostSettings(auth.user.id).defaultBotAvatarStyle;
+    const avatarStyle = normalizeAvatarStyle(
+      typeof spec.avatarStyle === 'string'
+        ? spec.avatarStyle
+        : typeof defaultStyleRaw === 'string'
+          ? defaultStyleRaw
+          : undefined,
+    );
+    const rec: AgentRecord = {
+      id: newAgentId,
+      ownerUserId: auth.user.id,
+      name,
+      title: typeof spec.title === 'string' ? spec.title : '',
+      description: typeof spec.description === 'string' ? spec.description : '',
+      instructions: typeof spec.instructions === 'string' ? spec.instructions : '',
+      role: 'assistant',
+      avatarPath: null,
+      avatarVersion: 1,
+      avatarShape: typeof spec.avatarShape === 'string' ? spec.avatarShape : organicShapeFor(name),
+      avatarColor: typeof spec.avatarColor === 'string' ? spec.avatarColor : organicColorFor(name),
+      avatarStyle,
+      isActive: false,
+      isRunning: false,
+      isComposingMessage: false,
+      hasUnread: false,
+      unreadCount: 0,
+      lastViewedAtMs: now,
+      lastActivityAtMs: now,
+      awaitingUserResponse: null,
+      activeProgress: null,
+      notificationsEnabled: true,
+      notifyOnUpdatesEnabled: true,
+      isHiddenFromSidebar: false,
+      origin: 'user',
+      isGroup: false,
+      voice: {},
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+
+    const runImportTx = deps.db.db.transaction(() => {
+      deps.db.insertAgent(rec);
+      const insertSkillStmt = deps.db.db.prepare(
+        "INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, version, author_type, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 1, 'template', ?, ?)",
+      );
+      const insertRevStmt = deps.db.db.prepare(
+        "INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, 1, ?, 'Imported from template', ?, 0, ?)",
+      );
+      for (const sk of validatedSkills) {
+        const skId = uuid();
+        insertSkillStmt.run(skId, newAgentId, sk.name, sk.description, sk.content, auth.user.id, now, now);
+        insertRevStmt.run(uuid(), skId, sk.content, auth.user.id, now);
+      }
+    });
+    runImportTx();
+
+    const summary = deps.db.toAgentSummary(rec, false);
+    deps.bus.publish(
+      'agent-upserted',
+      { activeAgentId: newAgentId, agent: summary },
+      { ownerUserId: auth.user.id, agentId: newAgentId },
+    );
+    deps.kernel.scheduleOnboarding(newAgentId, auth.user.id, { force: false });
+
+    sendJson(res, 201, { ok: true, agent: summary, transcript: [] });
     return true;
   }
 
@@ -1031,39 +1202,60 @@ export async function handleR24ParityRoute(
 
   if (pathname === '/local/threads' && method === 'GET') {
     const agentId = url.searchParams.get('agentId') ?? '';
-    const agents = agentId
-      ? [deps.auth.assertAgentAccess(auth, agentId)]
-      : deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
-    const threads: Record<string, unknown>[] = [];
-    for (const ag of agents) {
-      const { entries } = deps.db.getTranscriptTail(ag.id, undefined, 400);
-      const replyMap = new Map<string, { count: number; lastAt: number }>();
-      const byId = new Map<string, Record<string, unknown>>();
-      for (const e of entries) {
-        byId.set(String(e.id), e as Record<string, unknown>);
-        const replyTo = (e as { replyTo?: string }).replyTo;
-        if (replyTo) {
-          const cur = replyMap.get(replyTo) ?? { count: 0, lastAt: 0 };
-          cur.count += 1;
-          cur.lastAt = Math.max(cur.lastAt, Number(e.timestampMs ?? 0));
-          replyMap.set(replyTo, cur);
+    if (agentId) deps.auth.assertAgentAccess(auth, agentId);
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50));
+    const cursor = Math.max(0, Math.floor(Number(url.searchParams.get('cursor') ?? 0) || 0));
+
+    const rows = deps.db.db
+      .prepare(
+        `SELECT
+           r.reply_to AS root_id,
+           r.agent_id AS agent_id,
+           ag.name AS agent_name,
+           ag.updated_at_ms AS agent_updated_at_ms,
+           COUNT(*) AS reply_count,
+           MAX(r.timestamp_ms) AS last_reply_at_ms,
+           root.payload_json AS root_payload_json
+         FROM transcript_entries r
+         JOIN agents ag ON ag.id = r.agent_id
+         LEFT JOIN transcript_entries root
+           ON root.agent_id = r.agent_id
+           AND root.id = r.reply_to
+           AND root.kind NOT IN ('reasoning', 'thinking', 'runtime-context')
+         WHERE ${agentId ? 'r.agent_id = ?' : 'ag.owner_user_id = ?'}
+           AND r.reply_to IS NOT NULL
+           AND r.reply_to != ''
+           AND r.kind NOT IN ('reasoning', 'thinking', 'runtime-context')
+         GROUP BY r.agent_id, r.reply_to
+         ORDER BY COALESCE(NULLIF(MAX(r.timestamp_ms), 0), ag.updated_at_ms) DESC, r.reply_to ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(agentId || auth.user.id, limit + 1, cursor) as Record<string, unknown>[];
+
+    const hasMore = rows.length > limit;
+    const slice = hasMore ? rows.slice(0, limit) : rows;
+    const threads = slice.map((r) => {
+      let rootPreview = '';
+      if (typeof r.root_payload_json === 'string' && r.root_payload_json) {
+        try {
+          const root = JSON.parse(r.root_payload_json) as { content?: unknown; message?: { content?: unknown } };
+          rootPreview = String(root?.content ?? root?.message?.content ?? '').slice(0, 140);
+        } catch {
+          rootPreview = '';
         }
       }
-      for (const [rootId, stats] of replyMap.entries()) {
-        const root = byId.get(rootId);
-        threads.push({
-          rootEntryId: rootId,
-          agentId: ag.id,
-          agentName: ag.name,
-          rootPreview: String(root?.content ?? (root?.message as { content?: string } | undefined)?.content ?? '').slice(0, 140),
-          replyCount: stats.count,
-          unreadCount: 0,
-          lastReplyAtMs: stats.lastAt || ag.updatedAtMs,
-        });
-      }
-    }
-    threads.sort((a, b) => Number(b.lastReplyAtMs) - Number(a.lastReplyAtMs));
-    sendJson(res, 200, { ok: true, threads });
+      return {
+        rootEntryId: String(r.root_id),
+        agentId: String(r.agent_id),
+        agentName: String(r.agent_name),
+        rootPreview,
+        replyCount: Number(r.reply_count ?? 0),
+        unreadCount: 0,
+        lastReplyAtMs: Number(r.last_reply_at_ms) || Number(r.agent_updated_at_ms),
+      };
+    });
+    const nextCursor = hasMore ? String(cursor + threads.length) : null;
+    sendJson(res, 200, { ok: true, threads, nextCursor });
     return true;
   }
 

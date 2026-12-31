@@ -33,58 +33,60 @@ export function recordUsage(self: InboxStore, entry: {
       ? Math.floor(entry.createdAtMs)
       : Date.now();
   const subagentId = entry.subagentId?.trim() || null;
-  self.db
-    .prepare(
-      `INSERT OR IGNORE INTO usage_ledger
-       (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, generation_ms, created_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      id,
-      entry.userId,
-      entry.agentId,
-      subagentId,
-      entry.providerId,
-      entry.profileId,
-      entry.model,
-      entry.kind ?? 'chat',
-      entry.status ?? 'ok',
-      entry.input,
-      entry.output,
-      entry.cacheRead ?? 0,
-      entry.cacheWrite ?? 0,
-      entry.reasoning ?? 0,
-      entry.ttftMs ?? null,
-      entry.generationMs ?? null,
-      createdAtMs,
-    );
+  self.db.transaction(() => {
+    self.db
+      .prepare(
+        `INSERT OR IGNORE INTO usage_ledger
+         (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, generation_ms, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        entry.userId,
+        entry.agentId,
+        subagentId,
+        entry.providerId,
+        entry.profileId,
+        entry.model,
+        entry.kind ?? 'chat',
+        entry.status ?? 'ok',
+        entry.input,
+        entry.output,
+        entry.cacheRead ?? 0,
+        entry.cacheWrite ?? 0,
+        entry.reasoning ?? 0,
+        entry.ttftMs ?? null,
+        entry.generationMs ?? null,
+        createdAtMs,
+      );
 
-  self.db
-    .prepare(
-      `INSERT OR IGNORE INTO token_usage_events
-       (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cached_tokens, reasoning_tokens, latency_ms, ttft_ms, generation_ms, cost_usd, created_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      id,
-      entry.userId,
-      entry.agentId,
-      subagentId,
-      entry.providerId,
-      entry.profileId,
-      entry.model,
-      entry.kind ?? 'chat',
-      entry.status ?? 'ok',
-      entry.input,
-      entry.output,
-      entry.cacheRead ?? 0,
-      entry.reasoning ?? 0,
-      entry.latencyMs ?? null,
-      entry.ttftMs ?? null,
-      entry.generationMs ?? null,
-      entry.costUsd ?? null,
-      createdAtMs,
-    );
+    self.db
+      .prepare(
+        `INSERT OR IGNORE INTO token_usage_events
+         (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cached_tokens, reasoning_tokens, latency_ms, ttft_ms, generation_ms, cost_usd, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        entry.userId,
+        entry.agentId,
+        subagentId,
+        entry.providerId,
+        entry.profileId,
+        entry.model,
+        entry.kind ?? 'chat',
+        entry.status ?? 'ok',
+        entry.input,
+        entry.output,
+        entry.cacheRead ?? 0,
+        entry.reasoning ?? 0,
+        entry.latencyMs ?? null,
+        entry.ttftMs ?? null,
+        entry.generationMs ?? null,
+        entry.costUsd ?? null,
+        createdAtMs,
+      );
+  })();
 }
 
 export function getSubagentUsageTotals(self: InboxStore, agentId: string): Map<
@@ -190,64 +192,66 @@ export function upsertAutomationFailureActivity(self: InboxStore, params: {
     title: string;
     body: string;
   }): { id: string; action: 'created' | 'updated' } {
-  const rows = self.db
-    .prepare(
-      `SELECT id, payload_json FROM activity_inbox
-       WHERE user_id = ? AND agent_id = ? AND kind = 'automation-failed' AND status = 'unread'
-       ORDER BY created_at_ms DESC, rowid DESC`,
-    )
-    .all(params.userId, params.agentId) as Array<{ id: string; payload_json: string | null }>;
-  const matched = rows.filter(
-    (r) => safeJsonParse<Record<string, unknown>>(String(r.payload_json ?? '{}'), {}).automationId === params.automationId,
-  );
-  if (matched.length > 0) {
-    const now = Date.now();
-    const keep = matched[0]!;
-    const keepId = String(keep.id);
-    const prev = safeJsonParse<Record<string, unknown>>(String(keep.payload_json ?? '{}'), {});
-    const prevCount =
-      typeof prev.failureCount === 'number' && Number.isFinite(prev.failureCount) && prev.failureCount >= 1
-        ? Math.floor(prev.failureCount)
-        : 1;
-    const nextPayload = {
-      automationId: params.automationId,
-      runId: params.runId,
-      trigger: params.trigger,
-      failureCount: prevCount + 1,
-    };
-    self.db
+  return self.db.transaction(() => {
+    const rows = self.db
       .prepare(
-        `UPDATE activity_inbox
-         SET title = ?, body = ?, payload_json = ?, created_at_ms = ?, updated_at_ms = ?
-         WHERE id = ? AND user_id = ?`,
+        `SELECT id, payload_json FROM activity_inbox
+         WHERE user_id = ? AND agent_id = ? AND kind = 'automation-failed' AND status = 'unread'
+         ORDER BY created_at_ms DESC, rowid DESC`,
       )
-      .run(params.title, params.body, JSON.stringify(nextPayload), now, now, keepId, params.userId);
-    if (matched.length > 1) {
-      const markDupRead = self.db.prepare(
-        `UPDATE activity_inbox
-         SET status = 'read', read_at_ms = COALESCE(read_at_ms, ?), updated_at_ms = ?
-         WHERE id = ? AND user_id = ?`,
-      );
-      for (const dup of matched.slice(1)) {
-        markDupRead.run(now, now, String(dup.id), params.userId);
+      .all(params.userId, params.agentId) as Array<{ id: string; payload_json: string | null }>;
+    const matched = rows.filter(
+      (r) => safeJsonParse<Record<string, unknown>>(String(r.payload_json ?? '{}'), {}).automationId === params.automationId,
+    );
+    if (matched.length > 0) {
+      const now = Date.now();
+      const keep = matched[0]!;
+      const keepId = String(keep.id);
+      const prev = safeJsonParse<Record<string, unknown>>(String(keep.payload_json ?? '{}'), {});
+      const prevCount =
+        typeof prev.failureCount === 'number' && Number.isFinite(prev.failureCount) && prev.failureCount >= 1
+          ? Math.floor(prev.failureCount)
+          : 1;
+      const nextPayload = {
+        automationId: params.automationId,
+        runId: params.runId,
+        trigger: params.trigger,
+        failureCount: prevCount + 1,
+      };
+      self.db
+        .prepare(
+          `UPDATE activity_inbox
+           SET title = ?, body = ?, payload_json = ?, created_at_ms = ?, updated_at_ms = ?
+           WHERE id = ? AND user_id = ?`,
+        )
+        .run(params.title, params.body, JSON.stringify(nextPayload), now, now, keepId, params.userId);
+      if (matched.length > 1) {
+        const markDupRead = self.db.prepare(
+          `UPDATE activity_inbox
+           SET status = 'read', read_at_ms = COALESCE(read_at_ms, ?), updated_at_ms = ?
+           WHERE id = ? AND user_id = ?`,
+        );
+        for (const dup of matched.slice(1)) {
+          markDupRead.run(now, now, String(dup.id), params.userId);
+        }
       }
+      return { id: keepId, action: 'updated' as const };
     }
-    return { id: keepId, action: 'updated' };
-  }
-  const created = self.createActivityItem({
-    userId: params.userId,
-    agentId: params.agentId,
-    kind: 'automation-failed',
-    title: params.title,
-    body: params.body,
-    payload: {
-      automationId: params.automationId,
-      runId: params.runId,
-      trigger: params.trigger,
-      failureCount: 1,
-    },
-  });
-  return { id: created.id, action: 'created' };
+    const created = self.createActivityItem({
+      userId: params.userId,
+      agentId: params.agentId,
+      kind: 'automation-failed',
+      title: params.title,
+      body: params.body,
+      payload: {
+        automationId: params.automationId,
+        runId: params.runId,
+        trigger: params.trigger,
+        failureCount: 1,
+      },
+    });
+    return { id: created.id, action: 'created' as const };
+  })();
 }
 
 export function listActivityInbox(self: InboxStore, userId: string, opts: { status?: string; unreadOnly?: boolean; agentId?: string; limit?: number } = {}) {
@@ -340,58 +344,84 @@ export function markAgentActivityRead(self: InboxStore, userId: string, agentId:
 }
 
 export function resolveApprovalActivityItems(self: InboxStore, userId: string, agentId: string, entryId?: string, resolution?: string): number {
-  const now = Date.now();
-  const rows = self.db
-    .prepare(
-      "SELECT id, payload_json FROM activity_inbox WHERE user_id = ? AND agent_id = ? AND kind = 'approval-needed' AND status != 'resolved'",
-    )
-    .all(userId, agentId) as Array<{ id: string; payload_json: string }>;
-  let updated = 0;
-  for (const row of rows) {
-    const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
-    if (entryId && typeof payload.entryId === 'string' && payload.entryId !== entryId) {
-      continue;
-    }
-    if (resolution) payload.resolution = resolution;
-    const res = self.db
+  return self.db.transaction(() => {
+    const now = Date.now();
+    const rows = self.db
       .prepare(
-        "UPDATE activity_inbox SET status = 'resolved', read_at_ms = COALESCE(read_at_ms, ?), resolved_at_ms = COALESCE(resolved_at_ms, ?), payload_json = ?, updated_at_ms = ? WHERE id = ? AND user_id = ?",
+        "SELECT id, payload_json FROM activity_inbox WHERE user_id = ? AND agent_id = ? AND kind = 'approval-needed' AND status != 'resolved'",
       )
-      .run(now, now, JSON.stringify(payload), now, row.id, userId);
-    updated += res.changes;
-  }
-  return updated;
+      .all(userId, agentId) as Array<{ id: string; payload_json: string }>;
+    if (rows.length === 0) return 0;
+    const upd = self.db.prepare(
+      "UPDATE activity_inbox SET status = 'resolved', read_at_ms = COALESCE(read_at_ms, ?), resolved_at_ms = COALESCE(resolved_at_ms, ?), payload_json = ?, updated_at_ms = ? WHERE id = ? AND user_id = ?",
+    );
+    let updated = 0;
+    for (const row of rows) {
+      const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
+      if (entryId && typeof payload.entryId === 'string' && payload.entryId !== entryId) {
+        continue;
+      }
+      if (resolution) payload.resolution = resolution;
+      updated += upd.run(now, now, JSON.stringify(payload), now, row.id, userId).changes;
+    }
+    return updated;
+  })();
 }
+
+export const STALE_APPROVAL_RECONCILE_BATCH_SIZE = 500;
+export const STALE_APPROVAL_RECONCILE_MAX_PER_SWEEP = 5_000;
 
 export function reconcileStaleApprovalActivities(self: InboxStore): number {
   const now = Date.now();
-  const rows = self.db
-    .prepare("SELECT id, agent_id, payload_json FROM activity_inbox WHERE kind = 'approval-needed' AND status != 'resolved'")
-    .all() as Array<{ id: string; agent_id: string | null; payload_json: string }>;
-  let resolved = 0;
-  for (const row of rows) {
-    const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
-    const entryId = typeof payload.entryId === 'string' ? payload.entryId : '';
-    let stillPending = false;
-    if (row.agent_id && entryId) {
-      const apr = self.db
-        .prepare('SELECT status, expires_at_ms FROM approvals WHERE agent_id = ? AND entry_id = ?')
-        .get(row.agent_id, entryId) as { status?: string; expires_at_ms?: number | null } | undefined;
-      if (apr && apr.status === 'pending' && (apr.expires_at_ms == null || Number(apr.expires_at_ms) > now)) {
-        stillPending = true;
-      }
+  const selectStale = self.db.prepare(
+    `SELECT ai.id, ai.payload_json
+     FROM activity_inbox ai
+     WHERE ai.kind = 'approval-needed'
+       AND ai.status != 'resolved'
+       AND NOT (
+         ai.agent_id IS NOT NULL
+         AND json_valid(ai.payload_json)
+         AND json_type(ai.payload_json) = 'object'
+         AND json_type(ai.payload_json, '$.entryId') = 'text'
+         AND json_extract(ai.payload_json, '$.entryId') != ''
+         AND EXISTS (
+           SELECT 1 FROM approvals a
+           WHERE a.agent_id = ai.agent_id
+             AND a.entry_id = json_extract(ai.payload_json, '$.entryId')
+             AND a.status = 'pending'
+             AND (a.expires_at_ms IS NULL OR a.expires_at_ms > ?)
+         )
+       )
+     ORDER BY ai.created_at_ms ASC
+     LIMIT ?`,
+  );
+  let applyBatch: ((rows: Array<{ id: string; payload_json: string }>) => number) | null = null;
+
+  let totalResolved = 0;
+  while (totalResolved < STALE_APPROVAL_RECONCILE_MAX_PER_SWEEP) {
+    const remaining = STALE_APPROVAL_RECONCILE_MAX_PER_SWEEP - totalResolved;
+    const batchLimit = Math.min(STALE_APPROVAL_RECONCILE_BATCH_SIZE, remaining);
+    const staleRows = selectStale.all(now, batchLimit) as Array<{ id: string; payload_json: string }>;
+    if (staleRows.length === 0) break;
+    if (!applyBatch) {
+      const upd = self.db.prepare(
+        "UPDATE activity_inbox SET status = 'resolved', read_at_ms = COALESCE(read_at_ms, ?), resolved_at_ms = COALESCE(resolved_at_ms, ?), payload_json = ?, updated_at_ms = ? WHERE id = ?",
+      );
+      applyBatch = self.db.transaction((rows: Array<{ id: string; payload_json: string }>) => {
+        let resolved = 0;
+        for (const row of rows) {
+          const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
+          payload.resolution = payload.resolution ?? 'expired';
+          resolved += upd.run(now, now, JSON.stringify(payload), now, row.id).changes;
+        }
+        return resolved;
+      });
     }
-    if (!stillPending) {
-      payload.resolution = payload.resolution ?? 'expired';
-      const res = self.db
-        .prepare(
-          "UPDATE activity_inbox SET status = 'resolved', read_at_ms = COALESCE(read_at_ms, ?), resolved_at_ms = COALESCE(resolved_at_ms, ?), payload_json = ?, updated_at_ms = ? WHERE id = ?",
-        )
-        .run(now, now, JSON.stringify(payload), now, row.id);
-      resolved += res.changes;
-    }
+    const batchResolved = applyBatch(staleRows);
+    totalResolved += batchResolved;
+    if (staleRows.length < batchLimit || batchResolved === 0) break;
   }
-  return resolved;
+  return totalResolved;
 }
 
 export function setActivityItemState(self: InboxStore, userId: string, itemId: string, state: 'unread' | 'read' | 'resolved', resolution?: string) {

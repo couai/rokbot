@@ -80,6 +80,30 @@ import java.net.URLEncoder
 private fun encodeWorkbenchComponent(value: String): String =
     URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
+internal fun isAllowedWorkbenchNavigation(url: String?, gatewayOrigin: String?): Boolean {
+    val trimmed = url?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.equals("about:blank", ignoreCase = true)) return true
+    return WebViewDownloadHelper.shouldAttachBearerAuth(trimmed, gatewayOrigin)
+}
+
+internal fun resolvePostMessageTargetOrigin(pageUrl: String?, fallbackOrigin: String?): String {
+    for (candidate in listOf(pageUrl, fallbackOrigin)) {
+        val trimmed = candidate?.trim().orEmpty()
+        if (trimmed.isEmpty()) continue
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: continue
+        val scheme = uri.scheme?.lowercase() ?: continue
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: continue
+        if (scheme != "http" && scheme != "https") continue
+        val port = uri.port
+        val portPart = if (port > 0 && !((scheme == "https" && port == 443) || (scheme == "http" && port == 80))) {
+            ":$port"
+        } else ""
+        return "$scheme://$host$portPart"
+    }
+    return "*"
+}
+
 internal fun buildWorkbenchTargetKey(
     gatewayUrl: String,
     pluginId: String,
@@ -321,13 +345,16 @@ fun PluginWorkbenchScreen(
 
     // Push live theme/lang sync & background color to all mounted WebViews
     LaunchedEffect(themeParam, langParam, colors.bgPaper) {
-        val js = "window.postMessage({type:'rokbot:theme',theme:'$themeParam',lang:'$langParam'},'*');"
         val bgArgb = colors.bgPaper.toArgb()
         tabs.forEach { tab ->
             val cached = webViewCache.get(tab.id)
             if (cached != null && (cached.lastThemeParam != themeParam || cached.lastLangParam != langParam)) {
                 cached.lastThemeParam = themeParam
                 cached.lastLangParam = langParam
+                val targetOrigin = org.json.JSONObject.quote(
+                    resolvePostMessageTargetOrigin(cached.currentUrl, effectiveGateway)
+                )
+                val js = "window.postMessage({type:'rokbot:theme',theme:'$themeParam',lang:'$langParam'},$targetOrigin);"
                 runCatching {
                     cached.webView.setBackgroundColor(bgArgb)
                     cached.webView.evaluateJavascript(js, null)
@@ -802,6 +829,10 @@ fun PluginWorkbenchScreen(
         PluginWebPanelDialog(
             title = title,
             url = url,
+            gatewayOrigin = selectEffectiveHttpGatewayUrl(
+                repository.api.currentGatewayUrl(),
+                Storage.getGatewayUrl(context)
+            ) ?: effectiveGateway.takeIf { it.isNotBlank() },
             authToken = Storage.getToken(context)?.takeIf { it.isNotBlank() },
             onDismiss = { portDialog = null }
         )
@@ -889,7 +920,10 @@ private fun WorkbenchIframePane(
         errorMsg = null
         resolvedUrl = hit.currentUrl ?: "cached://${hit.targetKey}"
         latestOnNavChanged(hit.canGoBack, hit.currentUrl)
-        val syncJs = "window.postMessage({type:'rokbot:theme',theme:'$themeParam',lang:'$langParam'},'*');"
+        val targetOrigin = org.json.JSONObject.quote(
+            resolvePostMessageTargetOrigin(hit.currentUrl, gatewayUrl)
+        )
+        val syncJs = "window.postMessage({type:'rokbot:theme',theme:'$themeParam',lang:'$langParam'},$targetOrigin);"
         runCatching {
             hit.webView.setBackgroundColor(colors.bgPaper.toArgb())
             hit.webView.evaluateJavascript(syncJs, null)
@@ -900,7 +934,7 @@ private fun WorkbenchIframePane(
         if (prompt != null && prompt != hit.lastDeliveredPrompt) {
             hit.lastDeliveredPrompt = prompt
             val safePrompt = org.json.JSONObject.quote(prompt)
-            val prefillJs = "window.postMessage({type:'rokbot:prefill-prompt',prompt:$safePrompt,nonce:${System.currentTimeMillis()}},'*');"
+            val prefillJs = "window.postMessage({type:'rokbot:prefill-prompt',prompt:$safePrompt,nonce:${System.currentTimeMillis()}},$targetOrigin);"
             runCatching { hit.webView.evaluateJavascript(prefillJs, null) }
         }
     }
@@ -1006,11 +1040,12 @@ private fun WorkbenchIframePane(
                                 settings.domStorageEnabled = true
                                 settings.databaseEnabled = true
                                 settings.cacheMode = WebSettings.LOAD_DEFAULT
-                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 settings.mediaPlaybackRequiresUserGesture = false
                                 settings.loadWithOverviewMode = true
                                 settings.useWideViewPort = true
-                                settings.allowContentAccess = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
                                 CookieManager.getInstance().setAcceptCookie(true)
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                 WebViewDownloadHelper.attach(
@@ -1041,7 +1076,30 @@ private fun WorkbenchIframePane(
                                     override fun shouldOverrideUrlLoading(
                                         view: WebView?,
                                         request: WebResourceRequest?
-                                    ): Boolean = false
+                                    ): Boolean {
+                                        val uri = request?.url ?: return true
+                                        val urlStr = uri.toString()
+                                        val effectiveOrigin = latestGatewayUrlProvider()?.takeIf { it.isNotBlank() }
+                                            ?: latestGatewayUrl
+                                        if (isAllowedWorkbenchNavigation(urlStr, effectiveOrigin)) {
+                                            return false
+                                        }
+                                        val scheme = uri.scheme?.lowercase()
+                                        if (request.isForMainFrame && request.hasGesture() &&
+                                            (scheme == "http" || scheme == "https")
+                                        ) {
+                                            runCatching {
+                                                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                                    putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
+                                                    if (wrapper.baseContext !is Activity) {
+                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    }
+                                                }
+                                                wrapper.startActivity(intent)
+                                            }
+                                        }
+                                        return true
+                                    }
 
                                     override fun onPageCommitVisible(view: WebView?, pageUrl: String?) {
                                         holder.pageCommitted = true
@@ -1056,7 +1114,13 @@ private fun WorkbenchIframePane(
                                         holder.pageCommitted = true
                                         holder.canGoBack = view?.canGoBack() == true
                                         if (!pageUrl.isNullOrBlank()) holder.currentUrl = pageUrl
-                                        val js = "window.postMessage({type:'rokbot:theme',theme:'$latestThemeParam',lang:'$latestLangParam'},'*');"
+                                        val targetOrigin = org.json.JSONObject.quote(
+                                            resolvePostMessageTargetOrigin(
+                                                pageUrl,
+                                                latestGatewayUrlProvider()?.takeIf { it.isNotBlank() } ?: latestGatewayUrl
+                                            )
+                                        )
+                                        val js = "window.postMessage({type:'rokbot:theme',theme:'$latestThemeParam',lang:'$latestLangParam'},$targetOrigin);"
                                         view?.evaluateJavascript(js, null)
                                         WebViewDownloadHelper.injectBlobInterceptor(view)
                                         runCatching { CookieManager.getInstance().flush() }

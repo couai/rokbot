@@ -1,5 +1,6 @@
 import type { AgentMemoryPolicy } from '@rokbot/protocol';
 import type { AgentRecord, HostDatabase } from '../../storage/db.js';
+import { listMemoryItemsForPrompt } from '../../storage/repos/memory-v3.js';
 import { DURABLE_MEMORY_GUARD_NOTE, HybridMemoryEngine } from '../engine/memory-engine.js';
 import { permitsBuiltin, type AssemblePromptParams, type PromptSection } from './types.js';
 
@@ -97,11 +98,17 @@ export function buildRuntimeSections(
   const userMem = db.getUserMemory(userId);
   const memEngine = new HybridMemoryEngine(db);
   const memCfg = db.getMemoryConfigRaw();
-  const botItems = db.listMemoryItems({
-    owners: [{ scope: 'agent', ownerId: speaker.id }],
-    status: 'active',
-    limit: 100,
-  });
+  const useLightweightPromptList = typeof db.db?.prepare === 'function';
+  const botItems = useLightweightPromptList
+    ? listMemoryItemsForPrompt(db, {
+        owners: [{ scope: 'agent', ownerId: speaker.id }],
+        limit: 100,
+      })
+    : db.listMemoryItems({
+        owners: [{ scope: 'agent', ownerId: speaker.id }],
+        status: 'active',
+        limit: 100,
+      });
   const memLines: string[] = [];
   const botMemSection = memEngine.formatDurableMemoryPromptSection({
     heading: '## Memory',
@@ -112,11 +119,16 @@ export function buildRuntimeSections(
   });
   if (botMemSection) memLines.push(botMemSection);
   if (memPolicy.sharedMemoryAccess !== 'disabled') {
-    const userItems = db.listMemoryItems({
-      owners: [{ scope: 'user', ownerId: userId }],
-      status: 'active',
-      limit: 100,
-    });
+    const userItems = useLightweightPromptList
+      ? listMemoryItemsForPrompt(db, {
+          owners: [{ scope: 'user', ownerId: userId }],
+          limit: 100,
+        })
+      : db.listMemoryItems({
+          owners: [{ scope: 'user', ownerId: userId }],
+          status: 'active',
+          limit: 100,
+        });
     const userMemSection = memEngine.formatDurableMemoryPromptSection({
       heading: '## Shared user memory',
       scope: 'user',

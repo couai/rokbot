@@ -3,10 +3,20 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ADMIN_COOKIE_NAME } from '../../../auth/service.js';
 import { SUPPORTED_LOCALES, normalizeLocaleCode, isSupportedLocale } from '@rokbot/protocol';
-import { cookie, forbidden, HttpError, isHttpsRequest, readJson, sendJson } from '../../../util/http.js';
+import { badRequest, cookie, forbidden, HttpError, isHttpsRequest, readJson, sendJson } from '../../../util/http.js';
 import { HOST_BOOT_ID, HOST_VERSION } from '../../rpc.js';
 import type { AdminDeps } from '../../route-deps.js';
 import { adminRateLimiter } from './context.js';
+
+const localeMessagesCache = new Map<string, Record<string, string>>();
+
+async function fileExistsAsync(filePath: string): Promise<boolean> {
+  try {
+    return (await fs.promises.stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
 
 export async function handleAdminPublicRoutes(
   req: IncomingMessage,
@@ -39,10 +49,20 @@ export async function handleAdminPublicRoutes(
 
   const localeMatch = /^\/locales\/([^/]+)$/.exec(sub);
   if (localeMatch && method === 'GET') {
-    const rawCode = decodeURIComponent(localeMatch[1]!);
+    let rawCode: string;
+    try {
+      rawCode = decodeURIComponent(localeMatch[1]!);
+    } catch {
+      throw badRequest('invalid locale code');
+    }
     const code = isSupportedLocale(rawCode) ? rawCode : normalizeLocaleCode(rawCode);
     if (code === 'en' || code === 'zh-CN') {
       sendJson(res, 200, { ok: true, code, messages: {} });
+      return true;
+    }
+    const cached = localeMessagesCache.get(code);
+    if (cached) {
+      sendJson(res, 200, { ok: true, code, messages: cached });
       return true;
     }
     const candidates = [
@@ -52,16 +72,17 @@ export async function handleAdminPublicRoutes(
       path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../locales', `${code}.json`),
     ];
     for (const file of candidates) {
-      if (fs.existsSync(file)) {
-        try {
-          const messages = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, string>;
-          sendJson(res, 200, { ok: true, code, messages });
-          return true;
-        } catch {
-          // try next candidate
-        }
+      try {
+        const raw = await fs.promises.readFile(file, 'utf8');
+        const messages = JSON.parse(raw) as Record<string, string>;
+        localeMessagesCache.set(code, messages);
+        sendJson(res, 200, { ok: true, code, messages });
+        return true;
+      } catch {
+        // try next candidate
       }
     }
+    localeMessagesCache.set(code, {});
     sendJson(res, 200, { ok: true, code, messages: {} });
     return true;
   }
@@ -94,7 +115,7 @@ export async function handleAdminPublicRoutes(
       outcome: 'allowed',
       detail: { username: user.username },
     });
-    const { sessionId } = deps.auth.createAdminSession(user.username, String(body.password ?? ''));
+    const { sessionId } = await deps.auth.createAdminSessionAsync(user.username, String(body.password ?? ''));
     sendJson(
       res,
       201,
@@ -115,7 +136,7 @@ export async function handleAdminPublicRoutes(
     const remoteIp = req.socket.remoteAddress ?? '127.0.0.1';
     adminRateLimiter.consumeOrThrow(`admin-login:${remoteIp}`, 25, 60_000, 'too many admin login attempts; retry later');
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    const { sessionId, user } = deps.auth.createAdminSession(
+    const { sessionId, user } = await deps.auth.createAdminSessionAsync(
       typeof body.username === 'string' ? body.username : undefined,
       String(body.password ?? ''),
     );
@@ -157,7 +178,7 @@ export async function handleAdminPublicRoutes(
     const publicUrl = deps.origin ?? `${url.protocol}//${url.host}`;
     const webLoginUrl = `${publicUrl}/web/login`;
     const webClientAvailable = Boolean(
-      deps.webDistDir && fs.existsSync(path.join(deps.webDistDir, 'index.html')),
+      deps.webDistDir && (await fileExistsAsync(path.join(deps.webDistDir, 'index.html'))),
     );
     const initialized = deps.auth.isInitialized();
     const setupTokenRequired = !initialized && !isLocalRequest;

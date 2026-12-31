@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.Person;
 import androidx.core.content.FileProvider;
@@ -32,15 +33,21 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.util.Base64;
 import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.Closeable;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 public class NotificationService extends Service {
     private static final String TAG = "RokBotNotify";
@@ -62,6 +69,10 @@ public class NotificationService extends Service {
     public static final String EXTRA_AVATAR_SHAPE = "incoming_call_avatar_shape";
     public static final String EXTRA_AVATAR_STYLE = "incoming_call_avatar_style";
     public static final String EXTRA_AVATAR_URL = "incoming_call_avatar_url";
+    public static final String EXTRA_INTERNAL_CALL_PROOF = "rokbot_internal_call_proof";
+    private static final String INTERNAL_AUTH_PREFS = "dev.rokbot.nativeapp.internal_intent_auth";
+    private static final String PREF_INTERNAL_HMAC_KEY = "hmac_key_b64";
+    private static volatile byte[] sInternalHmacKey;
     private static final String PREF_PLAY_SOUND = "play_notification_sound";
     private static final String PREF_SOUND_KEY = "notification_sound_key";
     public static final String PREF_CUSTOM_SOUND_PATH = "custom_notification_sound_path";
@@ -824,6 +835,7 @@ public class NotificationService extends Service {
         fullScreenIntent.putExtra(EXTRA_AVATAR_SHAPE, avatarShape);
         fullScreenIntent.putExtra(EXTRA_AVATAR_STYLE, avatarStyle);
         fullScreenIntent.putExtra(EXTRA_AVATAR_URL, avatarUrl);
+        stampInternalCallIntent(context, fullScreenIntent, callId);
 
         PendingIntent fullScreenPi = PendingIntent.getActivity(
             context, ID_INCOMING_CALL, fullScreenIntent,
@@ -845,6 +857,7 @@ public class NotificationService extends Service {
         answerIntent.putExtra(EXTRA_AVATAR_SHAPE, avatarShape);
         answerIntent.putExtra(EXTRA_AVATAR_STYLE, avatarStyle);
         answerIntent.putExtra(EXTRA_AVATAR_URL, avatarUrl);
+        stampInternalCallIntent(context, answerIntent, callId);
 
         PendingIntent answerPi = PendingIntent.getActivity(
             context, ID_INCOMING_CALL + 1, answerIntent,
@@ -905,6 +918,84 @@ public class NotificationService extends Service {
         } catch (Throwable t) {
             Log.w(TAG, "Failed to post incoming call notification: " + t.getMessage());
         }
+    }
+
+    private static synchronized byte[] getOrCreateInternalHmacKey(Context context) {
+        if (sInternalHmacKey != null && sInternalHmacKey.length == 32) {
+            return sInternalHmacKey;
+        }
+        if (context == null) return null;
+        Context app = context.getApplicationContext();
+        Context resolved = app != null ? app : context;
+        SharedPreferences prefs = resolved.getSharedPreferences(INTERNAL_AUTH_PREFS, Context.MODE_PRIVATE);
+        String existing = prefs.getString(PREF_INTERNAL_HMAC_KEY, null);
+        if (existing != null && !existing.isEmpty()) {
+            try {
+                byte[] decoded = Base64.decode(existing, Base64.NO_WRAP);
+                if (decoded.length == 32) {
+                    sInternalHmacKey = decoded;
+                    return decoded;
+                }
+            } catch (Throwable ignored) {}
+        }
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
+        prefs.edit().putString(PREF_INTERNAL_HMAC_KEY, Base64.encodeToString(key, Base64.NO_WRAP)).commit();
+        sInternalHmacKey = key;
+        return key;
+    }
+
+    private static String computeInternalCallProof(Context context, String callId, String dataUri) {
+        byte[] key = getOrCreateInternalHmacKey(context);
+        if (key == null) return null;
+        String safeCallId = callId != null ? callId : "";
+        String safeData = dataUri != null ? dataUri : "";
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            byte[] digest = mac.doFinal(("v1|" + safeCallId + "|" + safeData).getBytes(StandardCharsets.UTF_8));
+            return Base64.encodeToString(digest, Base64.NO_WRAP | Base64.URL_SAFE | Base64.NO_PADDING);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public static void stampInternalCallIntent(Context context, Intent intent, String callId) {
+        if (context == null || intent == null) return;
+        if (callId != null && !callId.isEmpty() && !intent.hasExtra(EXTRA_CALL_ID)) {
+            intent.putExtra(EXTRA_CALL_ID, callId);
+        }
+        String boundCallId = callId != null ? callId : "";
+        Uri data = intent.getData();
+        String dataStr = data != null ? data.toString() : "";
+        String proof = computeInternalCallProof(context, boundCallId, dataStr);
+        if (proof != null) {
+            intent.putExtra(EXTRA_INTERNAL_CALL_PROOF, proof);
+        }
+    }
+
+    public static boolean isVerifiedInternalCallIntent(Context context, Intent intent) {
+        if (context == null || intent == null) return false;
+        String proof = intent.getStringExtra(EXTRA_INTERNAL_CALL_PROOF);
+        if (proof == null || proof.isEmpty()) return false;
+        Uri data = intent.getData();
+        String dataStr = data != null ? data.toString() : "";
+        String extraCallId = intent.getStringExtra(EXTRA_CALL_ID);
+        String uriCallId = data != null ? data.getQueryParameter("incomingCallId") : null;
+        if (extraCallId != null && !extraCallId.isEmpty()
+                && uriCallId != null && !uriCallId.isEmpty()
+                && !extraCallId.equals(uriCallId)) {
+            return false;
+        }
+        String boundCallId = (extraCallId != null && !extraCallId.isEmpty())
+                ? extraCallId
+                : (uriCallId != null ? uriCallId : "");
+        String expected = computeInternalCallProof(context, boundCallId, dataStr);
+        if (expected == null) return false;
+        return MessageDigest.isEqual(
+                proof.getBytes(StandardCharsets.UTF_8),
+                expected.getBytes(StandardCharsets.UTF_8)
+        );
     }
 
     public static void showNotification(Context context, JSONObject item) {

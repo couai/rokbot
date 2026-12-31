@@ -1,5 +1,7 @@
 package dev.rokbot.app.ui.plugins
 
+import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -60,13 +62,17 @@ import dev.rokbot.app.data.model.PluginRuntimeSlotItem
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.RokBotSwitch
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
+import dev.rokbot.app.ui.components.selectEffectiveHttpGatewayUrl
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
+import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
+import java.net.URI
+import java.util.Locale
 
 sealed interface PluginWidget {
     data class StatGrid(
@@ -304,6 +310,13 @@ fun PluginSlotHost(
     val haptics = rememberRokBotHaptics()
     val scope = rememberCoroutineScope()
     val openWorkbenchHandler = LocalOpenWorkbenchHandler.current
+    val liveGateway by repository.api.liveGatewayUrl.collectAsState()
+    val effectiveGatewayOrigin = remember(liveGateway, context) {
+        selectEffectiveHttpGatewayUrl(
+            liveGateway ?: repository.api.currentGatewayUrl(),
+            Storage.getGatewayUrl(context)
+        )
+    }
 
     val widgetOverrides = remember(slotName, agentId) { mutableStateMapOf<String, JsonObject>() }
     var sheetWidgetState by remember { mutableStateOf<Triple<String, PluginI18nText, JsonObject>?>(null) }
@@ -331,12 +344,18 @@ fun PluginSlotHost(
             val rawPanelUrl = result.openPanelUrl?.trim().orEmpty()
             if (rawPanelUrl.isNotEmpty()) {
                 scope.launch {
-                    val base = repository.api.currentGatewayUrl()?.trimEnd('/')
-                        ?: repository.api.resolveGatewayUrl()?.trimEnd('/')
-                    val resolved = when {
-                        rawPanelUrl.startsWith("http://") || rawPanelUrl.startsWith("https://") -> rawPanelUrl
-                        !base.isNullOrBlank() -> if (rawPanelUrl.startsWith("/")) "$base$rawPanelUrl" else "$base/$rawPanelUrl"
-                        else -> rawPanelUrl
+                    val base = selectEffectiveHttpGatewayUrl(
+                        repository.api.currentGatewayUrl(),
+                        repository.api.resolveGatewayUrl()
+                    ) ?: selectEffectiveHttpGatewayUrl(null, Storage.getGatewayUrl(context))
+                    val resolved = validateAndResolveOpenPanelUrl(rawPanelUrl, base)
+                    if (resolved == null) {
+                        Toast.makeText(
+                            context,
+                            if (isZh) "无效的插件面板链接" else "Invalid plugin panel URL",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@launch
                     }
                     val themeParam = if (colors.isDark) "dark" else "light"
                     val langParam = if (isZh) "zh" else "en"
@@ -708,40 +727,152 @@ fun PluginSlotHost(
         PluginWebPanelDialog(
             title = panelTitle,
             url = panelUrl,
+            gatewayOrigin = effectiveGatewayOrigin,
+            authToken = Storage.getToken(context)?.takeIf { it.isNotBlank() },
             onDismiss = { webPanelState = null }
         )
     }
 }
 
+internal fun isValidHttpOrHttpsPanelUrl(url: String?): Boolean {
+    val trimmed = url?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.any { it == '\r' || it == '\n' || it == '\t' }) return false
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+    val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
+    if (scheme != "http" && scheme != "https") return false
+    if (uri.rawUserInfo != null) return false
+    return !uri.host.isNullOrBlank()
+}
+
+internal fun extractHttpOrigin(url: String?): String? {
+    val trimmed = url?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    if (uri.rawUserInfo != null) return null
+    val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+    val port = uri.port
+    val portPart = if (port > 0 && !((scheme == "https" && port == 443) || (scheme == "http" && port == 80))) {
+        ":$port"
+    } else ""
+    return "$scheme://$host$portPart"
+}
+
+internal fun validateAndResolveOpenPanelUrl(
+    rawPanelUrl: String?,
+    gatewayBaseUrl: String?
+): String? {
+    val trimmed = rawPanelUrl?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.any { it == '\r' || it == '\n' || it == '\t' }) return null
+    if (trimmed.startsWith("//")) return null
+
+    val hasExplicitScheme = run {
+        val colon = trimmed.indexOf(':')
+        if (colon <= 0) false
+        else {
+            val beforeColon = trimmed.substring(0, colon)
+            beforeColon.all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' }
+        }
+    }
+
+    val candidate = if (hasExplicitScheme) {
+        trimmed
+    } else {
+        val base = gatewayBaseUrl?.trim()?.trimEnd('/')?.takeIf { isValidHttpOrHttpsPanelUrl(it) }
+            ?: return null
+        if (trimmed.startsWith("/")) "$base$trimmed" else "$base/$trimmed"
+    }
+
+    return candidate.takeIf { isValidHttpOrHttpsPanelUrl(it) }
+}
+
+internal fun isAllowedPluginPanelNavigation(
+    targetUrl: String?,
+    gatewayOrigin: String?,
+    initialPanelUrl: String?
+): Boolean {
+    val trimmed = targetUrl?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.equals("about:blank", ignoreCase = true)) return true
+    if (!isValidHttpOrHttpsPanelUrl(trimmed)) return false
+
+    val isTrustedGatewayPanel = !gatewayOrigin.isNullOrBlank() &&
+        !initialPanelUrl.isNullOrBlank() &&
+        WebViewDownloadHelper.shouldAttachBearerAuth(initialPanelUrl, gatewayOrigin)
+
+    return if (isTrustedGatewayPanel) {
+        WebViewDownloadHelper.shouldAttachBearerAuth(trimmed, gatewayOrigin)
+    } else {
+        val initialOrigin = extractHttpOrigin(initialPanelUrl) ?: return false
+        WebViewDownloadHelper.shouldAttachBearerAuth(trimmed, initialOrigin)
+    }
+}
+
+internal fun buildPluginPanelHeaders(
+    panelUrl: String?,
+    gatewayOrigin: String?,
+    authToken: String?
+): Map<String, String> {
+    val token = authToken?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyMap()
+    if (!isValidHttpOrHttpsPanelUrl(panelUrl)) return emptyMap()
+    return if (WebViewDownloadHelper.shouldAttachBearerAuth(panelUrl!!, gatewayOrigin)) {
+        mapOf("Authorization" to "Bearer $token")
+    } else {
+        emptyMap()
+    }
+}
+
+internal fun shouldEnablePluginPanelDownloadBridge(
+    panelUrl: String?,
+    gatewayOrigin: String?
+): Boolean {
+    if (!isValidHttpOrHttpsPanelUrl(panelUrl)) return false
+    return WebViewDownloadHelper.shouldAttachBearerAuth(panelUrl!!, gatewayOrigin)
+}
+
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun PluginWebPanelDialog(
     title: String,
     url: String,
     onDismiss: () -> Unit,
-    authToken: String? = null
+    authToken: String? = null,
+    gatewayOrigin: String? = null
 ) {
     val context = LocalContext.current
     val colors = RokBotPalette
     val isZh = LocalIsChinese.current
-    var isLoading by remember(url) { mutableStateOf(true) }
-    var pageCommitted by remember(url) { mutableStateOf(false) }
-    var errorMsg by remember(url) { mutableStateOf<String?>(null) }
+    val validInitialUrl = remember(url) { isValidHttpOrHttpsPanelUrl(url) }
+    val resolvedGatewayOrigin = remember(gatewayOrigin, context) {
+        gatewayOrigin?.trim()?.takeIf { it.isNotEmpty() }
+            ?: selectEffectiveHttpGatewayUrl(null, Storage.getGatewayUrl(context))
+    }
+    val trustedGatewayPanel = remember(url, resolvedGatewayOrigin) {
+        shouldEnablePluginPanelDownloadBridge(url, resolvedGatewayOrigin)
+    }
+    var isLoading by remember(url) { mutableStateOf(validInitialUrl) }
+    var pageCommitted by remember(url) { mutableStateOf(!validInitialUrl) }
+    var errorMsg by remember(url) {
+        mutableStateOf<String?>(
+            if (validInitialUrl) null else if (isZh) "无效的面板链接" else "Invalid panel URL"
+        )
+    }
     var canGoBack by remember(url) { mutableStateOf(false) }
-    var currentUrl by remember(url) { mutableStateOf(url) }
+    var currentUrl by remember(url) { mutableStateOf(if (validInitialUrl) url else "") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    val initialHeaders = remember(authToken) {
-        if (!authToken.isNullOrBlank()) mapOf("Authorization" to "Bearer $authToken") else emptyMap()
+    val initialHeaders = remember(url, resolvedGatewayOrigin, authToken) {
+        buildPluginPanelHeaders(url, resolvedGatewayOrigin, authToken)
     }
-    val gatewayOrigin = remember(url) {
-        runCatching {
-            val u = Uri.parse(url)
-            if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) {
-                val p = if (u.port > 0) ":${u.port}" else ""
-                "${u.scheme}://${u.host}$p"
-            } else null
-        }.getOrNull()
-    }
+    val latestGatewayOrigin by rememberUpdatedState(resolvedGatewayOrigin)
+    val latestPanelUrl by rememberUpdatedState(url)
+    val latestAuthToken by rememberUpdatedState(authToken)
+    val latestIsZh by rememberUpdatedState(isZh)
+    val latestTrustedGatewayPanel by rememberUpdatedState(trustedGatewayPanel)
     LaunchedEffect(url) {
+        if (!validInitialUrl) return@LaunchedEffect
         kotlinx.coroutines.delay(4_500L)
         if (!pageCommitted && errorMsg == null) {
             pageCommitted = true
@@ -804,8 +935,17 @@ fun PluginWebPanelDialog(
                         modifier = Modifier.weight(1f)
                     )
                     IconButton(onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl.ifBlank { url })))
+                        val candidate = currentUrl.ifBlank { url }
+                        if (isValidHttpOrHttpsPanelUrl(candidate)) {
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(candidate)).apply {
+                                    putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
+                                    if (context !is Activity) {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                }
+                                context.startActivity(intent)
+                            }
                         }
                     }) {
                         Icon(Icons.Rounded.OpenInBrowser, contentDescription = tr("在浏览器打开", "Open in browser"), tint = colors.textPrimary)
@@ -851,7 +991,13 @@ fun PluginWebPanelDialog(
                                     settings.domStorageEnabled = true
                                     settings.databaseEnabled = true
                                     settings.cacheMode = WebSettings.LOAD_DEFAULT
-                                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                    settings.allowFileAccess = false
+                                    settings.allowContentAccess = false
+                                    @Suppress("DEPRECATION")
+                                    settings.allowFileAccessFromFileURLs = false
+                                    @Suppress("DEPRECATION")
+                                    settings.allowUniversalAccessFromFileURLs = false
+                                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                     settings.mediaPlaybackRequiresUserGesture = false
                                     settings.useWideViewPort = true
                                     settings.loadWithOverviewMode = true
@@ -859,19 +1005,42 @@ fun PluginWebPanelDialog(
                                     settings.builtInZoomControls = true
                                     settings.displayZoomControls = false
                                     CookieManager.getInstance().setAcceptCookie(true)
-                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                                     WebViewDownloadHelper.attach(
                                         context = ctx,
                                         webView = this,
-                                        gatewayUrlProvider = { gatewayOrigin },
-                                        authTokenProvider = { authToken },
-                                        isZh = isZh
+                                        gatewayUrlProvider = { latestGatewayOrigin },
+                                        authTokenProvider = { latestAuthToken },
+                                        isZh = latestIsZh,
+                                        enableJsBridge = latestTrustedGatewayPanel
                                     )
                                     webViewClient = object : WebViewClient() {
                                         override fun shouldOverrideUrlLoading(
                                             view: WebView?,
                                             request: WebResourceRequest?
-                                        ): Boolean = false
+                                        ): Boolean {
+                                            val uri = request?.url ?: return true
+                                            val urlStr = uri.toString()
+                                            if (isAllowedPluginPanelNavigation(urlStr, latestGatewayOrigin, latestPanelUrl)) {
+                                                return false
+                                            }
+                                            val scheme = uri.scheme?.lowercase(Locale.US)
+                                            if (request.isForMainFrame && request.hasGesture() &&
+                                                (scheme == "http" || scheme == "https") &&
+                                                isValidHttpOrHttpsPanelUrl(urlStr)
+                                            ) {
+                                                runCatching {
+                                                    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                                        putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
+                                                        if (ctx !is Activity) {
+                                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        }
+                                                    }
+                                                    ctx.startActivity(intent)
+                                                }
+                                            }
+                                            return true
+                                        }
 
                                         override fun onPageCommitVisible(view: WebView?, pageUrl: String?) {
                                             pageCommitted = true
@@ -885,7 +1054,9 @@ fun PluginWebPanelDialog(
                                             pageCommitted = true
                                             canGoBack = view?.canGoBack() == true
                                             if (!pageUrl.isNullOrBlank()) currentUrl = pageUrl
-                                            WebViewDownloadHelper.injectBlobInterceptor(view)
+                                            if (latestTrustedGatewayPanel) {
+                                                WebViewDownloadHelper.injectBlobInterceptor(view)
+                                            }
                                             runCatching { CookieManager.getInstance().flush() }
                                         }
 
@@ -944,7 +1115,13 @@ fun PluginWebPanelDialog(
                             },
                             update = { container ->
                                 val view = (container.getChildAt(0) as? WebView) ?: return@AndroidView
-                                if (view.tag != url) {
+                                WebViewDownloadHelper.syncJsBridge(
+                                    context = container.context,
+                                    webView = view,
+                                    isZh = isZh,
+                                    enabled = trustedGatewayPanel
+                                )
+                                if (view.tag != url && validInitialUrl) {
                                     view.tag = url
                                     isLoading = true
                                     pageCommitted = false

@@ -245,8 +245,10 @@ describe('r53 DiskAssetCache and in-app RBDELTA1 updater', () => {
       version: '0.1.6',
     });
     expect(winZip).toContain('taskkill /F /T /PID %PARENT_PID%');
+    expect(winZip).toContain('ExtractToDirectory');
     expect(winZip).toContain('Expand-Archive');
     expect(winZip).toContain('robocopy');
+    expect(winZip).toContain('if errorlevel 8 goto update_failed');
     expect(winZip).toContain('start "" "%EXE%"');
 
     const macScript = buildMacAppUpdateScript({
@@ -290,12 +292,18 @@ describe('r53 DiskAssetCache and in-app RBDELTA1 updater', () => {
       version: '0.1.52',
     });
     expect(zipVbs).toContain('Option Explicit');
+    expect(zipVbs).not.toMatch(/^On Error Resume Next\r?$/m);
     expect(zipVbs).toContain('Win32_Process');
-    expect(zipVbs).toContain('Shell.Application');
-    expect(zipVbs).toContain('CopyHere srcItems, 4 + 16 + 512 + 1024');
+    expect(zipVbs).toContain('ExtractToDirectory');
+    expect(zipVbs).toContain('Expand-Archive');
+    expect(zipVbs).toContain('robocopy');
+    expect(zipVbs).toContain('Get-AuthenticodeSignature');
+    expect(zipVbs).toContain('If psExit = 0 Then');
     expect(zipVbs).toContain('sh.RegWrite');
     expect(zipVbs).toContain('ChrW(');
-    for (const banned of ['cmd.exe', 'tasklist', 'find /I', 'ping ', 'powershell']) {
+    expect(zipVbs).not.toContain('Shell.Application');
+    expect(zipVbs).not.toContain('CopyHere');
+    for (const banned of ['cmd.exe', 'tasklist', 'find /I', 'ping ']) {
       expect(zipVbs.toLowerCase()).not.toContain(banned.toLowerCase());
     }
   });

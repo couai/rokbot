@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
 import dns from 'node:dns';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import http from 'node:http';
@@ -7,6 +8,7 @@ import net from 'node:net';
 import type { FetchLike } from '../../kernel/providers/types.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
 import { badRequest, forbidden, HttpError } from '../../util/http.js';
+import { createPinnedFetch } from '../../util/ssrf.js';
 import { isBlockedIp, type DnsLookupFn } from '../link-preview.js';
 import { extractManifestSummary, getManifestSha256, readManifestEntry } from './manifest.js';
 import type { HostUpdatesConfig, PlatformManifestCacheEntry, UpdatePlatformKey } from './types.js';
@@ -39,6 +41,56 @@ function defaultDnsLookup(hostname: string): Promise<Array<{ address: string; fa
   return dns.promises.lookup(hostname, { all: true, verbatim: true });
 }
 
+function collectNormalizedHttpUrl(raw: unknown, out: Set<string>): void {
+  if (typeof raw !== 'string') return;
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      out.add(parsed.toString());
+    }
+  } catch {
+    // Ignore malformed URLs in untrusted manifests.
+  }
+}
+
+function extractAllowedManifestUrls(entry: PlatformManifestCacheEntry): Set<string> {
+  const urls = new Set<string>();
+  collectNormalizedHttpUrl(entry.downloadUrl, urls);
+  const manifest = entry.manifest;
+  if (!manifest || typeof manifest !== 'object') return urls;
+
+  const urlKeys = ['apkUrl', 'fullUrl', 'downloadUrl', 'url', 'latestUrl'] as const;
+  const sections: Record<string, unknown>[] = [manifest];
+  if (manifest.latest && typeof manifest.latest === 'object' && !Array.isArray(manifest.latest)) {
+    sections.push(manifest.latest as Record<string, unknown>);
+  }
+  for (const section of sections) {
+    for (const k of urlKeys) {
+      collectNormalizedHttpUrl(section[k], urls);
+    }
+    if (Array.isArray(section.deltas)) {
+      for (const delta of section.deltas) {
+        if (!delta || typeof delta !== 'object') continue;
+        const d = delta as Record<string, unknown>;
+        collectNormalizedHttpUrl(d.url, urls);
+        collectNormalizedHttpUrl(d.downloadUrl, urls);
+        collectNormalizedHttpUrl(d.fullUrl, urls);
+      }
+    }
+    if (section.platforms && typeof section.platforms === 'object' && !Array.isArray(section.platforms)) {
+      for (const pVal of Object.values(section.platforms as Record<string, unknown>)) {
+        if (!pVal || typeof pVal !== 'object') continue;
+        const pObj = pVal as Record<string, unknown>;
+        collectNormalizedHttpUrl(pObj.url, urls);
+        collectNormalizedHttpUrl(pObj.downloadUrl, urls);
+      }
+    }
+  }
+  return urls;
+}
+
 function configuredOrigins(cfg: HostUpdatesConfig): Set<string> {
   const origins = new Set<string>();
   for (const url of [cfg.upstreamBaseUrl, ...Object.values(cfg.platformUrls)]) {
@@ -55,6 +107,8 @@ function configuredOrigins(cfg: HostUpdatesConfig): Set<string> {
 export class UpdateTransport {
   private readonly allowPrivateUpstream: boolean;
   private readonly fetchImpl: FetchLike;
+  private readonly hasCustomFetch: boolean;
+  private readonly hasCustomLookup: boolean;
   private readonly lookupFn: DnsLookupFn;
 
   constructor(
@@ -63,6 +117,8 @@ export class UpdateTransport {
   ) {
     this.allowPrivateUpstream =
       opts.allowPrivateUpstream ?? process.env.ROKBOT_ALLOW_LOCAL_UPDATES === '1';
+    this.hasCustomFetch = Boolean(opts.fetchImpl);
+    this.hasCustomLookup = Boolean(opts.lookupFn);
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as FetchLike);
     this.lookupFn = opts.lookupFn ?? defaultDnsLookup;
   }
@@ -83,7 +139,7 @@ export class UpdateTransport {
     return parsed;
   }
 
-  private async ensureSafeTargetUrl(rawUrl: string, allowConfiguredOrigin = false): Promise<URL> {
+  private async ensureSafeTargetUrl(rawUrl: string): Promise<{ url: URL; addresses: LookupAddress[] }> {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
@@ -93,34 +149,55 @@ export class UpdateTransport {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw badRequest('only http and https URLs are allowed');
     }
-    if (this.allowPrivateUpstream) return parsed;
+    if (this.allowPrivateUpstream) {
+      return { url: parsed, addresses: [] };
+    }
 
-    const cfg = this.getConfig();
     if (isPrivateHostnameLiteral(parsed.hostname)) {
       throw forbidden('blocked private or loopback update URL');
     }
-    if (allowConfiguredOrigin && configuredOrigins(cfg).has(parsed.origin)) return parsed;
-    if (net.isIP(parsed.hostname) === 0) {
-      const addrs = await this.lookupFn(parsed.hostname);
-      if (!addrs.length || addrs.some((a) => isBlockedIp(a.address))) {
-        throw forbidden('blocked update URL resolving to private IP');
-      }
+    if (net.isIP(parsed.hostname) !== 0) {
+      const family = net.isIPv6(parsed.hostname) ? 6 : 4;
+      return { url: parsed, addresses: [{ address: parsed.hostname, family }] };
     }
-    return parsed;
+    if (this.hasCustomFetch && !this.hasCustomLookup) {
+      return { url: parsed, addresses: [] };
+    }
+    const addrs = await this.lookupFn(parsed.hostname);
+    if (!addrs.length || addrs.some((a) => isBlockedIp(a.address))) {
+      throw forbidden('blocked update URL resolving to private IP');
+    }
+    const addresses: LookupAddress[] = addrs.map((a) => ({
+      address: a.address,
+      family: a.family === 4 || a.family === 6 ? a.family : net.isIPv6(a.address) ? 6 : 4,
+    }));
+    return { url: parsed, addresses };
   }
 
   async fetchManifest(platform: UpdatePlatformKey, upstreamUrl: string): Promise<PlatformManifestCacheEntry | null> {
-    await this.ensureSafeTargetUrl(upstreamUrl, true);
+    const { url: safeUrl, addresses } = await this.ensureSafeTargetUrl(upstreamUrl);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), MANIFEST_FETCH_TIMEOUT_MS);
+    const transportFetch: FetchLike =
+      !this.hasCustomFetch && addresses.length > 0
+        ? (createPinnedFetch(addresses, { defaultMethod: 'GET' }) as FetchLike)
+        : this.fetchImpl;
     let resp: Response;
     try {
       resp = await fetchWithTransientRetry(
-        this.fetchImpl,
-        upstreamUrl,
+        async (target, init) => {
+          const r = await transportFetch(target, { ...init, redirect: 'error' });
+          if (r.status >= 300 && r.status < 400) {
+            await r.body?.cancel?.().catch(() => {});
+            throw forbidden('unexpected redirect while fetching update manifest');
+          }
+          return r;
+        },
+        safeUrl.toString(),
         {
           method: 'GET',
           headers: { Accept: 'application/json' },
+          redirect: 'error',
           signal: ctrl.signal,
         },
         { delaysMs: [350, 1000], signal: ctrl.signal, retryOn5xx: true },
@@ -136,17 +213,35 @@ export class UpdateTransport {
     method: 'GET' | 'HEAD',
     headers: Record<string, string>,
     redirectsLeft: number,
+    addresses: LookupAddress[] = [],
   ): Promise<http.IncomingMessage> {
     const client = targetUrl.protocol === 'https:' ? https : http;
     return await new Promise<http.IncomingMessage>((resolve, reject) => {
       const outReq = client.request(
         targetUrl,
-        { method, headers, timeout: 30_000 },
+        {
+          method,
+          headers,
+          timeout: 30_000,
+          agent: false,
+          ...(addresses.length > 0
+            ? {
+                lookup: (_host, options, cb) => {
+                  if (options.all) cb(null, addresses);
+                  else cb(null, addresses[0]!.address, addresses[0]!.family);
+                },
+              }
+            : {}),
+        },
         (upRes) => {
           const status = upRes.statusCode ?? 0;
           const loc = upRes.headers.location;
-          if ([301, 302, 303, 307, 308].includes(status) && loc && redirectsLeft > 0) {
+          if ([301, 302, 303, 307, 308].includes(status) && loc) {
             upRes.resume();
+            if (redirectsLeft <= 0) {
+              reject(new HttpError(502, 'too many upstream redirects'));
+              return;
+            }
             let nextUrl: URL;
             try {
               nextUrl = new URL(loc, targetUrl);
@@ -154,8 +249,10 @@ export class UpdateTransport {
               reject(badRequest('invalid redirect location'));
               return;
             }
-            this.ensureSafeTargetUrl(nextUrl.toString(), true)
-              .then((safeNext) => this.openUpstreamStream(safeNext, method, headers, redirectsLeft - 1))
+            this.ensureSafeTargetUrl(nextUrl.toString())
+              .then((safeNext) =>
+                this.openUpstreamStream(safeNext.url, method, headers, redirectsLeft - 1, safeNext.addresses),
+              )
               .then(resolve, reject);
             return;
           }
@@ -181,17 +278,13 @@ export class UpdateTransport {
     if (!rawUrl.trim()) {
       throw badRequest('missing url parameter');
     }
-    const safeUrl = await this.ensureSafeTargetUrl(rawUrl.trim(), true);
+    const { url: safeUrl, addresses } = await this.ensureSafeTargetUrl(rawUrl.trim());
     if (!this.allowPrivateUpstream) {
       const allowedOrigins = configuredOrigins(cfg);
-      allowedOrigins.add('https://github.com');
-      allowedOrigins.add('https://objects.githubusercontent.com');
-      allowedOrigins.add('https://release-assets.githubusercontent.com');
       const normalizedRaw = safeUrl.toString();
       let inCachedManifest = false;
       for (const entry of cache.values()) {
-        const serialized = JSON.stringify(entry.manifest);
-        if (serialized.includes(normalizedRaw) || serialized.includes(rawUrl.trim())) {
+        if (extractAllowedManifestUrls(entry).has(normalizedRaw)) {
           inCachedManifest = true;
           break;
         }
@@ -209,7 +302,7 @@ export class UpdateTransport {
       upstreamHeaders['If-Range'] = req.headers['if-range'].trim();
     }
 
-    const upRes = await this.openUpstreamStream(safeUrl, method, upstreamHeaders, MAX_REDIRECTS);
+    const upRes = await this.openUpstreamStream(safeUrl, method, upstreamHeaders, MAX_REDIRECTS, addresses);
     const status = upRes.statusCode ?? 502;
     const contentLength = Number(upRes.headers['content-length'] ?? '0');
     if (contentLength > MAX_PROXY_BYTES) {
@@ -249,8 +342,8 @@ export class UpdateTransport {
   }
 
   private async downloadUpstreamBuffer(rawUrl: string, maxBytes: number): Promise<Buffer> {
-    const safeUrl = await this.ensureSafeTargetUrl(rawUrl, true);
-    const upRes = await this.openUpstreamStream(safeUrl, 'GET', {}, MAX_REDIRECTS);
+    const { url: safeUrl, addresses } = await this.ensureSafeTargetUrl(rawUrl);
+    const upRes = await this.openUpstreamStream(safeUrl, 'GET', {}, MAX_REDIRECTS, addresses);
     const status = upRes.statusCode ?? 0;
     if (status < 200 || status >= 300) {
       upRes.resume();
@@ -295,13 +388,14 @@ export class UpdateTransport {
       throw new HttpError(502, `${platform} update manifest is missing download URL`);
     }
 
-    // Always record the digest, and compare it when the manifest supplies a valid SHA-256.
     const expectedShaRaw = getManifestSha256(manifest)?.trim().toLowerCase() ?? '';
-    const hasExpectedSha = /^[a-f0-9]{64}$/.test(expectedShaRaw);
+    if (!/^[a-f0-9]{64}$/.test(expectedShaRaw)) {
+      throw badRequest(`${platform} update manifest is missing valid sha256 checksum`);
+    }
 
     const archiveBuf = await this.downloadUpstreamBuffer(downloadUrl, MAX_UPDATE_BYTES);
     const actualSha = createHash('sha256').update(archiveBuf).digest('hex');
-    if (hasExpectedSha && actualSha !== expectedShaRaw) {
+    if (actualSha !== expectedShaRaw) {
       throw badRequest(`${platform} update sha256 checksum mismatch`);
     }
     return { version, downloadUrl, archiveBuf, actualSha };

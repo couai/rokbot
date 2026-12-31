@@ -1364,7 +1364,7 @@ export class CuaDriver {
             maxOutputBytes:
               typeof args.maxOutputBytes === 'number' ? args.maxOutputBytes : undefined,
           },
-          { userDataDir: this.userDataDir },
+          { userDataDir: this.userDataDir, signal },
         );
         const data = {
           exitCode: res.exitCode,

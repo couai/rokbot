@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 
 export interface StagedAttachmentMeta {
@@ -24,10 +25,12 @@ export interface AttachmentStagingOptions {
   baseDir: string;
   ttlMs?: number;
   maxFileBytes?: number;
+  inactivityTimeoutMs?: number;
 }
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB safety ceiling
+const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 min per-port idle ceiling
 
 function sanitizeFilename(name: string): string {
   const base = path.basename(String(name || 'attachment')).replace(/[\r\n\0/\\]+/g, '_').trim();
@@ -38,6 +41,17 @@ function isValidStageId(stageId: string): boolean {
   return /^stg_[a-f0-9-]{8,64}$/i.test(stageId);
 }
 
+async function writeAllToHandle(fh: fsPromises.FileHandle, buf: Buffer, position: number): Promise<void> {
+  let written = 0;
+  while (written < buf.byteLength) {
+    const res = await fh.write(buf, written, buf.byteLength - written, position + written);
+    if (res.bytesWritten <= 0) {
+      throw new Error('Failed to write attachment chunk to disk');
+    }
+    written += res.bytesWritten;
+  }
+}
+
 /**
  * Streams large binary attachments directly from renderer MessagePort transfers to
  * app-private disk storage without JSON/base64 IPC overhead.
@@ -46,12 +60,15 @@ export class AttachmentStagingManager {
   private readonly baseDir: string;
   private readonly ttlMs: number;
   private readonly maxFileBytes: number;
+  private readonly inactivityTimeoutMs: number;
   private readonly entries = new Map<string, StagedAttachmentMeta>();
+  private readonly activePortCleanups = new Set<() => void>();
 
   constructor(opts: AttachmentStagingOptions) {
     this.baseDir = path.resolve(opts.baseDir);
     this.ttlMs = Math.max(1000, opts.ttlMs ?? DEFAULT_TTL_MS);
     this.maxFileBytes = Math.max(1024, opts.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES);
+    this.inactivityTimeoutMs = Math.max(50, opts.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS);
     fs.mkdirSync(this.baseDir, { recursive: true });
     this.sweepExpired();
   }
@@ -76,101 +93,172 @@ export class AttachmentStagingManager {
     const filename = sanitizeFilename(meta.filename ?? 'attachment');
     const mimeType = typeof meta.mimeType === 'string' ? meta.mimeType.slice(0, 120) : undefined;
     const filePath = this.resolveSafePath(stageId);
-    const fd = fs.openSync(filePath, 'w', 0o600);
     const hash = crypto.createHash('sha256');
+    let fh: fsPromises.FileHandle | null = null;
     let size = 0;
+    let queuedSize = 0;
     let closed = false;
-    let failed = false;
+    let aborted = false;
+    let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const cleanupFailure = () => {
-      if (closed) return;
-      closed = true;
-      failed = true;
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore
-      }
-      try {
-        fs.unlinkSync(filePath);
-      } catch {
-        // ignore
+    let chain: Promise<void> = fsPromises.open(filePath, 'w', 0o600).then((opened) => {
+      fh = opened;
+    });
+
+    const clearInactivityTimer = () => {
+      if (inactivityTimer) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = null;
       }
     };
 
+    const cleanupFailure = (notifyMessage?: string) => {
+      if (closed) return;
+      closed = true;
+      aborted = true;
+      clearInactivityTimer();
+      this.activePortCleanups.delete(abortPort);
+      if (notifyMessage) {
+        try {
+          port.postMessage({ op: 'error', message: notifyMessage });
+        } catch {
+          // ignore
+        }
+        try {
+          port.close();
+        } catch {
+          // ignore
+        }
+      }
+      chain = chain
+        .catch(() => undefined)
+        .then(async () => {
+          const handle = fh;
+          fh = null;
+          if (handle) {
+            await handle.close().catch(() => undefined);
+          }
+          await fsPromises.unlink(filePath).catch(() => undefined);
+        });
+    };
+
+    const abortPort = () => {
+      cleanupFailure('Attachment staging aborted');
+    };
+    this.activePortCleanups.add(abortPort);
+
+    const resetInactivityTimer = () => {
+      clearInactivityTimer();
+      if (closed || aborted) return;
+      inactivityTimer = setTimeout(() => {
+        cleanupFailure('Attachment staging timed out due to inactivity');
+      }, this.inactivityTimeoutMs);
+      inactivityTimer.unref?.();
+    };
+
+    // Fail cleanly if initial open fails.
+    chain.catch((err) => {
+      cleanupFailure(err instanceof Error ? err.message : String(err));
+    });
+
+    resetInactivityTimer();
+
     port.on('message', (evt) => {
-      if (closed || failed) return;
+      if (closed || aborted) return;
+      resetInactivityTimer();
       const data = evt?.data;
       if (!data || typeof data !== 'object') {
-        cleanupFailure();
-        port.postMessage({ op: 'error', message: 'Invalid stage message' });
-        port.close();
+        cleanupFailure('Invalid stage message');
         return;
       }
       const msg = data as { op?: unknown; seq?: unknown; bytes?: unknown };
-      try {
-        if (msg.op === 'chunk') {
-          const raw = msg.bytes;
-          let buf: Buffer | null = null;
-          if (raw instanceof Uint8Array) {
-            buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
-          } else if (ArrayBuffer.isView(raw)) {
-            buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
-          } else if (raw instanceof ArrayBuffer) {
-            buf = Buffer.from(raw);
-          }
-          if (!buf) {
-            throw new Error('Chunk payload must be binary bytes');
-          }
-          if (size + buf.byteLength > this.maxFileBytes) {
-            throw new Error('Staged attachment exceeds maximum allowed size');
-          }
-          if (buf.byteLength > 0) {
-            fs.writeSync(fd, buf, 0, buf.byteLength, size);
-            hash.update(buf);
-            size += buf.byteLength;
-          }
-          port.postMessage({ op: 'ack', seq: typeof msg.seq === 'number' ? msg.seq : 0, size });
-          return;
-        }
-        if (msg.op === 'finish') {
-          closed = true;
-          fs.closeSync(fd);
-          const sha256 = hash.digest('hex');
-          const record: StagedAttachmentMeta = {
-            stageId,
-            filename,
-            mimeType,
-            size,
-            sha256,
-            createdAtMs: Date.now(),
-            filePath,
-          };
-          this.entries.set(stageId, record);
-          port.postMessage({
-            op: 'done',
-            stageId,
-            size,
-            sha256,
-            filename,
-          });
-          port.close();
-          return;
-        }
-        if (msg.op === 'abort') {
-          cleanupFailure();
-          port.close();
-          return;
-        }
-        throw new Error(`Unknown stage op: ${String(msg.op)}`);
-      } catch (err) {
+      if (msg.op === 'abort') {
         cleanupFailure();
-        port.postMessage({
-          op: 'error',
-          message: err instanceof Error ? err.message : String(err),
-        });
-        port.close();
+        try {
+          port.close();
+        } catch {
+          // ignore
+        }
+        return;
       }
+      if (msg.op === 'chunk') {
+        const raw = msg.bytes;
+        let buf: Buffer | null = null;
+        if (raw instanceof Uint8Array) {
+          buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+        } else if (ArrayBuffer.isView(raw)) {
+          buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+        } else if (raw instanceof ArrayBuffer) {
+          buf = Buffer.from(raw);
+        }
+        if (!buf) {
+          cleanupFailure('Chunk payload must be binary bytes');
+          return;
+        }
+        if (queuedSize + buf.byteLength > this.maxFileBytes) {
+          cleanupFailure('Staged attachment exceeds maximum allowed size');
+          return;
+        }
+        queuedSize += buf.byteLength;
+        const seq = typeof msg.seq === 'number' ? msg.seq : 0;
+        const chunkBuf = buf;
+        chain = chain
+          .then(async () => {
+            if (closed || aborted) return;
+            if (!fh) throw new Error('Staging file handle is not open');
+            if (chunkBuf.byteLength > 0) {
+              await writeAllToHandle(fh, chunkBuf, size);
+              hash.update(chunkBuf);
+              size += chunkBuf.byteLength;
+            }
+            if (!closed && !aborted) {
+              port.postMessage({ op: 'ack', seq, size });
+            }
+          })
+          .catch((err) => {
+            cleanupFailure(err instanceof Error ? err.message : String(err));
+          });
+        return;
+      }
+      if (msg.op === 'finish') {
+        clearInactivityTimer();
+        chain = chain
+          .then(async () => {
+            if (closed || aborted) return;
+            closed = true;
+            this.activePortCleanups.delete(abortPort);
+            const handle = fh;
+            fh = null;
+            if (handle) {
+              await handle.close();
+            }
+            const sha256 = hash.digest('hex');
+            const record: StagedAttachmentMeta = {
+              stageId,
+              filename,
+              mimeType,
+              size,
+              sha256,
+              createdAtMs: Date.now(),
+              filePath,
+            };
+            this.entries.set(stageId, record);
+            port.postMessage({
+              op: 'done',
+              stageId,
+              size,
+              sha256,
+              filename,
+            });
+            port.close();
+          })
+          .catch((err) => {
+            closed = false;
+            cleanupFailure(err instanceof Error ? err.message : String(err));
+          });
+        return;
+      }
+      cleanupFailure(`Unknown stage op: ${String(msg.op)}`);
     });
 
     port.on('close', () => {
@@ -240,6 +328,14 @@ export class AttachmentStagingManager {
   }
 
   resetForAccountSwitch(): void {
+    for (const abort of [...this.activePortCleanups]) {
+      try {
+        abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.activePortCleanups.clear();
     for (const id of [...this.entries.keys()]) {
       this.release(id);
     }

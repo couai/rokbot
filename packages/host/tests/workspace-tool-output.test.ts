@@ -121,26 +121,48 @@ describe('workspace tool results on the model wire', () => {
 
   it('distinguishes full glob pages from truncated results and propagates upstream byte caps', async () => {
     const dir = temporaryDirectory();
+    const wsDir = path.join(dir, 'workspace');
     const server = createHostServer({
-      dataDir: dir, port: 0, forceDemoLlm: true, boxMode: 'host', hostBoxWorkspaceDir: path.join(dir, 'workspace'),
+      dataDir: dir, port: 0, forceDemoLlm: true, boxMode: 'host', hostBoxWorkspaceDir: wsDir,
     });
     cleanups.push(() => server.stop());
     const { id } = server.auth.setupFirstRun({ username: 'admin', password: 'password123' });
-    const exec = vi.spyOn(HostLocalBoxClient.prototype, 'exec');
     const response = (stdout: string, truncated = false) => ({
       id: 'test', exitCode: 0, stdout, stderr: '', stdoutBase64: false, stderrBase64: false,
       timedOut: false, cancelled: false, signal: null, durationMs: 1, truncated,
     });
     const paths = ['/workspace/a', '/workspace/b'];
+
+    // Local HostLocalBoxClient native glob pagination
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'a'), 'a');
+    fs.writeFileSync(path.join(wsDir, 'b'), 'b');
     const glob = () => server.kernel.tools.execute('main', id, 'box_glob', { pattern: '*', maxResults: 2 });
-    exec.mockResolvedValueOnce(response(JSON.stringify(paths)));
+    const realWsDir = fs.realpathSync(wsDir);
+    expect((await glob()).output).toMatchObject({ matches: [path.join(realWsDir, 'a'), path.join(realWsDir, 'b')], truncated: false });
+    fs.writeFileSync(path.join(wsDir, 'c'), 'c');
+    expect((await glob()).output).toMatchObject({ matches: [path.join(realWsDir, 'a'), path.join(realWsDir, 'b')], truncated: true });
+
+    // Remote client python3 glob pagination + upstream byte cap propagation
+    const remoteExec = vi.fn();
+    vi.spyOn(server.kernel.tools, 'withBoxClientRetry').mockImplementation(async (_a, _u, fn) => ({
+      missing: false as const,
+      value: await fn({ exec: remoteExec } as unknown as Parameters<typeof fn>[0]),
+    }));
+    remoteExec.mockResolvedValueOnce(response(JSON.stringify(paths)));
     expect((await glob()).output).toMatchObject({ matches: paths, truncated: false });
-    expect(exec.mock.calls[0]?.[0].cmd?.at(-1)).toBe('3');
-    exec.mockResolvedValueOnce(response(JSON.stringify([...paths, '/workspace/c'])));
+    expect(remoteExec.mock.calls[0]?.[0].cmd?.at(-1)).toBe('3');
+    remoteExec.mockResolvedValueOnce(response(JSON.stringify([...paths, '/workspace/c'])));
     expect((await glob()).output).toMatchObject({ matches: paths, truncated: true });
-    exec.mockResolvedValueOnce(response(JSON.stringify(paths), true));
+    remoteExec.mockResolvedValueOnce(response(JSON.stringify(paths), true));
     expect((await glob()).output).toMatchObject({ matches: paths, truncated: true });
-    exec.mockResolvedValueOnce(response('/workspace/a:1:partial', true));
+
+    vi.restoreAllMocks();
+    const remoteGrepExec = vi.fn().mockResolvedValueOnce(response('/workspace/a:1:partial', true));
+    vi.spyOn(server.kernel.tools, 'withBoxClientRetry').mockImplementationOnce(async (_a, _u, fn) => ({
+      missing: false as const,
+      value: await fn({ exec: remoteGrepExec } as unknown as Parameters<typeof fn>[0]),
+    }));
     expect((await server.kernel.tools.execute('main', id, 'box_grep', { pattern: 'partial' })).output)
       .toMatchObject({ matches: ['/workspace/a:1:partial'], truncated: true });
   });
@@ -237,7 +259,7 @@ describe('workspace tool results on the model wire', () => {
     expect(spillStore.read('bot', newer.spillId)).toMatchObject({ ok: true, content: '1: later output' });
   });
 
-  it('replaces search previews with a spill pointer on the next turn and never writes during replay', async () => {
+  it('replays search digest previews byte-identical on the next turn and never writes during replay', async () => {
     const dir = temporaryDirectory();
     const server = createHostServer({
       dataDir: dir, port: 0, forceDemoLlm: true, boxMode: 'host', hostBoxWorkspaceDir: path.join(dir, 'workspace'),
@@ -260,10 +282,10 @@ describe('workspace tool results on the model wire', () => {
     const save = vi.spyOn(server.kernel.toolSpills, 'save');
     const toolMessage = kernel.buildChatHistory('main', speaker, { userId: id }).find(m => m.role === 'tool');
     const content = String(toolMessage?.content);
-    // RD-119: history replays a pointer to the spill the live turn created, not the preview.
-    expect(content).toMatch(/^\[tool box_glob: 301 lines, [\d.]+ KB, spillId=(sp-[a-f0-9]+)\] /);
+    // Wave 33: workspace search digests are already <= 4 KB, so replay keeps them byte-identical
+    // to the live turn (preserving warm KV prefix cache and ReadSpilledOutput spillId).
+    expect(content).toBe(live);
     expect(content).toContain('ReadSpilledOutput');
-    expect(content).not.toContain('/project/');
     expect(content).toContain(JSON.parse(live).spillId);
     expect(toolMessage?.isError).toBeUndefined();
     expect(save).not.toHaveBeenCalled();

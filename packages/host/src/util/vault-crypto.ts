@@ -4,6 +4,16 @@ import path from 'node:path';
 
 const KEY_CACHE = new Map<string, Buffer>();
 
+function readVaultKeyFile(keyFile: string): Buffer {
+  const raw = fs.readFileSync(keyFile, 'utf8').trim();
+  if (/^[0-9a-f]{64}$/i.test(raw)) {
+    return Buffer.from(raw, 'hex');
+  }
+  throw new Error(
+    `Vault master key file is corrupted (${keyFile}). Refusing to overwrite it and orphan existing encrypted secrets. Restore from backup or set ROKBOT_VAULT_KEY.`,
+  );
+}
+
 export function resolveVaultMasterKey(dataDir: string): Buffer {
   const envKey = process.env.ROKBOT_VAULT_KEY?.trim() || process.env.ROKBOT_VAULT_MASTER_KEY?.trim();
   if (envKey) {
@@ -18,27 +28,30 @@ export function resolveVaultMasterKey(dataDir: string): Buffer {
 
   const keyFile = path.join(dataDir, 'vault.key');
   if (fs.existsSync(keyFile)) {
-    const raw = fs.readFileSync(keyFile, 'utf8').trim();
-    if (/^[0-9a-f]{64}$/i.test(raw)) {
-      const buf = Buffer.from(raw, 'hex');
-      KEY_CACHE.set(dataDir, buf);
-      return buf;
-    }
-    throw new Error(
-      `Vault master key file is corrupted (${keyFile}). Refusing to overwrite it and orphan existing encrypted secrets. Restore from backup or set ROKBOT_VAULT_KEY.`,
-    );
+    const buf = readVaultKeyFile(keyFile);
+    KEY_CACHE.set(dataDir, buf);
+    return buf;
   }
 
   fs.mkdirSync(dataDir, { recursive: true });
   const generated = randomBytes(32);
-  fs.writeFileSync(keyFile, `${generated.toString('hex')}\n`, { mode: 0o600 });
   try {
-    fs.chmodSync(keyFile, 0o600);
-  } catch {
-    // ignore on platforms without POSIX mode support
+    fs.writeFileSync(keyFile, `${generated.toString('hex')}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    try {
+      fs.chmodSync(keyFile, 0o600);
+    } catch {
+      // ignore on platforms without POSIX mode support
+    }
+    KEY_CACHE.set(dataDir, generated);
+    return generated;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      const winner = readVaultKeyFile(keyFile);
+      KEY_CACHE.set(dataDir, winner);
+      return winner;
+    }
+    throw err;
   }
-  KEY_CACHE.set(dataDir, generated);
-  return generated;
 }
 
 export interface EncryptedSecretBlob {

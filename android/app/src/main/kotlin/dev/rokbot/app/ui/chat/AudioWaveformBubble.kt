@@ -1,5 +1,6 @@
 package dev.rokbot.app.ui.chat
 
+import android.content.Context
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -78,11 +79,17 @@ import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.RokBotSandTokens
 import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.RokBotMotion
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -116,12 +123,35 @@ internal object AudioBubbleCoordinator {
     private var playlistEntryByKey: Map<String, String> = emptyMap()
     private var pendingAutoStartKey: String? = null
     private var scrollToEntryCallback: ((String) -> Unit)? = null
+    private var enginePauseFallback: ((String) -> Unit)? = null
+    private var engineAutoStartFallback: ((String) -> Boolean)? = null
+    private var engineOwnsKeyCheck: ((String) -> Boolean)? = null
     private val _autoAdvanceEnabled = MutableStateFlow(false)
     val autoAdvanceEnabled: StateFlow<Boolean> = _autoAdvanceEnabled.asStateFlow()
     private val _activeMemoKey = MutableStateFlow<String?>(null)
     val activeMemoKey: StateFlow<String?> = _activeMemoKey.asStateFlow()
     private val _lastInteractedMemoKey = MutableStateFlow<String?>(null)
     val lastInteractedMemoKey: StateFlow<String?> = _lastInteractedMemoKey.asStateFlow()
+
+    internal fun installEngineHooks(
+        onPauseFallback: (String) -> Unit,
+        onAutoStartFallback: (String) -> Boolean,
+        ownsKey: (String) -> Boolean
+    ) {
+        synchronized(lock) {
+            enginePauseFallback = onPauseFallback
+            engineAutoStartFallback = onAutoStartFallback
+            engineOwnsKeyCheck = ownsKey
+        }
+    }
+
+    internal fun clearEngineHooksForTest() {
+        synchronized(lock) {
+            enginePauseFallback = null
+            engineAutoStartFallback = null
+            engineOwnsKeyCheck = null
+        }
+    }
 
     fun updatePlaylistOrder(
         agentId: String,
@@ -174,36 +204,96 @@ internal object AudioBubbleCoordinator {
         }
     }
 
+    /** Detaches a disposed view without killing active playback owned by [VoiceMemoPlaybackEngine]. */
+    fun detachView(memoKey: String) {
+        synchronized(lock) {
+            entries.remove(memoKey)
+            if (activeKey == memoKey && engineOwnsKeyCheck?.invoke(memoKey) != true) {
+                activeKey = null
+                _activeMemoKey.value = null
+            }
+        }
+    }
+
+    /** Migrates coordinator state cleanly when a synthesizing memo resolves its finalized path. */
+    fun rebindKey(oldKey: String, newKey: String) {
+        if (oldKey == newKey) return
+        synchronized(lock) {
+            val moved = entries.remove(oldKey)
+            if (moved != null && !entries.containsKey(newKey)) {
+                entries[newKey] = moved
+            }
+            if (activeKey == oldKey) {
+                activeKey = newKey
+                _activeMemoKey.value = newKey
+            }
+            if (_lastInteractedMemoKey.value == oldKey) {
+                _lastInteractedMemoKey.value = newKey
+            }
+            if (pendingAutoStartKey == oldKey) {
+                pendingAutoStartKey = newKey
+            }
+        }
+    }
+
     fun activate(memoKey: String) {
-        val previousPause: (() -> Unit)? = synchronized(lock) {
+        var previousPause: (() -> Unit)? = null
+        var fallbackKey: String? = null
+        var fallbackFn: ((String) -> Unit)? = null
+        synchronized(lock) {
             if (pendingAutoStartKey != memoKey) {
                 pendingAutoStartKey = null
             }
             val prevKey = activeKey
-            val pause = if (prevKey != null && prevKey != memoKey) entries[prevKey]?.onPause else null
+            if (prevKey != null && prevKey != memoKey) {
+                val entry = entries[prevKey]
+                if (entry != null) {
+                    previousPause = entry.onPause
+                } else {
+                    fallbackKey = prevKey
+                    fallbackFn = enginePauseFallback
+                }
+            }
             activeKey = memoKey
             _activeMemoKey.value = memoKey
             _lastInteractedMemoKey.value = memoKey
-            pause
         }
         previousPause?.invoke()
+        if (fallbackKey != null) {
+            fallbackFn?.invoke(fallbackKey!!)
+        }
     }
 
     fun pauseActive(memoKey: String? = null) {
-        val pause: (() -> Unit)? = synchronized(lock) {
+        var pause: (() -> Unit)? = null
+        var fallbackKey: String? = null
+        var fallbackFn: ((String) -> Unit)? = null
+        synchronized(lock) {
             pendingAutoStartKey = null
-            val key = activeKey ?: return@synchronized null
-            if (memoKey != null && key != memoKey) return@synchronized null
+            val key = activeKey ?: return@synchronized
+            if (memoKey != null && key != memoKey) return@synchronized
             activeKey = null
             _activeMemoKey.value = null
-            entries[key]?.onPause
+            val entry = entries[key]
+            if (entry != null) {
+                pause = entry.onPause
+            } else {
+                fallbackKey = key
+                fallbackFn = enginePauseFallback
+            }
         }
         pause?.invoke()
+        if (fallbackKey != null) {
+            fallbackFn?.invoke(fallbackKey!!)
+        }
     }
 
     fun onPlaybackEnded(memoKey: String): Boolean {
         var nextAction: (() -> Unit)? = null
+        var engineAutoStartKey: String? = null
+        var engineAutoStartFn: ((String) -> Boolean)? = null
         var scrollTargetEntryId: String? = null
+        var pendingFallbackKey: String? = null
         synchronized(lock) {
             if (activeKey == memoKey) {
                 activeKey = null
@@ -227,11 +317,9 @@ internal object AudioBubbleCoordinator {
                     _lastInteractedMemoKey.value = nextKey
                     nextAction = registeredNext.onStart
                 } else {
-                    pendingAutoStartKey = nextKey
-                    activeKey = nextKey
-                    _activeMemoKey.value = nextKey
-                    _lastInteractedMemoKey.value = nextKey
-                    scrollTargetEntryId = playlistEntryByKey[nextKey]
+                    pendingFallbackKey = nextKey
+                    engineAutoStartKey = nextKey
+                    engineAutoStartFn = engineAutoStartFallback
                 }
             }
         }
@@ -239,8 +327,29 @@ internal object AudioBubbleCoordinator {
             nextAction?.invoke()
             return true
         }
-        if (!scrollTargetEntryId.isNullOrBlank()) {
-            scrollToEntryCallback?.invoke(scrollTargetEntryId!!)
+        if (engineAutoStartKey != null && engineAutoStartFn != null) {
+            val started = engineAutoStartFn!!.invoke(engineAutoStartKey!!)
+            if (started) {
+                synchronized(lock) {
+                    pendingAutoStartKey = null
+                    activeKey = engineAutoStartKey
+                    _activeMemoKey.value = engineAutoStartKey
+                    _lastInteractedMemoKey.value = engineAutoStartKey
+                }
+                return true
+            }
+        }
+        if (pendingFallbackKey != null) {
+            synchronized(lock) {
+                pendingAutoStartKey = pendingFallbackKey
+                activeKey = pendingFallbackKey
+                _activeMemoKey.value = pendingFallbackKey
+                _lastInteractedMemoKey.value = pendingFallbackKey
+                scrollTargetEntryId = playlistEntryByKey[pendingFallbackKey]
+            }
+            if (!scrollTargetEntryId.isNullOrBlank()) {
+                scrollToEntryCallback?.invoke(scrollTargetEntryId!!)
+            }
             return true
         }
         return false
@@ -288,6 +397,7 @@ internal object AudioBubbleCoordinator {
             _lastInteractedMemoKey.value = null
             _autoAdvanceEnabled.value = false
         }
+        VoiceMemoPlaybackEngine.resetForTest()
     }
 }
 
@@ -446,6 +556,973 @@ private data class BubbleStreamSpec(
     val isLive: Boolean
 )
 
+internal data class VoiceMemoSource(
+    val memoKey: String,
+    val agentId: String,
+    val entryId: String?,
+    val ref: AttachmentRef,
+    val isUser: Boolean,
+    val transcript: String?,
+    val estimatedFallbackMs: Long,
+    val isZh: Boolean,
+    val repository: ChatRepository
+) {
+    val hasAudioSource: Boolean get() = !ref.resolvedPath.isNullOrBlank()
+    val isSynthesizing: Boolean get() = !hasAudioSource && ref.resolvedAudioStatus == "synthesizing"
+    val isSynthesisFailed: Boolean get() = !hasAudioSource && ref.resolvedAudioStatus == "failed"
+    val hasLiveStream: Boolean get() = isSynthesizing && !ref.resolvedLiveStreamUrl.isNullOrBlank()
+}
+
+internal data class VoiceMemoEngineState(
+    val activeKey: String? = null,
+    val activeAgentId: String? = null,
+    val activeEntryId: String? = null,
+    val isPlaying: Boolean = false,
+    val isLoading: Boolean = false,
+    val waitingForSynthesis: Boolean = false,
+    val isLiveStream: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val speed: Float = 1f,
+    val loadError: String? = null,
+    val hasPlayer: Boolean = false
+)
+
+/**
+ * Process-scoped owner of the active voice-memo ExoPlayer and playback progress.
+ * Keeps playback alive when LazyColumn disposes the visible row while scrolling.
+ */
+internal object VoiceMemoPlaybackEngine {
+    private const val SPEED_CACHE_LIMIT = 64
+
+    private val lock = Any()
+    private val scope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
+    private var appContext: Context? = null
+    private var player: ExoPlayer? = null
+    private var playerListener: Player.Listener? = null
+    private var progressJob: Job? = null
+    private var loadJob: Job? = null
+    private var loadGeneration: Long = 0L
+    private var currentSource: VoiceMemoSource? = null
+    private var currentStreamSpec: BubbleStreamSpec? = null
+    private var currentSeekHandler: ((Long) -> Unit)? = null
+    private var pendingSeekFraction: Float? = null
+    private var pendingSeekBeforeReady: Float? = null
+    private var isScrubbing: Boolean = false
+    private var retriedFinalizedAfterLiveError: Boolean = false
+    private var endDispatchedForPlay: Boolean = false
+    private val sawSynthesizingKeys = HashSet<String>()
+    private val suppressedAutoPlayKeys = HashSet<String>()
+    private val speedByKey = object : LinkedHashMap<String, Float>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Float>?): Boolean =
+            size > SPEED_CACHE_LIMIT
+    }
+    private val playlistSources = LinkedHashMap<String, VoiceMemoSource>()
+    private val playlistAgentIds = HashMap<String, String>()
+
+    private val _state = MutableStateFlow(VoiceMemoEngineState())
+    val state: StateFlow<VoiceMemoEngineState> = _state.asStateFlow()
+
+    init {
+        attachCoordinatorHooks()
+    }
+
+    internal fun attachCoordinatorHooks() {
+        AudioBubbleCoordinator.installEngineHooks(
+            onPauseFallback = { key -> pauseIfActive(key) },
+            onAutoStartFallback = { key -> autoStartPlaylistKey(key) },
+            ownsKey = { key -> ownsKey(key) }
+        )
+    }
+
+    fun ownsKey(memoKey: String): Boolean = synchronized(lock) {
+        val st = _state.value
+        (st.activeKey == memoKey || currentSource?.memoKey == memoKey) &&
+            (st.isPlaying || st.isLoading || st.waitingForSynthesis || st.hasPlayer || player != null)
+    }
+
+    internal fun shouldPreserveLiveStreamOnFinalize(
+        isPlaying: Boolean,
+        isLoading: Boolean,
+        hasPlayer: Boolean,
+        playWhenReady: Boolean,
+        playbackState: Int,
+        hasQueuedSeek: Boolean
+    ): Boolean {
+        val liveActive = isPlaying || isLoading ||
+            (hasPlayer && playWhenReady && playbackState != Player.STATE_ENDED)
+        if (liveActive) return true
+        return !hasQueuedSeek && hasPlayer &&
+            playbackState != Player.STATE_IDLE &&
+            playbackState != Player.STATE_ENDED
+    }
+
+    private fun matchesCurrentSource(source: VoiceMemoSource): Boolean {
+        val cur = currentSource ?: return false
+        if (cur.memoKey == source.memoKey) return true
+        return !source.entryId.isNullOrBlank() &&
+            cur.agentId == source.agentId &&
+            cur.entryId == source.entryId
+    }
+
+    fun stateFor(memoKey: String): Flow<VoiceMemoEngineState?> =
+        _state.map { if (it.activeKey == memoKey) it else null }.distinctUntilChanged()
+
+    fun speedFor(memoKey: String): Float = synchronized(lock) {
+        speedByKey[memoKey] ?: 1f
+    }
+
+    private fun rememberSpeed(memoKey: String, speed: Float) {
+        synchronized(lock) {
+            speedByKey[memoKey] = speed
+        }
+    }
+
+    private fun captureContext(context: Context) {
+        val app = context.applicationContext ?: context
+        synchronized(lock) { appContext = app }
+    }
+
+    private fun autoStartPlaylistKey(memoKey: String): Boolean {
+        val (ctx, src) = synchronized(lock) { appContext to playlistSources[memoKey] }
+        if (ctx == null || src == null) return false
+        startOrResume(ctx, src)
+        return true
+    }
+
+    fun setScrubbing(memoKey: String, scrubbing: Boolean) {
+        synchronized(lock) {
+            if (_state.value.activeKey == memoKey) {
+                isScrubbing = scrubbing
+                if (scrubbing) {
+                    pendingSeekFraction = null
+                }
+            }
+        }
+    }
+
+    fun setSpeed(memoKey: String, nextSpeed: Float) {
+        rememberSpeed(memoKey, nextSpeed)
+        val curPlayer: ExoPlayer? = synchronized(lock) {
+            if (_state.value.activeKey == memoKey) {
+                _state.value = _state.value.copy(speed = nextSpeed)
+                player
+            } else {
+                null
+            }
+        }
+        curPlayer?.setPlaybackSpeed(nextSpeed)
+    }
+
+    fun togglePlay(context: Context, source: VoiceMemoSource) {
+        captureContext(context)
+        val st = _state.value
+        val curPlayer = player
+        if (st.activeKey == source.memoKey && curPlayer != null && curPlayer.isPlaying) {
+            pauseIfActive(source.memoKey)
+            AudioBubbleCoordinator.pauseActive(source.memoKey)
+            return
+        }
+        if (st.activeKey == source.memoKey && st.waitingForSynthesis) {
+            synchronized(lock) { suppressedAutoPlayKeys.add(source.memoKey) }
+            releasePlayerAndClear(keepLastSpeed = true)
+            AudioBubbleCoordinator.pauseActive(source.memoKey)
+            return
+        }
+        if (source.isSynthesizing && !source.hasLiveStream) {
+            synchronized(lock) {
+                suppressedAutoPlayKeys.remove(source.memoKey)
+                sawSynthesizingKeys.add(source.memoKey)
+            }
+            prepareActiveSlot(source, waiting = true, loading = false)
+            AudioBubbleCoordinator.activate(source.memoKey)
+            return
+        }
+        if (source.isSynthesisFailed && !source.entryId.isNullOrBlank()) {
+            retrySynthesisAndPlay(context, source)
+            return
+        }
+        startOrResume(context, source)
+    }
+
+    fun retrySynthesisAndPlay(context: Context, source: VoiceMemoSource) {
+        captureContext(context)
+        val targetEntryId = source.entryId?.takeIf { it.isNotBlank() } ?: return
+        synchronized(lock) {
+            suppressedAutoPlayKeys.remove(source.memoKey)
+            sawSynthesizingKeys.add(source.memoKey)
+            retriedFinalizedAfterLiveError = false
+        }
+        prepareActiveSlot(source, waiting = true, loading = false)
+        AudioBubbleCoordinator.activate(source.memoKey)
+        val gen = synchronized(lock) { loadGeneration }
+        scope.launch {
+            runCatching { source.repository.api.retryVoiceMemo(source.agentId, targetEntryId) }
+                .onFailure { err ->
+                    val stillCurrent = synchronized(lock) {
+                        gen == loadGeneration && _state.value.activeKey == source.memoKey
+                    }
+                    if (!stillCurrent) return@onFailure
+                    _state.value = _state.value.copy(
+                        waitingForSynthesis = false,
+                        loadError = err.message?.takeIf { it.isNotBlank() }
+                            ?: if (source.isZh) "语音合成失败" else "Voice synthesis failed"
+                    )
+                    AudioBubbleCoordinator.pauseActive(source.memoKey)
+                }
+        }
+    }
+
+    fun startOrResume(
+        context: Context,
+        source: VoiceMemoSource,
+        forceFinalized: Boolean = false
+    ) {
+        captureContext(context)
+        val existingPlayer: ExoPlayer?
+        val sameKey: Boolean
+        val curSpec: BubbleStreamSpec?
+        synchronized(lock) {
+            endDispatchedForPlay = false
+            sameKey = currentSource?.memoKey == source.memoKey
+            existingPlayer = if (sameKey) player else null
+            curSpec = if (sameKey) currentStreamSpec else null
+        }
+
+        AudioBubbleCoordinator.activate(source.memoKey)
+
+        if (source.isSynthesizing && !source.hasLiveStream && !forceFinalized) {
+            synchronized(lock) { sawSynthesizingKeys.add(source.memoKey) }
+            prepareActiveSlot(source, waiting = true, loading = false)
+            return
+        }
+        if (source.isSynthesisFailed) {
+            if (!source.entryId.isNullOrBlank()) {
+                retrySynthesisAndPlay(context, source)
+            } else {
+                _state.value = _state.value.copy(
+                    activeKey = source.memoKey,
+                    activeAgentId = source.agentId,
+                    activeEntryId = source.entryId,
+                    waitingForSynthesis = false,
+                    isLoading = false,
+                    loadError = source.ref.resolvedAudioError
+                        ?: if (source.isZh) "语音合成失败" else "Voice synthesis failed"
+                )
+            }
+            return
+        }
+
+        val liveEndedNeedsFinalized = curSpec?.isLive == true &&
+            source.hasAudioSource &&
+            existingPlayer?.playbackState == Player.STATE_ENDED
+        if (existingPlayer != null && !liveEndedNeedsFinalized && (!forceFinalized || curSpec?.isLive != true)) {
+            synchronized(lock) { currentSource = source }
+            if (existingPlayer.playbackState == Player.STATE_IDLE) {
+                existingPlayer.prepare()
+            }
+            if (existingPlayer.playbackState == Player.STATE_ENDED ||
+                (existingPlayer.duration > 0L && existingPlayer.currentPosition >= existingPlayer.duration - 150L)
+            ) {
+                existingPlayer.seekTo(0L)
+                _state.value = _state.value.copy(positionMs = 0L)
+            }
+            existingPlayer.setPlaybackSpeed(speedFor(source.memoKey))
+            existingPlayer.playWhenReady = true
+            existingPlayer.play()
+            return
+        }
+
+        loadAndPlay(context, source, forceFinalized = forceFinalized)
+    }
+
+    fun seekToFraction(
+        context: Context,
+        source: VoiceMemoSource,
+        fraction: Float,
+        startPlayback: Boolean
+    ) {
+        captureContext(context)
+        val clamped = fraction.coerceIn(0f, 1f)
+        val sameKey = synchronized(lock) { currentSource?.memoKey == source.memoKey }
+        val activePlayer = if (sameKey) player else null
+        val curSpec = if (sameKey) currentStreamSpec else null
+        val effectiveDur = (activePlayer?.duration?.takeIf { it > 0L }
+            ?: (if (sameKey) _state.value.durationMs.takeIf { it > 0L } else null)
+            ?: source.estimatedFallbackMs)
+        val safeEffectiveDur = effectiveDur.coerceAtLeast(0L)
+
+        if (sameKey && safeEffectiveDur > 0L) {
+            _state.value = _state.value.copy(
+                positionMs = (clamped * safeEffectiveDur).toLong().coerceIn(0L, safeEffectiveDur)
+            )
+        }
+
+        if (curSpec?.isLive == true) {
+            if (source.hasAudioSource) {
+                synchronized(lock) { pendingSeekFraction = clamped }
+                AudioBubbleCoordinator.activate(source.memoKey)
+                loadAndPlay(context, source, forceFinalized = true)
+            } else {
+                synchronized(lock) { pendingSeekBeforeReady = clamped }
+            }
+            return
+        }
+
+        if (source.isSynthesizing) {
+            synchronized(lock) {
+                pendingSeekBeforeReady = clamped
+                suppressedAutoPlayKeys.remove(source.memoKey)
+                sawSynthesizingKeys.add(source.memoKey)
+            }
+            prepareActiveSlot(source, waiting = true, loading = false)
+            AudioBubbleCoordinator.activate(source.memoKey)
+            return
+        }
+
+        if (source.isSynthesisFailed) {
+            if (!source.entryId.isNullOrBlank()) {
+                synchronized(lock) { pendingSeekBeforeReady = clamped }
+                retrySynthesisAndPlay(context, source)
+            }
+            return
+        }
+
+        if (activePlayer != null) {
+            synchronized(lock) { endDispatchedForPlay = false }
+            if (startPlayback) {
+                AudioBubbleCoordinator.activate(source.memoKey)
+                if (activePlayer.playbackState == Player.STATE_IDLE) {
+                    activePlayer.prepare()
+                }
+            }
+            if (activePlayer.duration > 0L) {
+                val targetMs = (clamped * activePlayer.duration).toLong().coerceIn(0L, activePlayer.duration)
+                synchronized(lock) { pendingSeekFraction = null }
+                activePlayer.seekTo(targetMs)
+                _state.value = _state.value.copy(positionMs = targetMs)
+            } else {
+                synchronized(lock) { pendingSeekFraction = clamped }
+            }
+            if (startPlayback) {
+                activePlayer.playWhenReady = true
+                activePlayer.play()
+            }
+        } else if (startPlayback) {
+            synchronized(lock) { pendingSeekFraction = clamped }
+            startOrResume(context, source)
+        }
+    }
+
+    fun pauseIfActive(memoKey: String) {
+        val (p, wasWaiting, wasLoading) = synchronized(lock) {
+            val st = _state.value
+            if (st.activeKey != memoKey) return@synchronized Triple(null, false, false)
+            loadGeneration += 1L
+            loadJob?.cancel()
+            loadJob = null
+            Triple(player, st.waitingForSynthesis, st.isLoading)
+        }
+        p?.let { if (it.isPlaying) it.pause() }
+        if (wasWaiting || wasLoading || p != null) {
+            _state.value = _state.value.copy(
+                isPlaying = false,
+                isLoading = false,
+                waitingForSynthesis = false
+            )
+        }
+    }
+
+    fun onSourceUpdated(context: Context, source: VoiceMemoSource) {
+        captureContext(context)
+
+        // If a synthesizing memo with the same entryId finalized into a new memoKey (resolvedPath arrived),
+        // rebind state and coordinator smoothly without interrupting playback.
+        val reboundOldKey: String? = synchronized(lock) {
+            val cur = currentSource
+            if (cur != null &&
+                cur.memoKey != source.memoKey &&
+                !source.entryId.isNullOrBlank() &&
+                cur.agentId == source.agentId &&
+                cur.entryId == source.entryId
+            ) {
+                val old = cur.memoKey
+                currentSource = source
+                if (sawSynthesizingKeys.remove(old)) sawSynthesizingKeys.add(source.memoKey)
+                if (suppressedAutoPlayKeys.remove(old)) suppressedAutoPlayKeys.add(source.memoKey)
+                speedByKey[old]?.let { sp -> speedByKey[source.memoKey] = sp }
+                _state.value = _state.value.copy(activeKey = source.memoKey)
+                old
+            } else {
+                null
+            }
+        }
+        if (reboundOldKey != null) {
+            AudioBubbleCoordinator.rebindKey(reboundOldKey, source.memoKey)
+        }
+
+        if (source.isSynthesizing) {
+            val shouldStartLive = synchronized(lock) {
+                sawSynthesizingKeys.add(source.memoKey)
+                val isCurrent = currentSource?.memoKey == source.memoKey
+                val suppressed = source.memoKey in suppressedAutoPlayKeys
+                source.hasLiveStream && !source.isUser && !suppressed && (!isCurrent || (player == null && !_state.value.isLoading))
+            }
+            if (shouldStartLive && AudioBubbleCoordinator.claimAutoPlayIfIdle(source.memoKey)) {
+                loadAndPlay(context, source, forceFinalized = false)
+            }
+            return
+        }
+
+        if (source.isSynthesisFailed) {
+            synchronized(lock) {
+                sawSynthesizingKeys.remove(source.memoKey)
+                suppressedAutoPlayKeys.remove(source.memoKey)
+                if (_state.value.activeKey == source.memoKey) {
+                    _state.value = _state.value.copy(
+                        waitingForSynthesis = false,
+                        isLoading = false,
+                        loadError = source.ref.resolvedAudioError
+                            ?: if (source.isZh) "语音合成失败" else "Voice synthesis failed"
+                    )
+                }
+            }
+            return
+        }
+
+        if (!source.hasAudioSource) return
+
+        // Handle live stream transitioning to finalized audio
+        val isCurrentLive = synchronized(lock) {
+            currentSource?.memoKey == source.memoKey && currentStreamSpec?.isLive == true
+        }
+        if (isCurrentLive) {
+            val queuedSeek = synchronized(lock) {
+                sawSynthesizingKeys.remove(source.memoKey)
+                suppressedAutoPlayKeys.remove(source.memoKey)
+                val st = _state.value
+                val p = player
+                val q = pendingSeekBeforeReady
+                pendingSeekBeforeReady = null
+                val preserve = shouldPreserveLiveStreamOnFinalize(
+                    isPlaying = st.isPlaying,
+                    isLoading = st.isLoading,
+                    hasPlayer = p != null,
+                    playWhenReady = p?.playWhenReady == true,
+                    playbackState = p?.playbackState ?: Player.STATE_IDLE,
+                    hasQueuedSeek = q != null
+                )
+                if (preserve) {
+                    currentSource = source
+                    return@synchronized Float.NaN
+                }
+                q
+            }
+            if (queuedSeek != null && queuedSeek.isNaN()) {
+                return
+            }
+            if (queuedSeek != null) {
+                synchronized(lock) { pendingSeekFraction = queuedSeek }
+                AudioBubbleCoordinator.activate(source.memoKey)
+                loadAndPlay(context, source, forceFinalized = true)
+            } else {
+                releasePlayerAndClear(keepLastSpeed = true)
+            }
+            return
+        }
+
+        val (wasWaiting, wasSynthesizing, wasSuppressed, queuedSeek) = synchronized(lock) {
+            val waiting = _state.value.activeKey == source.memoKey && _state.value.waitingForSynthesis
+            val saw = sawSynthesizingKeys.remove(source.memoKey)
+            val sup = suppressedAutoPlayKeys.remove(source.memoKey)
+            val q = if (waiting) pendingSeekBeforeReady.also { pendingSeekBeforeReady = null } else null
+            Quad(waiting, saw, sup, q)
+        }
+
+        val claimedAutoPlay = !wasWaiting &&
+            !source.isUser &&
+            wasSynthesizing &&
+            !wasSuppressed &&
+            AudioBubbleCoordinator.claimAutoPlayIfIdle(source.memoKey)
+
+        if (wasWaiting || claimedAutoPlay) {
+            if (queuedSeek != null) {
+                synchronized(lock) { pendingSeekFraction = queuedSeek }
+            }
+            if (wasWaiting) {
+                AudioBubbleCoordinator.activate(source.memoKey)
+            }
+            loadAndPlay(context, source, forceFinalized = true)
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
+    fun updatePlaylistSources(context: Context, agentId: String, sources: List<VoiceMemoSource>) {
+        captureContext(context)
+        val activeToUpdate: VoiceMemoSource? = synchronized(lock) {
+            val staleKeys = playlistAgentIds.entries.filter { it.value == agentId }.map { it.key }
+            staleKeys.forEach {
+                playlistSources.remove(it)
+                playlistAgentIds.remove(it)
+            }
+            sources.forEach { src ->
+                playlistSources[src.memoKey] = src
+                playlistAgentIds[src.memoKey] = agentId
+            }
+            val cur = currentSource
+            if (cur != null && cur.agentId == agentId) {
+                sources.firstOrNull {
+                    it.memoKey == cur.memoKey || (!it.entryId.isNullOrBlank() && it.entryId == cur.entryId)
+                }
+            } else {
+                null
+            }
+        }
+        if (activeToUpdate != null) {
+            onSourceUpdated(context, activeToUpdate)
+        }
+    }
+
+    fun stopIfAgent(agentId: String) {
+        val shouldStop = synchronized(lock) {
+            val staleKeys = playlistAgentIds.entries.filter { it.value == agentId }.map { it.key }
+            staleKeys.forEach {
+                playlistSources.remove(it)
+                playlistAgentIds.remove(it)
+            }
+            _state.value.activeAgentId == agentId
+        }
+        if (shouldStop) {
+            val key = _state.value.activeKey
+            releasePlayerAndClear(keepLastSpeed = true)
+            if (key != null) AudioBubbleCoordinator.pauseActive(key)
+        }
+    }
+
+    fun stopAll() {
+        val key = _state.value.activeKey
+        releasePlayerAndClear(keepLastSpeed = true)
+        if (key != null) AudioBubbleCoordinator.pauseActive(key)
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            loadGeneration += 1L
+            loadJob?.cancel()
+            loadJob = null
+            progressJob?.cancel()
+            progressJob = null
+            player?.let { p ->
+                playerListener?.let { p.removeListener(it) }
+                p.release()
+            }
+            player = null
+            playerListener = null
+            currentSeekHandler?.let { h ->
+                currentSource?.memoKey?.let { k -> VoiceMemoPlaybackRegistry.unregister(k, h) }
+            }
+            currentSeekHandler = null
+            currentSource = null
+            currentStreamSpec = null
+            pendingSeekFraction = null
+            pendingSeekBeforeReady = null
+            isScrubbing = false
+            retriedFinalizedAfterLiveError = false
+            endDispatchedForPlay = false
+            sawSynthesizingKeys.clear()
+            suppressedAutoPlayKeys.clear()
+            speedByKey.clear()
+            playlistSources.clear()
+            playlistAgentIds.clear()
+            appContext = null
+            _state.value = VoiceMemoEngineState()
+        }
+    }
+
+    private fun prepareActiveSlot(source: VoiceMemoSource, waiting: Boolean, loading: Boolean) {
+        val prevPlayer: ExoPlayer?
+        val prevListener: Player.Listener?
+        val prevSeek: Pair<String, (Long) -> Unit>?
+        synchronized(lock) {
+            val switching = currentSource?.memoKey != source.memoKey
+            if (switching) {
+                loadGeneration += 1L
+                loadJob?.cancel()
+                loadJob = null
+                progressJob?.cancel()
+                progressJob = null
+                prevPlayer = player
+                prevListener = playerListener
+                prevSeek = if (currentSource != null && currentSeekHandler != null) {
+                    currentSource!!.memoKey to currentSeekHandler!!
+                } else null
+                player = null
+                playerListener = null
+                currentSeekHandler = null
+                currentStreamSpec = null
+                retriedFinalizedAfterLiveError = false
+            } else {
+                prevPlayer = null
+                prevListener = null
+                prevSeek = null
+            }
+            currentSource = source
+            _state.value = VoiceMemoEngineState(
+                activeKey = source.memoKey,
+                activeAgentId = source.agentId,
+                activeEntryId = source.entryId,
+                isPlaying = false,
+                isLoading = loading,
+                waitingForSynthesis = waiting,
+                isLiveStream = false,
+                positionMs = 0L,
+                durationMs = source.estimatedFallbackMs.coerceAtLeast(0L),
+                speed = speedByKey[source.memoKey] ?: 1f,
+                loadError = null,
+                hasPlayer = player != null
+            )
+        }
+        prevSeek?.let { (k, h) -> VoiceMemoPlaybackRegistry.unregister(k, h) }
+        prevPlayer?.let { p ->
+            prevListener?.let { p.removeListener(it) }
+            p.release()
+        }
+    }
+
+    private fun releasePlayerAndClear(keepLastSpeed: Boolean) {
+        val prevPlayer: ExoPlayer?
+        val prevListener: Player.Listener?
+        val prevSeek: Pair<String, (Long) -> Unit>?
+        synchronized(lock) {
+            loadGeneration += 1L
+            loadJob?.cancel()
+            loadJob = null
+            progressJob?.cancel()
+            progressJob = null
+            prevPlayer = player
+            prevListener = playerListener
+            prevSeek = if (currentSource != null && currentSeekHandler != null) {
+                currentSource!!.memoKey to currentSeekHandler!!
+            } else null
+            player = null
+            playerListener = null
+            currentSeekHandler = null
+            currentStreamSpec = null
+            val oldKey = currentSource?.memoKey
+            currentSource = null
+            pendingSeekFraction = null
+            retriedFinalizedAfterLiveError = false
+            endDispatchedForPlay = false
+            if (!keepLastSpeed && oldKey != null) {
+                speedByKey.remove(oldKey)
+            }
+            _state.value = VoiceMemoEngineState()
+        }
+        prevSeek?.let { (k, h) -> VoiceMemoPlaybackRegistry.unregister(k, h) }
+        prevPlayer?.let { p ->
+            prevListener?.let { p.removeListener(it) }
+            p.release()
+        }
+    }
+
+    private fun loadAndPlay(
+        context: Context,
+        source: VoiceMemoSource,
+        forceFinalized: Boolean
+    ) {
+        captureContext(context)
+        val gen: Long
+        synchronized(lock) {
+            loadGeneration += 1L
+            gen = loadGeneration
+            loadJob?.cancel()
+            loadJob = null
+        }
+        prepareActiveSlot(source, waiting = false, loading = true)
+
+        val job = scope.launch {
+            val appCtx = context.applicationContext ?: context
+            val result = runCatching {
+                resolveStreamSpec(appCtx, source, forceFinalized)
+            }
+            val activeSource = synchronized(lock) {
+                if (gen == loadGeneration && matchesCurrentSource(source)) currentSource ?: source else null
+            }
+            if (activeSource == null) return@launch
+
+            result.onFailure { err ->
+                _state.value = _state.value.copy(
+                    isLoading = false,
+                    waitingForSynthesis = false,
+                    loadError = err.message?.takeIf { it.isNotBlank() }
+                        ?: if (activeSource.isZh) "语音播放失败" else "Playback failed"
+                )
+                AudioBubbleCoordinator.pauseActive(activeSource.memoKey)
+            }.onSuccess { resolved ->
+                if (resolved == null) {
+                    if (activeSource.isSynthesizing && !forceFinalized) {
+                        _state.value = _state.value.copy(
+                            isLoading = false,
+                            waitingForSynthesis = true,
+                            loadError = null
+                        )
+                    } else {
+                        _state.value = _state.value.copy(
+                            isLoading = false,
+                            waitingForSynthesis = false,
+                            loadError = if (activeSource.isZh) "无法加载语音" else "Unable to load audio"
+                        )
+                        AudioBubbleCoordinator.pauseActive(activeSource.memoKey)
+                    }
+                    return@onSuccess
+                }
+                attachExoPlayer(appCtx, activeSource, resolved, gen)
+            }
+        }
+        synchronized(lock) { loadJob = job }
+    }
+
+    private suspend fun resolveStreamSpec(
+        context: Context,
+        source: VoiceMemoSource,
+        forceFinalized: Boolean
+    ): BubbleStreamSpec? {
+        if (source.isSynthesizing && !forceFinalized) {
+            val liveUrl = source.ref.resolvedLiveStreamUrl
+            if (liveUrl.isNullOrBlank()) return null
+            val spec = withContext(Dispatchers.IO) {
+                source.repository.api.resolveAuthenticatedStreamSpec(liveUrl)
+            } ?: return null
+            return BubbleStreamSpec(
+                uri = Uri.parse(spec.url),
+                headers = spec.headers,
+                isLive = true
+            )
+        }
+        return if (source.hasAudioSource) {
+            resolvePlaybackSpec(context, source.ref, source.agentId, source.repository)?.let { pair ->
+                BubbleStreamSpec(pair.first, pair.second, isLive = false)
+            }
+        } else {
+            val txt = source.transcript?.trim().orEmpty()
+            if (txt.isEmpty()) null
+            else {
+                val pref = source.repository.getBotVoicePreference(source.agentId)
+                val (bytes, mime) = source.repository.api.synthesizeSpeech(
+                    text = txt,
+                    voiceId = pref?.resolvedId,
+                    agentId = source.agentId
+                )
+                if (bytes.isEmpty()) null
+                else {
+                    val ext = if (mime.contains("mpeg", true) || mime.contains("mp3", true)) "mp3" else "wav"
+                    val cachedFile = withContext(Dispatchers.IO) {
+                        File(context.cacheDir, "voice_memo_${txt.hashCode()}.$ext").apply {
+                            writeBytes(bytes)
+                        }
+                    }
+                    BubbleStreamSpec(Uri.fromFile(cachedFile), emptyMap(), isLive = false)
+                }
+            }
+        }
+    }
+
+    private fun attachExoPlayer(
+        context: Context,
+        source: VoiceMemoSource,
+        spec: BubbleStreamSpec,
+        gen: Long
+    ) {
+        val oldPlayer: ExoPlayer?
+        val oldListener: Player.Listener?
+        val oldSeek: Pair<String, (Long) -> Unit>?
+        val boundSource: VoiceMemoSource
+        synchronized(lock) {
+            if (gen != loadGeneration || !matchesCurrentSource(source)) return
+            boundSource = currentSource ?: source
+            oldPlayer = player
+            oldListener = playerListener
+            oldSeek = if (currentSource != null && currentSeekHandler != null) {
+                currentSource!!.memoKey to currentSeekHandler!!
+            } else null
+        }
+        oldSeek?.let { (k, h) -> VoiceMemoPlaybackRegistry.unregister(k, h) }
+        oldPlayer?.let { p ->
+            oldListener?.let { p.removeListener(it) }
+            p.release()
+        }
+
+        val speed = speedFor(boundSource.memoKey)
+        val newPlayer = createStreamingExoPlayer(
+            context = context,
+            uri = spec.uri,
+            headers = spec.headers,
+            useCache = !spec.isLive
+        ).apply {
+            setPlaybackSpeed(speed)
+            playWhenReady = true
+        }
+
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                val key = synchronized(lock) {
+                    if (player !== newPlayer) return
+                    currentSource?.memoKey ?: return
+                }
+                _state.value = _state.value.copy(
+                    isPlaying = playing,
+                    isLoading = false,
+                    waitingForSynthesis = false
+                )
+                if (playing) {
+                    synchronized(lock) { endDispatchedForPlay = false }
+                    AudioBubbleCoordinator.activate(key)
+                    startProgressPolling(key, newPlayer)
+                } else {
+                    synchronized(lock) {
+                        progressJob?.cancel()
+                        progressJob = null
+                    }
+                }
+                VoiceMemoPlaybackRegistry.updateState(
+                    key,
+                    playing,
+                    _state.value.positionMs,
+                    _state.value.durationMs
+                )
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                val (key, curSrc) = synchronized(lock) {
+                    if (player !== newPlayer) return
+                    (currentSource?.memoKey ?: return) to (currentSource ?: return)
+                }
+                if (newPlayer.duration > 0L) {
+                    _state.value = _state.value.copy(durationMs = newPlayer.duration)
+                }
+                if (playbackState == Player.STATE_READY && newPlayer.duration > 0L) {
+                    val pending = synchronized(lock) { pendingSeekFraction.also { pendingSeekFraction = null } }
+                    if (pending != null) {
+                        val targetMs = (pending * newPlayer.duration).toLong().coerceIn(0L, newPlayer.duration)
+                        newPlayer.seekTo(targetMs)
+                        _state.value = _state.value.copy(positionMs = targetMs)
+                    }
+                }
+                if (playbackState == Player.STATE_ENDED) {
+                    val shouldDispatch = synchronized(lock) {
+                        pendingSeekFraction = null
+                        if (!endDispatchedForPlay) {
+                            endDispatchedForPlay = true
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    newPlayer.seekTo(0L)
+                    newPlayer.pause()
+                    _state.value = _state.value.copy(
+                        isPlaying = false,
+                        positionMs = 0L
+                    )
+                    if (shouldDispatch) {
+                        val advanced = AudioBubbleCoordinator.onPlaybackEnded(key)
+                        if (!advanced && spec.isLive) {
+                            releasePlayerAndClear(keepLastSpeed = true)
+                        }
+                    } else if (spec.isLive) {
+                        releasePlayerAndClear(keepLastSpeed = true)
+                    }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val (curSrc, canRetryFinal) = synchronized(lock) {
+                    if (player !== newPlayer) return
+                    val src = currentSource ?: return
+                    val retry = spec.isLive && src.hasAudioSource && !retriedFinalizedAfterLiveError
+                    if (retry) retriedFinalizedAfterLiveError = true
+                    src to retry
+                }
+                synchronized(lock) { pendingSeekFraction = null }
+                if (canRetryFinal) {
+                    loadAndPlay(context, curSrc, forceFinalized = true)
+                } else {
+                    _state.value = _state.value.copy(
+                        isPlaying = false,
+                        isLoading = false,
+                        loadError = error.message ?: "Playback error"
+                    )
+                }
+            }
+        }
+
+        val seekHandler: (Long) -> Unit = { targetMs ->
+            val dur = newPlayer.duration.takeIf { it > 0L } ?: _state.value.durationMs
+            val clamped = if (dur > 0L) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
+            newPlayer.seekTo(clamped)
+            _state.value = _state.value.copy(positionMs = clamped)
+        }
+
+        synchronized(lock) {
+            player = newPlayer
+            playerListener = listener
+            currentStreamSpec = spec
+            currentSeekHandler = seekHandler
+            _state.value = _state.value.copy(
+                isLoading = false,
+                waitingForSynthesis = false,
+                isLiveStream = spec.isLive,
+                speed = speed,
+                hasPlayer = true,
+                loadError = null
+            )
+        }
+
+        newPlayer.addListener(listener)
+        VoiceMemoPlaybackRegistry.register(boundSource.memoKey, seekHandler)
+        VoiceMemoPlaybackRegistry.updateState(
+            boundSource.memoKey,
+            newPlayer.isPlaying,
+            newPlayer.currentPosition,
+            newPlayer.duration.takeIf { it > 0L } ?: _state.value.durationMs
+        )
+        startProgressPolling(boundSource.memoKey, newPlayer)
+    }
+
+    private fun startProgressPolling(memoKey: String, targetPlayer: ExoPlayer) {
+        synchronized(lock) {
+            progressJob?.cancel()
+            progressJob = scope.launch {
+                while (true) {
+                    val active = synchronized(lock) {
+                        player === targetPlayer && currentSource?.memoKey == memoKey
+                    }
+                    if (!active) break
+                    val dur = targetPlayer.duration.takeIf { it > 0L } ?: _state.value.durationMs
+                    val pending = synchronized(lock) { pendingSeekFraction }
+                    var pos = _state.value.positionMs
+                    if (pending != null && targetPlayer.duration > 0L && targetPlayer.playbackState == Player.STATE_READY) {
+                        val targetMs = (pending * targetPlayer.duration).toLong().coerceIn(0L, targetPlayer.duration)
+                        synchronized(lock) { pendingSeekFraction = null }
+                        targetPlayer.seekTo(targetMs)
+                        pos = targetMs
+                    } else if (!isScrubbing && pending == null) {
+                        pos = targetPlayer.currentPosition.coerceAtLeast(0L)
+                    }
+                    _state.value = _state.value.copy(
+                        positionMs = pos,
+                        durationMs = dur
+                    )
+                    VoiceMemoPlaybackRegistry.updateState(memoKey, targetPlayer.isPlaying, pos, dur)
+                    if (!targetPlayer.isPlaying) break
+                    delay(80L)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun AudioWaveformBubble(
     ref: AttachmentRef,
@@ -465,7 +1542,6 @@ fun AudioWaveformBubble(
     val sand = RokBotSandTokens
     val isZh = LocalIsChinese.current
     val haptics = rememberRokBotHaptics()
-    val scope = rememberCoroutineScope()
 
     val hasAudioSource = !ref.resolvedPath.isNullOrBlank()
     val isSynthesizing = !hasAudioSource && ref.resolvedAudioStatus == "synthesizing"
@@ -488,39 +1564,51 @@ fun AudioWaveformBubble(
         val explicit = initialDurationMs ?: ref.resolvedDurationMs ?: 0L
         if (explicit > 0L) explicit else estimateSpokenDurationMs(transcript)
     }
+    val memoKey = remember(agentId, entryId, ref, transcript, estimatedFallbackMs) {
+        buildVoiceMemoKey(agentId, ref, transcript, estimatedFallbackMs, entryId = entryId)
+    }
+    val currentSource = remember(memoKey, agentId, entryId, ref, isUser, transcript, estimatedFallbackMs, isZh, repository) {
+        VoiceMemoSource(
+            memoKey = memoKey,
+            agentId = agentId,
+            entryId = entryId,
+            ref = ref,
+            isUser = isUser,
+            transcript = transcript,
+            estimatedFallbackMs = estimatedFallbackMs,
+            isZh = isZh,
+            repository = repository
+        )
+    }
 
-    var streamSpec by remember(stableBubbleKey) { mutableStateOf<BubbleStreamSpec?>(null) }
-    var loading by remember(stableBubbleKey) { mutableStateOf(false) }
-    var loadError by remember(stableBubbleKey) { mutableStateOf<String?>(null) }
-    var retriedFinalizedAfterLiveError by remember(stableBubbleKey) { mutableStateOf(false) }
-    var waitingForSynthesis by remember(stableBubbleKey) { mutableStateOf(false) }
-    var sawSynthesizing by remember(stableBubbleKey) { mutableStateOf(isSynthesizing) }
-    var suppressedAutoPlay by remember(stableBubbleKey) { mutableStateOf(false) }
-    var pendingSeekBeforeReady by remember(stableBubbleKey) { mutableStateOf<Float?>(null) }
+    // Observe only this memo's slice so 80ms progress updates never recompose inactive bubbles.
+    val engineSliceFlow = remember(memoKey) { VoiceMemoPlaybackEngine.stateFor(memoKey) }
+    val engineSlice by engineSliceFlow.collectAsState(
+        initial = VoiceMemoPlaybackEngine.state.value.takeIf { it.activeKey == memoKey }
+    )
+    var rememberedSpeed by remember(memoKey) { mutableFloatStateOf(VoiceMemoPlaybackEngine.speedFor(memoKey)) }
+    LaunchedEffect(engineSlice?.speed) {
+        engineSlice?.speed?.let { rememberedSpeed = it }
+    }
+
+    val isPlaying = engineSlice?.isPlaying == true
+    val loading = engineSlice?.isLoading == true
+    val waitingForSynthesis = engineSlice?.waitingForSynthesis == true
+    val hasPlayer = engineSlice?.hasPlayer == true
+    val isLiveStream = engineSlice?.isLiveStream == true
+    val positionMs = engineSlice?.positionMs ?: 0L
+    val durationMs = engineSlice?.durationMs?.takeIf { it > 0L } ?: estimatedFallbackMs.coerceAtLeast(0L)
+    val speed = engineSlice?.speed ?: rememberedSpeed
+    val loadError = engineSlice?.loadError ?: if (isSynthesisFailed) {
+        ref.resolvedAudioError ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
+    } else null
+
     var autoExpandedForFailure by remember(stableBubbleKey) { mutableStateOf(false) }
-    var isPlaying by remember { mutableStateOf(false) }
-    var positionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember(stableBubbleKey) {
-        mutableLongStateOf(estimatedFallbackMs.coerceAtLeast(0L))
-    }
-    var speed by remember { mutableFloatStateOf(1f) }
-    var playerInstance by remember { mutableStateOf<ExoPlayer?>(null) }
-    LaunchedEffect(estimatedFallbackMs) {
-        val playerDur = playerInstance?.duration ?: 0L
-        if (estimatedFallbackMs > 0L && playerDur <= 0L && (durationMs <= 0L || (!isPlaying && streamSpec?.isLive != true))) {
-            durationMs = estimatedFallbackMs
-        }
-    }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
     var inlineTranscriptOpen by remember { mutableStateOf(false) }
     var transcriptReloadNonce by remember { mutableIntStateOf(0) }
     var transcriptCopied by remember { mutableStateOf(false) }
-    var endDispatchedForPlay by remember { mutableStateOf(false) }
-    val memoKey = remember(agentId, entryId, ref, transcript, estimatedFallbackMs) {
-        buildVoiceMemoKey(agentId, ref, transcript, estimatedFallbackMs, entryId = entryId)
-    }
-    val pendingSeekFractionRef = remember(memoKey) { object { var value: Float? = null } }
     var lastTappedSpanIdx by remember(memoKey) { mutableIntStateOf(-1) }
     LaunchedEffect(lastTappedSpanIdx) {
         if (lastTappedSpanIdx >= 0) {
@@ -571,314 +1659,33 @@ fun AudioWaveformBubble(
         }
         transcriptState = nextState
     }
-    LaunchedEffect(transcriptState) {
-        val ready = transcriptState as? VoiceMemoTranscriptState.Ready
-        if (ready != null && durationMs <= 0L) {
-            durationMs = estimateSpokenDurationMs(ready.text)
-        }
-    }
     val autoAdvanceEnabled by AudioBubbleCoordinator.autoAdvanceEnabled.collectAsState()
     val activeMemoKey by AudioBubbleCoordinator.activeMemoKey.collectAsState()
     val lastInteractedMemoKey by AudioBubbleCoordinator.lastInteractedMemoKey.collectAsState()
-    val latestPlayerInstance by rememberUpdatedState(playerInstance)
-    val latestLoading by rememberUpdatedState(loading)
-    val latestIsSynthesizing by rememberUpdatedState(isSynthesizing)
-    val latestHasLiveStream by rememberUpdatedState(hasLiveStream)
-    val latestStreamSpec by rememberUpdatedState(streamSpec)
-    val latestIsSynthesisFailed by rememberUpdatedState(isSynthesisFailed)
-    val latestWaitingForSynthesis by rememberUpdatedState(waitingForSynthesis)
-    val latestRef by rememberUpdatedState(ref)
-
-    fun retrySynthesisAndPlay() {
-        val targetEntryId = entryId?.takeIf { it.isNotBlank() } ?: return
-        loadError = null
-        suppressedAutoPlay = false
-        retriedFinalizedAfterLiveError = false
-        waitingForSynthesis = true
-        AudioBubbleCoordinator.activate(memoKey)
-        scope.launch {
-            runCatching { repository.api.retryVoiceMemo(agentId, targetEntryId) }
-                .onFailure { err ->
-                    waitingForSynthesis = false
-                    AudioBubbleCoordinator.pauseActive(memoKey)
-                    loadError = err.message?.takeIf { it.isNotBlank() }
-                        ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
-                }
-        }
-    }
-
-    suspend fun loadOrSynthesizeAudio(forceFinalized: Boolean = false) {
-        if (latestIsSynthesizing && !forceFinalized) {
-            val liveUrl = latestRef.resolvedLiveStreamUrl
-            if (liveUrl.isNullOrBlank()) {
-                loadError = null
-                waitingForSynthesis = true
-                AudioBubbleCoordinator.activate(memoKey)
-                return
-            }
-            loading = true
-            loadError = null
-            try {
-                val spec = withContext(Dispatchers.IO) {
-                    repository.api.resolveAuthenticatedStreamSpec(liveUrl)
-                }
-                if (spec == null) {
-                    waitingForSynthesis = true
-                } else {
-                    streamSpec = BubbleStreamSpec(
-                        uri = Uri.parse(spec.url),
-                        headers = spec.headers,
-                        isLive = true
-                    )
-                }
-            } catch (e: Throwable) {
-                loadError = e.message?.takeIf { it.isNotBlank() } ?: if (isZh) "语音播放失败" else "Playback failed"
-            } finally {
-                loading = false
-            }
-            return
-        }
-        if (latestIsSynthesisFailed) {
-            if (!entryId.isNullOrBlank()) {
-                retrySynthesisAndPlay()
-            } else {
-                loadError = latestRef.resolvedAudioError
-                    ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
-            }
-            return
-        }
-        loading = true
-        loadError = null
-        try {
-            val resolved: BubbleStreamSpec? = if (!latestRef.resolvedPath.isNullOrBlank()) {
-                resolvePlaybackSpec(context, latestRef, agentId, repository)?.let { pair ->
-                    BubbleStreamSpec(pair.first, pair.second, isLive = false)
-                }
-            } else {
-                val txt = transcript?.trim().orEmpty()
-                if (txt.isEmpty()) null
-                else {
-                    val pref = repository.getBotVoicePreference(agentId)
-                    val (bytes, mime) = repository.api.synthesizeSpeech(
-                        text = txt,
-                        voiceId = pref?.resolvedId,
-                        agentId = agentId
-                    )
-                    if (bytes.isEmpty()) null
-                    else {
-                        val ext = if (mime.contains("mpeg", true) || mime.contains("mp3", true)) "mp3" else "wav"
-                        val cachedFile = withContext(Dispatchers.IO) {
-                            File(context.cacheDir, "voice_memo_${txt.hashCode()}.$ext").apply {
-                                writeBytes(bytes)
-                            }
-                        }
-                        BubbleStreamSpec(Uri.fromFile(cachedFile), emptyMap(), isLive = false)
-                    }
-                }
-            }
-            if (resolved == null) {
-                loadError = if (isZh) "无法加载语音" else "Unable to load audio"
-            } else {
-                streamSpec = resolved
-            }
-        } catch (e: Throwable) {
-            loadError = e.message?.takeIf { it.isNotBlank() } ?: if (isZh) "语音播放失败" else "Playback failed"
-        } finally {
-            loading = false
-        }
-    }
-
-    fun startOrResumePlayback() {
-        endDispatchedForPlay = false
-        AudioBubbleCoordinator.activate(memoKey)
-        if (latestIsSynthesizing && !latestHasLiveStream) {
-            loadError = null
-            waitingForSynthesis = true
-            return
-        }
-        if (latestIsSynthesisFailed) {
-            if (!entryId.isNullOrBlank()) {
-                retrySynthesisAndPlay()
-            } else {
-                loadError = latestRef.resolvedAudioError
-                    ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
-            }
-            return
-        }
-        val p = latestPlayerInstance
-        if (p != null) {
-            if (p.playbackState == Player.STATE_IDLE) {
-                p.prepare()
-            }
-            if (p.playbackState == Player.STATE_ENDED || (p.duration > 0L && p.currentPosition >= p.duration - 150L)) {
-                p.seekTo(0L)
-                positionMs = 0L
-            }
-            p.playWhenReady = true
-            p.play()
-        } else if (!latestLoading) {
-            scope.launch { loadOrSynthesizeAudio() }
-        }
-    }
-
-    fun seekToFractionAndPlay(targetFraction: Float) {
-        val clamped = targetFraction.coerceIn(0f, 1f)
-        val effectiveDur = (latestPlayerInstance?.duration?.takeIf { it > 0L } ?: durationMs).coerceAtLeast(0L)
-        if (effectiveDur > 0L) {
-            positionMs = (clamped * effectiveDur).toLong().coerceIn(0L, effectiveDur)
-        }
-        if (latestStreamSpec?.isLive == true) {
-            if (!latestRef.resolvedPath.isNullOrBlank()) {
-                pendingSeekFractionRef.value = clamped
-                streamSpec = null
-                AudioBubbleCoordinator.activate(memoKey)
-                scope.launch { loadOrSynthesizeAudio(forceFinalized = true) }
-            } else {
-                pendingSeekBeforeReady = clamped
-            }
-            return
-        }
-        if (latestIsSynthesizing) {
-            pendingSeekBeforeReady = clamped
-            suppressedAutoPlay = false
-            waitingForSynthesis = true
-            AudioBubbleCoordinator.activate(memoKey)
-            return
-        }
-        if (latestIsSynthesisFailed) {
-            if (!entryId.isNullOrBlank()) {
-                pendingSeekBeforeReady = clamped
-                retrySynthesisAndPlay()
-            }
-            return
-        }
-        val p = latestPlayerInstance
-        if (p != null) {
-            endDispatchedForPlay = false
-            AudioBubbleCoordinator.activate(memoKey)
-            if (p.playbackState == Player.STATE_IDLE) {
-                p.prepare()
-            }
-            if (p.duration > 0L) {
-                val targetMs = (clamped * p.duration).toLong().coerceIn(0L, p.duration)
-                pendingSeekFractionRef.value = null
-                p.seekTo(targetMs)
-                positionMs = targetMs
-            } else {
-                pendingSeekFractionRef.value = clamped
-            }
-            p.playWhenReady = true
-            p.play()
-        } else {
-            pendingSeekFractionRef.value = clamped
-            startOrResumePlayback()
-        }
-    }
-    val latestSeekToFraction by rememberUpdatedState(::seekToFractionAndPlay)
+    val latestSource by rememberUpdatedState(currentSource)
 
     DisposableEffect(memoKey) {
         AudioBubbleCoordinator.register(
             memoKey = memoKey,
-            onStart = { startOrResumePlayback() },
-            onPause = {
-                waitingForSynthesis = false
-                latestPlayerInstance?.let { p ->
-                    if (p.isPlaying) p.pause()
-                }
-            }
+            onStart = { VoiceMemoPlaybackEngine.startOrResume(context, latestSource) },
+            onPause = { VoiceMemoPlaybackEngine.pauseIfActive(memoKey) }
         )
         onDispose {
-            AudioBubbleCoordinator.unregister(memoKey)
+            VoiceMemoPlaybackEngine.setScrubbing(memoKey, false)
+            AudioBubbleCoordinator.detachView(memoKey)
         }
     }
 
     LaunchedEffect(
+        memoKey,
         hasAudioSource,
         ref.resolvedPath,
         isSynthesizing,
         hasLiveStream,
         ref.resolvedLiveStreamUrl,
-        isSynthesisFailed,
-        waitingForSynthesis
+        isSynthesisFailed
     ) {
-        if (isSynthesizing) {
-            sawSynthesizing = true
-            if (hasLiveStream && !isUser && streamSpec == null && !loading && !suppressedAutoPlay && AudioBubbleCoordinator.claimAutoPlayIfIdle(memoKey)) {
-                loadOrSynthesizeAudio()
-                if (streamSpec == null) {
-                    AudioBubbleCoordinator.pauseActive(memoKey)
-                }
-            }
-            return@LaunchedEffect
-        }
-        if (isSynthesisFailed) {
-            sawSynthesizing = false
-            suppressedAutoPlay = false
-            return@LaunchedEffect
-        }
-        if (!hasAudioSource) return@LaunchedEffect
-
-        if (streamSpec?.isLive == true) {
-            sawSynthesizing = false
-            suppressedAutoPlay = false
-            waitingForSynthesis = false
-            if (isPlaying) {
-                return@LaunchedEffect
-            }
-            streamSpec = null
-            val queuedSeek = pendingSeekBeforeReady
-            if (queuedSeek != null) {
-                pendingSeekFractionRef.value = queuedSeek
-                pendingSeekBeforeReady = null
-                AudioBubbleCoordinator.activate(memoKey)
-                loadOrSynthesizeAudio(forceFinalized = true)
-            }
-            return@LaunchedEffect
-        }
-
-        val wasSynthesizing = sawSynthesizing
-        sawSynthesizing = false
-        val wasSuppressed = suppressedAutoPlay
-        suppressedAutoPlay = false
-
-        val claimedAutoPlay = !waitingForSynthesis &&
-            !isUser &&
-            wasSynthesizing &&
-            !wasSuppressed &&
-            AudioBubbleCoordinator.claimAutoPlayIfIdle(memoKey)
-
-        if (waitingForSynthesis || claimedAutoPlay) {
-            val queuedSeek = pendingSeekBeforeReady
-            if (queuedSeek != null) {
-                pendingSeekFractionRef.value = queuedSeek
-                pendingSeekBeforeReady = null
-            }
-            loading = true
-            val wasWaiting = waitingForSynthesis
-            if (wasWaiting) {
-                AudioBubbleCoordinator.activate(memoKey)
-            }
-            try {
-                loadOrSynthesizeAudio(forceFinalized = true)
-                if (streamSpec == null) {
-                    AudioBubbleCoordinator.pauseActive(memoKey)
-                }
-            } finally {
-                if (wasWaiting) {
-                    waitingForSynthesis = false
-                }
-            }
-        }
-    }
-
-    LaunchedEffect(isSynthesisFailed, isSynthesizing, ref.resolvedAudioError) {
-        if (isSynthesisFailed) {
-            waitingForSynthesis = false
-            loadError = ref.resolvedAudioError
-                ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
-        } else if (isSynthesizing) {
-            loadError = null
-        }
+        VoiceMemoPlaybackEngine.onSourceUpdated(context, currentSource)
     }
 
     LaunchedEffect(isSynthesisFailed, transcript, transcriptState) {
@@ -892,118 +1699,12 @@ fun AudioWaveformBubble(
         }
     }
 
-    DisposableEffect(streamSpec) {
-        val spec = streamSpec
-        if (spec == null) {
-            onDispose {}
-        } else {
-            AudioBubbleCoordinator.activate(memoKey)
-            val player = createStreamingExoPlayer(
-                context = context,
-                uri = spec.uri,
-                headers = spec.headers,
-                useCache = !spec.isLive
-            ).apply {
-                setPlaybackSpeed(speed)
-                playWhenReady = true
-            }
-            val listener = object : Player.Listener {
-                override fun onIsPlayingChanged(playing: Boolean) {
-                    isPlaying = playing
-                    if (playing) {
-                        endDispatchedForPlay = false
-                        AudioBubbleCoordinator.activate(memoKey)
-                    }
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (player.duration > 0) durationMs = player.duration
-                    if (playbackState == Player.STATE_READY && player.duration > 0L) {
-                        val pending = pendingSeekFractionRef.value
-                        if (pending != null) {
-                            val targetMs = (pending * player.duration).toLong().coerceIn(0L, player.duration)
-                            pendingSeekFractionRef.value = null
-                            player.seekTo(targetMs)
-                            positionMs = targetMs
-                        }
-                    }
-                    if (playbackState == Player.STATE_ENDED) {
-                        isPlaying = false
-                        pendingSeekFractionRef.value = null
-                        player.seekTo(0)
-                        player.pause()
-                        positionMs = 0L
-                        if (!endDispatchedForPlay) {
-                            endDispatchedForPlay = true
-                            AudioBubbleCoordinator.onPlaybackEnded(memoKey)
-                        }
-                        if (spec.isLive) {
-                            streamSpec = null
-                        }
-                    }
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    isPlaying = false
-                    pendingSeekFractionRef.value = null
-                    if (spec.isLive && !latestRef.resolvedPath.isNullOrBlank() && !retriedFinalizedAfterLiveError) {
-                        retriedFinalizedAfterLiveError = true
-                        streamSpec = null
-                        scope.launch { loadOrSynthesizeAudio(forceFinalized = true) }
-                    } else {
-                        loadError = error.message ?: "Playback error"
-                    }
-                }
-            }
-            player.addListener(listener)
-            playerInstance = player
-            val seekHandler: (Long) -> Unit = { targetMs ->
-                val dur = player.duration.takeIf { it > 0L } ?: durationMs
-                val clamped = if (dur > 0L) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
-                player.seekTo(clamped)
-                positionMs = clamped
-            }
-            VoiceMemoPlaybackRegistry.register(memoKey, seekHandler)
-            VoiceMemoPlaybackRegistry.updateState(
-                memoKey,
-                player.isPlaying,
-                player.currentPosition,
-                player.duration.takeIf { it > 0L } ?: durationMs
-            )
-            onDispose {
-                VoiceMemoPlaybackRegistry.unregister(memoKey, seekHandler)
-                player.removeListener(listener)
-                player.release()
-                playerInstance = null
-            }
-        }
-    }
-
-    LaunchedEffect(playerInstance, isPlaying, memoKey) {
-        val player = playerInstance ?: return@LaunchedEffect
-        while (true) {
-            if (player.duration > 0) durationMs = player.duration
-            val pending = pendingSeekFractionRef.value
-            if (pending != null && player.duration > 0L && player.playbackState == Player.STATE_READY) {
-                val targetMs = (pending * player.duration).toLong().coerceIn(0L, player.duration)
-                pendingSeekFractionRef.value = null
-                player.seekTo(targetMs)
-                positionMs = targetMs
-            } else if (!isScrubbing && pending == null) {
-                positionMs = player.currentPosition.coerceAtLeast(0L)
-            }
-            VoiceMemoPlaybackRegistry.updateState(memoKey, player.isPlaying, positionMs, durationMs)
-            if (!isPlaying) break
-            delay(80L)
-        }
-    }
-
     val playbackProgress = if (durationMs > 0L) {
         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
     val displayProgress = if (isScrubbing) scrubFraction else playbackProgress
     val displayPosMs = if (isScrubbing && durationMs > 0L) (scrubFraction * durationMs).toLong() else positionMs
-    val isPaused = playerInstance != null && !isPlaying
+    val isPaused = hasPlayer && !isPlaying
     val isActivePlayback = isPlaying || isPaused
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1033,24 +1734,7 @@ fun AudioWaveformBubble(
                             indication = LocalIndication.current
                         ) {
                             haptics.tick()
-                            val p = playerInstance
-                            if (p != null && p.isPlaying) {
-                                p.pause()
-                                AudioBubbleCoordinator.pauseActive(memoKey)
-                            } else if (waitingForSynthesis) {
-                                suppressedAutoPlay = true
-                                waitingForSynthesis = false
-                                AudioBubbleCoordinator.pauseActive(memoKey)
-                            } else if (isSynthesizing && !hasLiveStream) {
-                                loadError = null
-                                suppressedAutoPlay = false
-                                waitingForSynthesis = true
-                                AudioBubbleCoordinator.activate(memoKey)
-                            } else if (isSynthesisFailed && !entryId.isNullOrBlank()) {
-                                retrySynthesisAndPlay()
-                            } else {
-                                startOrResumePlayback()
-                            }
+                            VoiceMemoPlaybackEngine.togglePlay(context, currentSource)
                         },
                     contentAlignment = Alignment.Center
                 ) {
@@ -1086,7 +1770,7 @@ fun AudioWaveformBubble(
                     modifier = Modifier
                         .weight(1f)
                         .height(44.dp)
-                        .pointerInput(playerInstance, durationMs, isActivePlayback) {
+                        .pointerInput(memoKey, durationMs, isActivePlayback, isLiveStream) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
                                 val downPos = down.position
@@ -1100,13 +1784,13 @@ fun AudioWaveformBubble(
                                     val ch = event.changes.firstOrNull { it.id == down.id }
                                     if (ch == null || !ch.pressed) {
                                         if (scrubbingHere) {
-                                            pendingSeekFractionRef.value = null
-                                            val player = playerInstance
-                                            if (player != null && durationMs > 0L) {
-                                                val target = (scrubFraction * durationMs).toLong()
-                                                player.seekTo(target)
-                                                positionMs = target
-                                            }
+                                            VoiceMemoPlaybackEngine.setScrubbing(memoKey, false)
+                                            VoiceMemoPlaybackEngine.seekToFraction(
+                                                context = context,
+                                                source = latestSource,
+                                                fraction = scrubFraction,
+                                                startPlayback = false
+                                            )
                                             isScrubbing = false
                                         } else if (ch != null && !failedVertical && !exceededTap) {
                                             val elapsed = ch.uptimeMillis - downTime
@@ -1130,6 +1814,7 @@ fun AudioWaveformBubble(
                                         } else if (!failedVertical && isActivePlayback && durationMs > 0L && abs(dx) >= scrubActivatePx) {
                                             scrubbingHere = true
                                             isScrubbing = true
+                                            VoiceMemoPlaybackEngine.setScrubbing(memoKey, true)
                                             ch.consume()
                                             scrubFraction = (ch.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                         }
@@ -1231,8 +1916,8 @@ fun AudioWaveformBubble(
                                 1.5f -> 2f
                                 else -> 1f
                             }
-                            speed = next
-                            playerInstance?.setPlaybackSpeed(next)
+                            rememberedSpeed = next
+                            VoiceMemoPlaybackEngine.setSpeed(memoKey, next)
                         },
                         shape = CircleShape,
                         color = speedBg,
@@ -1445,7 +2130,12 @@ fun AudioWaveformBubble(
                                                                                         ch.consume()
                                                                                         haptics.tick()
                                                                                         lastTappedSpanIdx = spanIdx
-                                                                                        latestSeekToFraction(seekSpans[spanIdx].startFraction)
+                                                                                        VoiceMemoPlaybackEngine.seekToFraction(
+                                                                                            context = context,
+                                                                                            source = latestSource,
+                                                                                            fraction = seekSpans[spanIdx].startFraction,
+                                                                                            startPlayback = true
+                                                                                        )
                                                                                     }
                                                                                 }
                                                                             }
@@ -1562,7 +2252,7 @@ fun AudioWaveformBubble(
                         haptics.tick()
                         val enabledNow = AudioBubbleCoordinator.toggleAutoAdvance()
                         if (enabledNow && !isPlaying) {
-                            startOrResumePlayback()
+                            VoiceMemoPlaybackEngine.startOrResume(context, currentSource)
                         }
                     },
                     shape = RoundedCornerShape(999.dp),
@@ -1602,9 +2292,9 @@ fun AudioWaveformBubble(
                     .clickable {
                         haptics.tick()
                         if (isSynthesisFailed && !entryId.isNullOrBlank()) {
-                            retrySynthesisAndPlay()
+                            VoiceMemoPlaybackEngine.retrySynthesisAndPlay(context, currentSource)
                         } else {
-                            scope.launch { loadOrSynthesizeAudio() }
+                            VoiceMemoPlaybackEngine.startOrResume(context, currentSource)
                         }
                     },
                 verticalAlignment = Alignment.CenterVertically,

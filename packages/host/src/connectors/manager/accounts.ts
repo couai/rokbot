@@ -172,6 +172,13 @@ export class ConnectorAccounts {
     return rows.map((r) => this.mapAccount(r));
   }
 
+  getAccountById(connectorId: string, accountId: string): ConnectorAccount | null {
+    const row = this.db.db
+      .prepare('SELECT * FROM connector_accounts WHERE id = ? AND connector_id = ?')
+      .get(accountId, connectorId) as Record<string, unknown> | undefined;
+    return row ? this.mapAccount(row) : null;
+  }
+
   private mapAccount(r: Record<string, unknown>): ConnectorAccount {
     const creds = unsealSecretObject(this.db.dataDir, r.credentials_json);
     const authProvider =
@@ -305,7 +312,7 @@ export class ConnectorAccounts {
     });
     tx();
 
-    const created = this.listAccounts(connectorId).find((a) => a.id === id)!;
+    const created = this.getAccountById(connectorId, id)!;
     this.emitConnectorsChanged({ type: 'account-connected', connectorId, accountId: id });
     return created;
   }
@@ -317,7 +324,7 @@ export class ConnectorAccounts {
       .prepare('UPDATE connector_accounts SET label = ? WHERE id = ? AND connector_id = ?')
       .run(clean, accountId, connectorId);
     if (res.changes === 0) throw new HttpError(404, `account not found: ${accountId}`);
-    return this.listAccounts(connectorId).find((a) => a.id === accountId)!;
+    return this.getAccountById(connectorId, accountId)!;
   }
 
   setActiveAccount(connectorId: string, accountId: string): ConnectorAccount {
@@ -332,7 +339,7 @@ export class ConnectorAccounts {
         .run(accountId, connectorId);
     });
     tx();
-    return this.listAccounts(connectorId).find((a) => a.id === accountId)!;
+    return this.getAccountById(connectorId, accountId)!;
   }
 
   updateAccountCredentials(
@@ -369,7 +376,7 @@ export class ConnectorAccounts {
     this.db.db
       .prepare("UPDATE connectors SET status = 'connected', last_error = NULL, updated_at_ms = ? WHERE id = ?")
       .run(now, connectorId);
-    return this.listAccounts(connectorId).find((a) => a.id === accountId)!;
+    return this.getAccountById(connectorId, accountId)!;
   }
 
   removeAccount(connectorId: string, accountId: string): void {
@@ -388,8 +395,10 @@ export class ConnectorAccounts {
       if (remainingForOwner.length > 0 && !remainingForOwner.some((a) => Boolean(a.is_default))) {
         this.db.db.prepare('UPDATE connector_accounts SET is_default = 1 WHERE id = ?').run(remainingForOwner[0]!.id);
       }
-      const remaining = this.listAccounts(connectorId);
-      if (remaining.length === 0) {
+      const remaining = this.db.db
+        .prepare('SELECT 1 FROM connector_accounts WHERE connector_id = ? LIMIT 1')
+        .get(connectorId);
+      if (!remaining) {
         this.db.db
           .prepare("UPDATE connectors SET status = 'auth-required', updated_at_ms = ? WHERE id = ? AND kind = 'oauth'")
           .run(Date.now(), connectorId);

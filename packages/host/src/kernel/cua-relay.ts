@@ -717,12 +717,14 @@ export class CuaRelay {
       hostOptions?: HostCuaExecutionOptions;
       agentId?: string;
       conversationAgentId?: string;
+      signal?: AbortSignal;
     },
   ): Promise<CuaActionResult> {
     if (!this.isComputerControlEnabled()) {
       throw new HttpError(403, 'Computer control (CUA) is disabled');
     }
-    const effectiveTimeout = Math.max(50, Math.min(120_000, timeoutMs));
+    const safeTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? timeoutMs : 15_000;
+    const effectiveTimeout = Math.max(50, Math.min(120_000, safeTimeout));
     const { approvalId: _untrustedApprovalId, ...sanitizedArgs } = args;
 
     if (computerId === HOST_LOCAL_COMPUTER_ID) {
@@ -736,7 +738,13 @@ export class CuaRelay {
           error: 'Host-local CUA is unavailable (requires boxMode=host with hostGuiEnabled=true and GUI support)',
         };
       }
-      return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout, caller?.hostOptions);
+      if (caller?.signal?.aborted) {
+        return { ok: false, action, error: 'Aborted' };
+      }
+      const hostOptions = caller?.signal && !caller.hostOptions?.signal
+        ? { ...caller.hostOptions, signal: caller.signal }
+        : caller?.hostOptions;
+      return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout, hostOptions);
     }
 
     const isImplicitDefault = !computerId || computerId === 'local' || computerId === 'local-virtual';
@@ -766,7 +774,13 @@ export class CuaRelay {
         if (caller?.userId && caller.role !== 'admin') {
           throw new HttpError(403, 'Access denied: host-local CUA requires admin');
         }
-        return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout, caller?.hostOptions);
+        if (caller?.signal?.aborted) {
+          return { ok: false, action, error: 'Aborted' };
+        }
+        const hostOptions = caller?.signal && !caller.hostOptions?.signal
+          ? { ...caller.hostOptions, signal: caller.signal }
+          : caller?.hostOptions;
+        return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout, hostOptions);
       }
       if (computerId === 'local' || computerId === 'local-virtual') {
         return {
@@ -807,17 +821,48 @@ export class CuaRelay {
       ...(conversationAgentId ? { conversationAgentId } : {}),
     };
 
+    if (caller?.signal?.aborted) {
+      return {
+        ok: false,
+        action,
+        durationMs: 0,
+        error: 'Aborted',
+      };
+    }
+
     return await new Promise<CuaActionResult>((resolve) => {
-      const timer = setTimeout(() => {
-        this.inflightByRequestId.delete(requestId);
+      let settled = false;
+      const removeQueued = () => {
         const queue = this.pendingByComputer.get(target.id);
         if (queue) {
-          this.pendingByComputer.set(
-            target.id,
-            queue.filter((c) => c.requestId !== requestId),
-          );
+          const remaining = queue.filter((c) => c.requestId !== requestId);
+          if (remaining.length > 0) this.pendingByComputer.set(target.id, remaining);
+          else this.pendingByComputer.delete(target.id);
         }
-        resolve({
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        caller?.signal?.removeEventListener('abort', onAbort);
+        this.inflightByRequestId.delete(requestId);
+      };
+      const settle = (outcome: CuaActionResult) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(outcome);
+      };
+      const onAbort = () => {
+        removeQueued();
+        settle({
+          ok: false,
+          action,
+          durationMs: Date.now() - now,
+          error: 'Aborted',
+        });
+      };
+      const timer = setTimeout(() => {
+        removeQueued();
+        settle({
           ok: false,
           action,
           durationMs: Date.now() - now,
@@ -826,7 +871,12 @@ export class CuaRelay {
       }, effectiveTimeout);
       timer.unref();
 
-      this.inflightByRequestId.set(requestId, { command: cmd, resolve, timer });
+      if (caller?.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      caller?.signal?.addEventListener('abort', onAbort, { once: true });
+      this.inflightByRequestId.set(requestId, { command: cmd, resolve: settle, timer });
       const queue = this.pendingByComputer.get(target.id) ?? [];
       queue.push(cmd);
       this.pendingByComputer.set(target.id, queue);
@@ -1037,7 +1087,8 @@ export class CuaRelay {
       };
     }
 
-    const effectiveTimeout = Math.max(50, Math.min(120_000, timeoutMs));
+    const safeTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? timeoutMs : 30_000;
+    const effectiveTimeout = Math.max(50, Math.min(120_000, safeTimeout));
     const requestId = `plg-${uuid().slice(0, 12)}`;
     const now = Date.now();
     const cmd: PendingCuaCommand = {

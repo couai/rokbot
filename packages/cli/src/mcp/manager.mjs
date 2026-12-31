@@ -455,6 +455,28 @@ function normalizeMcpUrl(rawUrl) {
   return cleaned.endsWith('/mcp') ? cleaned : `${cleaned}/mcp`;
 }
 
+const DEFAULT_STDIO_BRIDGE_TIMEOUT_MS = 60_000;
+
+function raceWithAbortSignal(promise, signal, timeoutMs) {
+  if (!signal) return promise;
+  let onAbort;
+  const abortPromise = new Promise((_, reject) => {
+    const makeErr = () =>
+      signal.reason instanceof Error
+        ? signal.reason
+        : new Error(`MCP bridge request timed out after ${timeoutMs}ms`);
+    if (signal.aborted) {
+      reject(makeErr());
+      return;
+    }
+    onAbort = () => reject(makeErr());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([promise, abortPromise]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
+
 /**
  * Zero-dependency Stdio <-> Streamable HTTP MCP bridge.
  * Reads newline-delimited JSON-RPC 2.0 messages from input stream, forwards each
@@ -467,9 +489,11 @@ export async function runStdioBridge({
   input = process.stdin,
   output = process.stdout,
   fetchImpl = globalThis.fetch,
+  requestTimeoutMs = Number(process.env.ROKBOT_MCP_TIMEOUT_MS) || DEFAULT_STDIO_BRIDGE_TIMEOUT_MS,
 }) {
   const targetUrl = normalizeMcpUrl(mcpUrl);
   const authToken = String(token || '').trim();
+  const timeoutMs = Math.max(1, Number(requestTimeoutMs) || DEFAULT_STDIO_BRIDGE_TIMEOUT_MS);
   let sessionId = null;
 
   const writeLine = (objOrStr) => {
@@ -496,13 +520,18 @@ export async function runStdioBridge({
       ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
     };
 
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
-      const res = await fetchImpl(targetUrl, { method: 'POST', headers, body: trimmed });
+      const res = await raceWithAbortSignal(
+        fetchImpl(targetUrl, { method: 'POST', headers, body: trimmed, signal }),
+        signal,
+        timeoutMs,
+      );
       const returnedSession = res.headers?.get?.('mcp-session-id');
       if (returnedSession) sessionId = returnedSession;
       if (res.status === 202 || res.status === 204) return;
       const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
-      const text = await res.text();
+      const text = await raceWithAbortSignal(res.text(), signal, timeoutMs);
       if (!res.ok) {
         let msg = `HTTP ${res.status}`;
         try {
@@ -561,6 +590,7 @@ async function mintTokenViaHost(origin, bearerOrClient, toolId) {
         Authorization: `Bearer ${bearerOrClient.trim()}`,
       },
       body: JSON.stringify({ name: `${toolId} (rokbot cli)`, clientKind: toolId }),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) return null;
     const data = await res.json();

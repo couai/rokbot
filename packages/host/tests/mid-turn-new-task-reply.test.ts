@@ -707,4 +707,125 @@ describe('Mid-turn new task reply regression suite', () => {
     expect(replies).toContain('M2_REPLY');
     expect(replies).toContain('M3_REPLY');
   });
+
+  it('updates catch-up replyTo target to the steered entry and seq so replies neither point to stale M1 nor miss M2 on later M3', async () => {
+    let execStartedResolve!: () => void;
+    const execStarted = new Promise<void>((r) => {
+      execStartedResolve = r;
+    });
+    let onSteeredStepHandler: (() => void) | undefined;
+
+    const mock = await startMockOpenAi((body, _idx, res) => {
+      const lastMsg = body.messages[body.messages.length - 1]!;
+      const serialized = JSON.stringify(body.messages);
+      if (lastMsg.role === 'user' && String(lastMsg.content).includes('Task2_SteeredTarget')) {
+        onSteeredStepHandler?.();
+        writeSseText(res, 'M2_STEERED_REPLY');
+        return;
+      }
+      if (!serialized.includes('M1_EXEC_OK')) {
+        execStartedResolve();
+        writeSseToolCalls(res, [
+          {
+            id: 'tc_steer_target',
+            name: 'box_exec',
+            arguments: { command: 'sleep 0.25 && echo M1_EXEC_OK' },
+          },
+        ]);
+        return;
+      }
+      writeSseText(res, 'M1_FALLBACK');
+    });
+
+    // Case A: steered mid-turn with no later intervening message -> replyTo must NOT point to stale M1
+    {
+      const { server, admin } = createTestServer();
+      configureModel(server, mock.url, false);
+      const bot = server.db.listAllAgentRecords()[0]!;
+
+      server.kernel.sendPrompt({
+        agentId: bot.id,
+        userId: admin.id,
+        clientNonce: 'm1-steer-a',
+        prompt: 'Task1_InitialA',
+      });
+
+      await execStarted;
+      const m2Entry = server.db.appendTranscriptEntry(bot.id, {
+        kind: 'message',
+        id: 'm2-steered-a',
+        role: 'user',
+        content: 'Task2_SteeredTarget',
+        timestampMs: Date.now(),
+      });
+      const steerRes = server.kernel.turnSteer.trySteer(bot.id, {
+        text: 'Task2_SteeredTarget',
+        entryId: m2Entry.id,
+      });
+      expect(steerRes.steered).toBe(true);
+
+      await server.kernel.drainAgent(bot.id);
+      const replyEntry = server.db
+        .getTranscriptTail(bot.id, undefined, 50)
+        .entries.find(
+          (e) =>
+            e.kind === 'send-message' &&
+            String((e as { message?: { content?: string } }).message?.content ?? '').includes('M2_STEERED_REPLY'),
+        ) as { replyTo?: string } | undefined;
+      expect(replyEntry).toBeTruthy();
+      expect(replyEntry?.replyTo).toBeUndefined();
+    }
+
+    // Case B: steered mid-turn to M2, then M3 arrives after M2 -> catch-up replyTo must target M2 (not stale M1)
+    {
+      execStartedResolve = () => {};
+      const execStartedB = new Promise<void>((r) => {
+        execStartedResolve = r;
+      });
+      const { server, admin } = createTestServer();
+      configureModel(server, mock.url, false);
+      const bot = server.db.listAllAgentRecords()[0]!;
+
+      server.kernel.sendPrompt({
+        agentId: bot.id,
+        userId: admin.id,
+        clientNonce: 'm1-steer-b',
+        prompt: 'Task1_InitialB',
+      });
+
+      await execStartedB;
+      const m2Entry = server.db.appendTranscriptEntry(bot.id, {
+        kind: 'message',
+        id: 'm2-steered-b',
+        role: 'user',
+        content: 'Task2_SteeredTarget',
+        timestampMs: Date.now(),
+      });
+      onSteeredStepHandler = () => {
+        server.db.appendTranscriptEntry(bot.id, {
+          kind: 'message',
+          id: 'm3-after-m2',
+          role: 'user',
+          content: 'Task3_Intervening',
+          timestampMs: Date.now(),
+        });
+      };
+      const steerRes = server.kernel.turnSteer.trySteer(bot.id, {
+        text: 'Task2_SteeredTarget',
+        entryId: m2Entry.id,
+      });
+      expect(steerRes.steered).toBe(true);
+
+      await server.kernel.drainAgent(bot.id);
+      const replyEntry = server.db
+        .getTranscriptTail(bot.id, undefined, 50)
+        .entries.find(
+          (e) =>
+            e.kind === 'send-message' &&
+            String((e as { message?: { content?: string } }).message?.content ?? '').includes('M2_STEERED_REPLY'),
+        ) as { replyTo?: string } | undefined;
+      expect(replyEntry).toBeTruthy();
+      expect(replyEntry?.replyTo).toBe(m2Entry.id);
+    }
+  });
 });

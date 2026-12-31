@@ -66,6 +66,12 @@ describe('chat switch keep-alive & Virtuoso safety', () => {
     expect(merged.nextBeforeSeq).toBe(1);
     expect(merged.entries[0]?.seq).toBe(1);
     expect(merged.entries[119]?.seq).toBe(120);
+
+    // Exhausted pagination (prevNextBeforeSeq === null) must stay null instead of
+    // reverting to incomingNextBeforeSeq when overlapping tail is refreshed.
+    const exhausted = mergeWindowWithLoadedHistory(prev, tail, null, 41);
+    expect(exhausted.entries).toHaveLength(120);
+    expect(exhausted.nextBeforeSeq).toBeNull();
   });
 
   it('mergeWindowWithLoadedHistory replaces cleanly on fresh conversation or rollback (no overlap)', () => {

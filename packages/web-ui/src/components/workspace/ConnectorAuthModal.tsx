@@ -16,6 +16,7 @@ import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { launchConnectorOAuthFlow } from '@/lib/oauth-flow';
 import { isAdminAccount } from '@/lib/permissions';
+import { getSafeHttpUrl } from '@/lib/url-safety';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 import {
@@ -402,8 +403,13 @@ export const ConnectorAuthModal: React.FC<ConnectorAuthModalProps> = ({
   const composioToolkit = target.setupInfo?.composioToolkit ?? target.catalogItem?.composioToolkit;
   const composioConfigured = Boolean(target.setupInfo?.composioConfigured);
   const mcpEndpointUrl = target.setupInfo?.mcpEndpointUrl ?? target.catalogItem?.mcpEndpointUrl;
-  const docsUrl = target.setupInfo?.defaults?.docsUrl ?? target.catalogItem?.oauthProvider?.docsUrl;
-  const tokenGuideUrl = target.setupInfo?.tokenGuideUrl ?? target.catalogItem?.tokenGuideUrl;
+  const docsUrl = getSafeHttpUrl(
+    target.setupInfo?.defaults?.docsUrl ?? target.catalogItem?.oauthProvider?.docsUrl,
+  );
+  const tokenGuideUrl = getSafeHttpUrl(
+    target.setupInfo?.tokenGuideUrl ?? target.catalogItem?.tokenGuideUrl,
+  );
+  const safeWaitingAuthUrl = getSafeHttpUrl(waitingAuthUrl);
 
   return (
     <Modal
@@ -476,15 +482,17 @@ export const ConnectorAuthModal: React.FC<ConnectorAuthModalProps> = ({
                 {copiedKey === 'authUrl' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                 <span>{bi('复制授权链接', 'Copy link', lang)}</span>
               </button>
-              <a
-                href={waitingAuthUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="h-8 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 no-underline"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>{bi('重新打开浏览器', 'Re-open browser', lang)}</span>
-              </a>
+              {safeWaitingAuthUrl && (
+                <a
+                  href={safeWaitingAuthUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="h-8 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 no-underline"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>{bi('重新打开浏览器', 'Re-open browser', lang)}</span>
+                </a>
+              )}
               <button
                 type="button"
                 onClick={() => {

@@ -1,8 +1,14 @@
-import type { ChatMessage, ToolSpec } from './providers/types.js';
+import type { ChatMessage, ToolCall, ToolSpec } from './providers/types.js';
 import {
   estimateChatMessagesSize, messageDigest, rebuildPaysOff,
 } from './engine/context-cache-tracker.js';
-import { imageSourceIdentity, MAX_CONTEXT_IMAGES, optimizeMessageImages, planContextImages } from './engine/image-context.js';
+import {
+  imageSourceIdentity,
+  MAX_CONTEXT_IMAGES,
+  optimizeMessageImages,
+  planContextImages,
+  TOOL_SCREENSHOT_OBSERVATION_PREFIX,
+} from './engine/image-context.js';
 import {
   estimateMessagesTokens, pruneHistoricalToolResults, pruneToolMessagesForWindow, type PruneHistoricalToolResultsOptions,
 } from './context-pruning.js';
@@ -19,6 +25,7 @@ export interface SentPrefixState {
   compactionSeq?: number;
   prunedTools?: ReadonlyMap<string, ToolMessage>;
   tools?: ToolSpec[];
+  baseToolCount?: number;
   model?: string;
   providerId?: string;
 }
@@ -41,18 +48,296 @@ interface ContextPlanOptions {
   onEvictOversized?: PruneHistoricalToolResultsOptions['onEvictOversized'];
 }
 
+const CHILD_SLOT = Symbol('child');
+const MAX_MEMO_NODES = 256;
+const MAX_MEMO_KEYS_PER_NODE = 64;
+
+type TreeNodeCheck =
+  | {
+      kind: 'array';
+      node: unknown[];
+      proto: object | null;
+      length: number;
+      values: unknown[];
+      children: object[];
+    }
+  | {
+      kind: 'object';
+      node: Record<string, unknown>;
+      proto: object | null;
+      keys: string[];
+      values: unknown[];
+      children: object[];
+    };
+
+type CachedMessageDigestEntry =
+  | {
+      role: 'assistant';
+      frozen: boolean;
+      content: string;
+      hasToolCalls: boolean;
+      toolCalls: ToolCall[] | undefined;
+      toolCallsFrozen: boolean;
+      toolCallsChecks: TreeNodeCheck[] | null;
+      digest: string;
+    }
+  | {
+      role: 'tool';
+      frozen: boolean;
+      toolCallId: string;
+      name: string;
+      content: string;
+      isError: boolean;
+      digest: string;
+    };
+
+const stableMessageDigestMemo = new WeakMap<ChatMessage, CachedMessageDigestEntry>();
+
+function isSafeMemoScalar(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  );
+}
+
+function hasPlainDataProperties(obj: object, keys: readonly string[]): boolean {
+  for (let i = 0; i < keys.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(obj, keys[i]!);
+    if (desc && (desc.get || desc.set)) return false;
+  }
+  return true;
+}
+
+function captureTreeChecks(root: object): { frozen: boolean; checks: TreeNodeCheck[] } | null {
+  const checks: TreeNodeCheck[] = [];
+  const ancestors = new Set<object>();
+  const visited = new Set<object>();
+  let allFrozen = true;
+
+  const visit = (node: object): boolean => {
+    if (ancestors.has(node)) return false;
+    if (visited.has(node)) return true;
+    if (checks.length >= MAX_MEMO_NODES) return false;
+    const proto = Object.getPrototypeOf(node);
+    if (Array.isArray(node)) {
+      if (proto !== Array.prototype) return false;
+      const keys = Object.keys(node);
+      if (keys.length !== node.length) return false;
+      ancestors.add(node);
+      visited.add(node);
+      if (!Object.isFrozen(node)) allFrozen = false;
+      const values: unknown[] = new Array(node.length);
+      const children: object[] = [];
+      checks.push({ kind: 'array', node, proto, length: node.length, values, children });
+      for (let i = 0; i < node.length; i++) {
+        const desc = Object.getOwnPropertyDescriptor(node, i);
+        if (!desc || desc.get || desc.set) {
+          ancestors.delete(node);
+          return false;
+        }
+        const item = desc.value;
+        if (isSafeMemoScalar(item)) {
+          values[i] = item;
+        } else if (item && typeof item === 'object') {
+          values[i] = CHILD_SLOT;
+          children.push(item as object);
+          if (!visit(item as object)) {
+            ancestors.delete(node);
+            return false;
+          }
+        } else {
+          ancestors.delete(node);
+          return false;
+        }
+      }
+      ancestors.delete(node);
+      return true;
+    }
+
+    if (proto !== Object.prototype && proto !== null) return false;
+    const rec = node as Record<string, unknown>;
+    if (typeof rec.toJSON === 'function') return false;
+    const keys = Object.keys(rec);
+    if (keys.length > MAX_MEMO_KEYS_PER_NODE) return false;
+    ancestors.add(node);
+    visited.add(node);
+    if (!Object.isFrozen(node)) allFrozen = false;
+    const values: unknown[] = new Array(keys.length);
+    const children: object[] = [];
+    checks.push({ kind: 'object', node: rec, proto, keys, values, children });
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const desc = Object.getOwnPropertyDescriptor(rec, k);
+      if (!desc || desc.get || desc.set) {
+        ancestors.delete(node);
+        return false;
+      }
+      const prop = desc.value;
+      if (isSafeMemoScalar(prop)) {
+        values[i] = prop;
+      } else if (prop && typeof prop === 'object') {
+        values[i] = CHILD_SLOT;
+        children.push(prop as object);
+        if (!visit(prop as object)) {
+          ancestors.delete(node);
+          return false;
+        }
+      } else {
+        ancestors.delete(node);
+        return false;
+      }
+    }
+    ancestors.delete(node);
+    return true;
+  };
+
+  if (!visit(root)) return null;
+  return { frozen: allFrozen, checks };
+}
+
+function verifyTreeChecks(checks: TreeNodeCheck[]): boolean {
+  for (let i = 0; i < checks.length; i++) {
+    const check = checks[i]!;
+    if (Object.getPrototypeOf(check.node) !== check.proto) return false;
+    if (check.kind === 'array') {
+      const arr = check.node;
+      if (arr.length !== check.length) return false;
+      let childIdx = 0;
+      for (let j = 0; j < check.length; j++) {
+        const expected = check.values[j];
+        const actual = arr[j];
+        if (expected === CHILD_SLOT) {
+          if (actual !== check.children[childIdx++]) return false;
+        } else if (!Object.is(actual, expected)) {
+          return false;
+        }
+      }
+    } else {
+      const obj = check.node;
+      const keys = Object.keys(obj);
+      if (keys.length !== check.keys.length) return false;
+      let childIdx = 0;
+      for (let j = 0; j < keys.length; j++) {
+        const k = keys[j]!;
+        if (k !== check.keys[j]) return false;
+        const expected = check.values[j];
+        const actual = obj[k];
+        if (expected === CHILD_SLOT) {
+          if (actual !== check.children[childIdx++]) return false;
+        } else if (!Object.is(actual, expected)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 // The transcript contains neither the assistant's private thinking nor optional
 // false flags. Keep those differences out of the *source* key only. The actual
 // sent snapshot and provider cache tracker always use the full request.
 export function stablePrefixMessageDigest(msg: ChatMessage): string {
+  if (!msg || typeof msg !== 'object') {
+    return messageDigest(msg);
+  }
   if (msg.role === 'assistant') {
-    return messageDigest({ role: msg.role, content: msg.content, ...(msg.toolCalls ? { toolCalls: msg.toolCalls } : {}) });
+    const cached = stableMessageDigestMemo.get(msg);
+    if (cached && cached.role === 'assistant') {
+      if (cached.frozen) return cached.digest;
+      if (
+        Object.is(cached.content, msg.content) &&
+        (cached.hasToolCalls
+          ? msg.toolCalls === cached.toolCalls &&
+            (cached.toolCallsFrozen || verifyTreeChecks(cached.toolCallsChecks!))
+          : !msg.toolCalls)
+      ) {
+        return cached.digest;
+      }
+    }
+    const digest = messageDigest({
+      role: msg.role,
+      content: msg.content,
+      ...(msg.toolCalls ? { toolCalls: msg.toolCalls } : {}),
+    });
+    const proto = Object.getPrototypeOf(msg);
+    if (
+      (proto === Object.prototype || proto === null) &&
+      isSafeMemoScalar(msg.content) &&
+      hasPlainDataProperties(msg, ['role', 'content', 'toolCalls'])
+    ) {
+      const hasToolCalls = Boolean(msg.toolCalls);
+      if (!hasToolCalls) {
+        stableMessageDigestMemo.set(msg, {
+          role: 'assistant',
+          frozen: Object.isFrozen(msg),
+          content: msg.content,
+          hasToolCalls: false,
+          toolCalls: undefined,
+          toolCallsFrozen: true,
+          toolCallsChecks: null,
+          digest,
+        });
+      } else if (typeof msg.toolCalls === 'object' && msg.toolCalls !== null) {
+        const captured = captureTreeChecks(msg.toolCalls);
+        if (captured) {
+          stableMessageDigestMemo.set(msg, {
+            role: 'assistant',
+            frozen: Object.isFrozen(msg) && captured.frozen,
+            content: msg.content,
+            hasToolCalls: true,
+            toolCalls: msg.toolCalls,
+            toolCallsFrozen: captured.frozen,
+            toolCallsChecks: captured.frozen ? null : captured.checks,
+            digest,
+          });
+        }
+      }
+    }
+    return digest;
   }
   if (msg.role === 'tool') {
-    return messageDigest({
-      role: msg.role, toolCallId: msg.toolCallId, name: msg.name, content: msg.content,
+    const cached = stableMessageDigestMemo.get(msg);
+    if (cached && cached.role === 'tool') {
+      if (cached.frozen) return cached.digest;
+      if (
+        Object.is(cached.toolCallId, msg.toolCallId) &&
+        Object.is(cached.name, msg.name) &&
+        Object.is(cached.content, msg.content) &&
+        cached.isError === (msg.isError === true)
+      ) {
+        return cached.digest;
+      }
+    }
+    const digest = messageDigest({
+      role: msg.role,
+      toolCallId: msg.toolCallId,
+      name: msg.name,
+      content: msg.content,
       ...(msg.isError === true ? { isError: true } : {}),
     });
+    const proto = Object.getPrototypeOf(msg);
+    if (
+      (proto === Object.prototype || proto === null) &&
+      isSafeMemoScalar(msg.toolCallId) &&
+      isSafeMemoScalar(msg.name) &&
+      isSafeMemoScalar(msg.content) &&
+      isSafeMemoScalar(msg.isError) &&
+      hasPlainDataProperties(msg, ['role', 'toolCallId', 'name', 'content', 'isError'])
+    ) {
+      stableMessageDigestMemo.set(msg, {
+        role: 'tool',
+        frozen: Object.isFrozen(msg),
+        toolCallId: msg.toolCallId,
+        name: msg.name,
+        content: msg.content,
+        isError: msg.isError === true,
+        digest,
+      });
+    }
+    return digest;
   }
   return messageDigest(msg);
 }
@@ -60,6 +345,7 @@ export function stablePrefixMessageDigest(msg: ChatMessage): string {
 // Only instructions inserted by the Host may survive a transcript reconstruction
 // without a corresponding user row. Never infer provenance from user-controlled text.
 const reminders = new WeakSet<ChatMessage>();
+const syntheticTimeAnchors = new WeakSet<ChatMessage>();
 export function contextReminder(message: ChatMessage): ChatMessage {
   reminders.add(message);
   return message;
@@ -67,6 +353,15 @@ export function contextReminder(message: ChatMessage): ChatMessage {
 
 export function isContextReminder(message: ChatMessage): boolean {
   return reminders.has(message);
+}
+
+export function markSyntheticTimeAnchor(message: ChatMessage): ChatMessage {
+  syntheticTimeAnchors.add(message);
+  return message;
+}
+
+export function isSyntheticTimeAnchor(message: ChatMessage): boolean {
+  return syntheticTimeAnchors.has(message);
 }
 
 // A recovery notice starting a new turn is also a contextReminder, but must
@@ -90,6 +385,118 @@ function snapshot(message: ChatMessage): ChatMessage {
 }
 
 /**
+ * Shallow/safe clone for handoff/fork snapshots that preserves private WeakSet
+ * provenance tags (`reminders` and synthetic time-anchor markers).
+ */
+export function cloneMessagePreservingMarkers(message: ChatMessage): ChatMessage {
+  const copy = snapshot(message);
+  if (reminders.has(message)) reminders.add(copy);
+  if (syntheticTimeAnchors.has(message)) syntheticTimeAnchors.add(copy);
+  return copy;
+}
+
+const IMAGE_OPTIMIZE_CONCURRENCY = 4;
+
+async function optimizeMessageImagesBounded(
+  images: ChatMessage[],
+  startIndex: number,
+  signal?: AbortSignal,
+): Promise<ChatMessage[]> {
+  let imageCount = 0;
+  for (let i = startIndex; i < images.length; i++) {
+    const m = images[i]!;
+    if (m.role === 'user' && Array.isArray(m.images)) {
+      imageCount += m.images.length;
+    }
+  }
+  if (imageCount <= 1) {
+    return optimizeMessageImages(images, { startIndex, prune: false, signal });
+  }
+  if ((process.env.ROKBOT_IMAGE_OPTIMIZE ?? process.env.GROKBOT_IMAGE_OPTIMIZE) === '0') {
+    return images;
+  }
+
+  let lastAssistantIndex = -1;
+  for (let i = images.length - 1; i >= 0; i--) {
+    if (images[i]?.role === 'assistant') {
+      lastAssistantIndex = i;
+      break;
+    }
+  }
+  let currentUserTurnStart = -1;
+  for (let i = images.length - 1; i >= 0; i--) {
+    const msg = images[i];
+    if (msg?.role === 'user' && !msg.turnContinuation && !msg.content.startsWith(TOOL_SCREENSHOT_OBSERVATION_PREFIX)) {
+      currentUserTurnStart = i;
+      break;
+    }
+  }
+  if (currentUserTurnStart !== -1) {
+    while (currentUserTurnStart > 0) {
+      const prev = images[currentUserTurnStart - 1];
+      if (prev?.role === 'user' && !prev.turnContinuation && !prev.content.startsWith(TOOL_SCREENSHOT_OBSERVATION_PREFIX)) {
+        currentUserTurnStart -= 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  const output = images.slice();
+  let anyChanged = false;
+  const imageJobs: Array<() => Promise<void>> = [];
+  const messageCommits: Array<() => void> = [];
+  for (let i = startIndex; i < images.length; i++) {
+    const msg = images[i]!;
+    if (msg.role !== 'user' || !Array.isArray(msg.images) || msg.images.length === 0) continue;
+    const isToolScreenshot = msg.content.startsWith(TOOL_SCREENSHOT_OBSERVATION_PREFIX);
+    const isCurrentTurn = isToolScreenshot ? i > lastAssistantIndex : currentUserTurnStart !== -1 && i >= currentUserTurnStart;
+    const nextImages = msg.images.slice();
+    let msgChanged = false;
+    for (let j = 0; j < msg.images.length; j++) {
+      const img = msg.images[j]!;
+      imageJobs.push(async () => {
+        signal?.throwIfAborted();
+        const synthetic: ChatMessage[] = isCurrentTurn
+          ? [{ role: 'assistant', content: '' }, { ...msg, images: [img] }]
+          : [{ ...msg, images: [img] }, { role: 'assistant', content: '' }];
+        const res = await optimizeMessageImages(synthetic, {
+          startIndex: isCurrentTurn ? 1 : 0,
+          prune: false,
+          signal,
+        });
+        const outMsg = res[isCurrentTurn ? 1 : 0];
+        const optimizedImg = outMsg?.role === 'user' ? outMsg.images?.[0] : undefined;
+        if (optimizedImg && optimizedImg !== img) {
+          nextImages[j] = optimizedImg;
+          msgChanged = true;
+        }
+      });
+    }
+    messageCommits.push(() => {
+      if (msgChanged) {
+        output[i] = { ...msg, images: nextImages };
+        anyChanged = true;
+      }
+    });
+  }
+
+  let cursor = 0;
+  const workers = Math.min(IMAGE_OPTIMIZE_CONCURRENCY, imageJobs.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (cursor < imageJobs.length) {
+        signal?.throwIfAborted();
+        const job = imageJobs[cursor++]!;
+        await job();
+      }
+    }),
+  );
+  for (const commit of messageCommits) commit();
+  return anyChanged ? output : images;
+}
+
+/**
  * Plan exactly once per call. Only this function chooses a prefix, evicts images,
  * or replaces tool results. The caller commits nextSentState after a successful
  * stream, so failed attempts and cancelled generations cannot advance it.
@@ -105,11 +512,25 @@ export async function planContext(raw: ChatMessage[], opts: ContextPlanOptions):
   if (prev) {
     // Live steps include the reminders. A fresh transcript does not. Reuse only
     // the notices anchored to an unbroken sequence of verified source messages.
-    while (wire < prev.messages.length) {
+    const limit = Math.min(prev.messages.length, prev.sourceHashes.length);
+    let verifiedWire = 0;
+    let verifiedSource = 0;
+    while (wire < limit) {
       const key = prev.sourceHashes[wire]!;
-      if (key === hashes[source]) source++;
-      else if (!key.startsWith('reminder:') || wire === 0) break;
-      wire++;
+      if (source < hashes.length && key === hashes[source]) {
+        source++;
+        wire++;
+        verifiedWire = wire;
+        verifiedSource = source;
+      } else if (key.startsWith('reminder:') && wire > 0) {
+        wire++;
+      } else {
+        break;
+      }
+    }
+    if (wire < limit || source >= hashes.length) {
+      wire = verifiedWire;
+      source = verifiedSource;
     }
   }
   const prefix = prev?.messages.slice(0, wire) ?? [];
@@ -125,8 +546,9 @@ export async function planContext(raw: ChatMessage[], opts: ContextPlanOptions):
   for (let i = 0; i < turnStart; i++) {
     const msg = input[i]!;
     if (msg.role !== 'assistant' || msg.thinkingBlocks?.length) continue;
+    if (msg.reasoning === undefined && msg.reasoningOrigin === undefined) continue;
     const format = msg.reasoningOrigin?.apiFormat;
-    if (format !== 'openai' && format !== 'anthropic') continue;
+    if (format === 'openai-responses') continue;
     const { reasoning, reasoningOrigin, ...visible } = msg;
     input[i] = visible;
   }
@@ -149,7 +571,7 @@ export async function planContext(raw: ChatMessage[], opts: ContextPlanOptions):
   const images = planContextImages(input, {
     onEvict: () => { if (reason === 'none') reason = 'image_batch_evicted'; },
   });
-  const prepared = await optimizeMessageImages(images, { startIndex: wire, prune: false, signal: opts.signal });
+  const prepared = await optimizeMessageImagesBounded(images, wire, opts.signal);
   opts.signal?.throwIfAborted();
   const pruning = {
     maxContextTokens: opts.maxContextTokens,

@@ -25,6 +25,7 @@ function backoffDelayMs(attempts: number): number {
 interface OutboxState {
   items: OutboxItem[];
   processing: boolean;
+  pendingReconnectRetry: boolean;
   pendingKeys: ReadonlySet<string>;
   submit: (prompt: PendingPrompt | OutboxItem, manual?: boolean) => Promise<boolean>;
 
@@ -37,6 +38,42 @@ interface OutboxState {
 }
 
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let activeProcessingPromise: Promise<void> | null = null;
+
+async function drainOutboxPass(get: () => OutboxState, onlyDue: boolean): Promise<void> {
+  const attemptedIds = new Set<string>();
+  const blockedAgents = new Set<string>();
+
+  while (true) {
+    const now = Date.now();
+    const headByAgent = new Map<string, OutboxItem>();
+    for (const item of get().items) {
+      if (item.permanentError) continue;
+      const cur = headByAgent.get(item.agentId);
+      if (!cur || item.createdAt < cur.createdAt) {
+        headByAgent.set(item.agentId, item);
+      }
+    }
+
+    let nextItem: OutboxItem | null = null;
+    for (const [agentId, head] of headByAgent) {
+      if (blockedAgents.has(agentId)) continue;
+      if (attemptedIds.has(head.id)) continue;
+      if (head.attempts >= MAX_AUTO_ATTEMPTS) continue;
+      if (onlyDue && head.nextAttemptAt > now) continue;
+      if (!nextItem || head.createdAt < nextItem.createdAt) {
+        nextItem = head;
+      }
+    }
+
+    if (!nextItem) break;
+    attemptedIds.add(nextItem.id);
+    const ok = await get().retryItem(nextItem.id, false);
+    if (!ok) {
+      blockedAgents.add(nextItem.agentId);
+    }
+  }
+}
 
 function persistOutbox(items: OutboxItem[]): void {
   useSessionStore.getState().cache?.writeOutbox(items);
@@ -62,12 +99,13 @@ function scheduleNextCheck(items: OutboxItem[]): void {
 export const useOutboxStore = create<OutboxState>((set, get) => ({
   items: [],
   processing: false,
+  pendingReconnectRetry: false,
   pendingKeys: new Set(),
 
   hydrate: () => {
     const cache = useSessionStore.getState().cache;
     const items = cache ? cache.readOutbox() : [];
-    set({ items });
+    set({ items, pendingReconnectRetry: false });
     scheduleNextCheck(items);
   },
 
@@ -201,38 +239,44 @@ export const useOutboxStore = create<OutboxState>((set, get) => ({
 
   retryDue: async () => {
     if (get().processing) return;
-    set({ processing: true });
-    try {
-      const now = Date.now();
-      const due = get().items.filter(
-        (i) => !i.permanentError && i.attempts < MAX_AUTO_ATTEMPTS && i.nextAttemptAt <= now,
-      );
-      const seenAgents = new Set<string>();
-      for (const item of due) {
-        if (seenAgents.has(item.agentId)) continue; // FIFO per agent
-        seenAgents.add(item.agentId);
-        await get().retryItem(item.id, false);
+    const run = async () => {
+      set({ processing: true });
+      try {
+        await drainOutboxPass(get, true);
+        while (get().pendingReconnectRetry) {
+          set({ pendingReconnectRetry: false });
+          await drainOutboxPass(get, false);
+        }
+      } finally {
+        activeProcessingPromise = null;
+        set({ processing: false, pendingReconnectRetry: false });
       }
-    } finally {
-      set({ processing: false });
-    }
+    };
+    activeProcessingPromise = run();
+    await activeProcessingPromise;
   },
 
   retryAllOnReconnect: async () => {
-    if (get().processing) return;
-    set({ processing: true });
-    try {
-      const candidates = get().items.filter(
-        (i) => !i.permanentError && i.attempts < MAX_AUTO_ATTEMPTS,
-      );
-      const seenAgents = new Set<string>();
-      for (const item of candidates) {
-        if (seenAgents.has(item.agentId)) continue;
-        seenAgents.add(item.agentId);
-        await get().retryItem(item.id, false);
+    if (get().processing) {
+      set({ pendingReconnectRetry: true });
+      if (activeProcessingPromise) {
+        await activeProcessingPromise;
       }
-    } finally {
-      set({ processing: false });
+      return;
     }
+    const run = async () => {
+      set({ processing: true, pendingReconnectRetry: false });
+      try {
+        do {
+          set({ pendingReconnectRetry: false });
+          await drainOutboxPass(get, false);
+        } while (get().pendingReconnectRetry);
+      } finally {
+        activeProcessingPromise = null;
+        set({ processing: false, pendingReconnectRetry: false });
+      }
+    };
+    activeProcessingPromise = run();
+    await activeProcessingPromise;
   },
 }));

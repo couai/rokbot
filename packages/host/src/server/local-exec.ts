@@ -31,83 +31,171 @@ interface PendingExecRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+const MAX_NODE_ID_LEN = 128;
+const DEFAULT_MAX_NODES = 256;
+const DEFAULT_NODE_STALE_TTL_MS = 24 * 60 * 60 * 1000;
+
 function nodeKey(userId: string, nodeId: string): string {
   return `${userId}::${nodeId}`;
+}
+
+function normalizeNodeId(raw: string | undefined, fallback: string): string {
+  const trimmed = raw?.trim();
+  const base = trimmed || fallback;
+  return base.slice(0, MAX_NODE_ID_LEN);
 }
 
 export class LocalExecBridge {
   private readonly streams = new Map<string, { nodeId: string; userId: string; res: ServerResponse; heartbeat: ReturnType<typeof setInterval> }>();
   private readonly nodes = new Map<string, DesktopCapabilityNode>();
   private readonly pending = new Map<string, PendingExecRequest>();
+  private readonly maxNodes: number;
+  private readonly staleTtlMs: number;
+
+  constructor(opts: { maxNodes?: number; staleTtlMs?: number } = {}) {
+    this.maxNodes = Math.max(1, opts.maxNodes ?? DEFAULT_MAX_NODES);
+    this.staleTtlMs = Math.max(1000, opts.staleTtlMs ?? DEFAULT_NODE_STALE_TTL_MS);
+  }
+
+  private cleanupStream(key: string, expectedRes?: ServerResponse): void {
+    const cur = this.streams.get(key);
+    if (!cur || (expectedRes && cur.res !== expectedRes)) return;
+    clearInterval(cur.heartbeat);
+    this.streams.delete(key);
+    const nd = this.nodes.get(key);
+    if (nd) nd.connected = false;
+  }
+
+  private pruneNodes(now = Date.now()): void {
+    for (const [k, node] of this.nodes) {
+      if (!this.streams.has(k) && now - node.lastHeartbeatMs > this.staleTtlMs) {
+        this.nodes.delete(k);
+      }
+    }
+    if (this.nodes.size <= this.maxNodes) return;
+    for (const k of this.nodes.keys()) {
+      if (this.nodes.size <= this.maxNodes) break;
+      if (!this.streams.has(k)) {
+        this.nodes.delete(k);
+      }
+    }
+    while (this.nodes.size > this.maxNodes) {
+      const oldestKey = this.nodes.keys().next().value;
+      if (!oldestKey) break;
+      const stream = this.streams.get(oldestKey);
+      if (stream) {
+        clearInterval(stream.heartbeat);
+        this.streams.delete(oldestKey);
+        try {
+          stream.res.end();
+        } catch {
+          // ignore
+        }
+      }
+      this.nodes.delete(oldestKey);
+    }
+  }
+
+  private touchNode(key: string, node: DesktopCapabilityNode): void {
+    this.nodes.delete(key);
+    this.nodes.set(key, node);
+    this.pruneNodes(node.lastHeartbeatMs);
+  }
 
   registerCapabilities(
     userId: string,
     deviceId: string | null,
     input: { nodeId?: string; label?: string; platform?: string; capabilities?: string[]; cwd?: string },
   ): DesktopCapabilityNode {
-    const nodeId = input.nodeId?.trim() || deviceId || `node-${uuid().slice(0, 8)}`;
+    const nodeId = normalizeNodeId(input.nodeId, deviceId?.trim() || `node-${uuid().slice(0, 8)}`);
     const key = nodeKey(userId, nodeId);
     const node: DesktopCapabilityNode = {
       nodeId,
       userId,
       deviceId,
-      label: input.label?.trim() || 'Desktop Node',
-      platform: input.platform?.trim() || 'desktop',
-      capabilities: Array.isArray(input.capabilities) ? input.capabilities.map(String) : ['shell', 'fs'],
-      ...(input.cwd ? { cwd: input.cwd } : {}),
+      label: (input.label?.trim() || 'Desktop Node').slice(0, 128),
+      platform: (input.platform?.trim() || 'desktop').slice(0, 64),
+      capabilities: Array.isArray(input.capabilities)
+        ? input.capabilities.slice(0, 32).map((c) => String(c).slice(0, 64))
+        : ['shell', 'fs'],
+      ...(input.cwd ? { cwd: input.cwd.slice(0, 1024) } : {}),
       connected: this.streams.has(key),
       lastHeartbeatMs: Date.now(),
     };
-    this.nodes.set(key, node);
+    this.touchNode(key, node);
     return node;
   }
 
   listNodes(userId: string): DesktopCapabilityNode[] {
+    this.pruneNodes();
     return [...this.nodes.values()]
       .filter((n) => n.userId === userId)
       .map((n) => ({ ...n, connected: this.streams.has(nodeKey(userId, n.nodeId)) }));
   }
 
-  subscribeStream(res: ServerResponse, userId: string, nodeId: string): void {
+  subscribeStream(res: ServerResponse, userId: string, rawNodeId: string): void {
+    const nodeId = normalizeNodeId(rawNodeId, `node-${userId.slice(0, 6)}`);
     const key = nodeKey(userId, nodeId);
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-    });
+    if (res.writableEnded || res.destroyed) return;
+
     const existing = this.streams.get(key);
     if (existing) {
       clearInterval(existing.heartbeat);
-      existing.res.end();
+      this.streams.delete(key);
+      try {
+        existing.res.end();
+      } catch {
+        // ignore
+      }
     }
+
+    const now = Date.now();
     const existingNode = this.nodes.get(key);
     if (existingNode) {
       existingNode.connected = true;
-      existingNode.lastHeartbeatMs = Date.now();
+      existingNode.lastHeartbeatMs = now;
+      this.touchNode(key, existingNode);
     } else {
       this.registerCapabilities(userId, null, { nodeId });
+      const created = this.nodes.get(key);
+      if (created) created.connected = true;
     }
-    res.write(`event: ready\ndata: ${JSON.stringify({ nodeId, connectedAtMs: Date.now() })}\n\n`);
+
+    const onEndOrError = () => this.cleanupStream(key, res);
+    res.on('close', onEndOrError);
+    res.on('error', onEndOrError);
+
+    try {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      });
+      res.write(`event: ready\ndata: ${JSON.stringify({ nodeId, connectedAtMs: now })}\n\n`);
+    } catch {
+      const nd = this.nodes.get(key);
+      if (nd) nd.connected = false;
+      return;
+    }
+
     const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        this.cleanupStream(key, res);
+        return;
+      }
       try {
         res.write(`: keepalive ${Date.now()}\n\n`);
         const nd = this.nodes.get(key);
-        if (nd) nd.lastHeartbeatMs = Date.now();
+        if (nd) {
+          nd.lastHeartbeatMs = Date.now();
+          this.touchNode(key, nd);
+        }
       } catch {
-        clearInterval(heartbeat);
+        this.cleanupStream(key, res);
       }
     }, 20_000);
     heartbeat.unref?.();
     this.streams.set(key, { nodeId, userId, res, heartbeat });
-    res.on('close', () => {
-      const cur = this.streams.get(key);
-      if (cur?.res === res) {
-        clearInterval(cur.heartbeat);
-        this.streams.delete(key);
-        const nd = this.nodes.get(key);
-        if (nd) nd.connected = false;
-      }
-    });
   }
 
   async dispatchExec(params: {
@@ -117,14 +205,20 @@ export class LocalExecBridge {
     cwd?: string;
     timeoutMs?: number;
   }): Promise<Record<string, unknown>> {
-    const targetNodeId =
-      params.nodeId?.trim() ||
-      [...this.streams.values()].find((s) => s.userId === params.userId)?.nodeId;
+    const requestedNodeId = params.nodeId?.trim();
+    const targetNodeId = requestedNodeId
+      ? requestedNodeId.slice(0, MAX_NODE_ID_LEN)
+      : [...this.streams.values()].find((s) => s.userId === params.userId)?.nodeId;
     if (!targetNodeId) {
       throw notFound('no connected local-exec desktop node for user');
     }
-    const stream = this.streams.get(nodeKey(params.userId, targetNodeId));
+    const key = nodeKey(params.userId, targetNodeId);
+    const stream = this.streams.get(key);
     if (!stream || stream.userId !== params.userId) {
+      throw notFound(`local-exec node offline: ${targetNodeId}`);
+    }
+    if (stream.res.writableEnded || stream.res.destroyed) {
+      this.cleanupStream(key, stream.res);
       throw notFound(`local-exec node offline: ${targetNodeId}`);
     }
 
@@ -134,10 +228,12 @@ export class LocalExecBridge {
     return await new Promise<Record<string, unknown>>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
-        try {
-          stream.res.write(`event: cancel\ndata: ${JSON.stringify({ requestId, reason: 'timeout' })}\n\n`);
-        } catch {
-          // ignore
+        if (!stream.res.writableEnded && !stream.res.destroyed) {
+          try {
+            stream.res.write(`event: cancel\ndata: ${JSON.stringify({ requestId, reason: 'timeout' })}\n\n`);
+          } catch {
+            // ignore
+          }
         }
         resolve({ ok: false, requestId, timedOut: true, error: `local-exec timeout after ${timeoutMs}ms` });
       }, timeoutMs);
@@ -151,14 +247,25 @@ export class LocalExecBridge {
         timer,
       });
 
-      stream.res.write(
-        `event: exec\ndata: ${JSON.stringify({
+      try {
+        stream.res.write(
+          `event: exec\ndata: ${JSON.stringify({
+            requestId,
+            command: params.command,
+            ...(params.cwd ? { cwd: params.cwd } : {}),
+            timeoutMs,
+          })}\n\n`,
+        );
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(requestId);
+        this.cleanupStream(key, stream.res);
+        resolve({
+          ok: false,
           requestId,
-          command: params.command,
-          ...(params.cwd ? { cwd: params.cwd } : {}),
-          timeoutMs,
-        })}\n\n`,
-      );
+          error: `local-exec stream write failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
     });
   }
 

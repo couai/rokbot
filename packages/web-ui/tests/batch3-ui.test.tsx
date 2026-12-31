@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { DEFAULT_SPOTLIGHT_SHORTCUT, ShortcutRecorder } from '../src/components/settings/ShortcutRecorder';
 import { CanvasViewerModal } from '../src/components/canvas/CanvasViewerModal';
 import { PopoutWorkbenchShell } from '../src/components/workspace/PopoutWorkbenchShell';
@@ -193,6 +193,60 @@ describe('Batch 3: CanvasViewerModal missing connector banner & annotations', ()
         }),
       );
     });
+  });
+
+  it('ignores rokbot-canvas-selection messages from unrelated windows and accepts iframe contentWindow only', async () => {
+    vi.spyOn(api, 'getCanvas').mockResolvedValue({
+      canvas: {
+        id: 'cnv-12345678',
+        title: 'Team Ops',
+        html: '<div>Hello Canvas</div>',
+        visibility: 'private',
+        version: 1,
+        requiredConnectors: [],
+      },
+    } as never);
+    vi.spyOn(api, 'listCanvasAnnotations').mockResolvedValue([] as never);
+
+    render(
+      <CanvasViewerModal
+        open
+        canvasId="cnv-12345678"
+        initialTitle="Team Ops"
+        initialHtml="<div>Hello Canvas</div>"
+        onClose={() => {}}
+      />,
+    );
+
+    const iframe = await screen.findByTestId('canvas-preview-iframe') as HTMLIFrameElement;
+
+    // Unrelated window source (or null) must be ignored
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'rokbot-canvas-selection', text: 'Spoofed selection' },
+          source: window,
+        }),
+      );
+    });
+    expect(screen.queryByTestId('canvas-selection-comment-pill')).toBeNull();
+
+    // Message from the actual iframe contentWindow is accepted
+    const fakeIframeWin = {} as Window;
+    Object.defineProperty(iframe, 'contentWindow', { value: fakeIframeWin, configurable: true });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'rokbot-canvas-selection', text: 'Legit selection' },
+          source: fakeIframeWin,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('canvas-selection-comment-pill')).toBeTruthy();
+    });
+    expect(screen.getByTestId('canvas-selection-comment-pill').textContent).toContain('Legit selection');
   });
 });
 

@@ -129,13 +129,15 @@ export function mapPluginRow(row: Record<string, unknown>): InstalledPluginRecor
   };
 }
 
+const DANGEROUS_CONFIG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function validateConfigValues(manifest: PluginManifest | null, candidate: Record<string, unknown>): Record<string, unknown> {
   const schemaMap = new Map((manifest?.configSchema ?? []).map((f) => [f.key, f]));
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(candidate)) {
+    if (DANGEROUS_CONFIG_KEYS.has(k)) continue;
     const field = schemaMap.get(k);
     if (!field) {
-      out[k] = v;
       continue;
     }
     if (field.type === 'boolean') {

@@ -3,6 +3,9 @@ import type { ConnectorCatalogItem, ConnectorToolDef } from '@rokbot/protocol';
 export interface DeclarativeHttpActionDef {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   urlTemplate: string;
+  description?: string;
+  parameters?: Record<string, unknown>;
+  readOnlyHint?: boolean;
   headers?: Record<string, string>;
   queryParams?: Record<string, string>;
   bodyTemplate?: unknown;

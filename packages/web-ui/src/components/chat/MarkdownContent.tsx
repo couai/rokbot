@@ -25,6 +25,7 @@ import {
 import { parseRokBotInAppUri, type AgentSummary } from '@rokbot/protocol';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
+import { getSafeHttpUrl } from '@/lib/url-safety';
 import {
   clearLinkFaviconCacheForTesting,
   getSafeOrigin,
@@ -786,6 +787,55 @@ const REMARK_PLUGINS_MATH = [remarkGfm, remarkSafeMath, remarkHtmlBr];
 const REHYPE_PLUGINS_BASE = [] as const;
 const REHYPE_PLUGINS_MATH = [[rehypeKatex, { strict: false, throwOnError: false }]] as const;
 const EMPTY_AGENTS_MD: AgentSummary[] = [];
+
+let lastRosterAgentsRef: readonly AgentSummary[] | null = null;
+let lastStableMarkdownAgents: AgentSummary[] = EMPTY_AGENTS_MD;
+
+function areAgentVisualIdentitiesEqual(
+  prev: readonly AgentSummary[],
+  next: readonly AgentSummary[],
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (a === b) continue;
+    const ea = a as { avatarStyle?: string; avatarVersion?: string | number | null };
+    const eb = b as { avatarStyle?: string; avatarVersion?: string | number | null };
+    if (
+      a.id !== b.id ||
+      a.name !== b.name ||
+      (a.avatarColor ?? '') !== (b.avatarColor ?? '') ||
+      (a.avatarShape ?? '') !== (b.avatarShape ?? '') ||
+      (ea.avatarStyle ?? '') !== (eb.avatarStyle ?? '') ||
+      (a.avatarUrl ?? '') !== (b.avatarUrl ?? '') ||
+      (ea.avatarVersion ?? '') !== (eb.avatarVersion ?? '')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function selectStableMarkdownAgents(s: { agents: AgentSummary[] }): AgentSummary[] {
+  const raw = s.agents;
+  if (raw.length === 0) {
+    lastRosterAgentsRef = raw;
+    lastStableMarkdownAgents = EMPTY_AGENTS_MD;
+    return EMPTY_AGENTS_MD;
+  }
+  if (raw === lastRosterAgentsRef) {
+    return lastStableMarkdownAgents;
+  }
+  if (areAgentVisualIdentitiesEqual(lastStableMarkdownAgents, raw)) {
+    lastRosterAgentsRef = raw;
+    return lastStableMarkdownAgents;
+  }
+  lastRosterAgentsRef = raw;
+  lastStableMarkdownAgents = raw;
+  return lastStableMarkdownAgents;
+}
 
 function hasMathDelimiters(text: string): boolean {
   return text.includes('$') || text.includes('\\(') || text.includes('\\[');
@@ -1910,6 +1960,7 @@ type LinkPreviewData = {
   faviconDataUrl?: string;
 };
 
+const HOVER_LINK_PREVIEW_CACHE_MAX = 256;
 const hoverLinkPreviewCache = new Map<string, LinkPreviewData | null>();
 const hoverLinkPreviewInflight = new Map<string, Promise<LinkPreviewData | null>>();
 const originAutoPreviewAttempted = new Map<string, number>();
@@ -1917,6 +1968,26 @@ const ORIGIN_AUTO_PREVIEW_TTL_MS = 10 * 60_000;
 let hoverActiveFetches = 0;
 const hoverFetchQueue: Array<() => void> = [];
 const MAX_HOVER_CONCURRENCY = 4;
+
+function getHoverLinkPreviewCached(
+  url: string,
+): { hit: true; value: LinkPreviewData | null } | { hit: false } {
+  if (!hoverLinkPreviewCache.has(url)) return { hit: false };
+  const value = hoverLinkPreviewCache.get(url) ?? null;
+  hoverLinkPreviewCache.delete(url);
+  hoverLinkPreviewCache.set(url, value);
+  return { hit: true, value };
+}
+
+function setHoverLinkPreviewCached(url: string, value: LinkPreviewData | null): void {
+  if (hoverLinkPreviewCache.has(url)) {
+    hoverLinkPreviewCache.delete(url);
+  } else if (hoverLinkPreviewCache.size >= HOVER_LINK_PREVIEW_CACHE_MAX) {
+    const oldest = hoverLinkPreviewCache.keys().next().value;
+    if (oldest !== undefined) hoverLinkPreviewCache.delete(oldest);
+  }
+  hoverLinkPreviewCache.set(url, value);
+}
 
 function hasAttemptedOriginAutoPreview(origin: string): boolean {
   const expiresAt = originAutoPreviewAttempted.get(origin);
@@ -1939,6 +2010,18 @@ export function clearHoverLinkPreviewCacheForTesting(): void {
   hoverLinkPreviewInflight.clear();
   originAutoPreviewAttempted.clear();
   clearLinkFaviconCacheForTesting();
+}
+
+export function getHoverLinkPreviewCacheStatsForTesting(): {
+  size: number;
+  maxSize: number;
+  keys: string[];
+} {
+  return {
+    size: hoverLinkPreviewCache.size,
+    maxSize: HOVER_LINK_PREVIEW_CACHE_MAX,
+    keys: Array.from(hoverLinkPreviewCache.keys()),
+  };
 }
 
 function isDirectImageUrl(rawUrl: string): boolean {
@@ -2029,8 +2112,9 @@ function unwrapLinkPreviewPayload(res: unknown): LinkPreviewData | null {
 }
 
 function fetchHoverLinkPreview(url: string): Promise<LinkPreviewData | null> {
-  if (hoverLinkPreviewCache.has(url)) {
-    return Promise.resolve(hoverLinkPreviewCache.get(url) ?? null);
+  const cached = getHoverLinkPreviewCached(url);
+  if (cached.hit) {
+    return Promise.resolve(cached.value);
   }
   const existing = hoverLinkPreviewInflight.get(url);
   if (existing) return existing;
@@ -2039,7 +2123,7 @@ function fetchHoverLinkPreview(url: string): Promise<LinkPreviewData | null> {
       .getLinkPreview(url)
       .then((res) => {
         const useful = unwrapLinkPreviewPayload(res);
-        hoverLinkPreviewCache.set(url, useful);
+        setHoverLinkPreviewCached(url, useful);
         if (useful?.faviconDataUrl) {
           const origin = getSafeOrigin(url);
           if (origin) seedOriginFavicon(origin, useful.faviconDataUrl);
@@ -2047,7 +2131,7 @@ function fetchHoverLinkPreview(url: string): Promise<LinkPreviewData | null> {
         return useful;
       })
       .catch(() => {
-        hoverLinkPreviewCache.set(url, null);
+        setHoverLinkPreviewCached(url, null);
         return null;
       })
       .finally(() => {
@@ -2058,7 +2142,7 @@ function fetchHoverLinkPreview(url: string): Promise<LinkPreviewData | null> {
   return p;
 }
 
-const WebLinkWithHoverCard: React.FC<{
+export const WebLinkWithHoverCard: React.FC<{
   href: string;
   rawLabel: string;
   children: React.ReactNode;
@@ -2066,6 +2150,7 @@ const WebLinkWithHoverCard: React.FC<{
   streaming?: boolean;
   menuHandlers: ReturnType<() => Record<string, unknown>>;
 }> = ({ href, rawLabel, children, isHttpUrl, streaming = false, menuHandlers }) => {
+  const safeHref = getSafeHttpUrl(href);
   const anchorRef = useRef<HTMLAnchorElement>(null);
   const cardRef = useRef<HTMLAnchorElement>(null);
   const openTimerRef = useRef<number | null>(null);
@@ -2073,7 +2158,11 @@ const WebLinkWithHoverCard: React.FC<{
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [heroBroken, setHeroBroken] = useState(false);
-  const [preview, setPreview] = useState<LinkPreviewData | null>(() => hoverLinkPreviewCache.get(href) ?? null);
+  const [preview, setPreview] = useState<LinkPreviewData | null>(() => {
+    if (!safeHref) return null;
+    const cached = getHoverLinkPreviewCached(safeHref);
+    return cached.hit ? cached.value : null;
+  });
   const [coords, setCoords] = useState<{ left: number; top: number; above: boolean }>({
     left: 0,
     top: 0,
@@ -2084,14 +2173,14 @@ const WebLinkWithHoverCard: React.FC<{
     !rawLabel.trim() ||
     rawLabel.trim() === href ||
     /^https?:\/\//i.test(rawLabel.trim());
-  const compactLabel = isHttpUrl ? formatCompactWebLinkLabel(href, rawLabel) : '';
-  const safeCanPreview = isHttpUrl && canPreviewHoverUrl(href);
-  const directMediaImage = safeCanPreview && isDirectImageUrl(href) ? href : '';
-  const directMediaVideo = safeCanPreview && isDirectVideoUrl(href) ? href : '';
+  const compactLabel = isHttpUrl && safeHref ? formatCompactWebLinkLabel(safeHref, rawLabel) : '';
+  const safeCanPreview = Boolean(safeHref) && isHttpUrl && canPreviewHoverUrl(safeHref!);
+  const directMediaImage = safeCanPreview && safeHref && isDirectImageUrl(safeHref) ? safeHref : '';
+  const directMediaVideo = safeCanPreview && safeHref && isDirectVideoUrl(safeHref) ? safeHref : '';
   const rawHeroImage = preview?.imageDataUrl || preview?.imageUrl || directMediaImage || '';
   const heroImage = !heroBroken ? rawHeroImage : '';
   const isTouch = isCoarseTouchDevice();
-  const origin = safeCanPreview ? getSafeOrigin(href) : '';
+  const origin = safeCanPreview && safeHref ? getSafeOrigin(safeHref) : '';
   const { src: siteIcon, reportError: handleFaviconError } = useVerifiedFavicon(
     origin,
     preview?.faviconDataUrl,
@@ -2114,15 +2203,15 @@ const WebLinkWithHoverCard: React.FC<{
   // Automatically fetch link preview & favicon on mount so inline favicons appear immediately without hovering.
   useEffect(() => {
     setHeroBroken(false);
-    if (!safeCanPreview) {
+    if (!safeCanPreview || !safeHref) {
       setPreview(null);
       return;
     }
-    if (hoverLinkPreviewCache.has(href)) {
-      const cached = hoverLinkPreviewCache.get(href) ?? null;
-      setPreview(cached);
-      if (cached?.faviconDataUrl && origin) {
-        seedOriginFavicon(origin, cached.faviconDataUrl);
+    const cached = getHoverLinkPreviewCached(safeHref);
+    if (cached.hit) {
+      setPreview(cached.value);
+      if (cached.value?.faviconDataUrl && origin) {
+        seedOriginFavicon(origin, cached.value.faviconDataUrl);
       }
       return;
     }
@@ -2132,7 +2221,7 @@ const WebLinkWithHoverCard: React.FC<{
     if (origin) markOriginAutoPreviewAttempted(origin);
     let cancelled = false;
     setLoading(true);
-    void fetchHoverLinkPreview(href)
+    void fetchHoverLinkPreview(safeHref)
       .then((res) => {
         if (!cancelled && res) setPreview(res);
       })
@@ -2142,7 +2231,7 @@ const WebLinkWithHoverCard: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [href, safeCanPreview, origin, streaming, isTouch]);
+  }, [safeHref, safeCanPreview, origin, streaming, isTouch]);
 
   const recalcPosition = useCallback(() => {
     const rect = anchorRef.current?.getBoundingClientRect();
@@ -2162,7 +2251,7 @@ const WebLinkWithHoverCard: React.FC<{
   }, [open, preview, loading, recalcPosition]);
 
   const positionAndOpen = () => {
-    if (!safeCanPreview) return;
+    if (!safeCanPreview || !safeHref) return;
     if (
       typeof window !== 'undefined' &&
       window.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches
@@ -2171,9 +2260,12 @@ const WebLinkWithHoverCard: React.FC<{
     }
     recalcPosition();
     setOpen(true);
-    if (!hoverLinkPreviewCache.has(href)) {
+    const cached = getHoverLinkPreviewCached(safeHref);
+    if (cached.hit) {
+      setPreview(cached.value);
+    } else {
       setLoading(true);
-      void fetchHoverLinkPreview(href)
+      void fetchHoverLinkPreview(safeHref)
         .then((res) => {
           if (res) setPreview(res);
         })
@@ -2194,18 +2286,29 @@ const WebLinkWithHoverCard: React.FC<{
   };
 
   const displayHost = (() => {
+    if (!safeHref) return compactLabel || href;
     try {
-      return new URL(href).hostname.replace(/^www\./i, '');
+      return new URL(safeHref).hostname.replace(/^www\./i, '');
     } catch {
-      return compactLabel || href;
+      return compactLabel || safeHref;
     }
   })();
+
+  if (!safeHref) {
+    return (
+      <span data-testid="markdown-unsafe-link" className="text-[var(--rok-text-secondary)]">
+        {children}
+      </span>
+    );
+  }
+
+  const safeCardHref = getSafeHttpUrl(preview?.canonicalUrl) ?? safeHref;
 
   return (
     <>
       <a
         ref={anchorRef}
-        href={href}
+        href={safeHref}
         target="_blank"
         rel="noopener noreferrer"
         onMouseEnter={handleEnter}
@@ -2232,7 +2335,7 @@ const WebLinkWithHoverCard: React.FC<{
         createPortal(
           <a
             ref={cardRef}
-            href={preview?.canonicalUrl || href}
+            href={safeCardHref}
             target="_blank"
             rel="noopener noreferrer"
             data-testid="link-hover-preview-card"
@@ -2977,19 +3080,9 @@ const MarkdownContentInner: React.FC<{
       content.includes('://plugins/'),
     [content],
   );
-  const agentsIdentityKey = useRosterStore((s) => {
-    if (!needsAgents) return '';
-    return s.agents
-      .map((a) => {
-        const ext = a as { avatarStyle?: string; avatarVersion?: string | number | null };
-        return `${a.id}|${a.name}|${a.avatarColor ?? ''}|${a.avatarShape ?? ''}|${ext.avatarStyle ?? ''}|${a.avatarUrl ?? ''}|${ext.avatarVersion ?? ''}`;
-      })
-      .join(';');
-  });
-  const agents = useMemo(() => {
-    if (!needsAgents || !agentsIdentityKey) return EMPTY_AGENTS_MD;
-    return useRosterStore.getState().agents;
-  }, [needsAgents, agentsIdentityKey]);
+  const agents = useRosterStore((s) =>
+    needsAgents ? selectStableMarkdownAgents(s) : EMPTY_AGENTS_MD,
+  );
   const { runtime: pluginRuntime } = usePluginRuntime(undefined, { enabled: hasPluginScopedLink });
   const activePluginRules = useMemo(
     () =>
@@ -3063,11 +3156,17 @@ const MarkdownContentInner: React.FC<{
   const openLinkFromMenu = useCallback(
     (menu: LinkContextMenuState) => {
       if (menu.kind === 'web') {
-        window.open(menu.href, '_blank', 'noopener,noreferrer');
+        const safeUrl = getSafeHttpUrl(menu.href);
+        if (safeUrl) {
+          window.open(safeUrl, '_blank', 'noopener,noreferrer');
+        }
         return;
       }
       if (!routeInAppDeepLink(menu.href, menu.label, activePluginRules)) {
-        window.open(menu.href, '_blank', 'noopener,noreferrer');
+        const safeUrl = getSafeHttpUrl(menu.href);
+        if (safeUrl) {
+          window.open(safeUrl, '_blank', 'noopener,noreferrer');
+        }
       }
     },
     [activePluginRules],

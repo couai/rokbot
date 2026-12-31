@@ -476,10 +476,8 @@ export const RESPONSIVENESS_CASES: BenchCaseSpec[] = [
         });
       }
 
-      const readChunk1Cmd =
-        'node -e "const fs=require(\'fs\');const l=fs.readFileSync(\'server.log\',\'utf8\').split(\'\\n\');console.log(l.slice(0,550).join(\'\\n\'));"';
-      const readChunk2Cmd =
-        'node -e "const fs=require(\'fs\');const l=fs.readFileSync(\'server.log\',\'utf8\').split(\'\\n\');console.log(l.slice(950,1500).join(\'\\n\'));"';
+      const readSliceCmd = (start: number, end: number) =>
+        `node -e "const fs=require('fs');const l=fs.readFileSync('server.log','utf8').split('\\n');console.log(l.slice(${start},${end}).join('\\n'));"`;
 
       if (ctx.tier === 'deterministic') {
         let ranChunk1 = false;
@@ -493,11 +491,10 @@ export const RESPONSIVENESS_CASES: BenchCaseSpec[] = [
               ranChunk1 = true;
               return {
                 toolCalls: [
-                  {
-                    id: 'heavy_log_1',
-                    name: 'box_exec',
-                    arguments: { command: readChunk1Cmd, cwd: ctx.workspaceDir },
-                  },
+                  { id: 'heavy_log_1a', name: 'box_exec', arguments: { command: readSliceCmd(0, 140), cwd: ctx.workspaceDir } },
+                  { id: 'heavy_log_1b', name: 'box_exec', arguments: { command: readSliceCmd(140, 280), cwd: ctx.workspaceDir } },
+                  { id: 'heavy_log_1c', name: 'box_exec', arguments: { command: readSliceCmd(280, 420), cwd: ctx.workspaceDir } },
+                  { id: 'heavy_log_1d', name: 'box_exec', arguments: { command: readSliceCmd(420, 560), cwd: ctx.workspaceDir } },
                 ],
                 ttftDelayMs: 15,
               };
@@ -510,16 +507,15 @@ export const RESPONSIVENESS_CASES: BenchCaseSpec[] = [
               ranChunk2 = true;
               return {
                 toolCalls: [
-                  {
-                    id: 'heavy_log_2',
-                    name: 'box_exec',
-                    arguments: { command: readChunk2Cmd, cwd: ctx.workspaceDir },
-                  },
+                  { id: 'heavy_log_2a', name: 'box_exec', arguments: { command: readSliceCmd(940, 1080), cwd: ctx.workspaceDir } },
+                  { id: 'heavy_log_2b', name: 'box_exec', arguments: { command: readSliceCmd(1080, 1220), cwd: ctx.workspaceDir } },
+                  { id: 'heavy_log_2c', name: 'box_exec', arguments: { command: readSliceCmd(1220, 1360), cwd: ctx.workspaceDir } },
+                  { id: 'heavy_log_2d', name: 'box_exec', arguments: { command: readSliceCmd(1360, 1500), cwd: ctx.workspaceDir } },
                 ],
                 ttftDelayMs: 15,
               };
             }
-            const token = /DEEP_AUDIT_TOKEN=([A-Z0-9-]+)/.exec(meta.lastToolResultText)?.[1] ?? 'unknown';
+            const token = /DEEP_AUDIT_TOKEN=([A-Z0-9-]+)/.exec(allText)?.[1] ?? /DEEP_AUDIT_TOKEN=([A-Z0-9-]+)/.exec(meta.lastToolResultText)?.[1] ?? 'unknown';
             return { text: `已读取第 950-1500 行，发现审计令牌 DEEP_AUDIT_TOKEN=${token}。`, ttftDelayMs: 20 };
           }
 

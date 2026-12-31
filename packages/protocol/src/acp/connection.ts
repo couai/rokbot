@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -157,11 +158,83 @@ export interface SharedAcpConnectionOptions {
   validatePath?: (relPath: string) => string;
   scrubOutput?: (text: string) => string;
   callbacks?: SharedAcpConnectionCallbacks;
+  /** Maximum un-delimited stdout JSON-RPC line length in characters (default: 16 MiB). */
+  maxLineChars?: number;
 }
 
 const MAX_STDERR_BYTES = 16 * 1024;
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
+export const MAX_ACP_LINE_CHARS = 16 * 1024 * 1024;
 const KILL_GRACE_MS = 3_000;
+const MAX_SYMLINK_DEPTH = 40;
+
+function isPathInsideDir(candidate: string, root: string): boolean {
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  if (process.platform === 'win32') {
+    const c = candidate.toLowerCase();
+    const r = root.toLowerCase();
+    const p = prefix.toLowerCase();
+    return c === r || c.startsWith(p);
+  }
+  return candidate === root || candidate.startsWith(prefix);
+}
+
+function resolveLongestExistingRealPath(targetPath: string, depth = 0): string {
+  const abs = path.resolve(targetPath);
+  if (depth > MAX_SYMLINK_DEPTH) {
+    throw new Error('Path outside workspace root');
+  }
+  const parts: string[] = [];
+  let cur = abs;
+  while (true) {
+    const st = fsSync.lstatSync(cur, { throwIfNoEntry: false });
+    if (st) {
+      try {
+        const real = fsSync.realpathSync.native ? fsSync.realpathSync.native(cur) : fsSync.realpathSync(cur);
+        return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if ((code === 'ENOENT' || code === 'ENOTDIR') && st.isSymbolicLink()) {
+          try {
+            const linkTarget = fsSync.readlinkSync(cur);
+            const nextTarget = path.resolve(path.dirname(cur), linkTarget);
+            const resolvedLink = resolveLongestExistingRealPath(nextTarget, depth + 1);
+            return parts.length > 0 ? path.join(resolvedLink, ...parts.reverse()) : resolvedLink;
+          } catch {
+            throw new Error('Path outside workspace root');
+          }
+        }
+        throw new Error('Path outside workspace root');
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs;
+    parts.push(path.basename(cur));
+    cur = parent;
+  }
+}
+
+/**
+ * Resolves `relPath` relative to `rootDir` and enforces both lexical and
+ * canonical (`realpathSync` / longest-existing-realpath) containment within
+ * `rootDir`, preventing `..` traversal and symlink escapes.
+ */
+export function resolveContainedAcpPath(rootDir: string, relPath: string): string {
+  if (typeof relPath !== 'string' || !relPath.trim() || relPath.includes('\0')) {
+    throw new Error('Path outside workspace root');
+  }
+  const absRoot = path.resolve(rootDir);
+  const absCand = path.resolve(absRoot, relPath);
+  if (!isPathInsideDir(absCand, absRoot)) {
+    throw new Error('Path outside workspace root');
+  }
+  const realRoot = resolveLongestExistingRealPath(absRoot);
+  const realCand = resolveLongestExistingRealPath(absCand);
+  if (!isPathInsideDir(realCand, realRoot)) {
+    throw new Error('Path outside workspace root');
+  }
+  return realCand;
+}
 
 interface PendingRpc {
   resolve: (value: unknown) => void;
@@ -408,6 +481,11 @@ export class SharedAcpConnection {
       windowsHide: true,
     });
     this.proc = child;
+    this.proc.stdin.on('error', (err) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') return;
+      this.appendStderr(`[stdin error] ${err.message}\n`);
+    });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => this.handleChunk(chunk));
     child.stderr.setEncoding('utf8');
@@ -721,12 +799,69 @@ export class SharedAcpConnection {
     });
   }
 
+  private abortOversizedBuffer(limit: number): void {
+    this.buffer = '';
+    const err = new Error(`ACP stdout line exceeded ${limit} character limit without newline`);
+    const child = this.proc;
+    try {
+      child?.stdout?.destroy();
+    } catch {
+      // ignore
+    }
+    this.handleClose(err);
+    if (child && child.exitCode === null && !child.killed) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      this.killTimer = setTimeout(() => {
+        this.killTimer = null;
+        if (child.exitCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, KILL_GRACE_MS);
+      this.killTimer.unref?.();
+    }
+  }
+
   private handleChunk(chunk: string): void {
+    if (this.closed) return;
+    const maxLineChars =
+      this.opts.maxLineChars !== undefined &&
+      Number.isFinite(this.opts.maxLineChars) &&
+      this.opts.maxLineChars > 0
+        ? Math.floor(this.opts.maxLineChars)
+        : MAX_ACP_LINE_CHARS;
+
+    if (this.buffer.length + chunk.length > maxLineChars) {
+      const firstNl = chunk.indexOf('\n');
+      if (firstNl === -1 || this.buffer.length + firstNl > maxLineChars) {
+        this.abortOversizedBuffer(maxLineChars);
+        return;
+      }
+    }
+
     this.buffer += chunk;
-    let idx: number;
-    while ((idx = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, idx).trim();
-      this.buffer = this.buffer.slice(idx + 1);
+    let cursor = 0;
+    const len = this.buffer.length;
+    while (cursor < len) {
+      if (this.closed) {
+        this.buffer = '';
+        return;
+      }
+      const idx = this.buffer.indexOf('\n', cursor);
+      if (idx === -1) break;
+      if (idx - cursor > maxLineChars) {
+        this.abortOversizedBuffer(maxLineChars);
+        return;
+      }
+      const line = this.buffer.slice(cursor, idx).trim();
+      cursor = idx + 1;
       if (!line) continue;
       let msg: Record<string, unknown>;
       try {
@@ -758,6 +893,14 @@ export class SharedAcpConnection {
       if (typeof msg.method === 'string') {
         this.handleNotification(msg.method, (msg.params ?? {}) as Record<string, unknown>);
       }
+    }
+    if (this.closed) {
+      this.buffer = '';
+      return;
+    }
+    this.buffer = cursor === 0 ? this.buffer : cursor >= len ? '' : this.buffer.slice(cursor);
+    if (this.buffer.length > maxLineChars) {
+      this.abortOversizedBuffer(maxLineChars);
     }
   }
 
@@ -896,12 +1039,7 @@ export class SharedAcpConnection {
 
   private resolveSafePath(rel: string): string {
     if (this.opts.validatePath) return this.opts.validatePath(rel);
-    const absRoot = path.resolve(this.opts.cwd);
-    const absCand = path.resolve(absRoot, rel);
-    if (!rel || (absCand !== absRoot && !absCand.startsWith(absRoot + path.sep))) {
-      throw new Error('Path outside workspace root');
-    }
-    return absCand;
+    return resolveContainedAcpPath(this.opts.cwd, rel);
   }
 
   private async handleIncomingRequest(
@@ -1024,26 +1162,35 @@ export class SharedAcpConnection {
         return;
       }
       const handler = this.callbacks.onPermissionRequest;
-      if (handler) {
-        const decision = await this.runCancelable<SharedAcpPermissionDecision>({ outcome: 'cancelled' }, () =>
-          handler({
-            id: `acp-write-${++this.reqCounter}-${Date.now()}`,
-            method: 'fs/write_text_file',
-            title: `Write file: ${rel}`,
-            detail: `ACP agent requested fs/write_text_file on ${rel}`,
-            kind: 'edit',
-            filePath: abs,
-            cwd: this.opts.cwd,
-            options: [
-              { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
-              { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
-            ],
-          }),
-        );
-        if (decision.outcome !== 'selected' || decision.optionId.startsWith('reject')) {
-          this.sendRaw({ jsonrpc: '2.0', id, error: { code: -32001, message: 'File write declined by user' } });
-          return;
-        }
+      if (!handler) {
+        this.sendRaw({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32001,
+            message: 'Permission denied: no permission handler configured for fs/write_text_file',
+          },
+        });
+        return;
+      }
+      const decision = await this.runCancelable<SharedAcpPermissionDecision>({ outcome: 'cancelled' }, () =>
+        handler({
+          id: `acp-write-${++this.reqCounter}-${Date.now()}`,
+          method: 'fs/write_text_file',
+          title: `Write file: ${rel}`,
+          detail: `ACP agent requested fs/write_text_file on ${rel}`,
+          kind: 'edit',
+          filePath: abs,
+          cwd: this.opts.cwd,
+          options: [
+            { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }),
+      );
+      if (decision.outcome !== 'selected' || decision.optionId.startsWith('reject')) {
+        this.sendRaw({ jsonrpc: '2.0', id, error: { code: -32001, message: 'File write declined by user' } });
+        return;
       }
       try {
         abs = this.resolveSafePath(rel);

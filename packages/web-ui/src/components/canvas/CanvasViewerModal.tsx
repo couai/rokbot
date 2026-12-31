@@ -192,6 +192,7 @@ export const CanvasViewerModal: React.FC<CanvasViewerModalProps> = ({
   const [selectionHint, setSelectionHint] = useState<{ text: string; rectPct?: AnnotationRectPct | null } | null>(null);
   const [annBusy, setAnnBusy] = useState(false);
   const shareRef = useRef<HTMLDivElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const pointerHandledRef = useRef(false);
   const openConnectors = useUiStore((s) => s.openConnectors);
 
@@ -329,6 +330,8 @@ export const CanvasViewerModal: React.FC<CanvasViewerModalProps> = ({
   useEffect(() => {
     if (!open) return;
     const onMessage = (ev: MessageEvent) => {
+      const iframeWin = iframeRef.current?.contentWindow;
+      if (!iframeWin || ev.source !== iframeWin) return;
       const data = ev.data as { type?: string; text?: string; rectPct?: AnnotationRectPct | null } | null;
       if (!data || data.type !== 'rokbot-canvas-selection') return;
       const text = typeof data.text === 'string' ? data.text.trim() : '';
@@ -703,6 +706,7 @@ export const CanvasViewerModal: React.FC<CanvasViewerModalProps> = ({
             </div>
           ) : srcDoc ? (
             <iframe
+              ref={iframeRef}
               key={`canvas-modal-srcdoc-${meta.id}-${effectiveTheme}`}
               data-testid="canvas-preview-iframe"
               title={meta.title}
@@ -712,6 +716,7 @@ export const CanvasViewerModal: React.FC<CanvasViewerModalProps> = ({
             />
           ) : resolvedFrameUrl && !canManageCanvas ? (
             <iframe
+              ref={iframeRef}
               key={`canvas-modal-url-${meta.id}`}
               data-testid="canvas-preview-iframe"
               title={meta.title}

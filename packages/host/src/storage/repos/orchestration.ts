@@ -106,18 +106,20 @@ export function deleteSubagentSession(self: OrchestrationStore, id: string): boo
 }
 
 export function pruneOldSubagentSessions(self: OrchestrationStore, parentAgentId: string, keep = 50): number {
-  const rows = self.db
-    .prepare(
-      `SELECT id FROM subagent_sessions
-       WHERE parent_agent_id = ? AND status != 'running'
-       ORDER BY COALESCE(ended_at_ms, updated_at_ms) DESC
-       LIMIT -1 OFFSET ?`,
-    )
-    .all(parentAgentId, Math.max(5, keep)) as Array<{ id: string }>;
-  if (rows.length === 0) return 0;
-  const del = self.db.prepare('DELETE FROM subagent_sessions WHERE id = ?');
-  for (const r of rows) del.run(r.id);
-  return rows.length;
+  return self.db.transaction(() => {
+    const rows = self.db
+      .prepare(
+        `SELECT id FROM subagent_sessions
+         WHERE parent_agent_id = ? AND status != 'running'
+         ORDER BY COALESCE(ended_at_ms, updated_at_ms) DESC
+         LIMIT -1 OFFSET ?`,
+      )
+      .all(parentAgentId, Math.max(5, keep)) as Array<{ id: string }>;
+    if (rows.length === 0) return 0;
+    const del = self.db.prepare('DELETE FROM subagent_sessions WHERE id = ?');
+    for (const r of rows) del.run(r.id);
+    return rows.length;
+  })();
 }
 
 function mapTeamTaskRow(self: OrchestrationStore, r: Record<string, unknown>): TeamTaskRow {
@@ -476,19 +478,26 @@ export function listTurnFileSnapshots(self: OrchestrationStore, agentId: string,
   }));
 }
 
+const SNAPSHOT_IN_CHUNK_SIZE = 400;
+
 export function listTurnFileSnapshotsForRequests(self: OrchestrationStore, agentId: string, requestIds: readonly string[]): TurnFileSnapshotRow[] {
   const unique = [...new Set(requestIds.map((x) => String(x).trim()).filter(Boolean))];
   if (unique.length === 0) return [];
-  const placeholders = unique.map(() => '?').join(', ');
-  const rows = self.db
-    .prepare(
-      `SELECT id, agent_id, request_id, file_path, existed, workspace_only, before_content_b64, before_sha256, after_sha256, created_at_ms
-       FROM turn_file_snapshots
-       WHERE agent_id = ? AND request_id IN (${placeholders})
-       ORDER BY created_at_ms ASC`,
-    )
-    .all(agentId, ...unique) as Array<Record<string, unknown>>;
-  return rows.map((r) => ({
+  const allRows: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < unique.length; i += SNAPSHOT_IN_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + SNAPSHOT_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = self.db
+      .prepare(
+        `SELECT id, agent_id, request_id, file_path, existed, workspace_only, before_content_b64, before_sha256, after_sha256, created_at_ms
+         FROM turn_file_snapshots
+         WHERE agent_id = ? AND request_id IN (${placeholders})
+         ORDER BY created_at_ms ASC`,
+      )
+      .all(agentId, ...chunk) as Array<Record<string, unknown>>;
+    allRows.push(...rows);
+  }
+  const mapped: TurnFileSnapshotRow[] = allRows.map((r) => ({
     id: String(r.id),
     agentId: String(r.agent_id),
     requestId: String(r.request_id),
@@ -500,6 +509,10 @@ export function listTurnFileSnapshotsForRequests(self: OrchestrationStore, agent
     afterSha256: r.after_sha256 == null ? null : String(r.after_sha256),
     createdAtMs: Number(r.created_at_ms ?? 0),
   }));
+  if (unique.length > SNAPSHOT_IN_CHUNK_SIZE) {
+    mapped.sort((a, b) => a.createdAtMs - b.createdAtMs);
+  }
+  return mapped;
 }
 
 export function deleteTurnFileSnapshots(self: OrchestrationStore, agentId: string, ids?: readonly string[]): number {
@@ -509,9 +522,16 @@ export function deleteTurnFileSnapshots(self: OrchestrationStore, agentId: strin
   }
   const unique = [...new Set(ids.filter(Boolean))];
   if (unique.length === 0) return 0;
-  const placeholders = unique.map(() => '?').join(', ');
-  const res = self.db
-    .prepare(`DELETE FROM turn_file_snapshots WHERE agent_id = ? AND id IN (${placeholders})`)
-    .run(agentId, ...unique);
-  return res.changes;
+  return self.db.transaction(() => {
+    let deleted = 0;
+    for (let i = 0; i < unique.length; i += SNAPSHOT_IN_CHUNK_SIZE) {
+      const chunk = unique.slice(i, i + SNAPSHOT_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const res = self.db
+        .prepare(`DELETE FROM turn_file_snapshots WHERE agent_id = ? AND id IN (${placeholders})`)
+        .run(agentId, ...chunk);
+      deleted += res.changes;
+    }
+    return deleted;
+  })();
 }

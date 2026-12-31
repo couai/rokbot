@@ -92,20 +92,21 @@ describe('StableLoopbackProxy', () => {
     expect(initialPort).toBeGreaterThan(0);
 
     // Disallowed path -> 403
-    const blocked = await fetch(`${stableUrl}/admin/secret`);
+    const authHeaders = { 'x-rokbot-local-token': proxy.authToken };
+    const blocked = await fetch(`${stableUrl}/admin/secret`, { headers: authHeaders });
     expect(blocked.status).toBe(403);
 
     // Allowed HTTP path -> v1
-    const r1 = await fetch(`${stableUrl}/plugins/agy-remote/hello`);
+    const r1 = await fetch(`${stableUrl}/plugins/agy-remote/hello`, { headers: authHeaders });
     expect(r1.status).toBe(200);
     expect(await r1.text()).toBe('ok:v1:/plugins/agy-remote/hello');
 
     // Strips foreign Domain from Set-Cookie
-    const rc = await fetch(`${stableUrl}/plugins/agy-remote/cookie`);
+    const rc = await fetch(`${stableUrl}/plugins/agy-remote/cookie`, { headers: authHeaders });
     expect(rc.headers.get('set-cookie')).not.toMatch(/Domain=upstream\.example/i);
 
     // Streaming response sets x-accel-buffering: no
-    const rs = await fetch(`${stableUrl}/plugins/agy-remote/stream`);
+    const rs = await fetch(`${stableUrl}/plugins/agy-remote/stream`, { headers: authHeaders });
     expect(rs.status).toBe(200);
     expect(rs.headers.get('x-accel-buffering')).toBe('no');
     expect(await rs.text()).toBe('start:v1:end:v1');
@@ -113,7 +114,7 @@ describe('StableLoopbackProxy', () => {
     // Switch upstream port (simulating Tailcat restart): proxy port stays identical!
     currentUpstream = await makeUpstream('v2');
     expect(proxy.port).toBe(initialPort);
-    const r2 = await fetch(`${stableUrl}/plugins/agy-remote/hello`);
+    const r2 = await fetch(`${stableUrl}/plugins/agy-remote/hello`, { headers: authHeaders });
     expect(r2.status).toBe(200);
     expect(await r2.text()).toBe('ok:v2:/plugins/agy-remote/hello');
 
@@ -125,6 +126,7 @@ describe('StableLoopbackProxy', () => {
         path: '/plugins/agy-remote/ws',
         method: 'GET',
         headers: {
+          ...authHeaders,
           Upgrade: 'websocket',
           Connection: 'Upgrade',
           'Sec-WebSocket-Key': Buffer.from('0123456789abcdef').toString('base64'),

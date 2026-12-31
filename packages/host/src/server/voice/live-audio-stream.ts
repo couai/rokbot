@@ -60,6 +60,9 @@ export class LiveAudioBuffer {
     if (this.done) return;
     this.error = message || 'Audio stream failed';
     this.done = true;
+    if (!this.abortController.signal.aborted) {
+      this.abortController.abort();
+    }
     this.notify();
   }
 
@@ -213,8 +216,12 @@ export async function pipeLiveAudioBufferToResponse(
       return;
     }
 
-    if (buf.error && buf.totalBytes === 0) {
-      sendJson(res, 502, { ok: false, error: buf.error });
+    if (buf.error) {
+      if (!res.headersSent) {
+        sendJson(res, 502, { ok: false, error: buf.error });
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
       return;
     }
 
@@ -253,8 +260,16 @@ export async function pipeLiveAudioBufferToResponse(
 
     let cursor = 0;
     while (!clientAbort.signal.aborted && !res.destroyed) {
+      if (buf.error) {
+        res.destroy();
+        return;
+      }
       while (cursor < buf.chunks.length) {
         if (clientAbort.signal.aborted || res.destroyed) return;
+        if (buf.error) {
+          res.destroy();
+          return;
+        }
         const chunk = buf.chunks[cursor++]!;
         if (chunk.length === 0) continue;
         const canContinue = res.write(chunk);
@@ -263,8 +278,17 @@ export async function pipeLiveAudioBufferToResponse(
           if (!drained) return;
         }
       }
+      if (buf.error) {
+        if (!res.destroyed) res.destroy();
+        return;
+      }
       if (buf.done) break;
       await buf.waitForChange(clientAbort.signal);
+    }
+
+    if (buf.error) {
+      if (!res.destroyed) res.destroy();
+      return;
     }
 
     if (!res.destroyed && !res.writableEnded) {

@@ -225,10 +225,26 @@ public final class ChatViewModel {
     private var lastPartialTranscript: String = ""
 
     // Composer & drafts
+    public private(set) var composerExternalRevision: Int = 0
+    private var isSyncingComposerTextFromEditor: Bool = false
+
     public var composerText: String = "" {
         didSet {
+            if !isSyncingComposerTextFromEditor {
+                composerExternalRevision &+= 1
+            }
             let oldVal = oldValue
             onComposerTextChanged(previousText: oldVal)
+        }
+    }
+
+    /// Updates `composerText` from the native UITextView editor without bumping
+    /// `composerExternalRevision`, avoiding stale SwiftUI writebacks during typing or IME composition.
+    public func updateComposerTextFromEditor(_ nextText: String) {
+        isSyncingComposerTextFromEditor = true
+        defer { isSyncingComposerTextFromEditor = false }
+        if composerText != nextText {
+            composerText = nextText
         }
     }
     public var quote: DraftQuote? {
@@ -348,6 +364,7 @@ public final class ChatViewModel {
     private let http: RokBotHTTPClient
     private let store: PersistenceStore
     private var hostId: String = ""
+    private var chatListenerToken: UUID?
     private var lastViewedAtOnOpen: Double = 0
     private var explicitManualUnreadEntryId: String? = nil
     private var draftSaveTask: Task<Void, Never>?
@@ -650,7 +667,7 @@ public final class ChatViewModel {
             computeFirstNewDivider()
         }
 
-        session.registerChatListeners(
+        chatListenerToken = session.registerChatListeners(
             transcript: { [weak self] event in
                 self?.handleSSE(event)
             },
@@ -660,12 +677,12 @@ public final class ChatViewModel {
                 Task { @MainActor in
                     await self.refreshTailOnResume()
                 }
+            },
+            optimisticVoiceReceipt: { [weak self] targetAgentId, receipt in
+                guard let self, targetAgentId == self.agentId else { return }
+                self.appendOptimisticVoiceCallReceipt(receipt)
             }
         )
-        session.onOptimisticVoiceReceiptCreated = { [weak self] targetAgentId, receipt in
-            guard let self, targetAgentId == self.agentId else { return }
-            self.appendOptimisticVoiceCallReceipt(receipt)
-        }
 
         // Launch server window fetch immediately in parallel with disk cache/draft/outbox hydration.
         async let initialWindowTask: Void = loadInitialWindow()
@@ -759,8 +776,10 @@ public final class ChatViewModel {
         }
         flushDraftSaveSync()
         flushTailSaveNow()
-        session.clearChatListeners()
-        session.onOptimisticVoiceReceiptCreated = nil
+        if let token = chatListenerToken {
+            session.clearChatListeners(token: token)
+            chatListenerToken = nil
+        }
         completionTask?.cancel()
         suggestionDebounceTask?.cancel()
         suggestionBusyRetryTask?.cancel()
@@ -1255,9 +1274,8 @@ public final class ChatViewModel {
         }
 
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
-        let dataCopy = data
         let writeTask = Task.detached(priority: .userInitiated) {
-            try? dataCopy.write(to: tempURL)
+            try data.write(to: tempURL, options: .atomic)
         }
 
         let id = UUID().uuidString
@@ -1277,9 +1295,74 @@ public final class ChatViewModel {
         scheduleDraftSave()
 
         uploadTasks[id] = Task { [weak self] in
-            await writeTask.value
+            do {
+                try await writeTask.value
+            } catch {
+                await MainActor.run {
+                    if let idx = self?.attachments.firstIndex(where: { $0.id == id }) {
+                        self?.attachments[idx].error = L10n.t("本地文件不可用", "Local file unavailable")
+                    }
+                }
+                return
+            }
             guard let self else { return }
-            await self.performUpload(id: id, uploadId: uploadId, safeName: safeName, data: data)
+            await self.performUpload(id: id, uploadId: uploadId, safeName: safeName, fileURL: tempURL)
+        }
+    }
+
+    /// Streams an attachment directly from a disk file URL without loading the full file into RAM.
+    public func addAttachment(fileURL: URL, filename: String, mimeType: String, copyToTemp: Bool = true) {
+        if attachments.count >= Self.maxAttachments {
+            session.showToast(L10n.t("最多可添加 \(Self.maxAttachments) 个附件", "Maximum \(Self.maxAttachments) attachments"))
+            return
+        }
+        let safeName = RokBotHTTPClient.sanitizeFilename(filename)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            session.showToast(L10n.t("本地文件不可用", "Local file unavailable"))
+            return
+        }
+        let sizeInt64 = sizeNum.int64Value
+        do {
+            try RokBotHTTPClient.validateUploadSize(filename: safeName, byteCount: sizeInt64)
+        } catch {
+            session.showToast(error.localizedDescription)
+            return
+        }
+
+        let targetURL: URL
+        if copyToTemp {
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
+            do {
+                try FileManager.default.copyItem(at: fileURL, to: dest)
+                targetURL = dest
+            } catch {
+                session.showToast(L10n.t("本地文件不可用", "Local file unavailable"))
+                return
+            }
+        } else {
+            targetURL = fileURL
+        }
+
+        let id = UUID().uuidString
+        let uploadId = UUID().uuidString
+        let item = ComposerAttachment(
+            id: id,
+            localPath: targetURL.path,
+            name: safeName,
+            mimeType: mimeType,
+            sizeBytes: Int(clamping: sizeInt64),
+            uploadId: uploadId,
+            progress: 0.0,
+            committedPath: nil,
+            error: nil
+        )
+        attachments.append(item)
+        scheduleDraftSave()
+
+        uploadTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            await self.performUpload(id: id, uploadId: uploadId, safeName: safeName, fileURL: targetURL)
         }
     }
 
@@ -1288,7 +1371,7 @@ public final class ChatViewModel {
         let att = attachments[idx]
         guard !att.isUploaded else { return }
         let fileURL = URL(fileURLWithPath: att.localPath)
-        guard let data = try? Data(contentsOf: fileURL) else {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
             attachments[idx].error = L10n.t("本地文件不可用", "Local file unavailable")
             return
         }
@@ -1300,17 +1383,17 @@ public final class ChatViewModel {
         let safeName = att.name
         uploadTasks[id] = Task { [weak self] in
             guard let self else { return }
-            await self.performUpload(id: id, uploadId: newUploadId, safeName: safeName, data: data)
+            await self.performUpload(id: id, uploadId: newUploadId, safeName: safeName, fileURL: fileURL)
         }
     }
 
-    private func performUpload(id: String, uploadId: String, safeName: String, data: Data) async {
+    private func performUpload(id: String, uploadId: String, safeName: String, fileURL: URL) async {
         do {
             let committed = try await http.uploadAttachmentChunked(
                 agentId: agentId,
                 uploadId: uploadId,
                 filename: safeName,
-                data: data
+                fileURL: fileURL
             ) { progress in
                 await MainActor.run {
                     if let idx = self.attachments.firstIndex(where: { $0.id == id }) {
@@ -2036,13 +2119,21 @@ public final class ChatViewModel {
                 callId: callId
             )
             guard let b64 = resp.resolvedAudioBase64, let data = Data(base64Encoded: b64) else {
-                replayingTurnId = nil
+                if replayingTurnId == turnId {
+                    replayingTurnId = nil
+                }
                 session.showToast(L10n.t("无法回放此语音片段", "Unable to replay voice turn"))
                 return
             }
-            try audioHelper.playAudioData(data)
+            try audioHelper.playAudioData(data, onFinished: { [weak self] in
+                if self?.replayingTurnId == turnId {
+                    self?.replayingTurnId = nil
+                }
+            })
         } catch {
-            replayingTurnId = nil
+            if replayingTurnId == turnId {
+                replayingTurnId = nil
+            }
             session.showToast(error.localizedDescription)
         }
     }

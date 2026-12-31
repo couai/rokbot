@@ -95,6 +95,16 @@ public final class ZoomImageView extends View {
     };
     private static final Set<String> PREFETCHING = ConcurrentHashMap.newKeySet();
 
+    /** Evicts all cached base and region-tile bitmaps to relieve memory pressure. */
+    public static void clearStaticCaches() {
+        BASE_CACHE.evictAll();
+        TILES.evictAll();
+    }
+
+    static int staticCacheTotalBytes() {
+        return BASE_CACHE.size() + TILES.size();
+    }
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Matrix orient = new Matrix();

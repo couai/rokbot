@@ -97,7 +97,7 @@ export function createTuiState(ctx) {
   };
 }
 
-function getPanelActions(state) {
+export function getPanelActions(state) {
   const panel = TUI_PANELS[state.activePanel]?.id;
   const d = state.data;
   if (panel === 'dashboard') {
@@ -434,7 +434,72 @@ export function renderFrame(state, cols = process.stdout.columns || 100, rows = 
   return frame.slice(0, safeRows);
 }
 
-export async function runTui({ homeFlag, urlFlag } = {}) {
+export function createTuiKeyHandler({ state, repaint, cleanup, refreshAll, runAction }) {
+  return (buf) => {
+    const key = parseKeypress(buf);
+    if (key.name === 'ctrl+c') { cleanup(); return; }
+
+    if (state.modal) {
+      const m = state.modal;
+      if (m.kind === 'input' || m.kind === 'secret') {
+        if (key.name === 'escape') { state.modal = null; m.resolve(null); repaint(); }
+        else if (key.name === 'enter') { const v = m.value; state.modal = null; m.resolve(v); repaint(); }
+        else if (key.name === 'backspace') { m.value = Array.from(m.value).slice(0, -1).join(''); repaint(); }
+        else if (key.name === 'char') { m.value += key.char; repaint(); }
+        return;
+      }
+      if (m.kind === 'select') {
+        if (key.name === 'escape') { state.modal = null; m.resolve(null); repaint(); }
+        else if (key.name === 'up') { m.idx = Math.max(0, m.idx - 1); repaint(); }
+        else if (key.name === 'down') { m.idx = Math.min(m.options.length - 1, m.idx + 1); repaint(); }
+        else if (key.name === 'enter') { const v = m.options[m.idx]?.value ?? null; state.modal = null; m.resolve(v); repaint(); }
+        return;
+      }
+      if (m.kind === 'confirm') {
+        if (key.name === 'enter' || (key.name === 'char' && key.char.toLowerCase() === 'y')) { state.modal = null; m.resolve(true); repaint(); }
+        else if (key.name === 'escape' || (key.name === 'char' && key.char.toLowerCase() === 'n')) { state.modal = null; m.resolve(false); repaint(); }
+        return;
+      }
+      if (key.name === 'enter' || key.name === 'escape' || (key.name === 'char' && key.char === 'q')) {
+        state.modal = null; m.resolve(true); repaint();
+      }
+      return;
+    }
+
+    if (key.name === 'char' && key.char === 'q') { cleanup(); return; }
+    if (state.busy) return;
+    if (key.name === 'char' && key.char === 'r') { void refreshAll(false); return; }
+    if (key.name === 'tab') { state.focusPane = state.focusPane === 'sidebar' ? 'content' : 'sidebar'; repaint(); return; }
+    if (key.name === 'char' && /^[1-8]$/.test(key.char)) {
+      state.activePanel = Number(key.char) - 1;
+      state.actionIdx = 0;
+      repaint();
+      return;
+    }
+    if (key.name === 'left') { state.focusPane = 'sidebar'; repaint(); return; }
+    if (key.name === 'right') { state.focusPane = 'content'; repaint(); return; }
+    const acts = getPanelActions(state);
+    if (key.name === 'up') {
+      if (state.focusPane === 'sidebar') { state.activePanel = Math.max(0, state.activePanel - 1); state.actionIdx = 0; }
+      else state.actionIdx = Math.max(0, state.actionIdx - 1);
+      repaint();
+      return;
+    }
+    if (key.name === 'down') {
+      if (state.focusPane === 'sidebar') { state.activePanel = Math.min(TUI_PANELS.length - 1, state.activePanel + 1); state.actionIdx = 0; }
+      else state.actionIdx = Math.min(Math.max(0, acts.length - 1), state.actionIdx + 1);
+      repaint();
+      return;
+    }
+    if (key.name === 'enter') {
+      if (state.focusPane === 'sidebar') { state.focusPane = 'content'; repaint(); return; }
+      const act = acts[state.actionIdx];
+      if (act) void runAction(act.id);
+    }
+  };
+}
+
+export async function runTui({ homeFlag, urlFlag, signalTarget = process } = {}) {
   const initialCtx = resolveContext({ homeFlag, urlFlag });
   if (!urlFlag && !initialCtx.state?.url) {
     const live = await discoverLiveOrigin(initialCtx.origin);
@@ -463,6 +528,16 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
       (await openModal({ kind: 'secret', title: '管理员登录', prompt: `输入 ${state.ctx.origin} 的 admin 密码：` })) || '',
   });
 
+  const readMediaConfig = async () => {
+    const r = await client._fetchJson('/admin/api/media-config');
+    return r?.data?.config || r?.data || null;
+  };
+
+  const writeMediaConfig = async (patch) => {
+    const r = await client._fetchJson('/admin/api/media-config', { method: 'PUT', body: patch });
+    return r?.data?.config || r?.data || null;
+  };
+
   const refreshAll = async (forceUpdates = false) => {
     state.busy = '刷新状态…';
     repaint();
@@ -478,7 +553,7 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
             client.getModelConfig().catch(() => null),
             client.listAgents().catch(() => ({ agents: [] })),
             client.getBoxConfig().catch(() => null),
-            client.getMediaConfig().catch(() => null),
+            readMediaConfig().catch(() => null),
             client.getNetwork().catch(() => null),
             client.getUpdatesOverview(forceUpdates).catch(() => null),
             client.listDevices().catch(() => ({ devices: [] })),
@@ -502,6 +577,9 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
   };
 
   const runAction = async (actionId) => {
+    if (state.busy) return;
+    state.busy = '执行操作…';
+    repaint();
     try {
       if (actionId === 'refresh') { await refreshAll(false); return; }
       if (actionId === 'check-updates') { await refreshAll(true); return; }
@@ -689,6 +767,37 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
         setToast('已卸载自启服务', 'ok');
         return;
       }
+      if (actionId === 'admin-reset') {
+        if (!state.data.health?.ok) {
+          setToast('Host 未在线，离线重置请运行: rokbot admin reset', 'info');
+          return;
+        }
+        await client.ensureAuthenticated();
+        state.data.authenticated = true;
+        const usersRes = await client._fetchJson('/admin/api/users');
+        const users = usersRes?.data?.users || [];
+        if (!users.length) { setToast('未找到可重置的账号', 'error'); return; }
+        const targetId = users.length === 1
+          ? users[0].id
+          : await openModal({
+              kind: 'select',
+              title: '选择要重置密码的账号',
+              options: users.map((u) => ({ value: u.id, label: `${u.username} [${u.role}]` })),
+            });
+        if (!targetId) return;
+        const pw = await openModal({ kind: 'secret', title: '重置管理员密码', prompt: '输入新密码（8..128 位）：' });
+        if (!pw || pw.length < 8 || pw.length > 128) {
+          setToast('密码长度须为 8..128 个字符', 'error');
+          return;
+        }
+        const revoke = await openModal({ kind: 'confirm', title: '吊销设备会话', message: '同时吊销该账号的所有已登录设备会话？' });
+        await client._fetchJson(`/admin/api/users/${encodeURIComponent(targetId)}/password`, {
+          method: 'POST',
+          body: { password: pw, revokeDevices: Boolean(revoke) },
+        });
+        setToast('管理员密码已重置', 'ok');
+        return;
+      }
       // Actions requiring admin authentication below
       await client.ensureAuthenticated();
       state.data.authenticated = true;
@@ -749,6 +858,62 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
         }
         return;
       }
+      if (actionId === 'model-edit-ctx') {
+        const cfg = structuredClone((await client.getModelConfig()).config);
+        if (!cfg.profiles?.length) { setToast('暂无可用模型档案', 'error'); return; }
+        const pid = await openModal({
+          kind: 'select',
+          title: '选择要调整的模型档案',
+          options: cfg.profiles.map((p) => ({ value: p.id, label: `${p.name} (${p.model})` })),
+        });
+        if (!pid) return;
+        const prof = cfg.profiles.find((p) => p.id === pid);
+        if (!prof) return;
+        const ctxStr = await openModal({
+          kind: 'input',
+          title: '上下文窗口大小 (tokens)',
+          prompt: `输入 ${prof.model} 的 contextWindowTokens：`,
+          value: String(prof.contextWindowTokens ?? 128000),
+        });
+        if (ctxStr === null) return;
+        const ctxTokens = Number(ctxStr.trim());
+        if (!Number.isFinite(ctxTokens) || ctxTokens < 0) {
+          setToast('上下文窗口必须为非负数字', 'error');
+          return;
+        }
+        const inStr = await openModal({
+          kind: 'input',
+          title: '输入价格 (USD / 1M tokens)',
+          prompt: '留空保持不变：',
+          value: prof.pricing?.input !== undefined ? String(prof.pricing.input) : '',
+        });
+        if (inStr === null) return;
+        const outStr = await openModal({
+          kind: 'input',
+          title: '输出价格 (USD / 1M tokens)',
+          prompt: '留空保持不变：',
+          value: prof.pricing?.output !== undefined ? String(prof.pricing.output) : '',
+        });
+        if (outStr === null) return;
+        prof.contextWindowTokens = Math.round(ctxTokens);
+        prof.contextMode = 'manual';
+        const nextIn = inStr.trim() === '' ? prof.pricing?.input : Number(inStr.trim());
+        const nextOut = outStr.trim() === '' ? prof.pricing?.output : Number(outStr.trim());
+        if (
+          (inStr.trim() !== '' && (!Number.isFinite(nextIn) || nextIn < 0)) ||
+          (outStr.trim() !== '' && (!Number.isFinite(nextOut) || nextOut < 0))
+        ) {
+          setToast('价格必须为非负数字', 'error');
+          return;
+        }
+        if (Number.isFinite(nextIn) && Number.isFinite(nextOut)) {
+          prof.pricing = { ...(prof.pricing || {}), input: nextIn, output: nextOut, source: 'custom' };
+        }
+        await client.saveModelConfig(cfg);
+        await refreshAll(false);
+        setToast(`已更新 ${prof.model} 上下文与价格`, 'ok');
+        return;
+      }
       if (actionId === 'model-test') {
         const pid = state.data.modelConfig?.defaultRoute?.profileId;
         if (!pid) { setToast('未设置默认模型', 'error'); return; }
@@ -783,6 +948,47 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
         await refreshAll(false);
         return;
       }
+      if (actionId === 'bot-reorder-fb') {
+        const bots = (state.data.agents || []).filter((a) => !a.isGroup);
+        if (!bots.length) { setToast('没有可配置的 Bot', 'error'); return; }
+        const botId = await openModal({ kind: 'select', title: '选择 Bot', options: bots.map((b) => ({ value: b.id, label: `${b.name || b.id} (${b.id})` })) });
+        if (!botId) return;
+        const cfg = structuredClone((await client.getModelConfig()).config);
+        const br = cfg.botRoutes?.[botId];
+        if (!br?.fallbacks?.length) { setToast('该 Bot 暂无次选回退模型', 'info'); return; }
+        const idxStr = await openModal({
+          kind: 'select',
+          title: '选择要调整的次选模型',
+          options: br.fallbacks.map((fb, idx) => {
+            const p = cfg.profiles?.find((x) => x.id === fb.profileId);
+            return { value: String(idx), label: `${idx + 1}. ${p ? `${p.name} (${p.model})` : fb.profileId}` };
+          }),
+        });
+        if (idxStr === null) return;
+        const idx = Number(idxStr);
+        const op = await openModal({
+          kind: 'select',
+          title: '选择操作',
+          options: [
+            ...(idx > 0 ? [{ value: 'up', label: '上移一位' }] : []),
+            ...(idx < br.fallbacks.length - 1 ? [{ value: 'down', label: '下移一位' }] : []),
+            { value: 'remove', label: '移除该次选模型' },
+          ],
+        });
+        if (!op) return;
+        if (op === 'up' && idx > 0) {
+          [br.fallbacks[idx - 1], br.fallbacks[idx]] = [br.fallbacks[idx], br.fallbacks[idx - 1]];
+        } else if (op === 'down' && idx < br.fallbacks.length - 1) {
+          [br.fallbacks[idx], br.fallbacks[idx + 1]] = [br.fallbacks[idx + 1], br.fallbacks[idx]];
+        } else if (op === 'remove') {
+          br.fallbacks.splice(idx, 1);
+        }
+        br.fallbacks.forEach((fb, i) => { fb.order = i; });
+        await client.saveModelConfig(cfg);
+        await refreshAll(false);
+        setToast('已更新 Bot 次选回退顺序', 'ok');
+        return;
+      }
       if (actionId === 'box-set-mode') {
         const mode = await openModal({
           kind: 'select',
@@ -797,6 +1003,42 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
         if (!mode) return;
         await client.saveBoxConfig({ mode });
         await refreshAll(false);
+        return;
+      }
+      if (actionId === 'box-edit-ws') {
+        const cur = (await client.getBoxConfig())?.config || {};
+        const wsDir = await openModal({
+          kind: 'input',
+          title: '宿主工作目录',
+          prompt: '输入 hostWorkspaceDir（留空使用默认）：',
+          value: cur.hostWorkspaceDir || '',
+        });
+        if (wsDir === null) return;
+        const fullFs = await openModal({
+          kind: 'select',
+          title: '文件系统权限',
+          options: [
+            { value: 'false', label: '仅限工作区与允许目录 (推荐)' },
+            { value: 'true', label: '完整文件系统 (hostFullFs=true)' },
+          ],
+        });
+        if (fullFs === null) return;
+        const guiEnabled = await openModal({
+          kind: 'select',
+          title: '宿主机 GUI 自动化',
+          options: [
+            { value: 'true', label: '启用 GUI 自动化 (hostGuiEnabled=true)' },
+            { value: 'false', label: '禁用 GUI 自动化 (headless)' },
+          ],
+        });
+        if (guiEnabled === null) return;
+        await client.saveBoxConfig({
+          hostWorkspaceDir: wsDir.trim(),
+          hostFullFs: fullFs === 'true',
+          hostGuiEnabled: guiEnabled === 'true',
+        });
+        await refreshAll(false);
+        setToast('已更新宿主工作目录与权限', 'ok');
         return;
       }
       if (actionId === 'box-doctor') {
@@ -853,9 +1095,82 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
       }
       if (actionId === 'media-reload') {
         await refreshAll(false);
-      } else {
-        setToast('已打开对应配置项（完整表单也可在 WebUI 中编辑）', 'info');
+        return;
       }
+      if (actionId === 'media-set-tts' || actionId === 'media-set-stt' || actionId === 'media-set-img') {
+        const mc = (await readMediaConfig().catch(() => null)) || state.data.mediaConfig || {};
+        if (actionId === 'media-set-tts') {
+          const cur = mc.tts || {};
+          const provider = await openModal({ kind: 'input', title: 'TTS 提供商', prompt: '输入 provider (fish / openai / host-native)：', value: cur.provider || 'host-native' });
+          if (provider === null) return;
+          const baseUrl = await openModal({ kind: 'input', title: 'TTS Base URL / 端点', prompt: '留空使用默认：', value: cur.baseUrl || cur.endpoint || '' });
+          if (baseUrl === null) return;
+          const model = await openModal({ kind: 'input', title: 'TTS 模型', prompt: '输入模型名称：', value: cur.model || 'tts-1' });
+          if (model === null) return;
+          const voice = await openModal({ kind: 'input', title: 'TTS 音色 / Voice ID', prompt: '输入音色：', value: cur.voice || 'alloy' });
+          if (voice === null) return;
+          const apiKey = await openModal({ kind: 'secret', title: 'TTS API Key', prompt: '留空保持原有密钥不变：' });
+          if (apiKey === null) return;
+          await writeMediaConfig({
+            tts: {
+              enabled: true,
+              provider: provider.trim() || 'host-native',
+              baseUrl: baseUrl.trim(),
+              model: model.trim() || 'tts-1',
+              voice: voice.trim() || 'alloy',
+              ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+            },
+          });
+        } else if (actionId === 'media-set-stt') {
+          const cur = mc.stt || {};
+          const provider = await openModal({ kind: 'input', title: 'STT 提供商', prompt: '输入 provider (openai / fish / host-native)：', value: cur.provider || 'host-native' });
+          if (provider === null) return;
+          const baseUrl = await openModal({ kind: 'input', title: 'STT Base URL / 端点', prompt: '留空使用默认：', value: cur.baseUrl || cur.endpoint || '' });
+          if (baseUrl === null) return;
+          const model = await openModal({ kind: 'input', title: 'STT 模型', prompt: '输入模型名称：', value: cur.model || 'whisper-1' });
+          if (model === null) return;
+          const language = await openModal({ kind: 'input', title: 'STT 语言', prompt: '输入语言代码 (如 auto / zh / en)：', value: cur.language || 'auto' });
+          if (language === null) return;
+          const apiKey = await openModal({ kind: 'secret', title: 'STT API Key', prompt: '留空保持原有密钥不变：' });
+          if (apiKey === null) return;
+          await writeMediaConfig({
+            stt: {
+              enabled: true,
+              provider: provider.trim() || 'host-native',
+              baseUrl: baseUrl.trim(),
+              model: model.trim() || 'whisper-1',
+              language: language.trim() || 'auto',
+              ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+            },
+          });
+        } else {
+          const cur = mc.imageGen || {};
+          const provider = await openModal({ kind: 'input', title: '图像生成提供商', prompt: '输入 provider (openai / openrouter / demo)：', value: cur.provider || 'openai' });
+          if (provider === null) return;
+          const baseUrl = await openModal({ kind: 'input', title: '图像生成 Base URL / 端点', prompt: '留空使用默认：', value: cur.baseUrl || cur.endpoint || '' });
+          if (baseUrl === null) return;
+          const model = await openModal({ kind: 'input', title: '图像生成模型', prompt: '输入模型名称：', value: cur.model || 'gpt-image-1' });
+          if (model === null) return;
+          const size = await openModal({ kind: 'input', title: '默认分辨率', prompt: '输入尺寸 (如 1024x1024)：', value: cur.size || '1024x1024' });
+          if (size === null) return;
+          const apiKey = await openModal({ kind: 'secret', title: '图像生成 API Key', prompt: '留空保持原有密钥不变：' });
+          if (apiKey === null) return;
+          await writeMediaConfig({
+            imageGen: {
+              enabled: true,
+              provider: provider.trim() || 'openai',
+              baseUrl: baseUrl.trim(),
+              model: model.trim() || 'gpt-image-1',
+              size: size.trim() || '1024x1024',
+              ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+            },
+          });
+        }
+        await refreshAll(false);
+        setToast('媒体配置已保存', 'ok');
+        return;
+      }
+      setToast(`未知操作: ${actionId}`, 'error');
     } catch (err) {
       setToast(err?.message || String(err), 'error');
     } finally {
@@ -866,78 +1181,36 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
 
   return await new Promise((resolve) => {
     const stdin = process.stdin;
-    const cleanup = () => {
+    let cleaned = false;
+    const cleanup = (exitCode = 0) => {
+      if (cleaned) return;
+      cleaned = true;
+      signalTarget.off('SIGINT', onSigInt);
+      signalTarget.off('SIGTERM', onSigTerm);
       stdin.off('data', onData);
       process.stdout.off('resize', repaint);
-      if (stdin.isTTY) stdin.setRawMode(false);
+      if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
+        try {
+          stdin.setRawMode(false);
+        } catch {
+          // ignore if stdin is already closed
+        }
+      }
+      if (typeof stdin.pause === 'function') {
+        stdin.pause();
+      }
       screen.leave();
-      resolve(0);
+      resolve(exitCode);
     };
+    const onSigInt = () => cleanup(130);
+    const onSigTerm = () => cleanup(143);
 
-    const onData = (buf) => {
-      const key = parseKeypress(buf);
-      if (key.name === 'ctrl+c') { cleanup(); return; }
+    const onData = createTuiKeyHandler({ state, repaint, cleanup, refreshAll, runAction });
 
-      if (state.modal) {
-        const m = state.modal;
-        if (m.kind === 'input' || m.kind === 'secret') {
-          if (key.name === 'escape') { state.modal = null; m.resolve(null); repaint(); }
-          else if (key.name === 'enter') { const v = m.value; state.modal = null; m.resolve(v); repaint(); }
-          else if (key.name === 'backspace') { m.value = Array.from(m.value).slice(0, -1).join(''); repaint(); }
-          else if (key.name === 'char') { m.value += key.char; repaint(); }
-          return;
-        }
-        if (m.kind === 'select') {
-          if (key.name === 'escape') { state.modal = null; m.resolve(null); repaint(); }
-          else if (key.name === 'up') { m.idx = Math.max(0, m.idx - 1); repaint(); }
-          else if (key.name === 'down') { m.idx = Math.min(m.options.length - 1, m.idx + 1); repaint(); }
-          else if (key.name === 'enter') { const v = m.options[m.idx]?.value ?? null; state.modal = null; m.resolve(v); repaint(); }
-          return;
-        }
-        if (m.kind === 'confirm') {
-          if (key.name === 'enter' || (key.name === 'char' && key.char.toLowerCase() === 'y')) { state.modal = null; m.resolve(true); repaint(); }
-          else if (key.name === 'escape' || (key.name === 'char' && key.char.toLowerCase() === 'n')) { state.modal = null; m.resolve(false); repaint(); }
-          return;
-        }
-        if (key.name === 'enter' || key.name === 'escape' || (key.name === 'char' && key.char === 'q')) {
-          state.modal = null; m.resolve(true); repaint();
-        }
-        return;
-      }
-
-      if (key.name === 'char' && key.char === 'q') { cleanup(); return; }
-      if (key.name === 'char' && key.char === 'r') { void refreshAll(false); return; }
-      if (key.name === 'tab') { state.focusPane = state.focusPane === 'sidebar' ? 'content' : 'sidebar'; repaint(); return; }
-      if (key.name === 'char' && /^[1-8]$/.test(key.char)) {
-        state.activePanel = Number(key.char) - 1;
-        state.actionIdx = 0;
-        repaint();
-        return;
-      }
-      if (key.name === 'left') { state.focusPane = 'sidebar'; repaint(); return; }
-      if (key.name === 'right') { state.focusPane = 'content'; repaint(); return; }
-      const acts = getPanelActions(state);
-      if (key.name === 'up') {
-        if (state.focusPane === 'sidebar') { state.activePanel = Math.max(0, state.activePanel - 1); state.actionIdx = 0; }
-        else state.actionIdx = Math.max(0, state.actionIdx - 1);
-        repaint();
-        return;
-      }
-      if (key.name === 'down') {
-        if (state.focusPane === 'sidebar') { state.activePanel = Math.min(TUI_PANELS.length - 1, state.activePanel + 1); state.actionIdx = 0; }
-        else state.actionIdx = Math.min(Math.max(0, acts.length - 1), state.actionIdx + 1);
-        repaint();
-        return;
-      }
-      if (key.name === 'enter') {
-        if (state.focusPane === 'sidebar') { state.focusPane = 'content'; repaint(); return; }
-        const act = acts[state.actionIdx];
-        if (act) void runAction(act.id);
-      }
-    };
-
+    signalTarget.on('SIGINT', onSigInt);
+    signalTarget.on('SIGTERM', onSigTerm);
     screen.enter();
-    if (stdin.isTTY) stdin.setRawMode(true);
+    if (stdin.isTTY && typeof stdin.setRawMode === 'function') stdin.setRawMode(true);
     stdin.resume();
     stdin.on('data', onData);
     process.stdout.on('resize', repaint);

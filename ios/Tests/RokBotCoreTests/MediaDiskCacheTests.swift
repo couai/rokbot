@@ -103,6 +103,74 @@ final class MediaDiskCacheTests: XCTestCase {
         XCTAssertNotNil(completed)
         XCTAssertEqual(try? Data(contentsOf: completed!), full)
     }
+
+    func testWriteVideoRangeTruncatesWhenTotalSizeShrinks() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = MediaDiskCache(rootDirectory: dir)
+        let key = MediaDiskCache.stableKey(hostKey: "h", agentId: "a", path: "/changing.mp4", variant: "video")
+
+        let larger = Data(repeating: 0xAA, count: 200)
+        cache.writeVideoRange(larger, forKey: key, offset: 0, totalSize: 200, contentType: "video/mp4")
+        let firstURL = try XCTUnwrap(cache.completedVideoFileURL(forKey: key))
+        XCTAssertEqual(try Data(contentsOf: firstURL).count, 200)
+
+        // Overwrite the same key with a smaller totalSize in two chunks; stale trailing bytes must not remain.
+        let smaller = Data(repeating: 0xBB, count: 64)
+        cache.writeVideoRange(smaller.subdata(in: 0..<32), forKey: key, offset: 0, totalSize: 64, contentType: "video/mp4")
+        cache.writeVideoRange(smaller.subdata(in: 32..<64), forKey: key, offset: 32, totalSize: 64, contentType: "video/mp4")
+
+        let meta = try XCTUnwrap(cache.videoMeta(forKey: key))
+        XCTAssertEqual(meta.totalSize, 64)
+        XCTAssertTrue(meta.complete)
+
+        let secondURL = try XCTUnwrap(cache.completedVideoFileURL(forKey: key))
+        let diskData = try Data(contentsOf: secondURL)
+        XCTAssertEqual(diskData.count, 64)
+        XCTAssertEqual(diskData, smaller)
+    }
+
+    func testConcurrentImageReadsWritesAndBackgroundPruningDoNotRace() async {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Low watermarks & pruneIntervalWrites=2 force frequent background pruning during concurrent reads/writes.
+        let cache = MediaDiskCache(
+            rootDirectory: dir,
+            imageHighWaterBytes: 4096,
+            imageLowWaterBytes: 2048,
+            pruneIntervalWrites: 2
+        )
+
+        await withTaskGroup(of: Void.self) { group in
+            for idx in 0..<40 {
+                let key = "img-\(idx)"
+                let byte = UInt8((idx % 200) + 1)
+                let payload = Data(repeating: byte, count: 512)
+                group.addTask {
+                    cache.writeImageData(payload, forKey: key)
+                    cache.writePosterData(payload, forKey: key)
+                    if let read = cache.readImageData(forKey: key) {
+                        XCTAssertEqual(read.count, 512)
+                        XCTAssertTrue(read.allSatisfy { $0 == byte })
+                    }
+                    if let poster = cache.readPosterData(forKey: key) {
+                        XCTAssertEqual(poster.count, 512)
+                        XCTAssertTrue(poster.allSatisfy { $0 == byte })
+                    }
+                }
+            }
+            for probe in 0..<40 {
+                let key = "img-\(probe % 20)"
+                group.addTask {
+                    if let read = cache.readImageData(forKey: key) {
+                        XCTAssertEqual(read.count, 512)
+                    }
+                }
+            }
+        }
+    }
 }
 
 private extension Data {

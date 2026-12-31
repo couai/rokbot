@@ -105,11 +105,12 @@ setInterval(() => {}, 1000);
     expect(st.tailcatLink).toBe(mockLink);
     expect(st.tunnelUnsupported).toBe(true);
 
-    const checkRes = await fetch(`${st.proxyUrl}/check`);
+    const headers = { 'x-rokbot-local-token': svc.proxy.authToken };
+    const checkRes = await fetch(`${st.proxyUrl}/check`, { headers });
     const checkJson = (await checkRes.json()) as { csrf: string };
     expect(checkJson.csrf).toBe('desk-csrf-42');
 
-    const html = await (await fetch(`${st.proxyUrl}/`)).text();
+    const html = await (await fetch(`${st.proxyUrl}/`, { headers })).text();
     expect(html).toContain('"csrfToken":"desk-csrf-42"');
 
     await svc.stop();
@@ -139,12 +140,13 @@ setInterval(() => {}, 1000);
     const proxy = new DesktopAgyEmbeddedProxy({ daemonDir, verifyDesktopProcess: false });
     const proxyUrl = await proxy.start();
     try {
-      const html = await (await fetch(`${proxyUrl}/`)).text();
+      const authHeaders = { 'x-rokbot-local-token': proxy.authToken };
+      const html = await (await fetch(`${proxyUrl}/`, { headers: authHeaders })).text();
       expect(html).toContain('"csrfToken":"gz-csrf"');
       expect(html).toContain('__rokbotAgyLocalThemeShim');
 
       const jsRes = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
-        http.get(`${proxyUrl}/main.js?v=abc123`, { headers: { 'Accept-Encoding': 'gzip' } }, (res) => {
+        http.get(`${proxyUrl}/main.js?v=abc123`, { headers: { ...authHeaders, 'Accept-Encoding': 'gzip' } }, (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (c: Buffer) => chunks.push(c));
           res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -157,7 +159,7 @@ setInterval(() => {}, 1000);
 
       // Second request should be served from in-memory LRU cache even if hub changes
       const jsRes2 = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
-        http.get(`${proxyUrl}/main.js?v=abc123`, { headers: { 'Accept-Encoding': 'gzip' } }, (res) => {
+        http.get(`${proxyUrl}/main.js?v=abc123`, { headers: { ...authHeaders, 'Accept-Encoding': 'gzip' } }, (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (c: Buffer) => chunks.push(c));
           res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -286,16 +288,17 @@ setInterval(() => {}, 1000);
     const proxy = new DesktopAgyEmbeddedProxy({ daemonDir, verifyDesktopProcess: false });
     const proxyUrl = await proxy.start();
     try {
+      const authHeaders = { 'x-rokbot-local-token': proxy.authToken };
       // Initially sees hub_*.json
       expect(proxy.getHub()?.httpPort).toBe(deadPort);
 
       // Request hits dead port -> ECONNREFUSED -> 502 + marks port unreachable
-      const res = await fetch(`${proxyUrl}/`);
+      const res = await fetch(`${proxyUrl}/`, { headers: authHeaders });
       expect(res.status).toBe(502);
 
       // Now getHub() and /__agy_health report offline during cooldown
       expect(proxy.getHub()).toBeNull();
-      const health = (await (await fetch(`${proxyUrl}/__agy_health`)).json()) as { hubOnline: boolean };
+      const health = (await (await fetch(`${proxyUrl}/__agy_health`, { headers: authHeaders })).json()) as { hubOnline: boolean };
       expect(health.hubOnline).toBe(false);
     } finally {
       await proxy.stop();

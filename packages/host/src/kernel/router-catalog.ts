@@ -1,3 +1,4 @@
+import type Database from 'better-sqlite3';
 import type {
   EffortLevel,
   ModelCatalogSyncResult,
@@ -35,7 +36,99 @@ import {
 } from './router-credentials.js';
 import { configuredContextLimits, resolveEffectiveProfileEfforts } from './router-profiles.js';
 
-export function readSyncedCatalog(db: HostDatabase) {
+type SyncedCatalogMap = Record<
+  string,
+  {
+    models: SyncedModelEntry[];
+    syncedAtMs: number;
+    clientVersion?: string;
+    source: 'live' | 'fallback';
+    error?: string | null;
+    counts: Record<ModelModality, number>;
+  }
+>;
+
+interface SyncedCatalogDbCache {
+  triggersAttempted: boolean;
+  versionStmt: Database.Statement<[], unknown[]> | null;
+  lastVersion: string | null;
+  catalog: SyncedCatalogMap | null;
+}
+
+const syncedCatalogDbCaches = new WeakMap<HostDatabase, SyncedCatalogDbCache>();
+
+function getSyncedCatalogObserver(db: HostDatabase): SyncedCatalogDbCache {
+  let cache = syncedCatalogDbCaches.get(db);
+  if (!cache) {
+    cache = {
+      triggersAttempted: false,
+      versionStmt: null,
+      lastVersion: null,
+      catalog: null,
+    };
+    syncedCatalogDbCaches.set(db, cache);
+  }
+  if (!cache.triggersAttempted) {
+    cache.triggersAttempted = true;
+    const sqlite = db.db as Partial<Pick<Database.Database, 'exec' | 'prepare'>> | undefined;
+    if (sqlite && typeof sqlite.exec === 'function' && typeof sqlite.prepare === 'function') {
+      try {
+        sqlite.exec(`
+          CREATE TEMP TABLE IF NOT EXISTS __rokbot_synced_catalog_rev (
+            id INTEGER PRIMARY KEY,
+            revision INTEGER NOT NULL
+          );
+          INSERT OR IGNORE INTO __rokbot_synced_catalog_rev VALUES (1, 0);
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_sc_hs_ins
+            AFTER INSERT ON main.host_settings
+            WHEN NEW.scope = 'model_catalog_synced_v2'
+            BEGIN UPDATE __rokbot_synced_catalog_rev SET revision = revision + 1; END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_sc_hs_upd
+            AFTER UPDATE ON main.host_settings
+            WHEN NEW.scope = 'model_catalog_synced_v2' OR OLD.scope = 'model_catalog_synced_v2'
+            BEGIN UPDATE __rokbot_synced_catalog_rev SET revision = revision + 1; END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_sc_hs_del
+            AFTER DELETE ON main.host_settings
+            WHEN OLD.scope = 'model_catalog_synced_v2'
+            BEGIN UPDATE __rokbot_synced_catalog_rev SET revision = revision + 1; END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_sc_mc_ins
+            AFTER INSERT ON main.model_config
+            BEGIN UPDATE __rokbot_synced_catalog_rev SET revision = revision + 1; END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_sc_mc_upd
+            AFTER UPDATE ON main.model_config
+            BEGIN UPDATE __rokbot_synced_catalog_rev SET revision = revision + 1; END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_sc_mc_del
+            AFTER DELETE ON main.model_config
+            BEGIN UPDATE __rokbot_synced_catalog_rev SET revision = revision + 1; END;
+        `);
+        cache.versionStmt = sqlite
+          .prepare('SELECT revision, data_version FROM temp.__rokbot_synced_catalog_rev, pragma_data_version')
+          .raw() as Database.Statement<[], unknown[]>;
+      } catch {
+        cache.versionStmt = null;
+      }
+    }
+  }
+  return cache;
+}
+
+function readCatalogVersion(cache: SyncedCatalogDbCache): string | null {
+  if (!cache.versionStmt) return null;
+  try {
+    const row = cache.versionStmt.get();
+    return Array.isArray(row) ? row.join(':') : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readSyncedCatalog(db: HostDatabase, opts?: { readonly?: boolean }): SyncedCatalogMap {
+  const cache = getSyncedCatalogObserver(db);
+  const version = readCatalogVersion(cache);
+  if (version !== null && cache.catalog !== null && cache.lastVersion === version) {
+    return opts?.readonly ? cache.catalog : structuredClone(cache.catalog);
+  }
+
   const raw = db.getJsonScope<
     Record<
       string,
@@ -49,17 +142,7 @@ export function readSyncedCatalog(db: HostDatabase) {
     >
   >('model_catalog_synced_v2', {});
   const { config } = db.getModelConfigRow();
-  const out: Record<
-    string,
-    {
-      models: SyncedModelEntry[];
-      syncedAtMs: number;
-      clientVersion?: string;
-      source: 'live' | 'fallback';
-      error?: string | null;
-      counts: Record<ModelModality, number>;
-    }
-  > = {};
+  const out: SyncedCatalogMap = {};
 
   for (const p of config.providers) {
     const stored = raw[p.id];
@@ -73,6 +156,12 @@ export function readSyncedCatalog(db: HostDatabase) {
       error: stored?.error ?? null,
       counts: countModelsByModality(merged),
     };
+  }
+
+  if (version !== null) {
+    cache.lastVersion = version;
+    cache.catalog = out;
+    return opts?.readonly ? out : structuredClone(out);
   }
   return out;
 }

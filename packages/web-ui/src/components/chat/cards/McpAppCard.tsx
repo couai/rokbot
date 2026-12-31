@@ -1,6 +1,9 @@
-import React, { useRef } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { AppWindow, Maximize2 } from 'lucide-react';
+import { buildSandboxedHtmlSrcDoc } from '@/components/chat/AttachmentPreview';
+import { getSafeHttpUrl } from '@/lib/url-safety';
 import { useViewportMediaVisible } from '@/lib/viewport-lazy';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 
 export interface McpAppCardData {
@@ -18,6 +21,7 @@ export const McpAppCard: React.FC<{
   data: McpAppCardData;
 }> = ({ title, subtitle, data }) => {
   const openStageItem = useUiStore((s) => s.openStageItem);
+  const effectiveTheme = useSessionStore(selectEffectiveTheme);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const inViewport = useViewportMediaVisible(cardRef, false, {
     rootMargin: '250px 0px',
@@ -25,6 +29,11 @@ export const McpAppCard: React.FC<{
   });
   const heading = data.appName || data.title || title || 'MCP App';
   const desc = data.description || subtitle || '';
+  const safeAppUrl = getSafeHttpUrl(data.url);
+  const sandboxedSrcDoc = useMemo(
+    () => (data.html ? buildSandboxedHtmlSrcDoc(data.html, effectiveTheme) : undefined),
+    [data.html, effectiveTheme],
+  );
 
   return (
     <div
@@ -42,7 +51,7 @@ export const McpAppCard: React.FC<{
             {desc && <div className="text-[11.5px] text-[var(--rok-text-muted)] truncate">{desc}</div>}
           </div>
         </div>
-        {(data.html || data.url) && (
+        {(data.html || safeAppUrl) && (
           <button
             type="button"
             data-testid="mcp-app-open-stage-btn"
@@ -53,7 +62,7 @@ export const McpAppCard: React.FC<{
                 title: heading,
                 subtitle: desc || undefined,
                 content: data.html,
-                url: data.url,
+                url: safeAppUrl ?? undefined,
               })
             }
             className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
@@ -69,7 +78,7 @@ export const McpAppCard: React.FC<{
           <iframe
             title={heading}
             sandbox="allow-scripts"
-            srcDoc={data.html}
+            srcDoc={sandboxedSrcDoc}
             className="w-full h-44 rounded-[12px] border border-[var(--rok-hairline-ring)] bg-white dark:bg-[#111]"
           />
         ) : (
@@ -78,9 +87,9 @@ export const McpAppCard: React.FC<{
           </div>
         ))}
 
-      {!data.html && data.url && (
+      {!data.html && safeAppUrl && (
         <a
-          href={data.url}
+          href={safeAppUrl}
           target="_blank"
           rel="noopener noreferrer"
           className="text-[12px] text-[var(--rok-blue-accent)] underline break-all block"

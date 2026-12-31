@@ -551,7 +551,7 @@ export async function handleAdminModelsOAuthPluginsRoutes(ctx: AdminRouteContext
   }
 
   if (sub === '/model/provider-plugins/install' && method === 'POST') {
-    const pluginMgr = deps.providerPlugins ?? new ProviderPluginManager(deps.db);
+    const pluginMgr = deps.providerPlugins ?? new ProviderPluginManager(deps.db, deps.fetchImpl);
     const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
     let plugin;
     if (typeof body.pluginId === 'string' && body.pluginId.trim() && !body.manifest) {

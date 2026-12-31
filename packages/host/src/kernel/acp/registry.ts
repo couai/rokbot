@@ -1,7 +1,14 @@
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
+import { BoxdError } from '../../box/boxd-types.js';
+import { assertNotProtectedHostPath, resolveLongestExistingRealPath } from '../../box/local/paths.js';
 import { probeCliExecutable } from '../../plugins/coding-workbench/codex-bridge.js';
 import type { HostDatabase } from '../../storage/db.js';
+import { HttpError } from '../../util/http.js';
+import { containsSensitiveCredential } from '../engine/memory-guard.js';
 import { AcpAgentConnection } from './client.js';
+import { expandAcpHomePath, resolveAcpBlockedPaths } from './sandbox.js';
 import {
   ACP_SETTINGS_SCOPE,
   BUILTIN_ACP_PRESETS,
@@ -13,15 +20,78 @@ import {
 } from './types.js';
 
 export const DEFAULT_ACP_IDLE_TTL_MS = 5 * 60_000;
+export const DEFAULT_ACP_PROBE_TIMEOUT_MS = 15_000;
+export const MIN_ACP_PROBE_TIMEOUT_MS = 1_000;
+export const MAX_ACP_PROBE_TIMEOUT_MS = 120_000;
+
+function normalizeProbeTimeoutMs(timeoutMs?: number): number {
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) {
+    return DEFAULT_ACP_PROBE_TIMEOUT_MS;
+  }
+  return Math.max(MIN_ACP_PROBE_TIMEOUT_MS, Math.min(MAX_ACP_PROBE_TIMEOUT_MS, Math.floor(timeoutMs)));
+}
 
 const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const VALID_SANDBOX_MODES = new Set<AcpSandboxMode>(['workspace-write', 'read-only', 'none']);
+export const REDACTED_ACP_ENV_VALUE = '[REDACTED]';
+const MASKED_ACP_ENV_SENTINELS = new Set([REDACTED_ACP_ENV_VALUE, '••••••••']);
+const SECRET_ACP_ENV_KEY_RE = /(?:secret|token|key|password|passwd|auth|credential|cookie|private)/i;
+const PURE_VAULT_REF_RE = /^\{\{vault:[A-Za-z0-9._-]+\}\}$/;
+
+export function redactAcpProfileForAdmin(profile: AcpAgentProfile): AcpAgentProfile {
+  if (!profile.env || Object.keys(profile.env).length === 0) return profile;
+  const maskedEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(profile.env)) {
+    const trimmed = String(v ?? '').trim();
+    if (PURE_VAULT_REF_RE.test(trimmed)) {
+      maskedEnv[k] = v;
+    } else if (SECRET_ACP_ENV_KEY_RE.test(k) || containsSensitiveCredential(trimmed)) {
+      maskedEnv[k] = REDACTED_ACP_ENV_VALUE;
+    } else {
+      maskedEnv[k] = v;
+    }
+  }
+  return { ...profile, env: maskedEnv };
+}
+
+export function validateAcpProbeCwd(rawCwd: string, hostDataDir?: string): string {
+  const trimmed = rawCwd.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new HttpError(400, 'Invalid cwd: must be a non-empty path without null bytes');
+  }
+  if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(trimmed)) {
+    throw new HttpError(400, 'Invalid cwd: path traversal ("..") is not allowed');
+  }
+  const expanded = expandAcpHomePath(trimmed);
+  if (!path.isAbsolute(expanded)) {
+    throw new HttpError(400, 'Invalid cwd: must be an absolute path');
+  }
+  let realPath: string;
+  try {
+    realPath = resolveLongestExistingRealPath(expanded);
+    assertNotProtectedHostPath(realPath, resolveAcpBlockedPaths(hostDataDir));
+  } catch (err) {
+    if (err instanceof BoxdError) {
+      throw new HttpError(err.status, err.message);
+    }
+    throw new HttpError(400, err instanceof Error ? err.message : 'Invalid cwd');
+  }
+  const st = fs.statSync(realPath, { throwIfNoEntry: false });
+  if (!st || !st.isDirectory()) {
+    throw new HttpError(400, 'Invalid cwd: directory does not exist');
+  }
+  return realPath;
+}
 
 interface StoredAcpAgentsScope {
   profiles?: Record<string, AcpAgentProfile>;
 }
 
-function normalizeProfile(idRaw: string, input: Record<string, unknown>): AcpAgentProfile {
+function normalizeProfile(
+  idRaw: string,
+  input: Record<string, unknown>,
+  existing?: AcpAgentProfile,
+): AcpAgentProfile {
   const id = idRaw.trim().toLowerCase();
   if (!PROFILE_ID_RE.test(id)) {
     throw new Error(`Invalid ACP agent profile id "${idRaw}" (use lowercase letters, digits, "-" or "_")`);
@@ -44,7 +114,16 @@ function normalizeProfile(idRaw: string, input: Record<string, unknown>): AcpAge
     for (const [k, v] of Object.entries(input.env as Record<string, unknown>)) {
       const key = k.trim();
       if (!key) continue;
-      env[key] = String(v ?? '');
+      const valStr = String(v ?? '');
+      if (
+        MASKED_ACP_ENV_SENTINELS.has(valStr) &&
+        existing?.env &&
+        Object.prototype.hasOwnProperty.call(existing.env, key)
+      ) {
+        env[key] = existing.env[key]!;
+      } else {
+        env[key] = valStr;
+      }
     }
   }
   const allowedCwds = Array.isArray(input.allowedCwds)
@@ -225,8 +304,9 @@ export class AcpAgentRegistry {
   }
 
   upsertProfile(id: string, input: Record<string, unknown>): AcpAgentProfile {
-    const normalized = normalizeProfile(id, input);
+    const key = id.trim().toLowerCase();
     const map = readAcpProfilesMap(this.db);
+    const normalized = normalizeProfile(id, input, map[key]);
     map[normalized.id] = normalized;
     this.saveMap(map);
     this.emitChange(normalized.id);
@@ -268,7 +348,19 @@ export class AcpAgentRegistry {
       };
     }
     const resolvedExe = exeCheck.path ?? spec.command;
-    const cwd = opts?.cwd ?? spec.allowedCwds?.[0] ?? os.tmpdir();
+    const rawCwd = opts?.cwd ?? spec.allowedCwds?.[0] ?? os.tmpdir();
+    let cwd: string;
+    try {
+      cwd = validateAcpProbeCwd(rawCwd, this.db.dataDir);
+    } catch (err) {
+      return {
+        ok: false,
+        profileId: spec.profileId,
+        executable: resolvedExe,
+        latencyMs: Date.now() - started,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
     const conn = new AcpAgentConnection({
       executable: resolvedExe,
       args: spec.args,
@@ -283,13 +375,14 @@ export class AcpAgentRegistry {
       agentId: opts?.agentId,
       hostDataDir: this.db.dataDir,
     });
-    const probeTimeout = opts?.timeoutMs ?? 15_000;
+    const probeTimeout = normalizeProbeTimeoutMs(opts?.timeoutMs);
+    let probeTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       const init = await Promise.race([
         conn.start(),
         new Promise<never>((_res, rej) => {
-          const t = setTimeout(() => rej(new Error(`ACP probe timed out after ${probeTimeout}ms`)), probeTimeout);
-          t.unref?.();
+          probeTimer = setTimeout(() => rej(new Error(`ACP probe timed out after ${probeTimeout}ms`)), probeTimeout);
+          probeTimer.unref?.();
         }),
       ]);
       return {
@@ -314,6 +407,7 @@ export class AcpAgentRegistry {
         error: conn.scrub(rawErr),
       };
     } finally {
+      if (probeTimer !== undefined) clearTimeout(probeTimer);
       conn.close();
     }
   }
@@ -360,7 +454,7 @@ export class AcpAgentRegistry {
         extraReadPaths: Array.isArray(input.extraReadPaths) ? input.extraReadPaths : undefined,
         extraWritePaths: Array.isArray(input.extraWritePaths) ? input.extraWritePaths : undefined,
       },
-      opts,
+      { ...opts, timeoutMs: normalizeProbeTimeoutMs(opts?.timeoutMs) },
     );
   }
 
@@ -388,7 +482,7 @@ export class AcpAgentRegistry {
         extraReadPaths: profile.extraReadPaths,
         extraWritePaths: profile.extraWritePaths,
       },
-      opts,
+      { ...opts, timeoutMs: normalizeProbeTimeoutMs(opts?.timeoutMs) },
     );
   }
 }

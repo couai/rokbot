@@ -1,7 +1,41 @@
+import type Database from 'better-sqlite3';
 import { harmonyRunScope } from '../harmony-runs.js';
 import type { UserRole, UserRow, DeviceRow } from '../db-types.js';
 import { safeJsonParse } from '../db-helpers.js';
 import type { BoundOperation, SqliteStore } from './context.js';
+
+const DEVICE_TOUCH_THROTTLE_MS = 15_000;
+const MAX_DEVICE_TOUCH_CACHE_ENTRIES = 2048;
+
+interface DeviceTouchEntry {
+  persistedAtMs: number;
+  lastSeenAtMs: number;
+}
+
+const deviceTouchCaches = new WeakMap<Database.Database, Map<string, DeviceTouchEntry>>();
+
+function getDeviceTouchCache(db: Database.Database): Map<string, DeviceTouchEntry> {
+  let cache = deviceTouchCaches.get(db);
+  if (!cache) {
+    cache = new Map();
+    deviceTouchCaches.set(db, cache);
+  }
+  return cache;
+}
+
+function setDeviceTouchCacheEntry(
+  cache: Map<string, DeviceTouchEntry>,
+  deviceId: string,
+  entry: DeviceTouchEntry,
+): void {
+  cache.delete(deviceId);
+  cache.set(deviceId, entry);
+  while (cache.size > MAX_DEVICE_TOUCH_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
 
 interface UserStore extends SqliteStore {
   getDeviceById: BoundOperation<typeof getDeviceById>;
@@ -90,6 +124,11 @@ export function updateUserAdmin(self: UserStore, userId: string, patch: { displa
 
 export function deleteUser(self: UserStore, userId: string): boolean {
   return self.db.transaction(() => {
+    const touchCache = getDeviceTouchCache(self.db);
+    if (touchCache.size > 0) {
+      const userDevices = self.db.prepare('SELECT id FROM devices WHERE user_id = ?').all(userId) as Array<{ id: string }>;
+      for (const { id } of userDevices) touchCache.delete(id);
+    }
     const agents = self.db.prepare('SELECT id FROM agents WHERE owner_user_id = ?').all(userId) as Array<{ id: string }>;
     const deleted = self.db.prepare('DELETE FROM users WHERE id = ?').run(userId).changes > 0;
     const deleteScope = self.db.prepare('DELETE FROM host_settings WHERE scope = ?');
@@ -136,6 +175,7 @@ export function findDeviceByInstall(self: UserStore, platform: string, clientDev
 }
 
 export function upsertDevice(self: UserStore, dev: DeviceRow): void {
+  getDeviceTouchCache(self.db).delete(dev.id);
   const existing = self.getDeviceById(dev.id);
   if (existing) {
     self.db
@@ -186,26 +226,71 @@ export function upsertDevice(self: UserStore, dev: DeviceRow): void {
   }
 }
 
-export function touchDevice(self: UserStore, deviceId: string): void {
-  self.db.prepare('UPDATE devices SET last_seen_at_ms = ? WHERE id = ?').run(Date.now(), deviceId);
+export function touchDevice(self: UserStore, deviceId: string, opts?: { force?: boolean }): void {
+  const now = Date.now();
+  const cache = getDeviceTouchCache(self.db);
+  const existing = cache.get(deviceId);
+  if (!opts?.force && existing && now >= existing.persistedAtMs && now - existing.persistedAtMs < DEVICE_TOUCH_THROTTLE_MS) {
+    existing.lastSeenAtMs = now;
+    setDeviceTouchCacheEntry(cache, deviceId, existing);
+    return;
+  }
+  self.db.prepare('UPDATE devices SET last_seen_at_ms = ? WHERE id = ?').run(now, deviceId);
+  setDeviceTouchCacheEntry(cache, deviceId, { persistedAtMs: now, lastSeenAtMs: now });
 }
 
 export function revokeDevice(self: UserStore, deviceId: string): void {
-  self.db.prepare('UPDATE devices SET revoked_at_ms = ? WHERE id = ?').run(Date.now(), deviceId);
+  const now = Date.now();
+  const cache = getDeviceTouchCache(self.db);
+  const pending = cache.get(deviceId);
+  cache.delete(deviceId);
+  if (pending && pending.lastSeenAtMs > pending.persistedAtMs) {
+    self.db
+      .prepare('UPDATE devices SET revoked_at_ms = ?, last_seen_at_ms = MAX(COALESCE(last_seen_at_ms, 0), ?) WHERE id = ?')
+      .run(now, pending.lastSeenAtMs, deviceId);
+    return;
+  }
+  self.db.prepare('UPDATE devices SET revoked_at_ms = ? WHERE id = ?').run(now, deviceId);
 }
 
 export function deleteDevice(self: UserStore, deviceId: string): boolean {
+  getDeviceTouchCache(self.db).delete(deviceId);
   const res = self.db.prepare('DELETE FROM devices WHERE id = ?').run(deviceId);
   return res.changes > 0;
 }
 
 export function deleteRevokedDevices(self: UserStore): number {
+  const cache = getDeviceTouchCache(self.db);
+  if (cache.size > 0) {
+    const revokedRows = self.db.prepare('SELECT id FROM devices WHERE revoked_at_ms IS NOT NULL').all() as Array<{ id: string }>;
+    for (const { id } of revokedRows) cache.delete(id);
+  }
   const res = self.db.prepare('DELETE FROM devices WHERE revoked_at_ms IS NOT NULL').run();
   return res.changes;
 }
 
 export function revokeOtherDevices(self: UserStore, userId: string, exceptDeviceId: string | null): number {
   const now = Date.now();
+  const cache = getDeviceTouchCache(self.db);
+  if (cache.size > 0) {
+    const rows = exceptDeviceId
+      ? (self.db
+          .prepare('SELECT id FROM devices WHERE user_id = ? AND id != ? AND revoked_at_ms IS NULL')
+          .all(userId, exceptDeviceId) as Array<{ id: string }>)
+      : (self.db
+          .prepare('SELECT id FROM devices WHERE user_id = ? AND revoked_at_ms IS NULL')
+          .all(userId) as Array<{ id: string }>);
+    const flushStmt = self.db.prepare(
+      'UPDATE devices SET last_seen_at_ms = MAX(COALESCE(last_seen_at_ms, 0), ?) WHERE id = ?',
+    );
+    for (const { id } of rows) {
+      const pending = cache.get(id);
+      if (pending && pending.lastSeenAtMs > pending.persistedAtMs) {
+        flushStmt.run(pending.lastSeenAtMs, id);
+      }
+      cache.delete(id);
+    }
+  }
   const res = exceptDeviceId
     ? self.db
         .prepare('UPDATE devices SET revoked_at_ms = ? WHERE user_id = ? AND id != ? AND revoked_at_ms IS NULL')

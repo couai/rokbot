@@ -7,12 +7,35 @@ import WebKit
 
 // MARK: - 6-Mode FilePreviewSheet (Replacing raw QLPreviewController as primary router)
 
+enum OfficeDocumentKind: Equatable {
+    case word
+    case excel
+    case powerpoint
+
+    var displayTitle: String {
+        switch self {
+        case .word: return L10n.t("Word 文档", "Word Document")
+        case .excel: return L10n.t("Excel 表格", "Excel Spreadsheet")
+        case .powerpoint: return L10n.t("PowerPoint 演示文稿", "PowerPoint Presentation")
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .word: return "DOCX"
+        case .excel: return "XLSX"
+        case .powerpoint: return "PPTX"
+        }
+    }
+}
+
 enum FilePreviewMode: Equatable {
     case pdf
     case html
     case markdown
     case code(isJSON: Bool, lang: String)
     case csv(delimiter: Character)
+    case office(OfficeDocumentKind)
     case binary
 
     static func resolve(filename: String, mimeType: String?) -> FilePreviewMode {
@@ -20,6 +43,21 @@ enum FilePreviewMode: Equatable {
         let mime = (mimeType ?? "").lowercased()
         if ext == "pdf" || mime == "application/pdf" {
             return .pdf
+        }
+        if ext == "docx" || ext == "doc"
+            || mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            || mime == "application/msword" {
+            return .office(.word)
+        }
+        if ext == "xlsx" || ext == "xls"
+            || mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            || mime == "application/vnd.ms-excel" {
+            return .office(.excel)
+        }
+        if ext == "pptx" || ext == "ppt"
+            || mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            || mime == "application/vnd.ms-powerpoint" {
+            return .office(.powerpoint)
         }
         if ext == "html" || ext == "htm" || ext == "xhtml" || mime == "text/html" {
             return .html
@@ -50,6 +88,8 @@ enum FilePreviewMode: Equatable {
 }
 
 struct FilePreviewSheet: View {
+    private static let maxTextPreviewBytes = 512 * 1024
+
     let filename: String
     let mimeType: String?
     let sizeBytes: Int?
@@ -59,6 +99,8 @@ struct FilePreviewSheet: View {
     @Environment(\.colorScheme) private var scheme
 
     @State private var textContent: String? = nil
+    @State private var isTruncated = false
+    @State private var totalFileBytes: Int64 = 0
     @State private var copied = false
     @State private var showQuickLook = false
     @State private var loadError: String? = nil
@@ -82,49 +124,66 @@ struct FilePreviewSheet: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    switch mode {
-                    case .pdf:
-                        PDFDocumentPreviewer(url: fileURL, palette: p)
-                    case .html:
-                        HTMLDocumentPreviewer(
-                            html: textContent ?? "",
-                            filename: filename,
-                            palette: p,
-                            isDark: scheme == .dark
-                        )
-                    case .markdown:
-                        ScrollView {
-                            MarkdownRenderer(
-                                text: textContent ?? "",
-                                textColor: p.textPrimary,
-                                accentColor: p.blueAccent,
-                                surfaceColor: p.bgSurface2,
-                                borderColor: p.border
-                            )
-                            .padding(18)
+                    VStack(spacing: 0) {
+                        if isTruncated {
+                            truncationBanner(palette: p)
+                            RokBotDivider()
                         }
-                    case .code(let isJSON, let lang):
-                        CodeFilePreviewer(
-                            rawText: textContent ?? "",
-                            isJSON: isJSON,
-                            lang: lang,
-                            palette: p
-                        )
-                    case .csv(let delimiter):
-                        CSVStickyTablePreviewer(
-                            rawText: textContent ?? "",
-                            delimiter: delimiter,
-                            palette: p
-                        )
-                    case .binary:
-                        BinaryFallbackPreviewer(
-                            filename: filename,
-                            mimeType: mimeType,
-                            sizeBytes: sizeBytes,
-                            fileURL: fileURL,
-                            palette: p,
-                            onOpenQuickLook: { showQuickLook = true }
-                        )
+                        switch mode {
+                        case .pdf:
+                            PDFDocumentPreviewer(url: fileURL, palette: p)
+                        case .html:
+                            HTMLDocumentPreviewer(
+                                html: textContent ?? "",
+                                filename: filename,
+                                palette: p,
+                                isDark: scheme == .dark
+                            )
+                        case .markdown:
+                            ScrollView {
+                                MarkdownRenderer(
+                                    text: textContent ?? "",
+                                    textColor: p.textPrimary,
+                                    accentColor: p.blueAccent,
+                                    surfaceColor: p.bgSurface2,
+                                    borderColor: p.border
+                                )
+                                .padding(18)
+                            }
+                        case .code(let isJSON, let lang):
+                            CodeFilePreviewer(
+                                rawText: textContent ?? "",
+                                isJSON: isJSON && !isTruncated,
+                                lang: lang,
+                                palette: p
+                            )
+                        case .csv(let delimiter):
+                            CSVStickyTablePreviewer(
+                                rawText: textContent ?? "",
+                                delimiter: delimiter,
+                                isTruncated: isTruncated,
+                                palette: p
+                            )
+                        case .office(let kind):
+                            OfficeDocumentPreviewer(
+                                kind: kind,
+                                filename: filename,
+                                mimeType: mimeType,
+                                sizeBytes: sizeBytes,
+                                fileURL: fileURL,
+                                palette: p,
+                                onOpenQuickLook: { showQuickLook = true }
+                            )
+                        case .binary:
+                            BinaryFallbackPreviewer(
+                                filename: filename,
+                                mimeType: mimeType,
+                                sizeBytes: sizeBytes,
+                                fileURL: fileURL,
+                                palette: p,
+                                onOpenQuickLook: { showQuickLook = true }
+                            )
+                        }
                     }
                 }
             }
@@ -160,35 +219,111 @@ struct FilePreviewSheet: View {
                 QuickLookPreviewSheet(url: fileURL)
             }
             .task(id: fileURL) {
-                loadTextIfNeeded()
+                await loadTextIfNeeded()
             }
         }
     }
 
+    @ViewBuilder
+    private func truncationBanner(palette p: RokBotPalette) -> some View {
+        let totalStr = ByteCountFormatter.string(fromByteCount: totalFileBytes, countStyle: .file)
+        let limitStr = ByteCountFormatter.string(fromByteCount: Int64(Self.maxTextPreviewBytes), countStyle: .file)
+        HStack(spacing: 8) {
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(p.warning)
+            Text(L10n.t(
+                "文件较大（\(totalStr)），为保证流畅仅预览前 \(limitStr)",
+                "Large file (\(totalStr)) — showing first \(limitStr) only"
+            ))
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(p.textSecondary)
+            .lineLimit(2)
+            Spacer(minLength: 4)
+            Button(L10n.t("Quick Look", "Quick Look")) {
+                showQuickLook = true
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(p.blueAccent)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(p.bgSurface2)
+    }
+
     private func formattedCopyText(_ raw: String) -> String {
-        if case .code(true, _) = mode {
+        if case .code(true, _) = mode, !isTruncated {
             return prettyPrintedJSON(raw) ?? raw
         }
         return raw
     }
 
-    private func loadTextIfNeeded() {
+    private func loadTextIfNeeded() async {
         switch mode {
         case .html, .markdown, .code, .csv:
-            if let data = try? Data(contentsOf: fileURL) {
-                if let str = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) {
-                    textContent = str
-                    loadError = nil
-                } else {
-                    loadError = L10n.t("无法以文本解码此文件", "Unable to decode text file")
-                }
+            let url = fileURL
+            let limit = Self.maxTextPreviewBytes
+            let loaded = await Task.detached(priority: .userInitiated) {
+                Self.readBoundedTextPreview(from: url, maxBytes: limit)
+            }.value
+            if let loaded {
+                textContent = loaded.text
+                isTruncated = loaded.isTruncated
+                totalFileBytes = loaded.totalBytes
+                loadError = nil
             } else {
-                loadError = L10n.t("无法读取文件内容", "Unable to read file")
+                textContent = nil
+                isTruncated = false
+                totalFileBytes = 0
+                loadError = L10n.t("无法读取或解码此文本文件", "Unable to read or decode text file")
             }
-        case .pdf, .binary:
+        case .pdf, .office, .binary:
             textContent = nil
+            isTruncated = false
+            totalFileBytes = 0
             loadError = nil
         }
+    }
+
+    private nonisolated static func readBoundedTextPreview(
+        from url: URL,
+        maxBytes: Int
+    ) -> (text: String, isTruncated: Bool, totalBytes: Int64)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            return nil
+        }
+        let totalBytes = sizeNum.int64Value
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        let chunk = (try? handle.read(upToCount: maxBytes)) ?? Data()
+        let truncated = totalBytes > Int64(chunk.count)
+        if let utf8 = decodeUTF8HandlingTrailingSplit(chunk) {
+            return (utf8, truncated, totalBytes)
+        }
+        if let utf16 = String(data: chunk, encoding: .utf16) {
+            return (utf16, truncated, totalBytes)
+        }
+        if let latin1 = String(data: chunk, encoding: .isoLatin1) {
+            return (latin1, truncated, totalBytes)
+        }
+        return nil
+    }
+
+    private nonisolated static func decodeUTF8HandlingTrailingSplit(_ data: Data) -> String? {
+        if let direct = String(data: data, encoding: .utf8) {
+            return direct
+        }
+        // If we cut cleanly at maxBytes in the middle of a multi-byte UTF-8 sequence, trim up to 3 trailing bytes.
+        for trim in 1...min(3, data.count) {
+            let slice = data.dropLast(trim)
+            if let decoded = String(data: slice, encoding: .utf8) {
+                return decoded
+            }
+        }
+        return nil
     }
 }
 
@@ -616,18 +751,30 @@ private struct CSVScrollOriginKey: PreferenceKey {
 }
 
 private struct CSVStickyTablePreviewer: View {
+    private static let maxPreviewRows = 500
+
     let rawText: String
     let delimiter: Character
+    let isTruncated: Bool
     let palette: RokBotPalette
 
     @State private var scrollOffset: CGPoint = .zero
 
-    private var parsedRows: [[String]] {
-        parseDelimitedTable(rawText, delimiter: delimiter)
+    private var parsedRows: (rows: [[String]], rowCapped: Bool) {
+        var effectiveText = rawText
+        if isTruncated, let lastNewline = effectiveText.lastIndex(of: "\n") {
+            effectiveText = String(effectiveText[..<lastNewline])
+        }
+        let all = parseDelimitedTable(effectiveText, delimiter: delimiter, maxRows: Self.maxPreviewRows + 1)
+        if all.count > Self.maxPreviewRows {
+            return (Array(all.prefix(Self.maxPreviewRows)), true)
+        }
+        return (all, false)
     }
 
     var body: some View {
-        let rows = parsedRows
+        let parsed = parsedRows
+        let rows = parsed.rows
         if rows.isEmpty {
             ContentUnavailableView(L10n.t("空表格", "Empty table"), systemImage: "tablecells")
         } else {
@@ -637,72 +784,83 @@ private struct CSVStickyTablePreviewer: View {
             let indexColWidth: CGFloat = 46
 
             ScrollView([.horizontal, .vertical]) {
-                VStack(alignment: .leading, spacing: 0) {
-                    // Sticky Header Row
-                    HStack(spacing: 0) {
-                        Text("#")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundStyle(palette.textMuted)
-                            .frame(width: indexColWidth, height: 38)
-                            .background(palette.tableHeaderBg)
-                            .overlay(alignment: .trailing) {
-                                Rectangle().fill(palette.border).frame(width: 0.7)
-                            }
-                            .offset(x: max(0, -scrollOffset.x))
-                            .zIndex(4)
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    Section {
+                        // Data rows with pinned row-index column
+                        ForEach(Array(dataRows.enumerated()), id: \.offset) { rIdx, row in
+                            HStack(spacing: 0) {
+                                Text("\(rIdx + 1)")
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.textMuted)
+                                    .frame(width: indexColWidth, height: 36)
+                                    .background(palette.bgSurface2)
+                                    .overlay(alignment: .trailing) {
+                                        Rectangle().fill(palette.border).frame(width: 0.7)
+                                    }
+                                    .offset(x: max(0, -scrollOffset.x))
+                                    .zIndex(2)
 
-                        ForEach(0..<colCount, id: \.self) { col in
-                            let val = col < header.count ? header[col] : ""
-                            Text(val)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(palette.textPrimary)
-                                .lineLimit(1)
-                                .frame(width: 140, height: 38, alignment: .leading)
-                                .padding(.horizontal, 10)
+                                ForEach(0..<colCount, id: \.self) { col in
+                                    let val = col < row.count ? row[col] : ""
+                                    Text(val)
+                                        .font(.system(size: 13))
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.textPrimary)
+                                        .lineLimit(2)
+                                        .frame(width: 140, height: 36, alignment: .leading)
+                                        .padding(.horizontal, 10)
+                                        .background(palette.bgCard)
+                                        .overlay(alignment: .trailing) {
+                                            Rectangle().fill(palette.borderSubtle).frame(width: 0.7)
+                                        }
+                                }
+                            }
+                            .overlay(alignment: .bottom) {
+                                Rectangle().fill(palette.borderSubtle).frame(height: 0.7)
+                            }
+                        }
+
+                        if parsed.rowCapped {
+                            Text(L10n.t(
+                                "表格行数较多，已仅展示前 \(Self.maxPreviewRows) 行",
+                                "Large table — showing first \(Self.maxPreviewRows) rows"
+                            ))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.textSecondary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                        }
+                    } header: {
+                        // Sticky Header Row
+                        HStack(spacing: 0) {
+                            Text("#")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(palette.textMuted)
+                                .frame(width: indexColWidth, height: 38)
                                 .background(palette.tableHeaderBg)
                                 .overlay(alignment: .trailing) {
                                     Rectangle().fill(palette.border).frame(width: 0.7)
                                 }
-                        }
-                    }
-                    .overlay(alignment: .bottom) {
-                        Rectangle().fill(palette.border).frame(height: 0.8)
-                    }
-                    .offset(y: max(0, -scrollOffset.y))
-                    .zIndex(3)
-
-                    // Data rows with pinned row-index column
-                    ForEach(Array(dataRows.enumerated()), id: \.offset) { rIdx, row in
-                        HStack(spacing: 0) {
-                            Text("\(rIdx + 1)")
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(palette.textMuted)
-                                .frame(width: indexColWidth, height: 36)
-                                .background(palette.bgSurface2)
-                                .overlay(alignment: .trailing) {
-                                    Rectangle().fill(palette.border).frame(width: 0.7)
-                                }
                                 .offset(x: max(0, -scrollOffset.x))
-                                .zIndex(2)
+                                .zIndex(4)
 
                             ForEach(0..<colCount, id: \.self) { col in
-                                let val = col < row.count ? row[col] : ""
+                                let val = col < header.count ? header[col] : ""
                                 Text(val)
-                                    .font(.system(size: 13))
-                                    .monospacedDigit()
+                                    .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(palette.textPrimary)
-                                    .lineLimit(2)
-                                    .frame(width: 140, height: 36, alignment: .leading)
+                                    .lineLimit(1)
+                                    .frame(width: 140, height: 38, alignment: .leading)
                                     .padding(.horizontal, 10)
-                                    .background(palette.bgCard)
+                                    .background(palette.tableHeaderBg)
                                     .overlay(alignment: .trailing) {
-                                        Rectangle().fill(palette.borderSubtle).frame(width: 0.7)
+                                        Rectangle().fill(palette.border).frame(width: 0.7)
                                     }
                             }
                         }
                         .overlay(alignment: .bottom) {
-                            Rectangle().fill(palette.borderSubtle).frame(height: 0.7)
+                            Rectangle().fill(palette.border).frame(height: 0.8)
                         }
                     }
                 }
@@ -721,7 +879,7 @@ private struct CSVStickyTablePreviewer: View {
     }
 }
 
-func parseDelimitedTable(_ raw: String, delimiter: Character) -> [[String]] {
+func parseDelimitedTable(_ raw: String, delimiter: Character, maxRows: Int = Int.max) -> [[String]] {
     guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
     var rows: [[String]] = []
     var currentRow: [String] = []
@@ -749,6 +907,9 @@ func parseDelimitedTable(_ raw: String, delimiter: Character) -> [[String]] {
             cell = ""
             if currentRow.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
                 rows.append(currentRow)
+                if rows.count >= maxRows {
+                    return rows
+                }
             }
             currentRow = []
         } else {
@@ -756,7 +917,7 @@ func parseDelimitedTable(_ raw: String, delimiter: Character) -> [[String]] {
         }
         i += 1
     }
-    if !cell.isEmpty || !currentRow.isEmpty {
+    if (!cell.isEmpty || !currentRow.isEmpty) && rows.count < maxRows {
         currentRow.append(cell)
         if currentRow.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
             rows.append(currentRow)
@@ -765,13 +926,248 @@ func parseDelimitedTable(_ raw: String, delimiter: Character) -> [[String]] {
     return rows
 }
 
-// MARK: - Mode 6: Clean Fallback Binary Card + QuickLook & Share
+// MARK: - Mode 6: Office (.docx / .xlsx / .pptx) QuickLook + Bounded OOXML Metadata Summary
+
+private struct OOXMLMetadataSummary: Equatable {
+    let entryCount: Int
+    let sheetCount: Int
+    let slideCount: Int
+    let hasWordDocument: Bool
+}
+
+private struct OfficeDocumentPreviewer: View {
+    let kind: OfficeDocumentKind
+    let filename: String
+    let mimeType: String?
+    let sizeBytes: Int?
+    let fileURL: URL
+    let palette: RokBotPalette
+    let onOpenQuickLook: () -> Void
+
+    @State private var summary: OOXMLMetadataSummary? = nil
+    @State private var canQuickLookInline: Bool = false
+
+    private var summarySubtitle: String? {
+        guard let summary else { return nil }
+        switch kind {
+        case .excel where summary.sheetCount > 0:
+            return L10n.t("\(summary.sheetCount) 个工作表", "\(summary.sheetCount) sheets")
+        case .powerpoint where summary.slideCount > 0:
+            return L10n.t("\(summary.slideCount) 页幻灯片", "\(summary.slideCount) slides")
+        case .word where summary.hasWordDocument:
+            return L10n.t("Word 文档包 · \(summary.entryCount) 个组件", "Word package · \(summary.entryCount) parts")
+        default:
+            return summary.entryCount > 0
+                ? L10n.t("\(summary.entryCount) 个文档组件", "\(summary.entryCount) document parts")
+                : nil
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(kind.shortBadge)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(palette.blueAccent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(palette.blueAccent.opacity(0.12))
+                    .clipShape(Capsule())
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(kind.displayTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                    HStack(spacing: 6) {
+                        if let sizeBytes, sizeBytes > 0 {
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(sizeBytes), countStyle: .file))
+                        }
+                        if let summarySubtitle {
+                            if (sizeBytes ?? 0) > 0 { Text("·") }
+                            Text(summarySubtitle)
+                        }
+                    }
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.textSecondary)
+                }
+
+                Spacer()
+
+                Button {
+                    RokBotHaptics.lightClick()
+                    onOpenQuickLook()
+                } label: {
+                    Label(L10n.t("全屏", "Quick Look"), systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.bgSurface2)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(palette.bgCard)
+
+            RokBotDivider()
+
+            if canQuickLookInline {
+                QuickLookEmbeddedView(url: fileURL)
+                    .ignoresSafeArea(edges: .bottom)
+            } else {
+                BinaryFallbackPreviewer(
+                    filename: filename,
+                    mimeType: mimeType,
+                    sizeBytes: sizeBytes,
+                    fileURL: fileURL,
+                    subtitleOverride: summarySubtitle ?? kind.displayTitle,
+                    palette: palette,
+                    onOpenQuickLook: onOpenQuickLook
+                )
+            }
+        }
+        .task(id: fileURL) {
+            canQuickLookInline = QLPreviewController.canPreview(fileURL as NSURL)
+            let url = fileURL
+            summary = await Task.detached(priority: .utility) {
+                Self.inspectOOXMLCentralDirectory(at: url)
+            }.value
+        }
+    }
+
+    /// Reads only the ZIP Central Directory (no decompression, bounded to 256 KiB) to summarize Office parts safely.
+    private nonisolated static func inspectOOXMLCentralDirectory(at url: URL) -> OOXMLMetadataSummary? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            return nil
+        }
+        let fileSize = sizeNum.int64Value
+        guard fileSize >= 22, let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+
+        let tailSize = Int(min(Int64(65_557), fileSize))
+        let tailOffset = UInt64(fileSize - Int64(tailSize))
+        guard (try? handle.seek(toOffset: tailOffset)) != nil,
+              let tail = try? handle.read(upToCount: tailSize),
+              tail.count >= 22 else {
+            return nil
+        }
+
+        // Locate End-of-Central-Directory signature (0x06054b50 -> 50 4B 05 06)
+        var eocdIndex: Int? = nil
+        var i = tail.count - 22
+        while i >= 0 {
+            if tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06 {
+                eocdIndex = i
+                break
+            }
+            i -= 1
+        }
+        guard let eocd = eocdIndex, eocd + 22 <= tail.count else { return nil }
+
+        func readU16(_ data: Data, _ offset: Int) -> UInt16 {
+            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        func readU32(_ data: Data, _ offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+
+        let cdSize = Int(readU32(tail, eocd + 12))
+        let cdOffset = Int64(readU32(tail, eocd + 16))
+        guard cdOffset >= 0, cdSize > 0, cdSize <= 256 * 1024, cdOffset + Int64(cdSize) <= fileSize else {
+            return nil
+        }
+        guard (try? handle.seek(toOffset: UInt64(cdOffset))) != nil,
+              let cdData = try? handle.read(upToCount: cdSize),
+              cdData.count == cdSize else {
+            return nil
+        }
+
+        var cursor = 0
+        var entryCount = 0
+        var sheetCount = 0
+        var slideCount = 0
+        var hasWordDocument = false
+        let maxEntries = 1024
+
+        while cursor + 46 <= cdData.count && entryCount < maxEntries {
+            guard cdData[cursor] == 0x50 && cdData[cursor + 1] == 0x4B
+                    && cdData[cursor + 2] == 0x01 && cdData[cursor + 3] == 0x02 else {
+                break
+            }
+            let nameLen = Int(readU16(cdData, cursor + 28))
+            let extraLen = Int(readU16(cdData, cursor + 30))
+            let commentLen = Int(readU16(cdData, cursor + 32))
+            let nameStart = cursor + 46
+            let nameEnd = nameStart + nameLen
+            guard nameEnd <= cdData.count else { break }
+            if let name = String(data: cdData[nameStart..<nameEnd], encoding: .utf8) {
+                let lower = name.lowercased()
+                if lower == "word/document.xml" {
+                    hasWordDocument = true
+                } else if lower.hasPrefix("xl/worksheets/sheet") && lower.hasSuffix(".xml") {
+                    sheetCount += 1
+                } else if lower.hasPrefix("ppt/slides/slide") && lower.hasSuffix(".xml") {
+                    slideCount += 1
+                }
+            }
+            entryCount += 1
+            cursor = nameEnd + extraLen + commentLen
+        }
+
+        guard entryCount > 0 else { return nil }
+        return OOXMLMetadataSummary(
+            entryCount: entryCount,
+            sheetCount: sheetCount,
+            slideCount: slideCount,
+            hasWordDocument: hasWordDocument
+        )
+    }
+}
+
+private struct QuickLookEmbeddedView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
+
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let ql = QLPreviewController()
+        ql.dataSource = context.coordinator
+        return ql
+    }
+
+    func updateUIViewController(_ uiViewController: QLPreviewController, context: Context) {
+        if context.coordinator.url != url {
+            context.coordinator.url = url
+            uiViewController.reloadData()
+        }
+    }
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        var url: URL
+        init(url: URL) { self.url = url }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+            url as NSURL
+        }
+    }
+}
+
+// MARK: - Mode 7: Clean Fallback Binary Card + QuickLook & Share
 
 private struct BinaryFallbackPreviewer: View {
     let filename: String
     let mimeType: String?
     let sizeBytes: Int?
     let fileURL: URL
+    var subtitleOverride: String? = nil
     let palette: RokBotPalette
     let onOpenQuickLook: () -> Void
 
@@ -794,7 +1190,7 @@ private struct BinaryFallbackPreviewer: View {
                     .padding(.horizontal, 16)
 
                 HStack(spacing: 6) {
-                    Text(typeLabel)
+                    Text(subtitleOverride ?? typeLabel)
                     if let sz = sizeBytes, sz > 0 {
                         Text("·")
                         Text(ByteCountFormatter.string(fromByteCount: Int64(sz), countStyle: .file))

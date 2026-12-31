@@ -3,6 +3,7 @@ import { buildCliProbeEnv } from '../codex-bridge.js';
 
 const MAX_SESSIONS = 16;
 const RING_BUFFER_BYTES = 64 * 1024;
+const KILL_GRACE_MS = 1_500;
 
 // Zero-dependency POSIX PTY supervisor using Python 3 stdlib (pty + fcntl + termios + select).
 // Protocol on supervisor stdin (line-delimited):
@@ -11,7 +12,7 @@ const RING_BUFFER_BYTES = 64 * 1024;
 //   k\n                -> terminate child process
 // Supervisor stdout emits raw PTY output bytes.
 const PYTHON_PTY_SCRIPT = `
-import base64, errno, fcntl, os, pty, select, signal, struct, sys, termios
+import base64, errno, fcntl, os, pty, select, signal, struct, sys, termios, time
 
 shell = sys.argv[1]
 cwd = sys.argv[2]
@@ -23,6 +24,21 @@ pid, master_fd = pty.fork()
 if pid == 0:
     os.execvp(shell, [shell, "-l"])
     os._exit(127)
+
+try:
+    os.write(sys.stderr.fileno(), ("ROKBOT_PTY_PID:%d\\n" % pid).encode("ascii"))
+except OSError:
+    pass
+
+shutting_down = False
+
+def on_term(*_):
+    if shutting_down:
+        return
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, on_term)
 
 def set_size(c, r):
     try:
@@ -100,14 +116,49 @@ try:
                     break
             break
 finally:
+    shutting_down = True
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    fg_pgid = -1
     try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        pass
+        fg_pgid = os.tcgetpgrp(master_fd)
+    except Exception:
+        fg_pgid = -1
     try:
         os.close(master_fd)
     except OSError:
         pass
+    def kill_pty_tree(sig):
+        for g in (pid, fg_pgid):
+            if g and g > 0:
+                try:
+                    os.killpg(g, sig)
+                except OSError:
+                    pass
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+    kill_pty_tree(signal.SIGTERM)
+    reaped = False
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                reaped = True
+                break
+        except ChildProcessError:
+            reaped = True
+            break
+        except OSError:
+            break
+        time.sleep(0.05)
+    if not reaped:
+        kill_pty_tree(signal.SIGKILL)
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
 `;
 
 export interface PtyClientListener {
@@ -120,10 +171,16 @@ interface PtySession {
   cwd: string;
   mode: 'pty' | 'pipe';
   proc: ChildProcessWithoutNullStreams;
+  ptyChildPid: number | null;
+  stderrLineBuf: string;
   ring: Buffer;
   listeners: Set<PtyClientListener>;
   exited: boolean;
   lastActiveAt: number;
+}
+
+function canWriteStdin(proc: ChildProcessWithoutNullStreams): boolean {
+  return Boolean(proc.stdin && proc.stdin.writable && !proc.stdin.destroyed);
 }
 
 export class WorkbenchPtyManager {
@@ -177,19 +234,23 @@ export class WorkbenchPtyManager {
         proc = spawn('python3', ['-u', '-c', PYTHON_PTY_SCRIPT, userShell, cwd, String(safeCols), String(safeRows)], {
           cwd,
           env,
+          detached: true,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch {
         mode = 'pipe';
-        proc = spawn(userShell, ['-i'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+        proc = spawn(userShell, ['-i'], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
       }
     }
+    proc.stdin.on('error', () => {});
 
     const session: PtySession = {
       threadId,
       cwd,
       mode,
       proc,
+      ptyChildPid: null,
+      stderrLineBuf: '',
       ring: Buffer.alloc(0),
       listeners: new Set(),
       exited: false,
@@ -210,9 +271,31 @@ export class WorkbenchPtyManager {
 
     proc.stdout.on('data', emitData);
     proc.stderr.on('data', (chunk: Buffer) => {
-      // Only forward stderr when in pipe mode or if Python emits a fatal error before shell starts
-      if (session.mode === 'pipe' || chunk.toString('utf8').includes('Traceback')) {
+      if (session.mode === 'pipe') {
         emitData(chunk);
+        return;
+      }
+      session.stderrLineBuf += chunk.toString('utf8');
+      if (session.stderrLineBuf.length > 16_384) {
+        session.stderrLineBuf = session.stderrLineBuf.slice(-4096);
+      }
+      const lines = session.stderrLineBuf.split('\n');
+      session.stderrLineBuf = lines.pop() ?? '';
+      const passthrough: string[] = [];
+      for (const line of lines) {
+        const m = /^ROKBOT_PTY_PID:(\d+)\r?$/.exec(line.trim());
+        if (m?.[1]) {
+          const parsedPid = Number.parseInt(m[1], 10);
+          if (Number.isInteger(parsedPid) && parsedPid > 0) {
+            session.ptyChildPid = parsedPid;
+          }
+          continue;
+        }
+        if (line) passthrough.push(line);
+      }
+      const joined = passthrough.join('\n');
+      if (joined.includes('Traceback')) {
+        emitData(Buffer.from(`${joined}\n`, 'utf8'));
       }
     });
 
@@ -237,7 +320,13 @@ export class WorkbenchPtyManager {
       if (session.mode === 'pty' && session.ring.length === 0 && !session.exited) {
         const userShell = process.env.SHELL?.trim() || '/bin/sh';
         session.mode = 'pipe';
-        const fallback = spawn(userShell, ['-i'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+        const fallback = spawn(userShell, ['-i'], {
+          cwd,
+          env,
+          detached: process.platform !== 'win32',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        fallback.stdin.on('error', () => {});
         session.proc = fallback;
         fallback.stdout.on('data', emitData);
         fallback.stderr.on('data', emitData);
@@ -270,7 +359,7 @@ export class WorkbenchPtyManager {
     if (!session || session.exited || session.cwd !== cwd) {
       if (session) this.closeThread(threadId);
       session = this.spawnSession(threadId, cwd, cols, rows);
-    } else if (session.mode === 'pty' && !session.proc.stdin.destroyed) {
+    } else if (session.mode === 'pty' && canWriteStdin(session.proc)) {
       session.proc.stdin.write(`r:${Math.max(10, Math.min(cols || 80, 500))}:${Math.max(4, Math.min(rows || 24, 200))}\n`);
     }
 
@@ -280,11 +369,12 @@ export class WorkbenchPtyManager {
       listener.onData(Buffer.from(session.ring));
     }
 
+    const self = this;
     const active = session;
     return {
       mode: active.mode,
       write(data: string) {
-        if (active.exited || active.proc.stdin.destroyed) return;
+        if (active.exited || !canWriteStdin(active.proc)) return;
         active.lastActiveAt = Date.now();
         if (active.mode === 'pty') {
           const b64 = Buffer.from(data, 'utf8').toString('base64');
@@ -294,7 +384,7 @@ export class WorkbenchPtyManager {
         }
       },
       resize(c: number, r: number) {
-        if (active.exited || active.proc.stdin.destroyed || active.mode !== 'pty') return;
+        if (active.exited || active.mode !== 'pty' || !canWriteStdin(active.proc)) return;
         const sc = Math.max(10, Math.min(c || 80, 500));
         const sr = Math.max(4, Math.min(r || 24, 200));
         active.proc.stdin.write(`r:${sc}:${sr}\n`);
@@ -304,21 +394,66 @@ export class WorkbenchPtyManager {
       },
       kill() {
         if (!active.exited) {
-          if (active.mode === 'pty' && !active.proc.stdin.destroyed) {
-            try {
-              active.proc.stdin.write('k\n');
-            } catch {
-              // ignore
-            }
-          }
-          try {
-            active.proc.kill('SIGTERM');
-          } catch {
-            // ignore
-          }
+          self.terminateProcess(active);
         }
       },
     };
+  }
+
+  private terminateProcess(session: PtySession): void {
+    const { proc, mode } = session;
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    if (mode === 'pty' && canWriteStdin(proc)) {
+      try {
+        proc.stdin.write('k\n');
+      } catch {
+        // ignore
+      }
+    }
+    const signalPidAndGroup = (pid: number | null | undefined, sig: NodeJS.Signals) => {
+      if (process.platform === 'win32' || typeof pid !== 'number' || pid <= 0) return;
+      try {
+        process.kill(-pid, sig);
+      } catch {
+        // ignore if process group already exited
+      }
+      try {
+        process.kill(pid, sig);
+      } catch {
+        // ignore if process already exited
+      }
+    };
+    const signalTarget = (sig: NodeJS.Signals) => {
+      if (sig === 'SIGKILL') {
+        // Kill detached setsid PTY session first so SIGKILLing Python supervisor cannot orphan it.
+        signalPidAndGroup(session.ptyChildPid, 'SIGKILL');
+      } else if (session.ptyChildPid) {
+        signalPidAndGroup(session.ptyChildPid, sig);
+      }
+      if (process.platform !== 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+        try {
+          process.kill(-proc.pid, sig);
+          return;
+        } catch {
+          // fallback to direct child signal if process group no longer exists
+        }
+      }
+      try {
+        proc.kill(sig);
+      } catch {
+        // ignore
+      }
+    };
+    signalTarget('SIGTERM');
+    const forceTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        signalTarget('SIGKILL');
+      }
+    }, KILL_GRACE_MS);
+    forceTimer.unref?.();
+    proc.once('exit', () => {
+      clearTimeout(forceTimer);
+    });
   }
 
   closeThread(threadId: string): void {
@@ -327,18 +462,7 @@ export class WorkbenchPtyManager {
     this.sessions.delete(threadId);
     s.exited = true;
     s.listeners.clear();
-    if (s.mode === 'pty' && !s.proc.stdin.destroyed) {
-      try {
-        s.proc.stdin.write('k\n');
-      } catch {
-        // ignore
-      }
-    }
-    try {
-      s.proc.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
+    this.terminateProcess(s);
   }
 
   dispose(): void {

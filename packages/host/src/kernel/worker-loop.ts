@@ -58,8 +58,42 @@ export class WorkerLoop {
           ? 'computerUse'
           : 'subagent';
     let routeSnapshot = params.handoff?.routeSnapshot ?? this.deps.router.snapshotRoute(speaker.id, subScenario);
-    let subCandidate = this.deps.router.resolveCandidates(speaker.id, subScenario, routeSnapshot)[0];
+    let routeCandidates = this.deps.router.resolveCandidates(speaker.id, subScenario, routeSnapshot);
+    let subCandidate = routeCandidates[0];
     const cachedForkParent = isFork ? this.deps.getSentPrefixState(`${conv.id}:${speaker.id}:chat`) : null;
+    if (inheritParentRoute && !params.pinnedModelOverride) {
+      const targetProfileId = isHandoff ? params.handoff?.profileId : undefined;
+      const targetProviderId = isHandoff
+        ? (params.handoff?.providerId ?? params.handoff?.sentState?.providerId)
+        : cachedForkParent?.providerId;
+      const targetModel = isHandoff
+        ? (params.handoff?.model ?? params.handoff?.sentState?.model)
+        : cachedForkParent?.model;
+      const matched =
+        (targetProfileId
+          ? routeCandidates.find((c) => c.profileId === targetProfileId)
+          : undefined) ??
+        (targetProviderId
+          ? routeCandidates.find(
+              (c) => c.providerId === targetProviderId && (!targetModel || c.model === targetModel),
+            ) ?? routeCandidates.find((c) => c.providerId === targetProviderId)
+          : undefined);
+      if (matched && matched.profileId !== subCandidate?.profileId) {
+        subCandidate = matched;
+        const matchedItem = routeSnapshot.orderedItems.find((item) => item.profileId === matched.profileId);
+        if (matchedItem) {
+          routeSnapshot = {
+            ...routeSnapshot,
+            orderedItems: [
+              matchedItem,
+              ...routeSnapshot.orderedItems.filter((item) => item.profileId !== matched.profileId),
+            ],
+          };
+          routeCandidates = this.deps.router.resolveCandidates(speaker.id, subScenario, routeSnapshot);
+          subCandidate = routeCandidates[0] ?? matched;
+        }
+      }
+    }
     let pinnedModel =
       params.pinnedModelOverride ??
       params.handoff?.model ??
@@ -123,7 +157,8 @@ export class WorkerLoop {
       ]);
       if (adaptedSnapshotRes?.adaptiveTier) {
         routeSnapshot = adaptedSnapshotRes;
-        subCandidate = this.deps.router.resolveCandidates(speaker.id, subScenario, routeSnapshot)[0];
+        routeCandidates = this.deps.router.resolveCandidates(speaker.id, subScenario, routeSnapshot);
+        subCandidate = routeCandidates[0];
         pinnedModel = subCandidate?.model ?? pinnedModel;
         subFastEffortOverride = computeSubFastEffortOverride(subCandidate);
         session.pinModel(pinnedModel);
@@ -141,7 +176,10 @@ export class WorkerLoop {
       let loopBrokeEarly = false;
       let lastStepExecutedToolCalls = false;
       let lastCandidateInfo = {
-        providerId: params.handoff?.providerId ?? subCandidate?.providerId ?? 'prov-default',
+        providerId:
+          params.handoff?.providerId ??
+          (isFork && cachedForkParent?.providerId ? cachedForkParent.providerId : subCandidate?.providerId) ??
+          'prov-default',
         profileId: params.handoff?.profileId ?? subCandidate?.profileId ?? 'prof-default',
         model: pinnedModel ?? 'unknown',
       };
@@ -184,13 +222,27 @@ export class WorkerLoop {
         }
       };
       let workerSentState: SentPrefixState | null = initialForkSentState;
-      let workerCompactionSeq = 0;
-      const subApiFormat = subCandidate?.provider?.apiFormat ?? subCandidate?.providerConfig?.apiFormat ?? '';
-      const planWorker = () => this.deps.planRequestContext(
-        params.peerDelegation ? speaker.id : conv.id, messages, workerSentState, subWindowLimit, ctx.signal,
-        `${lastCandidateInfo.providerId}\n${lastCandidateInfo.model}`,
-        resolvePromptCacheRetentionMs(subApiFormat, lastCandidateInfo.model), workerCompactionSeq,
-      );
+      let workerCompactionSeq = initialForkSentState?.compactionSeq ?? 0;
+      const resolveProviderApiFormat = (providerId: string): string => {
+        if (subCandidate?.providerId === providerId) {
+          return subCandidate.provider?.apiFormat ?? subCandidate.providerConfig?.apiFormat ?? '';
+        }
+        const candMatch = routeCandidates.find((c) => c.providerId === providerId);
+        if (candMatch) {
+          return candMatch.provider?.apiFormat ?? candMatch.providerConfig?.apiFormat ?? '';
+        }
+        return (
+          this.deps.db.getModelConfigRow().config.providers.find((p) => p.id === providerId)?.apiFormat ?? ''
+        );
+      };
+      const planWorker = () => {
+        const subApiFormat = resolveProviderApiFormat(lastCandidateInfo.providerId);
+        return this.deps.planRequestContext(
+          params.peerDelegation ? speaker.id : conv.id, messages, workerSentState, subWindowLimit, ctx.signal,
+          `${lastCandidateInfo.providerId}\n${lastCandidateInfo.model}`,
+          resolvePromptCacheRetentionMs(subApiFormat, lastCandidateInfo.model), workerCompactionSeq,
+        );
+      };
       for (turnState.stepIndex = 0; turnState.stepIndex < turnState.maxSteps; turnState.stepIndex++) {
         if (!skipWorkerStepReset) turnState.resetPerStepCounters();
         skipWorkerStepReset = false;
@@ -266,6 +318,7 @@ export class WorkerLoop {
               messages: workerPlan.messages,
               tools: stepTools.tools,
               toolOrder: 'session',
+              ...(typeof context.baseToolCount === 'number' ? { baseToolCount: context.baseToolCount } : {}),
               ...(subFastEffortOverride ? { effort: subFastEffortOverride } : {}),
               signal: ctx.signal,
               metadata: {

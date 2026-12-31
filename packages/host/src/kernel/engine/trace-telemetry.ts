@@ -22,6 +22,43 @@ export interface TraceSpan {
 
 const DEFAULT_MAX_SPANS = 500;
 
+const TRACE_SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED_PRIVATE_KEY]'],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]'],
+  [/\bBasic\s+[A-Za-z0-9+/=._-]+/gi, 'Basic [REDACTED]'],
+  [/([?&](?:api_?key|key|access_token|token|secret)=)[^&\s#'"]+/gi, '$1[REDACTED]'],
+  [/([a-z][a-z0-9+.-]*:\/\/)([^:/@\s]+(?::[^/@\s]*)?)@/gi, '$1[REDACTED]@'],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_TOKEN]'],
+  [/\b(?:sk|rk)-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_TOKEN]'],
+  [/\b(?:pk|sk)_(?:live|test)_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_TOKEN]'],
+  [/\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b/g, '[REDACTED_TOKEN]'],
+  [/\bAIza[0-9A-Za-z_-]{12,}\b/g, '[REDACTED_TOKEN]'],
+  [/\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g, '[REDACTED_TOKEN]'],
+  [/\bAKIA[0-9A-Z]{12,}\b/g, '[REDACTED_TOKEN]'],
+  [/\b(?:npm|hf)_[A-Za-z0-9]{12,}\b/g, '[REDACTED_TOKEN]'],
+  [/\bglpat-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_TOKEN]'],
+  [/\bib[kp]_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_TOKEN]'],
+];
+
+/** Redact credentials, auth headers, URL userinfo, query keys, and token prefixes from trace strings. */
+export function redactTraceAttributeString(value: string): string {
+  let out = value;
+  for (const [re, replacement] of TRACE_SECRET_PATTERNS) {
+    out = out.replace(re, replacement);
+  }
+  return out;
+}
+
+function redactSpanAttributes(
+  attributes: Record<string, string | number | boolean | undefined>,
+): void {
+  for (const [key, val] of Object.entries(attributes)) {
+    if (typeof val === 'string') {
+      attributes[key] = redactTraceAttributeString(val);
+    }
+  }
+}
+
 function randomHex(bytes: number): string {
   return randomBytes(bytes).toString('hex');
 }
@@ -65,6 +102,7 @@ export class SpanCollector {
     if (extraAttributes) {
       Object.assign(span.attributes, extraAttributes);
     }
+    redactSpanAttributes(span.attributes);
     this.completed.push(span);
     if (this.completed.length > this.maxSpans) {
       this.completed.splice(0, this.completed.length - this.maxSpans);

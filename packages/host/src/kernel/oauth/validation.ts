@@ -1,7 +1,18 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { ApiFormat } from '@rokbot/protocol';
 import { isBlockedIpv4, isBlockedIpv6 } from '../../server/link-preview.js';
 import { badRequest } from '../../util/http.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  type DnsLookupFn,
+} from '../../util/ssrf.js';
+import type { FetchLike } from '../providers/types.js';
+
+const NATIVE_FETCH = globalThis.fetch;
+const NATIVE_DNS_LOOKUP = dns.lookup;
 
 export function escapeHtml(raw: unknown): string {
   return String(raw ?? '')
@@ -157,4 +168,83 @@ export function sanitizeOAuthErrorMessage(raw: unknown): string {
       '"$1":"[REDACTED]"',
     )
     .replace(/Bearer\s+[^\s"',}]+/gi, 'Bearer [REDACTED]');
+}
+
+export function isOAuthRedirectOrSsrfError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /SSRF blocked|unexpected redirect|OAuth outbound URL|blocked local hostname/i.test(msg);
+}
+
+function wrapOAuthNoRedirectFetch(fetchFn: FetchLike): FetchLike {
+  return async (target, init = {}) => {
+    let res: Response;
+    try {
+      res = await fetchFn(target, { ...init, redirect: 'error' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (/unexpected redirect/i.test(msg)) {
+        throw Object.assign(badRequest(msg), { cause: { message: 'unexpected redirect' } });
+      }
+      throw err;
+    }
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(badRequest(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
+}
+
+/**
+ * Validates an OAuth outbound HTTP target against SSRF (blocking loopback, private,
+ * metadata, and DNS rebinding), enforces `redirect: 'error'`, and pins DNS addresses
+ * when using the real transport.
+ */
+export async function prepareOAuthOutboundFetch(
+  rawUrl: string,
+  fetchImpl: FetchLike = NATIVE_FETCH as FetchLike,
+  lookupFn?: DnsLookupFn,
+): Promise<FetchLike> {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw badRequest('OAuth outbound URL is required');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw badRequest(`invalid OAuth outbound URL: ${trimmed}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw badRequest('OAuth outbound URL must not contain embedded credentials');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw badRequest('OAuth outbound URL must use https');
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!host) {
+    throw badRequest('OAuth outbound URL missing hostname');
+  }
+  if (host.endsWith('.local')) {
+    throw badRequest(`blocked local hostname in OAuth outbound URL: ${host}`);
+  }
+
+  const isCustomFetch = fetchImpl !== (NATIVE_FETCH as FetchLike);
+  const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+
+  try {
+    if (!isCustomFetch || lookupFn || isMockedDns) {
+      const { addresses } = await assertSafeFetchAddresses(trimmed, false, lookupFn);
+      return wrapOAuthNoRedirectFetch(
+        isCustomFetch ? fetchImpl : (createPinnedFetch(addresses) as FetchLike),
+      );
+    }
+    assertSafeEndpointUrlSync(trimmed, false);
+    return wrapOAuthNoRedirectFetch(fetchImpl);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw badRequest(msg);
+  }
 }

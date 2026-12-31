@@ -3,6 +3,7 @@ package dev.rokbot.app.data.remote
 import android.content.Context
 import android.util.Base64
 import dev.rokbot.app.BuildConfig
+import dev.rokbot.app.CoilImageAuthPolicy
 import dev.rokbot.app.RokBotApp
 import dev.rokbot.app.data.model.*
 import dev.rokbot.nativeapp.HostApiClient
@@ -10,6 +11,7 @@ import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +26,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.Call
 import okhttp3.EventListener
+import okhttp3.Headers
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -42,6 +45,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -97,6 +101,20 @@ internal fun isHttpGatewayUrl(url: String?): Boolean {
     val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
     return clean.startsWith("http://", ignoreCase = true) ||
         clean.startsWith("https://", ignoreCase = true)
+}
+
+internal fun buildAuthenticatedStreamHeaders(
+    targetUrl: String,
+    token: String?,
+    allowedOrigins: Collection<String>,
+    isKnownTailcatLoopback: (String) -> Boolean = { false }
+): Map<String, String> {
+    val cleanToken = token?.takeIf { it.isNotBlank() } ?: return emptyMap()
+    return if (CoilImageAuthPolicy.isAllowedAuthUrl(targetUrl, allowedOrigins, isKnownTailcatLoopback)) {
+        mapOf("Authorization" to "Bearer $cleanToken")
+    } else {
+        emptyMap()
+    }
 }
 
 internal fun buildUpdateMemoryItemPayload(
@@ -321,7 +339,8 @@ class HostApiService(
     private val context: Context,
     val okHttpClient: OkHttpClient,
     private val gatewayUrlProvider: (() -> String?)? = null,
-    private val tokenProvider: (() -> String?)? = null
+    private val tokenProvider: (() -> String?)? = null,
+    private val transferGatewayUrlsProvider: (() -> Pair<String?, String?>)? = null
 ) {
     private val json = HostEventDecoder.json
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -1372,6 +1391,22 @@ class HostApiService(
     private val idempotentUploadSupportByBase = ConcurrentHashMap<String, Boolean>()
     private val octetStreamMediaType = "application/octet-stream".toMediaType()
 
+    internal fun normalizeUploadBaseKey(baseUrl: String): String =
+        baseUrl.trim().trimEnd('/').lowercase(Locale.US)
+
+    internal fun isIdempotentUploadHeaderEnabled(headers: Headers): Boolean {
+        val values = headers.values("X-RokBot-Upload-Idempotent")
+        return values.any { raw ->
+            raw.split(',').any { token ->
+                val v = token.trim().lowercase(Locale.US)
+                v == "1" || v == "true"
+            }
+        }
+    }
+
+    private fun isRetryableProxyUploadStatus(code: Int): Boolean =
+        code == 408 || code == 429 || code == 502 || code == 503 || code == 504
+
     /**
      * Resolves `(primaryBase, fallbackBase)` for bulk file transfers.
      * When Tailcat is active over a rate-limited DERP relay (not P2P direct) and a direct HTTP(S)
@@ -1379,6 +1414,7 @@ class HostApiService(
      * the Tailcat loopback URL as fallback.
      */
     internal suspend fun resolveTransferGatewayUrls(): Pair<String?, String?> {
+        transferGatewayUrlsProvider?.let { return it() }
         val activeBase = resolveGatewayUrl()?.trimEnd('/')
         if (gatewayUrlProvider != null) {
             return activeBase to null
@@ -1420,7 +1456,8 @@ class HostApiService(
         sentFlag: AtomicBoolean
     ): UploadChunkResponse {
         val cleanBase = base.trimEnd('/')
-        if (binaryUploadSupportByBase[cleanBase] != false) {
+        val cacheKey = normalizeUploadBaseKey(cleanBase)
+        if (binaryUploadSupportByBase[cacheKey] != false) {
             val q = buildString {
                 append("agentId=").append(encodeSegment(agentId))
                 append("&uploadId=").append(encodeSegment(uploadId))
@@ -1441,14 +1478,17 @@ class HostApiService(
                 call.execute().use { resp ->
                     val bodyStr = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
-                        binaryUploadSupportByBase[cleanBase] = true
-                        idempotentUploadSupportByBase[cleanBase] =
-                            resp.header("X-RokBot-Upload-Idempotent")?.trim() == "1"
+                        binaryUploadSupportByBase[cacheKey] = true
+                        if (isIdempotentUploadHeaderEnabled(resp.headers)) {
+                            idempotentUploadSupportByBase[cacheKey] = true
+                        } else {
+                            idempotentUploadSupportByBase.putIfAbsent(cacheKey, false)
+                        }
                         return json.decodeFromString(bodyStr)
                     }
                     if (resp.code == 404 || resp.code == 405 || resp.code == 501) {
-                        binaryUploadSupportByBase[cleanBase] = false
-                        idempotentUploadSupportByBase[cleanBase] = false
+                        binaryUploadSupportByBase[cacheKey] = false
+                        idempotentUploadSupportByBase[cacheKey] = false
                     } else {
                         throw HostHttpException(resp.code, parseErrorMessage(resp.code, bodyStr))
                     }
@@ -1481,7 +1521,11 @@ class HostApiService(
                 if (!resp.isSuccessful) {
                     throw HostHttpException(resp.code, parseErrorMessage(resp.code, bodyStr))
                 }
-                idempotentUploadSupportByBase.putIfAbsent(cleanBase, false)
+                if (isIdempotentUploadHeaderEnabled(resp.headers)) {
+                    idempotentUploadSupportByBase[cacheKey] = true
+                } else {
+                    idempotentUploadSupportByBase.putIfAbsent(cacheKey, false)
+                }
                 return json.decodeFromString(bodyStr)
             }
         } finally {
@@ -1603,16 +1647,26 @@ class HostApiService(
                         chunkOffset, totalSize, slice, uploadClient, sentByCall, sentFlag
                     )
                 } catch (e: IOException) {
-                    if (e is HostHttpException || attempt > 0) throw e
+                    val isRetryableHttp = e is HostHttpException && isRetryableProxyUploadStatus(e.statusCode)
+                    if ((e is HostHttpException && !isRetryableHttp) || attempt > 0) throw e
                     // Parallel chunks can complete out-of-order range merging; otherwise only the
                     // final (or single-chunk) request commits. Require explicit server replay support
                     // before retrying any sent request that may already have committed.
                     val mayCommit = isParallel || isCommittingSequentialChunk
-                    val replayConfirmed = idempotentUploadSupportByBase[useBase] == true
+                    val replayConfirmed = idempotentUploadSupportByBase[normalizeUploadBaseKey(useBase)] == true
                     if (sentFlag.get() && mayCommit && !replayConfirmed) {
                         throw e
                     }
-                    recoverUploadBase(useBase) ?: throw e
+                    val recovered = recoverUploadBase(useBase)
+                    if (recovered == null) {
+                        accountMismatchReason()?.let { reason ->
+                            throw IOException("Active account changed during upload ($reason)", e)
+                        }
+                        if (!replayConfirmed && sentFlag.get()) {
+                            throw e
+                        }
+                        delay(150L)
+                    }
                 }
             }
             throw IOException("Upload chunk failed")
@@ -1645,7 +1699,7 @@ class HostApiService(
                             break
                         }
                         if (readTotal == 0) break
-                    } else if (binaryUploadSupportByBase[baseMutex.withLock { activeBase.trimEnd('/') }] != true) {
+                    } else if (binaryUploadSupportByBase[normalizeUploadBaseKey(baseMutex.withLock { activeBase })] != true) {
                         // Legacy Hosts without /local/attachments/upload expect sequential RPC chunks ordered by offset.
                         val resp = sendChunkWithRecovery(chunkOffset, slice, isParallel = false)
                         reportProgress(readTotal)
@@ -1838,11 +1892,17 @@ class HostApiService(
         val (primaryBase, fallbackBase) = resolveTransferGatewayUrls()
         val base = primaryBase?.trimEnd('/')
         if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
-            val headers = if (!token.isNullOrBlank() && base != null && trimmed.startsWith(base, ignoreCase = true)) {
-                mapOf("Authorization" to "Bearer $token")
-            } else {
-                emptyMap()
-            }
+            val allowedOrigins = listOfNotNull(primaryBase, fallbackBase)
+                .map { it.trimEnd('/') }
+                .filter { it.isNotBlank() }
+            val headers = buildAuthenticatedStreamHeaders(
+                targetUrl = trimmed,
+                token = token,
+                allowedOrigins = allowedOrigins,
+                isKnownTailcatLoopback = { url ->
+                    gatewayUrlProvider == null && CoilImageAuthPolicy.isKnownTailcatLoopback(context, url)
+                }
+            )
             return@withContext StreamRequestSpec(trimmed, headers)
         }
         if (base.isNullOrBlank() || token.isNullOrBlank()) return@withContext null
@@ -1941,7 +2001,15 @@ class HostApiService(
             return try {
                 val reqBuilder = Request.Builder().url(url).get()
                 spec.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-                okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val callClient = if (spec.headers.keys.any { it.equals("Authorization", ignoreCase = true) }) {
+                    CoilImageAuthPolicy.buildOriginScopedClient(
+                        baseClient = okHttpClient,
+                        allowedOrigins = listOf(url)
+                    )
+                } else {
+                    okHttpClient
+                }
+                callClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         return if (resp.code >= 500) null else false
                     }
@@ -3244,11 +3312,19 @@ class HostApiService(
             trimmed.startsWith("/") -> "$base$trimmed"
             else -> "$base/$trimmed"
         }
-        val headers = if (!token.isNullOrBlank() && base != null && fullUrl.startsWith(base, ignoreCase = true)) {
-            mapOf("Authorization" to "Bearer $token")
+        val allowedOrigins = if (gatewayUrlProvider != null) {
+            listOfNotNull(base?.takeIf { it.isNotBlank() })
         } else {
-            emptyMap()
+            CoilImageAuthPolicy.pairedAllowedOrigins(context, base, liveGatewayUrl.value)
         }
+        val headers = buildAuthenticatedStreamHeaders(
+            targetUrl = fullUrl,
+            token = token,
+            allowedOrigins = allowedOrigins,
+            isKnownTailcatLoopback = { url ->
+                gatewayUrlProvider == null && CoilImageAuthPolicy.isKnownTailcatLoopback(context, url)
+            }
+        )
         return StreamRequestSpec(fullUrl, headers)
     }
 

@@ -17,7 +17,7 @@ import type { VoiceActivity, WorkerActivity } from './worker-activity.js';
 import {
   parseWorkerStatusMarker,
   resolveWorkerOutcomeStatusHint,
-  shouldDeferWorkerWakeup,
+  resolveWorkerWakeupDeferral,
   shouldWakeParentForWorker,
   type WorkerOutcomeReason,
 } from './worker-wakeup-policy.js';
@@ -49,6 +49,7 @@ interface WorkerReport {
   targetUserEntryId?: string;
   targetUserSeq?: number;
   targetUserPrompt?: string;
+  originRequestIds?: string[];
 }
 
 interface PendingWakeupBuffer {
@@ -85,6 +86,7 @@ interface WorkerCompletionDeps {
   runHiddenTurn: (agentId: string, userId: string, prompt: string, opts: {
     role: 'parent'; contextNotice: boolean; groupSpeakerIds?: string[];
     requireVisibleReply?: boolean; targetUserEntryId?: string; targetUserSeq?: number;
+    originRequestIds?: string[]; originSubagentIds?: string[];
     sourceActivityIds?: string[];
   }) => Promise<void>;
 }
@@ -167,9 +169,9 @@ export class WorkerCompletion {
     }
   }
 
-  private shouldDeferItems(convId: string, items: ReadonlyArray<{ statusHint?: WorkerOutcomeReason }>): boolean {
-    if (!this.deps.turns) return false;
-    return shouldDeferWorkerWakeup({
+  private resolveDeferMs(convId: string, items: ReadonlyArray<{ statusHint?: WorkerOutcomeReason }>): number | null {
+    if (!this.deps.turns) return null;
+    const deferral = resolveWorkerWakeupDeferral({
       items,
       hasActiveTurn: Boolean(this.deps.turns.current(convId)),
       lastUserMessageAtMs: this.deps.getLastUserMessageAtMs?.(convId) ?? 0,
@@ -178,6 +180,29 @@ export class WorkerCompletion {
       postReplyQuietMs: this.postReplyQuietMs,
       lastIdleAtMs: this.deps.turns.lastIdleAt(convId),
     });
+    if (!deferral) return null;
+    const maxDelay = Math.max(1, this.maxDeferMs);
+    if (deferral.reason === 'quiet_window') {
+      return Math.min(maxDelay, deferral.remainingMs);
+    }
+    return maxDelay;
+  }
+
+  private selectLatestRequiredReportItem(items: readonly WorkerReport[]): WorkerReport | undefined {
+    let best: WorkerReport | undefined;
+    for (const item of items) {
+      if (!item.requireParentReport) continue;
+      if (!best) {
+        best = item;
+        continue;
+      }
+      const curSeq = item.targetUserSeq ?? 0;
+      const bestSeq = best.targetUserSeq ?? 0;
+      if (curSeq > bestSeq || (curSeq === bestSeq && (item.targetUserEntryId || !best.targetUserEntryId))) {
+        best = item;
+      }
+    }
+    return best;
   }
 
   private dispatchWakeupItems(
@@ -187,16 +212,22 @@ export class WorkerCompletion {
     groupSpeakerIds?: string[],
   ): void {
     const wakePrompt = this.formatCoalescedWorkerWakePrompt(items);
-    const targetItem = items.find((item) => item.requireParentReport);
+    const targetItem = this.selectLatestRequiredReportItem(items);
     const sourceActivityIds = items
       .map((item) => item.activityItemId)
       .filter((id): id is string => Boolean(id));
+    const originSubagentIds = items.map((item) => item.subagentId).filter(Boolean);
+    const originRequestIds = [
+      ...new Set(items.flatMap((item) => item.originRequestIds ?? [])),
+    ].slice(-16);
     void this.deps.runHiddenTurn(convId, ownerId, wakePrompt, {
       role: 'parent',
       contextNotice: true,
       ...(targetItem ? { requireVisibleReply: true } : {}),
       ...(targetItem?.targetUserEntryId ? { targetUserEntryId: targetItem.targetUserEntryId } : {}),
       ...(targetItem?.targetUserSeq ? { targetUserSeq: targetItem.targetUserSeq } : {}),
+      ...(originRequestIds.length > 0 ? { originRequestIds } : {}),
+      ...(originSubagentIds.length > 0 ? { originSubagentIds } : {}),
       ...(groupSpeakerIds ? { groupSpeakerIds } : {}),
       ...(sourceActivityIds.length > 0 ? { sourceActivityIds } : {}),
     });
@@ -412,6 +443,7 @@ export class WorkerCompletion {
         ...(record.targetUserEntryId ? { targetUserEntryId: record.targetUserEntryId } : {}),
         ...(record.targetUserSeq ? { targetUserSeq: record.targetUserSeq } : {}),
         ...(record.targetUserPrompt ? { targetUserPrompt: record.targetUserPrompt } : {}),
+        ...(record.originRequestIds?.length ? { originRequestIds: record.originRequestIds } : {}),
       };
 
       if (record.peerDelegation) {
@@ -461,8 +493,8 @@ export class WorkerCompletion {
         return;
       }
 
-      if (this.shouldDeferItems(convId, [item])) {
-        const deferMs = Math.max(1, this.maxDeferMs);
+      const deferMs = this.resolveDeferMs(convId, [item]);
+      if (deferMs !== null) {
         const deadlineAtMs = Date.now() + deferMs;
         const timer = setTimeout(() => this.flushPendingWorkerWakeups(wakeKey, { force: true }), deferMs);
         timer.unref?.();
@@ -483,13 +515,13 @@ export class WorkerCompletion {
   }
 
   private formatCoalescedWorkerWakePrompt(items: WorkerReport[]): string {
-    const requiredItem = items.find((item) => item.requireParentReport);
+    const requiredItem = this.selectLatestRequiredReportItem(items);
     const silenceRuleLine = requiredItem
       ? [
           `The user is STILL waiting for a direct answer${requiredItem.targetUserPrompt ? ` to "${requiredItem.targetUserPrompt.slice(0, 120)}"` : ''} (no final reply was delivered before hand-off). You MUST deliver a clear, helpful first-person reply now — NEVER stay silent or output NO_REPLY.`,
           ...(requiredItem.targetUserEntryId
             ? [
-                `If newer conversation messages arrived after entry "${requiredItem.targetUserEntryId}", quote that original message via SendToUser(replyTo: "${requiredItem.targetUserEntryId}") or a brief \`> quote\` so it is clear which message you are answering.`,
+                `Reply naturally like a real person (target entry "${requiredItem.targetUserEntryId}"): if newer messages arrived in between, the host automatically attaches a single quote on your first reply — do NOT add manual \`> quote\` blocks or repeat \`replyTo\` on follow-up updates.`,
               ]
             : []),
         ].join('\n')
@@ -544,17 +576,20 @@ export class WorkerCompletion {
   private flushPendingWorkerWakeups(wakeKey: string, opts?: { force?: boolean }): void {
     const pending = this.pendingWorkerWakeups.get(wakeKey);
     if (!pending) return;
-    if (!opts?.force && this.shouldDeferItems(pending.convId, pending.items)) {
-      const now = Date.now();
-      const deadlineAtMs = pending.deferDeadlineAtMs ?? (now + this.maxDeferMs);
-      const remainingMs = deadlineAtMs - now;
-      if (remainingMs > 0) {
-        clearTimeout(pending.timer);
-        pending.waitReason = 'idle';
-        pending.deferDeadlineAtMs = deadlineAtMs;
-        pending.timer = setTimeout(() => this.flushPendingWorkerWakeups(wakeKey, { force: true }), remainingMs);
-        pending.timer.unref?.();
-        return;
+    if (!opts?.force) {
+      const deferMs = this.resolveDeferMs(pending.convId, pending.items);
+      if (deferMs !== null) {
+        const now = Date.now();
+        const deadlineAtMs = pending.deferDeadlineAtMs ?? (now + Math.max(1, this.maxDeferMs));
+        const remainingMs = Math.min(deferMs, deadlineAtMs - now);
+        if (remainingMs > 0) {
+          clearTimeout(pending.timer);
+          pending.waitReason = 'idle';
+          pending.deferDeadlineAtMs = deadlineAtMs;
+          pending.timer = setTimeout(() => this.flushPendingWorkerWakeups(wakeKey, { force: true }), remainingMs);
+          pending.timer.unref?.();
+          return;
+        }
       }
     }
     clearTimeout(pending.timer);

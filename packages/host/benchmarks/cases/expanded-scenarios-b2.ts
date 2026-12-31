@@ -440,12 +440,13 @@ const continuation: BenchCaseSpec = {
   async run(ctx) {
     const { check, finish } = assertions(continuation.id);
     await configureMock(ctx, 'bench-gpt', 256_000, 'sk-bench-secret-heavy-9999');
-    // Two waves of actual file reads. Each CJK shard stays below the 32 KiB
-    // per-result spill limit. The measured wire size is the scale control.
+    // Two waves of actual file reads. Each CJK shard stays below the 16 KiB
+    // per-result inline limit (#703) so all reads remain verbatim in context.
+    // The measured wire size is the scale control.
     const marker = 'AUDIT-' + randomUUID();
-    const reads = Array.from({ length: 10 }, (_, i) => {
+    const reads = Array.from({ length: 18 }, (_, i) => {
       const file = path.join(ctx.workspaceDir, `heartbeat-${i}.log`);
-      const lines = Array.from({ length: 345 }, (_, j) =>
+      const lines = Array.from({ length: 155 }, (_, j) =>
         `${i}-${j} 数据中心服务心跳正常网络连接稳定队列无积压任务运行正常`);
       if (!i) lines[0] = `EARLY_FACT=${marker}`;
       fs.writeFileSync(file, lines.join('\n'));
@@ -466,14 +467,14 @@ const continuation: BenchCaseSpec = {
         retained.push(recalled);
         return { text: answers[part] ?? `审计编号为 ${recalled || '未知'}。`, ttftDelayMs: 20 };
       }
-      const start = wire.lastUserText.includes('第二批') ? 5 : 0;
+      const start = wire.lastUserText.includes('第二批') ? 9 : 0;
       if (!body.messages?.some((m) => m.tool_call_id === `log_${start}`)) {
-        return { toolCalls: reads.slice(start, start + 5), ttftDelayMs: 15 };
+        return { toolCalls: reads.slice(start, start + 9), ttftDelayMs: 15 };
       }
       return { text: `已检查第${start ? '二' : '一'}批日志。`, ttftDelayMs: 20 };
     });
     const turns: SseTurnMetrics[] = [];
-    for (const prompt of ['请读取第一批心跳日志 0 至 4，保留首行审计编号。', '请继续读取第二批心跳日志 5 至 9。']) {
+    for (const prompt of ['请读取第一批心跳日志 0 至 8，保留首行审计编号。', '请继续读取第二批心跳日志 9 至 17。']) {
       const turn = await ctx.sendPrompt(prompt, { timeoutMs: 45_000 });
       ctx.recordTurnSnapshot(prompt, turn);
       turns.push(turn);
@@ -499,7 +500,7 @@ const continuation: BenchCaseSpec = {
       `earlyFact=${retained.filter((s) => s === marker).length}/4`,
     ];
     check((seed?.estimatedPromptTokens ?? 0) > 100_000 && turns.slice(0, 2).every((t) =>
-      t.toolsCalled.filter((name) => name === 'box_read_file').length === 5) && follow.every((r) => r.estimatedPromptTokens > 100_000),
+      t.toolsCalled.filter((name) => name === 'box_read_file').length === 9) && follow.every((r) => r.estimatedPromptTokens > 100_000),
     'POST100K_SCALE_MISSING', notes[0]!, 'p1');
     check(!turns.some((t) => t.timedOut) && follow.length === 4 && follow.every((r, i) => r.lastUserText.includes(prompts[i]!)) &&
       answers.every((answer, i) => turns[i + 2]?.assistantText === answer), 'CONTINUATIONS_INCOMPLETE', notes[1]!, 'p1');

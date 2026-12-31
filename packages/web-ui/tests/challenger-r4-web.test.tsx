@@ -301,11 +301,15 @@ describe('Challenger R4 Web Probes (B1-B4)', () => {
     ]);
     expect(audioPlaybackCoordinator.getActiveId()).not.toBeNull();
 
-    // Unmounting active bubble clears activeId
+    // Unmounting active bubble preserves active playback so scrolling off-screen never cuts off audio
+    const activeBeforeUnmount = audioPlaybackCoordinator.getActiveId();
     rerender(<AudioWaveformBubble src="/audio/c.ogg" name="c.ogg" voiceMemo lang="en" />);
-    expect(audioPlaybackCoordinator.getActiveId()).toBeNull();
+    expect(audioPlaybackCoordinator.getActiveId()).toBe(activeBeforeUnmount);
 
     unmount();
+    expect(audioPlaybackCoordinator.getActiveId()).toBe(activeBeforeUnmount);
+
+    audioPlaybackCoordinator.stopAll();
     expect(audioPlaybackCoordinator.getActiveId()).toBeNull();
   });
 

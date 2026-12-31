@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
+import type { HostDatabase } from '../../storage/db.js';
 import { resolveAllowedCorsOrigin } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import type { ActiveAgentCall, PendingVoiceSession } from '../voice-call-types.js';
@@ -17,11 +18,13 @@ export type MainThreadNotice = {
 
 export class VoiceSockets {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
-  private readonly activeCallsByDevice = new Map<string, { callId: string; agentId: string; startedAt: number; ws: WebSocket }>();
+  private readonly activeCallsByDevice = new Map<string, ActiveAgentCall>();
+  private readonly displacedSameCallSockets = new WeakSet<WebSocket>();
 
   constructor(
     private readonly pending: Map<string, PendingVoiceSession>,
     private readonly activeCallsByAgent: Map<string, ActiveAgentCall>,
+    private readonly db?: HostDatabase,
   ) {}
 
   get activeSessionCount(): number {
@@ -55,6 +58,14 @@ export class VoiceSockets {
     const secret = secretProto.slice('xai-client-secret.'.length);
     const session = this.pending.get(secret);
     if (!session || session.expiresAtMs <= Date.now()) {
+      session?.pregenOpening?.abortController.abort();
+      this.pending.delete(secret);
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (session.deviceId && this.db && this.db.getDeviceById(session.deviceId)?.revokedAtMs != null) {
+      session.pregenOpening?.abortController.abort();
       this.pending.delete(secret);
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
@@ -75,15 +86,35 @@ export class VoiceSockets {
     const existingAgentCall = this.activeCallsByAgent.get(session.agentId);
     const callId = session.callId || `vcall-${uuid().slice(0, 12)}`;
     const now = Date.now();
-    const prevSameCall = existingAgentCall && existingAgentCall.callId === callId ? existingAgentCall : undefined;
+    const prevSameCall =
+      existingAgentCall && existingAgentCall.callId === callId
+        ? existingAgentCall
+        : existingDeviceCall && existingDeviceCall.callId === callId
+          ? existingDeviceCall
+          : undefined;
 
-    const evictedCalls = new Set<ActiveAgentCall>();
+    // Dedupe evicted calls by WebSocket instance so both device and agent slots are cleaned up once per socket.
+    const evictedByWs = new Map<WebSocket, { call: ActiveAgentCall; closeCode: number; closeReason: string }>();
     if (existingDeviceCall && existingDeviceCall.ws !== ws) {
-      const deviceAgentCall = this.activeCallsByAgent.get(existingDeviceCall.agentId);
-      if (deviceAgentCall && deviceAgentCall.ws === existingDeviceCall.ws) evictedCalls.add(deviceAgentCall);
+      evictedByWs.set(existingDeviceCall.ws, {
+        call: existingDeviceCall,
+        closeCode: 1012,
+        closeReason: 'replaced by reconnect',
+      });
     }
-    if (existingAgentCall && existingAgentCall.ws !== ws) evictedCalls.add(existingAgentCall);
-    for (const evicted of evictedCalls) evicted.onDisplaced?.();
+    if (existingAgentCall && existingAgentCall.ws !== ws && !evictedByWs.has(existingAgentCall.ws)) {
+      evictedByWs.set(existingAgentCall.ws, {
+        call: existingAgentCall,
+        closeCode: 1000,
+        closeReason: 'replaced by another device',
+      });
+    }
+    for (const { call } of evictedByWs.values()) {
+      if (call.callId === callId) {
+        this.displacedSameCallSockets.add(call.ws);
+      }
+      call.onDisplaced?.();
+    }
 
     const startedAt = prevSameCall ? Math.min(prevSameCall.startedAt, now) : now;
     const liveTurns = prevSameCall?.liveTurns ? [...prevSameCall.liveTurns] : [];
@@ -100,20 +131,25 @@ export class VoiceSockets {
         session.agentId = nextId;
       },
     };
-    this.activeCallsByDevice.set(deviceKey, { callId, agentId: session.agentId, startedAt, ws });
+    this.activeCallsByDevice.set(deviceKey, activeCall);
     this.activeCallsByAgent.set(session.agentId, activeCall);
-
-    if (existingDeviceCall && existingDeviceCall.ws !== ws) {
-      try {
-        existingDeviceCall.ws.close(1012, 'replaced by reconnect');
-      } catch {
-        // ignore
+    if (existingDeviceCall && existingDeviceCall.ws !== ws && existingDeviceCall.agentId && existingDeviceCall.agentId !== session.agentId) {
+      const oldAgentSlot = this.activeCallsByAgent.get(existingDeviceCall.agentId);
+      if (oldAgentSlot?.ws === existingDeviceCall.ws) {
+        this.activeCallsByAgent.delete(existingDeviceCall.agentId);
       }
     }
-    if (existingAgentCall && existingAgentCall.ws !== ws && existingAgentCall.ws !== existingDeviceCall?.ws) {
+    if (existingAgentCall && existingAgentCall.ws !== ws) {
+      for (const [devId, devCall] of this.activeCallsByDevice.entries()) {
+        if (devId !== deviceKey && devCall.ws === existingAgentCall.ws) {
+          this.activeCallsByDevice.delete(devId);
+        }
+      }
+    }
+
+    for (const { call, closeCode, closeReason } of evictedByWs.values()) {
       try {
-        // Close with terminal 1000 so displaced devices do not enter an auto-reconnect loop.
-        existingAgentCall.ws.close(1000, 'replaced by another device');
+        call.ws.close(closeCode, closeReason);
       } catch {
         // ignore
       }
@@ -157,7 +193,12 @@ export class VoiceSockets {
     // A delayed close must not unregister a newer socket or publish duplicate completion for a reused callId.
     const cur = this.activeCallsByDevice.get(deviceKey);
     const ag = this.activeCallsByAgent.get(agentId);
-    const displacedSameCall = Boolean(ws && ag && ag.callId === callId && ag.ws !== ws);
+    const displacedSameCall = Boolean(
+      ws &&
+        (this.displacedSameCallSockets.has(ws) ||
+          (ag && ag.callId === callId && ag.ws !== ws) ||
+          (cur && cur.callId === callId && cur.ws !== ws)),
+    );
     if (cur?.callId === callId && (!ws || cur.ws === ws)) this.activeCallsByDevice.delete(deviceKey);
     if (ag?.callId === callId && (!ws || ag.ws === ws)) this.activeCallsByAgent.delete(agentId);
     return !displacedSameCall;
@@ -239,10 +280,76 @@ export class VoiceSockets {
     });
   }
 
+  private purgePending(predicate: (session: PendingVoiceSession) => boolean): void {
+    for (const [secret, session] of this.pending) {
+      if (predicate(session)) {
+        session.pregenOpening?.abortController.abort();
+        this.pending.delete(secret);
+      }
+    }
+  }
+
+  private closeTrackedCalls(calls: ActiveAgentCall[], closeCode: number, closeReason: string): void {
+    const seenWs = new Set<WebSocket>();
+    for (const call of calls) {
+      if (seenWs.has(call.ws)) continue;
+      seenWs.add(call.ws);
+      call.onDisplaced?.();
+      try {
+        call.ws.close(closeCode, closeReason);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  disconnectDevice(deviceId: string): void {
+    if (!deviceId) return;
+    this.purgePending((session) => session.deviceId === deviceId);
+    const active = this.activeCallsByDevice.get(deviceId);
+    if (!active) return;
+    this.activeCallsByDevice.delete(deviceId);
+    for (const [agentId, agCall] of this.activeCallsByAgent) {
+      if (agCall === active || agCall.ws === active.ws) {
+        this.activeCallsByAgent.delete(agentId);
+      }
+    }
+    this.closeTrackedCalls([active], 4001, 'device revoked');
+  }
+
+  disconnectUser(userId: string): void {
+    if (!userId) return;
+    this.purgePending((session) => session.userId === userId);
+    const toClose: ActiveAgentCall[] = [];
+    for (const [devKey, devCall] of this.activeCallsByDevice) {
+      if (devCall.userId === userId) {
+        this.activeCallsByDevice.delete(devKey);
+        toClose.push(devCall);
+      }
+    }
+    for (const [agentId, agCall] of this.activeCallsByAgent) {
+      if (agCall.userId === userId || toClose.some((c) => c.ws === agCall.ws)) {
+        this.activeCallsByAgent.delete(agentId);
+        toClose.push(agCall);
+      }
+    }
+    this.closeTrackedCalls(toClose, 1008, 'user revoked');
+  }
+
   closeAll(): void {
+    for (const pending of this.pending.values()) {
+      pending.pregenOpening?.abortController.abort();
+    }
     this.pending.clear();
-    for (const c of this.activeCallsByDevice.values()) {
-      c.ws.close(1001, 'server shutting down');
+    const seenWs = new Set<WebSocket>();
+    for (const c of [...this.activeCallsByDevice.values(), ...this.activeCallsByAgent.values()]) {
+      if (seenWs.has(c.ws)) continue;
+      seenWs.add(c.ws);
+      try {
+        c.ws.close(1001, 'server shutting down');
+      } catch {
+        // ignore
+      }
     }
     this.activeCallsByDevice.clear();
     this.activeCallsByAgent.clear();

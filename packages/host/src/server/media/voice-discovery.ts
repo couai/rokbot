@@ -1,7 +1,114 @@
+import type { LookupAddress } from 'node:dns';
+import dns from 'node:dns/promises';
 import type { FetchLike } from '../../kernel/providers/types.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseText,
+  type DnsLookupFn,
+} from '../../util/ssrf.js';
 import { getMediaProviderDescriptor, OPENAI_STATIC_VOICES } from './descriptors.js';
 import { getOriginOrCleanBase } from './endpoints.js';
 import type { StaticVoiceItem } from './types.js';
+
+const NATIVE_FETCH = globalThis.fetch;
+const NATIVE_DNS_LOOKUP = dns.lookup;
+const MAX_VOICE_CATALOG_BYTES = 2 * 1024 * 1024;
+
+function isLiteralLoopbackUrl(parsed: URL): boolean {
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  return host === '127.0.0.1' || host === '::1' || host === 'localhost' || host.endsWith('.localhost');
+}
+
+function wrapNoRedirectFetch(fetchFn: FetchLike): FetchLike {
+  return async (target, init = {}) => {
+    const res = await fetchFn(target, { ...init, redirect: 'error' });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
+}
+
+async function prepareSafeVoiceFetch(
+  targetUrl: string,
+  fetchImpl: FetchLike,
+  lookupFn?: DnsLookupFn,
+): Promise<{ safeUrl: string; transportFetch: FetchLike }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    throw new Error(`Invalid URL: ${targetUrl}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL credentials are not allowed');
+  }
+  const isCustomFetch = Boolean(fetchImpl && fetchImpl !== NATIVE_FETCH);
+  const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+  const allowLocal = isLiteralLoopbackUrl(parsed);
+  let addresses: LookupAddress[] = [];
+  if (!isCustomFetch || lookupFn || isMockedDns) {
+    const checked = await assertSafeFetchAddresses(targetUrl, allowLocal, lookupFn);
+    addresses = checked.addresses;
+  } else {
+    assertSafeEndpointUrlSync(targetUrl, allowLocal);
+  }
+  const transportFetch: FetchLike = !isCustomFetch
+    ? (createPinnedFetch(addresses, { defaultMethod: 'GET' }) as FetchLike)
+    : wrapNoRedirectFetch(fetchImpl);
+  return { safeUrl: parsed.toString(), transportFetch };
+}
+
+async function fetchBoundedVoiceJson(
+  targetUrl: string,
+  opts: {
+    fetchImpl: FetchLike;
+    lookupFn?: DnsLookupFn;
+    headers: Record<string, string>;
+    timeoutMs?: number;
+    throwOnHttpError?: (status: number) => Error;
+  },
+): Promise<{ ok: boolean; status: number; data: unknown }> {
+  const { safeUrl, transportFetch } = await prepareSafeVoiceFetch(
+    targetUrl,
+    opts.fetchImpl,
+    opts.lookupFn,
+  );
+  const resp = await transportFetch(safeUrl, {
+    method: 'GET',
+    headers: opts.headers,
+    redirect: 'error',
+    signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000),
+  });
+  if (resp.status >= 300 && resp.status < 400) {
+    await resp.body?.cancel?.().catch(() => {});
+    throw new Error(`unexpected redirect (HTTP ${resp.status})`);
+  }
+  if (!resp.ok) {
+    await resp.body?.cancel?.().catch(() => {});
+    if (opts.throwOnHttpError) {
+      throw opts.throwOnHttpError(resp.status);
+    }
+    return { ok: false, status: resp.status, data: null };
+  }
+  const { text } = await readBoundedResponseText(resp, MAX_VOICE_CATALOG_BYTES, {
+    throwOnExceed: true,
+    label: 'Voice catalog response',
+  });
+  return { ok: true, status: resp.status, data: JSON.parse(text) };
+}
+
+function isFatalVoiceFetchError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /SSRF blocked|unexpected redirect|exceeds maximum size|URL credentials|Invalid URL|Unsupported URL protocol/i.test(
+    msg,
+  );
+}
 
 export interface FetchedVoiceItem {
   id: string;
@@ -48,6 +155,7 @@ export async function fetchVoicesForProvider(opts: {
   sortBy?: 'score' | 'task_count';
   pageSize?: number;
   fetchImpl: FetchLike;
+  lookupFn?: DnsLookupFn;
 }): Promise<FetchVoicesForProviderResult> {
   const desc = getMediaProviderDescriptor(opts.providerKind);
   const providerId = desc?.id ?? (opts.providerKind || 'custom');
@@ -99,14 +207,13 @@ export async function fetchVoicesForProvider(opts: {
       else u.searchParams.set('sort_by', sortBy);
       if (query) u.searchParams.set('title', query);
       if (language) u.searchParams.set('language', language);
-      const resp = await opts.fetchImpl(u.toString(), {
-        method: 'GET',
+      const res = await fetchBoundedVoiceJson(u.toString(), {
+        fetchImpl: opts.fetchImpl,
+        lookupFn: opts.lookupFn,
         headers: { Authorization: `Bearer ${opts.apiKey}`, Accept: 'application/json' },
+        throwOnHttpError: (status) => new Error(`Fish Audio voice list failed (HTTP ${status})`),
       });
-      if (!resp.ok) {
-        throw new Error(`Fish Audio voice list failed (HTTP ${resp.status})`);
-      }
-      const json = (await resp.json()) as { items?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
+      const json = res.data as { items?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
       const rawItems = Array.isArray(json) ? json : Array.isArray(json.items) ? json.items : [];
       const out: FetchedVoiceItem[] = [];
       for (const it of rawItems) {
@@ -151,14 +258,13 @@ export async function fetchVoicesForProvider(opts: {
     if (!opts.apiKey) {
       throw new Error('ElevenLabs API Key is required to fetch voices');
     }
-    const resp = await opts.fetchImpl(`${origin}/v1/voices`, {
-      method: 'GET',
+    const res = await fetchBoundedVoiceJson(`${origin}/v1/voices`, {
+      fetchImpl: opts.fetchImpl,
+      lookupFn: opts.lookupFn,
       headers: { 'xi-api-key': opts.apiKey, Accept: 'application/json' },
+      throwOnHttpError: (status) => new Error(`ElevenLabs voices failed (HTTP ${status})`),
     });
-    if (!resp.ok) {
-      throw new Error(`ElevenLabs voices failed (HTTP ${resp.status})`);
-    }
-    const json = (await resp.json()) as { voices?: Array<Record<string, unknown>> };
+    const json = res.data as { voices?: Array<Record<string, unknown>> };
     const raw = Array.isArray(json.voices) ? json.voices : [];
     const qLow = query.toLowerCase();
     const voices = raw
@@ -208,17 +314,19 @@ export async function fetchVoicesForProvider(opts: {
     if (Array.isArray(opts.syncedSupportedVoices) && opts.syncedSupportedVoices.length > 0) {
       rawVoiceIds = opts.syncedSupportedVoices;
     } else {
+      const speechModelsUrl = cleanBase
+        ? `${cleanBase.replace(/\/audio\/speech\/?$/i, '')}/audio/speech/models`
+        : 'https://openrouter.ai/api/v1/audio/speech/models';
+      await prepareSafeVoiceFetch(speechModelsUrl, opts.fetchImpl, opts.lookupFn);
       try {
-        const speechModelsUrl = cleanBase
-          ? `${cleanBase.replace(/\/audio\/speech\/?$/i, '')}/audio/speech/models`
-          : 'https://openrouter.ai/api/v1/audio/speech/models';
-        const r = await opts.fetchImpl(speechModelsUrl, {
-          method: 'GET',
+        const r = await fetchBoundedVoiceJson(speechModelsUrl, {
+          fetchImpl: opts.fetchImpl,
+          lookupFn: opts.lookupFn,
           headers: { Accept: 'application/json', ...(opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {}) },
-          signal: AbortSignal.timeout(8_000),
+          timeoutMs: 8_000,
         });
         if (r.ok) {
-          const j = (await r.json()) as { data?: Array<Record<string, unknown>> };
+          const j = r.data as { data?: Array<Record<string, unknown>> };
           const arr = Array.isArray(j.data) ? j.data : [];
           const match = targetModel ? arr.find((m) => String(m.id || '') === targetModel) : arr[0];
           if (match) {
@@ -234,7 +342,8 @@ export async function fetchVoicesForProvider(opts: {
             }
           }
         }
-      } catch {
+      } catch (err) {
+        if (isFatalVoiceFetchError(err)) throw err;
         // metadata fetch unavailable -> fall back to manual input
       }
     }
@@ -276,17 +385,19 @@ export async function fetchVoicesForProvider(opts: {
       const voicesUrl = /\/audio\/voices\/?$/i.test(cleanBase)
         ? cleanBase
         : `${cleanBase.replace(/\/audio\/speech\/?$/i, '')}/audio/voices`;
+      await prepareSafeVoiceFetch(voicesUrl, opts.fetchImpl, opts.lookupFn);
       try {
-        const resp = await opts.fetchImpl(voicesUrl, {
-          method: 'GET',
+        const resp = await fetchBoundedVoiceJson(voicesUrl, {
+          fetchImpl: opts.fetchImpl,
+          lookupFn: opts.lookupFn,
           headers: {
             Accept: 'application/json',
             ...(opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {}),
           },
-          signal: AbortSignal.timeout(5_000),
+          timeoutMs: 5_000,
         });
         if (resp.ok) {
-          const json = (await resp.json()) as {
+          const json = resp.data as {
             voices?: Array<Record<string, unknown> | string>;
             data?: Array<Record<string, unknown> | string>;
           };
@@ -322,7 +433,8 @@ export async function fetchVoicesForProvider(opts: {
             };
           }
         }
-      } catch {
+      } catch (err) {
+        if (isFatalVoiceFetchError(err)) throw err;
         // fall through
       }
     }

@@ -989,8 +989,11 @@ export class HostBenchClient {
       }
       const vm = extractVoiceMemoTextFromEntry(e);
       if (vm) voiceMemoTexts.push(vm);
-      const txt = extractAssistantTextFromEntry(e);
-      if (txt.trim().length > 0) assistantMessages.push(txt);
+      const isKickoff = e.kind === 'send-message' && typeof e.id === 'string' && e.id.startsWith('kickoff-');
+      if (!isKickoff) {
+        const txt = extractAssistantTextFromEntry(e);
+        if (txt.trim().length > 0) assistantMessages.push(txt);
+      }
     }
 
     const assistantText = assistantMessages.join('\n\n').trim();

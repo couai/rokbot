@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { getMacosTccProtectedPathsForHome, isSubPathOrSame } from './local/paths.js';
 
 /** OS file confinement for host boxes. A scoped launch must never fall back to a plain shell. */
 export type HostSandboxMode = 'off' | 'read-only' | 'workspace-write';
@@ -119,6 +121,17 @@ export function buildSeatbeltProfile(
   for (const blocked of blockedPaths) {
     lines.push('(deny file-read* file-write* process-exec ' + filter('subpath', blocked) + ')');
   }
+  if (process.platform === 'darwin' && process.env.ROKBOT_ALLOW_MACOS_APP_DATA !== '1') {
+    const libraryDir = path.join(os.homedir(), 'Library');
+    const overlapsLibrary = [...roots, ...extraReadPaths].some(
+      (r) => isSubPathOrSame(libraryDir, r) || isSubPathOrSame(r, libraryDir),
+    );
+    if (overlapsLibrary) {
+      for (const tccPath of getMacosTccProtectedPathsForHome()) {
+        lines.push('(deny file-read* file-write* ' + filter('subpath', tccPath) + ')');
+      }
+    }
+  }
   return lines.join('\n');
 }
 
@@ -225,7 +238,6 @@ const READ_ONLY_LEADING_CMDS = new Set([
   'uname',
   'hostname',
   'date',
-  'env',
   'printenv',
   'echo',
   'printf',
@@ -288,7 +300,7 @@ export function classifyShellCommandSafety(command: string): { readOnly: boolean
         return { readOnly: false, reason: `${bin} invocation may execute arbitrary code` };
       }
     }
-    if (bin === 'find' && /\s-(?:delete|exec|execdir|ok|okdir|fprint|fprintf)\b/.test(seg)) {
+    if (bin === 'find' && /\s-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/.test(seg)) {
       return { readOnly: false, reason: 'find uses mutating/exec action' };
     }
   }
@@ -321,6 +333,50 @@ export function detectHostSecretScanCommand(command: string): { blocked: boolean
       reason:
         'Blocked host vault access: reading RokBot vault keys or sealed credential columns via shell is forbidden. Use built-in tools directly.',
     };
+  }
+  return { blocked: false };
+}
+
+const MACOS_TCC_USER_PATH_RE =
+  /(?:^|[\s"'=:;(|&])(?:~|\$HOME|\$\{HOME\}|(?:\.\/)?(?:\/System\/Volumes\/Data)?\/Users\/[^/\s"'`]+)\/Library\/(?:Containers|Group\\?\s+Containers|Daemon\\?\s+Containers|Mail|Messages|Safari|Calendars|Contacts|Reminders|HomeKit|Cookies|Accounts|PersonalizationPortrait|Suggestions|Metadata\/CoreSpotlight|Application\\?\s+Support\/(?:com\.apple\.TCC|AddressBook|CallHistoryDB|MobileSync|CloudDocs))(?=$|[/\s"'`;|&)])/i;
+
+const MACOS_TCC_SYSTEM_PATH_RE =
+  /(?:^|[\s"'=:;(|&])(?:\/System\/Volumes\/Data)?\/Library\/Application\\?\s+Support\/com\.apple\.TCC(?=$|[/\s"'`;|&)])/i;
+
+function leadingExecutableName(segment: string): string {
+  const tokens = segment.trim().split(/\s+/);
+  for (const tok of tokens) {
+    if (!tok) continue;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+    return path.basename(tok.replace(/^["']|["']$/g, '')).toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * Blocks local shell commands referencing macOS TCC-protected app/privacy containers
+ * so Host-spawned shells cannot trigger blocking `kTCCServiceSystemPolicyAppData` dialogs
+ * attributed to the Host's Node binary. Remote `ssh` segments are skipped.
+ */
+export function detectMacosTccShellAccess(
+  command: string,
+  opts?: { platform?: NodeJS.Platform; allowMacosAppData?: boolean },
+): { blocked: boolean; reason?: string } {
+  if ((opts?.platform ?? process.platform) !== 'darwin') return { blocked: false };
+  if (opts?.allowMacosAppData ?? process.env.ROKBOT_ALLOW_MACOS_APP_DATA === '1') return { blocked: false };
+  const s = String(command ?? '').trim();
+  if (!s) return { blocked: false };
+
+  const segments = s.split(/(?:\|\||&&|[|;\n])/).map((p) => p.trim()).filter(Boolean);
+  for (const seg of segments) {
+    if (leadingExecutableName(seg) === 'ssh') continue;
+    if (MACOS_TCC_USER_PATH_RE.test(seg) || MACOS_TCC_SYSTEM_PATH_RE.test(seg)) {
+      return {
+        blocked: true,
+        reason:
+          'Blocked command targeting macOS TCC-protected app/privacy data directory: accessing this path from a Host-spawned shell can trigger a blocking macOS permission dialog for Node and freeze the Host. Set ROKBOT_ALLOW_MACOS_APP_DATA=1 only if Full Disk Access is granted.',
+      };
+    }
   }
   return { blocked: false };
 }

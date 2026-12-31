@@ -57,6 +57,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -483,14 +484,16 @@ public class ComputerViewerActivity extends Activity {
         WebSettings ws = mWebView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
-        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         ws.setSupportZoom(false);
         ws.setBuiltInZoomControls(false);
         ws.setDisplayZoomControls(false);
         ws.setLoadWithOverviewMode(true);
         ws.setUseWideViewPort(true);
         CookieManager.getInstance().setAcceptCookie(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(mWebView, true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(mWebView, false);
         RokBotVncJsBridge jsBridge = new RokBotVncJsBridge();
         mWebView.addJavascriptInterface(jsBridge, "RokBotVncBridge");
         mWebView.addJavascriptInterface(jsBridge, "RokBotVNCBridge");
@@ -525,6 +528,20 @@ public class ComputerViewerActivity extends Activity {
             }
         });
         mWebView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                String url = (request != null && request.getUrl() != null)
+                        ? request.getUrl().toString()
+                        : null;
+                return !isAllowedVncWebViewUrl(url, mProxyPort);
+            }
+
+            @SuppressWarnings("deprecation")
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return !isAllowedVncWebViewUrl(url, mProxyPort);
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
@@ -2644,6 +2661,23 @@ public class ComputerViewerActivity extends Activity {
                 updateStageAndChrome();
             }
         });
+    }
+
+    static boolean isAllowedVncWebViewUrl(String url, int proxyPort) {
+        if (proxyPort <= 0 || url == null) return false;
+        String trimmed = url.trim();
+        if (trimmed.isEmpty()) return false;
+        try {
+            URI uri = URI.create(trimmed);
+            String scheme = uri.getScheme();
+            if (scheme == null || !"http".equalsIgnoreCase(scheme)) return false;
+            if (uri.getUserInfo() != null) return false;
+            String host = uri.getHost();
+            if (!"127.0.0.1".equals(host)) return false;
+            return uri.getPort() == proxyPort;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean isAllowedVncPath(String rawPath, boolean upgrade) {

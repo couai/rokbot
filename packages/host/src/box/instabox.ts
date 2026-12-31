@@ -1,5 +1,15 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import dns from 'node:dns/promises';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  type DnsLookupFn,
+} from '../util/ssrf.js';
 import { redactBoxSecrets } from './registry.js';
+
+const NATIVE_FETCH = globalThis.fetch;
+const NATIVE_DNS_LOOKUP = dns.lookup;
 
 export const INSTABOX_DEFAULT_BASE_URL = 'https://api.instabox.sh';
 export const INSTABOX_HOST_DIRECT_GATEWAY_PORT = 18443;
@@ -184,31 +194,109 @@ export function validateInstaboxApiKey(raw: unknown): string {
   return apiKey;
 }
 
-export function validateInstaboxBaseUrl(raw?: string, allowInsecure = false): string {
-  const value = String(raw ?? INSTABOX_DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+function isLoopbackHostnameUrl(parsed: URL): boolean {
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+function assertValidInstaboxUrl(rawUrl: string, allowInsecure: boolean, label: string): URL {
   let parsed: URL;
   try {
-    parsed = new URL(value);
+    parsed = new URL(rawUrl);
   } catch {
-    throw new InstaboxError(INSTABOX_ERROR_CODES.BAD_RESPONSE, 'INSTABOX_BASE_URL is invalid', {
+    throw new InstaboxError(INSTABOX_ERROR_CODES.BAD_RESPONSE, `${label} is invalid`, {
       status: 400,
     });
   }
-  const isLoopback =
-    parsed.hostname === '127.0.0.1' ||
-    parsed.hostname === 'localhost' ||
-    parsed.hostname === '::1';
+  const allowLocalhost = allowInsecure && isLoopbackHostnameUrl(parsed);
   if (
     parsed.username ||
     parsed.password ||
-    (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && (allowInsecure || isLoopback)))
+    (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && allowInsecure))
   ) {
     throw new InstaboxError(
       INSTABOX_ERROR_CODES.BAD_RESPONSE,
-      'INSTABOX_BASE_URL must be an https URL',
+      `${label} must be an https URL`,
       { status: 400 },
     );
   }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (host.endsWith('.local') && !allowInsecure) {
+    throw new InstaboxError(
+      INSTABOX_ERROR_CODES.BAD_RESPONSE,
+      `SSRF blocked local hostname: ${host}`,
+      { status: 400 },
+    );
+  }
+  try {
+    assertSafeEndpointUrlSync(rawUrl, allowLocalhost, false);
+  } catch (err) {
+    throw new InstaboxError(
+      INSTABOX_ERROR_CODES.BAD_RESPONSE,
+      err instanceof Error ? err.message : String(err),
+      { status: 400 },
+    );
+  }
+  return parsed;
+}
+
+async function resolveSafeInstaboxTransport(
+  rawUrl: string,
+  allowInsecure: boolean,
+  fetchImpl: typeof fetch,
+  lookupFn?: DnsLookupFn,
+  label = 'Instabox URL',
+): Promise<typeof fetch> {
+  const parsed = assertValidInstaboxUrl(rawUrl, allowInsecure, label);
+  const allowLocalhost = allowInsecure && isLoopbackHostnameUrl(parsed);
+  const hasCustomFetch = fetchImpl !== NATIVE_FETCH;
+  const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+
+  let transport: typeof fetch = fetchImpl;
+  if (!hasCustomFetch || lookupFn || isMockedDns) {
+    try {
+      const { addresses } = await assertSafeFetchAddresses(rawUrl, allowLocalhost, lookupFn, false);
+      if (!hasCustomFetch) {
+        transport = createPinnedFetch(addresses) as typeof fetch;
+      }
+    } catch (err) {
+      throw new InstaboxError(
+        INSTABOX_ERROR_CODES.BAD_RESPONSE,
+        err instanceof Error ? err.message : String(err),
+        { status: 400, retryable: false },
+      );
+    }
+  }
+
+  return async (input, init = {}) => {
+    let res: Response;
+    try {
+      res = await transport(input, { ...init, redirect: 'error' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/unexpected redirect/i.test(msg)) {
+        throw new InstaboxError(INSTABOX_ERROR_CODES.BAD_RESPONSE, msg, {
+          status: 400,
+          retryable: false,
+        });
+      }
+      throw err;
+    }
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new InstaboxError(
+        INSTABOX_ERROR_CODES.BAD_RESPONSE,
+        `Instabox request unexpected redirect (HTTP ${res.status})`,
+        { status: 400, retryable: false },
+      );
+    }
+    return res;
+  };
+}
+
+export function validateInstaboxBaseUrl(raw?: string, allowInsecure = false): string {
+  const value = String(raw ?? INSTABOX_DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+  assertValidInstaboxUrl(value, allowInsecure, 'INSTABOX_BASE_URL');
   return value;
 }
 
@@ -316,11 +404,61 @@ function httpErrorFromPayload(status: number, payload: unknown, secrets: string[
   );
 }
 
+function createInstaboxAbortError(context = 'Instabox operation'): InstaboxError {
+  return new InstaboxError(INSTABOX_ERROR_CODES.TIMEOUT, `${context} aborted`, {
+    status: 499,
+    retryable: false,
+  });
+}
+
+async function sleepWithAbortSignal(
+  ms: number,
+  signal?: AbortSignal,
+  customSleep?: (ms: number) => Promise<void>,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw createInstaboxAbortError();
+  }
+  if (customSleep) {
+    if (!signal) {
+      await customSleep(ms);
+      return;
+    }
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        customSleep(ms),
+        new Promise<never>((_, reject) => {
+          onAbort = () => reject(createInstaboxAbortError());
+          signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createInstaboxAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export class InstaboxClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly allowInsecure: boolean;
   private readonly fetchImpl: typeof fetch;
-  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly lookupFn?: DnsLookupFn;
+  private readonly customSleep?: (ms: number) => Promise<void>;
   private readonly retries: number;
   private readonly requestTimeoutMs: number;
 
@@ -329,16 +467,23 @@ export class InstaboxClient {
     baseUrl?: string;
     allowInsecureForTest?: boolean;
     fetchImpl?: typeof fetch;
+    lookupFn?: DnsLookupFn;
     sleep?: (ms: number) => Promise<void>;
     retries?: number;
     requestTimeoutMs?: number;
   }) {
     this.apiKey = validateInstaboxApiKey(opts.apiKey);
-    this.baseUrl = validateInstaboxBaseUrl(opts.baseUrl, opts.allowInsecureForTest);
+    this.allowInsecure = opts.allowInsecureForTest === true;
+    this.baseUrl = validateInstaboxBaseUrl(opts.baseUrl, this.allowInsecure);
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
-    this.sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.lookupFn = opts.lookupFn;
+    this.customSleep = opts.sleep;
     this.retries = opts.retries ?? 3;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
+  }
+
+  private sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    return sleepWithAbortSignal(ms, signal, this.customSleep);
   }
 
   private async request(
@@ -352,21 +497,32 @@ export class InstaboxClient {
       signal?: AbortSignal;
     } = {},
   ): Promise<{ status: number; payload: Record<string, unknown> }> {
+    if (opts.signal?.aborted) {
+      throw createInstaboxAbortError(`${method} ${reqPath}`);
+    }
+    const targetUrl = `${this.baseUrl}${reqPath}`;
+    const safeFetch = await resolveSafeInstaboxTransport(
+      targetUrl,
+      this.allowInsecure,
+      this.fetchImpl,
+      this.lookupFn,
+      'INSTABOX_BASE_URL',
+    );
     const shouldRetry = opts.retry !== false;
     const maxAttempts = shouldRetry ? this.retries + 1 : 1;
     let lastError: InstaboxError | null = null;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (opts.signal?.aborted) {
+        throw createInstaboxAbortError(`${method} ${reqPath}`);
+      }
       if (attempt > 0) {
         const delay = Math.min(4_000, Math.round(250 * 2 ** (attempt - 1)));
-        await this.sleep(delay);
+        await this.sleep(delay, opts.signal);
       }
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? this.requestTimeoutMs);
-      timer.unref?.();
-      const onAbort = () => ac.abort();
-      opts.signal?.addEventListener('abort', onAbort, { once: true });
+      const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? this.requestTimeoutMs);
+      const requestSignal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
       try {
-        const res = await this.fetchImpl(`${this.baseUrl}${reqPath}`, {
+        const res = await safeFetch(targetUrl, {
           method,
           headers: {
             'X-API-Key': this.apiKey,
@@ -376,7 +532,7 @@ export class InstaboxClient {
           },
           body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
           redirect: 'error',
-          signal: ac.signal,
+          signal: requestSignal,
         });
         const text = await res.text();
         let payload: Record<string, unknown> = {};
@@ -395,10 +551,13 @@ export class InstaboxClient {
         }
         throw err;
       } catch (cause) {
+        if (opts.signal?.aborted) {
+          throw createInstaboxAbortError(`${method} ${reqPath}`);
+        }
         if (cause instanceof InstaboxError) throw cause;
         const c = cause as { name?: string; code?: string; message?: string; cause?: { code?: string } };
         const rawCode = c?.cause?.code ?? c?.code ?? c?.name ?? '';
-        const isTimeout = c?.name === 'AbortError' || c?.name === 'TimeoutError';
+        const isTimeout = c?.name === 'AbortError' || c?.name === 'TimeoutError' || timeoutSignal.aborted;
         const isNetwork = NETWORK_CODES.has(rawCode) || isTimeout;
         const err = new InstaboxError(
           isTimeout ? INSTABOX_ERROR_CODES.TIMEOUT : isNetwork ? INSTABOX_ERROR_CODES.NETWORK : INSTABOX_ERROR_CODES.BAD_RESPONSE,
@@ -407,9 +566,6 @@ export class InstaboxClient {
         );
         if (!shouldRetry || !err.retryable) throw err;
         lastError = err;
-      } finally {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener('abort', onAbort);
       }
     }
     throw lastError ?? new InstaboxError(INSTABOX_ERROR_CODES.NETWORK, `${method} ${reqPath} failed`);
@@ -435,11 +591,12 @@ export class InstaboxClient {
     return m;
   }
 
-  async lifecycle(machineId: string, verb: 'start' | 'resume' | 'suspend'): Promise<void> {
+  async lifecycle(machineId: string, verb: 'start' | 'resume' | 'suspend', signal?: AbortSignal): Promise<void> {
     const { status } = await this.request('POST', `/v1/machines/${encodeURIComponent(machineId)}/${verb}`, {
       body: {},
       headers: { 'Idempotency-Key': randomUUID() },
       retry: false,
+      signal,
     });
     if (status !== 200 && status !== 201 && status !== 202) {
       throw new InstaboxError(INSTABOX_ERROR_CODES.BAD_RESPONSE, `Instabox ${verb} answered ${status}`);
@@ -454,6 +611,9 @@ export class InstaboxClient {
     const deadline = Date.now() + timeoutMs;
     let delay = 400;
     while (true) {
+      if (opts.signal?.aborted) {
+        throw createInstaboxAbortError(`waitUntilRunning(${machineId})`);
+      }
       const m = await this.getMachine(machineId, opts.signal);
       const st = boxStateOf(m);
       if (st === 'running') return m;
@@ -470,7 +630,7 @@ export class InstaboxClient {
           { status: 504, retryable: true },
         );
       }
-      await this.sleep(delay);
+      await this.sleep(delay, opts.signal);
       delay = Math.min(4_000, Math.round(delay * 1.5));
     }
   }
@@ -763,7 +923,79 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     "const DOCKER_FORK_VNC_PORT = Number(process.env.ROKBOT_BOXD_FORK_VNC_PORT || 16081);",
     "const BOX_IMAGE = String(process.env.ROKBOT_BOX_IMAGE || 'ghcr.io/hongfaqiu/rokbot-box:latest');",
     "const TOKEN = String(process.env.ROKBOT_NODE_TOKEN || '');",
-    "const WORKSPACE = process.env.ROKBOT_WORKSPACE || '/workspace';",
+    "const WORKSPACE = path.resolve(process.env.ROKBOT_WORKSPACE || '/workspace');",
+    "const MAX_BODY_BYTES = 16 * 1024 * 1024;",
+    "const MAX_FILE_READ_BYTES = 16 * 1024 * 1024;",
+    "const DEFAULT_MAX_EXEC_OUTPUT_BYTES = 1024 * 1024;",
+    "const MAX_EXEC_OUTPUT_BYTES = 16 * 1024 * 1024;",
+    "const PROTECTED_PREFIXES = ['/proc', '/sys', '/dev', '/etc/shadow', '/etc/gshadow', '/etc/sudoers', '/etc/sudoers.d', '/run/boxd', '/etc/rokbot-gateway.env', '/srv/rokbot-native-gateway'];",
+    "const PROTECTED_BASES = new Set(['.vault-key', 'vault.key', 'host.db', 'host.db-wal', 'host.db-shm', 'host.sqlite', 'host.sqlite-wal', 'host.sqlite-shm']);",
+    "const DANGEROUS_ENV_RE = /^(?:DYLD_|LD_|GCONV_PATH$|GLIBC_TUNABLES$|NODE_OPTIONS$|NODE_EXTRA_CA_CERTS$|PYTHONSTARTUP$|PERL5OPT$|RUBYOPT$|BASH_ENV$|ENV$|IFS$|ZDOTDIR$|CDPATH$|HOSTALIASES$)/i;",
+    "const SECRET_ENV_RE = /^(?:ROKBOT_NODE_TOKEN$|BOXD_TOKEN$|ROKBOT_ADMIN_PASSWORD$|ROKBOT_VAULT_KEY$|ROKBOT_VAULT_MASTER_KEY$|ROKBOT_BOX_TOKEN$|ROKBOT_.*(?:KEY|SECRET|TOKEN|PASSWORD)$)/i;",
+    "function httpErr(status, code, message) { const e = new Error(message); e.status = status; e.code = code; return e; }",
+    "function isSubPathOrSame(cand, root) { const nc = path.resolve(cand); const nr = path.resolve(root); return nc === nr || nc.startsWith(nr.endsWith(path.sep) ? nr : nr + path.sep); }",
+    "function assertNotProtectedHostPath(p) {",
+    "  const abs = path.resolve(p);",
+    "  for (const pref of PROTECTED_PREFIXES) { if (abs === pref || abs.startsWith(pref + '/')) throw httpErr(403, 'path_forbidden', 'Access denied to protected system path'); }",
+    "  if (abs.startsWith('/private/')) {",
+    "    const stripped = abs.slice('/private'.length);",
+    "    for (const pref of PROTECTED_PREFIXES) { if (stripped === pref || stripped.startsWith(pref + '/')) throw httpErr(403, 'path_forbidden', 'Access denied to protected system path'); }",
+    "  }",
+    "  if (PROTECTED_BASES.has(path.basename(abs).toLowerCase())) throw httpErr(403, 'path_forbidden', 'Access denied to protected host file');",
+    "}",
+    "async function resolveLongestRealPath(targetPath) {",
+    "  const abs = path.resolve(targetPath);",
+    "  const parts = [];",
+    "  let cur = abs;",
+    "  while (true) {",
+    "    let st = null;",
+    "    try { st = await fs.promises.lstat(cur); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }",
+    "    if (st) {",
+    "      let real;",
+    "      try { real = await fs.promises.realpath(cur); } catch { throw httpErr(403, 'path_forbidden', 'Access denied to unresolved path'); }",
+    "      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;",
+    "    }",
+    "    const parent = path.dirname(cur);",
+    "    if (parent === cur) return abs;",
+    "    parts.push(path.basename(cur));",
+    "    cur = parent;",
+    "  }",
+    "}",
+    "async function resolveWorkspacePath(rawInput) {",
+    "  const raw = String(rawInput ?? '').trim();",
+    "  if (!raw || raw.includes('\\0')) throw httpErr(400, 'bad_request', 'Invalid path');",
+    "  const norm = raw.replace(/\\\\/g, '/');",
+    "  let candidate;",
+    "  if (norm === '/workspace' || norm.startsWith('/workspace/')) {",
+    "    const rel = norm === '/workspace' ? '' : norm.slice('/workspace/'.length);",
+    "    candidate = path.resolve(WORKSPACE, rel);",
+    "  } else if (path.isAbsolute(raw)) {",
+    "    candidate = path.resolve(raw);",
+    "  } else {",
+    "    candidate = path.resolve(WORKSPACE, raw);",
+    "  }",
+    "  assertNotProtectedHostPath(candidate);",
+    "  const realRoot = await resolveLongestRealPath(WORKSPACE);",
+    "  const realTarget = await resolveLongestRealPath(candidate);",
+    "  assertNotProtectedHostPath(realTarget);",
+    "  if (!isSubPathOrSame(realTarget, realRoot)) throw httpErr(403, 'path_forbidden', 'Path escapes workspace root');",
+    "  return { candidate, realRoot, realTarget };",
+    "}",
+    "function sanitizeExecEnv(extraEnv) {",
+    "  const out = {};",
+    "  for (const [k, v] of Object.entries(process.env)) {",
+    "    if (v === undefined || DANGEROUS_ENV_RE.test(k) || SECRET_ENV_RE.test(k)) continue;",
+    "    out[k] = v;",
+    "  }",
+    "  if (extraEnv && typeof extraEnv === 'object' && !Array.isArray(extraEnv)) {",
+    "    for (const [k, v] of Object.entries(extraEnv)) {",
+    "      if (v === undefined || v === null || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue;",
+    "      if (DANGEROUS_ENV_RE.test(k) || SECRET_ENV_RE.test(k)) continue;",
+    "      out[k] = String(v);",
+    "    }",
+    "  }",
+    "  return out;",
+    "}",
     "function authOk(req) {",
     "  if (!TOKEN) return false;",
     "  const h = String(req.headers.authorization || '');",
@@ -772,24 +1004,53 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     "  const b = Buffer.from(TOKEN, 'utf8');",
     "  return a.length === b.length && crypto.timingSafeEqual(a, b);",
     "}",
-    "function sendJson(res, code, body) {",
+    "function sendJson(res, code, body, extraHeaders) {",
     "  const b = Buffer.from(JSON.stringify(body));",
-    "  res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': String(b.length) });",
+    "  res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': String(b.length), ...(extraHeaders || {}) });",
     "  res.end(b);",
     "}",
-    "async function readBody(req) {",
-    "  const chunks = []; for await (const c of req) chunks.push(c);",
+    "async function readBody(req, maxBytes = MAX_BODY_BYTES) {",
+    "  const cl = Number(req.headers['content-length']);",
+    "  if (Number.isFinite(cl) && cl > maxBytes) throw httpErr(413, 'payload_too_large', 'Request body too large');",
+    "  const chunks = [];",
+    "  let total = 0;",
+    "  for await (const c of req) {",
+    "    total += c.length;",
+    "    if (total > maxBytes) throw httpErr(413, 'payload_too_large', 'Request body too large');",
+    "    chunks.push(c);",
+    "  }",
     "  const raw = Buffer.concat(chunks).toString('utf8');",
-    "  return raw ? JSON.parse(raw) : {};",
+    "  if (!raw) return {};",
+    "  try {",
+    "    const parsed = JSON.parse(raw);",
+    "    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw httpErr(400, 'bad_request', 'JSON body must be an object');",
+    "    return parsed;",
+    "  } catch (err) {",
+    "    if (err && err.status) throw err;",
+    "    throw httpErr(400, 'bad_request', 'Invalid JSON body');",
+    "  }",
     "}",
     "async function proxyTo(base, req, res, targetPath) {",
     "  try {",
     "    const upstream = http.request(base + targetPath, { method: req.method, headers: { ...req.headers, host: new URL(base).host } }, (ur) => {",
-    "      res.writeHead(ur.statusCode || 502, ur.headers); ur.pipe(res);",
+    "      ur.on('error', () => { if (!res.destroyed) res.destroy(); });",
+    "      if (!res.headersSent) res.writeHead(ur.statusCode || 502, ur.headers);",
+    "      ur.pipe(res);",
     "    });",
-    "    upstream.on('error', () => sendJson(res, 502, { error: { code: 'upstream', message: 'upstream unavailable' } }));",
+    "    const abortUpstream = () => { if (!upstream.destroyed) upstream.destroy(); };",
+    "    req.on('aborted', abortUpstream);",
+    "    req.on('close', () => { if (!req.complete) abortUpstream(); });",
+    "    res.on('close', () => { if (!res.writableEnded) abortUpstream(); });",
+    "    res.on('error', abortUpstream);",
+    "    upstream.on('error', () => {",
+    "      if (!res.headersSent) sendJson(res, 502, { error: { code: 'upstream', message: 'upstream unavailable' } });",
+    "      else if (!res.destroyed) res.destroy();",
+    "    });",
     "    req.pipe(upstream);",
-    "  } catch { sendJson(res, 502, { error: { code: 'upstream', message: 'upstream error' } }); }",
+    "  } catch {",
+    "    if (!res.headersSent) sendJson(res, 502, { error: { code: 'upstream', message: 'upstream error' } });",
+    "    else if (!res.destroyed) res.destroy();",
+    "  }",
     "}",
     "async function probeBoxd(port) {",
     "  try {",
@@ -813,7 +1074,8 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     "}",
     "const server = http.createServer(async (req, res) => {",
     "  try {",
-    "  const u = new URL(req.url || '/', 'http://127.0.0.1');",
+    "  const rawUrl = String(req.url || '/').replace(/^\\/\\/+(?=vnc\\/(?:desktop|fork)(?:\\/|\\?|$))/, '/');",
+    "  const u = new URL(rawUrl, 'http://127.0.0.1');",
     "  const boxd = await resolveBoxd();",
     "  if (u.pathname === '/health') {",
     "    const vncPort = boxd ? boxd.desktopVnc : FALLBACK_DESKTOP_PORT;",
@@ -830,67 +1092,209 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     "  if (u.pathname === '/v1/exec' && req.method === 'POST') {",
     "    const body = await readBody(req);",
     "    const start = Date.now();",
-    "    const cmd = Array.isArray(body.cmd) ? body.cmd[0] : 'sh';",
-    "    const args = Array.isArray(body.cmd) ? body.cmd.slice(1) : ['-lc', String(body.cmd || '')];",
-    "    const child = spawn(cmd, args, { cwd: body.cwd || WORKSPACE, env: { ...process.env, ...(body.env || {}) } });",
-    "    let stdout = '', stderr = '', timedOut = false, replied = false;",
-    "    const finish = (payload) => { if (replied) return; replied = true; clearTimeout(timer); sendJson(res, 200, payload); };",
-    "    const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, Number(body.timeoutMs || 30000));",
-    "    child.on('error', (err) => finish({ id: body.id || 'exec', stdout, stderr: String(err && err.message || err), stdoutBase64: false, stderrBase64: false, exitCode: 127, signal: null, timedOut: false, cancelled: false, truncated: false, durationMs: Date.now() - start }));",
-    "    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });",
-    "    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });",
-    "    child.on('close', (code, sig) => finish({ id: body.id || 'exec', stdout, stderr, stdoutBase64: false, stderrBase64: false, exitCode: code ?? 1, signal: sig || null, timedOut, cancelled: false, truncated: false, durationMs: Date.now() - start }));",
+    "    const cwd = body.cwd ? (await resolveWorkspacePath(String(body.cwd))).realTarget : (await resolveWorkspacePath(WORKSPACE)).realTarget;",
+    "    const cmd = Array.isArray(body.cmd) ? String(body.cmd[0] || '') : 'sh';",
+    "    if (!cmd) throw httpErr(400, 'bad_request', 'Empty command');",
+    "    const args = Array.isArray(body.cmd) ? body.cmd.slice(1).map(String) : ['-lc', String(body.cmd || '')];",
+    "    const maxOutputBytes = Math.max(1024, Math.min(MAX_EXEC_OUTPUT_BYTES, Number(body.maxOutputBytes || DEFAULT_MAX_EXEC_OUTPUT_BYTES) || DEFAULT_MAX_EXEC_OUTPUT_BYTES));",
+    "    const timeoutMs = Math.max(100, Math.min(3600000, Number(body.timeoutMs || 30000) || 30000));",
+    "    const child = spawn(cmd, args, { cwd, env: sanitizeExecEnv(body.env), stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });",
+    "    const stdoutChunks = [];",
+    "    const stderrChunks = [];",
+    "    let stdoutBytes = 0, stderrBytes = 0, truncated = false, timedOut = false, cancelled = false, replied = false, killTimer = null;",
+    "    const killGroup = (sig) => {",
+    "      if (!child.pid) return;",
+    "      try { if (process.platform !== 'win32') process.kill(-child.pid, sig); else child.kill(sig); }",
+    "      catch { try { child.kill(sig); } catch {} }",
+    "    };",
+    "    const finish = (payload) => {",
+    "      if (replied) return;",
+    "      replied = true;",
+    "      clearTimeout(timer);",
+    "      if (killTimer) clearTimeout(killTimer);",
+    "      res.removeListener('close', onClientClose);",
+    "      sendJson(res, 200, payload);",
+    "    };",
+    "    const onClientClose = () => {",
+    "      if (replied || res.writableEnded) return;",
+    "      cancelled = true;",
+    "      killGroup('SIGTERM');",
+    "      if (!killTimer) { killTimer = setTimeout(() => killGroup('SIGKILL'), 150); killTimer.unref?.(); }",
+    "    };",
+    "    res.on('close', onClientClose);",
+    "    const timer = setTimeout(() => {",
+    "      timedOut = true;",
+    "      killGroup('SIGTERM');",
+    "      if (!killTimer) { killTimer = setTimeout(() => killGroup('SIGKILL'), 2000); killTimer.unref?.(); }",
+    "    }, timeoutMs);",
+    "    timer.unref?.();",
+    "    const appendBounded = (chunks, currentBytes, chunk) => {",
+    "      if (currentBytes >= maxOutputBytes) { truncated = true; return currentBytes; }",
+    "      const rem = maxOutputBytes - currentBytes;",
+    "      if (chunk.length > rem) { chunks.push(chunk.subarray(0, rem)); truncated = true; return currentBytes + rem; }",
+    "      chunks.push(chunk); return currentBytes + chunk.length;",
+    "    };",
+    "    child.stdout.on('data', (d) => { stdoutBytes = appendBounded(stdoutChunks, stdoutBytes, d); });",
+    "    child.stderr.on('data', (d) => { stderrBytes = appendBounded(stderrChunks, stderrBytes, d); });",
+    "    if (body.stdin) { try { child.stdin.write(Buffer.from(String(body.stdin), 'base64')); } catch {} }",
+    "    try { child.stdin.end(); } catch {}",
+    "    child.on('error', (err) => finish({ id: body.id || 'exec', stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr: String(err && err.message || err), stdoutBase64: false, stderrBase64: false, exitCode: 127, signal: null, timedOut: false, cancelled, truncated, durationMs: Date.now() - start }));",
+    "    child.on('close', (code, sig) => finish({ id: body.id || 'exec', stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr: Buffer.concat(stderrChunks).toString('utf8'), stdoutBase64: false, stderrBase64: false, exitCode: code ?? 1, signal: sig || null, timedOut, cancelled, truncated, durationMs: Date.now() - start }));",
     "    return;",
     "  }",
     "  if (u.pathname === '/v1/files/list') {",
-    "    const dir = u.searchParams.get('path') || WORKSPACE;",
-    "    const names = fs.readdirSync(dir);",
-    "    const entries = names.map((n) => { try { const st = fs.lstatSync(path.join(dir, n)); return { name: n, path: path.join(dir, n), isDir: st.isDirectory(), size: st.size }; } catch { return null; } }).filter(Boolean);",
-    "    return sendJson(res, 200, { path: dir, entries });",
+    "    const { realTarget } = await resolveWorkspacePath(u.searchParams.get('path') || WORKSPACE);",
+    "    const names = await fs.promises.readdir(realTarget);",
+    "    const entries = (await Promise.all(names.map(async (n) => { try { const st = await fs.promises.lstat(path.join(realTarget, n)); return { name: n, path: path.join(realTarget, n), isDir: st.isDirectory(), size: st.size }; } catch { return null; } }))).filter(Boolean);",
+    "    return sendJson(res, 200, { path: u.searchParams.get('path') || WORKSPACE, entries });",
     "  }",
     "  if (u.pathname === '/v1/files/stat') {",
-    "    const p = u.searchParams.get('path') || WORKSPACE;",
-    "    try { const st = fs.statSync(p); return sendJson(res, 200, { path: p, exists: true, isDir: st.isDirectory(), size: st.size }); } catch { return sendJson(res, 200, { path: p, exists: false }); }",
+    "    const rawP = u.searchParams.get('path') || WORKSPACE;",
+    "    const { realTarget } = await resolveWorkspacePath(rawP);",
+    "    try { const st = await fs.promises.lstat(realTarget); return sendJson(res, 200, { path: rawP, exists: true, isDir: st.isDirectory(), isSymlink: st.isSymbolicLink(), size: st.size }); } catch { return sendJson(res, 200, { path: rawP, exists: false }); }",
     "  }",
     "  if (u.pathname === '/v1/files/read' && req.method === 'POST') {",
-    "    const body = await readBody(req); const buf = fs.readFileSync(String(body.path));",
-    "    const off = Number(body.offset || 0); const len = Number(body.length || buf.length);",
-    "    const slice = buf.subarray(off, off + len);",
-    "    return sendJson(res, 200, { path: body.path, offset: off, length: slice.length, size: buf.length, eof: off + slice.length >= buf.length, data: slice.toString('base64'), sha256: crypto.createHash('sha256').update(slice).digest('hex') });",
+    "    const body = await readBody(req);",
+    "    const { realTarget } = await resolveWorkspacePath(body.path);",
+    "    let lst;",
+    "    try { lst = await fs.promises.lstat(realTarget); } catch (e) { if (e && e.code === 'ENOENT') throw httpErr(404, 'not_found', 'File not found'); throw e; }",
+    "    if (lst.isSymbolicLink()) throw httpErr(403, 'path_forbidden', 'Symlinks are not allowed');",
+    "    if (!lst.isFile()) throw httpErr(400, 'bad_request', 'Not a regular file');",
+    "    const off = body.offset !== undefined && body.offset !== null ? Math.floor(Number(body.offset)) : 0;",
+    "    if (!Number.isFinite(off) || off < 0) throw httpErr(400, 'bad_request', 'Invalid offset');",
+    "    const hasLen = body.length !== undefined && body.length !== null;",
+    "    const reqLen = hasLen ? Math.floor(Number(body.length)) : undefined;",
+    "    if (hasLen && (!Number.isFinite(reqLen) || reqLen < 0)) throw httpErr(400, 'bad_request', 'Invalid length');",
+    "    if (hasLen && reqLen > MAX_FILE_READ_BYTES) throw httpErr(413, 'payload_too_large', 'Requested read exceeds maximum size');",
+    "    let fh;",
+    "    try { fh = await fs.promises.open(realTarget, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)); }",
+    "    catch (e) { if (e && e.code === 'ELOOP') throw httpErr(403, 'path_forbidden', 'Symlinks are not allowed'); if (e && e.code === 'ENOENT') throw httpErr(404, 'not_found', 'File not found'); throw e; }",
+    "    try {",
+    "      const fst = await fh.stat();",
+    "      if (!fst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino) throw httpErr(403, 'path_forbidden', 'File changed while opening');",
+    "      if (!hasLen && fst.size > MAX_FILE_READ_BYTES) throw httpErr(413, 'payload_too_large', 'File exceeds maximum read size');",
+    "      if (off >= fst.size) return sendJson(res, 200, { path: body.path, offset: off, length: 0, size: fst.size, eof: true, data: '', sha256: crypto.createHash('sha256').update(Buffer.alloc(0)).digest('hex') });",
+    "      const toRead = Math.min(hasLen ? reqLen : fst.size - off, fst.size - off, MAX_FILE_READ_BYTES);",
+    "      const buf = Buffer.alloc(toRead);",
+    "      let totalRead = 0;",
+    "      while (totalRead < toRead) { const r = await fh.read(buf, totalRead, toRead - totalRead, off + totalRead); if (!r || r.bytesRead <= 0) break; totalRead += r.bytesRead; }",
+    "      const slice = buf.subarray(0, totalRead);",
+    "      return sendJson(res, 200, { path: body.path, offset: off, length: slice.length, size: fst.size, eof: off + slice.length >= fst.size, data: slice.toString('base64'), sha256: crypto.createHash('sha256').update(slice).digest('hex') });",
+    "    } finally { await fh.close().catch(() => {}); }",
     "  }",
     "  if (u.pathname === '/v1/files/write' && req.method === 'POST') {",
-    "    const body = await readBody(req); const p = String(body.path);",
-    "    if (body.mkdirs !== false) fs.mkdirSync(path.dirname(p), { recursive: true });",
-    "    fs.writeFileSync(p, Buffer.from(String(body.data || ''), 'base64'), { flag: body.truncate ? 'w' : 'a' });",
-    "    return sendJson(res, 200, { ok: true, path: p });",
+    "    const body = await readBody(req);",
+    "    const { realRoot, realTarget } = await resolveWorkspacePath(body.path);",
+    "    if (realTarget === realRoot) throw httpErr(400, 'bad_request', 'Cannot write to workspace root');",
+    "    const dataBuf = Buffer.from(String(body.data || ''), 'base64');",
+    "    if (dataBuf.length > MAX_FILE_READ_BYTES) throw httpErr(413, 'payload_too_large', 'Write chunk exceeds maximum size');",
+    "    const chunkSha = crypto.createHash('sha256').update(dataBuf).digest('hex');",
+    "    if (typeof body.sha256 === 'string' && body.sha256.toLowerCase() !== chunkSha.toLowerCase()) throw httpErr(409, 'checksum_mismatch', 'Chunk sha256 mismatch');",
+    "    if (body.mkdirs !== false) {",
+    "      await fs.promises.mkdir(path.dirname(realTarget), { recursive: true });",
+    "      const parentReal = await fs.promises.realpath(path.dirname(realTarget));",
+    "      if (!isSubPathOrSame(parentReal, realRoot)) throw httpErr(403, 'path_forbidden', 'Parent escapes workspace root');",
+    "    }",
+    "    let preLst = null;",
+    "    try { preLst = await fs.promises.lstat(realTarget); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }",
+    "    if (preLst && preLst.isSymbolicLink()) throw httpErr(403, 'path_forbidden', 'Symlinks are not allowed');",
+    "    if (preLst && !preLst.isFile()) throw httpErr(400, 'bad_request', 'Target is not a regular file');",
+    "    const hasOffset = body.offset !== undefined && body.offset !== null;",
+    "    const off = hasOffset ? Math.floor(Number(body.offset)) : 0;",
+    "    if (hasOffset && (!Number.isFinite(off) || off < 0)) throw httpErr(400, 'bad_request', 'Invalid offset');",
+    "    const nofollow = fs.constants.O_NOFOLLOW || 0;",
+    "    const flags = hasOffset ? (fs.constants.O_RDWR | fs.constants.O_CREAT | nofollow) : (body.truncate ? (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | nofollow) : (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | nofollow));",
+    "    let fh;",
+    "    try { fh = await fs.promises.open(realTarget, flags, 0o644); }",
+    "    catch (e) { if (e && e.code === 'ELOOP') throw httpErr(403, 'path_forbidden', 'Symlinks are not allowed'); throw e; }",
+    "    try {",
+    "      const fst = await fh.stat();",
+    "      if (!fst.isFile()) throw httpErr(403, 'path_forbidden', 'Not a regular file');",
+    "      if (preLst && (fst.dev !== preLst.dev || fst.ino !== preLst.ino)) throw httpErr(403, 'path_forbidden', 'File changed while opening');",
+    "      if (hasOffset) {",
+    "        if (body.truncate) await fh.truncate(off);",
+    "        let written = 0;",
+    "        while (written < dataBuf.length) { const w = await fh.write(dataBuf, written, dataBuf.length - written, off + written); if (!w || w.bytesWritten <= 0) break; written += w.bytesWritten; }",
+    "        if (body.final) await fh.truncate(off + dataBuf.length);",
+    "      } else {",
+    "        let written = 0;",
+    "        while (written < dataBuf.length) { const w = await fh.write(dataBuf, written, dataBuf.length - written); if (!w || w.bytesWritten <= 0) break; written += w.bytesWritten; }",
+    "      }",
+    "      const after = await fh.stat();",
+    "      return sendJson(res, 200, { ok: true, path: body.path, offset: hasOffset ? off : 0, written: dataBuf.length, size: after.size, sha256: chunkSha });",
+    "    } finally { await fh.close().catch(() => {}); }",
     "  }",
     "  if (u.pathname === '/v1/files/mkdir' && req.method === 'POST') {",
-    "    const body = await readBody(req); fs.mkdirSync(String(body.path), { recursive: body.parents !== false });",
+    "    const body = await readBody(req);",
+    "    const { realRoot, realTarget } = await resolveWorkspacePath(body.path);",
+    "    await fs.promises.mkdir(realTarget, { recursive: body.parents !== false });",
+    "    const createdReal = await fs.promises.realpath(realTarget);",
+    "    if (!isSubPathOrSame(createdReal, realRoot)) throw httpErr(403, 'path_forbidden', 'Directory escapes workspace root');",
     "    return sendJson(res, 200, { ok: true });",
     "  }",
     "  sendJson(res, 404, { error: { code: 'not_found', message: 'not found' } });",
     "  } catch (err) {",
-    "    if (!res.headersSent) sendJson(res, 500, { error: { code: 'internal', message: String(err && err.message || err) } });",
+    "    const status = err && typeof err.status === 'number' ? err.status : 500;",
+    "    const code = err && typeof err.code === 'string' ? err.code : 'internal';",
+    "    if (!res.headersSent) sendJson(res, status, { error: { code, message: String(err && err.message || err) } }, status === 413 ? { Connection: 'close' } : undefined);",
     "    else try { res.end(); } catch {}",
     "  }",
     "});",
     "server.on('upgrade', async (req, socket, head) => {",
+    "  let settled = false;",
+    "  let up = null;",
+    "  const detachPre = () => {",
+    "    socket.off('close', onPreClose);",
+    "    socket.off('error', onPreError);",
+    "  };",
+    "  const onPreClose = () => {",
+    "    if (settled) return;",
+    "    settled = true;",
+    "    detachPre();",
+    "    if (up && !up.destroyed) up.destroy();",
+    "  };",
+    "  const onPreError = () => {",
+    "    if (settled) return;",
+    "    settled = true;",
+    "    detachPre();",
+    "    if (up && !up.destroyed) up.destroy();",
+    "    if (!socket.destroyed) socket.destroy();",
+    "  };",
+    "  socket.once('close', onPreClose);",
+    "  socket.once('error', onPreError);",
     "  try {",
-    "  if (!authOk(req)) { socket.write('HTTP/1.1 401 Unauthorized\\r\\nConnection: close\\r\\n\\r\\n'); socket.destroy(); return; }",
-    "  const u = new URL(req.url || '/', 'http://127.0.0.1');",
+    "  if (!authOk(req)) { settled = true; detachPre(); socket.write('HTTP/1.1 401 Unauthorized\\r\\nConnection: close\\r\\n\\r\\n'); socket.destroy(); return; }",
+    "  const rawUrl = String(req.url || '/').replace(/^\\/\\/+(?=vnc\\/(?:desktop|fork)(?:\\/|\\?|$))/, '/');",
+    "  const u = new URL(rawUrl, 'http://127.0.0.1');",
     "  const boxd = await resolveBoxd();",
+    "  if (settled || socket.destroyed) { detachPre(); return; }",
     "  const isFork = u.pathname.startsWith('/vnc/fork/');",
     "  const isDesk = u.pathname.startsWith('/vnc/desktop/');",
-    "  if (!isDesk && !isFork) { socket.destroy(); return; }",
+    "  if (!isDesk && !isFork) { settled = true; detachPre(); socket.destroy(); return; }",
     "  const sub = isDesk ? u.pathname.slice('/vnc/desktop'.length) : u.pathname.slice('/vnc/fork'.length);",
     "  const targetPort = isFork ? (boxd ? boxd.forkVnc : 6081) : (boxd ? boxd.desktopVnc : FALLBACK_DESKTOP_PORT);",
-    "  const up = http.request({ host: '127.0.0.1', port: targetPort, path: sub + u.search, method: 'GET', headers: { ...req.headers, host: '127.0.0.1:' + targetPort } });",
+    "  up = http.request({ host: '127.0.0.1', port: targetPort, path: sub + u.search, method: 'GET', headers: { ...req.headers, host: '127.0.0.1:' + targetPort } });",
     "  up.on('upgrade', (ur, us, uh) => {",
+    "    if (settled || socket.destroyed) { detachPre(); if (!us.destroyed) us.destroy(); if (up && !up.destroyed) up.destroy(); return; }",
+    "    settled = true;",
+    "    detachPre();",
+    "    socket.on('close', () => { if (!us.destroyed) us.destroy(); });",
+    "    us.on('close', () => { if (!socket.destroyed) socket.destroy(); });",
+    "    socket.on('error', () => { if (!us.destroyed) us.destroy(); });",
+    "    us.on('error', () => { if (!socket.destroyed) socket.destroy(); });",
     "    socket.write('HTTP/1.1 101 Switching Protocols\\r\\n' + Object.entries(ur.headers).map(([k,v]) => k + ': ' + (Array.isArray(v) ? v.join(', ') : v)).join('\\r\\n') + '\\r\\n\\r\\n');",
     "    if (uh.length) socket.write(uh); if (head.length) us.write(head); us.pipe(socket); socket.pipe(us);",
     "  });",
-    "  up.on('error', () => socket.destroy()); up.end();",
-    "  } catch { try { socket.destroy(); } catch {} }",
+    "  up.on('response', (ur) => {",
+    "    if (settled) { ur.resume(); return; }",
+    "    settled = true;",
+    "    detachPre();",
+    "    ur.resume();",
+    "    if (!socket.destroyed) { socket.write('HTTP/1.1 ' + (ur.statusCode || 502) + ' Bad Gateway\\r\\nConnection: close\\r\\n\\r\\n'); socket.destroy(); }",
+    "  });",
+    "  up.on('error', () => { if (settled) return; settled = true; detachPre(); if (!socket.destroyed) socket.destroy(); });",
+    "  up.end();",
+    "  } catch { settled = true; detachPre(); if (up && !up.destroyed) up.destroy(); try { if (!socket.destroyed) socket.destroy(); } catch {} }",
     "});",
     "server.listen(PORT, '127.0.0.1', () => console.log('[rokbot-native-gw] listening on 127.0.0.1:' + PORT));",
     'EOF_ROKBOT_GW',
@@ -932,11 +1336,14 @@ export function renderNativeInstaboxBootstrapScript(opts: {
 
 export async function onboardInstabox(
   opts: InstaboxOnboardOptions,
-  deps: { fetchImpl?: typeof fetch; sleep?: (ms: number) => Promise<void> } = {},
+  deps: { fetchImpl?: typeof fetch; lookupFn?: DnsLookupFn; sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<InstaboxOnboardResult> {
+  if (opts.signal?.aborted) {
+    throw createInstaboxAbortError('onboardInstabox');
+  }
   const apiKey = validateInstaboxApiKey(opts.apiKey);
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
-  const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const sleep = deps.sleep;
   const gatewayPort = opts.gatewayPort ?? INSTABOX_HOST_DIRECT_GATEWAY_PORT;
   const desktopPort = opts.desktopPort ?? INSTABOX_HOST_DIRECT_DESKTOP_PORT;
   const nodeToken = generateInstaboxNodeToken();
@@ -947,6 +1354,7 @@ export async function onboardInstabox(
     baseUrl: opts.baseUrl,
     allowInsecureForTest: opts.allowInsecureForTest,
     fetchImpl,
+    lookupFn: deps.lookupFn,
     sleep,
   });
 
@@ -960,7 +1368,7 @@ export async function onboardInstabox(
       machine = await client.getMachine(targetMachineId, opts.signal);
       const st = boxStateOf(machine);
       if (st === 'suspended' || st === 'stopped') {
-        await client.lifecycle(machine.id, st === 'stopped' ? 'start' : 'resume');
+        await client.lifecycle(machine.id, st === 'stopped' ? 'start' : 'resume', opts.signal);
         machine = await client.waitUntilRunning(machine.id, {
           signal: opts.signal,
           timeoutMs: opts.readyTimeoutMs,
@@ -1036,17 +1444,31 @@ export async function onboardInstabox(
     let health: Record<string, unknown> | null = null;
     let ok = true;
     if (opts.verifyHealth !== false) {
+      const healthUrl = `${published.url}/health`;
+      const healthFetch = await resolveSafeInstaboxTransport(
+        healthUrl,
+        opts.allowInsecureForTest === true,
+        fetchImpl,
+        deps.lookupFn,
+        'Instabox gateway URL',
+      );
       const attempts = Math.max(1, Math.trunc(opts.healthAttempts ?? 4));
       const delayMs = opts.healthRetryDelayMs ?? 1200;
       ok = false;
       for (let i = 0; i < attempts; i += 1) {
+        if (opts.signal?.aborted) {
+          throw createInstaboxAbortError('onboardInstabox health check');
+        }
         try {
-          const r = await fetchImpl(`${published.url}/health`, {
+          const timeoutSignal = AbortSignal.timeout(5000);
+          const healthSignal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
+          const r = await healthFetch(healthUrl, {
             headers: {
               Authorization: `Bearer ${nodeToken}`,
               ...(published.edgeCookie ? { Cookie: published.edgeCookie } : {}),
             },
-            signal: AbortSignal.timeout(5000),
+            redirect: 'error',
+            signal: healthSignal,
           });
           if (r.ok) {
             health = (await r.json().catch(() => ({ ok: true }))) as Record<string, unknown>;
@@ -1056,12 +1478,16 @@ export async function onboardInstabox(
             health = { ok: false, httpStatus: r.status };
           }
         } catch (err) {
+          if (opts.signal?.aborted) {
+            throw createInstaboxAbortError('onboardInstabox health check');
+          }
+          if (err instanceof InstaboxError) throw err;
           health = {
             ok: false,
             error: redactBoxSecrets(err instanceof Error ? err.message : String(err), secrets),
           };
         }
-        if (i + 1 < attempts) await sleep(delayMs);
+        if (i + 1 < attempts) await sleepWithAbortSignal(delayMs, opts.signal, sleep);
       }
     }
 

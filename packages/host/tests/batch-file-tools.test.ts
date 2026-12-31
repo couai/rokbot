@@ -5,6 +5,8 @@ import { HostLocalBoxClient, type BoxClientLike } from '../src/box/host-local-bo
 import { rollbackSnapshotsForRequests, sha256Buffer } from '../src/kernel/engine/fs-guard.js';
 import { capToolResultContent } from '../src/kernel/tool-results.js';
 import { executeBatchFiles } from '../src/kernel/tools/batch-files.js';
+import { CORE_KERNEL_TOOL_SPECS } from '../src/kernel/tools/specs-core.js';
+import { EXTENDED_KERNEL_TOOL_SPECS } from '../src/kernel/tools/specs-box-and-collab.js';
 import { buildActionSignature } from '../src/kernel/tools/types.js';
 import { classifyWorkSideEffect } from '../src/kernel/turn-continuity.js';
 import { createHostServer } from '../src/server/app.js';
@@ -501,7 +503,7 @@ describe('batch workspace tools', () => {
     const { runner, userId } = setup();
     // Simulate grep -rlE --null output truncated mid-UTF-8 after `中国.txt\0` (0xe6 0x88 is incomplete `截`)
     const truncBuf = Buffer.concat([Buffer.from('中国.txt\0', 'utf8'), Buffer.from([0xe6, 0x88])]);
-    const execSpy = vi.spyOn(HostLocalBoxClient.prototype, 'exec').mockResolvedValueOnce({
+    const execSpy = vi.fn().mockResolvedValueOnce({
       id: 'g1',
       stdout: truncBuf.toString('base64'),
       stderr: '',
@@ -514,6 +516,10 @@ describe('batch workspace tools', () => {
       truncated: true,
       durationMs: 1,
     });
+    vi.spyOn(runner, 'withBoxClientRetry').mockImplementation(async (_a, _u, fn) => ({
+      missing: false as const,
+      value: await fn({ exec: execSpy } as unknown as Parameters<typeof fn>[0]),
+    }));
     const resTrunc = await runner.execute('main', userId, 'box_grep', {
       pattern: 'x', path: '.', filesOnly: true,
     });
@@ -570,5 +576,89 @@ describe('batch workspace tools', () => {
     expect(resErr.isError).toBe(true);
     expect(resErr.output).toEqual({ error: errText });
     execSpy.mockRestore();
+  });
+
+  it('accepts null/undefined optional edit fields and replaceAll: false while preserving expectedSha256/force runtime checks', async () => {
+    const { file, read, apply, runner, userId } = setup();
+
+    // Create via content with explicit null/undefined optional fields
+    const createNulls = await apply([
+      { path: 'nulls.txt', content: 'alpha alpha', oldString: null, newString: undefined, replaceAll: null },
+    ]);
+    expect(createNulls.isError).toBeFalsy();
+    expect(fs.readFileSync(file('nulls.txt'), 'utf8')).toBe('alpha alpha');
+
+    // Overwrite via content with explicit replaceAll: false and null oldString/newString
+    const writeFalse = await apply([
+      { path: 'nulls.txt', content: 'beta one beta two', oldString: undefined, newString: null, replaceAll: false },
+    ]);
+    expect(writeFalse.isError).toBeFalsy();
+    expect(fs.readFileSync(file('nulls.txt'), 'utf8')).toBe('beta one beta two');
+
+    // Content with replaceAll: true remains invalid
+    const writeTrue = await apply([
+      { path: 'nulls.txt', content: 'bad', replaceAll: true },
+    ]);
+    expect(writeTrue.isError).toBe(true);
+
+    // Unknown field even with null value remains invalid
+    const unknownNull = await apply([
+      { path: 'nulls.txt', content: 'bad', extraField: null },
+    ]);
+    expect(unknownNull.isError).toBe(true);
+
+    // oldString + newString with content: null and replaceAll: false replaces unique match only
+    const ambiguousFalse = await apply([
+      { path: 'nulls.txt', oldString: 'beta', newString: 'gamma', content: null, replaceAll: false },
+    ]);
+    expect(ambiguousFalse.isError).toBe(true);
+
+    const uniqueFalse = await apply([
+      { path: 'nulls.txt', oldString: 'beta one', newString: 'gamma one', content: null, replaceAll: false },
+    ]);
+    expect(uniqueFalse.isError).toBeFalsy();
+    expect(fs.readFileSync(file('nulls.txt'), 'utf8')).toBe('gamma one beta two');
+
+    // Runtime expectedSha256 and force checks remain intact
+    await read(['nulls.txt']);
+    const sha = sha256Buffer(Buffer.from('gamma one beta two'));
+    for (const badSha of [null, '', '0'.repeat(64)]) {
+      expect(await apply([
+        { path: 'nulls.txt', oldString: 'gamma', newString: 'delta', expectedSha256: badSha },
+      ])).toMatchObject({ isError: true, output: { ok: false, code: 'CONFLICT' } });
+      expect(await runner.execute('main', userId, 'box_edit_file', {
+        path: 'nulls.txt', oldString: 'gamma', newString: 'delta', force: true, expectedSha256: badSha,
+      })).toMatchObject({ isError: true, output: { ok: false, code: 'CONFLICT' } });
+    }
+    const okSha = await apply([
+      { path: 'nulls.txt', oldString: 'gamma', newString: 'delta', expectedSha256: sha, content: undefined, replaceAll: false },
+    ]);
+    expect(okSha.isError).toBeFalsy();
+    expect(okSha).toMatchObject({ output: { ok: true } });
+    expect(fs.readFileSync(file('nulls.txt'), 'utf8')).toBe('delta one beta two');
+  });
+
+  it('omits expectedSha256/force from model-facing edit schemas and recommends batch tools in DispatchWorkerTask', () => {
+    const applyEditsSpec = CORE_KERNEL_TOOL_SPECS.find((s) => s.name === 'box_apply_edits')!;
+    const applyEditItemProps = ((applyEditsSpec.parameters.properties as Record<string, any>).edits.items.properties) as Record<string, unknown>;
+    expect(applyEditItemProps).not.toHaveProperty('expectedSha256');
+    expect(applyEditItemProps).not.toHaveProperty('force');
+    expect(applyEditsSpec.description).not.toMatch(/\bSHA\b/i);
+
+    const editFileSpec = EXTENDED_KERNEL_TOOL_SPECS.find((s) => s.name === 'box_edit_file')!;
+    const editFileProps = editFileSpec.parameters.properties as Record<string, unknown>;
+    expect(editFileProps).not.toHaveProperty('expectedSha256');
+    expect(editFileProps).not.toHaveProperty('force');
+    expect(editFileSpec.description).not.toMatch(/\bSHA\b/i);
+
+    const applyPatchSpec = EXTENDED_KERNEL_TOOL_SPECS.find((s) => s.name === 'box_apply_patch')!;
+    const patchItemProps = ((applyPatchSpec.parameters.properties as Record<string, any>).edits.items.properties) as Record<string, unknown>;
+    expect(patchItemProps).not.toHaveProperty('expectedSha256');
+    expect(patchItemProps).not.toHaveProperty('force');
+    expect(applyPatchSpec.description).not.toMatch(/\bSHA\b/i);
+
+    const dispatchSpec = EXTENDED_KERNEL_TOOL_SPECS.find((s) => s.name === 'DispatchWorkerTask')!;
+    expect(dispatchSpec.description).toContain('box_read_files');
+    expect(dispatchSpec.description).toContain('box_apply_edits');
   });
 });

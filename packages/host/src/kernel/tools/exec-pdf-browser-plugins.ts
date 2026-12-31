@@ -4,7 +4,13 @@ import { getPluginEngine } from '../../plugins/engine.js';
 import { readImageDimensions } from '../../server/attachments.js';
 import { sha256Hex, uuid } from '../../util/ids.js';
 import { runBoxBrowserAction, validateBrowserUrl, validateUploadPaths } from '../box-browser.js';
-import { runOasisAction } from '../oasis-browser.js';
+import {
+  OASIS_MAX_HTML_BYTES,
+  OASIS_MAX_PDF_BYTES,
+  OASIS_MAX_PNG_BYTES,
+  type OasisClientConfig,
+  runOasisAction,
+} from '../oasis-browser.js';
 import { compileVmprintPdf, type VmprintMargins, type VmprintPageSize, type VmprintPreset } from '../vmprint-doc.js';
 import { BOX_UNCONFIGURED_MSG, BOX_DISABLED_MSG } from './policy.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
@@ -74,8 +80,9 @@ export async function execPdfBrowserPluginsTool(
         preset,
         pageSize,
         margins,
-        outputPath: absPath,
       });
+      await fs.promises.mkdir(attDir, { recursive: true });
+      await fs.promises.writeFile(absPath, compiled.buffer);
 
       runner.db.db
         .prepare(
@@ -136,8 +143,24 @@ export async function execPdfBrowserPluginsTool(
         nextArgs.html = cRow.html || '';
         if (!nextArgs.title && cRow.title) nextArgs.title = cRow.title;
       }
+      if (typeof nextArgs.html === 'string') {
+        const htmlBytes = Buffer.byteLength(nextArgs.html, 'utf8');
+        if (htmlBytes > OASIS_MAX_HTML_BYTES) {
+          return {
+            output: {
+              ok: false,
+              error: `Oasis html payload exceeds maximum size (${htmlBytes} bytes > ${OASIS_MAX_HTML_BYTES} bytes)`,
+            },
+            isError: true,
+          };
+        }
+      }
       const fetchImpl = hooks.fetchImpl;
-      const oasisCfg = fetchImpl ? { fetchImpl: fetchImpl as unknown as typeof fetch } : undefined;
+      const oasisCfg: OasisClientConfig = {
+        ...(fetchImpl ? { fetchImpl: fetchImpl as unknown as typeof fetch } : {}),
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+        ...(typeof opts?.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
+      };
       if (toolName === 'oasis_browse') {
         return await runOasisAction(convId, 'open', nextArgs, oasisCfg);
       }
@@ -150,7 +173,26 @@ export async function execPdfBrowserPluginsTool(
       if (toolName === 'oasis_print_pdf') {
         const res = await runOasisAction(convId, 'print', nextArgs, oasisCfg);
         if (res.isError || typeof res.output.pdfBase64 !== 'string') return res;
+        const maxPdfBase64Chars = Math.ceil((OASIS_MAX_PDF_BYTES * 4) / 3) + 4;
+        if (res.output.pdfBase64.length > maxPdfBase64Chars) {
+          return {
+            output: { ok: false, error: `Oasis PDF payload exceeds maximum size (${OASIS_MAX_PDF_BYTES} bytes)` },
+            isError: true,
+          };
+        }
         const pdfBuf = Buffer.from(res.output.pdfBase64, 'base64');
+        if (pdfBuf.length === 0 || pdfBuf.length > OASIS_MAX_PDF_BYTES) {
+          return {
+            output: {
+              ok: false,
+              error:
+                pdfBuf.length === 0
+                  ? 'Oasis returned empty PDF payload'
+                  : `Oasis PDF payload exceeds maximum size (${pdfBuf.length} bytes > ${OASIS_MAX_PDF_BYTES} bytes)`,
+            },
+            isError: true,
+          };
+        }
         const rawName =
           typeof args.fileName === 'string' && args.fileName.trim()
             ? path.basename(args.fileName.trim()).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 80)
@@ -158,9 +200,9 @@ export async function execPdfBrowserPluginsTool(
         const safeBase = rawName || 'oasis-page.pdf';
         const safeName = safeBase.toLowerCase().endsWith('.pdf') ? safeBase : `${safeBase}.pdf`;
         const attDir = path.join(runner.db.agentsDir, convId, 'attachments');
-        fs.mkdirSync(attDir, { recursive: true });
+        await fs.promises.mkdir(attDir, { recursive: true });
         const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`);
-        fs.writeFileSync(absPath, pdfBuf);
+        await fs.promises.writeFile(absPath, pdfBuf);
         runner.db.db
           .prepare(
             `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
@@ -177,7 +219,26 @@ export async function execPdfBrowserPluginsTool(
       // oasis_render_png
       const res = await runOasisAction(convId, 'screenshot', nextArgs, oasisCfg);
       if (res.isError || typeof res.output.pngBase64 !== 'string') return res;
+      const maxPngBase64Chars = Math.ceil((OASIS_MAX_PNG_BYTES * 4) / 3) + 4;
+      if (res.output.pngBase64.length > maxPngBase64Chars) {
+        return {
+          output: { ok: false, error: `Oasis PNG payload exceeds maximum size (${OASIS_MAX_PNG_BYTES} bytes)` },
+          isError: true,
+        };
+      }
       const pngBuf = Buffer.from(res.output.pngBase64, 'base64');
+      if (pngBuf.length === 0 || pngBuf.length > OASIS_MAX_PNG_BYTES) {
+        return {
+          output: {
+            ok: false,
+            error:
+              pngBuf.length === 0
+                ? 'Oasis returned empty PNG payload'
+                : `Oasis PNG payload exceeds maximum size (${pngBuf.length} bytes > ${OASIS_MAX_PNG_BYTES} bytes)`,
+          },
+          isError: true,
+        };
+      }
       const rawName =
         typeof args.fileName === 'string' && args.fileName.trim()
           ? path.basename(args.fileName.trim()).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 80)

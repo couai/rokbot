@@ -67,6 +67,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import dev.rokbot.app.RokBotApp
+import dev.rokbot.app.data.local.MediaDiskCache
 import dev.rokbot.app.data.model.AttachmentRef
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.LocalBotTint
@@ -86,11 +88,19 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 import kotlin.math.abs
 
 private val previewHttpClient by lazy {
@@ -107,6 +117,7 @@ internal sealed interface FilePreviewMode {
     data object Markdown : FilePreviewMode
     data object Code : FilePreviewMode
     data object Csv : FilePreviewMode
+    data object Office : FilePreviewMode
     data object Unsupported : FilePreviewMode
 }
 
@@ -119,6 +130,10 @@ internal fun resolveFilePreviewMode(fileName: String, mimeType: String?): FilePr
         ext in setOf("html", "htm", "xhtml") || mime == "text/html" -> FilePreviewMode.Html
         ext in setOf("md", "markdown", "mdx") || mime == "text/markdown" -> FilePreviewMode.Markdown
         ext in setOf("csv", "tsv") || mime == "text/csv" || mime == "text/tab-separated-values" -> FilePreviewMode.Csv
+        ext in setOf("docx", "xlsx", "pptx") ||
+            mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+            mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ||
+            mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> FilePreviewMode.Office
         ext in setOf(
             "txt", "log", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "conf",
             "kt", "kts", "java", "swift", "m", "mm", "c", "cc", "cpp", "h", "hpp",
@@ -205,6 +220,8 @@ fun FilePreviewSheet(
     var loadingFile by remember(ref.resolvedPath) { mutableStateOf(true) }
     var loadError by remember(ref.resolvedPath) { mutableStateOf<String?>(null) }
     var textContent by remember(ref.resolvedPath) { mutableStateOf<String?>(null) }
+    var textTruncated by remember(ref.resolvedPath) { mutableStateOf(false) }
+    var textTotalBytes by remember(ref.resolvedPath) { mutableLongStateOf(0L) }
     var reloadNonce by remember { mutableIntStateOf(0) }
     var showTranscriptSheet by remember { mutableStateOf(false) }
     var savingFile by remember { mutableStateOf(false) }
@@ -213,6 +230,9 @@ fun FilePreviewSheet(
     LaunchedEffect(ref.resolvedPath, reloadNonce) {
         loadingFile = true
         loadError = null
+        textContent = null
+        textTruncated = false
+        textTotalBytes = 0L
         try {
             val resolved = withContext(Dispatchers.IO) {
                 downloadAttachmentToCacheWithProgress(
@@ -226,15 +246,60 @@ fun FilePreviewSheet(
                     }
                 )
             }
-            if (resolved == null || !resolved.exists()) {
+            if (mode == FilePreviewMode.Office) {
+                localFile = resolved?.takeIf { it.exists() }
+                if (localFile != null && totalBytes <= 0L) totalBytes = localFile!!.length()
+                val ext = ref.resolvedName.substringAfterLast('.', "").lowercase(Locale.US)
+                val localExtracted = if (localFile != null) {
+                    withContext(Dispatchers.IO) {
+                        extractOfficePreviewText(localFile!!, ext, maxChars = MAX_OFFICE_PREVIEW_CHARS)
+                    }
+                } else null
+                if (localExtracted != null && localExtracted.text.isNotBlank()) {
+                    textContent = localExtracted.text
+                    textTruncated = localExtracted.truncated
+                    textTotalBytes = localExtracted.totalBytes
+                } else {
+                    val remotePath = ref.resolvedPath?.let(::stripFileSchemePath)?.takeIf {
+                        it.isNotBlank() &&
+                            !it.startsWith("content://", ignoreCase = true) &&
+                            !it.startsWith("http://", ignoreCase = true) &&
+                            !it.startsWith("https://", ignoreCase = true)
+                    }
+                    val hostResp = if (remotePath != null) {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                repository.api.readAttachmentText(agentId, remotePath, maxBytes = MAX_OFFICE_PREVIEW_BYTES)
+                            }.getOrNull()
+                        }
+                    } else null
+                    if (hostResp != null && hostResp.text.isNotBlank()) {
+                        textContent = hostResp.text
+                        textTruncated = hostResp.truncated
+                        textTotalBytes = totalBytes
+                    } else if (localFile == null) {
+                        loadError = if (isZh) "无法下载或读取文件" else "Unable to load file"
+                    }
+                }
+            } else if (resolved == null || !resolved.exists()) {
                 loadError = if (isZh) "无法下载或读取文件" else "Unable to load file"
             } else {
                 localFile = resolved
                 if (totalBytes <= 0L) totalBytes = resolved.length()
                 if (mode in setOf(FilePreviewMode.Html, FilePreviewMode.Markdown, FilePreviewMode.Code, FilePreviewMode.Csv)) {
-                    textContent = withContext(Dispatchers.IO) {
-                        runCatching { resolved.readText(Charsets.UTF_8) }.getOrNull()
+                    val readResult = withContext(Dispatchers.IO) {
+                        val cap = if (mode == FilePreviewMode.Html) HTML_PREVIEW_MAX_BYTES else MAX_PREVIEW_TEXT_BYTES
+                        runCatching {
+                            readPreviewTextBounded(
+                                file = resolved,
+                                maxBytes = cap,
+                                trimIncompleteLastLine = (mode == FilePreviewMode.Csv)
+                            )
+                        }.getOrNull()
                     }
+                    textContent = readResult?.text
+                    textTruncated = readResult?.truncated == true
+                    textTotalBytes = readResult?.totalBytes ?: resolved.length()
                 }
             }
         } catch (e: Throwable) {
@@ -524,108 +589,131 @@ fun FilePreviewSheet(
                                 }
                             }
                         }
+                        mode == FilePreviewMode.Office && (localFile != null || !textContent.isNullOrBlank()) -> {
+                            OfficeDocumentPreviewer(
+                                ref = ref,
+                                extractedText = textContent,
+                                truncated = textTruncated,
+                                fileSize = localFile?.length() ?: textTotalBytes,
+                                canOpenExternal = localFile != null,
+                                onOpenExternal = ::openExternally,
+                                onShare = ::shareFile
+                            )
+                        }
                         localFile != null -> {
                             val file = localFile!!
-                            when (mode) {
-                                FilePreviewMode.Audio -> AudioNowPlayingView(
-                                    file = file,
-                                    ref = ref,
-                                    onShare = ::shareFile,
-                                    onViewTranscript = {
-                                        if (onOpenTranscript != null) {
-                                            onOpenTranscript(ref, ref.transcript)
-                                        } else {
-                                            showTranscriptSheet = true
-                                        }
-                                    }
-                                )
-                                FilePreviewMode.Pdf -> PdfDocumentPreviewer(file = file)
-                                FilePreviewMode.Html -> HtmlDocumentPreviewer(
-                                    fileName = ref.resolvedName,
-                                    htmlText = textContent.orEmpty()
-                                )
-                                FilePreviewMode.Markdown -> {
-                                    val md = textContent.orEmpty()
-                                    val blocks = remember(md) { RokBotMarkdownParser.parseBlocks(md) }
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .verticalScroll(rememberScrollState())
-                                            .padding(18.dp)
-                                    ) {
-                                        SelectionContainer {
-                                            RokBotMarkdownBlocks(
-                                                blocks = blocks,
-                                                textColor = colors.textPrimary,
-                                                isStreaming = false
-                                            )
-                                        }
-                                    }
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                if (textTruncated) {
+                                    TruncatedPreviewBanner(
+                                        shownBytes = (if (mode == FilePreviewMode.Html) HTML_PREVIEW_MAX_BYTES else MAX_PREVIEW_TEXT_BYTES).toLong(),
+                                        totalBytes = textTotalBytes.takeIf { it > 0L } ?: file.length(),
+                                        onOpenExternal = ::openExternally
+                                    )
                                 }
-                                FilePreviewMode.Code -> {
-                                    val raw = textContent.orEmpty()
-                                    val ext = ref.resolvedName.substringAfterLast('.', "").lowercase(Locale.US)
-                                    val isJsonFile = ext in setOf("json", "json5", "geojson") ||
-                                        ref.resolvedMime?.contains("json", ignoreCase = true) == true
-                                    if (isJsonFile) {
-                                        JsonDocumentPreviewer(raw = raw, fileName = ref.resolvedName)
-                                    } else {
-                                        val highlighted = remember(raw, ext, colors.isDark) {
-                                            CodeHighlighter.highlight(raw, ext, colors.isDark)
-                                        }
-                                        Column(modifier = Modifier.fillMaxSize().background(sand.paper)) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                                                horizontalArrangement = Arrangement.End
-                                            ) {
-                                                TextButton(
-                                                    onClick = {
-                                                        haptics.tick()
-                                                        copyToClipboard(context, raw)
-                                                        Toast.makeText(
-                                                            context,
-                                                            if (isZh) "已复制代码" else "Copied code",
-                                                            Toast.LENGTH_SHORT
-                                                        ).show()
-                                                    }
-                                                ) {
-                                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp), tint = colors.blueAccent)
-                                                    Spacer(Modifier.width(4.dp))
-                                                    Text(tr("复制", "Copy"), color = colors.blueAccent, fontSize = 13.sp)
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                    when (mode) {
+                                        FilePreviewMode.Audio -> AudioNowPlayingView(
+                                            file = file,
+                                            ref = ref,
+                                            onShare = ::shareFile,
+                                            onViewTranscript = {
+                                                if (onOpenTranscript != null) {
+                                                    onOpenTranscript(ref, ref.transcript)
+                                                } else {
+                                                    showTranscriptSheet = true
                                                 }
                                             }
-                                            Box(
+                                        )
+                                        FilePreviewMode.Pdf -> PdfDocumentPreviewer(file = file)
+                                        FilePreviewMode.Html -> HtmlDocumentPreviewer(
+                                            fileName = ref.resolvedName,
+                                            htmlText = textContent.orEmpty()
+                                        )
+                                        FilePreviewMode.Markdown -> {
+                                            val md = textContent.orEmpty()
+                                            val blocks = remember(md) { RokBotMarkdownParser.parseBlocks(md) }
+                                            Column(
                                                 modifier = Modifier
-                                                    .weight(1f)
-                                                    .fillMaxWidth()
+                                                    .fillMaxSize()
                                                     .verticalScroll(rememberScrollState())
-                                                    .horizontalScroll(rememberScrollState())
-                                                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                                                    .padding(18.dp)
                                             ) {
                                                 SelectionContainer {
-                                                    Text(
-                                                        text = highlighted,
-                                                        style = SandChatType.codeBlock(colors.textPrimary),
-                                                        softWrap = false
+                                                    RokBotMarkdownBlocks(
+                                                        blocks = blocks,
+                                                        textColor = colors.textPrimary,
+                                                        isStreaming = false
                                                     )
                                                 }
                                             }
                                         }
+                                        FilePreviewMode.Code -> {
+                                            val raw = textContent.orEmpty()
+                                            val ext = ref.resolvedName.substringAfterLast('.', "").lowercase(Locale.US)
+                                            val isJsonFile = ext in setOf("json", "json5", "geojson") ||
+                                                ref.resolvedMime?.contains("json", ignoreCase = true) == true
+                                            if (isJsonFile) {
+                                                JsonDocumentPreviewer(raw = raw, fileName = ref.resolvedName)
+                                            } else {
+                                                val highlighted = remember(raw, ext, colors.isDark) {
+                                                    CodeHighlighter.highlight(raw, ext, colors.isDark)
+                                                }
+                                                Column(modifier = Modifier.fillMaxSize().background(sand.paper)) {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                                                        horizontalArrangement = Arrangement.End
+                                                    ) {
+                                                        TextButton(
+                                                            onClick = {
+                                                                haptics.tick()
+                                                                copyToClipboard(context, raw)
+                                                                Toast.makeText(
+                                                                    context,
+                                                                    if (isZh) "已复制代码" else "Copied code",
+                                                                    Toast.LENGTH_SHORT
+                                                                ).show()
+                                                            }
+                                                        ) {
+                                                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp), tint = colors.blueAccent)
+                                                            Spacer(Modifier.width(4.dp))
+                                                            Text(tr("复制", "Copy"), color = colors.blueAccent, fontSize = 13.sp)
+                                                        }
+                                                    }
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .fillMaxWidth()
+                                                            .verticalScroll(rememberScrollState())
+                                                            .horizontalScroll(rememberScrollState())
+                                                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                                                    ) {
+                                                        SelectionContainer {
+                                                            Text(
+                                                                text = highlighted,
+                                                                style = SandChatType.codeBlock(colors.textPrimary),
+                                                                softWrap = false
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        FilePreviewMode.Csv -> {
+                                            val delimiter = if (ref.resolvedName.endsWith(".tsv", true)) '\t' else ','
+                                            CsvTablePreviewer(raw = textContent.orEmpty(), delimiter = delimiter)
+                                        }
+                                        FilePreviewMode.Office -> Unit
+                                        FilePreviewMode.Unsupported -> {
+                                            UnsupportedBinaryPreviewer(
+                                                ref = ref,
+                                                fileSize = file.length(),
+                                                onOpenExternal = ::openExternally,
+                                                onShare = ::shareFile
+                                            )
+                                        }
                                     }
-                                }
-                                FilePreviewMode.Csv -> {
-                                    val delimiter = if (ref.resolvedName.endsWith(".tsv", true)) '\t' else ','
-                                    CsvTablePreviewer(raw = textContent.orEmpty(), delimiter = delimiter)
-                                }
-                                FilePreviewMode.Unsupported -> {
-                                    UnsupportedBinaryPreviewer(
-                                        ref = ref,
-                                        fileSize = file.length(),
-                                        onOpenExternal = ::openExternally,
-                                        onShare = ::shareFile
-                                    )
                                 }
                             }
                         }
@@ -1840,6 +1928,636 @@ private fun CsvTablePreviewer(
     }
 }
 
+internal const val MAX_PREVIEW_TEXT_BYTES = 512 * 1024
+internal const val MAX_OFFICE_PREVIEW_BYTES = 256 * 1024
+internal const val MAX_OFFICE_PREVIEW_CHARS = 128_000
+private const val MAX_OFFICE_XML_ENTRY_BYTES = 4 * 1024 * 1024
+
+internal const val PREVIEW_CACHE_MAX_BYTES = 128L * 1024L * 1024L
+internal const val PREVIEW_CACHE_LOW_WATER_BYTES = 96L * 1024L * 1024L
+internal const val PREVIEW_CACHE_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L
+private const val PREVIEW_TMP_MAX_AGE_MS = 60L * 60L * 1000L
+
+internal data class BoundedTextRead(
+    val text: String,
+    val truncated: Boolean,
+    val totalBytes: Long
+)
+
+/**
+ * Streams up to [maxBytes] UTF-8 bytes from [file] so arbitrarily large logs, JSON, CSV, or HTML
+ * documents can preview cleanly without OOMing the app process.
+ */
+internal fun readPreviewTextBounded(
+    file: File,
+    maxBytes: Int = MAX_PREVIEW_TEXT_BYTES,
+    trimIncompleteLastLine: Boolean = false
+): BoundedTextRead {
+    val safeMax = maxBytes.coerceAtLeast(1024)
+    val totalBytes = runCatching { file.length() }.getOrDefault(0L)
+    val baos = ByteArrayOutputStream(minOf(safeMax, totalBytes.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()))
+    var hasMore = false
+    FileInputStream(file).use { input ->
+        val buf = ByteArray(16 * 1024)
+        var remaining = safeMax
+        while (remaining > 0) {
+            val read = input.read(buf, 0, minOf(buf.size, remaining))
+            if (read <= 0) break
+            baos.write(buf, 0, read)
+            remaining -= read
+        }
+        if (remaining == 0 && input.read() >= 0) {
+            hasMore = true
+        }
+    }
+    val rawBytes = baos.toByteArray()
+    val validLen = trimTrailingIncompleteUtf8(rawBytes)
+    val decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+    var decoded = decoder.decode(ByteBuffer.wrap(rawBytes, 0, validLen)).toString()
+    val truncated = hasMore || totalBytes > safeMax.toLong()
+    if (truncated && trimIncompleteLastLine) {
+        val lastNl = decoded.lastIndexOf('\n')
+        if (lastNl > 0) {
+            decoded = decoded.substring(0, lastNl)
+        }
+    }
+    return BoundedTextRead(text = decoded, truncated = truncated, totalBytes = totalBytes)
+}
+
+private fun trimTrailingIncompleteUtf8(bytes: ByteArray): Int {
+    if (bytes.isEmpty()) return 0
+    var end = bytes.size
+    var continuationCount = 0
+    while (end > 0 && continuationCount < 4) {
+        val b = bytes[end - 1].toInt() and 0xFF
+        if ((b and 0xC0) == 0x80) {
+            continuationCount++
+            end--
+        } else if (b >= 0xC0) {
+            val expectedSeqLen = when {
+                (b and 0xE0) == 0xC0 -> 2
+                (b and 0xF0) == 0xE0 -> 3
+                (b and 0xF8) == 0xF0 -> 4
+                else -> 1
+            }
+            val actualSeqLen = 1 + continuationCount
+            return if (actualSeqLen < expectedSeqLen) end - 1 else bytes.size
+        } else {
+            return bytes.size
+        }
+    }
+    return bytes.size
+}
+
+/**
+ * Cleanroom bounded OOXML text extractor for `.docx`, `.xlsx`, and `.pptx` files using [ZipFile]
+ * and [XmlPullParser] so local/cached Office attachments preview cleanly even offline.
+ */
+internal fun extractOfficePreviewText(
+    file: File,
+    extension: String,
+    maxChars: Int = MAX_OFFICE_PREVIEW_CHARS
+): BoundedTextRead? {
+    val ext = extension.lowercase(Locale.US).trimStart('.')
+    if (ext !in setOf("docx", "xlsx", "pptx")) return null
+    val totalBytes = runCatching { file.length() }.getOrDefault(0L)
+    return runCatching {
+        ZipFile(file).use { zip ->
+            when (ext) {
+                "docx" -> extractDocxPreviewFromZip(zip, totalBytes, maxChars)
+                "xlsx" -> extractXlsxPreviewFromZip(zip, totalBytes, maxChars)
+                "pptx" -> extractPptxPreviewFromZip(zip, totalBytes, maxChars)
+                else -> null
+            }
+        }
+    }.getOrNull()
+}
+
+private fun readBoundedZipEntryBytes(zip: ZipFile, entry: java.util.zip.ZipEntry, maxBytes: Int = MAX_OFFICE_XML_ENTRY_BYTES): ByteArray? {
+    if (entry.isDirectory) return null
+    val declared = entry.size
+    if (declared > maxBytes.toLong() * 2L) return null
+    zip.getInputStream(entry).use { input ->
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (total < maxBytes) {
+            val r = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (r <= 0) break
+            out.write(buf, 0, r)
+            total += r
+        }
+        return out.toByteArray()
+    }
+}
+
+private fun newSafeXmlPullParser(xmlBytes: ByteArray): XmlPullParser {
+    val factory = XmlPullParserFactory.newInstance().apply {
+        isNamespaceAware = false
+        runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+        runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+    }
+    return factory.newPullParser().apply {
+        setInput(InputStreamReader(ByteArrayInputStream(xmlBytes), Charsets.UTF_8))
+    }
+}
+
+private fun extractXmlParagraphRuns(
+    xmlBytes: ByteArray,
+    paragraphTag: String,
+    textTag: String,
+    tabTag: String?,
+    breakTag: String?,
+    maxChars: Int,
+    out: StringBuilder
+): Boolean {
+    val parser = newSafeXmlPullParser(xmlBytes)
+    var inParagraph = false
+    var inText = false
+    val line = StringBuilder()
+    var truncated = false
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+        when (event) {
+            XmlPullParser.START_TAG -> {
+                val name = parser.name
+                when (name) {
+                    paragraphTag -> {
+                        inParagraph = true
+                        line.setLength(0)
+                    }
+                    textTag -> inText = true
+                    tabTag -> if (inParagraph) line.append('\t')
+                    breakTag -> if (inParagraph) line.append('\n')
+                }
+            }
+            XmlPullParser.TEXT -> {
+                if (inText) {
+                    line.append(parser.text.orEmpty())
+                }
+            }
+            XmlPullParser.END_TAG -> {
+                when (parser.name) {
+                    textTag -> inText = false
+                    paragraphTag -> {
+                        inParagraph = false
+                        val trimmed = line.toString().trim()
+                        if (trimmed.isNotEmpty()) {
+                            if (out.isNotEmpty()) out.append('\n')
+                            if (out.length + trimmed.length > maxChars) {
+                                val remaining = (maxChars - out.length).coerceAtLeast(0)
+                                if (remaining > 0) out.append(trimmed, 0, remaining)
+                                truncated = true
+                                break
+                            }
+                            out.append(trimmed)
+                        }
+                    }
+                }
+            }
+        }
+        if (truncated) break
+        event = parser.next()
+    }
+    return truncated
+}
+
+private fun extractDocxPreviewFromZip(zip: ZipFile, totalBytes: Long, maxChars: Int): BoundedTextRead? {
+    val parts = zip.entries().asSequence()
+        .filter { !it.isDirectory && Regex("^word/(document|header\\d+|footer\\d+|footnotes|endnotes|comments)\\.xml$", RegexOption.IGNORE_CASE).matches(it.name) }
+        .sortedWith { a, b ->
+            when {
+                a.name.equals("word/document.xml", ignoreCase = true) -> -1
+                b.name.equals("word/document.xml", ignoreCase = true) -> 1
+                else -> a.name.compareTo(b.name)
+            }
+        }
+        .toList()
+    if (parts.isEmpty()) return null
+    val sb = StringBuilder()
+    var truncated = false
+    for (part in parts) {
+        if (sb.length >= maxChars) {
+            truncated = true
+            break
+        }
+        val bytes = readBoundedZipEntryBytes(zip, part) ?: continue
+        if (sb.isNotEmpty()) sb.append("\n\n")
+        if (extractXmlParagraphRuns(bytes, "w:p", "w:t", "w:tab", "w:br", maxChars, sb)) {
+            truncated = true
+            break
+        }
+    }
+    val text = sb.toString().trim()
+    if (text.isEmpty()) return null
+    return BoundedTextRead(text = text, truncated = truncated, totalBytes = totalBytes)
+}
+
+private fun extractXlsxSharedStrings(zip: ZipFile): List<String> {
+    val sstEntry = zip.getEntry("xl/sharedStrings.xml") ?: return emptyList()
+    val bytes = readBoundedZipEntryBytes(zip, sstEntry) ?: return emptyList()
+    val parser = newSafeXmlPullParser(bytes)
+    val result = mutableListOf<String>()
+    val current = StringBuilder()
+    var inSi = false
+    var inT = false
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT && result.size < 50_000) {
+        when (event) {
+            XmlPullParser.START_TAG -> when (parser.name) {
+                "si" -> {
+                    inSi = true
+                    current.setLength(0)
+                }
+                "t" -> if (inSi) inT = true
+            }
+            XmlPullParser.TEXT -> if (inT) current.append(parser.text.orEmpty())
+            XmlPullParser.END_TAG -> when (parser.name) {
+                "t" -> inT = false
+                "si" -> {
+                    inSi = false
+                    result.add(current.toString())
+                }
+            }
+        }
+        event = parser.next()
+    }
+    return result
+}
+
+private fun extractXlsxPreviewFromZip(zip: ZipFile, totalBytes: Long, maxChars: Int): BoundedTextRead? {
+    val sharedStrings = extractXlsxSharedStrings(zip)
+    val sheetNumberRegex = Regex("sheet(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+    val sheets = zip.entries().asSequence()
+        .filter { !it.isDirectory && Regex("^xl/worksheets/sheet\\d+\\.xml$", RegexOption.IGNORE_CASE).matches(it.name) }
+        .sortedBy { sheetNumberRegex.find(it.name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: Int.MAX_VALUE }
+        .toList()
+    if (sheets.isEmpty()) return null
+    val sb = StringBuilder()
+    var truncated = false
+    for (sheet in sheets) {
+        if (sb.length >= maxChars) {
+            truncated = true
+            break
+        }
+        val bytes = readBoundedZipEntryBytes(zip, sheet) ?: continue
+        val sheetName = sheet.name.substringAfterLast('/').substringBeforeLast('.')
+        val sheetLines = StringBuilder("# $sheetName")
+        var hasData = false
+        val parser = newSafeXmlPullParser(bytes)
+        val rowCells = mutableListOf<String>()
+        var cellType: String? = null
+        val cellVal = StringBuilder()
+        var inRow = false
+        var inCell = false
+        var inVal = false
+        var inText = false
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> when (parser.name) {
+                    "row" -> {
+                        inRow = true
+                        rowCells.clear()
+                    }
+                    "c" -> if (inRow) {
+                        inCell = true
+                        cellType = parser.getAttributeValue(null, "t")
+                        cellVal.setLength(0)
+                    }
+                    "v" -> if (inCell) inVal = true
+                    "t" -> if (inCell && cellType == "inlineStr") inText = true
+                }
+                XmlPullParser.TEXT -> if (inVal || inText) cellVal.append(parser.text.orEmpty())
+                XmlPullParser.END_TAG -> when (parser.name) {
+                    "v" -> inVal = false
+                    "t" -> inText = false
+                    "c" -> if (inCell) {
+                        inCell = false
+                        val raw = cellVal.toString()
+                        val resolved = if (cellType == "s") {
+                            val idx = raw.trim().toIntOrNull()
+                            if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else raw
+                        } else raw
+                        rowCells.add(resolved)
+                    }
+                    "row" -> if (inRow) {
+                        inRow = false
+                        if (rowCells.any { it.isNotEmpty() }) {
+                            hasData = true
+                            val line = rowCells.joinToString("\t")
+                            if (sb.length + sheetLines.length + line.length + 1 > maxChars) {
+                                truncated = true
+                                break
+                            }
+                            sheetLines.append('\n').append(line)
+                        }
+                    }
+                }
+            }
+            if (truncated) break
+            event = parser.next()
+        }
+        if (hasData) {
+            if (sb.isNotEmpty()) sb.append("\n\n")
+            sb.append(sheetLines)
+        }
+        if (truncated) break
+    }
+    val text = sb.toString().trim()
+    if (text.isEmpty()) return null
+    return BoundedTextRead(text = text, truncated = truncated, totalBytes = totalBytes)
+}
+
+private fun extractPptxPreviewFromZip(zip: ZipFile, totalBytes: Long, maxChars: Int): BoundedTextRead? {
+    val slideNumRegex = Regex("slide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+    val slides = zip.entries().asSequence()
+        .filter { !it.isDirectory && Regex("^ppt/slides/slide\\d+\\.xml$", RegexOption.IGNORE_CASE).matches(it.name) }
+        .sortedBy { slideNumRegex.find(it.name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: Int.MAX_VALUE }
+        .toList()
+    if (slides.isEmpty()) return null
+    val sb = StringBuilder()
+    var truncated = false
+    for ((idx, slide) in slides.withIndex()) {
+        if (sb.length >= maxChars) {
+            truncated = true
+            break
+        }
+        val bytes = readBoundedZipEntryBytes(zip, slide) ?: continue
+        val slideText = StringBuilder()
+        val slideTrunc = extractXmlParagraphRuns(bytes, "a:p", "a:t", null, "a:br", maxChars - sb.length, slideText)
+        if (slideText.isNotEmpty()) {
+            if (sb.isNotEmpty()) sb.append("\n\n")
+            sb.append("## Slide ${idx + 1}\n").append(slideText)
+        }
+        if (slideTrunc) {
+            truncated = true
+            break
+        }
+    }
+    val text = sb.toString().trim()
+    if (text.isEmpty()) return null
+    return BoundedTextRead(text = text, truncated = truncated, totalBytes = totalBytes)
+}
+
+internal fun buildPreviewCacheFileName(
+    hostKey: String,
+    remotePath: String,
+    sizeBytes: Long?,
+    updatedAt: String?,
+    fileName: String
+): String {
+    val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "attachment.bin" }
+    val normalizedHost = hostKey.trim().lowercase(Locale.US).trimEnd('/')
+    val rawKey = "$normalizedHost|$remotePath|${sizeBytes ?: -1L}|${updatedAt.orEmpty()}"
+    val hash = MediaDiskCache.sha256Hex(rawKey).take(32)
+    return "preview_${hash}_$safeName"
+}
+
+/**
+ * Enforces bounded TTL and LRU eviction on `preview_*` and `viewer_*` (`viewer_http_*`,
+ * `viewer_chunk_*`, `viewer_*`) files in [cacheDir] so cached downloads cannot grow unbounded.
+ */
+internal fun prunePreviewAndViewerCache(
+    cacheDir: File,
+    maxBytes: Long = PREVIEW_CACHE_MAX_BYTES,
+    lowWaterBytes: Long = PREVIEW_CACHE_LOW_WATER_BYTES,
+    maxAgeMs: Long = PREVIEW_CACHE_MAX_AGE_MS,
+    nowMs: Long = System.currentTimeMillis()
+): Int {
+    if (!cacheDir.exists() || !cacheDir.isDirectory) return 0
+    val candidates = cacheDir.listFiles()?.filter { f ->
+        f.isFile && (
+            f.name.startsWith("preview_") ||
+                f.name.startsWith("viewer_http_") ||
+                f.name.startsWith("viewer_chunk_") ||
+                f.name.startsWith("viewer_")
+            )
+    }.orEmpty()
+    if (candidates.isEmpty()) return 0
+
+    var deletedCount = 0
+    val active = mutableListOf<File>()
+    for (f in candidates) {
+        val ageMs = nowMs - f.lastModified()
+        val isTemp = f.name.endsWith(".tmp") || f.name.endsWith(".part") || f.name.contains("_.tmp")
+        if (isTemp) {
+            if (ageMs > PREVIEW_TMP_MAX_AGE_MS && runCatching { f.delete() }.getOrDefault(false)) {
+                deletedCount++
+            }
+            continue
+        }
+        if (ageMs > maxAgeMs) {
+            if (runCatching { f.delete() }.getOrDefault(false)) {
+                deletedCount++
+            }
+        } else {
+            active.add(f)
+        }
+    }
+
+    var totalBytes = active.sumOf { it.length() }
+    if (totalBytes > maxBytes) {
+        val targetBytes = lowWaterBytes.coerceAtMost(maxBytes)
+        val lruOrder = active.sortedBy { it.lastModified() }
+        for (f in lruOrder) {
+            if (totalBytes <= targetBytes) break
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) {
+                totalBytes -= len
+                deletedCount++
+            }
+        }
+    }
+    return deletedCount
+}
+
+@Composable
+private fun TruncatedPreviewBanner(
+    shownBytes: Long,
+    totalBytes: Long,
+    onOpenExternal: () -> Unit
+) {
+    val colors = RokBotPalette
+    Surface(
+        color = colors.bgSurface2,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = tr(
+                    "文件较大，仅预览前 ${formatFilePreviewBytes(shownBytes)}（共 ${formatFilePreviewBytes(totalBytes)}）",
+                    "Large file — showing first ${formatFilePreviewBytes(shownBytes)} of ${formatFilePreviewBytes(totalBytes)}"
+                ),
+                color = colors.textSecondary,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
+            )
+            TextButton(
+                onClick = onOpenExternal,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text(tr("用其他应用打开", "Open externally"), color = colors.blueAccent, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfficeDocumentPreviewer(
+    ref: AttachmentRef,
+    extractedText: String?,
+    truncated: Boolean,
+    fileSize: Long,
+    canOpenExternal: Boolean,
+    onOpenExternal: () -> Unit,
+    onShare: () -> Unit
+) {
+    val context = LocalContext.current
+    val isZh = LocalIsChinese.current
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val haptics = rememberRokBotHaptics()
+    val ext = ref.resolvedName.substringAfterLast('.', "").uppercase(Locale.US).ifBlank { "OFFICE" }
+    val sizeStr = fileSize.takeIf { it > 0L }?.let(::formatFilePreviewBytes)
+
+    if (extractedText.isNullOrBlank()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            FileKindIcon(fileName = ref.resolvedName, mimeType = ref.resolvedMime, size = 72.dp)
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = ref.resolvedName,
+                color = colors.textPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.MiddleEllipsis
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = listOfNotNull(ext, sizeStr).joinToString(" · "),
+                color = colors.textMuted,
+                fontSize = 13.sp
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = tr("未能提取文本摘要，可使用其他应用查看完整排版", "Text preview unavailable; open in another app for full layout"),
+                color = colors.textSecondary,
+                fontSize = 13.5.sp
+            )
+            if (canOpenExternal) {
+                Spacer(Modifier.height(22.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            haptics.tick()
+                            onShare()
+                        },
+                        shape = RoundedCornerShape(RokBotRadius.pill)
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr("分享", "Share"))
+                    }
+                    Button(
+                        onClick = {
+                            haptics.tick()
+                            onOpenExternal()
+                        },
+                        shape = RoundedCornerShape(RokBotRadius.pill),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentText)
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr("用其他应用打开", "Open externally"))
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    Column(modifier = Modifier.fillMaxSize().background(sand.paper)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.bgSurface2)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = listOfNotNull(
+                    ext,
+                    sizeStr,
+                    if (truncated) tr("已截断", "Truncated") else null
+                ).joinToString(" · "),
+                color = colors.textSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = {
+                        haptics.tick()
+                        copyToClipboard(context, extractedText)
+                        Toast.makeText(context, if (isZh) "已复制文本" else "Copied text", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp), tint = colors.blueAccent)
+                    Spacer(Modifier.width(4.dp))
+                    Text(tr("复制", "Copy"), color = colors.blueAccent, fontSize = 12.5.sp)
+                }
+                if (canOpenExternal) {
+                    TextButton(
+                        onClick = {
+                            haptics.tick()
+                            onOpenExternal()
+                        }
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp), tint = colors.blueAccent)
+                        Spacer(Modifier.width(4.dp))
+                        Text(tr("打开", "Open"), color = colors.blueAccent, fontSize = 12.5.sp)
+                    }
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            SelectionContainer {
+                Text(
+                    text = extractedText,
+                    color = colors.textPrimary,
+                    fontSize = 14.sp,
+                    lineHeight = 21.sp,
+                    fontFamily = if (ext == "XLSX") FontFamily.Monospace else FontFamily.Default
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun UnsupportedBinaryPreviewer(
     ref: AttachmentRef,
@@ -1935,21 +2653,34 @@ private suspend fun downloadAttachmentToCacheWithProgress(
     repository: ChatRepository,
     onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
 ): File? {
-    val safeName = ref.resolvedName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "attachment.bin" }
+    val hostKey = runCatching { repository.api.currentHostStorageKey() }.getOrDefault("default")
     val p = ref.resolvedPath?.takeIf { it.isNotBlank() } ?: return null
     if (p.startsWith("content://", ignoreCase = true)) {
         val uri = Uri.parse(p)
-        val dest = File(context.cacheDir, "preview_${p.hashCode()}_$safeName")
+        val cacheName = buildPreviewCacheFileName(hostKey, p, ref.resolvedSizeBytes, null, ref.resolvedName)
+        val dest = File(context.cacheDir, cacheName)
         context.contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(dest).use { out -> input.copyTo(out) }
         }
-        return dest.takeIf { it.exists() && it.length() > 0L }
+        if (dest.exists() && dest.length() > 0L) {
+            runCatching { dest.setLastModified(System.currentTimeMillis()) }
+            prunePreviewAndViewerCache(context.cacheDir)
+            return dest
+        }
+        return null
     }
     resolveLocalDeviceFile(p)?.let { return it }
 
     val remotePath = stripFileSchemePath(p)
-    val cached = File(context.cacheDir, "preview_${remotePath.hashCode()}_$safeName")
-    if (cached.exists() && cached.length() > 0L) return cached
+    val cacheName = buildPreviewCacheFileName(hostKey, remotePath, ref.resolvedSizeBytes, null, ref.resolvedName)
+    val cached = File(context.cacheDir, cacheName)
+    if (cached.exists() && cached.length() > 0L) {
+        val now = System.currentTimeMillis()
+        if (now - cached.lastModified() > 60_000L) {
+            runCatching { cached.setLastModified(now) }
+        }
+        return cached
+    }
 
     val spec = runCatching { repository.api.attachmentStreamSpec(agentId, remotePath, download = true) }.getOrNull()
     if (spec != null) {
@@ -1957,9 +2688,17 @@ private suspend fun downloadAttachmentToCacheWithProgress(
         for ((idx, candidateUrl) in candidateUrls.withIndex()) {
             val reqBuilder = Request.Builder().url(candidateUrl).get()
             spec.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-            val tmp = File(context.cacheDir, "preview_${remotePath.hashCode()}_.tmp")
+            val callClient = if (spec.headers.keys.any { it.equals("Authorization", ignoreCase = true) }) {
+                dev.rokbot.app.CoilImageAuthPolicy.buildOriginScopedClient(
+                    baseClient = previewHttpClient,
+                    allowedOrigins = listOf(candidateUrl)
+                )
+            } else {
+                previewHttpClient
+            }
+            val tmp = File(context.cacheDir, "${cacheName}_.tmp")
             val ok = runCatching {
-                previewHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                callClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) return@use false
                     val body = resp.body ?: return@use false
                     val tot = body.contentLength()
@@ -1981,6 +2720,8 @@ private suspend fun downloadAttachmentToCacheWithProgress(
                             tmp.copyTo(cached, overwrite = true)
                             tmp.delete()
                         }
+                        runCatching { cached.setLastModified(System.currentTimeMillis()) }
+                        prunePreviewAndViewerCache(context.cacheDir)
                         true
                     } else {
                         tmp.delete()
@@ -2002,11 +2743,17 @@ private suspend fun downloadAttachmentToCacheWithProgress(
     val chunkMime = runCatching {
         repository.api.downloadAttachmentChunksToFile(agentId, p, cached, onProgress)
     }.getOrNull()
-    if (chunkMime != null && cached.exists()) return cached
+    if (chunkMime != null && cached.exists()) {
+        runCatching { cached.setLastModified(System.currentTimeMillis()) }
+        prunePreviewAndViewerCache(context.cacheDir)
+        return cached
+    }
 
     return runCatching {
         val (bytes, _) = repository.api.readAttachmentBytes(agentId, p)
         cached.writeBytes(bytes)
+        runCatching { cached.setLastModified(System.currentTimeMillis()) }
+        prunePreviewAndViewerCache(context.cacheDir)
         onProgress(bytes.size.toLong(), bytes.size.toLong())
         cached
     }.getOrNull()

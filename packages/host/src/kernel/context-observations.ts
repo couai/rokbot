@@ -62,10 +62,14 @@ export interface RequestFingerprint {
   providerId: string;
   model: string;
   effort: string;
+  adaptationVersion?: string;
   toolsDigest: string;
   /** Full provider-selected messages, distinct from the planner's normalized source keys. */
   messageDigests: readonly string[];
   compactionSeq: number;
+  committedAtMs?: number;
+  inputTokens?: number;
+  cacheActive?: boolean;
 }
 
 export function classifyPrefixCacheStatus(
@@ -77,6 +81,7 @@ export function classifyPrefixCacheStatus(
   if (cur.providerId !== prev.providerId || cur.model !== prev.model) return 'model-changed';
   if (cur.effort !== prev.effort) return 'effort-changed';
   if (cur.toolsDigest !== prev.toolsDigest) return 'tools-changed';
+  if ((cur.adaptationVersion ?? '') !== (prev.adaptationVersion ?? '')) return 'history-rewritten';
   const before = prev.messageDigests;
   const after = cur.messageDigests;
   if (after[0] !== before[0]) return 'system-changed';

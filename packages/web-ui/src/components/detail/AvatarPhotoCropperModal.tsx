@@ -132,21 +132,35 @@ export const AvatarPhotoCropperModal: React.FC<{
   const [zoom, setZoom] = useState<number>(1);
   const [offset, setOffset] = useState<CropPoint>({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const dragOriginRef = useRef<{ pointerId: number; x: number; y: number; startOffset: CropPoint } | null>(null);
   const pinchRef = useRef<{ dist: number; startZoom: number; focal: CropPoint } | null>(null);
+  const remoteBlobUrlRef = useRef<string | null>(null);
+  const remoteFetchAttemptedRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
     setZoom(1);
     setOffset({ x: 0, y: 0 });
     setNaturalSize({ w: 256, h: 256 });
+    setSaveError(null);
+    remoteFetchAttemptedRef.current = false;
+    if (remoteBlobUrlRef.current && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(remoteBlobUrlRef.current);
+      remoteBlobUrlRef.current = null;
+    }
 
     if (initialSrc) {
       setSrc(initialSrc);
-      return;
+      return () => {
+        if (remoteBlobUrlRef.current && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(remoteBlobUrlRef.current);
+          remoteBlobUrlRef.current = null;
+        }
+      };
     }
     if (!file) {
       setSrc('');
@@ -272,47 +286,127 @@ export const AvatarPhotoCropperModal: React.FC<{
     pinchRef.current = null;
   };
 
+  const isRemoteHttpSrc = /^https?:\/\//i.test(src);
+
+  const cropSourceToPngBase64 = (
+    source: CanvasImageSource,
+    iw: number,
+    ih: number,
+    targetSize: number,
+  ): string | null => {
+    if (typeof document === 'undefined') return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const { sx, sy, sw, sh } = computeSourceCropRect({
+      offset,
+      zoom,
+      viewportSize: VIEWPORT_PX,
+      imageWidth: iw,
+      imageHeight: ih,
+    });
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, targetSize, targetSize);
+    const dataUrl = canvas.toDataURL('image/png');
+    const comma = dataUrl.indexOf(',');
+    const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+    return b64 || null;
+  };
+
   const handleConfirmSave = async () => {
     const targetSize = 256;
+    setSaveError(null);
+    let canvasExportError: unknown = null;
     try {
       const img = imgRef.current;
       if (typeof document !== 'undefined' && img && (img.naturalWidth || img.width)) {
         const iw = img.naturalWidth || img.width || naturalSize.w;
         const ih = img.naturalHeight || img.height || naturalSize.h;
-        const canvas = document.createElement('canvas');
-        canvas.width = targetSize;
-        canvas.height = targetSize;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const { sx, sy, sw, sh } = computeSourceCropRect({
-            offset,
-            zoom,
-            viewportSize: VIEWPORT_PX,
-            imageWidth: iw,
-            imageHeight: ih,
-          });
-          ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetSize, targetSize);
-          const dataUrl = canvas.toDataURL('image/png');
-          const comma = dataUrl.indexOf(',');
-          const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-          if (b64) {
-            await onSave(b64);
-            return;
-          }
+        const b64 = cropSourceToPngBase64(img, iw, ih, targetSize);
+        if (b64) {
+          await onSave(b64);
+          return;
         }
       }
-    } catch {
-      // fall through to FileReader fallback
+    } catch (err) {
+      canvasExportError = err;
+    }
+
+    if (isRemoteHttpSrc && typeof fetch === 'function') {
+      try {
+        const resp = await fetch(src);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const blob = await resp.blob();
+        if (typeof createImageBitmap === 'function') {
+          const bmp = await createImageBitmap(blob);
+          try {
+            const b64 = cropSourceToPngBase64(
+              bmp,
+              bmp.width || naturalSize.w,
+              bmp.height || naturalSize.h,
+              targetSize,
+            );
+            if (b64) {
+              await onSave(b64);
+              return;
+            }
+          } finally {
+            bmp.close?.();
+          }
+        } else if (typeof URL.createObjectURL === 'function' && typeof Image !== 'undefined') {
+          const blobUrl = URL.createObjectURL(blob);
+          try {
+            const loadedImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+              const el = new Image();
+              el.onload = () => resolve(el);
+              el.onerror = () => reject(new Error('Image decode failed'));
+              el.src = blobUrl;
+            });
+            const b64 = cropSourceToPngBase64(
+              loadedImg,
+              loadedImg.naturalWidth || naturalSize.w,
+              loadedImg.naturalHeight || naturalSize.h,
+              targetSize,
+            );
+            if (b64) {
+              await onSave(b64);
+              return;
+            }
+          } finally {
+            URL.revokeObjectURL(blobUrl);
+          }
+        }
+      } catch (err) {
+        canvasExportError = err;
+      }
     }
 
     if (file) {
       const dataUrl = await readFileAsDataUrl(file);
       const comma = dataUrl.indexOf(',');
       await onSave(comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl);
-    } else if (src.startsWith('data:')) {
+      return;
+    }
+    if (src.startsWith('data:')) {
       const comma = src.indexOf(',');
       await onSave(comma >= 0 ? src.slice(comma + 1) : src);
+      return;
     }
+
+    const reason =
+      canvasExportError instanceof Error && canvasExportError.message
+        ? canvasExportError.message
+        : '';
+    setSaveError(
+      bi(
+        `无法裁切并保存该图片${reason ? `（${reason}）` : ''}，请尝试下载后从本地上传`,
+        `Unable to crop and save image${reason ? ` (${reason})` : ''}. Please upload a local file instead.`,
+        lang,
+      ),
+    );
   };
 
   const baseScale = Math.max(VIEWPORT_PX / Math.max(1, naturalSize.w), VIEWPORT_PX / Math.max(1, naturalSize.h));
@@ -353,12 +447,46 @@ export const AvatarPhotoCropperModal: React.FC<{
                 ref={imgRef}
                 data-testid="avatar-cropper-image"
                 src={src}
+                crossOrigin={isRemoteHttpSrc ? 'anonymous' : undefined}
                 alt="Crop preview"
                 draggable={false}
                 onLoad={(e) => {
                   const nw = e.currentTarget.naturalWidth || 256;
                   const nh = e.currentTarget.naturalHeight || 256;
                   setNaturalSize({ w: nw, h: nh });
+                  setSaveError(null);
+                }}
+                onError={() => {
+                  if (
+                    isRemoteHttpSrc &&
+                    !remoteFetchAttemptedRef.current &&
+                    typeof fetch === 'function' &&
+                    typeof URL.createObjectURL === 'function'
+                  ) {
+                    remoteFetchAttemptedRef.current = true;
+                    void fetch(src)
+                      .then((resp) => {
+                        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                        return resp.blob();
+                      })
+                      .then((blob) => {
+                        const objUrl = URL.createObjectURL(blob);
+                        if (remoteBlobUrlRef.current && typeof URL.revokeObjectURL === 'function') {
+                          URL.revokeObjectURL(remoteBlobUrlRef.current);
+                        }
+                        remoteBlobUrlRef.current = objUrl;
+                        setSrc(objUrl);
+                      })
+                      .catch(() => {
+                        setSaveError(
+                          bi(
+                            '无法加载该远程图片（跨域或网络受限）',
+                            'Unable to load remote image due to cross-origin or network error',
+                            lang,
+                          ),
+                        );
+                      });
+                  }
                 }}
                 style={{
                   width: drawW,
@@ -449,6 +577,16 @@ export const AvatarPhotoCropperModal: React.FC<{
             <span>100%</span>
           </button>
         </div>
+
+        {saveError && (
+          <div
+            data-testid="avatar-cropper-error"
+            role="alert"
+            className="px-3 py-2 rounded-[10px] bg-[var(--rok-danger)]/12 border border-[var(--rok-danger)]/35 text-[11.5px] text-[var(--rok-danger)]"
+          >
+            {saveError}
+          </div>
+        )}
 
         <div className="flex justify-end gap-2 pt-1">
           <button

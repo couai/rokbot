@@ -1,9 +1,51 @@
+import type { LookupAddress } from 'node:dns';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { createCooperativeToolSignal } from '../../kernel/engine/tool-timeout-policy.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
 import { sha256Hex } from '../../util/ids.js';
+import {
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  isPrivateOrBlockedIp,
+  readBoundedResponseBuffer,
+  readBoundedResponseText,
+  type DnsLookupFn,
+} from '../../util/ssrf.js';
 import { BoxdError, type BoxdExecRequest, type BoxdExecResult, type BoxdFork } from '../boxd-types.js';
+import { MAX_CHUNK_BYTES } from '../local/files.js';
 import type { BoxClientLike } from '../host-local-box.js';
 import type { BoxdEndpoint } from './types.js';
+
+const NATIVE_FETCH = globalThis.fetch;
+const NATIVE_DNS_LOOKUP = dns.lookup;
+
+export const MAX_BOX_READ_CHUNK_BYTES = MAX_CHUNK_BYTES;
+export const MAX_BOXD_STREAM_LINE_BYTES = 8 * 1024 * 1024;
+export const MAX_BOXD_SCREENSHOT_BYTES = 32 * 1024 * 1024;
+const MAX_BOXD_JSON_RESPONSE_BYTES = 24 * 1024 * 1024;
+
+function isMetadataTargetUrl(parsed: URL): boolean {
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (!host) return true;
+  if (host === 'metadata' || host === 'metadata.google.internal') return true;
+  if (host === '169.254.169.254') return true;
+  if (net.isIP(host) !== 0 && isPrivateOrBlockedIp(host, true, true)) return true;
+  return false;
+}
+
+function wrapNoRedirectBoxdFetch(fetchFn: typeof fetch): typeof fetch {
+  return async (input, init = {}) => {
+    const res = await fetchFn(input, { ...init, redirect: 'error' });
+    if ((res.status >= 300 && res.status < 400) || res.type === 'opaqueredirect') {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new BoxdError(400, 'redirect_blocked', `unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
+}
 
 export function isTransportError(err: unknown): boolean {
   if (!err || err instanceof BoxdError) return false;
@@ -28,13 +70,111 @@ export function isTransportError(err: unknown): boolean {
 
 export class BoxdClient implements BoxClientLike {
   constructor(
-    private readonly endpoint: BoxdEndpoint,
+    private readonly endpoint: BoxdEndpoint & { privateNetwork?: boolean },
     private readonly fetchImpl: typeof fetch = fetch,
     readonly forkId?: string,
+    private readonly lookupFn?: DnsLookupFn,
   ) {}
 
   get endpointUrl(): string {
     return this.endpoint.execBaseUrl;
+  }
+
+  private async resolveSafeFetch(rawUrl: string): Promise<typeof fetch> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new BoxdError(400, 'invalid_url', `Invalid boxd URL: ${rawUrl}`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new BoxdError(400, 'invalid_url', `Unsupported boxd protocol: ${parsed.protocol}`);
+    }
+    if (isMetadataTargetUrl(parsed)) {
+      throw new BoxdError(403, 'ssrf_blocked', `SSRF blocked boxd host: ${parsed.hostname}`);
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+    const isLiteralIp = net.isIP(host) !== 0;
+    const customFetch = this.fetchImpl !== NATIVE_FETCH && this.fetchImpl !== globalThis.fetch;
+    const isMockedDns = dns.lookup !== NATIVE_DNS_LOOKUP;
+    const allowPrivate = this.endpoint.privateNetwork === true;
+
+    if (allowPrivate && isLiteralIp) {
+      return wrapNoRedirectBoxdFetch(this.fetchImpl);
+    }
+
+    if (!customFetch || this.lookupFn || isMockedDns) {
+      try {
+        let addresses: LookupAddress[];
+        if (allowPrivate && host === 'host.docker.internal') {
+          const resolved = this.lookupFn ? await this.lookupFn(host) : await dns.lookup(host, { all: true });
+          if (resolved.length === 0) {
+            throw new Error(`Unable to resolve host: ${host}`);
+          }
+          addresses = [];
+          for (const entry of resolved) {
+            if (isPrivateOrBlockedIp(entry.address, true, true)) {
+              throw new Error(`SSRF blocked resolved IP ${entry.address} for host ${host}`);
+            }
+            const family = entry.family === 4 || entry.family === 6 ? entry.family : net.isIPv6(entry.address) ? 6 : 4;
+            addresses.push({ address: entry.address, family });
+          }
+        } else {
+          ({ addresses } = await assertSafeFetchAddresses(rawUrl, allowPrivate, this.lookupFn, allowPrivate));
+        }
+        return customFetch
+          ? wrapNoRedirectBoxdFetch(this.fetchImpl)
+          : wrapNoRedirectBoxdFetch(createPinnedFetch(addresses) as typeof fetch);
+      } catch (err) {
+        throw new BoxdError(403, 'ssrf_blocked', err instanceof Error ? err.message : String(err));
+      }
+    }
+    return wrapNoRedirectBoxdFetch(this.fetchImpl);
+  }
+
+  private async readBoundedJson(res: Response): Promise<{ parsed: unknown; text: string }> {
+    const contentLength = Number(res.headers?.get?.('content-length') ?? 0);
+    if (Number.isFinite(contentLength) && contentLength > MAX_BOXD_JSON_RESPONSE_BYTES) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new BoxdError(
+        413,
+        'too_large',
+        `boxd response exceeds maximum size (${contentLength} bytes > ${MAX_BOXD_JSON_RESPONSE_BYTES} bytes)`,
+      );
+    }
+    let text: string;
+    try {
+      if (!res.body && typeof res.arrayBuffer !== 'function' && typeof res.text === 'function') {
+        text = await res.text();
+        if (Buffer.byteLength(text, 'utf8') > MAX_BOXD_JSON_RESPONSE_BYTES) {
+          throw new BoxdError(
+            413,
+            'too_large',
+            `boxd response exceeds maximum size (${MAX_BOXD_JSON_RESPONSE_BYTES} bytes)`,
+          );
+        }
+      } else {
+        ({ text } = await readBoundedResponseText(res, MAX_BOXD_JSON_RESPONSE_BYTES, {
+          throwOnExceed: true,
+          label: 'boxd response',
+        }));
+      }
+    } catch (err) {
+      if (err instanceof BoxdError) throw err;
+      if (err instanceof Error && err.message.includes('exceeds maximum size')) {
+        throw new BoxdError(413, 'too_large', err.message);
+      }
+      throw err;
+    }
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    return { parsed, text };
   }
 
   private authHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -50,12 +190,14 @@ export class BoxdClient implements BoxClientLike {
 
   private async requestJson<T>(base: string, path: string, init: RequestInit = {}): Promise<T> {
     const url = `${base.replace(/\/+$/, '')}${path}`;
+    const safeFetch = await this.resolveSafeFetch(url);
     const isReadMethod = !init.method || init.method.toUpperCase() === 'GET';
     const res = await fetchWithTransientRetry(
-      this.fetchImpl,
+      safeFetch,
       url,
       {
         ...init,
+        redirect: 'error',
         headers: {
           ...this.authHeaders(init.body ? { 'Content-Type': 'application/json' } : {}),
           ...(init.headers as Record<string, string> | undefined),
@@ -66,15 +208,7 @@ export class BoxdClient implements BoxClientLike {
         signal: init.signal ?? undefined,
       },
     );
-    const text = await res.text();
-    let parsed: unknown = null;
-    if (text) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = text;
-      }
-    }
+    const { parsed } = await this.readBoundedJson(res);
     if (!res.ok) {
       const errObj =
         parsed && typeof parsed === 'object' && 'error' in parsed
@@ -91,6 +225,7 @@ export class BoxdClient implements BoxClientLike {
 
   async health(authenticated = true, timeoutMs = 2500): Promise<Record<string, unknown>> {
     const url = `${this.endpoint.execBaseUrl.replace(/\/+$/, '')}/health`;
+    const safeFetch = await this.resolveSafeFetch(url);
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     timer.unref?.();
@@ -102,12 +237,17 @@ export class BoxdClient implements BoxClientLike {
       if (authenticated && this.endpoint.token) {
         headers.Authorization = `Bearer ${this.endpoint.token}`;
       }
-      const res = await this.fetchImpl(url, {
+      const res = await safeFetch(url, {
         headers,
+        redirect: 'error',
         signal: ac.signal,
       });
-      if (!res.ok) throw new BoxdError(res.status, 'unavailable', `health HTTP ${res.status}`);
-      return (await res.json()) as Record<string, unknown>;
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new BoxdError(res.status, 'unavailable', `health HTTP ${res.status}`);
+      }
+      const { parsed } = await this.readBoundedJson(res);
+      return (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
     } finally {
       clearTimeout(timer);
     }
@@ -129,30 +269,60 @@ export class BoxdClient implements BoxClientLike {
 
   async *execStream(req: BoxdExecRequest, signal?: AbortSignal): AsyncIterable<Record<string, unknown>> {
     const url = `${this.endpoint.execBaseUrl.replace(/\/+$/, '')}/v1/exec/stream`;
-    const res = await this.fetchImpl(url, {
+    const safeFetch = await this.resolveSafeFetch(url);
+    const res = await safeFetch(url, {
       method: 'POST',
       headers: this.authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(req),
+      redirect: 'error',
       signal,
     });
     if (!res.ok || !res.body) {
+      await res.body?.cancel?.().catch(() => {});
       throw new BoxdError(res.status, 'internal', `exec/stream HTTP ${res.status}`);
     }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let idx: number;
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, idx).trim();
-        buf = buf.slice(idx + 1);
-        if (line) yield JSON.parse(line) as Record<string, unknown>;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          if (idx > MAX_BOXD_STREAM_LINE_BYTES) {
+            throw new BoxdError(
+              413,
+              'too_large',
+              `exec/stream line exceeds maximum size (${MAX_BOXD_STREAM_LINE_BYTES} bytes)`,
+            );
+          }
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line) yield JSON.parse(line) as Record<string, unknown>;
+        }
+        if (buf.length > MAX_BOXD_STREAM_LINE_BYTES) {
+          throw new BoxdError(
+            413,
+            'too_large',
+            `exec/stream line exceeds maximum size (${MAX_BOXD_STREAM_LINE_BYTES} bytes)`,
+          );
+        }
       }
+      buf += dec.decode();
+      if (buf.length > MAX_BOXD_STREAM_LINE_BYTES) {
+        throw new BoxdError(
+          413,
+          'too_large',
+          `exec/stream line exceeds maximum size (${MAX_BOXD_STREAM_LINE_BYTES} bytes)`,
+        );
+      }
+      if (buf.trim()) yield JSON.parse(buf.trim()) as Record<string, unknown>;
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
     }
-    if (buf.trim()) yield JSON.parse(buf.trim()) as Record<string, unknown>;
   }
 
   async cancelExec(id: string, signal: 'TERM' | 'KILL' = 'TERM'): Promise<{ ok: boolean }> {
@@ -181,9 +351,12 @@ export class BoxdClient implements BoxClientLike {
     data: string;
     sha256: string;
   }> {
+    const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
+    const rawLength = typeof length === 'number' && !Number.isNaN(length) ? Math.floor(length) : 1048576;
+    const safeLength = Math.max(1, Math.min(MAX_BOX_READ_CHUNK_BYTES, rawLength));
     return this.requestJson(this.endpoint.execBaseUrl, '/v1/files/read', {
       method: 'POST',
-      body: JSON.stringify({ path: filePath, offset, length }),
+      body: JSON.stringify({ path: filePath, offset: safeOffset, length: safeLength }),
     });
   }
 
@@ -216,14 +389,39 @@ export class BoxdClient implements BoxClientLike {
       scale: String(scale),
     });
     const url = `${this.endpoint.windowBaseUrl.replace(/\/+$/, '')}/v1/screenshot?${qs}`;
+    const safeFetch = await this.resolveSafeFetch(url);
     const res = await fetchWithTransientRetry(
-      this.fetchImpl,
+      safeFetch,
       url,
-      { headers: this.authHeaders() },
+      { headers: this.authHeaders(), redirect: 'error' },
       { delaysMs: [250, 750] },
     );
-    if (!res.ok) throw new BoxdError(res.status, 'unavailable', `screenshot HTTP ${res.status}`);
-    const bytes = Buffer.from(await res.arrayBuffer());
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new BoxdError(res.status, 'unavailable', `screenshot HTTP ${res.status}`);
+    }
+    const contentLength = Number(res.headers?.get?.('content-length') ?? 0);
+    if (Number.isFinite(contentLength) && contentLength > MAX_BOXD_SCREENSHOT_BYTES) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new BoxdError(
+        413,
+        'too_large',
+        `boxd screenshot exceeds maximum size (${contentLength} bytes > ${MAX_BOXD_SCREENSHOT_BYTES} bytes)`,
+      );
+    }
+    let bytes: Buffer;
+    try {
+      ({ buffer: bytes } = await readBoundedResponseBuffer(res, MAX_BOXD_SCREENSHOT_BYTES, {
+        throwOnExceed: true,
+        label: 'boxd screenshot',
+      }));
+    } catch (err) {
+      if (err instanceof BoxdError) throw err;
+      if (err instanceof Error && err.message.includes('exceeds maximum size')) {
+        throw new BoxdError(413, 'too_large', err.message);
+      }
+      throw err;
+    }
     return {
       bytes,
       contentType: res.headers.get('content-type') ?? `image/${format}`,

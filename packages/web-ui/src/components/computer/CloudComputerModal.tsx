@@ -163,6 +163,37 @@ export const BoxScreensaver: React.FC<{
 const UNBRIDGED_VNC_FALLBACK_MS = 1_500;
 const INITIAL_CONNECT_TIMEOUT_MS = 12_000;
 
+/**
+ * Validates `holdFrame` image URLs received via postMessage so only safe image
+ * URLs (relative `/...`, `http:`, `https:`, `blob:`, or `data:image/...`) are rendered.
+ */
+export function sanitizeSafeHoldFrameUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F\\]/.test(trimmed)) return null;
+
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//')) return null;
+    return trimmed;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === 'http:' || proto === 'https:' || proto === 'blob:') {
+      return trimmed;
+    }
+    if (proto === 'data:') {
+      return /^data:image\/(?!svg\+xml)[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)
+        ? trimmed
+        : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export const CloudComputerModal: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
   const agents = useRosterStore((s) => s.agents);
@@ -547,13 +578,8 @@ export const CloudComputerModal: React.FC = () => {
   useEffect(() => {
     if (!computerModal) return;
     const onMessage = (event: MessageEvent) => {
-      if (
-        event.source &&
-        iframeRef.current?.contentWindow &&
-        event.source !== iframeRef.current.contentWindow
-      ) {
-        return;
-      }
+      const targetWin = iframeRef.current?.contentWindow;
+      if (!targetWin || event.source !== targetWin) return;
       const data = event.data as Record<string, unknown> | null;
       if (!data || typeof data !== 'object' || data.rokbotVnc !== 1) return;
 
@@ -612,7 +638,10 @@ export const CloudComputerModal: React.FC = () => {
       }
 
       if (typeof data.holdFrame === 'string' && data.holdFrame.length > 0) {
-        setHoldFrameUrl(data.holdFrame);
+        const safeHoldFrame = sanitizeSafeHoldFrameUrl(data.holdFrame);
+        if (safeHoldFrame) {
+          setHoldFrameUrl(safeHoldFrame);
+        }
       }
 
       const rawPhase = data.phase ?? data.status ?? data.state ?? data.event;

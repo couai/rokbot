@@ -1,5 +1,5 @@
 import os from 'node:os';
-import { hashPassword, verifyPassword } from '../../../auth/passwords.js';
+import { hashPasswordAsync, verifyPasswordAsync } from '../../../auth/passwords.js';
 import { ADMIN_COOKIE_NAME } from '../../../auth/service.js';
 import { HOST_LOCAL_COMPUTER_ID } from '../../../box/host-cua-driver.js';
 import { detectHostGuiCapabilities } from '../../../box/host-os-drivers.js';
@@ -9,7 +9,16 @@ import { resolveLocalToolPermission } from '../../../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../../../storage/usage.js';
 import { badRequest, forbidden, HttpError, notFound, parseCookies, readJson, sendJson } from '../../../util/http.js';
 import { sha256Hex } from '../../../util/ids.js';
-import { passwordFailureTracker, buildUserProfilePayload, validateTimeZone, type LocalRouteContext } from './helpers.js';
+import {
+  getPasswordFailureRecord,
+  passwordFailureTracker,
+  recordPasswordFailure,
+  buildUserProfilePayload,
+  validateTimeZone,
+  type LocalRouteContext,
+} from './helpers.js';
+
+const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 
 export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteContext): Promise<boolean> {
   const { req, res, url, pathname, method, auth, deps } = ctx;
@@ -114,27 +123,23 @@ export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteCont
     const remoteIp = req.socket.remoteAddress ?? '127.0.0.1';
     const rlKey = `${remoteIp}:${auth.user.id}`;
     const now = Date.now();
-    const rlRec = passwordFailureTracker.get(rlKey);
-    if (rlRec && now < rlRec.resetAtMs && rlRec.count >= 10) {
+    const rlRec = getPasswordFailureRecord(rlKey, now);
+    if (rlRec && rlRec.count >= 10) {
       throw new HttpError(429, 'too many failed password attempts, try again later');
     }
 
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const currentPassword = String(body.currentPassword ?? '');
     const newPassword = String(body.newPassword ?? '');
-    if (!verifyPassword(currentPassword, auth.user.passwordHash)) {
-      if (!rlRec || now >= rlRec.resetAtMs) {
-        passwordFailureTracker.set(rlKey, { count: 1, resetAtMs: now + 15 * 60_000 });
-      } else {
-        rlRec.count += 1;
-      }
+    if (!(await verifyPasswordAsync(currentPassword, auth.user.passwordHash))) {
+      recordPasswordFailure(rlKey, now);
       throw new HttpError(401, 'currentPassword is incorrect');
     }
     passwordFailureTracker.delete(rlKey);
     if (newPassword.length < 8 || newPassword.length > 128) {
       throw badRequest('newPassword must be 8..128 characters');
     }
-    deps.db.updateUserPassword(auth.user.id, hashPassword(newPassword));
+    deps.db.updateUserPassword(auth.user.id, await hashPasswordAsync(newPassword));
 
     // Invalidate admin_sessions for this user (except current admin cookie if present)
     const cookies = parseCookies(req.headers.cookie);
@@ -146,7 +151,21 @@ export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteCont
 
     let revokedDevicesCount = 0;
     if (body.revokeOtherDevices === true) {
-      revokedDevicesCount = deps.db.revokeOtherDevices(auth.user.id, auth.device?.id ?? null);
+      const keepDeviceId = auth.device?.id ?? null;
+      const otherDevices = deps.db
+        .listDevices(auth.user.id)
+        .filter((d) => d.id !== keepDeviceId);
+      revokedDevicesCount = deps.db.revokeOtherDevices(auth.user.id, keepDeviceId);
+      if (!keepDeviceId) {
+        deps.boxManager.revokeTicketsForUser(auth.user.id);
+        deps.voice?.disconnectUser(auth.user.id);
+      } else {
+        for (const dev of otherDevices) {
+          deps.boxManager.revokeTicketsForDevice(dev.id);
+          deps.voice?.disconnectDevice(dev.id);
+        }
+      }
+      deps.bus.disconnectOtherUserDevices(auth.user.id, keepDeviceId);
     }
     sendJson(res, 200, { ok: true, revokedDevicesCount });
     return true;
@@ -175,6 +194,9 @@ export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteCont
       throw notFound(`device not found: ${targetId}`);
     }
     deps.db.revokeDevice(targetId);
+    deps.boxManager.revokeTicketsForDevice(targetId);
+    deps.bus.disconnectDevice(targetId);
+    deps.voice?.disconnectDevice(targetId);
     sendJson(res, 200, { ok: true, deviceId: targetId });
     return true;
   }
@@ -218,7 +240,13 @@ export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteCont
     if (isExportCsv) {
       const csvCell = (val: unknown): string => {
         if (val === null || val === undefined) return '';
-        const s = String(val);
+        let s = String(val);
+        if (typeof val !== 'number') {
+          const trimmed = s.trimStart();
+          if (s.length > 0 && (CSV_FORMULA_PREFIX_RE.test(s) || CSV_FORMULA_PREFIX_RE.test(trimmed))) {
+            s = `'${s}`;
+          }
+        }
         return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
       };
       const headers = [

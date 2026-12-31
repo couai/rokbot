@@ -16,9 +16,11 @@ import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from
 import {
   authMethodsFor,
   cancelAuthSession,
+  cancelAuthSessionsForPackage,
   completeAuth,
   completedAuthResult,
   getAuthSession,
+  prunePendingSessions,
   startPendingAuth,
   upsertAuthAccount,
   type PendingAuthSession,
@@ -244,6 +246,7 @@ export class MagpiePluginHost {
     methodIndex = 0,
     inputs: Record<string, string> = {},
   ): Promise<Record<string, unknown>> {
+    prunePendingSessions(this.pendingSessions);
     const bundle = await this.ensureProviderLoaded(magpieProviderId);
     const methods = Array.isArray(bundle.auth.methods) ? bundle.auth.methods : [];
     const m = (methods[methodIndex] ?? methods[0]) as Record<string, unknown> | undefined;
@@ -352,6 +355,7 @@ export class MagpiePluginHost {
     this.saveRecordsMap(map);
     if (!enabled) {
       this.evictPackageFromCache(pkgName);
+      cancelAuthSessionsForPackage(this.pendingSessions, pkgName);
     }
     return rec;
   }
@@ -361,6 +365,7 @@ export class MagpiePluginHost {
     const rec = map[pkgName];
     if (!rec) throw notFound(`Magpie plugin not installed: ${pkgName}`);
     this.evictPackageFromCache(pkgName);
+    cancelAuthSessionsForPackage(this.pendingSessions, pkgName);
     delete map[pkgName];
     this.saveRecordsMap(map);
     const targetDir = path.join(this.pluginsRoot, rec.dirName);

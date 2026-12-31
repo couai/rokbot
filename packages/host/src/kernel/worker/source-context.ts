@@ -78,7 +78,24 @@ export function buildNonForkSourceContext(params: {
   let targetEntry: TolerantTranscriptEntry | null = null;
   if (sourceUserEntryId) {
     const candidate = db.getTranscriptEntry(conv.id, sourceUserEntryId);
-    if (isUserSourceEntry(candidate)) targetEntry = candidate;
+    if (isUserSourceEntry(candidate)) {
+      const rawCandidateEpoch = (candidate as { topicEpoch?: unknown }).topicEpoch;
+      const entryEpoch =
+        typeof db.getTranscriptEntryTopicEpoch === 'function'
+          ? db.getTranscriptEntryTopicEpoch(conv.id, sourceUserEntryId)
+          : typeof rawCandidateEpoch === 'number' && Number.isFinite(rawCandidateEpoch)
+            ? Math.max(0, Math.floor(rawCandidateEpoch))
+            : null;
+      const currentEpoch =
+        typeof db.getCurrentTopicEpoch === 'function'
+          ? db.getCurrentTopicEpoch(conv.id)
+          : typeof conv.currentTopicEpoch === 'number' && Number.isFinite(conv.currentTopicEpoch)
+            ? Math.max(0, Math.floor(conv.currentTopicEpoch))
+            : null;
+      if (entryEpoch === null || currentEpoch === null || entryEpoch === currentEpoch) {
+        targetEntry = candidate;
+      }
+    }
   } else if (!conv.isGroup) {
     // Group chats may interleave messages from multiple speakers; never fall back to tail guesses.
     targetEntry = resolveLatestUserSourceEntry(db, conv.id);
@@ -88,7 +105,8 @@ export function buildNonForkSourceContext(params: {
   const entryRec = targetEntry as { author?: { name?: string }; senderName?: string; timestampMs?: unknown };
   const explicitAuthor = entryRec.author?.name?.trim() || entryRec.senderName?.trim();
   const userRow = explicitAuthor ? null : db.getUserById(userId);
-  const authorName = explicitAuthor || userRow?.displayName?.trim() || userRow?.username?.trim() || 'user';
+  const rawAuthorName = explicitAuthor || userRow?.displayName?.trim() || userRow?.username?.trim() || 'user';
+  const authorName = sanitizeSourceExcerpt(rawAuthorName);
   const userTz = db.getHostSettings(userId).userTimeZone || 'Asia/Shanghai';
   const hhmm = formatSourceTimeHHmm(entryRec.timestampMs, userTz);
   const headerMeta = hhmm
@@ -121,7 +139,7 @@ export function buildNonForkSourceContext(params: {
     }
   }
   if (details.labels.length > 0) {
-    lines.push(`[Attachments: ${details.labels.join(', ')}]`);
+    lines.push(`[Attachments: ${sanitizeSourceExcerpt(details.labels.join(', '))}]`);
   }
   if (details.replyTo) {
     const replyNote = formatReplyToContext(db, conv.id, details.replyTo, { currentEntryId: targetEntry.id });

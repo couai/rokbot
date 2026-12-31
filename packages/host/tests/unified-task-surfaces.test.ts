@@ -377,4 +377,70 @@ describe('Unified Task Capsule, Smart Widget, and Live Activity', () => {
     });
     expect(unauth.status).toBe(401);
   });
+
+  it('filters getSessionProjection activeSubagents and backgroundJobs to running entries only', async () => {
+    const { server, token } = await startTestHost();
+    const { body: created } = await rpc(server, token, 'createAgent', { name: 'FilterBot' });
+    const agentId = (created as { agent: { id: string } }).agent.id;
+
+    const now = Date.now();
+    const registry = (server.kernel.subagents as unknown as { registry: Map<string, Record<string, unknown>> }).registry;
+    registry.set('sub-running', {
+      id: 'sub-running',
+      parentAgentId: agentId,
+      conversationAgentId: agentId,
+      subagentType: 'general',
+      prompt: 'Collect fresh logs from staging server',
+      status: 'running',
+      startedAtMs: now - 5_000,
+      stepsCompleted: 2,
+      background: true,
+    });
+    registry.set('sub-done', {
+      id: 'sub-done',
+      parentAgentId: agentId,
+      conversationAgentId: agentId,
+      subagentType: 'general',
+      prompt: 'Old finished task',
+      status: 'done',
+      startedAtMs: now - 600_000,
+      completedAtMs: now - 500_000,
+      stepsCompleted: 5,
+      background: true,
+    });
+    registry.set('sub-failed', {
+      id: 'sub-failed',
+      parentAgentId: agentId,
+      conversationAgentId: agentId,
+      subagentType: 'general',
+      prompt: 'Old failed task',
+      status: 'failed',
+      startedAtMs: now - 400_000,
+      stepsCompleted: 1,
+      background: true,
+    });
+
+    const jobsMap = (server.kernel.backgroundJobs as unknown as { jobs: Map<string, { proc: Record<string, unknown>; snapshot: Record<string, unknown> }> }).jobs;
+    jobsMap.set('job-running', {
+      proc: {},
+      snapshot: { jobId: 'job-running', agentId, command: 'pnpm build', status: 'running', exitCode: null, startedAtMs: now - 4_000, outputBytes: 0 },
+    });
+    jobsMap.set('job-done', {
+      proc: {},
+      snapshot: { jobId: 'job-done', agentId, command: 'echo old', status: 'completed', exitCode: 0, startedAtMs: now - 60_000, endedAtMs: now - 59_000, outputBytes: 4 },
+    });
+
+    const projRes = await rpc(server, token, 'getSessionProjection', { agentId });
+    expect(projRes.status).toBe(200);
+    const projection = (projRes.body as {
+      ok: boolean;
+      projection: {
+        activeSubagents: Array<{ id: string; status: string; title?: string }>;
+        backgroundJobs: Array<{ jobId: string; status: string }>;
+      };
+    }).projection;
+    expect(projection.activeSubagents.map((s) => s.id)).toEqual(['sub-running']);
+    expect(projection.activeSubagents[0]?.title).toBeTruthy();
+    expect(projection.backgroundJobs.map((j) => j.jobId)).toEqual(['job-running']);
+  });
 });

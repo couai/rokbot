@@ -25,39 +25,6 @@ function nextParenQuoteAfter(positions: readonly number[], minExclusive: number)
   return lo < positions.length ? positions[lo]! : -1;
 }
 
-function isValidOptionalMarkdownTitle(rest: string): boolean {
-  if (!rest) return true;
-  const open = rest[0]!;
-  if (open === '(') {
-    let depth = 0;
-    for (let i = 0; i < rest.length; i++) {
-      const ch = rest[i]!;
-      if (ch === '\\') {
-        i++;
-        continue;
-      }
-      if (ch === '(') depth++;
-      else if (ch === ')') {
-        depth--;
-        if (depth === 0) return i === rest.length - 1;
-      }
-    }
-    return false;
-  }
-  if (open === '"' || open === "'") {
-    for (let i = 1; i < rest.length; i++) {
-      const ch = rest[i]!;
-      if (ch === '\\') {
-        i++;
-        continue;
-      }
-      if (ch === open) return i === rest.length - 1;
-    }
-    return false;
-  }
-  return false;
-}
-
 function buildNextUnescapedCharTable(text: string, targetChar: string): Int32Array {
   const n = text.length;
   const table = new Int32Array(n).fill(-1);
@@ -77,7 +44,47 @@ function buildNextUnescapedCharTable(text: string, targetChar: string): Int32Arr
   return table;
 }
 
-/** Replace Markdown `[label](url-or-path)` links in strict O(N log N) time without backtracking. */
+const EXTENSIONLESS_DOC_DEST_RE =
+  /^(?:readme|changelog|license|notice|install|contributing|authors|makefile|dockerfile)(?:[?#]\S*)?$/i;
+const URL_OR_PATH_PREFIX_RE = /^(?:https?:|mailto:|tel:|file:|rokbot:|\.\.?\/)/i;
+const URL_EXT_RE =
+  /^\.(?:html?|md|txt|pdf|docx?|xlsx?|pptx?|png|jpe?g|webp|gif|svg|heic|avif|bmp|tiff?|ico|mp3|wav|ogg|opus|m4a|aac|flac|weba|webm|mp4|mov|mkv|avi|m4v|mpe?g|ogv|3gp|amr|zip|tar|gz|tgz|bz2|xz|7z|rar|json|ts|js|py|go|rs|java|kt|swift|sh|yaml|yml|csv|xml|exe|dmg|apk|ipa|com|org|net|io|dev|app|ai|cn|me|co|uk)$/i;
+
+function looksLikeUrlOrPathDestination(
+  text: string,
+  destStart: number,
+  destEnd: number,
+  isImageStart: boolean,
+  usedAngleLink: boolean,
+  nextSlashOrAt: Int32Array | null,
+  nextQueryOrHash: Int32Array | null,
+): boolean {
+  if (isImageStart || usedAngleLink) return true;
+  const len = destEnd - destStart;
+  if (len <= 0) return false;
+  const firstCh = text[destStart]!;
+  if (firstCh === '/' || firstCh === '#') return true;
+  if (nextSlashOrAt) {
+    const slashOrAt = nextSlashOrAt[destStart]!;
+    if (slashOrAt >= 0 && slashOrAt < destEnd) return true;
+  }
+  const prefix = text.slice(destStart, Math.min(destEnd, destStart + 16));
+  if (URL_OR_PATH_PREFIX_RE.test(prefix)) return true;
+  const qh = nextQueryOrHash ? nextQueryOrHash[destStart]! : -1;
+  const metaEnd = qh >= 0 && qh < destEnd ? qh : destEnd;
+  if (metaEnd - destStart <= 12 && EXTENSIONLESS_DOC_DEST_RE.test(text.slice(destStart, metaEnd))) {
+    return true;
+  }
+  const dotSearchStart = Math.max(destStart, metaEnd - 10);
+  for (let k = metaEnd - 1; k >= dotSearchStart; k--) {
+    if (text[k] === '.') {
+      return URL_EXT_RE.test(text.slice(k, metaEnd));
+    }
+  }
+  return false;
+}
+
+/** Replace Markdown `[label](url-or-path)` links in strict O(N) time without backtracking. */
 function stripMarkdownLinksLinear(text: string, depth = 0): string {
   const n = text.length;
   // Single O(N) pass to precompute matching closing `]` for every `[` (unmatched `[` gets -1).
@@ -97,198 +104,174 @@ function stripMarkdownLinksLinear(text: string, depth = 0): string {
       }
     }
   }
-  // Precompute suffix `)` counts and plain `(...)` matches in O(N) so trailing quotes or unmatched `[x](` runs never scan quadratically.
+  const hasPotentialLinks = text.includes('](');
+  if (!hasPotentialLinks) return text;
+
+  // O(N) structural index tables so unmatched `[x](<` or trailing `)` runs never trigger O(N^2) rescans.
   const closeParens = new Int32Array(n).fill(-1);
-  const suffixCloseParens = new Int32Array(n + 1);
-  const parenQuotePositions: number[] = [];
-  if (text.includes('](')) {
-    const lastCloseParenIdx = text.lastIndexOf(')');
-    const pStack: number[] = [];
-    for (let pi = 0; pi < n; pi++) {
-      const ch = text[pi]!;
-      if (ch === '\\') {
-        pi++;
-        continue;
-      }
-      if ((ch === '"' || ch === "'") && pi < lastCloseParenIdx && pStack.length > 0 && pi > 0 && /\s/.test(text[pi - 1]!)) {
-        parenQuotePositions.push(pi);
-      } else if (ch === '(') {
-        pStack.push(pi);
-      } else if (ch === ')' && pStack.length > 0) {
-        closeParens[pStack.pop()!] = pi;
-      }
+  const parenDepthAfter = new Int32Array(n);
+  const nextWs = new Int32Array(n + 1).fill(n);
+  const nextNonWs = new Int32Array(n + 1).fill(n);
+  const nextSlashOrAt = new Int32Array(n + 1).fill(-1);
+  const nextQueryOrHash = new Int32Array(n + 1).fill(-1);
+
+  const pStack: number[] = [];
+  let pDepth = 0;
+  for (let pi = 0; pi < n; pi++) {
+    const ch = text[pi]!;
+    if (ch === '\\') {
+      parenDepthAfter[pi] = pDepth;
+      if (pi + 1 < n) parenDepthAfter[pi + 1] = pDepth;
+      pi++;
+      continue;
     }
-    for (let si = n - 1; si >= 0; si--) {
-      suffixCloseParens[si] = suffixCloseParens[si + 1]! + (text[si] === ')' ? 1 : 0);
+    if (ch === '(') {
+      pStack.push(pi);
+      pDepth++;
+    } else if (ch === ')' && pStack.length > 0) {
+      closeParens[pStack.pop()!] = pi;
+      pDepth--;
     }
+    parenDepthAfter[pi] = pDepth;
   }
-  const hasAngleLinks = text.includes('](') && text.includes('<');
-  const nextUnescapedGt = hasAngleLinks ? buildNextUnescapedCharTable(text, '>') : null;
-  const nextUnescapedDQuote = hasAngleLinks && text.includes('"') ? buildNextUnescapedCharTable(text, '"') : null;
-  const nextUnescapedSQuote = hasAngleLinks && text.includes("'") ? buildNextUnescapedCharTable(text, "'") : null;
+
+  let lastWs = n;
+  let lastNonWs = n;
+  let lastSlashOrAt = -1;
+  let lastQueryOrHash = -1;
+  for (let k = n - 1; k >= 0; k--) {
+    const ch = text[k]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      lastWs = k;
+    } else {
+      lastNonWs = k;
+    }
+    if (ch === '/' || ch === '@') lastSlashOrAt = k;
+    if (ch === '?' || ch === '#') lastQueryOrHash = k;
+    nextWs[k] = lastWs;
+    nextNonWs[k] = lastNonWs;
+    nextSlashOrAt[k] = lastSlashOrAt;
+    nextQueryOrHash[k] = lastQueryOrHash;
+  }
+
+  const hasAngle = text.includes('<');
+  const nextUnescapedGt = hasAngle ? buildNextUnescapedCharTable(text, '>') : null;
+  const nextUnescapedLt = hasAngle ? buildNextUnescapedCharTable(text, '<') : null;
+  const nextUnescapedDQuote = text.includes('"') ? buildNextUnescapedCharTable(text, '"') : null;
+  const nextUnescapedSQuote = text.includes("'") ? buildNextUnescapedCharTable(text, "'") : null;
+
   const chunks: string[] = [];
   let plainStart = 0;
   let i = 0;
-  const noMoreCloseParenAfter = n;
   while (i < n) {
     const isImageStart = text[i] === '!' && i + 1 < n && text[i + 1] === '[';
     const bracketPos = isImageStart ? i + 1 : text[i] === '[' ? i : -1;
     if (bracketPos >= 0) {
       const closeBracket = closeBrackets[bracketPos]!;
-      if (closeBracket >= bracketPos + 1 && closeBracket + 1 < n && text[closeBracket + 1] === '(') {
-        let p = closeBracket + 2;
-        const limit = n;
-        while (p < limit && (text[p] === ' ' || text[p] === '\t')) p++;
-        let target: string | null = null;
-        let usedAngleOrTitle = false;
-        if (p < limit && text[p] === '<' && nextUnescapedGt) {
-          const gt = p + 1 < limit ? nextUnescapedGt[p + 1]! : -1;
-          if (gt >= 0 && gt < limit && text[gt] === '>' && suffixCloseParens[gt]! > 0) {
-            usedAngleOrTitle = true;
-            let afterGt = gt + 1;
-            while (afterGt < limit && (text[afterGt] === ' ' || text[afterGt] === '\t' || text[afterGt] === '\r' || text[afterGt] === '\n')) {
-              afterGt++;
-            }
-            let resolvedEnd = -1;
-            if (afterGt < limit && text[afterGt] === ')') {
-              resolvedEnd = afterGt + 1;
-            } else if (afterGt > gt + 1 && afterGt < limit) {
+      const openParen = closeBracket + 1;
+      if (closeBracket >= bracketPos + 1 && openParen < n && text[openParen] === '(') {
+        const destStart = nextNonWs[openParen + 1]!;
+        let destEnd = -1;
+        let linkEnd = -1;
+        let usedAngleLink = false;
+
+        if (destStart < n && text[destStart] === '<' && nextUnescapedGt) {
+          const gt = destStart + 1 < n ? nextUnescapedGt[destStart + 1]! : -1;
+          const innerLt = nextUnescapedLt && destStart + 1 < n ? nextUnescapedLt[destStart + 1]! : -1;
+          if (gt >= 0 && (innerLt < 0 || innerLt > gt)) {
+            const afterGt = nextNonWs[gt + 1]!;
+            if (afterGt < n && text[afterGt] === ')') {
+              usedAngleLink = true;
+              destEnd = gt;
+              linkEnd = afterGt + 1;
+            } else if (afterGt > gt + 1 && afterGt < n) {
               const titleCh = text[afterGt]!;
               let titleEnd = -1;
               if (titleCh === '(') {
                 titleEnd = closeParens[afterGt]!;
               } else if (titleCh === '"' && nextUnescapedDQuote) {
-                titleEnd = afterGt + 1 < limit ? nextUnescapedDQuote[afterGt + 1]! : -1;
+                titleEnd = afterGt + 1 < n ? nextUnescapedDQuote[afterGt + 1]! : -1;
               } else if (titleCh === "'" && nextUnescapedSQuote) {
-                titleEnd = afterGt + 1 < limit ? nextUnescapedSQuote[afterGt + 1]! : -1;
+                titleEnd = afterGt + 1 < n ? nextUnescapedSQuote[afterGt + 1]! : -1;
               }
               if (titleEnd >= 0) {
-                let afterTitle = titleEnd + 1;
-                while (afterTitle < limit && (text[afterTitle] === ' ' || text[afterTitle] === '\t' || text[afterTitle] === '\r' || text[afterTitle] === '\n')) {
-                  afterTitle++;
-                }
-                if (afterTitle < limit && text[afterTitle] === ')') {
-                  resolvedEnd = afterTitle + 1;
+                const afterTitle = nextNonWs[titleEnd + 1]!;
+                if (afterTitle < n && text[afterTitle] === ')') {
+                  usedAngleLink = true;
+                  destEnd = gt;
+                  linkEnd = afterTitle + 1;
                 }
               }
             }
-            if (resolvedEnd >= 0) {
-              target = text.slice(p + 1, gt).trim();
-              p = resolvedEnd;
-            }
           }
         }
-        if (target === null && p < noMoreCloseParenAfter) {
-          const foundQuote = nextParenQuoteAfter(parenQuotePositions, closeBracket + 1);
-          const nextQuoteIdx = foundQuote >= 0 ? foundQuote : n;
-          const fastClose = closeParens[closeBracket + 1]!;
-          if (fastClose >= closeBracket + 2 && nextQuoteIdx > fastClose) {
-            const rawTarget = text.slice(closeBracket + 2, fastClose).trim();
-            if (rawTarget.startsWith('<') && rawTarget.endsWith('>') && rawTarget.length >= 2) {
-              usedAngleOrTitle = true;
-              target = rawTarget.slice(1, -1).trim();
+
+        if (linkEnd < 0 && destStart < n) {
+          const fastClose = closeParens[openParen]!;
+          const firstWs = nextWs[destStart]!;
+          if (fastClose >= openParen + 1 && firstWs >= fastClose) {
+            // Fast path: no whitespace inside `(...)`, so `fastClose` is exact.
+            if (text[destStart] === '<' && fastClose > destStart + 1 && text[fastClose - 1] === '>') {
+              usedAngleLink = true;
+              destEnd = fastClose - 1;
             } else {
-              const firstWs = rawTarget.search(/\s/);
-              if (firstWs >= 0 && !isValidOptionalMarkdownTitle(rawTarget.slice(firstWs).trimStart())) {
-                target = null;
-              } else {
-                target = rawTarget;
-              }
+              destEnd = fastClose;
             }
-            p = fastClose + 1;
-          } else if (fastClose === -1 && (nextQuoteIdx === n || suffixCloseParens[closeBracket + 2]! === 0)) {
-            target = null;
-          } else {
-            p = closeBracket + 2;
-            let depthParen = 1;
-            let esc = false;
-            let quote: string | null = null;
-            let inParenTitle = false;
-            let titleClosed = false;
-            while (p < limit && depthParen > 0) {
-              if (depthParen > suffixCloseParens[p]!) break;
-              const ch = text[p]!;
-              if (esc) {
-                esc = false;
-                p++;
-                continue;
+            linkEnd = fastClose + 1;
+          } else if (firstWs > destStart && firstWs < n && parenDepthAfter[firstWs] === parenDepthAfter[openParen]) {
+            // Destination has balanced parens up to `firstWs`; validate optional title before `)`.
+            const afterWs = nextNonWs[firstWs]!;
+            if (afterWs < n && text[afterWs] === ')') {
+              destEnd = firstWs;
+              linkEnd = afterWs + 1;
+            } else if (afterWs < n) {
+              const titleCh = text[afterWs]!;
+              let titleEnd = -1;
+              if (titleCh === '(') {
+                titleEnd = closeParens[afterWs]!;
+              } else if (titleCh === '"' && nextUnescapedDQuote) {
+                titleEnd = afterWs + 1 < n ? nextUnescapedDQuote[afterWs + 1]! : -1;
+              } else if (titleCh === "'" && nextUnescapedSQuote) {
+                titleEnd = afterWs + 1 < n ? nextUnescapedSQuote[afterWs + 1]! : -1;
               }
-              if (ch === '\\') {
-                esc = true;
-                p++;
-                continue;
-              }
-              if (quote) {
-                usedAngleOrTitle = true;
-                if (ch === quote) {
-                  quote = null;
-                  if (depthParen === 1) titleClosed = true;
-                }
-                p++;
-                continue;
-              }
-              if (titleClosed) {
-                if (ch === ')') {
-                  depthParen--;
-                  p++;
-                  break;
-                }
-                if (!/\s/.test(ch)) {
-                  break;
-                }
-                p++;
-                continue;
-              }
-              if ((ch === '"' || ch === "'") && p > closeBracket + 2 && /\s/.test(text[p - 1]!)) {
-                quote = ch;
-              } else if (ch === '(') {
-                if (depthParen === 1 && p > closeBracket + 2 && /\s/.test(text[p - 1]!)) {
-                  inParenTitle = true;
-                }
-                depthParen++;
-              } else if (ch === ')') {
-                depthParen--;
-                if (inParenTitle && depthParen === 1) {
-                  inParenTitle = false;
-                  titleClosed = true;
-                }
-              }
-              p++;
-            }
-            if (depthParen === 0) {
-              const rawTarget = text.slice(closeBracket + 2, p - 1).trim();
-              if (rawTarget.startsWith('<') && rawTarget.endsWith('>') && rawTarget.length >= 2) {
-                usedAngleOrTitle = true;
-                target = rawTarget.slice(1, -1).trim();
-              } else {
-                const firstWs = rawTarget.search(/\s/);
-                if (firstWs >= 0 && !isValidOptionalMarkdownTitle(rawTarget.slice(firstWs).trimStart())) {
-                  target = null;
-                } else {
-                  target = rawTarget;
+              if (titleEnd >= 0) {
+                const afterTitle = nextNonWs[titleEnd + 1]!;
+                if (afterTitle < n && text[afterTitle] === ')') {
+                  destEnd = firstWs;
+                  linkEnd = afterTitle + 1;
                 }
               }
             }
           }
         }
-        if (target !== null) {
-          const targetToken = target.split(/\s+/, 1)[0] ?? target;
-          const looksLikeUrlOrPathTarget =
-            isImageStart ||
-            usedAngleOrTitle ||
-            /^(?:https?:|mailto:|tel:|file:|rokbot:|\/|\.\.?\/|#)/i.test(targetToken) ||
-            /^(?:readme|changelog|license|notice|install|contributing|authors|makefile|dockerfile)(?:[?#]\S*)?(?:\s+(?:\((?:\\.|[^()\\])*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?$/i.test(target) ||
-            /[/@]/.test(targetToken) ||
-            /\.(?:html?|md|txt|pdf|docx?|xlsx?|pptx?|png|jpe?g|webp|gif|svg|heic|avif|bmp|tiff?|ico|mp3|wav|ogg|opus|m4a|aac|flac|weba|webm|mp4|mov|mkv|avi|m4v|mpe?g|ogv|3gp|amr|zip|tar|gz|tgz|bz2|xz|7z|rar|json|ts|js|py|go|rs|java|kt|swift|sh|yaml|yml|csv|xml|exe|dmg|apk|ipa|com|org|net|io|dev|app|ai|cn|me|co|uk)(?:[?#]|$)/i.test(targetToken);
-          if (looksLikeUrlOrPathTarget) {
+
+        if (linkEnd >= 0) {
+          // Trim any trailing spaces inside `<...>`
+          let trimmedStart = usedAngleLink ? destStart + 1 : destStart;
+          let trimmedEnd = destEnd;
+          while (trimmedStart < trimmedEnd && (text[trimmedStart] === ' ' || text[trimmedStart] === '\t')) trimmedStart++;
+          while (trimmedEnd > trimmedStart && (text[trimmedEnd - 1] === ' ' || text[trimmedEnd - 1] === '\t')) trimmedEnd--;
+
+          if (
+            looksLikeUrlOrPathDestination(
+              text,
+              trimmedStart,
+              trimmedEnd,
+              isImageStart,
+              usedAngleLink,
+              nextSlashOrAt,
+              nextQueryOrHash,
+            )
+          ) {
             const rawLabel = text.slice(bracketPos + 1, closeBracket);
-            const label = depth < 4 && (rawLabel.includes('](') || (rawLabel.includes('[') && rawLabel.includes(']')))
-              ? stripMarkdownLinksLinear(rawLabel, depth + 1)
-              : rawLabel;
+            const label =
+              depth < 4 && (rawLabel.includes('](') || (rawLabel.includes('[') && rawLabel.includes(']')))
+                ? stripMarkdownLinksLinear(rawLabel, depth + 1)
+                : rawLabel;
             if (i > plainStart) chunks.push(text.slice(plainStart, i));
             if (label) chunks.push(label);
-            plainStart = p;
-            i = p;
+            plainStart = linkEnd;
+            i = linkEnd;
             continue;
           }
         }
@@ -301,9 +284,9 @@ function stripMarkdownLinksLinear(text: string, depth = 0): string {
   return chunks.join('');
 }
 
-const LEFT_UNDERSCORE_DELIM_RE = /[\s([{"'.,!?;:\u3000-\u303f\uff00-\uffef\u4e00-\u9fff“”‘’]/;
-const RIGHT_UNDERSCORE_DELIM_RE = /[\s)\]}"'.,!?;:\u3000-\u303f\uff00-\uffef\u4e00-\u9fff“”‘’]/;
-const MENTION_STOP_RE = /[\s)\]}"'.,!?;:\u3000-\u303f\uff00-\uffef“”‘’]/;
+const LEFT_UNDERSCORE_DELIM_RE = /[\s([{"'.,!?;:\u2014\u3000-\u303f\uff00-\uffef\u4e00-\u9fff“”‘’]/;
+const RIGHT_UNDERSCORE_DELIM_RE = /[\s)\]}"'.,!?;:\u2014\u3000-\u303f\uff00-\uffef\u4e00-\u9fff“”‘’]/;
+const MENTION_STOP_RE = /[\s)\]}"'.,!?;:\u2014\u3000-\u303f\uff00-\uffef“”‘’]/;
 
 function stripPairedUnderscoreMarker(text: string, markerLen: 1 | 2): string {
   const n = text.length;
@@ -464,7 +447,19 @@ const PATH_EM_DASH_CONT_RE = /^[A-Za-z0-9\u00c0-\u024f\u4e00-\u9fff\u3040-\u30ff
 const BARE_URL_SCAN_RE =
   /https?:\/\/[^\s<>"`\u201c\u201d\u2018\u2026\u3000\u3001\u3002\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f\uff3b\uff3d\u300c\u300d\u300e\u300f\u300a\u300b\u3010\u3011]+/gi;
 
-function splitBareUrlAndTrailingProse(rawUrl: string): { urlPart: string; trailingProse: string } {
+function hasProseAtBeforeSlashInSegment(rawUrl: string, startExclusive: number): boolean {
+  for (let k = startExclusive + 1; k < rawUrl.length; k++) {
+    const c = rawUrl[k]!;
+    if (c === '/' || c === '?' || c === '#') return false;
+    if (c === '@') return true;
+  }
+  return false;
+}
+
+function splitBareUrlAndTrailingProse(
+  rawUrl: string,
+  openedWithSmartSingleQuote = false,
+): { urlPart: string; trailingProse: string } {
   const schemeSep = rawUrl.indexOf('://');
   const schemeEnd = schemeSep >= 0 ? schemeSep + 3 : 0;
   let firstPathSep = rawUrl.length;
@@ -505,7 +500,16 @@ function splitBareUrlAndTrailingProse(rawUrl: string): { urlPart: string; traili
   for (let i = schemeEnd; i < rawUrl.length; i++) {
     const ch = rawUrl[i]!;
     if (ch === '\u2019') {
-      if (i + 1 >= rawUrl.length || !APOSTROPHE_CONT_RE.test(rawUrl[i + 1]!)) {
+      const inAuthority = i < firstPathSep;
+      const validApostrophe =
+        !inAuthority &&
+        !openedWithSmartSingleQuote &&
+        i > 0 &&
+        APOSTROPHE_CONT_RE.test(rawUrl[i - 1]!) &&
+        i + 1 < rawUrl.length &&
+        APOSTROPHE_CONT_RE.test(rawUrl[i + 1]!) &&
+        !hasProseAtBeforeSlashInSegment(rawUrl, i);
+      if (!validApostrophe) {
         cut = i;
         break;
       }
@@ -520,7 +524,11 @@ function splitBareUrlAndTrailingProse(rawUrl: string): { urlPart: string; traili
           cut = i;
           break;
         }
-      } else if (i + 1 >= rawUrl.length || !PATH_EM_DASH_CONT_RE.test(rawUrl[i + 1]!)) {
+      } else if (
+        i + 1 >= rawUrl.length ||
+        !PATH_EM_DASH_CONT_RE.test(rawUrl[i + 1]!) ||
+        hasProseAtBeforeSlashInSegment(rawUrl, i)
+      ) {
         cut = i;
         break;
       }
@@ -542,8 +550,9 @@ function hasValidUrlAuthority(urlPart: string): boolean {
 }
 
 function stripBareUrls(input: string): string {
-  return input.replace(BARE_URL_SCAN_RE, (rawMatch) => {
-    const { urlPart, trailingProse } = splitBareUrlAndTrailingProse(rawMatch);
+  return input.replace(BARE_URL_SCAN_RE, (rawMatch, offset: number) => {
+    const openedWithSmartSingleQuote = offset > 0 && input[offset - 1] === '\u2018';
+    const { urlPart, trailingProse } = splitBareUrlAndTrailingProse(rawMatch, openedWithSmartSingleQuote);
     const cleanedTrailing = trailingProse && trailingProse !== rawMatch ? stripBareUrls(trailingProse) : trailingProse;
     if (!hasValidUrlAuthority(urlPart)) {
       return `${urlPart}${cleanedTrailing}`;
@@ -1149,11 +1158,17 @@ export async function* synthesizeSpeechRawStreamAudio(opts: {
         { delaysMs: [350], signal },
       );
       if (resp.ok) {
-        yield* streamRawAudioResponse(resp, { signal, fallbackContentType: 'audio/mpeg' });
-        return;
+        let yieldedAny = false;
+        for await (const chunk of streamRawAudioResponse(resp, { signal, fallbackContentType: 'audio/mpeg' })) {
+          yieldedAny = true;
+          yield chunk;
+        }
+        if (yieldedAny) return;
+        lastError = 'TTS returned empty audio stream';
+      } else {
+        lastError = `TTS HTTP ${resp.status}`;
+        await resp.body?.cancel().catch(() => {});
       }
-      lastError = `TTS HTTP ${resp.status}`;
-      await resp.body?.cancel().catch(() => {});
     } catch (err) {
       if (opts.signal?.aborted) return;
       lastError = err instanceof Error ? err.message : String(err);

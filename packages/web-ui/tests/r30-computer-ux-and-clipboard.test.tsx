@@ -102,16 +102,18 @@ describe('Round 30: Cloud Computer auto-enable, official clean UI (no Canvas), a
 
       await waitFor(() => expect(statusSpy).toHaveBeenCalledWith('bot-test'));
       await waitFor(() => expect(ensureSpy).toHaveBeenCalledWith('bot-test'));
-      const iframe = await screen.findByTestId('novnc-iframe');
+      const iframe = (await screen.findByTestId('novnc-iframe')) as HTMLIFrameElement;
       const postMessageMock = vi.fn();
+      const fakeContentWindow = { postMessage: postMessageMock };
       Object.defineProperty(iframe, 'contentWindow', {
         configurable: true,
-        value: { postMessage: postMessageMock },
+        value: fakeContentWindow,
       });
 
       // Simulate VNC connected -> automatically pulls local clipboard & sends to remote
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: fakeContentWindow as unknown as Window,
           data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
         }),
       );
@@ -125,6 +127,7 @@ describe('Round 30: Cloud Computer auto-enable, official clean UI (no Canvas), a
       // Simulate remote clipboard update -> automatically writes to local system clipboard without manual Copy click
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: fakeContentWindow as unknown as Window,
           data: { rokbotVnc: 1, event: 'clipboard', remoteClipboard: 'remote-auto-copy' },
         }),
       );

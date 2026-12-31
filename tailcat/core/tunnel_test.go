@@ -2,7 +2,10 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"io"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -244,5 +247,163 @@ func TestCopyBufferedSkipsPoolForWriterToAndReaderFrom(t *testing.T) {
 	}
 	if !bytes.Equal(dst3.Bytes(), payload) {
 		t.Fatalf("plain pooled copy payload mismatch")
+	}
+}
+
+type stubConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (s *stubConn) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func TestTrackEnforcesDefaultMaxConnectionsLimit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tunnel := &Tunnel{
+		ctx:         ctx,
+		cancel:      cancel,
+		connections: map[net.Conn]bool{},
+	}
+
+	conns := make([]*stubConn, defaultMaxTrackedConnections)
+	for i := range conns {
+		c := &stubConn{}
+		conns[i] = c
+		if !tunnel.track(c) {
+			t.Fatalf("expected track #%d to succeed", i)
+		}
+	}
+
+	excess := &stubConn{}
+	if tunnel.track(excess) {
+		t.Fatalf("expected excess track beyond %d to be rejected", defaultMaxTrackedConnections)
+	}
+	if !excess.closed.Load() {
+		t.Fatalf("expected rejected excess connection to be closed")
+	}
+
+	tunnel.untrack(conns[0])
+	if !conns[0].closed.Load() {
+		t.Fatalf("expected untracked connection to be closed")
+	}
+
+	replacement := &stubConn{}
+	if !tunnel.track(replacement) {
+		t.Fatalf("expected track to succeed after slot freed")
+	}
+	tunnel.Close()
+}
+
+func TestAcceptRejectsExcessConnectionsAndRecoversWhenSlotsFree(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	upstreamLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstreamLn.Close()
+
+	upstreamAccepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			uc, acceptErr := upstreamLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			upstreamAccepted <- uc
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tunnel := &Tunnel{
+		listener:       listener,
+		ctx:            ctx,
+		cancel:         cancel,
+		connections:    map[net.Conn]bool{},
+		maxConnections: 2,
+		state:          State{Listening: true},
+	}
+	defer tunnel.Close()
+
+	go tunnel.accept(listener, func(dialCtx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dialCtx, "tcp4", upstreamLn.Addr().String())
+	})
+
+	// First connection uses 2 tracked slots (c1 + u1).
+	c1, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	var u1 net.Conn
+	select {
+	case u1 = <-upstreamAccepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first upstream dial")
+	}
+
+	// Wait until both c1 and u1 are tracked (Forwarded == 1).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if tunnel.Status().Forwarded == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if tunnel.Status().Forwarded != 1 {
+		t.Fatalf("expected Forwarded=1, got %d", tunnel.Status().Forwarded)
+	}
+
+	// Second connection while slots are full must be rejected/closed, while accept loop stays alive.
+	c2, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	if _, readErr := c2.Read(buf); readErr == nil {
+		t.Fatalf("expected excess connection to be closed")
+	}
+	if !tunnel.Status().Listening {
+		t.Fatalf("expected accept loop to keep listening after rejecting excess connection")
+	}
+
+	// Free first stream and wait for tracked connections to drain.
+	c1.Close()
+	u1.Close()
+	drainDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(drainDeadline) {
+		tunnel.mu.Lock()
+		active := len(tunnel.connections)
+		tunnel.mu.Unlock()
+		if active == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Third connection must succeed once slots are free.
+	c3, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+
+	select {
+	case u3 := <-upstreamAccepted:
+		u3.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for connection after slots freed")
 	}
 }

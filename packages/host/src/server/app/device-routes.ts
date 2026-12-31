@@ -1,5 +1,5 @@
 import type { AuthContext } from '../../auth/service.js';
-import { HttpError, notFound, readJson, sendJson } from '../../util/http.js';
+import { badRequest, HttpError, notFound, readJson, sendJson } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import { handleAiServerRoute } from '../aiserver-routes.js';
 import { handleExtRoutes } from '../ext-routes.js';
@@ -51,6 +51,8 @@ export async function handleDeviceRoutes(ctx: RequestContext, auth: AuthContext)
       pathname.startsWith('/local/audio/') ||
       pathname === '/local/voice/session' ||
       pathname === '/local/voice/memo/retry' ||
+      pathname === '/local/voice/replay' ||
+      pathname === '/local/voice/replay/stream' ||
       pathname === '/local/avatar/generate'
     ) {
       rateLimiter.consumeOrThrow(
@@ -141,8 +143,18 @@ export async function handleDeviceRoutes(ctx: RequestContext, auth: AuthContext)
 
   if (pathname === '/notifications/test' && method === 'POST') {
     const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
-    const agentId = typeof body.agentId === 'string' && body.agentId ? body.agentId : 'main';
-    services.auth.assertAgentAccess(auth, agentId);
+    const requestedAgentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+    let agentId = requestedAgentId;
+    if (agentId) {
+      services.auth.assertAgentAccess(auth, agentId);
+    } else {
+      const userAgents = services.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
+      const defaultAgent = userAgents.find((a) => a.id === 'main') ?? userAgents[0];
+      if (!defaultAgent) {
+        throw notFound('agent not found');
+      }
+      agentId = defaultAgent.id;
+    }
     const bypassForeground = body.bypassForeground !== false;
     const suppressed = services.bus.hasForegroundClient(auth.user.id) && !bypassForeground;
     const notificationId = uuid();
@@ -202,12 +214,19 @@ export async function handleDeviceRoutes(ctx: RequestContext, auth: AuthContext)
 
   const singleNotifReadMatch = /^\/notifications\/([^/]+)\/read$/.exec(pathname);
   if (singleNotifReadMatch && method === 'POST') {
-    const notifId = decodeURIComponent(singleNotifReadMatch[1]!);
-    const existing = services.db.getJsonScope<string[]>(`notifications-read-ids:${auth.user.id}`, []);
-    const nextSet = new Set(Array.isArray(existing) ? existing : []);
-    nextSet.add(notifId);
-    const nextList = [...nextSet].slice(-500);
-    services.db.setJsonScope(`notifications-read-ids:${auth.user.id}`, nextList);
+    let notifId: string;
+    try {
+      notifId = decodeURIComponent(singleNotifReadMatch[1]!);
+    } catch {
+      throw badRequest('invalid notification id');
+    }
+    services.db.db.transaction(() => {
+      const existing = services.db.getJsonScope<string[]>(`notifications-read-ids:${auth.user.id}`, []);
+      const nextSet = new Set(Array.isArray(existing) ? existing : []);
+      nextSet.add(notifId);
+      const nextList = [...nextSet].slice(-500);
+      services.db.setJsonScope(`notifications-read-ids:${auth.user.id}`, nextList);
+    })();
     services.bus.publish(
       'notifications-read',
       { userId: auth.user.id, notificationId: notifId },

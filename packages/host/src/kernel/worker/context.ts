@@ -1,5 +1,5 @@
 import type { ScenarioKey } from '@rokbot/protocol';
-import { stablePrefixMessageDigest, type SentPrefixState } from '../context-planner.js';
+import { cloneMessagePreservingMarkers, stablePrefixMessageDigest, type SentPrefixState } from '../context-planner.js';
 import {
   BROWSER_USE_SPECIALIST_TOOLS, COMPUTER_USE_SPECIALIST_TOOLS,
   buildByteExactForkMessages, computeToolsSchemaDigest,
@@ -8,7 +8,7 @@ import {
 } from '../engine/index.js';
 import { systemPromptMessage } from '../prompt/sections.js';
 import type { ChatMessage, ToolSpec } from '../providers/types.js';
-import { AUTOMATION_TOOL_DENY } from '../tools/role-policy.js';
+import { resolveRoleToolPolicy } from '../tools/role-policy.js';
 import type { WorkerSession } from './lifecycle.js';
 import { buildNonForkSourceContext } from './source-context.js';
 
@@ -37,6 +37,13 @@ export async function prepareWorkerContext(
   const peerDelegation = params.peerDelegation;
   const scopeAgentId = peerDelegation ? speaker.id : conv.id;
   const scopeConv = peerDelegation ? speaker : conv;
+  const effectiveRole =
+    params.role === 'automation' || params.subagentType === 'automation'
+      ? 'automation'
+      : params.role;
+  const isAutomationWorker = effectiveRole === 'automation' || Boolean(params.automationRun);
+  const rolePolicy = resolveRoleToolPolicy(effectiveRole, params.automationRun);
+  const roleDeniedTools = [...rolePolicy.deny].filter((name) => !rolePolicy.selfScoped.has(name));
   const excludedTools = new Set([
     'Task',
     'spawn_subagent',
@@ -49,7 +56,7 @@ export async function prepareWorkerContext(
     'emit_widget',
     'emit_user_form',
     'RunRalphLoop',
-    ...(params.subagentType === 'automation' ? [...AUTOMATION_TOOL_DENY] : []),
+    ...roleDeniedTools,
     ...(peerDelegation
       ? [
           'SendToUser',
@@ -99,6 +106,7 @@ export async function prepareWorkerContext(
 
   let messages: ChatMessage[];
   let tools: ToolSpec[];
+  let baseToolCount: number | undefined;
   let initialForkSentState: SentPrefixState | null = null;
   let shareParentCacheKey = false;
   const partitionOptions = deps.history.getDeferredPartitionOptions(scopeAgentId, speaker, false, params.userId);
@@ -136,7 +144,7 @@ export async function prepareWorkerContext(
     }
   };
   if (params.handoff) {
-    messages = params.handoff.messages.map((m) => ({ ...m }));
+    messages = params.handoff.messages.map(cloneMessagePreservingMarkers);
     tools = refreshWorkerSchemas(params.handoff.tools, allPermitted);
     const parity = verifyForkPrefixParity({
       parentMessages: params.handoff.messages,
@@ -151,26 +159,38 @@ export async function prepareWorkerContext(
     });
     shareParentCacheKey = parity.parityOk;
     const prevSent = params.handoff.sentState;
+    if (shareParentCacheKey && typeof prevSent?.baseToolCount === 'number' && prevSent.baseToolCount <= tools.length) {
+      baseToolCount = prevSent.baseToolCount;
+    }
     if (prevSent && prevSent.messages.length > 0) {
+      const sourceHashes =
+        prevSent.sourceHashes.length === prevSent.messages.length
+          ? [...prevSent.sourceHashes]
+          : prevSent.messages.map(stablePrefixMessageDigest);
       initialForkSentState = {
-        sourceHashes: [...prevSent.sourceHashes],
-        messages: prevSent.messages.map((m) => ({ ...m })),
+        sourceHashes,
+        messages: prevSent.messages.map(cloneMessagePreservingMarkers),
         rebuiltTokens: prevSent.rebuiltTokens,
         appends: prevSent.appends,
+        compactionSeq: prevSent.compactionSeq ?? 0,
+        ...(prevSent.prunedTools ? { prunedTools: new Map(prevSent.prunedTools) } : {}),
+        ...(typeof prevSent.baseToolCount === 'number' ? { baseToolCount: prevSent.baseToolCount } : {}),
         ...(prevSent.tools ? { tools } : {}),
         ...(prevSent.model ? { model: prevSent.model } : {}),
         ...(prevSent.providerId ? { providerId: prevSent.providerId } : {}),
       };
     }
   } else if (params.resumeMessages && params.resumeMessages.length > 0) {
-    messages = params.resumeMessages.map((m) => ({ ...m }));
-    tools = partitionDeferredTools(
+    messages = params.resumeMessages.map(cloneMessagePreservingMarkers);
+    const resumePartitioned = partitionDeferredTools(
       isFork ? allPermitted : buildWorkerCandidateTools(),
       isFork
         ? deps.history.getEffectiveActivatedTools(conv.id, undefined, { includeBgControls: false })
         : getWorkerActivatedTools(),
       partitionOptions,
-    ).activeTools;
+    );
+    tools = resumePartitioned.activeTools;
+    baseToolCount = resumePartitioned.baseToolCount;
     // Restore discoveries from the worker's own retained tool results.
     // An explicit lookup can extend the initial domain. Append it in the
     // same order as a live result, rebinding to current permissions.
@@ -187,7 +207,7 @@ export async function prepareWorkerContext(
     const cachedParent = deps.getSentPrefixState(`${conv.id}:${speaker.id}:chat`);
     const parentMsgs =
       cachedParent && cachedParent.messages.length > 0
-        ? cachedParent.messages.map((m) => ({ ...m }))
+        ? cachedParent.messages.map(cloneMessagePreservingMarkers)
         : await (async () => {
             const rawParentMsgs = deps.history.buildChatHistory(conv.id, speaker, {
               role: 'parent',
@@ -204,13 +224,15 @@ export async function prepareWorkerContext(
       taskPrompt: params.prompt,
       worktreeNotice,
       ...(initialImgs ? { initialImages: initialImgs } : {}),
+      cloneMessage: cloneMessagePreservingMarkers,
     });
     // Keep the parent's recursive tools masked at execution, preserving a warm fork when policy is unchanged.
-    const fallbackParentTools = partitionDeferredTools(
+    const fallbackPartitioned = partitionDeferredTools(
       allPermitted,
       deps.history.getEffectiveActivatedTools(conv.id, undefined, { includeBgControls: false }),
       partitionOptions,
-    ).activeTools;
+    );
+    const fallbackParentTools = fallbackPartitioned.activeTools;
     tools =
       cachedParent?.tools && cachedParent.tools.length > 0
         ? refreshWorkerSchemas(cachedParent.tools, allPermitted)
@@ -227,12 +249,26 @@ export async function prepareWorkerContext(
       subagentId: ctx.subagentId,
     });
     shareParentCacheKey = parity.parityOk;
+    if (cachedParent?.tools && cachedParent.tools.length > 0) {
+      if (shareParentCacheKey && typeof cachedParent.baseToolCount === 'number' && cachedParent.baseToolCount <= tools.length) {
+        baseToolCount = cachedParent.baseToolCount;
+      }
+    } else {
+      baseToolCount = fallbackPartitioned.baseToolCount;
+    }
     if (cachedParent && cachedParent.messages.length > 0) {
+      const sourceHashes =
+        cachedParent.sourceHashes.length === cachedParent.messages.length
+          ? [...cachedParent.sourceHashes]
+          : cachedParent.messages.map(stablePrefixMessageDigest);
       initialForkSentState = {
-        sourceHashes: cachedParent.messages.map(stablePrefixMessageDigest),
-        messages: cachedParent.messages.map((m) => ({ ...m })),
+        sourceHashes,
+        messages: cachedParent.messages.map(cloneMessagePreservingMarkers),
         rebuiltTokens: cachedParent.rebuiltTokens,
         appends: cachedParent.appends,
+        compactionSeq: cachedParent.compactionSeq ?? 0,
+        ...(cachedParent.prunedTools ? { prunedTools: new Map(cachedParent.prunedTools) } : {}),
+        ...(typeof cachedParent.baseToolCount === 'number' ? { baseToolCount: cachedParent.baseToolCount } : {}),
         ...(cachedParent.tools ? { tools } : {}),
         ...(cachedParent.model ? { model: cachedParent.model } : {}),
         ...(cachedParent.providerId ? { providerId: cachedParent.providerId } : {}),
@@ -244,6 +280,7 @@ export async function prepareWorkerContext(
       getWorkerActivatedTools(),
       partitionOptions,
     );
+    baseToolCount = workerPartitioned.baseToolCount;
     const assembled = deps.prompts.assemble({
       role: params.subagentType,
       speaker,
@@ -264,7 +301,7 @@ export async function prepareWorkerContext(
       params.attachSourceUserContext !== false &&
       !peerDelegation &&
       params.origin !== 'voice' &&
-      params.subagentType !== 'automation';
+      !isAutomationWorker;
     const sourceBlock = shouldAttachSource
       ? buildNonForkSourceContext({
           db: deps.db,
@@ -298,6 +335,9 @@ export async function prepareWorkerContext(
       if (shareParentCacheKey && computeToolsSchemaDigest(refreshed) !== computeToolsSchemaDigest(tools)) {
         shareParentCacheKey = false;
       }
+      if (typeof baseToolCount === 'number' && refreshed.length < baseToolCount) {
+        baseToolCount = refreshed.length;
+      }
       tools = refreshed;
     }
     return tools;
@@ -309,6 +349,7 @@ export async function prepareWorkerContext(
     excludedTools,
     modelSupportsVision: subVisionSupported,
     refreshTools,
+    get baseToolCount() { return baseToolCount; },
     get shareParentCacheKey() { return shareParentCacheKey; },
     discover(names: readonly unknown[]) {
       appendDiscoveries(names, readPermitted());

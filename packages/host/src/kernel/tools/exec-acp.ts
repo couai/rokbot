@@ -1,5 +1,8 @@
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
 
+export const MIN_ACP_TIMEOUT_MS = 5_000;
+export const MAX_ACP_TIMEOUT_MS = 3_600_000;
+
 export const ACP_KERNEL_TOOL_NAMES = new Set([
   'acp_list_agents',
   'acp_run',
@@ -7,6 +10,25 @@ export const ACP_KERNEL_TOOL_NAMES = new Set([
   'acp_status',
   'acp_cancel',
 ]);
+
+type ParsedTimeoutMs = { ok: true; value: number | undefined } | { ok: false; error: string };
+
+/** Validate optional ACP timeoutMs and clamp finite positive durations to [5_000, 3_600_000] ms. */
+function parseAcpTimeoutMs(raw: unknown): ParsedTimeoutMs {
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return {
+      ok: false,
+      error: `timeoutMs must be a finite positive number in milliseconds (clamped to ${MIN_ACP_TIMEOUT_MS}..${MAX_ACP_TIMEOUT_MS})`,
+    };
+  }
+  return {
+    ok: true,
+    value: Math.max(MIN_ACP_TIMEOUT_MS, Math.min(MAX_ACP_TIMEOUT_MS, Math.floor(raw))),
+  };
+}
 
 export async function execAcpTool(
   runner: ToolRunnerAccess,
@@ -41,10 +63,11 @@ export async function execAcpTool(
       if (!prompt) {
         return { output: { ok: false, error: 'prompt is required' }, isError: true };
       }
-      const timeoutMs =
-        typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
-          ? args.timeoutMs
-          : undefined;
+      const parsedTimeout = parseAcpTimeoutMs(args.timeoutMs);
+      if (!parsedTimeout.ok) {
+        return { output: { ok: false, error: parsedTimeout.error }, isError: true };
+      }
+      const timeoutMs = parsedTimeout.value;
       const images = Array.isArray(args.images) ? args.images.map(String).filter(Boolean) : undefined;
       const resourceLinks = Array.isArray(args.resourceLinks)
         ? args.resourceLinks
@@ -92,10 +115,11 @@ export async function execAcpTool(
       if (!prompt) {
         return { output: { ok: false, error: 'prompt is required' }, isError: true };
       }
-      const timeoutMs =
-        typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
-          ? args.timeoutMs
-          : undefined;
+      const parsedTimeout = parseAcpTimeoutMs(args.timeoutMs);
+      if (!parsedTimeout.ok) {
+        return { output: { ok: false, error: parsedTimeout.error }, isError: true };
+      }
+      const timeoutMs = parsedTimeout.value;
       const images = Array.isArray(args.images) ? args.images.map(String).filter(Boolean) : undefined;
       const resourceLinks = Array.isArray(args.resourceLinks)
         ? args.resourceLinks

@@ -5,14 +5,18 @@ import { uuid } from '../util/ids.js';
 import {
   shouldBufferSilentPrefix, hasVisibleText, isExplicitSilentReply, isSilentSentinelText, stripLeadingBlankOrInvisible,
 } from '../util/silent-reply.js';
+import type { RequestFingerprint } from './context-observations.js';
 import { turnReminder, type ContextPlan, type SentPrefixState } from './context-planner.js';
 import {
-  createMaxStepsWrapUpPrompt, isTransientStreamDisconnectError, MAX_MID_STREAM_RETRIES_PER_STEP,
-  STREAM_INTERRUPTION_CONTINUATION_PROMPT, type ContextCacheTracker,
+  createMaxStepsWrapUpPrompt, isTransientProviderDecodeError, isTransientStreamDisconnectError,
+  MAX_MID_STREAM_RETRIES_PER_STEP, messageDigest, STREAM_INTERRUPTION_CONTINUATION_PROMPT,
+  type ContextCacheTracker,
 } from './engine/index.js';
 import { resolvePromptCacheRetentionMs } from './prompt-retention.js';
+import { sortToolsDeterministically } from './providers/canonical-json.js';
 import { ThinkTagSplitter } from './providers/think-tag-filter.js';
-import type { ChatMessage, Usage } from './providers/types.js';
+import { ProviderError, type ChatMessage, type ToolSpec, type Usage } from './providers/types.js';
+import { getCandidateAdaptationDigest } from './router/stream.js';
 import type { ModelRouter } from './router.js';
 import { createContinuationOverlapFilter } from './turn-stream.js';
 
@@ -24,6 +28,7 @@ interface WrapUpDeps {
   isAgentAlive: (id: string) => boolean;
   getSentPrefixState: (key: string) => SentPrefixState | null;
   setSentPrefixState: (key: string, state: SentPrefixState) => void;
+  setLastRequestFingerprint?: (key: string, fingerprint: RequestFingerprint) => void;
   planRequestContext: (agentId: string, messages: ChatMessage[], previous: SentPrefixState | null,
     maxContextTokens: number, signal: AbortSignal, scope: string, retentionMs: number, compactionSeq: number) => Promise<ContextPlan>;
 }
@@ -31,6 +36,11 @@ interface WrapUpDeps {
 /** One final tool-free stream using the same context planner and prefix cache as the turn. */
 export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
   prefixCacheKey: string;
+  localSentState?: SentPrefixState | null;
+  ephemeralTailHash?: string;
+  skipPrefixCommit?: boolean;
+  preservedTools?: ToolSpec[];
+  preservedBaseToolCount?: number;
   speaker: AgentRecord;
   conversation: AgentRecord;
   userId: string;
@@ -55,7 +65,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
   const windowLimit = activeCandidate?.contextWindowTokens ?? 128_000;
   messages.push(turnReminder({ role: 'user', content: createMaxStepsWrapUpPrompt(params.maxSteps) }));
   const planWrapUp = () => deps.planRequestContext(
-    convId, messages, deps.getSentPrefixState(params.prefixCacheKey), windowLimit, signal,
+    convId, messages, params.localSentState ?? deps.getSentPrefixState(params.prefixCacheKey), windowLimit, signal,
     `${activeCandidate?.providerId}\n${activeCandidate?.model}`,
     resolvePromptCacheRetentionMs(activeCandidate?.provider?.apiFormat ?? '', activeCandidate?.model ?? ''),
     deps.db.getLatestActiveCompaction(convId)?.seq ?? 0,
@@ -99,6 +109,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
     }
     streamSseDirty = false;
   };
+  const wrapUpReplyTo = params.defaultReplyTo || undefined;
   const emitWrapUpStreamingUpdate = () => {
     if (!textEntryId || textAccum.length === 0) return;
     const nowMs = Date.now();
@@ -110,6 +121,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
       requestId,
       ...(params.regeneratedFromEntryId ? { regeneratedFromEntryId: params.regeneratedFromEntryId } : {}),
       ...(author ? { author } : {}),
+      ...(wrapUpReplyTo && wrapUpReplyTo !== textEntryId ? { replyTo: wrapUpReplyTo } : {}),
       message: { type: 'text' as const, content: textAccum },
       timestampMs: textTs ?? nowMs,
     };
@@ -173,6 +185,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
         requestId,
         ...(params.regeneratedFromEntryId ? { regeneratedFromEntryId: params.regeneratedFromEntryId } : {}),
         ...(author ? { author } : {}),
+        ...(wrapUpReplyTo && wrapUpReplyTo !== textEntryId ? { replyTo: wrapUpReplyTo } : {}),
         message: { type: 'text', content: textAccum },
         timestampMs: textTs,
       });
@@ -189,16 +202,17 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
     }
   };
 
+  let wrapUpRetries = 0;
+  const MAX_WRAPUP_RETRIES = MAX_MID_STREAM_RETRIES_PER_STEP;
+  let activeWrapUpPair: [ChatMessage, ChatMessage] | null = null;
+  const clearWrapUpPair = () => {
+    if (!activeWrapUpPair) return;
+    const [aMsg, uMsg] = activeWrapUpPair;
+    activeWrapUpPair = null;
+    const idx = messages.indexOf(aMsg);
+    if (idx >= 0 && messages[idx + 1] === uMsg) messages.splice(idx, 2);
+  };
   try {
-    let wrapUpRetries = 0;
-    let activeWrapUpPair: [ChatMessage, ChatMessage] | null = null;
-    const clearWrapUpPair = () => {
-      if (!activeWrapUpPair) return;
-      const [aMsg, uMsg] = activeWrapUpPair;
-      activeWrapUpPair = null;
-      const idx = messages.indexOf(aMsg);
-      if (idx >= 0 && messages[idx + 1] === uMsg) messages.splice(idx, 2);
-    };
     while (true) {
       thinkSplitter = new ThinkTagSplitter();
       const continuationFilter = createContinuationOverlapFilter(textAccum, appendDelta);
@@ -320,12 +334,86 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
         continuationFilter.flush();
         break;
       } catch (wrapErr) {
-        throw wrapErr;
+        continuationFilter.flush();
+        const canRetryTransient =
+          !signal.aborted &&
+          wrapUpRetries < MAX_WRAPUP_RETRIES &&
+          (isTransientStreamDisconnectError(wrapErr) ||
+            (wrapErr instanceof ProviderError && wrapErr.retryable && wrapErr.status === null) ||
+            (!hasVisibleText(textAccum) && isTransientProviderDecodeError(wrapErr)));
+        if (!canRetryTransient) {
+          clearWrapUpPair();
+          throw wrapErr;
+        }
+        wrapUpRetries += 1;
+        clearWrapUpPair();
+        if (hasVisibleText(textAccum)) {
+          const assistantMsg: ChatMessage = { role: 'assistant', content: textAccum };
+          const reminderMsg = turnReminder({ role: 'user', content: STREAM_INTERRUPTION_CONTINUATION_PROMPT });
+          messages.push(assistantMsg, reminderMsg);
+          activeWrapUpPair = [assistantMsg, reminderMsg];
+        } else {
+          textAccum = '';
+          if (textEntryId && deps.isAgentAlive(convId)) {
+            const removedId = textEntryId;
+            textEntryId = null;
+            textSeq = null;
+            textTs = null;
+            deps.db.deleteTranscriptEntries(convId, [removedId]);
+            deps.bus.publish(
+              'transcript',
+              { type: 'removed', agentId: convId, entryIds: [removedId] },
+              { ownerUserId: conversation.ownerUserId, agentId: convId },
+            );
+          }
+        }
+        await sleepAbortable(350 * wrapUpRetries, signal);
+        signal.throwIfAborted();
+        plan = await planWrapUp();
       }
     }
-    deps.setSentPrefixState(params.prefixCacheKey, {
-      ...plan.nextSentState, tools: [], providerId: finalCandidate?.providerId, model: finalCandidate?.model,
-    });
+    clearWrapUpPair();
+    const prevSent = deps.getSentPrefixState(params.prefixCacheKey);
+    const resolvedBaseToolCount = params.preservedBaseToolCount ?? prevSent?.baseToolCount;
+    const nextSentState: SentPrefixState = {
+      ...plan.nextSentState,
+      tools: params.preservedTools ?? prevSent?.tools ?? [],
+      ...(typeof resolvedBaseToolCount === 'number' ? { baseToolCount: resolvedBaseToolCount } : {}),
+      providerId: finalCandidate?.providerId,
+      model: finalCandidate?.model,
+    };
+    const cut = params.ephemeralTailHash ? nextSentState.sourceHashes.lastIndexOf(params.ephemeralTailHash) : -1;
+    if (params.skipPrefixCommit) {
+      // Turn-local overflow compaction rewrote messages for this hidden automation turn;
+      // do not overwrite the shared parent sentPrefixState or lastRequestFingerprint.
+    } else {
+      const committedSentState = cut >= 1
+        ? {
+            ...nextSentState,
+            messages: nextSentState.messages.slice(0, cut),
+            sourceHashes: nextSentState.sourceHashes.slice(0, cut),
+          }
+        : nextSentState;
+      deps.setSentPrefixState(params.prefixCacheKey, committedSentState);
+      const fpCandidate = finalCandidate ?? activeCandidate;
+      if (fpCandidate && deps.setLastRequestFingerprint) {
+        const adaptationVersion = getCandidateAdaptationDigest(fpCandidate);
+        deps.setLastRequestFingerprint(params.prefixCacheKey, {
+          providerId: fpCandidate.providerId,
+          model: fpCandidate.model,
+          effort: fpCandidate.effort ?? 'default',
+          ...(adaptationVersion ? { adaptationVersion } : {}),
+          // Wrap-up sends tools: [] on the wire; record that accurately so the next
+          // tool-bearing turn sees 'tools-changed' instead of a false cold eviction.
+          toolsDigest: messageDigest(sortToolsDeterministically([], 'session')),
+          messageDigests: committedSentState.messages.map(messageDigest),
+          compactionSeq: committedSentState.compactionSeq ?? 0,
+          committedAtMs: Date.now(),
+          inputTokens: usage.input,
+          cacheActive: (usage.cacheRead ?? 0) > 0 || (usage.cacheWrite ?? 0) > 0,
+        });
+      }
+    }
     deps.contextCacheTracker.record({
       scope: `${finalCandidate?.providerId}\n${finalCandidate?.model}`, prefixMessages: plan.messages,
     }, usage.cacheRead);
@@ -360,6 +448,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
           requestId,
           ...(params.regeneratedFromEntryId ? { regeneratedFromEntryId: params.regeneratedFromEntryId } : {}),
           ...(author ? { author } : {}),
+          ...(wrapUpReplyTo && wrapUpReplyTo !== textEntryId ? { replyTo: wrapUpReplyTo } : {}),
           message: { type: 'text', content },
           timestampMs: textTs ?? Date.now(),
         });
@@ -390,6 +479,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
     }
     return { usage, text: content, ...(explicitSilentWrapUp ? { suppressedSilent: true } : {}) };
   } finally {
+    clearWrapUpPair();
     cancelStreamingTimer();
     if (!finalized && textEntryId && signal.aborted && deps.isAgentAlive(convId)) {
       deps.db.deleteTranscriptEntries(convId, [textEntryId]);
@@ -412,6 +502,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
             streaming: false,
             requestId,
             ...(author ? { author } : {}),
+            ...(wrapUpReplyTo && wrapUpReplyTo !== textEntryId ? { replyTo: wrapUpReplyTo } : {}),
             message: { type: 'text', content: stripLeadingBlankOrInvisible(textAccum).trim() },
             timestampMs: textTs ?? Date.now(),
           });

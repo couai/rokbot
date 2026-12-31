@@ -37,7 +37,7 @@ export function searchMedia({ deps, method, args, auth }: FileCall): unknown {
   };
 }
 
-export function uploadAttachmentChunk({ deps, method, args, auth }: FileCall): unknown {
+export async function uploadAttachmentChunk({ deps, method, args, auth }: FileCall): Promise<unknown> {
   const agentId = str(args, 'agentId', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, agentId);
   const uploadId = str(args, 'uploadId', method, { min: 1 });
@@ -47,53 +47,59 @@ export function uploadAttachmentChunk({ deps, method, args, auth }: FileCall): u
   const bytesBase64 = str(args, 'bytesBase64', method);
   if (offset === undefined) throw badRequest(`${method}: args.offset: must be number`);
   if (totalSize === undefined) throw badRequest(`${method}: args.totalSize: must be number`);
-  return deps.attachments.uploadChunk({
+  return await deps.attachments.uploadChunkBufferAsync({
     agentId,
     userId: auth.user.id,
     uploadId,
     filename,
     offset,
     totalSize,
-    bytesBase64,
+    chunk: Buffer.from(bytesBase64, 'base64'),
   });
 }
 
-export function uploadAttachment({ deps, method, args, auth }: FileCall): unknown {
+export async function uploadAttachment({ deps, method, args, auth }: FileCall): Promise<unknown> {
   const agentId = str(args, 'agentId', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, agentId);
   const filename = str(args, 'filename', method, { min: 1 });
   const bytesBase64 = str(args, 'bytesBase64', method);
-  return deps.attachments.uploadSingle(agentId, auth.user.id, filename, bytesBase64);
+  return await deps.attachments.uploadSingleAsync(agentId, auth.user.id, filename, bytesBase64);
 }
 
-export function readAttachmentChunk({ deps, method, args, auth }: FileCall): unknown {
+export async function readAttachmentChunk({ deps, method, args, auth }: FileCall): Promise<unknown> {
   const agentId = str(args, 'agentId', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, agentId);
   const filePath = str(args, 'path', method, { min: 1 });
   const offset = optNum(args, 'offset', method) ?? 0;
   const length = optNum(args, 'length', method) ?? 65536;
-  return deps.attachments.readChunk(agentId, filePath, offset, length);
+  return await deps.attachments.readChunkAsync(agentId, filePath, offset, length);
 }
 
-export function readAttachmentImage({ deps, method, args, auth }: FileCall): unknown {
+export async function readAttachmentImage({ deps, method, args, auth }: FileCall): Promise<unknown> {
   const filePath = str(args, 'path', method, { min: 1 });
   const cleaned = filePath.startsWith('file://') ? filePath.slice(7) : filePath;
   const explicitAgentId = optStr(args, 'agentId', method);
   const absCleaned = path.isAbsolute(cleaned)
     ? path.resolve(cleaned)
     : path.resolve(deps.db.agentsDir, cleaned);
-  const realAgentsDir = fs.existsSync(deps.db.agentsDir)
-    ? fs.realpathSync(deps.db.agentsDir)
-    : path.resolve(deps.db.agentsDir);
-  const relLogical = path.relative(deps.db.agentsDir, absCleaned);
-  const relReal = path.relative(realAgentsDir, absCleaned);
-  const pickedRel =
-    relLogical && !relLogical.startsWith('..') && !path.isAbsolute(relLogical)
-      ? relLogical
-      : relReal && !relReal.startsWith('..') && !path.isAbsolute(relReal)
-        ? relReal
+  let inferredAgentId = explicitAgentId;
+  if (!inferredAgentId) {
+    const relLogical = path.relative(deps.db.agentsDir, absCleaned);
+    let pickedRel =
+      relLogical && !relLogical.startsWith('..') && !path.isAbsolute(relLogical)
+        ? relLogical
         : '';
-  const inferredAgentId = explicitAgentId ?? (pickedRel ? pickedRel.split(path.sep)[0] : undefined);
+    if (!pickedRel) {
+      const realAgentsDir = deps.attachments.getRealAgentsDirAsync
+        ? await deps.attachments.getRealAgentsDirAsync()
+        : await fs.promises.realpath(deps.db.agentsDir).catch(() => path.resolve(deps.db.agentsDir));
+      const relReal = path.relative(realAgentsDir, absCleaned);
+      if (relReal && !relReal.startsWith('..') && !path.isAbsolute(relReal)) {
+        pickedRel = relReal;
+      }
+    }
+    inferredAgentId = pickedRel ? pickedRel.split(path.sep)[0] : undefined;
+  }
   if (!inferredAgentId) {
     throw forbidden('readAttachmentImage: cannot infer target agent');
   }
@@ -102,15 +108,15 @@ export function readAttachmentImage({ deps, method, args, auth }: FileCall): unk
     !explicitAgentId && !path.isAbsolute(cleaned) && !filePath.startsWith('file://')
       ? absCleaned
       : filePath;
-  return deps.attachments.readImageDataUrlAsync(targetPath, false, inferredAgentId);
+  return await deps.attachments.readImageDataUrlAsync(targetPath, false, inferredAgentId);
 }
 
-export function readAttachmentText({ deps, method, args, auth }: FileCall): unknown {
+export async function readAttachmentText({ deps, method, args, auth }: FileCall): Promise<unknown> {
   const agentId = str(args, 'agentId', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, agentId);
   const filePath = str(args, 'path', method, { min: 1 });
   const maxBytes = optNum(args, 'maxBytes', method) ?? 256 * 1024;
-  return deps.attachments.readText(agentId, filePath, maxBytes);
+  return await deps.attachments.readTextAsync(agentId, filePath, maxBytes);
 }
 
 export function listLibraryPins({ deps, method, args, auth }: FileCall): unknown {

@@ -242,12 +242,32 @@ describe('Wave 2 — Real Desktop CUA OS Input Drivers (CGEventPost / SendInput)
 });
 
 describe('Wave 2 — IPC Sender Validation & Zod Payload Validation', () => {
-  it('validates allowed shell origins and rejects untrusted frames (canvas, external, blank, null)', () => {
+  it('validates allowed shell origins and rejects arbitrary file://, arbitrary loopback ports, and untrusted frames', () => {
     expect(isAllowedSenderFrame({ url: 'rokbot-app://app/index.html?popout=1' })).toBe(true);
-    expect(isAllowedSenderFrame({ url: 'file:///Applications/RokBot.app/Contents/Resources/index.html' })).toBe(true);
-    expect(isAllowedSenderFrame({ url: 'http://127.0.0.1:5173/' })).toBe(true);
-    expect(isAllowedSenderFrame({ url: 'http://localhost:4173/chat' })).toBe(true);
-    expect(isAllowedSenderFrame({ url: 'http://[::1]:5173/' })).toBe(true);
+    expect(isAllowedSenderFrame({ url: 'rokbot-app://evil/index.html' })).toBe(false);
+
+    // Arbitrary file:// and arbitrary loopback ports are rejected unless explicitly registered
+    expect(isAllowedSenderFrame({ url: 'file:///Applications/RokBot.app/Contents/Resources/index.html' })).toBe(false);
+    expect(isAllowedSenderFrame({ url: 'http://127.0.0.1:5173/' })).toBe(false);
+    expect(isAllowedSenderFrame({ url: 'http://localhost:4173/chat' })).toBe(false);
+    expect(isAllowedSenderFrame({ url: 'http://[::1]:5173/' })).toBe(false);
+
+    // Explicitly registered devUrl, allowedOrigins, and allowedFileUrls are allowed
+    expect(
+      isAllowedSenderFrame(
+        { url: 'file:///C:/Temp/setup-wizard.html' },
+        { allowedFileUrls: ['file:///C:/Temp/setup-wizard.html'] },
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedSenderFrame({ url: 'http://127.0.0.1:5173/' }, { devUrl: 'http://127.0.0.1:5173/index.html' }),
+    ).toBe(true);
+    expect(
+      isAllowedSenderFrame({ url: 'http://127.0.0.1:9999/' }, { devUrl: 'http://127.0.0.1:5173/index.html' }),
+    ).toBe(false);
+    expect(
+      isAllowedSenderFrame({ url: 'http://localhost:4173/chat' }, { allowedOrigins: ['http://localhost:4173'] }),
+    ).toBe(true);
     expect(
       isAllowedSenderFrame({ url: 'https://dev.internal:8443/' }, { devUrl: 'https://dev.internal:8443/app' }),
     ).toBe(true);

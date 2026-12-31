@@ -103,7 +103,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
   const convId = options.conversation.id;
   const textDetector = new SingleMessageLoopDetector({ channel: 'response' });
   const reasoningDetector = new SingleMessageLoopDetector({ channel: 'reasoning' });
-  const splitter = new ThinkTagSplitter();
+  let splitter = new ThinkTagSplitter();
   const thinkingBlocks: ThinkingBlock[] = [];
   const toolCalls: ToolCall[] = [];
   let reasoning = '';
@@ -113,7 +113,25 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
   let firstSignalEmitted = false;
   let preempted = false;
   let sawSendToUserStart = false;
-  const reply = createReplyBuffer(deps, options, stepSignal, markVisible, options.pendingDraft);
+  let attemptFirstTokenMs: number | null = null;
+  let hasAttemptTokenReset = false;
+  const rawReply = createReplyBuffer(deps, options, stepSignal, markVisible, options.pendingDraft);
+  const reply = Object.defineProperties(
+    { ...rawReply, noteToken },
+    {
+      firstTokenMs: {
+        enumerable: true,
+        get() {
+          return hasAttemptTokenReset ? attemptFirstTokenMs : rawReply.firstTokenMs;
+        },
+      },
+    },
+  ) as typeof rawReply;
+
+  function noteToken() {
+    attemptFirstTokenMs ??= Date.now();
+    rawReply.noteToken();
+  }
 
   function emitFirstSignal(kind: 'reasoning' | 'tool-progress', toolName?: string) {
     if (firstSignalEmitted || visible || stepSignal.aborted || preempted) return;
@@ -122,6 +140,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
   }
 
   function markVisible() {
+    attemptFirstTokenMs ??= Date.now();
     if (visible) return;
     visible = true;
     if (steerHandle) deps.turnSteer.setIdleSamplePreempter(convId, steerHandle, undefined);
@@ -145,7 +164,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     if (textDetector.push(delta)) {
       const { draft } = reply;
       if (!draft.text.length && delta.trim().length) {
-        reply.noteToken();
+        noteToken();
         draft.timestampMs ??= Date.now();
         draft.text = delta.slice(0, 512);
       }
@@ -155,7 +174,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     }
   }
 
-  const continuationFilter = createContinuationOverlapFilter(
+  let continuationFilter = createContinuationOverlapFilter(
     options.dedupeContinuationPrefix ?? '',
     emitVisibleDelta,
   );
@@ -173,7 +192,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       }
       reply.remove();
     } else if (part.type === 'reasoning') {
-      reply.noteToken();
+      noteToken();
       emitFirstSignal('reasoning');
       if (reasoningDetector.push(part.delta)) return abortLoop('reasoning');
       reasoning += part.delta;
@@ -231,6 +250,22 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     }
   }
 
+  function clearSpeculativeTools() {
+    stepTools.discardAll();
+    toolCalls.length = 0;
+    stopReason = undefined;
+    sawSendToUserStart = false;
+    visible = hasVisibleText(reply.draft.text);
+    if (!visible && steerHandle) {
+      deps.turnSteer.setIdleSamplePreempter(convId, steerHandle, () => {
+        if (visible || stepSignal.aborted) return false;
+        preempted = true;
+        stepAbort.abort(new DOMException('Steer preempted idle sample', 'AbortError'));
+        return true;
+      });
+    }
+  }
+
   return {
     reply, toolCalls, accept,
     get reasoning() { return reasoning; },
@@ -253,19 +288,22 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       emitFirstSignal('tool-progress', name);
       reply.flushPreTool();
     },
-    resetSpeculativeTools() {
-      stepTools.discardAll();
-      toolCalls.length = 0;
-      stopReason = undefined;
-      sawSendToUserStart = false;
-      visible = hasVisibleText(reply.draft.text);
-      if (!visible && steerHandle) {
-        deps.turnSteer.setIdleSamplePreempter(convId, steerHandle, () => {
-          if (visible || stepSignal.aborted) return false;
-          preempted = true;
-          stepAbort.abort(new DOMException('Steer preempted idle sample', 'AbortError'));
-          return true;
-        });
+    resetSpeculativeTools: clearSpeculativeTools,
+    resetPreVisibleAttempt() {
+      clearSpeculativeTools();
+      reasoning = '';
+      thinkingBlocks.length = 0;
+      reasoningDetector.reset();
+      textDetector.reset();
+      splitter = new ThinkTagSplitter();
+      continuationFilter = createContinuationOverlapFilter(
+        options.dedupeContinuationPrefix ?? '',
+        emitVisibleDelta,
+      );
+      firstSignalEmitted = false;
+      if (!hasVisibleText(rawReply.draft.text)) {
+        attemptFirstTokenMs = null;
+        hasAttemptTokenReset = true;
       }
     },
     flushContinuationBuffer: () => continuationFilter.flush(),

@@ -123,17 +123,28 @@ export function isCompactionSummarySystemContent(content: string): boolean {
 
 /**
  * Extract only the reusable leading static system prompt text, excluding
- * cross-task volatile tails and compaction summary system messages.
+ * cross-task volatile tails, per-bot/date suffixes past `cachePrefixLength`,
+ * and compaction summary system messages.
  */
 export function extractStaticSystemPrompt(
-  messages: readonly { role: string; content: string; volatileTail?: true }[],
+  messages: readonly { role?: string; content?: string; cachePrefixLength?: number; volatileTail?: true }[],
 ): string {
   const parts: string[] = [];
   for (const m of messages) {
     if (m.role !== 'system') break;
     if (m.volatileTail === true) continue;
-    if (isCompactionSummarySystemContent(m.content)) break;
-    if (m.content) parts.push(m.content);
+    const content = typeof m.content === 'string' ? m.content : '';
+    if (!content) continue;
+    if (isCompactionSummarySystemContent(content)) break;
+    if (
+      typeof m.cachePrefixLength === 'number' &&
+      m.cachePrefixLength > 0 &&
+      m.cachePrefixLength < content.length
+    ) {
+      parts.push(content.slice(0, m.cachePrefixLength));
+      break;
+    }
+    parts.push(content);
   }
   return parts.join('\n\n');
 }

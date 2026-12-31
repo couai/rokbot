@@ -19,6 +19,7 @@ export const DEFAULT_WATCHDOG_TICK_MS = 60_000;
 export const DEFAULT_MAX_STALL_NOTICES = 3;
 export const DEFAULT_MAX_RESUME_ATTEMPTS = 3;
 export const DEFAULT_STALE_MS = 48 * 60 * 60_000;
+export const DEFAULT_MIRROR_DEBOUNCE_MS = 150;
 
 export type PendingWorkKind = 'turn' | 'subagent' | 'shell';
 export type WorkSideEffectClass = 'read-only' | 'mutating' | 'unknown';
@@ -169,7 +170,9 @@ export class PendingWorkLedger {
   public readonly bootId: string;
   private readonly entries = new Map<string, PendingWorkEntry>();
   private readonly mirrorPath: string | null;
+  private readonly mirrorDebounceMs: number;
   private admissionSnapshot?: PendingWorkFileState;
+  private mirrorTimer?: ReturnType<typeof setTimeout>;
   private mirrorTask?: Promise<void>;
   private previousHeartbeatAtMs?: number;
   private heartbeatAtMs?: number;
@@ -178,7 +181,7 @@ export class PendingWorkLedger {
   constructor(
     private readonly db: Pick<HostDatabase, 'getJsonScope' | 'setJsonScope'> & { dataDir?: string },
     bootId = uuid(),
-    opts?: { mirrorPath?: string | null },
+    opts?: { mirrorPath?: string | null; mirrorDebounceMs?: number },
   ) {
     this.bootId = bootId;
     this.mirrorPath =
@@ -187,6 +190,7 @@ export class PendingWorkLedger {
         : db.dataDir
           ? path.join(db.dataDir, 'pending-work-handoff.json')
           : null;
+    this.mirrorDebounceMs = Math.max(0, opts?.mirrorDebounceMs ?? DEFAULT_MIRROR_DEBOUNCE_MS);
     try {
       const saved = db.getJsonScope<PendingWorkFileState>(PENDING_WORK_SCOPE, {
         version: 1,
@@ -217,46 +221,90 @@ export class PendingWorkLedger {
     };
   }
 
-  private flush(): void {
+  private flush(opts?: { debounceMirrorMs?: number }): void {
     const payload = this.snapshot();
     try {
       this.db.setJsonScope(PENDING_WORK_SCOPE, payload);
     } catch {
       // ignore persistence failure when DB is closing
     }
-    this.writeMirror(payload);
+    this.scheduleMirrorFlush(payload, opts?.debounceMirrorMs ?? 0);
   }
 
   private writeMirror(payload: PendingWorkFileState): void {
+    if (this.mirrorTimer) {
+      clearTimeout(this.mirrorTimer);
+      this.mirrorTimer = undefined;
+    }
     this.admissionSnapshot = undefined;
     if (this.mirrorPath) {
       try {
         atomicWriteJsonSync(this.mirrorPath, payload);
       } catch {
-        // best-effort atomic mirror flush
+        // best-effort atomic mirror flush during shutdown
       }
+    }
+  }
+
+  /** Schedule a coalesced async file-mirror write without blocking the event loop. */
+  private scheduleMirrorFlush(payload: PendingWorkFileState, debounceMs = 0): void {
+    if (!this.mirrorPath) return;
+    this.admissionSnapshot = payload;
+    if (this.shuttingDown || debounceMs <= 0) {
+      if (this.mirrorTimer) {
+        clearTimeout(this.mirrorTimer);
+        this.mirrorTimer = undefined;
+      }
+      this.mirrorTask ??= this.publishAdmissions(this.mirrorPath);
+      return;
+    }
+    if (!this.mirrorTimer && !this.mirrorTask) {
+      this.mirrorTimer = setTimeout(() => {
+        this.mirrorTimer = undefined;
+        if (this.mirrorPath && this.admissionSnapshot) {
+          this.mirrorTask ??= this.publishAdmissions(this.mirrorPath);
+        }
+      }, debounceMs);
+      this.mirrorTimer.unref?.();
     }
   }
 
   // Recovery reads the committed SQLite ledger. Keep at most one mirror write
   // in flight and one replacement, even when many prompts arrive together.
   private async publishAdmissions(mirrorPath: string): Promise<void> {
-    while (this.admissionSnapshot) {
-      const snapshot = this.admissionSnapshot;
-      const current = () => this.admissionSnapshot === snapshot;
-      await publishJsonSnapshot(mirrorPath, snapshot, current).catch(() => {});
-      if (current()) this.admissionSnapshot = undefined;
+    try {
+      while (this.admissionSnapshot) {
+        const snapshot = this.admissionSnapshot;
+        const current = () => this.admissionSnapshot === snapshot;
+        await publishJsonSnapshot(mirrorPath, snapshot, current).catch(() => {});
+        if (current()) this.admissionSnapshot = undefined;
+      }
+    } finally {
+      this.mirrorTask = undefined;
     }
-    this.mirrorTask = undefined;
+  }
+
+  /** Flush any pending debounced mirror snapshot synchronously (for explicit teardown/tests). */
+  flushMirrorSync(): void {
+    this.writeMirror(this.snapshot());
   }
 
   async drainMirror(): Promise<void> {
-    await this.mirrorTask;
+    if (this.mirrorTimer) {
+      clearTimeout(this.mirrorTimer);
+      this.mirrorTimer = undefined;
+      if (this.mirrorPath && this.admissionSnapshot) {
+        this.mirrorTask ??= this.publishAdmissions(this.mirrorPath);
+      }
+    }
+    while (this.mirrorTask) {
+      await this.mirrorTask;
+    }
   }
 
   heartbeat(now = Date.now()): void {
     this.heartbeatAtMs = now;
-    this.flush();
+    this.flush({ debounceMirrorMs: this.mirrorDebounceMs });
   }
 
   listLiveWork(agentId?: string): PendingWorkEntry[] {
@@ -284,10 +332,7 @@ export class PendingWorkLedger {
       key,
       commit: () => {
         this.entries.set(key, entry);
-        if (this.mirrorPath) {
-          this.admissionSnapshot = payload;
-          this.mirrorTask ??= this.publishAdmissions(this.mirrorPath);
-        }
+        this.scheduleMirrorFlush(payload, 0);
       },
     };
   }
@@ -331,7 +376,7 @@ export class PendingWorkLedger {
     this.db.setJsonScope(PENDING_WORK_SCOPE, payload, { requireWrite: true });
     for (const key of keys) this.entries.delete(key);
     if (successor) this.entries.set(workKey(successor.agentId, successor.kind, successor.workId), successor);
-    this.writeMirror(payload);
+    this.scheduleMirrorFlush(payload, 0);
   }
 
   private turnEntry(
@@ -392,7 +437,7 @@ export class PendingWorkLedger {
       ...(update.lastActivity !== undefined ? { lastActivity: clip(update.lastActivity, 600) } : {}),
       ...(update.toolCallCount !== undefined ? { toolCallCount: update.toolCallCount } : {}),
     });
-    this.flush();
+    this.flush({ debounceMirrorMs: this.mirrorDebounceMs });
   }
 
   /** Detect live entries whose `runnerId` is no longer present in `activeRunnerIds`. */
@@ -480,7 +525,7 @@ export class PendingWorkLedger {
       ...(update.toolCallCount !== undefined ? { toolCallCount: update.toolCallCount } : {}),
       ...(update.awaitingApproval !== undefined ? { awaitingApproval: update.awaitingApproval } : {}),
     });
-    this.flush();
+    this.flush({ debounceMirrorMs: this.mirrorDebounceMs });
   }
 
   disarmSubagent(agentId: string, workId: string): void {

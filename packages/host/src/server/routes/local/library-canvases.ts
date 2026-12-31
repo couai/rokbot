@@ -2,9 +2,15 @@ import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { handlePluginRoutes } from '../../../plugins/routes.js';
-import { badRequest, forbidden, notFound, readBody, readJson, sendJson } from '../../../util/http.js';
+import { HttpError, badRequest, forbidden, notFound, readBody, readJson, sendJson } from '../../../util/http.js';
 import { newToken, uuid } from '../../../util/ids.js';
-import { computeFileEtag, resolveScaledImageThumbnail, serveRangeFile } from '../../attachments.js';
+import {
+  computeFileEtag,
+  maxSizeForFilename,
+  resolveScaledImageThumbnail,
+  serveRangeFile,
+  validateFilename,
+} from '../../attachments.js';
 import { compileCanvasTsx } from '../../canvas-compiler.js';
 import { mapCanvasRow as mapCanvasRowWithOrigin, type LocalRouteContext } from './helpers.js';
 
@@ -38,7 +44,7 @@ export async function handleLocalLibraryCanvasesRoutes(ctx: LocalRouteContext): 
     const fileName = String(body.fileName ?? '');
     const base64 = String(body.base64 ?? '');
     const contentType = typeof body.contentType === 'string' ? body.contentType : undefined;
-    sendJson(res, 200, deps.attachments.saveLibraryFile(agentId, fileName, base64, contentType));
+    sendJson(res, 200, await deps.attachments.saveLibraryFileAsync(agentId, fileName, base64, contentType));
     return true;
   }
 
@@ -47,7 +53,7 @@ export async function handleLocalLibraryCanvasesRoutes(ctx: LocalRouteContext): 
     const agentId = String(body.agentId ?? '');
     deps.auth.assertAgentAccess(auth, agentId);
     const name = String(body.name ?? '');
-    deps.attachments.deleteLibraryFile(agentId, name);
+    await deps.attachments.deleteLibraryFileAsync(agentId, name);
     sendJson(res, 200, { ok: true });
     return true;
   }
@@ -56,10 +62,9 @@ export async function handleLocalLibraryCanvasesRoutes(ctx: LocalRouteContext): 
     const agentId = url.searchParams.get('agentId') ?? '';
     const name = url.searchParams.get('name') ?? '';
     deps.auth.assertAgentAccess(auth, agentId);
-    const file = deps.attachments.resolveLibraryFile(agentId, name);
+    const file = await deps.attachments.resolveLibraryFileAsync(agentId, name);
     const inline = url.searchParams.get('inline') === '1' || url.searchParams.get('disposition') === 'inline';
-    const st = fs.statSync(file.absPath);
-    const etag = computeFileEtag(file.absPath, file.size, st.mtimeMs);
+    const etag = computeFileEtag(file.absPath, file.size, file.mtimeMs);
     serveRangeFile(req, res, {
       absPath: file.absPath,
       size: file.size,
@@ -77,7 +82,7 @@ export async function handleLocalLibraryCanvasesRoutes(ctx: LocalRouteContext): 
     const agentId = String(body.agentId ?? '');
     const rawPath = String(body.path ?? '');
     deps.auth.assertAgentAccess(auth, agentId);
-    deps.attachments.resolveAttachmentFile(agentId, rawPath);
+    await deps.attachments.resolveAttachmentFileAsync(agentId, rawPath);
     let secret = deps.db.getJsonScope<{ key?: string }>('audio_ticket_secret', {}).key;
     if (!secret) {
       secret = newToken();
@@ -94,20 +99,19 @@ export async function handleLocalLibraryCanvasesRoutes(ctx: LocalRouteContext): 
     const agentId = url.searchParams.get('agentId') ?? '';
     const rawPath = url.searchParams.get('path') ?? '';
     deps.auth.assertAgentAccess(auth, agentId);
-    const file = deps.attachments.resolveAttachmentFile(agentId, rawPath);
+    const file = await deps.attachments.resolveAttachmentFileAsync(agentId, rawPath);
     const download = url.searchParams.get('download') === '1' || url.searchParams.get('disposition') === 'attachment';
-    const st = fs.statSync(file.absPath);
     let servePath = file.absPath;
     let serveSize = file.size;
     let serveType = file.contentType;
-    let serveEtag = computeFileEtag(file.absPath, file.size, st.mtimeMs);
+    let serveEtag = computeFileEtag(file.absPath, file.size, file.mtimeMs);
     const maxW = Number(url.searchParams.get('w'));
     const qVal = Number(url.searchParams.get('q'));
     if (!download && Number.isFinite(maxW) && maxW >= 128 && file.contentType.startsWith('image/')) {
       const thumb = await resolveScaledImageThumbnail({
         absPath: file.absPath,
         size: file.size,
-        mtimeMs: st.mtimeMs,
+        mtimeMs: file.mtimeMs,
         contentType: file.contentType,
         maxWidth: maxW,
         quality: Number.isFinite(qVal) ? qVal : undefined,
@@ -142,16 +146,29 @@ export async function handleLocalLibraryCanvasesRoutes(ctx: LocalRouteContext): 
     deps.auth.assertAgentAccess(auth, agentId);
     if (!uploadId) throw badRequest('missing uploadId');
     if (!filename) throw badRequest('missing filename');
+    const safeFilename = validateFilename(filename);
     const offset = offsetRaw === null ? 0 : Number(offsetRaw);
     const totalSize = totalSizeRaw === null ? Number.NaN : Number(totalSizeRaw);
-    if (!Number.isInteger(offset) || offset < 0) throw badRequest('invalid offset');
+    if (!Number.isSafeInteger(offset) || offset < 0) throw badRequest('invalid offset');
     if (!Number.isSafeInteger(totalSize) || totalSize < 0) throw badRequest('invalid totalSize');
+    const maxAllowedBytes = maxSizeForFilename(safeFilename);
+    if (totalSize > maxAllowedBytes) {
+      throw new HttpError(413, `attachment exceeds size limit (${maxAllowedBytes} bytes)`);
+    }
+    if (offset > totalSize) throw badRequest('offset exceeds totalSize');
+    const declaredLen = Number(req.headers['content-length'] ?? '0');
+    if (Number.isFinite(declaredLen) && declaredLen > 0 && offset + declaredLen > totalSize) {
+      throw badRequest('chunk exceeds totalSize');
+    }
     const chunk = await readBody(req, 16 * 1024 * 1024);
-    const result = deps.attachments.uploadChunkBuffer({
+    if (offset + chunk.length > totalSize) {
+      throw badRequest('chunk exceeds totalSize');
+    }
+    const result = await deps.attachments.uploadChunkBufferAsync({
       agentId,
       userId: auth.user.id,
       uploadId,
-      filename,
+      filename: safeFilename,
       offset,
       totalSize,
       chunk,
@@ -274,23 +291,55 @@ export async function handleLocalLibraryCanvasesRoutes(ctx: LocalRouteContext): 
   if (pathname === '/local/canvases' && method === 'GET') {
     const agentId = url.searchParams.get('agentId') ?? '';
     if (agentId) deps.auth.assertAgentAccess(auth, agentId);
-    const rows = agentId
-      ? (deps.db.db.prepare('SELECT * FROM canvases WHERE agent_id = ? ORDER BY updated_at_ms DESC').all(agentId) as Record<string, unknown>[])
-      : (deps.db.db.prepare('SELECT * FROM canvases WHERE user_id = ? ORDER BY updated_at_ms DESC').all(auth.user.id) as Record<string, unknown>[]);
     const q = (url.searchParams.get('q') ?? '').trim().toLowerCase();
-    const mapped = rows.map(mapCanvasRow).filter((c) => !q || c.title.toLowerCase().includes(q));
-    const limitParam = Number(url.searchParams.get('limit') ?? 0);
-    const cursor = Number(url.searchParams.get('cursor') ?? 0) || 0;
-    if (limitParam > 0) {
-      const limit = Math.min(200, Math.max(1, limitParam));
-      const slice = mapped.slice(cursor, cursor + limit);
-      const nextCursor = cursor + slice.length < mapped.length ? String(cursor + slice.length) : null;
-      sendJson(res, 200, { canvases: slice, total: mapped.length, nextCursor });
-      return true;
+    const includeHtml =
+      url.searchParams.get('includeHtml') === '1' ||
+      url.searchParams.get('includeHtml') === 'true' ||
+      url.searchParams.get('includeContent') === '1' ||
+      url.searchParams.get('includeContent') === 'true';
+
+    const whereParts: string[] = [agentId ? 'agent_id = ?' : 'user_id = ?'];
+    const whereParams: unknown[] = [agentId || auth.user.id];
+    if (q) {
+      const escapedQ = q.replace(/[\\%_]/g, '\\$&');
+      whereParts.push("LOWER(title) LIKE ? ESCAPE '\\'");
+      whereParams.push(`%${escapedQ}%`);
     }
+    const whereSql = whereParts.join(' AND ');
+    const cols = includeHtml
+      ? '*'
+      : "id, agent_id, user_id, title, visibility, public_token, version, published_at_ms, (source_tsx IS NOT NULL AND source_tsx != '') AS has_source_tsx, created_at_ms, updated_at_ms";
+    const mapRow = (r: Record<string, unknown>) => {
+      const mapped = mapCanvasRow(r);
+      if (!includeHtml && r.has_source_tsx !== undefined) {
+        mapped.hasSourceTsx = Boolean(r.has_source_tsx);
+      }
+      return mapped;
+    };
+
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const maxAllowedLimit = includeHtml ? 50 : 200;
+    const defaultLimit = includeHtml ? 50 : 100;
+    const requestedLimit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : defaultLimit;
+    const limit = Math.min(maxAllowedLimit, Math.max(1, requestedLimit));
+    const cursor = Math.max(0, Math.floor(Number(url.searchParams.get('cursor') ?? 0) || 0));
+
+    const totalRow = deps.db.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM canvases WHERE ${whereSql}`)
+      .get(...whereParams) as { cnt: number } | undefined;
+    const total = Number(totalRow?.cnt ?? 0);
+    const rows = deps.db.db
+      .prepare(`SELECT ${cols} FROM canvases WHERE ${whereSql} ORDER BY updated_at_ms DESC LIMIT ? OFFSET ?`)
+      .all(...whereParams, limit, cursor) as Record<string, unknown>[];
+    const slice = rows.map(mapRow);
+    const truncated = cursor + slice.length < total;
+    const nextCursor = truncated ? String(cursor + slice.length) : null;
     sendJson(res, 200, {
-      canvases: mapped,
-      total: mapped.length,
+      canvases: slice,
+      total,
+      limit,
+      nextCursor,
+      truncated,
     });
     return true;
   }

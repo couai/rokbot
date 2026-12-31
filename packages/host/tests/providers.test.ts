@@ -209,12 +209,169 @@ describe('OpenAI Chat Completions provider', () => {
       { type: 'text', delta: 'world' },
       { type: 'tool-call', call: { id: 'call_1', name: 'read_file', arguments: { path: '/tmp/a' } } },
       { type: 'tool-call', call: { id: 'call_bad', name: 'broken', arguments: { _raw: '{not-json' } } },
-      {
-        type: 'usage',
+      { type: 'usage',
         usage: { input: 120, output: 45, cacheRead: 30, reasoning: 15 },
       },
       { type: 'done', stopReason: 'tool_calls' },
     ]);
+  });
+
+  it('tracks rawIndexRemap across reused tool_calls indices and chained collisions without concatenating subsequent id-less deltas', async () => {
+    const provider = createOpenAiChatProvider(
+      {
+        id: 'openai-remap',
+        name: 'OpenAI Remap',
+        apiFormat: 'openai',
+        baseUrl: 'https://remap.invalid/v1',
+        apiKey: 'sk-test',
+      },
+      async () => {
+        const sse = [
+          // call_1 on index 0
+          'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}\n\n',
+          // call_2 reuses index 0 with new id, followed by id-less delta still using index 0
+          'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"write_file","arguments":"{\\"path\\":"}}]}}]}\n\n',
+          'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"/tmp/b\\"}"}}]}}]}\n\n',
+          // call_3 also reuses index 0 (chained collision), followed by id-less delta using index 0
+          'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_3","type":"function","function":{"name":"list_dir","arguments":"{\\"dir\\":"}}]}}]}\n\n',
+          'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"/tmp\\"}"}}]}}]}\n\n',
+          // Interleaved delta explicitly referencing call_1 via index 0 + id "call_1"
+          'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"\\"/tmp/a\\"}"}}]}}]}\n\n',
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+          'data: [DONE]\n\n',
+        ];
+        return new Response(streamFromChunks(sse), {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+    );
+
+    const events = await collectEvents(
+      provider.stream({ model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }),
+    );
+    const toolCalls = events.filter((e): e is Extract<StreamEvent, { type: 'tool-call' }> => e.type === 'tool-call');
+    expect(toolCalls.map((e) => e.call)).toEqual([
+      { id: 'call_1', name: 'read_file', arguments: { path: '/tmp/a' } },
+      { id: 'call_2', name: 'write_file', arguments: { path: '/tmp/b' } },
+      { id: 'call_3', name: 'list_dir', arguments: { dir: '/tmp' } },
+    ]);
+  });
+
+  it('delays onToolCallStart until function name is complete (args start, new index, or finish_reason/[DONE]) without delaying SendToUser suppression', async () => {
+    const runChunks = async (sseLines: string[]) => {
+      const startedNames: Array<string | undefined> = [];
+      const provider = createOpenAiChatProvider(
+        {
+          id: 'openai-fn-stream',
+          name: 'OpenAI Fn Stream',
+          apiFormat: 'openai',
+          baseUrl: 'https://fn-stream.invalid/v1',
+          apiKey: 'sk-test',
+        },
+        async () =>
+          new Response(streamFromChunks(sseLines), {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          }),
+      );
+      const events = await collectEvents(
+        provider.stream({
+          model: 'gpt-5',
+          messages: [{ role: 'user', content: 'hi' }],
+          onToolCallStart: (name) => startedNames.push(name),
+        }),
+      );
+      return { startedNames, events };
+    };
+
+    // 1. Multi-chunk non-SendToUser function name waits until arguments start (verified chunk-by-chunk)
+    const liveStartedNames: Array<string | undefined> = [];
+    let pushLiveChunk!: (chunk: string) => void;
+    let closeLiveStream!: () => void;
+    const liveProvider = createOpenAiChatProvider(
+      {
+        id: 'openai-fn-live',
+        name: 'OpenAI Fn Live',
+        apiFormat: 'openai',
+        baseUrl: 'https://fn-live.invalid/v1',
+        apiKey: 'sk-test',
+      },
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const enc = new TextEncoder();
+              pushLiveChunk = (s: string) => controller.enqueue(enc.encode(s));
+              closeLiveStream = () => controller.close();
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        ),
+    );
+    const liveEventsPromise = collectEvents(
+      liveProvider.stream({
+        model: 'gpt-5',
+        messages: [{ role: 'user', content: 'hi' }],
+        onToolCallStart: (name) => liveStartedNames.push(name),
+      }),
+    );
+    await Promise.resolve();
+    pushLiveChunk(
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_f","arguments":""}}]}}]}\n\n',
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(liveStartedNames).toEqual([]);
+    pushLiveChunk(
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"ile","arguments":""}}]}}]}\n\n',
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(liveStartedNames).toEqual([]);
+    pushLiveChunk(
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"path\\":\\"a\\"}"}}]}}]}\n\n',
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(liveStartedNames).toEqual(['read_file']);
+    pushLiveChunk('data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n');
+    pushLiveChunk('data: [DONE]\n\n');
+    closeLiveStream();
+    const liveEvents = await liveEventsPromise;
+    expect(liveEvents.some((e) => e.type === 'tool-call' && e.call.name === 'read_file')).toBe(true);
+
+    // 2. Multi-chunk SendToUser emits full 'SendToUser' as soon as arguments begin
+    const splitSendToUser = await runChunks([
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"SendTo","arguments":""}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"User","arguments":""}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"content\\":\\"hi\\"}"}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+    expect(splitSendToUser.startedNames).toEqual(['SendToUser']);
+
+    // 3. SendToUser with empty args followed by index 1 emits 'SendToUser' (not index 1's name)
+    const sendToUserBeforeSecondTool = await runChunks([
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c3","type":"function","function":{"name":"SendToUser","arguments":""}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c4","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"a\\"}"}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+    expect(sendToUserBeforeSecondTool.startedNames).toEqual(['SendToUser']);
+
+    // 4. Split function name with empty args finalized by finish_reason / [DONE]
+    const emptyArgsFinishReason = await runChunks([
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c5","type":"function","function":{"name":"pin","arguments":""}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"g"}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+    expect(emptyArgsFinishReason.startedNames).toEqual(['ping']);
+
+    const emptyArgsDoneOnly = await runChunks([
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c6","type":"function","function":{"name":"pin","arguments":""}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"g"}}]}}]}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+    expect(emptyArgsDoneOnly.startedNames).toEqual(['ping']);
   });
 });
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -35,6 +35,15 @@ export const SkillsPanel: React.FC<{ agentId: string }> = ({ agentId }) => {
   const [highlightedSkillId, setHighlightedSkillId] = useState<string | null>(() =>
     consumePendingHighlightedSkillId(),
   );
+  const loadSeqRef = useRef(0);
+  const diffSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1;
+      diffSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     const onOpenSkill = (e: Event) => {
@@ -59,28 +68,38 @@ export const SkillsPanel: React.FC<{ agentId: string }> = ({ agentId }) => {
   }, [highlightedSkillId, skills]);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const [sRes, rRes] = await Promise.all([
         api.listAgentSkills(agentId).catch(() => ({ ok: true, skills: [] })),
         api.listSkillReviews({ agentId }).catch(() => ({ ok: true, reviews: [] })),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setSkills(Array.isArray(sRes?.skills) ? sRes.skills : []);
       setReviews(Array.isArray(rRes?.reviews) ? rRes.reviews : []);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [agentId]);
 
   useEffect(() => {
+    setActiveDiff(null);
+    setConflictBanner(null);
     void loadAll();
   }, [loadAll, skillsReviewRevision]);
 
   const handleViewDiff = async (skill: SkillSummary) => {
+    const seq = ++diffSeqRef.current;
+    const targetAgentId = agentId;
     try {
       const diff = await api.getSkillDiff(skill.id);
+      if (seq !== diffSeqRef.current || targetAgentId !== agentId) return;
       setActiveDiff({ skill, diff });
     } catch (err) {
+      if (seq !== diffSeqRef.current) return;
       pushToast(err instanceof Error ? err.message : 'Diff load failed', 'danger');
     }
   };

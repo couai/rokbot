@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.core.content.ContextCompat
+import dev.rokbot.app.CoilImageAuthPolicy
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.VoiceCallTurn
 import dev.rokbot.app.data.model.VoiceOption
@@ -112,14 +113,20 @@ import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
 import dev.rokbot.design.tokens.glassStroke
 import dev.rokbot.design.tokens.glassSurface
+import dev.rokbot.nativeapp.GatewayEndpointRouter
+import dev.rokbot.nativeapp.Storage
 import dev.rokbot.nativeapp.VoiceCallService
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import okhttp3.Request
 import okhttp3.Response
@@ -127,7 +134,10 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.math.PI
@@ -182,6 +192,22 @@ enum class VoiceCallPhase {
     RECONNECTING,
     ENDING,
     FAILED
+}
+
+internal enum class VoiceWsDisposeAction {
+    SEND_CLOSE_AND_CLOSE,
+    CLOSE_WITHOUT_SESSION_CLOSE,
+    NO_OP
+}
+
+internal fun resolveVoiceWsDisposeAction(
+    hasActiveSocket: Boolean,
+    userEndedCall: Boolean,
+    isReconnectDispose: Boolean
+): VoiceWsDisposeAction {
+    if (!hasActiveSocket) return VoiceWsDisposeAction.NO_OP
+    if (userEndedCall || isReconnectDispose) return VoiceWsDisposeAction.CLOSE_WITHOUT_SESSION_CLOSE
+    return VoiceWsDisposeAction.SEND_CLOSE_AND_CLOSE
 }
 
 enum class VoiceCallActivity {
@@ -296,6 +322,171 @@ fun computeBargeInTruncation(
     itemId = activeItemId?.takeIf { it.isNotBlank() },
     playedMs = computePlayedAudioMs(playedAudioBytes, sampleRateHz).coerceAtLeast(0L)
 )
+
+internal const val VOICE_REALTIME_PATH = "/local/voice/realtime"
+internal const val VOICE_AUDIO_CHUNK_MAX_ITEMS = 64
+internal const val VOICE_AUDIO_CHUNK_MAX_BYTES = 8L * 1024L * 1024L
+internal const val VOICE_PCM_CHUNK_MAX_ITEMS = 256
+internal const val VOICE_PCM_CHUNK_MAX_BYTES = 4L * 1024L * 1024L
+
+internal class InvalidVoiceSessionException(message: String) : IllegalStateException(message)
+
+private fun normalizeVoiceHost(rawHost: String?): String? {
+    return rawHost?.trim()?.lowercase(Locale.US)
+        ?.removePrefix("[")
+        ?.removeSuffix("]")
+        ?.takeIf { it.isNotEmpty() }
+}
+
+private fun formatVoiceHostForUrl(host: String): String {
+    return if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+}
+
+private fun effectiveVoicePort(port: Int, scheme: String): Int {
+    if (port > 0) return port
+    return when (scheme) {
+        "https", "wss" -> 443
+        "http", "ws" -> 80
+        else -> -1
+    }
+}
+
+internal fun isValidVoiceClientSecret(secret: String?): Boolean {
+    val clean = secret?.trim() ?: return false
+    if (clean.isEmpty() || clean.length > 512) return false
+    return clean.all { ch ->
+        ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '-' || ch == '_' || ch == '.'
+    }
+}
+
+/**
+ * Validates `rawWebsocketUrl` against `resolvedGatewayUrl` (plus optional paired Tailcat origins)
+ * and rewrites it to the canonical active gateway WebSocket endpoint (`/local/voice/realtime`).
+ * Rejects cross-origin hosts, userInfo/query/fragment injection, non-realtime paths, and `ws://`
+ * downgrades when paired over `https://`.
+ */
+internal fun resolveValidatedVoiceWebsocketUrl(
+    rawWebsocketUrl: String?,
+    resolvedGatewayUrl: String?,
+    extraAllowedOrigins: Collection<String> = emptyList()
+): String? {
+    val raw = rawWebsocketUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val gatewayStr = resolvedGatewayUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: return null
+    val gatewayUri = runCatching { URI.create(gatewayStr) }.getOrNull() ?: return null
+    if (gatewayUri.rawUserInfo != null) return null
+    val gatewayScheme = gatewayUri.scheme?.lowercase(Locale.US) ?: return null
+    if (gatewayScheme != "http" && gatewayScheme != "https") return null
+    val gatewayHost = normalizeVoiceHost(gatewayUri.host) ?: return null
+    val gatewayPort = effectiveVoicePort(gatewayUri.port, gatewayScheme)
+    val expectedWsScheme = if (gatewayScheme == "https") "wss" else "ws"
+    val defaultExpectedPort = if (expectedWsScheme == "wss") 443 else 80
+    val portPart = if (gatewayPort != defaultExpectedPort) ":$gatewayPort" else ""
+    val canonicalUrl = "$expectedWsScheme://${formatVoiceHostForUrl(gatewayHost)}$portPart$VOICE_REALTIME_PATH"
+
+    if (!raw.startsWith("//") && !raw.contains("://") && !raw.contains(':')) {
+        if (raw.contains('?') || raw.contains('#') || raw.contains('\\') || raw.contains('@') || raw.contains("..")) {
+            return null
+        }
+        val rel = if (raw.startsWith("/")) raw else "/$raw"
+        return if (rel == VOICE_REALTIME_PATH) canonicalUrl else null
+    }
+
+    val wsUri = runCatching { URI.create(raw) }.getOrNull() ?: return null
+    if (wsUri.rawUserInfo != null || wsUri.rawQuery != null || wsUri.rawFragment != null) return null
+    if (wsUri.rawPath != VOICE_REALTIME_PATH) return null
+
+    val rawScheme = wsUri.scheme?.lowercase(Locale.US) ?: return null
+    val normalizedWsScheme = when (rawScheme) {
+        "wss", "https" -> "wss"
+        "ws", "http" -> "ws"
+        else -> return null
+    }
+    if (gatewayScheme == "https" && normalizedWsScheme != "wss") return null
+
+    val wsHost = normalizeVoiceHost(wsUri.host) ?: return null
+    val wsPort = effectiveVoicePort(wsUri.port, normalizedWsScheme)
+
+    fun matchesHttpOrigin(originUri: URI): Boolean {
+        if (originUri.rawUserInfo != null) return false
+        val oScheme = originUri.scheme?.lowercase(Locale.US) ?: return false
+        if (oScheme != "http" && oScheme != "https") return false
+        val expectedOriginWs = if (oScheme == "https") "wss" else "ws"
+        if (normalizedWsScheme != expectedOriginWs) return false
+        val oHost = normalizeVoiceHost(originUri.host) ?: return false
+        val oPort = effectiveVoicePort(originUri.port, oScheme)
+        return wsHost == oHost && wsPort == oPort
+    }
+
+    val matchesGateway = matchesHttpOrigin(gatewayUri)
+    val matchesExtra = extraAllowedOrigins.any { rawOrigin ->
+        val clean = rawOrigin.trim().trimEnd('/')
+        clean.isNotEmpty() && runCatching { URI.create(clean) }.getOrNull()?.let(::matchesHttpOrigin) == true
+    }
+    if (!matchesGateway && !matchesExtra) return null
+
+    return canonicalUrl
+}
+
+/**
+ * Thread-safe bounded audio queue enforcing both item count and total buffered byte caps
+ * with non-blocking drop-oldest overflow handling.
+ */
+internal class BoundedVoiceAudioQueue<T>(
+    private val maxItems: Int,
+    private val maxBytes: Long,
+    private val byteSizeOf: (T) -> Int
+) {
+    private val lock = Any()
+    private val deque = ArrayDeque<T>()
+    private var totalBytes: Long = 0L
+    private val signal = Channel<Unit>(Channel.CONFLATED)
+
+    val isEmpty: Boolean
+        get() = synchronized(lock) { deque.isEmpty() }
+
+    val size: Int
+        get() = synchronized(lock) { deque.size }
+
+    val bufferedBytes: Long
+        get() = synchronized(lock) { totalBytes }
+
+    fun trySend(item: T): Boolean {
+        val itemBytes = byteSizeOf(item).coerceAtLeast(0).toLong()
+        if (maxItems <= 0 || maxBytes <= 0L || itemBytes > maxBytes) {
+            return false
+        }
+        synchronized(lock) {
+            while (deque.size >= maxItems || totalBytes + itemBytes > maxBytes) {
+                val dropped = deque.removeFirstOrNull() ?: break
+                totalBytes = (totalBytes - byteSizeOf(dropped).coerceAtLeast(0)).coerceAtLeast(0L)
+            }
+            deque.addLast(item)
+            totalBytes += itemBytes
+        }
+        signal.trySend(Unit)
+        return true
+    }
+
+    fun tryReceive(): T? = synchronized(lock) {
+        val head = deque.removeFirstOrNull() ?: return null
+        totalBytes = (totalBytes - byteSizeOf(head).coerceAtLeast(0)).coerceAtLeast(0L)
+        head
+    }
+
+    fun drain() {
+        synchronized(lock) {
+            deque.clear()
+            totalBytes = 0L
+        }
+    }
+
+    suspend fun receive(): T {
+        while (true) {
+            tryReceive()?.let { return it }
+            signal.receive()
+        }
+    }
+}
 
 /** Computes normalized true RMS `[0f, 1f]` directly from PCM16 little-endian audio frames. */
 fun computePcm16Rms(pcmBytes: ByteArray, length: Int = pcmBytes.size): Float {
@@ -1197,6 +1388,7 @@ private fun VoiceCallSessionContent(
     var phase by remember { mutableStateOf(VoiceCallPhase.CONNECTING) }
     var activity by remember { mutableStateOf(VoiceCallActivity.QUIET) }
     var reconnectAttempt by remember { mutableIntStateOf(0) }
+    var wsConnectionGeneration by remember { mutableIntStateOf(0) }
     var userEndedCall by remember { mutableStateOf(false) }
     var connectFeedbackPlayed by remember { mutableStateOf(false) }
     var receiptRecorded by remember { mutableStateOf(false) }
@@ -1234,8 +1426,20 @@ private fun VoiceCallSessionContent(
     val remoteHangupJobRef = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val audioQueueGate = remember { VoiceAudioQueueGate() }
     val cancelledResponseTracker = remember { VoiceCancelledResponseTracker() }
-    val audioChunkQueue = remember { Channel<QueuedVoiceAudioChunk>(Channel.UNLIMITED) }
-    val pcmChunkQueue = remember { Channel<Pair<Long, ByteArray>>(Channel.UNLIMITED) }
+    val audioChunkQueue = remember {
+        BoundedVoiceAudioQueue<QueuedVoiceAudioChunk>(
+            maxItems = VOICE_AUDIO_CHUNK_MAX_ITEMS,
+            maxBytes = VOICE_AUDIO_CHUNK_MAX_BYTES,
+            byteSizeOf = { it.bytes.size }
+        )
+    }
+    val pcmChunkQueue = remember {
+        BoundedVoiceAudioQueue<Pair<Long, ByteArray>>(
+            maxItems = VOICE_PCM_CHUNK_MAX_ITEMS,
+            maxBytes = VOICE_PCM_CHUNK_MAX_BYTES,
+            byteSizeOf = { it.second.size }
+        )
+    }
     val responseDoneForCurrentIdRef = remember { mutableStateOf(false) }
     val currentResponseIdRef = remember { mutableStateOf<String?>(null) }
     val currentResponseItemIdRef = remember { mutableStateOf<String?>(null) }
@@ -1290,12 +1494,8 @@ private fun VoiceCallSessionContent(
 
     fun stopActivePlayback() {
         audioQueueGate.advanceGeneration()
-        while (audioChunkQueue.tryReceive().isSuccess) {
-            // Drain all queued sentence chunks on barge-in or hangup
-        }
-        while (pcmChunkQueue.tryReceive().isSuccess) {
-            // Drain all queued PCM chunks on barge-in or hangup
-        }
+        audioChunkQueue.drain()
+        pcmChunkQueue.drain()
         mp3PlaybackJobRef.value?.cancel()
         mp3PlaybackJobRef.value = null
         runCatching { mediaPlayerRef.value?.stop() }
@@ -1811,8 +2011,8 @@ private fun VoiceCallSessionContent(
         }
     }
 
-    // WebSocket + AudioFocus + CommunicationDevice + Playback session lifecycle
-    DisposableEffect(agent.id, reconnectAttempt) {
+    // AudioFocus + CommunicationDevice + Persistent Playback session lifecycle (decoupled from reconnectAttempt)
+    DisposableEffect(agent.id) {
         val sampleRate = VOICE_SAMPLE_RATE_HZ
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -1844,7 +2044,7 @@ private fun VoiceCallSessionContent(
         }
 
         // Request audio focus & apply communication routing BEFORE creating AudioTrack
-        // so Android 12+ routes playback to the active speaker/earpiece/Bluetooth device.
+        // so Android 12+ routes playback to the active speaker/earpiece/Bluetooth/wired device.
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
@@ -1856,8 +2056,13 @@ private fun VoiceCallSessionContent(
             }
             audioMgr?.mode = AudioManager.MODE_IN_COMMUNICATION
             val btConnected = hasBluetoothCommunicationDevice(audioMgr)
+            val wiredConnected = hasWiredCommunicationDevice(audioMgr)
             bluetoothAvailable = btConnected
-            val initialRoute = if (btConnected) VoiceAudioRoute.BLUETOOTH else audioRoute
+            val initialRoute = when {
+                btConnected -> VoiceAudioRoute.BLUETOOTH
+                wiredConnected -> VoiceAudioRoute.EARPIECE
+                else -> audioRoute
+            }
             audioRoute = initialRoute
             applyAudioRoutingCompat(audioMgr, initialRoute)
         }
@@ -1889,7 +2094,8 @@ private fun VoiceCallSessionContent(
         audioTrackRef.value = track
 
         val pcmQueueConsumerJob = scope.launch(Dispatchers.IO) {
-            for ((chunkGen, pcm) in pcmChunkQueue) {
+            while (isActive) {
+                val (chunkGen, pcm) = pcmChunkQueue.receive()
                 if (phase == VoiceCallPhase.ENDING || userEndedCall) break
                 if (!audioQueueGate.shouldPlay(chunkGen) || pcm.isEmpty()) continue
                 val activeTrack = audioTrackRef.value ?: continue
@@ -1946,7 +2152,8 @@ private fun VoiceCallSessionContent(
         }
 
         val audioQueueConsumerJob = scope.launch {
-            for (chunk in audioChunkQueue) {
+            while (isActive) {
+                val chunk = audioChunkQueue.receive()
                 if (phase == VoiceCallPhase.ENDING || userEndedCall) break
                 val chunkGen = chunk.generation
                 if (!audioQueueGate.shouldPlay(chunkGen) || chunk.bytes.isEmpty()) continue
@@ -2084,33 +2291,99 @@ private fun VoiceCallSessionContent(
             }
         }
 
+        onDispose {
+            remoteHangupJobRef.value?.cancel()
+            remoteHangupJobRef.value = null
+            remoteHangupEndingRef.value = null
+            audioQueueGate.advanceGeneration()
+            cancelledResponseTracker.reset()
+            audioChunkQueue.drain()
+            pcmChunkQueue.drain()
+            val pendingMp3Job = mp3PlaybackJobRef.value
+            mp3PlaybackJobRef.value = null
+            pendingMp3Job?.cancel()
+            audioQueueConsumerJob.cancel()
+            pcmQueueConsumerJob.cancel()
+            audioTrackRef.value = null
+            val pendingMediaPlayer = mediaPlayerRef.value
+            mediaPlayerRef.value = null
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    focusRequest?.let { audioMgr?.abandonAudioFocusRequest(it) }
+                }
+                clearAudioRoutingCompat(audioMgr)
+                audioMgr?.mode = AudioManager.MODE_NORMAL
+            }
+            // Join IO audio writer coroutines before stopping/releasing AudioTrack to avoid concurrent write/release crashes.
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                joinWritersAndReleaseAudioTrack(
+                    writerJobs = listOf(pcmQueueConsumerJob, audioQueueConsumerJob, pendingMp3Job),
+                    onRelease = {
+                        runCatching { pendingMediaPlayer?.stop() }
+                        runCatching { pendingMediaPlayer?.release() }
+                        runCatching {
+                            track?.stop()
+                            track?.release()
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    // WebSocket session lifecycle (reconnects independently without tearing down AudioTrack/AudioFocus)
+    DisposableEffect(agent.id, wsConnectionGeneration) {
+        val sampleRate = VOICE_SAMPLE_RATE_HZ
+        val effectDisposed = AtomicBoolean(false)
         val wsJob = scope.launch(Dispatchers.IO) {
             try {
                 if (reconnectAttempt > 0) {
                     delay(1000L * reconnectAttempt)
                 }
-                if (userEndedCall) return@launch
+                if (effectDisposed.get() || userEndedCall) return@launch
                 val pendingInc = controller.consumePendingIncomingCallId()
                 val session = repository.createVoiceSessionWithPreference(agent.id, incomingCallId = pendingInc)
-                val baseGateway = repository.api.resolveGatewayUrl()?.trimEnd('/').orEmpty()
-                val wsUrl = when {
-                    session.websocketUrl.startsWith("ws://") || session.websocketUrl.startsWith("wss://") -> session.websocketUrl
-                    session.websocketUrl.startsWith("http://") -> "ws://" + session.websocketUrl.removePrefix("http://")
-                    session.websocketUrl.startsWith("https://") -> "wss://" + session.websocketUrl.removePrefix("https://")
-                    else -> {
-                        val wsBase = baseGateway.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
-                        val rel = if (session.websocketUrl.startsWith("/")) session.websocketUrl else "/${session.websocketUrl}"
-                        "$wsBase$rel"
-                    }
+                val baseGateway = repository.api.resolveGatewayUrl()?.trimEnd('/')
+                    ?.takeIf { it.isNotBlank() }
+                    ?: gatewayUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }
+                    ?: GatewayEndpointRouter.resolveGatewayBaseUrl(context)?.trimEnd('/')?.takeIf { it.isNotBlank() }
+                    .orEmpty()
+                val extraAllowedOrigins = if (
+                    CoilImageAuthPolicy.isKnownTailcatLoopback(context, baseGateway) ||
+                    Storage.isTailcatEnabled(context)
+                ) {
+                    CoilImageAuthPolicy.pairedAllowedOrigins(context, baseGateway)
+                } else {
+                    emptyList()
+                }
+                val wsUrl = resolveValidatedVoiceWebsocketUrl(
+                    rawWebsocketUrl = session.websocketUrl,
+                    resolvedGatewayUrl = baseGateway,
+                    extraAllowedOrigins = extraAllowedOrigins
+                ) ?: throw InvalidVoiceSessionException(
+                    if (isZh) "语音会话地址无效或存在安全风险" else "Invalid or untrusted voice WebSocket URL"
+                )
+                val clientSecret = session.clientSecret.trim()
+                if (!isValidVoiceClientSecret(clientSecret)) {
+                    throw InvalidVoiceSessionException(
+                        if (isZh) "语音会话凭证无效" else "Invalid voice session credentials"
+                    )
                 }
 
                 val req = Request.Builder()
                     .url(wsUrl)
-                    .header("Sec-WebSocket-Protocol", "xai-client-secret.${session.clientSecret}")
+                    .header("Sec-WebSocket-Protocol", "xai-client-secret.$clientSecret")
                     .build()
 
                 val ws = repository.api.okHttpClient.newWebSocket(req, object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        if (effectDisposed.get() || userEndedCall) {
+                            runCatching { webSocket.close(1000, "Call disposed") }
+                            return
+                        }
+                        // Assign wsRef.value synchronously inside onOpen BEFORE transitioning phase to LIVE
+                        // so mic capture and turn senders never observe LIVE with a null WebSocket.
+                        wsRef.value = webSocket
                         runCatching {
                             webSocket.send(
                                 buildJsonObject {
@@ -2133,7 +2406,9 @@ private fun VoiceCallSessionContent(
                             )
                         }
                         scope.launch(Dispatchers.Main) {
-                            if (userEndedCall) return@launch
+                            if (effectDisposed.get() || userEndedCall) return@launch
+                            wsRef.value = webSocket
+                            reconnectAttempt = 0
                             phase = VoiceCallPhase.LIVE
                             activity = VoiceCallActivity.QUIET
                             errorLine = null
@@ -2146,11 +2421,12 @@ private fun VoiceCallSessionContent(
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (effectDisposed.get() || userEndedCall) return
                         runCatching {
                             val obj = Json.parseToJsonElement(text).jsonObject
                             val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
                             scope.launch(Dispatchers.Main) {
-                                if (userEndedCall) return@launch
+                                if (effectDisposed.get() || userEndedCall) return@launch
                                 when (type) {
                                     "session.created", "session.updated" -> {
                                         phase = VoiceCallPhase.LIVE
@@ -2440,12 +2716,13 @@ private fun VoiceCallSessionContent(
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         scope.launch(Dispatchers.Main) {
-                            if (userEndedCall) return@launch
+                            if (effectDisposed.get() || userEndedCall) return@launch
                             activity = VoiceCallActivity.QUIET
                             if (reconnectAttempt < 2) {
                                 phase = VoiceCallPhase.RECONNECTING
                                 errorLine = null
                                 reconnectAttempt += 1
+                                wsConnectionGeneration += 1
                             } else {
                                 errorLine = t.message?.takeIf { it.isNotBlank() }
                                     ?: if (isZh) "语音连接失败，请检查网络或 Host 语音配置" else "Voice connection failed"
@@ -2456,7 +2733,7 @@ private fun VoiceCallSessionContent(
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         scope.launch(Dispatchers.Main) {
-                            if (userEndedCall) return@launch
+                            if (effectDisposed.get() || userEndedCall) return@launch
                             val pendingEnding = remoteHangupEndingRef.value
                             if (pendingEnding != null) {
                                 if (!hasPendingAudioPlayback()) {
@@ -2480,19 +2757,32 @@ private fun VoiceCallSessionContent(
                             if (code != 1000 && reconnectAttempt < 2) {
                                 phase = VoiceCallPhase.RECONNECTING
                                 reconnectAttempt += 1
+                                wsConnectionGeneration += 1
                             } else if (phase != VoiceCallPhase.FAILED) {
                                 finalizeRemoteHangup(ending = "remote-closed", showToast = false)
                             }
                         }
                     }
                 })
-                wsRef.value = ws
+                if (effectDisposed.get() || userEndedCall) {
+                    runCatching { ws.close(1000, "Call disposed") }
+                } else if (wsRef.value == null) {
+                    wsRef.value = ws
+                }
+            } catch (e: InvalidVoiceSessionException) {
+                withContext(Dispatchers.Main) {
+                    if (effectDisposed.get() || userEndedCall) return@withContext
+                    errorLine = e.message?.takeIf { it.isNotBlank() }
+                        ?: if (isZh) "语音会话地址无效" else "Invalid voice session endpoint"
+                    phase = VoiceCallPhase.FAILED
+                }
             } catch (e: Throwable) {
                 withContext(Dispatchers.Main) {
-                    if (userEndedCall) return@withContext
+                    if (effectDisposed.get() || userEndedCall) return@withContext
                     if (reconnectAttempt < 2) {
                         phase = VoiceCallPhase.RECONNECTING
                         reconnectAttempt += 1
+                        wsConnectionGeneration += 1
                     } else {
                         errorLine = e.message?.takeIf { it.isNotBlank() }
                             ?: if (isZh) "语音服务不可用" else "Voice service unavailable"
@@ -2503,38 +2793,43 @@ private fun VoiceCallSessionContent(
         }
 
         onDispose {
-            remoteHangupJobRef.value?.cancel()
-            remoteHangupJobRef.value = null
-            remoteHangupEndingRef.value = null
+            effectDisposed.set(true)
             wsJob.cancel()
-            audioQueueGate.advanceGeneration()
-            cancelledResponseTracker.reset()
-            while (audioChunkQueue.tryReceive().isSuccess) {}
-            while (pcmChunkQueue.tryReceive().isSuccess) {}
-            audioQueueConsumerJob.cancel()
-            pcmQueueConsumerJob.cancel()
-            mp3PlaybackJobRef.value?.cancel()
-            mp3PlaybackJobRef.value = null
-            runCatching {
-                wsRef.value?.send(buildJsonObject { put("type", "session.close") }.toString())
-                wsRef.value?.close(1000, "Call disposed")
+            // Do NOT send {"type":"session.close"} here when wsConnectionGeneration increments for an
+            // in-place reconnect; final teardown / agent change is handled by DisposableEffect(agent.id).
+            when (resolveVoiceWsDisposeAction(wsRef.value != null, userEndedCall, isReconnectDispose = true)) {
+                VoiceWsDisposeAction.CLOSE_WITHOUT_SESSION_CLOSE -> {
+                    runCatching { wsRef.value?.close(1000, "Reconnecting") }
+                }
+                VoiceWsDisposeAction.SEND_CLOSE_AND_CLOSE -> {
+                    runCatching {
+                        wsRef.value?.send(buildJsonObject { put("type", "session.close") }.toString())
+                        wsRef.value?.close(1000, "Call disposed")
+                    }
+                }
+                VoiceWsDisposeAction.NO_OP -> Unit
             }
             wsRef.value = null
-            runCatching { mediaPlayerRef.value?.stop() }
-            runCatching { mediaPlayerRef.value?.release() }
-            mediaPlayerRef.value = null
-            runCatching {
-                track?.stop()
-                track?.release()
-            }
-            audioTrackRef.value = null
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    focusRequest?.let { audioMgr?.abandonAudioFocusRequest(it) }
+        }
+    }
+
+    // Placed after DisposableEffect(agent.id, wsConnectionGeneration) so Compose disposes this
+    // first on final teardown / agent switch, sending session.close before wsRef is cleared.
+    DisposableEffect(agent.id) {
+        onDispose {
+            when (resolveVoiceWsDisposeAction(wsRef.value != null, userEndedCall, isReconnectDispose = false)) {
+                VoiceWsDisposeAction.SEND_CLOSE_AND_CLOSE -> {
+                    runCatching {
+                        wsRef.value?.send(buildJsonObject { put("type", "session.close") }.toString())
+                        wsRef.value?.close(1000, "Call disposed")
+                    }
                 }
-                clearAudioRoutingCompat(audioMgr)
-                audioMgr?.mode = AudioManager.MODE_NORMAL
+                VoiceWsDisposeAction.CLOSE_WITHOUT_SESSION_CLOSE -> {
+                    runCatching { wsRef.value?.close(1000, "Call disposed") }
+                }
+                VoiceWsDisposeAction.NO_OP -> Unit
             }
+            wsRef.value = null
         }
     }
 
@@ -2543,7 +2838,7 @@ private fun VoiceCallSessionContent(
     }
 
     // Mic capture coroutine with native AEC + AGC + NS + Client Silence VAD + 3s zero-byte stall watchdog
-    LaunchedEffect(hasPermission, phase) {
+    LaunchedEffect(hasPermission, phase, wsRef.value) {
         if (!hasPermission || phase != VoiceCallPhase.LIVE) return@LaunchedEffect
         val ws = wsRef.value ?: return@LaunchedEffect
         val sampleRate = VOICE_SAMPLE_RATE_HZ
@@ -2679,7 +2974,8 @@ private fun VoiceCallSessionContent(
                 haptics.tick()
                 errorLine = null
                 phase = VoiceCallPhase.CONNECTING
-                reconnectAttempt += 1
+                reconnectAttempt = 0
+                wsConnectionGeneration += 1
             },
             onOpenMicSettings = {
                 runCatching {
@@ -4141,19 +4437,81 @@ private fun formatSpeedLabel(speed: Float): String {
     }
 }
 
+internal suspend fun joinWritersAndReleaseAudioTrack(
+    writerJobs: List<Job?>,
+    timeoutMs: Long = 2_000L,
+    onRelease: () -> Unit
+) {
+    try {
+        withTimeoutOrNull(timeoutMs) {
+            writerJobs.forEach { it?.join() }
+        }
+    } finally {
+        onRelease()
+    }
+}
+
+internal fun isBluetoothCommunicationDeviceType(type: Int): Boolean =
+    type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+        type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+        type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+
+internal fun isWiredCommunicationDeviceType(type: Int): Boolean =
+    type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+        type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+        type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+
+internal fun selectCommunicationDeviceType(
+    availableTypes: List<Int>,
+    route: VoiceAudioRoute
+): Int? {
+    val priorityOrder = when (route) {
+        VoiceAudioRoute.BLUETOOTH -> listOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        )
+        VoiceAudioRoute.EARPIECE -> listOf(
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        )
+        VoiceAudioRoute.SPEAKER -> listOf(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        )
+    }
+    for (candidate in priorityOrder) {
+        if (availableTypes.contains(candidate)) return candidate
+    }
+    return null
+}
+
 private fun hasBluetoothCommunicationDevice(audioMgr: AudioManager?): Boolean {
     if (audioMgr == null) return false
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         runCatching {
-            audioMgr.availableCommunicationDevices.any {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                    it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
-            }
+            audioMgr.availableCommunicationDevices.any { isBluetoothCommunicationDeviceType(it.type) }
         }.getOrDefault(false)
     } else {
         @Suppress("DEPRECATION")
         runCatching { audioMgr.isBluetoothScoAvailableOffCall }.getOrDefault(false)
+    }
+}
+
+private fun hasWiredCommunicationDevice(audioMgr: AudioManager?): Boolean {
+    if (audioMgr == null) return false
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        runCatching {
+            audioMgr.availableCommunicationDevices.any { isWiredCommunicationDeviceType(it.type) }
+        }.getOrDefault(false)
+    } else {
+        @Suppress("DEPRECATION")
+        runCatching { audioMgr.isWiredHeadsetOn }.getOrDefault(false)
     }
 }
 
@@ -4162,14 +4520,8 @@ private fun applyAudioRoutingCompat(audioMgr: AudioManager?, route: VoiceAudioRo
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         runCatching {
             val devices = audioMgr.availableCommunicationDevices
-            val target = when (route) {
-                VoiceAudioRoute.BLUETOOTH -> devices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                } ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                VoiceAudioRoute.SPEAKER -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                VoiceAudioRoute.EARPIECE -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
-            }
+            val targetType = selectCommunicationDeviceType(devices.map { it.type }, route)
+            val target = targetType?.let { wanted -> devices.firstOrNull { it.type == wanted } }
             if (target != null) {
                 audioMgr.setCommunicationDevice(target)
             } else {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RokBotCheckbox } from '@/components/common/RokBotCheckbox';
 import {
   ArrowLeft,
@@ -43,6 +43,18 @@ export interface ConnectLinkParams {
   theme?: 'light' | 'dark';
 }
 
+export function isValidConnectUrl(targetUrl: string): boolean {
+  const trimmed = (targetUrl || '').trim();
+  if (!trimmed) return false;
+  if (looksLikeTailcatAddress(trimmed)) return true;
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function parseConnectDeepLink(rawUri: string): ConnectLinkParams | null {
   if (typeof rawUri !== 'string') return null;
   const trimmed = rawUri.trim();
@@ -61,15 +73,7 @@ export function parseConnectDeepLink(rawUri: string): ConnectLinkParams | null {
     return null;
   }
   const targetUrl = parsed.searchParams.get('url')?.trim() || parsed.searchParams.get('tailcat')?.trim();
-  if (!targetUrl) return null;
-  if (!looksLikeTailcatAddress(targetUrl)) {
-    try {
-      const u = new URL(targetUrl);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    } catch {
-      return null;
-    }
-  }
+  if (!targetUrl || !isValidConnectUrl(targetUrl)) return null;
   const themeRaw = parsed.searchParams.get('theme')?.trim().toLowerCase();
   const autoRaw = parsed.searchParams.get('auto')?.trim().toLowerCase();
   const tailcatParam = parsed.searchParams.get('tailcat')?.trim();
@@ -86,6 +90,32 @@ export function parseConnectDeepLink(rawUri: string): ConnectLinkParams | null {
   };
 }
 
+export function parseConnectFromSearch(search: string): ConnectLinkParams | null {
+  if (!search) return null;
+  const params = new URLSearchParams(search);
+  const connectParam = params.get('connect');
+  if (connectParam) {
+    return parseConnectDeepLink(connectParam);
+  }
+  const rawUrl = params.get('url')?.trim() || params.get('tailcat')?.trim();
+  if (!rawUrl || !isValidConnectUrl(rawUrl)) return null;
+  const autoRaw = params.get('auto')?.trim().toLowerCase();
+  const themeRaw = params.get('theme')?.trim().toLowerCase();
+  const username = params.get('username')?.trim();
+  const password = params.get('password');
+  const tailcatParam = params.get('tailcat')?.trim();
+  const tab = params.get('tab')?.trim();
+  return {
+    url: rawUrl,
+    ...(tailcatParam ? { tailcat: tailcatParam } : looksLikeTailcatAddress(rawUrl) ? { tailcat: rawUrl } : {}),
+    ...(username ? { username } : {}),
+    ...(password ? { password } : {}),
+    ...(autoRaw === '1' || autoRaw === 'true' ? { auto: true } : {}),
+    ...(tab ? { tab } : {}),
+    ...(themeRaw === 'light' || themeRaw === 'dark' ? { theme: themeRaw } : {}),
+  };
+}
+
 function defaultHostUrl(): string {
   if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
     return window.location.origin;
@@ -93,13 +123,9 @@ function defaultHostUrl(): string {
   return '';
 }
 
-function hasAutoOrDeepLinkInUrl(): boolean {
+function hasConnectParamsInUrl(): boolean {
   if (typeof window === 'undefined') return false;
-  const params = new URLSearchParams(window.location.search);
-  const auto = params.get('auto')?.trim().toLowerCase();
-  if (auto === '1' || auto === 'true') return true;
-  if (params.get('connect') || params.get('url')) return true;
-  return false;
+  return parseConnectFromSearch(window.location.search) !== null;
 }
 
 export const LoginPage: React.FC = () => {
@@ -132,7 +158,7 @@ export const LoginPage: React.FC = () => {
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [stage, setStage] = useState<'welcome' | 'login'>(() =>
-    authenticated || pendingConnectLink || hasAutoOrDeepLinkInUrl() ? 'login' : 'welcome',
+    authenticated || pendingConnectLink || hasConnectParamsInUrl() ? 'login' : 'welcome',
   );
   const [hostUrl, setHostUrl] = useState(defaultHostUrl);
   const [username, setUsername] = useState('');
@@ -144,11 +170,18 @@ export const LoginPage: React.FC = () => {
   const [succeeded, setSucceeded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedOpen, setSavedOpen] = useState(true);
-
-  const autoLoggedInRef = useRef(false);
+  const [pendingConnectRequest, setPendingConnectRequest] = useState<ConnectLinkParams | null>(() =>
+    typeof window !== 'undefined' ? parseConnectFromSearch(window.location.search) : null,
+  );
 
   const runPasswordLogin = useCallback(
-    async (targetUrl: string, user: string, pass: string, useTailcat?: boolean) => {
+    async (
+      targetUrl: string,
+      user: string,
+      pass: string,
+      useTailcat?: boolean,
+      postLoginTab?: string,
+    ) => {
       if (!pass) {
         setError(bi('请输入密码', 'Please enter password', lang));
         return;
@@ -166,7 +199,13 @@ export const LoginPage: React.FC = () => {
           ...(user.trim() ? { username: user.trim() } : {}),
         });
         setSucceeded(true);
+        setPendingConnectRequest(null);
         await Promise.all([refreshHostContext(), useRosterStore.getState().loadAgents()]);
+        if (postLoginTab === 'connectors') {
+          useUiStore.getState().openConnectors('catalog');
+        } else if (postLoginTab === 'settings') {
+          useUiStore.getState().openSettings('account');
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : bi('登录失败', 'Sign in failed', lang));
       } finally {
@@ -176,57 +215,46 @@ export const LoginPage: React.FC = () => {
     [lang, pair, preferTailcat, refreshHostContext],
   );
 
-  // Apply pending desktop deep-link stored by App.tsx on cold start
+  const applyExternalConnectPrefill = useCallback(
+    (connect: ConnectLinkParams) => {
+      if (!isValidConnectUrl(connect.url)) return;
+      setStage('login');
+      if (connect.theme) setAppearance(connect.theme);
+      setHostUrl(connect.url);
+      if (connect.tailcat || looksLikeTailcatAddress(connect.url)) {
+        setPreferTailcat(true);
+      }
+      setUsername(connect.username ?? '');
+      setPassword(connect.password ?? '');
+      setError(null);
+      setPendingConnectRequest(connect);
+    },
+    [setAppearance],
+  );
+
+  // Apply pending desktop deep-link stored by App.tsx (prefill + explicit confirmation, never auto-pair)
   useEffect(() => {
     if (!pendingConnectLink) return;
-    setStage('login');
-    if (pendingConnectLink.theme) setAppearance(pendingConnectLink.theme);
-    setHostUrl(pendingConnectLink.url);
-    if (pendingConnectLink.username) setUsername(pendingConnectLink.username);
-    if (pendingConnectLink.password) setPassword(pendingConnectLink.password);
-    if (pendingConnectLink.auto && pendingConnectLink.password && !autoLoggedInRef.current) {
-      autoLoggedInRef.current = true;
-      void runPasswordLogin(
-        pendingConnectLink.url,
-        pendingConnectLink.username || 'admin',
-        pendingConnectLink.password,
-      );
-    }
+    applyExternalConnectPrefill(pendingConnectLink);
     setPendingConnectLink(null);
-  }, [pendingConnectLink, runPasswordLogin, setAppearance, setPendingConnectLink]);
+  }, [pendingConnectLink, applyExternalConnectPrefill, setPendingConnectLink]);
 
-  // Parse `?connect=` or `?url=...&username=...` on mount + handle desktop deep-link
+  // Parse `?connect=` or `?url=...&username=...` on mount + scrub credentials from URL + handle desktop deep-link (prefill only)
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const connectParam = params.get('connect');
-    const parsedConnect = connectParam
-      ? parseConnectDeepLink(connectParam)
-      : params.get('url')
-        ? {
-            url: params.get('url')!,
-            username: params.get('username') ?? undefined,
-            password: params.get('password') ?? undefined,
-            auto: params.get('auto') === '1' || params.get('auto') === 'true',
-            theme: (params.get('theme') === 'dark' || params.get('theme') === 'light'
-              ? params.get('theme')
-              : undefined) as 'light' | 'dark' | undefined,
-          }
-        : null;
-
+    const parsedConnect = parseConnectFromSearch(window.location.search);
     if (parsedConnect) {
-      setStage('login');
-      if (parsedConnect.theme) setAppearance(parsedConnect.theme);
-      setHostUrl(parsedConnect.url);
-      if (parsedConnect.username) setUsername(parsedConnect.username);
-      if (parsedConnect.password) setPassword(parsedConnect.password);
-      if (parsedConnect.auto && parsedConnect.password && !autoLoggedInRef.current) {
-        autoLoggedInRef.current = true;
-        void runPasswordLogin(
-          parsedConnect.url,
-          parsedConnect.username || 'admin',
-          parsedConnect.password,
-        );
+      applyExternalConnectPrefill(parsedConnect);
+    }
+    if (window.location.search) {
+      const params = new URLSearchParams(window.location.search);
+      if (params.has('password') || params.has('token') || params.has('connect')) {
+        params.delete('password');
+        params.delete('token');
+        params.delete('connect');
+        const nextQuery = params.toString();
+        const cleanUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState(null, '', cleanUrl);
       }
     }
 
@@ -234,17 +262,10 @@ export const LoginPage: React.FC = () => {
     if (!bridge) return;
     return bridge.navigation.onDeepLink((link) => {
       if (link.kind === 'connect') {
-        setStage('login');
-        if (link.theme) setAppearance(link.theme);
-        setHostUrl(link.url);
-        if (link.username) setUsername(link.username);
-        if (link.password) setPassword(link.password);
-        if (link.auto && link.password) {
-          void runPasswordLogin(link.url, link.username || 'admin', link.password);
-        }
+        applyExternalConnectPrefill(link);
       }
     });
-  }, [runPasswordLogin, setAppearance]);
+  }, [applyExternalConnectPrefill]);
 
   const cycleAppearance = () => {
     const order: AppearanceMode[] = ['auto', 'light', 'dark'];
@@ -287,7 +308,43 @@ export const LoginPage: React.FC = () => {
       return;
     }
     const isTailcatUrl = looksLikeTailcatAddress(trimmedHost);
-    await runPasswordLogin(trimmedHost, username, password, isTailcatUrl ? true : preferTailcat);
+    await runPasswordLogin(
+      trimmedHost,
+      username,
+      password,
+      isTailcatUrl ? true : preferTailcat,
+      pendingConnectRequest?.tab,
+    );
+  };
+
+  const handleConfirmConnect = async () => {
+    setError(null);
+    const trimmedHost = hostUrl.trim();
+    if (!trimmedHost) {
+      setError(bi('请输入 Host 地址或 Tailcat 链接', 'Please enter Host address or Tailcat link', lang));
+      return;
+    }
+    const isTailcatUrl = looksLikeTailcatAddress(trimmedHost);
+    const effectiveUsername = username.trim()
+      ? username.trim()
+      : pendingConnectRequest?.auto
+        ? 'admin'
+        : '';
+    await runPasswordLogin(
+      trimmedHost,
+      effectiveUsername,
+      password,
+      isTailcatUrl ? true : preferTailcat,
+      pendingConnectRequest?.tab,
+    );
+  };
+
+  const handleDismissConnectRequest = () => {
+    setPendingConnectRequest(null);
+    setHostUrl(defaultHostUrl());
+    setUsername('');
+    setPassword('');
+    setError(null);
   };
 
   const handleSwitchSaved = async (accountId: string) => {
@@ -672,6 +729,78 @@ export const LoginPage: React.FC = () => {
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          {pendingConnectRequest && (
+            <div
+              data-testid="login-connect-confirm-banner"
+              role="region"
+              aria-label={bi('确认连接到此 Host', 'Confirm Host Connection', lang)}
+              className="rounded-[16px] border border-amber-500/35 bg-amber-500/10 p-3.5 space-y-2.5"
+            >
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-[13px] font-semibold text-[var(--rok-text-primary)] m-0">
+                    {bi('确认连接到此 Host', 'Confirm Host Connection', lang)}
+                  </p>
+                  <p className="text-[12px] text-[var(--rok-text-secondary)] leading-relaxed m-0">
+                    {pendingConnectRequest.auto
+                      ? bi(
+                          '外部链接请求自动登录以下 Host。为保障安全，已暂停自动登录，请核对地址与账号无误后确认连接。',
+                          'An external link requested automatic sign-in. Auto-connect was paused for your confirmation — verify the Host address and account before connecting.',
+                          lang,
+                        )
+                      : bi(
+                          '已从链接预填连接参数，请核对 Host 地址无误后再确认连接。',
+                          'Connection parameters were prefilled from an external link. Verify the Host address before connecting.',
+                          lang,
+                        )}
+                  </p>
+                  <div className="rounded-[10px] bg-[var(--rok-bg-card)]/80 border border-[var(--rok-border-subtle)] px-2.5 py-1.5 text-[12px] space-y-0.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Globe className="w-3.5 h-3.5 text-[var(--rok-text-muted)] shrink-0" />
+                      <code
+                        data-testid="login-connect-confirm-url"
+                        className="font-mono text-[12px] text-[var(--rok-text-primary)] truncate"
+                      >
+                        {hostUrl.trim() || pendingConnectRequest.url}
+                      </code>
+                    </div>
+                    {(username.trim() || pendingConnectRequest.username) && (
+                      <div className="text-[11.5px] text-[var(--rok-text-muted)] truncate pl-5">
+                        @{username.trim() || pendingConnectRequest.username}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  data-testid="login-connect-cancel-btn"
+                  onClick={handleDismissConnectRequest}
+                  disabled={submitting}
+                  className="h-8 px-3 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-xs font-medium text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] transition disabled:opacity-50 cursor-pointer"
+                >
+                  {bi('取消', 'Cancel', lang)}
+                </button>
+                <button
+                  type="button"
+                  data-testid="login-connect-confirm-btn"
+                  onClick={() => void handleConfirmConnect()}
+                  disabled={submitting}
+                  className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold flex items-center gap-1.5 hover:opacity-90 transition disabled:opacity-50 cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>
+                    {submitting
+                      ? bi('正在连接…', 'Connecting…', lang)
+                      : bi('确认并连接', 'Confirm & Connect', lang)}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Pure Host URL input (zero /health probe) */}
           <div>
             <div className="flex items-center justify-between mb-1.5">

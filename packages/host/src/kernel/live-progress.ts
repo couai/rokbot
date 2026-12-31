@@ -144,11 +144,15 @@ export function getSessionProjection(deps: {
     plan: deps.planMode.get(agentId),
     goal: deps.db.getAgentGoal(agentId),
     workingState: deps.workingState.get(agentId),
-    activeSubagents: deps.listSubagents(agentId).map((sub) => {
-      const live = deps.subagentLiveActivity.get(sub.id);
-      return live ? { ...sub, currentActivity: live.activity } : sub;
-    }),
-    backgroundJobs: deps.backgroundJobs.listJobs(agentId),
+    activeSubagents: deps
+      .listSubagents(agentId)
+      .filter((sub) => sub.status === 'running')
+      .map((sub) => {
+        const live = deps.subagentLiveActivity.get(sub.id);
+        const title = summarizeTaskIntent(sub.prompt, 48) || sub.prompt.slice(0, 120);
+        return live ? { ...sub, title, currentActivity: live.activity } : { ...sub, title };
+      }),
+    backgroundJobs: deps.backgroundJobs.listJobs(agentId).filter((job) => job.status === 'running'),
     pendingApprovalsCount: Number(pendingRow?.cnt ?? 0),
     fileSnapshotsCount: Number(snapRow?.cnt ?? 0),
     recentSpans: deps.tracer.getRecentSpans(30, agentId),

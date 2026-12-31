@@ -167,6 +167,7 @@ describe('harness v3: fs guard, atomic patch/rollback, OS sandbox, idle compacti
     ledger.updateTurnProgress(k1, { lastActivity: 'box_read_file', toolCallCount: 1 });
     const k2 = ledger.beginTurn('main', 'w2', 'deploy app', Date.now(), { runnerId: 'r-dead' });
     ledger.updateTurnProgress(k2, { lastActivity: 'box_write_file', toolCallCount: 1 });
+    await ledger.drainMirror();
     expect(fs.existsSync(mirrorPath)).toBe(true);
     const orphans = ledger.detectOrphanedEntries(new Set(['r-alive']));
     expect(orphans.length).toBe(2);

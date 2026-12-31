@@ -8,6 +8,7 @@ import type { AgentMessages } from './agent-messages.js';
 import { groupRelayNotice, type GroupOrchestrator } from './group-orchestrator.js';
 import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import type { ToolRunnerHooks } from './tools.js';
+import { shouldKeepExplicitReplyTo } from './turn-kickoff.js';
 import type { TurnLifecycle } from './turn-lifecycle.js';
 import type { RunHiddenTurn } from './turn-queue.js';
 import { parseSendToUserReason } from './worker-wakeup-policy.js';
@@ -51,8 +52,18 @@ export function createToolEventHooks(deps: {
         return { ok: true, suppressedSilent: true, endTurn: true };
       }
       const validatedReason = parseSendToUserReason(reason);
-      const resolvedReplyTo = replyTo || defaultReplyTo;
       const ag = deps.db.getAgentRecord(agentId);
+      const isGroup = Boolean(ag?.isGroup);
+      let resolvedReplyTo: string | undefined;
+      if (replyTo) {
+        if (shouldKeepExplicitReplyTo(deps.db, agentId, replyTo, { requestId, isGroup })) {
+          resolvedReplyTo = replyTo;
+        }
+      } else if (defaultReplyTo && !isGroup) {
+        if (shouldKeepExplicitReplyTo(deps.db, agentId, defaultReplyTo, { requestId, isGroup: false })) {
+          resolvedReplyTo = defaultReplyTo;
+        }
+      }
       const ownerId = ag?.ownerUserId ?? userId;
       const entry = deps.db.appendTranscriptEntry(agentId, {
         kind: 'send-message',

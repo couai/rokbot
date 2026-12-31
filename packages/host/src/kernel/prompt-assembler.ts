@@ -1,6 +1,7 @@
 import type { HostDatabase } from '../storage/db.js';
 import { buildBotSections } from './prompt/bot-context.js';
 import { buildCohortSections } from './prompt/cohort.js';
+import { scenarioModelOverrideDirective } from './prompt/directives.js';
 import { buildRuntimeSections } from './prompt/runtime-context.js';
 import { hashPromptSections, RUNTIME_CONTEXT_SECTION_KEYS } from './prompt/sections.js';
 import { PromptSettingsStore } from './prompt/settings-store.js';
@@ -67,6 +68,15 @@ export class PromptAssembler {
     }
     sections.push(...bot.sections, ...runtime);
 
+    const scenarioNote = scenarioModelOverrideDirective(cohort.modelCfg, speaker.id, params.scenario);
+    if (scenarioNote) {
+      sections.push({
+        tier: 'conversation',
+        key: 'scenario_model_identity',
+        content: scenarioNote,
+      });
+    }
+
     const sessionLines = [
       '## Current session',
       params.voiceCallMode
@@ -106,7 +116,9 @@ export function isCrossTaskVolatileSection(
   section: PromptSection,
   opts: { boxMode?: string; isGroup?: boolean; voiceCallMode?: boolean },
 ): boolean {
-  if (section.key === 'timezone' || section.key === 'agent_directory') return true;
+  if (section.key === 'timezone' || section.key === 'agent_directory' || section.key === 'synced_attachments') {
+    return true;
+  }
   if (section.key === 'remote_box') return opts.boxMode !== 'none';
   // Group chats and live voice calls keep their Mode header in messages[0] for
   // router/eval speaker identification; DMs carry per-task speaker IDs in the tail.
@@ -125,6 +137,7 @@ export function hasEmbeddedVolatileSection(
 ): boolean {
   if (/^## Current date & time zone\s*$/m.test(systemPrompt)) return true;
   if (/^## Agent directory\s*$/m.test(systemPrompt)) return true;
+  if (/^## Turn attachments synced to Box\s*$/m.test(systemPrompt)) return true;
   if (opts.boxMode !== 'none' && VOLATILE_BOX_HEADINGS_RE.test(systemPrompt)) return true;
   if (!opts.isGroup && !opts.voiceCallMode && /^## Current session\s*$/m.test(systemPrompt)) return true;
   return false;

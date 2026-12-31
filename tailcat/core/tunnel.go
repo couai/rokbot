@@ -45,17 +45,20 @@ type State struct {
 	Error     string `json:"error,omitempty"`
 }
 
+const defaultMaxTrackedConnections = 1024
+
 type Tunnel struct {
-	mu          sync.Mutex
-	state       State
-	Identity    *tailcat.PrivateKey
-	ctx         context.Context
-	cancel      context.CancelFunc
-	listener    net.Listener
-	client      *tailcat.Client
-	server      *tailcat.Server
-	connections map[net.Conn]bool
-	closed      bool
+	mu             sync.Mutex
+	state          State
+	Identity       *tailcat.PrivateKey
+	ctx            context.Context
+	cancel         context.CancelFunc
+	listener       net.Listener
+	client         *tailcat.Client
+	server         *tailcat.Server
+	connections    map[net.Conn]bool
+	maxConnections int
+	closed         bool
 }
 
 // ParseLink never performs network I/O or DNS resolution.
@@ -316,14 +319,31 @@ func discard(format string, args ...any) {
 	}
 }
 
+func (t *Tunnel) maxTrackedConnections() int {
+	if t.maxConnections > 0 {
+		return t.maxConnections
+	}
+	return defaultMaxTrackedConnections
+}
+
 func (t *Tunnel) track(c net.Conn) bool {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.closed {
+		t.mu.Unlock()
+		c.Close()
+		return false
+	}
+	if t.connections == nil {
+		t.connections = map[net.Conn]bool{}
+	}
+	if len(t.connections) >= t.maxTrackedConnections() {
+		t.mu.Unlock()
+		discard("connection limit reached (%d), rejecting connection", t.maxTrackedConnections())
 		c.Close()
 		return false
 	}
 	t.connections[c] = true
+	t.mu.Unlock()
 	return true
 }
 func (t *Tunnel) untrack(c net.Conn) { c.Close(); t.mu.Lock(); delete(t.connections, c); t.mu.Unlock() }
@@ -336,7 +356,13 @@ func (t *Tunnel) accept(listener net.Listener, dial func(context.Context) (net.C
 			return
 		}
 		if !t.track(c) {
-			return
+			t.mu.Lock()
+			closed := t.closed
+			t.mu.Unlock()
+			if closed {
+				return
+			}
+			continue
 		}
 		t.mu.Lock()
 		t.state.Accepted++

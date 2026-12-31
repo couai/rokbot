@@ -54,14 +54,35 @@ export function resolveDockerSocketPath(opts: {
   return null;
 }
 
+export const MAX_DOCKER_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_NDJSON_LINE_BYTES = 1024 * 1024;
+const MAX_PULL_TAIL_LINES = 128;
+const MAX_PULL_RETAINED_BYTES = 1024 * 1024;
+
 export function requestDockerSocket(
   socketPath: string,
   method: string,
   apiPath: string,
-  opts: { body?: unknown; timeoutMs?: number; rawStream?: boolean },
+  opts: { body?: unknown; timeoutMs?: number; rawStream?: boolean; maxResponseBytes?: number },
 ): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
     const payload = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+    const maxBytes =
+      typeof opts.maxResponseBytes === 'number' && Number.isFinite(opts.maxResponseBytes) && opts.maxResponseBytes > 0
+        ? Math.floor(opts.maxResponseBytes)
+        : MAX_DOCKER_RESPONSE_BYTES;
+    let settled = false;
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const finishResolve = (res: { status: number; text: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+
     const req = http.request(
       {
         socketPath,
@@ -76,23 +97,110 @@ export function requestDockerSocket(
         timeout: opts.timeoutMs ?? 20_000,
       },
       (res) => {
+        const status = res.statusCode ?? 0;
+        if (opts.rawStream) {
+          const lineCapBytes = Math.min(maxBytes, MAX_NDJSON_LINE_BYTES);
+          const retainedCapBytes = Math.min(maxBytes, MAX_PULL_RETAINED_BYTES);
+          const tailLines: string[] = [];
+          const errorLines: string[] = [];
+          let tailBytes = 0;
+          let errorBytes = 0;
+          let pendingLine = '';
+          let non2xxBytes = 0;
+          const non2xxChunks: Buffer[] = [];
+
+          const pushTailLine = (line: string) => {
+            if (!line) return;
+            if (line.includes('"errorDetail"') || line.includes('"error":')) {
+              try {
+                const parsed = JSON.parse(line) as { error?: string; errorDetail?: { message?: string } };
+                if (parsed.error || parsed.errorDetail?.message) {
+                  if (errorBytes + line.length <= retainedCapBytes) {
+                    errorLines.push(line);
+                    errorBytes += line.length + 1;
+                  }
+                  return;
+                }
+              } catch {
+                // fall through to normal tail ring
+              }
+            }
+            if (line.length > retainedCapBytes) return;
+            tailLines.push(line);
+            tailBytes += line.length + 1;
+            while (tailLines.length > MAX_PULL_TAIL_LINES || tailBytes > retainedCapBytes) {
+              const dropped = tailLines.shift();
+              if (!dropped) break;
+              tailBytes -= dropped.length + 1;
+            }
+          };
+
+          res.on('data', (chunk: Buffer) => {
+            if (settled) return;
+            if (status < 200 || status >= 300) {
+              const remaining = retainedCapBytes - non2xxBytes;
+              if (remaining > 0) {
+                const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+                non2xxChunks.push(slice);
+                non2xxBytes += slice.length;
+              }
+              return;
+            }
+            pendingLine += chunk.toString('utf8');
+            let nlIdx = pendingLine.indexOf('\n');
+            while (nlIdx !== -1) {
+              const line = pendingLine.slice(0, nlIdx).trim();
+              pendingLine = pendingLine.slice(nlIdx + 1);
+              pushTailLine(line);
+              nlIdx = pendingLine.indexOf('\n');
+            }
+            if (Buffer.byteLength(pendingLine, 'utf8') > lineCapBytes) {
+              const err = new Error(`Docker Engine API stream line exceeded ${lineCapBytes} bytes: ${method} ${apiPath}`);
+              req.destroy(err);
+              finishReject(err);
+            }
+          });
+          res.on('end', () => {
+            if (status < 200 || status >= 300) {
+              finishResolve({ status, text: Buffer.concat(non2xxChunks).toString('utf8') });
+              return;
+            }
+            if (pendingLine.trim()) {
+              pushTailLine(pendingLine.trim());
+            }
+            const combined = [...tailLines, ...errorLines];
+            finishResolve({ status, text: combined.join('\n') });
+          });
+          res.on('error', finishReject);
+          return;
+        }
+
         const chunks: Buffer[] = [];
+        let totalBytes = 0;
         res.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          totalBytes += chunk.length;
+          if (totalBytes > maxBytes) {
+            const err = new Error(`Docker Engine API response exceeded ${maxBytes} bytes: ${method} ${apiPath}`);
+            req.destroy(err);
+            finishReject(err);
+            return;
+          }
           chunks.push(chunk);
         });
         res.on('end', () => {
-          resolve({
-            status: res.statusCode ?? 0,
+          finishResolve({
+            status,
             text: Buffer.concat(chunks).toString('utf8'),
           });
         });
-        res.on('error', reject);
+        res.on('error', finishReject);
       },
     );
     req.on('timeout', () => {
       req.destroy(new Error(`Docker Engine API timeout: ${method} ${apiPath}`));
     });
-    req.on('error', reject);
+    req.on('error', finishReject);
     if (payload) req.write(payload);
     req.end();
   });

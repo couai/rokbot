@@ -191,23 +191,60 @@ function extractTarGzSafe(tarGzBuf, destDir) {
   }
 }
 
-export async function downloadHostBundle(home, { updatesUrl = DEFAULT_UPDATES_URL, onProgress } = {}) {
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+}
+
+export function validateHostDownloadUrl(rawUrl, { allowUnverified = false, label = 'Host 下载地址' } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    fail(`${label}无效：${rawUrl}`);
+  }
+  if (parsed.username || parsed.password) {
+    fail(`${label}不允许包含内嵌凭据：${parsed.protocol}//${parsed.host}`);
+  }
+  if (parsed.protocol === 'https:') {
+    return parsed.href;
+  }
+  if (parsed.protocol === 'http:' && (isLoopbackHostname(parsed.hostname) || allowUnverified)) {
+    return parsed.href;
+  }
+  fail(`${label}必须使用 HTTPS（收到 ${parsed.protocol}//${parsed.host}）`);
+}
+
+export async function downloadHostBundle(
+  home,
+  { updatesUrl = DEFAULT_UPDATES_URL, allowUnverified = false, fetchImpl = globalThis.fetch, onProgress } = {},
+) {
   const base = updatesUrl.replace(/\/+$/, '');
   onProgress?.(`读取清单 ${base}/host.json ...`);
-  const mfRes = await fetch(`${base}/host.json`, { signal: AbortSignal.timeout(15_000) });
+  const mfRes = await fetchImpl(`${base}/host.json`, { signal: AbortSignal.timeout(15_000) });
   if (!mfRes.ok) fail(`无法获取 Host 清单（HTTP ${mfRes.status}）：${base}/host.json`);
   const manifest = await mfRes.json();
+  if (!manifest || typeof manifest !== 'object') fail('Host 清单格式无效');
   const version = String(manifest.version || manifest.versionName || '').trim();
-  const downloadUrl = String(manifest.downloadUrl || manifest.url || '').trim();
-  const expectedSha = String(manifest.sha256 || '').trim().toLowerCase();
-  if (!version || !downloadUrl) fail('Host 清单缺少 version 或 downloadUrl');
+  const rawDownloadUrl = String(manifest.downloadUrl || manifest.url || '').trim();
+  const rawSha = String(manifest.sha256 || '').trim();
+  if (!version || !rawDownloadUrl) fail('Host 清单缺少 version 或 downloadUrl');
+
+  const downloadUrl = validateHostDownloadUrl(rawDownloadUrl, { allowUnverified });
+  if (!allowUnverified && !/^[a-f0-9]{64}$/i.test(rawSha)) {
+    fail('Host 清单缺少有效的 64 位 SHA-256 校验值（sha256）');
+  }
+  const expectedSha = rawSha.toLowerCase();
 
   onProgress?.(`下载 RokBot Host v${version} ...`);
-  const tarRes = await fetch(downloadUrl, { signal: AbortSignal.timeout(120_000) });
+  const tarRes = await fetchImpl(downloadUrl, { signal: AbortSignal.timeout(120_000) });
   if (!tarRes.ok) fail(`下载 Host 安装包失败（HTTP ${tarRes.status}）`);
+  if (tarRes.url) {
+    validateHostDownloadUrl(tarRes.url, { allowUnverified });
+  }
   const buf = Buffer.from(await tarRes.arrayBuffer());
   const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
-  if (/^[a-f0-9]{64}$/.test(expectedSha) && actualSha !== expectedSha) {
+  if (!allowUnverified && actualSha !== expectedSha) {
     fail(`Host 安装包 SHA-256 校验失败（期望 ${expectedSha.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`);
   }
 

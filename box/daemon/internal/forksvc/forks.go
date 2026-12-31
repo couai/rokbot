@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"rokbot.dev/boxd/internal/execsvc"
@@ -47,20 +48,23 @@ type Config struct {
 }
 
 type forkInstance struct {
-	summary server.ForkSummary
-	execSvc *execsvc.Service
-	srv     *http.Server
-	ln      net.Listener
-	xvnc    *exec.Cmd
-	openbox *exec.Cmd
-	tint2   *exec.Cmd
+	summary  server.ForkSummary
+	execSvc  *execsvc.Service
+	srv      *http.Server
+	ln       net.Listener
+	xvnc     *exec.Cmd
+	openbox  *exec.Cmd
+	tint2    *exec.Cmd
+	tint2Log string
 }
 
 // Manager implements server.ForkManager.
 type Manager struct {
-	cfg   Config
-	mu    sync.Mutex
-	forks map[int]*forkInstance
+	cfg      Config
+	mu       sync.Mutex
+	forks    map[int]*forkInstance
+	creating map[int]chan struct{}
+	closed   bool
 }
 
 // NewManager creates a fork Manager and initializes the VNC token file with
@@ -79,8 +83,9 @@ func NewManager(cfg Config) *Manager {
 		cfg.XServerCmd = "Xvnc"
 	}
 	m := &Manager{
-		cfg:   cfg,
-		forks: make(map[int]*forkInstance),
+		cfg:      cfg,
+		forks:    make(map[int]*forkInstance),
+		creating: make(map[int]chan struct{}),
 	}
 	_ = m.writeVNCTokensLocked()
 	return m
@@ -96,13 +101,21 @@ func (m *Manager) Stats() (int, int, int) {
 // CloseAll tears down all active forks on daemon shutdown.
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
+	m.closed = true
 	ids := make([]int, 0, len(m.forks))
 	for id := range m.forks {
 		ids = append(ids, id)
 	}
+	waitChs := make([]chan struct{}, 0, len(m.creating))
+	for _, ch := range m.creating {
+		waitChs = append(waitChs, ch)
+	}
 	m.mu.Unlock()
 	for _, id := range ids {
 		_ = m.destroy(id, false)
+	}
+	for _, ch := range waitChs {
+		<-ch
 	}
 }
 
@@ -136,9 +149,13 @@ func (m *Manager) HandleCreate(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return httpx.Errorf(http.StatusServiceUnavailable, httpx.CodeUnavailable, "fork manager is shutting down")
+	}
 	id := 0
 	for n := 1; n <= m.cfg.MaxForks; n++ {
-		if _, used := m.forks[n]; !used {
+		if m.forks[n] == nil && m.creating[n] == nil {
 			id = n
 			break
 		}
@@ -147,11 +164,37 @@ func (m *Manager) HandleCreate(w http.ResponseWriter, r *http.Request) error {
 		m.mu.Unlock()
 		return httpx.Errorf(http.StatusConflict, httpx.CodeConflict, "fork limit (%d) reached", m.cfg.MaxForks)
 	}
+	doneCh := make(chan struct{})
+	m.creating[id] = doneCh
+	m.mu.Unlock()
+
+	committed := false
+	var ln net.Listener
+	var xvncCmd, openboxCmd, tint2Cmd *exec.Cmd
+	var tint2Log string
+	defer func() {
+		if committed {
+			return
+		}
+		if ln != nil {
+			_ = ln.Close()
+		}
+		killProcessGroup(tint2Cmd)
+		killProcessGroup(openboxCmd)
+		killProcessGroup(xvncCmd)
+		if tint2Log != "" {
+			_ = os.Remove(tint2Log)
+		}
+		m.mu.Lock()
+		delete(m.creating, id)
+		close(doneCh)
+		m.mu.Unlock()
+	}()
 
 	port := m.cfg.BasePort + id
-	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", m.cfg.BindHost, port))
+	var err error
+	ln, err = net.Listen("tcp", fmt.Sprintf("%s:%d", m.cfg.BindHost, port))
 	if err != nil {
-		m.mu.Unlock()
 		return fmt.Errorf("listen fork port %d: %w", port, err)
 	}
 	actualPort := ln.Addr().(*net.TCPAddr).Port
@@ -161,15 +204,10 @@ func (m *Manager) HandleCreate(w http.ResponseWriter, r *http.Request) error {
 		forkDir = checked
 	}
 	if err := os.MkdirAll(forkDir, 0o755); err != nil {
-		_ = ln.Close()
-		m.mu.Unlock()
 		return err
 	}
 
 	var displayPtr, tokenPtr *string
-	var xvncCmd *exec.Cmd
-	var openboxCmd *exec.Cmd
-	var tint2Cmd *exec.Cmd
 	var winBackend gui.Backend
 	defaultEnv := map[string]string{"ROKBOT_FORK_ID": strconv.Itoa(id)}
 
@@ -187,14 +225,12 @@ func (m *Manager) HandleCreate(w http.ResponseWriter, r *http.Request) error {
 		case "x11":
 			cmd, serr := startXvnc(m.cfg.XServerCmd, dispNum, width, height)
 			if serr != nil {
-				_ = ln.Close()
-				m.mu.Unlock()
 				return fmt.Errorf("start display %s: %w", disp, serr)
 			}
 			xvncCmd = cmd
 			openboxCmd = startForkOpenbox(disp)
 			applyForkWallpaper(disp)
-			tint2Cmd = startForkTint2(disp, dispNum)
+			tint2Cmd, tint2Log = startForkTint2(disp, dispNum)
 			winBackend = gui.NewX11(disp)
 		}
 	}
@@ -245,16 +281,26 @@ func (m *Manager) HandleCreate(w http.ResponseWriter, r *http.Request) error {
 		CreatedAtMs: time.Now().UnixMilli(),
 	}
 	inst := &forkInstance{
-		summary: summary,
-		execSvc: execSvc,
-		srv:     srv,
-		ln:      ln,
-		xvnc:    xvncCmd,
-		openbox: openboxCmd,
-		tint2:   tint2Cmd,
+		summary:  summary,
+		execSvc:  execSvc,
+		srv:      srv,
+		ln:       ln,
+		xvnc:     xvncCmd,
+		openbox:  openboxCmd,
+		tint2:    tint2Cmd,
+		tint2Log: tint2Log,
 	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return httpx.Errorf(http.StatusServiceUnavailable, httpx.CodeUnavailable, "fork manager is shutting down")
+	}
+	delete(m.creating, id)
 	m.forks[id] = inst
 	_ = m.writeVNCTokensLocked()
+	committed = true
+	close(doneCh)
 	m.mu.Unlock()
 
 	go func() {
@@ -349,22 +395,28 @@ func (m *Manager) destroy(id int, purge bool) error {
 	_ = inst.ln.Close()
 	inst.execSvc.KillAll()
 
-	if inst.tint2 != nil && inst.tint2.Process != nil {
-		_ = inst.tint2.Process.Kill()
-		_, _ = inst.tint2.Process.Wait()
-	}
-	if inst.openbox != nil && inst.openbox.Process != nil {
-		_ = inst.openbox.Process.Kill()
-		_, _ = inst.openbox.Process.Wait()
-	}
-	if inst.xvnc != nil && inst.xvnc.Process != nil {
-		_ = inst.xvnc.Process.Kill()
-		_, _ = inst.xvnc.Process.Wait()
+	killProcessGroup(inst.tint2)
+	killProcessGroup(inst.openbox)
+	killProcessGroup(inst.xvnc)
+	if inst.tint2Log != "" {
+		_ = os.Remove(inst.tint2Log)
 	}
 	if purge && inst.summary.Cwd != "" {
 		_ = os.RemoveAll(inst.summary.Cwd)
 	}
 	return nil
+}
+
+func killProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	_ = cmd.Process.Kill()
+	_, _ = cmd.Process.Wait()
 }
 
 // writeVNCTokensLocked writes websockify's TokenFileConfig lines:
@@ -431,6 +483,7 @@ func startForkOpenbox(disp string) *exec.Cmd {
 	} else {
 		return nil
 	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = scrubbedChildEnv("DISPLAY=" + disp)
 	if err := cmd.Start(); err != nil {
 		return nil
@@ -445,6 +498,7 @@ func applyForkWallpaper(disp string) {
 	if feh, err := exec.LookPath("feh"); err == nil {
 		if _, serr := os.Stat(wp); serr == nil {
 			cmd := exec.CommandContext(ctx, feh, "--no-fehbg", "--bg-scale", wp)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			cmd.Env = scrubbedChildEnv("DISPLAY=" + disp)
 			if cmd.Run() == nil {
 				return
@@ -453,33 +507,48 @@ func applyForkWallpaper(disp string) {
 	}
 	if xset, err := exec.LookPath("xsetroot"); err == nil {
 		cmd := exec.CommandContext(ctx, xset, "-solid", "#1e293b")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Env = scrubbedChildEnv("DISPLAY=" + disp)
 		_ = cmd.Run()
 	}
 }
 
-func startForkTint2(disp string, dispNum int) *exec.Cmd {
+func openTint2Log(dispNum int) (*os.File, string, error) {
+	f, err := os.CreateTemp("", fmt.Sprintf("tint2-%d-*.log", dispNum))
+	if err != nil {
+		return nil, "", err
+	}
+	return f, f.Name(), nil
+}
+
+func startForkTint2(disp string, dispNum int) (*exec.Cmd, string) {
 	bin, err := exec.LookPath("tint2")
 	if err != nil {
-		return nil
+		return nil, ""
 	}
 	const cfgPath = "/etc/xdg/tint2/tint2rc"
 	if _, serr := os.Stat(cfgPath); serr != nil {
-		return nil
+		return nil, ""
 	}
 	// Give Openbox a brief moment to claim the display before mapping the bottom dock.
 	time.Sleep(250 * time.Millisecond)
 	cmd := exec.Command(bin, "-c", cfgPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = scrubbedChildEnv("DISPLAY=" + disp)
-	if f, ferr := os.OpenFile(fmt.Sprintf("/tmp/tint2-%d.log", dispNum), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644); ferr == nil {
+	logPath := ""
+	if f, name, ferr := openTint2Log(dispNum); ferr == nil {
+		logPath = name
 		cmd.Stdout = f
 		cmd.Stderr = f
 		defer f.Close()
 	}
 	if err := cmd.Start(); err != nil {
-		return nil
+		if logPath != "" {
+			_ = os.Remove(logPath)
+		}
+		return nil, ""
 	}
-	return cmd
+	return cmd, logPath
 }
 
 func startXvnc(bin string, dispNum, width, height int) (*exec.Cmd, error) {
@@ -494,6 +563,7 @@ func startXvnc(bin string, dispNum, width, height int) (*exec.Cmd, error) {
 		"-SecurityTypes", "None",
 		"-AlwaysShared",
 	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = scrubbedChildEnv()
 	if err := cmd.Start(); err != nil {
 		return nil, err

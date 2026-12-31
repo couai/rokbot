@@ -84,6 +84,7 @@ import {
 import { isSimplifiedChinese } from '@rokbot/protocol';
 import { LanguageSelect } from '@/components/common/LanguageSelect';
 import { bi, type Lang } from '@/lib/i18n';
+import { getSafeHttpUrl } from '@/lib/url-safety';
 import {
   acquireMicStream,
   listAudioInputDevices,
@@ -259,16 +260,21 @@ export const AccountSettingsPanel: React.FC = () => {
 
   useEffect(() => {
     if (!bridge) return;
+    let cancelled = false;
     void Promise.all([
       bridge.app.getRuntimePreferences?.().catch(() => null),
       bridge.app.getOpenAtLogin?.().catch(() => null),
     ]).then(([rt, login]) => {
+      if (cancelled) return;
       setRuntimePrefs((prev) => ({
         ...prev,
         ...(rt ?? {}),
         ...(typeof login === 'boolean' ? { openAtLogin: login } : {}),
       }));
     });
+    return () => {
+      cancelled = true;
+    };
   }, [bridge]);
   const [pwBusy, setPwBusy] = useState(false);
 
@@ -282,6 +288,11 @@ export const AccountSettingsPanel: React.FC = () => {
         ? window.location.origin
         : 'http://192.168.31.169:18990'),
   );
+  useEffect(() => {
+    if (activeAccount?.gatewayUrl) {
+      setAddHostUrl(activeAccount.gatewayUrl);
+    }
+  }, [activeAccount?.gatewayUrl]);
   const [addUsername, setAddUsername] = useState('');
   const [addPassword, setAddPassword] = useState('');
   const [addBusy, setAddBusy] = useState(false);
@@ -1164,10 +1175,12 @@ export const DesktopQuickAccessSettingsPanel: React.FC = () => {
 
   useEffect(() => {
     if (!bridge) return;
+    let cancelled = false;
     void Promise.all([
       bridge.spotlight?.getPrefs?.().catch(() => null),
       bridge.desktopMount?.getState?.().catch(() => null),
     ]).then(([sp, dm]) => {
+      if (cancelled) return;
       if (sp) {
         setQuickAskPrefs(sp);
         setSpotlightShortcut(sp.shortcut ?? '');
@@ -1180,6 +1193,7 @@ export const DesktopQuickAccessSettingsPanel: React.FC = () => {
       setSpotlightShortcut(sp.shortcut ?? '');
     });
     return () => {
+      cancelled = true;
       unsubMount?.();
       unsubPrefs?.();
     };
@@ -1512,15 +1526,26 @@ export const ModelsSettingsPanel: React.FC = () => {
   const [savingBotId, setSavingBotId] = useState<string | null>(null);
   const scenariosInitRef = React.useRef(false);
   const fetchedCatalogProvsRef = React.useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const loadReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadReqSeqRef.current += 1;
+    };
+  }, []);
 
   const isAdmin = activeAccount?.user?.role === 'admin';
   const hostUrl = activeAccount?.gatewayUrl ? activeAccount.gatewayUrl.replace(/\/+$/, '') : '';
-  const adminPortalUrl = hostUrl ? `${hostUrl}/admin/` : '';
+  const adminPortalUrl = getSafeHttpUrl(hostUrl ? `${hostUrl}/admin/` : '') ?? '';
 
-  const loadFullConfigBestEffort = () => {
+  const loadFullConfigBestEffort = (reqSeq = loadReqSeqRef.current) => {
     void api
       .getModelConfig()
       .then((res) => {
+        if (!mountedRef.current || loadReqSeqRef.current !== reqSeq) return;
         setConfig(res.config);
         setCanConfigure(res.canConfigureModel ?? true);
         if (!scenariosInitRef.current && res.config?.scenarioRoutes && Object.keys(res.config.scenarioRoutes).length > 0) {
@@ -1532,19 +1557,22 @@ export const ModelsSettingsPanel: React.FC = () => {
   };
 
   const load = () => {
+    const reqSeq = ++loadReqSeqRef.current;
     setLoading(true);
     void loadModelSummary()
       .then((summary) => {
+        if (!mountedRef.current || loadReqSeqRef.current !== reqSeq) return;
         if (summary) {
           setLoading(false);
           if (summary.canEditDefaultRoute) {
-            loadFullConfigBestEffort();
+            loadFullConfigBestEffort(reqSeq);
           }
           return;
         }
         return api
           .getModelConfig()
           .then((res) => {
+            if (!mountedRef.current || loadReqSeqRef.current !== reqSeq) return;
             setConfig(res.config);
             setCanConfigure(res.canConfigureModel ?? true);
             if (!scenariosInitRef.current && res.config?.scenarioRoutes && Object.keys(res.config.scenarioRoutes).length > 0) {
@@ -1552,12 +1580,28 @@ export const ModelsSettingsPanel: React.FC = () => {
               setScenariosOpen(true);
             }
           })
-          .catch(() => setCanConfigure(false))
-          .finally(() => setLoading(false));
+          .catch(() => {
+            if (!mountedRef.current || loadReqSeqRef.current !== reqSeq) return;
+            setCanConfigure(false);
+          })
+          .finally(() => {
+            if (!mountedRef.current || loadReqSeqRef.current !== reqSeq) return;
+            setLoading(false);
+          });
+      })
+      .catch(() => {
+        if (!mountedRef.current || loadReqSeqRef.current !== reqSeq) return;
+        setLoading(false);
       });
   };
 
-  useEffect(load, [loadModelSummary]);
+  useEffect(() => {
+    load();
+    return () => {
+      loadReqSeqRef.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadModelSummary]);
 
   useEffect(() => {
     if (!config?.providers?.length) return;
@@ -1643,6 +1687,8 @@ export const ModelsSettingsPanel: React.FC = () => {
               if (getDesktopBridge()) {
                 e.preventDefault();
                 void openHostAdminUrl(activeAccount?.gatewayUrl);
+              } else if (!adminPortalUrl) {
+                e.preventDefault();
               }
             }}
             className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 hover:opacity-90 transition"
@@ -1993,7 +2039,7 @@ export const ModelsSettingsPanel: React.FC = () => {
                       {isAdmin && adminPortalUrl && (
                         <a
                           data-testid="models-admin-reauth-link"
-                          href={`${adminPortalUrl}#models`}
+                          href={getSafeHttpUrl(`${adminPortalUrl}#models`) ?? '#'}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-[11px] font-semibold text-[var(--rok-text-primary)] hover:underline inline-flex items-center gap-0.5"
@@ -3475,7 +3521,12 @@ export const UsageSettingsPanel: React.FC = () => {
         </div>
 
         <div className="p-3 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)]">
-          <div className="text-[11px] text-[var(--rok-text-muted)]">{bi('首字延迟 (TTFT)', 'TTFT', lang)}</div>
+          <div
+            className="text-[11px] text-[var(--rok-text-muted)]"
+            title={bi('首次可见输出延迟（不含思考缓冲阶段）', 'Time to first visible output (excludes buffered reasoning)', lang)}
+          >
+            {bi('首字延迟 (TTFT)', 'TTFT', lang)}
+          </div>
           <div className="text-[16px] font-bold font-mono tabular-nums mt-0.5">{formatLatencyMs(totals.avgTtftMs)}</div>
           <div className="text-[10.5px] text-[var(--rok-text-muted)] tabular-nums mt-0.5">
             P50 {formatLatencyMs(totals.p50TtftMs)}
@@ -3747,6 +3798,7 @@ export const UsageSettingsPanel: React.FC = () => {
               const reqOutputTps = resolveRequestOutputTps({
                 outputTokensPerSec: it.outputTokensPerSec,
                 output: reqOutput,
+                reasoning: it.reasoning,
                 generationMs: it.generationMs,
                 durationMs: reqDurationMs,
               });
@@ -3820,7 +3872,10 @@ export const UsageSettingsPanel: React.FC = () => {
                       <span>
                         {bi('耗时', 'Dur', lang)} {formatLatencyMs(reqDurationMs)}
                       </span>
-                      <span data-testid="usage-request-ttft">
+                      <span
+                        data-testid="usage-request-ttft"
+                        title={bi('首次可见输出延迟（不含思考缓冲阶段）', 'Time to first visible output (excludes buffered reasoning)', lang)}
+                      >
                         {bi('首字', 'TTFT', lang)} {formatLatencyMs(reqTtftMs)}
                       </span>
                       <span data-testid="usage-request-speed">
@@ -4605,15 +4660,19 @@ export const NotificationsSettingsPanel: React.FC = () => {
   const [desktopNotifPerm, setDesktopNotifPerm] = useState<'granted' | 'denied' | 'default' | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     void api
       .getNotificationSettings()
-      .then((r) => setFrequency(r.frequency))
+      .then((r) => {
+        if (!cancelled) setFrequency(r.frequency);
+      })
       .catch(() => undefined);
     if (bridge?.notify) {
       void bridge.notify.getPermission?.().then((p) => {
-        if (p) setDesktopNotifPerm(p);
+        if (!cancelled && p) setDesktopNotifPerm(p);
       }).catch(() => undefined);
       void bridge.notify.getPreferences?.().then((prefs) => {
+        if (cancelled) return;
         if (prefs?.frequency) setFrequency(prefs.frequency);
         if (typeof prefs?.showBadge === 'boolean') setShowBadge(prefs.showBadge);
         if (prefs?.sound) setSoundId(prefs.sound);
@@ -4627,6 +4686,9 @@ export const NotificationsSettingsPanel: React.FC = () => {
         }
       }).catch(() => undefined);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [bridge, setSoundId]);
 
   const handlePickCustomSound = async () => {

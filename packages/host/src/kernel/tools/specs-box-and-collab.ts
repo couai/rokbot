@@ -138,7 +138,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'ToolSearch',
     readOnlyHint: true,
-    description: 'Load deferred tools.',
+    description: 'Load deferred tools only when active tools cannot complete the task.',
     parameters: {
       type: 'object',
       properties: {
@@ -408,7 +408,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'DispatchWorkerTask',
     readOnlyHint: false,
     description:
-      'Offload heavy/long/parallel work to bg branch; do quick edits/searches directly. Default: background=true, fork=true; notifyOnComplete=true if user awaits reply.',
+      'Offload genuinely heavy/long/parallel work (broad refactors, full builds/tests, long shell, deep research, browser/GUI) to bg branch; use direct tools (box_read_files, box_apply_edits) for straightforward multi-file reads/edits or quick searches instead. Default: background=true, fork=true (shared cache); notifyOnComplete=true if user awaits reply; reply briefly, stop.',
     parameters: {
       type: 'object',
       properties: {
@@ -794,7 +794,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'box_edit_file',
     readOnlyHint: false,
-    description: 'Exact UTF-8 edit (unique unless replaceAll). Optional SHA.',
+    description: 'Exact UTF-8 edit (unique unless replaceAll).',
     parameters: {
       type: 'object',
       properties: {
@@ -802,8 +802,6 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         oldString: { type: 'string' },
         newString: { type: 'string' },
         replaceAll: { type: 'boolean' },
-        expectedSha256: { type: 'string' },
-        force: { type: 'boolean' },
       },
       required: ['path', 'oldString', 'newString'],
     },
@@ -812,7 +810,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'box_apply_patch',
     readOnlyHint: false,
     description:
-      'Ordered exact edits or creates. Optional SHA of original file. Roll back on failure.',
+      'Ordered exact edits or creates. Roll back on failure.',
     parameters: {
       type: 'object',
       properties: {
@@ -826,8 +824,6 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
               newString: { type: 'string' },
               replaceAll: { type: 'boolean' },
               createIfMissing: { type: 'boolean' },
-              expectedSha256: { type: 'string' },
-              force: { type: 'boolean' },
             },
             required: ['path', 'newString'],
           },

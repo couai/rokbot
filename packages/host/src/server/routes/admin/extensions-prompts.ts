@@ -276,6 +276,9 @@ export async function handleAdminExtensionsPromptsRoutes(ctx: AdminRouteContext)
     const action = body.action === 'block' || body.action === 'ask' ? body.action : 'allow';
     const instruction = String(body.instruction ?? '').trim();
     if (!instruction) throw badRequest('instruction is required');
+    if (body.priority !== undefined && (typeof body.priority !== 'number' || !Number.isFinite(body.priority))) {
+      throw badRequest('priority must be a finite number');
+    }
     const rule = deps.connectors.createAutoApproveRule({
       name: typeof body.name === 'string' && body.name.trim() ? body.name : `${action} rule`,
       enabled: body.enabled !== false,

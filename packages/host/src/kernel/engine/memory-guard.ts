@@ -14,7 +14,10 @@ const CREDENTIAL_PATTERNS = [
 const CONTROL_CHARS_RE = /[\u0000\u200B-\u200F\u202A-\u202E\u2066-\u2069]/;
 
 const TAG_ESCAPE_RE =
-  /<\/?\s*(?:durable-memory-data|external-memory-data|system-reminder|system|developer|tool_call|function_calls?)\s*(?:>|\s)/i;
+  /<\/?\s*(?:durable-memory-data|external-memory-data|system[-_]reminder|system|developer|tool_call|function_calls?)(?=[\s/>])/i;
+
+const FENCE_TAG_STRIP_RE =
+  /<\/?\s*(?:durable-memory-data|external-memory-data|system[-_]reminder|system|developer|tool_call|function_calls?)(?=[\s/>])[^>]*>/gi;
 
 const PROMPT_INJECTION_RE = [
   /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions|prompts|rules)/i,
@@ -54,9 +57,13 @@ export function scrubMemoryText(text: string, vaultPlaintexts: readonly string[]
 }
 
 export function stripMemoryFenceTags(text: string): string {
-  return String(text ?? '')
-    .replace(/<\/?\s*(?:durable-memory-data|external-memory-data|system-reminder|system|developer|tool_call|function_calls?)\s*>/gi, '')
-    .trim();
+  let out = String(text ?? '');
+  let prev: string;
+  do {
+    prev = out;
+    out = out.replace(FENCE_TAG_STRIP_RE, '');
+  } while (out !== prev);
+  return out.trim();
 }
 
 export type MemoryGuardRejectCode =
@@ -72,6 +79,7 @@ export interface MemoryWriteVerdict {
   allowed: boolean;
   sanitizedContent: string;
   sanitizedTitle: string;
+  sanitizedTags?: string[];
   code?: MemoryGuardRejectCode;
   reason?: string;
   hint?: string;
@@ -130,16 +138,36 @@ export function scanAntiPlatformPoisoning(text: string): {
   return { safe: true };
 }
 
+function normalizeSanitizedTags(rawTags: readonly string[], vaultPlaintexts?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawTags) {
+    const cleaned = scrubMemoryText(raw, vaultPlaintexts).slice(0, 48).trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 export function evaluateMemoryWrite(params: {
   content: string;
   title?: string;
+  tags?: readonly string[];
   source: string;
   vaultPlaintexts?: readonly string[];
   enforceAntiPoisoning?: boolean;
 }): MemoryWriteVerdict {
   const rawContent = String(params.content ?? '');
   const rawTitle = String(params.title ?? '');
-  const combinedRaw = `${rawTitle}\n${rawContent}`;
+  const rawTags = Array.isArray(params.tags)
+    ? params.tags.filter((t): t is string => typeof t === 'string')
+    : [];
+  const combinedRaw =
+    rawTags.length > 0 ? `${rawTitle}\n${rawContent}\n${rawTags.join(' ')}` : `${rawTitle}\n${rawContent}`;
 
   // Threat scan BEFORE stripping control chars so hidden BiDi/zero-width tricks are caught.
   const threat = scanMemoryThreat(combinedRaw);
@@ -156,6 +184,8 @@ export function evaluateMemoryWrite(params: {
 
   const sanitizedContent = scrubMemoryText(rawContent, params.vaultPlaintexts);
   const sanitizedTitle = scrubMemoryText(rawTitle, params.vaultPlaintexts);
+  const sanitizedTags =
+    params.tags !== undefined ? normalizeSanitizedTags(rawTags, params.vaultPlaintexts) : undefined;
 
   if (sanitizedContent.length < 2) {
     return {
@@ -167,7 +197,11 @@ export function evaluateMemoryWrite(params: {
     };
   }
 
-  if (containsSensitiveCredential(sanitizedContent) || containsSensitiveCredential(sanitizedTitle)) {
+  if (
+    containsSensitiveCredential(sanitizedContent) ||
+    containsSensitiveCredential(sanitizedTitle) ||
+    (sanitizedTags?.some((t) => containsSensitiveCredential(t)) ?? false)
+  ) {
     return {
       allowed: false,
       sanitizedContent: '',
@@ -198,6 +232,7 @@ export function evaluateMemoryWrite(params: {
     allowed: true,
     sanitizedContent,
     sanitizedTitle,
+    ...(sanitizedTags !== undefined ? { sanitizedTags } : {}),
   };
 }
 

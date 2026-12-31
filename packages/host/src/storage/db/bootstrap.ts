@@ -36,9 +36,17 @@ export function ensureR14SchemaAndIndexes(store: SqliteStore): void {
 
   const indexStatements = [
     'CREATE INDEX IF NOT EXISTS idx_webhooks_agent_enabled ON webhooks(agent_id, enabled)',
+    'CREATE INDEX IF NOT EXISTS idx_webhooks_automation ON webhooks(automation_id)',
     'CREATE INDEX IF NOT EXISTS idx_plugins_enabled ON plugins(enabled)',
     'CREATE INDEX IF NOT EXISTS idx_transcript_agent_ts ON transcript_entries(agent_id, timestamp_ms)',
     'CREATE INDEX IF NOT EXISTS idx_transcript_agent_branched_kind_seq ON transcript_entries(agent_id, branched, kind, seq DESC)',
+    "CREATE INDEX IF NOT EXISTS idx_transcript_context_compaction_agent ON transcript_entries(agent_id) WHERE kind = 'context-compaction'",
+    'CREATE INDEX IF NOT EXISTS idx_agents_owner ON agents(owner_user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_admin_sessions_user ON admin_sessions(user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_activity_inbox_user_status_created ON activity_inbox(user_id, status, created_at_ms DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_activity_inbox_user_agent_kind_status ON activity_inbox(user_id, agent_id, kind, status)',
+    "CREATE INDEX IF NOT EXISTS idx_activity_inbox_unresolved_approvals ON activity_inbox(agent_id, created_at_ms) WHERE kind = 'approval-needed' AND status != 'resolved'",
   ];
   for (const ddl of indexStatements) {
     try {

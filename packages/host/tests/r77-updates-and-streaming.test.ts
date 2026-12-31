@@ -394,10 +394,11 @@ describe('R77: streamingReplies default OFF, seamless Host self-update, and remo
       if (step === 1) {
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Checking workspace files.' }, finish_reason: null }] })}\n\n`);
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_pre_1', type: 'function', function: { name: 'box_list_files', arguments: '' } }] }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"pa' } }] }, finish_reason: null }] })}\n\n`);
         toolCallStartSentAt = Date.now();
         await new Promise((r) => setTimeout(r, 350));
         toolCallDoneAt = Date.now();
-        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"path":"."}' } }] }, finish_reason: 'tool_calls' }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"."}' } }] }, finish_reason: 'tool_calls' }] })}\n\n`);
       } else {
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Done.' }, finish_reason: 'stop' }] })}\n\n`);
       }
@@ -559,10 +560,11 @@ describe('R77: streamingReplies default OFF, seamless Host self-update, and remo
       if (step === 1) {
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Checking files.' }, finish_reason: null }] })}\n\n`);
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_s_1', type: 'function', function: { name: 'box_list_files', arguments: '' } }] }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"pa' } }] }, finish_reason: null }] })}\n\n`);
         toolStartSentAt = Date.now();
         await new Promise((r) => setTimeout(r, 250));
         toolDoneAt = Date.now();
-        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"path":"."}' } }] }, finish_reason: 'tool_calls' }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"."}' } }] }, finish_reason: 'tool_calls' }] })}\n\n`);
       } else {
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'All clear.' }, finish_reason: 'stop' }] })}\n\n`);
       }

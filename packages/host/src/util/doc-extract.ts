@@ -11,125 +11,567 @@ import { parseZipBuffer } from './zip.js';
  */
 
 function decodeXmlEntities(xmlText: string): string {
-  return xmlText.replace(/&(lt|gt|amp|quot|apos|#x[0-9a-fA-F]+|#\d+);/g, (m, entity: string) => {
-    if (entity === 'lt') return '<';
-    if (entity === 'gt') return '>';
-    if (entity === 'amp') return '&';
-    if (entity === 'quot') return '"';
-    if (entity === 'apos') return "'";
-    const cp = entity.startsWith('#x')
-      ? parseInt(entity.slice(2), 16)
-      : parseInt(entity.slice(1), 10);
-    if (Number.isSafeInteger(cp) && cp >= 1 && cp <= 0x10ffff) {
-      return String.fromCodePoint(cp);
+  let pos = xmlText.indexOf('&');
+  if (pos < 0) return xmlText;
+  let out = '';
+  let lastCopy = 0;
+  const n = xmlText.length;
+  while (pos >= 0 && pos < n) {
+    let decoded: string | null = null;
+    let nextPos = pos + 1;
+    if (nextPos < n && xmlText.charCodeAt(nextPos) === 0x23 /* # */) {
+      let p = nextPos + 1;
+      const isHex = p < n && xmlText.charCodeAt(p) === 0x78 /* x */;
+      if (isHex) {
+        p++;
+        const numStart = p;
+        while (p < n) {
+          const c = xmlText.charCodeAt(p);
+          if ((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)) p++;
+          else break;
+        }
+        if (p > numStart && p < n && xmlText.charCodeAt(p) === 0x3b /* ; */) {
+          const cp = parseInt(xmlText.slice(numStart, p), 16);
+          if (Number.isSafeInteger(cp) && cp >= 1 && cp <= 0x10ffff) {
+            decoded = String.fromCodePoint(cp);
+          }
+          nextPos = p + 1;
+        } else {
+          nextPos = p;
+        }
+      } else {
+        const numStart = p;
+        while (p < n) {
+          const c = xmlText.charCodeAt(p);
+          if (c >= 0x30 && c <= 0x39) p++;
+          else break;
+        }
+        if (p > numStart && p < n && xmlText.charCodeAt(p) === 0x3b /* ; */) {
+          const cp = parseInt(xmlText.slice(numStart, p), 10);
+          if (Number.isSafeInteger(cp) && cp >= 1 && cp <= 0x10ffff) {
+            decoded = String.fromCodePoint(cp);
+          }
+          nextPos = p + 1;
+        } else {
+          nextPos = p;
+        }
+      }
+    } else if (xmlText.startsWith('lt;', nextPos)) {
+      decoded = '<';
+      nextPos += 3;
+    } else if (xmlText.startsWith('gt;', nextPos)) {
+      decoded = '>';
+      nextPos += 3;
+    } else if (xmlText.startsWith('amp;', nextPos)) {
+      decoded = '&';
+      nextPos += 4;
+    } else if (xmlText.startsWith('quot;', nextPos)) {
+      decoded = '"';
+      nextPos += 5;
+    } else if (xmlText.startsWith('apos;', nextPos)) {
+      decoded = "'";
+      nextPos += 5;
     }
-    return m;
-  });
+    if (decoded !== null) {
+      out += xmlText.slice(lastCopy, pos) + decoded;
+      lastCopy = nextPos;
+    }
+    pos = xmlText.indexOf('&', nextPos);
+  }
+  return lastCopy === 0 ? xmlText : out + xmlText.slice(lastCopy);
 }
 
-function extractXmlTagRuns(xml: string, paragraphTagRegex: RegExp, textTagRegex: RegExp): string {
+function isXmlTagDelimiter(code: number): boolean {
+  return (
+    code === 0x20 || // ' '
+    code === 0x3e || // '>'
+    code === 0x2f || // '/'
+    code === 0x09 || // '\t'
+    code === 0x0d || // '\r'
+    code === 0x0a // '\n'
+  );
+}
+
+function findXmlStartTagEnd(
+  xml: string,
+  afterNamePos: number,
+  rangeEnd: number,
+): { endIdx: number; attrsEnd: number; selfClosing: boolean } | null {
+  let i = afterNamePos;
+  while (i < rangeEnd) {
+    const ch = xml.charCodeAt(i);
+    if (ch === 0x22 /* " */ || ch === 0x27 /* ' */) {
+      const closeQuote = xml.indexOf(ch === 0x22 ? '"' : "'", i + 1);
+      if (closeQuote < 0 || closeQuote >= rangeEnd) return null;
+      i = closeQuote + 1;
+      continue;
+    }
+    if (ch === 0x3e /* > */) {
+      const selfClosing = i > afterNamePos && xml.charCodeAt(i - 1) === 0x2f /* / */;
+      const attrsEnd = selfClosing ? i - 1 : i;
+      return { endIdx: i + 1, attrsEnd, selfClosing };
+    }
+    i++;
+  }
+  return null;
+}
+
+function findXmlCloseTag(
+  xml: string,
+  tagName: string,
+  fromIdx: number,
+  rangeEnd: number,
+): { closeStart: number; closeEnd: number } | null {
+  const tagLen = tagName.length;
+  let depth = 1;
+  let pos = fromIdx;
+  while (pos < rangeEnd) {
+    const lt = xml.indexOf('<', pos);
+    if (lt < 0 || lt >= rangeEnd || lt + 1 >= rangeEnd) return null;
+    if (xml.charCodeAt(lt + 1) === 0x2f /* / */) {
+      const nameStart = lt + 2;
+      if (xml.startsWith(tagName, nameStart)) {
+        let after = nameStart + tagLen;
+        while (after < rangeEnd) {
+          const c = xml.charCodeAt(after);
+          if (c === 0x20 || c === 0x09 || c === 0x0d || c === 0x0a) {
+            after++;
+            continue;
+          }
+          break;
+        }
+        if (after < rangeEnd && xml.charCodeAt(after) === 0x3e /* > */) {
+          depth--;
+          if (depth === 0) {
+            return { closeStart: lt, closeEnd: after + 1 };
+          }
+          pos = after + 1;
+          continue;
+        }
+      }
+      pos = lt + 2;
+      continue;
+    }
+    const nameStart = lt + 1;
+    if (
+      xml.startsWith(tagName, nameStart) &&
+      nameStart + tagLen < rangeEnd &&
+      isXmlTagDelimiter(xml.charCodeAt(nameStart + tagLen))
+    ) {
+      const startTag = findXmlStartTagEnd(xml, nameStart + tagLen, rangeEnd);
+      if (!startTag) return null;
+      if (!startTag.selfClosing) {
+        depth++;
+      }
+      pos = startTag.endIdx;
+      continue;
+    }
+    pos = lt + 1;
+  }
+  return null;
+}
+
+function forEachXmlElement(
+  xml: string,
+  tagName: string,
+  rangeStart: number,
+  rangeEnd: number,
+  onElement: (span: {
+    attrsStart: number;
+    attrsEnd: number;
+    bodyStart: number;
+    bodyEnd: number;
+    selfClosing: boolean;
+  }) => boolean | void,
+): boolean {
+  const openPrefix = `<${tagName}`;
+  const prefixLen = openPrefix.length;
+  let pos = rangeStart;
+  let matchedAny = false;
+  while (pos < rangeEnd) {
+    const openIdx = xml.indexOf(openPrefix, pos);
+    if (openIdx < 0 || openIdx >= rangeEnd) break;
+    const afterName = openIdx + prefixLen;
+    if (afterName >= rangeEnd || !isXmlTagDelimiter(xml.charCodeAt(afterName))) {
+      pos = afterName;
+      continue;
+    }
+    const startTag = findXmlStartTagEnd(xml, afterName, rangeEnd);
+    if (!startTag) break;
+    if (startTag.selfClosing) {
+      matchedAny = true;
+      const res = onElement({
+        attrsStart: afterName,
+        attrsEnd: startTag.attrsEnd,
+        bodyStart: startTag.endIdx,
+        bodyEnd: startTag.endIdx,
+        selfClosing: true,
+      });
+      if (res === false) break;
+      pos = startTag.endIdx;
+      continue;
+    }
+    const closeTag = findXmlCloseTag(xml, tagName, startTag.endIdx, rangeEnd);
+    if (!closeTag) break;
+    matchedAny = true;
+    const res = onElement({
+      attrsStart: afterName,
+      attrsEnd: startTag.attrsEnd,
+      bodyStart: startTag.endIdx,
+      bodyEnd: closeTag.closeStart,
+      selfClosing: false,
+    });
+    if (res === false) break;
+    pos = closeTag.closeEnd;
+  }
+  return matchedAny;
+}
+
+function getXmlAttr(xml: string, start: number, end: number, attrName: string): string | undefined {
+  let i = start;
+  while (i < end) {
+    while (i < end && xml.charCodeAt(i) <= 0x20) i++;
+    if (i >= end) break;
+    const nameStart = i;
+    while (i < end) {
+      const ch = xml.charCodeAt(i);
+      if (ch <= 0x20 || ch === 0x3d /* = */ || ch === 0x2f /* / */ || ch === 0x3e /* > */) break;
+      i++;
+    }
+    const name = xml.slice(nameStart, i);
+    while (i < end && xml.charCodeAt(i) <= 0x20) i++;
+    if (i < end && xml.charCodeAt(i) === 0x3d /* = */) {
+      i++;
+      while (i < end && xml.charCodeAt(i) <= 0x20) i++;
+      if (i < end) {
+        const q = xml.charCodeAt(i);
+        if (q === 0x22 /* " */ || q === 0x27 /* ' */) {
+          const valStart = i + 1;
+          const valEnd = xml.indexOf(q === 0x22 ? '"' : "'", valStart);
+          if (valEnd < 0 || valEnd >= end) break;
+          if (name === attrName && valEnd > valStart) {
+            return xml.slice(valStart, valEnd);
+          }
+          i = valEnd + 1;
+          continue;
+        }
+        while (i < end && xml.charCodeAt(i) > 0x20) i++;
+      }
+    } else if (i === nameStart) {
+      i++;
+    }
+  }
+  return undefined;
+}
+
+function collectXmlTextParts(xml: string, tTag: string, rangeStart: number, rangeEnd: number): string {
+  const parts: string[] = [];
+  forEachXmlElement(xml, tTag, rangeStart, rangeEnd, (span) => {
+    if (!span.selfClosing) {
+      parts.push(decodeXmlEntities(xml.slice(span.bodyStart, span.bodyEnd)));
+    }
+  });
+  return parts.join('');
+}
+
+function extractXmlParagraphRuns(
+  xml: string,
+  pTag: string,
+  tTag: string,
+  specialSelfClosing: ReadonlyArray<{ tag: string; text: string }>,
+  maxChars = DEFAULT_OFFICE_MAX_CHARS,
+): string {
   const paragraphs: string[] = [];
-  const pMatches = xml.match(paragraphTagRegex);
-  const blocks = pMatches ?? [xml];
-  for (const block of blocks) {
+  let collectedChars = 0;
+  const collectTokens = (rangeStart: number, rangeEnd: number) => {
+    const remainingBudget = maxChars - collectedChars - (paragraphs.length > 0 ? 1 : 0);
+    if (remainingBudget <= 0) return;
     const tokens: string[] = [];
-    let m: RegExpExecArray | null;
-    const re = new RegExp(textTagRegex.source, 'g');
-    while ((m = re.exec(block)) !== null) {
-      if (m[1] !== undefined) tokens.push(decodeXmlEntities(m[1]));
+    let rawTokenChars = 0;
+    let pos = rangeStart;
+    while (pos < rangeEnd) {
+      const lt = xml.indexOf('<', pos);
+      if (lt < 0 || lt >= rangeEnd) break;
+      const nameStart = lt + 1;
+      if (
+        xml.startsWith(tTag, nameStart) &&
+        nameStart + tTag.length < rangeEnd &&
+        isXmlTagDelimiter(xml.charCodeAt(nameStart + tTag.length))
+      ) {
+        const startTag = findXmlStartTagEnd(xml, nameStart + tTag.length, rangeEnd);
+        if (!startTag) break;
+        if (startTag.selfClosing) {
+          pos = startTag.endIdx;
+          continue;
+        }
+        const closeTag = findXmlCloseTag(xml, tTag, startTag.endIdx, rangeEnd);
+        if (!closeTag) break;
+        const decoded = decodeXmlEntities(xml.slice(startTag.endIdx, closeTag.closeStart));
+        tokens.push(decoded);
+        rawTokenChars += decoded.length;
+        pos = closeTag.closeEnd;
+        if (rawTokenChars >= remainingBudget + 256) break;
+        continue;
+      }
+      let matchedSpecial = false;
+      for (const sp of specialSelfClosing) {
+        if (
+          xml.startsWith(sp.tag, nameStart) &&
+          nameStart + sp.tag.length < rangeEnd &&
+          isXmlTagDelimiter(xml.charCodeAt(nameStart + sp.tag.length))
+        ) {
+          const startTag = findXmlStartTagEnd(xml, nameStart + sp.tag.length, rangeEnd);
+          if (!startTag) {
+            pos = rangeEnd;
+            matchedSpecial = true;
+            break;
+          }
+          if (startTag.selfClosing) {
+            tokens.push(sp.text);
+            rawTokenChars += sp.text.length;
+          }
+          pos = startTag.endIdx;
+          matchedSpecial = true;
+          break;
+        }
+      }
+      if (matchedSpecial) {
+        if (rawTokenChars >= remainingBudget + 256) break;
+        continue;
+      }
+      pos = nameStart;
     }
     const line = tokens.join('').trim();
-    if (line) paragraphs.push(line);
+    if (line) {
+      if (paragraphs.length > 0) collectedChars += 1;
+      paragraphs.push(line);
+      collectedChars += line.length;
+    }
+  };
+
+  const sawParagraph = forEachXmlElement(xml, pTag, 0, xml.length, (span) => {
+    if (!span.selfClosing) {
+      collectTokens(span.bodyStart, span.bodyEnd);
+      if (collectedChars >= maxChars) return false;
+    }
+  });
+  if (!sawParagraph) {
+    collectTokens(0, xml.length);
   }
   return paragraphs.join('\n');
 }
 
-export function extractDocxText(buf: Buffer): string {
+export const MAX_DOC_EXTRACT_BYTES = 32 * 1024 * 1024;
+const DEFAULT_OFFICE_MAX_CHARS = 128 * 1024;
+
+function appendBoundedSegment(
+  out: string[],
+  segment: string,
+  separator: string,
+  collectedChars: number,
+  maxChars: number,
+): { collectedChars: number; truncated: boolean } {
+  const sepLen = out.length > 0 ? separator.length : 0;
+  const remaining = maxChars - collectedChars - sepLen;
+  if (remaining <= 0) {
+    return { collectedChars, truncated: true };
+  }
+  if (segment.length > remaining) {
+    out.push(segment.slice(0, remaining));
+    return { collectedChars: maxChars, truncated: true };
+  }
+  out.push(segment);
+  return { collectedChars: collectedChars + sepLen + segment.length, truncated: false };
+}
+
+function extractDocxTextWithMeta(
+  buf: Buffer,
+  maxChars = DEFAULT_OFFICE_MAX_CHARS,
+): { text: string; truncated: boolean } {
+  if (buf.length > MAX_DOC_EXTRACT_BYTES) {
+    return { text: '', truncated: false };
+  }
   const entries = parseZipBuffer(buf);
   const docParts = entries
     .filter((e) => /^word\/(document|header\d+|footer\d+|footnotes|endnotes|comments)\.xml$/i.test(e.name))
     .sort((a, b) => (a.name === 'word/document.xml' ? -1 : b.name === 'word/document.xml' ? 1 : a.name.localeCompare(b.name)));
   const out: string[] = [];
+  let collectedChars = 0;
+  let truncated = false;
   for (const part of docParts) {
+    if (collectedChars >= maxChars) {
+      truncated = true;
+      break;
+    }
+    const sepLen = out.length > 0 ? 2 : 0;
+    const partBudget = maxChars - collectedChars - sepLen;
+    if (partBudget <= 0) {
+      truncated = true;
+      break;
+    }
     const xml = part.readBuffer().toString('utf8');
-    const normalized = xml
-      .replace(/<w:tab\b[^>]*\/>/g, '<w:t>\t</w:t>')
-      .replace(/<w:br\b[^>]*\/>/g, '<w:t>\n</w:t>');
-    const txt = extractXmlTagRuns(
-      normalized,
-      /<w:p\b[^>]*?(?:\/>|>[\s\S]*?<\/w:p>)/g,
-      /<w:t\b[^>]*?(?:\/>|>([\s\S]*?)<\/w:t>)/g,
+    const txt = extractXmlParagraphRuns(
+      xml,
+      'w:p',
+      'w:t',
+      [
+        { tag: 'w:tab', text: '\t' },
+        { tag: 'w:br', text: '\n' },
+      ],
+      partBudget + 1,
     );
-    if (txt) out.push(txt);
+    if (txt) {
+      const res = appendBoundedSegment(out, txt, '\n\n', collectedChars, maxChars);
+      collectedChars = res.collectedChars;
+      if (res.truncated) {
+        truncated = true;
+        break;
+      }
+    }
   }
-  return out.join('\n\n');
+  return { text: out.join('\n\n'), truncated };
 }
 
-export function extractXlsxText(buf: Buffer): string {
+export function extractDocxText(buf: Buffer, maxChars = DEFAULT_OFFICE_MAX_CHARS): string {
+  return extractDocxTextWithMeta(buf, maxChars).text;
+}
+
+function extractXlsxTextWithMeta(
+  buf: Buffer,
+  maxChars = DEFAULT_OFFICE_MAX_CHARS,
+): { text: string; truncated: boolean } {
+  if (buf.length > MAX_DOC_EXTRACT_BYTES) {
+    return { text: '', truncated: false };
+  }
   const entries = parseZipBuffer(buf);
   const sstEntry = entries.find((e) => e.name === 'xl/sharedStrings.xml');
   const sharedStrings: string[] = [];
+  let sstXml: string | null = null;
+  let sstPos = 0;
+  let sstDone = true;
   if (sstEntry) {
-    const sstXml = sstEntry.readBuffer().toString('utf8');
-    const siMatches = sstXml.match(/<si\b[\s\S]*?<\/si>/g) ?? [];
-    for (const si of siMatches) {
-      const parts: string[] = [];
-      for (const m of si.matchAll(/<t\b[^>]*?(?:\/>|>([\s\S]*?)<\/t>)/g)) {
-        if (m[1] !== undefined) parts.push(decodeXmlEntities(m[1]));
-      }
-      sharedStrings.push(parts.join(''));
-    }
+    sstXml = sstEntry.readBuffer().toString('utf8');
+    sstDone = false;
   }
+  const getSharedString = (idx: number): string | undefined => {
+    if (idx < sharedStrings.length) return sharedStrings[idx];
+    if (sstDone || !sstXml) return undefined;
+    const xml = sstXml;
+    const xmlLen = xml.length;
+    const openPrefix = '<si';
+    while (sharedStrings.length <= idx && sstPos < xmlLen) {
+      const openIdx = xml.indexOf(openPrefix, sstPos);
+      if (openIdx < 0) {
+        sstDone = true;
+        break;
+      }
+      const afterName = openIdx + 3;
+      if (afterName >= xmlLen || !isXmlTagDelimiter(xml.charCodeAt(afterName))) {
+        sstPos = afterName;
+        continue;
+      }
+      const startTag = findXmlStartTagEnd(xml, afterName, xmlLen);
+      if (!startTag) {
+        sstDone = true;
+        break;
+      }
+      if (startTag.selfClosing) {
+        sharedStrings.push('');
+        sstPos = startTag.endIdx;
+        continue;
+      }
+      const closeTag = findXmlCloseTag(xml, 'si', startTag.endIdx, xmlLen);
+      if (!closeTag) {
+        sstDone = true;
+        break;
+      }
+      sharedStrings.push(collectXmlTextParts(xml, 't', startTag.endIdx, closeTag.closeStart));
+      sstPos = closeTag.closeEnd;
+    }
+    if (sstPos >= xmlLen) sstDone = true;
+    return sharedStrings[idx];
+  };
 
   const sheetEntries = entries
     .filter((e) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(e.name))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   const sheetsOut: string[] = [];
+  let collectedChars = 0;
+  let truncated = false;
 
   for (const sheet of sheetEntries) {
+    if (collectedChars >= maxChars) {
+      truncated = true;
+      break;
+    }
     const xml = sheet.readBuffer().toString('utf8');
-    const rows = xml.match(/<row\b[\s\S]*?<\/row>/g) ?? [];
-    const lines: string[] = [`# ${path.basename(sheet.name, '.xml')}`];
-    for (const rowXml of rows) {
+    const headerLine = `# ${path.basename(sheet.name, '.xml')}`;
+    const lines: string[] = [headerLine];
+    const sepBetweenSheets = sheetsOut.length > 0 ? 2 : 0;
+    let sheetChars = headerLine.length;
+    forEachXmlElement(xml, 'row', 0, xml.length, (rowSpan) => {
+      if (rowSpan.selfClosing) return;
       const cells: string[] = [];
-      const reCell = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
-      let cm: RegExpExecArray | null;
-      while ((cm = reCell.exec(rowXml)) !== null) {
-        const attrs = cm[1] ?? '';
-        const body = cm[2] ?? '';
-        if (!body) {
+      forEachXmlElement(xml, 'c', rowSpan.bodyStart, rowSpan.bodyEnd, (cSpan) => {
+        if (cSpan.selfClosing || cSpan.bodyStart >= cSpan.bodyEnd) {
           cells.push('');
-          continue;
+          return;
         }
-        const tAttr = /\bt="([^"]+)"/.exec(attrs)?.[1];
+        const tAttr = getXmlAttr(xml, cSpan.attrsStart, cSpan.attrsEnd, 't');
         if (tAttr === 'inlineStr') {
-          const parts: string[] = [];
-          for (const tm of body.matchAll(/<t\b[^>]*?(?:\/>|>([\s\S]*?)<\/t>)/g)) {
-            if (tm[1] !== undefined) parts.push(decodeXmlEntities(tm[1]));
-          }
-          cells.push(parts.join(''));
+          cells.push(collectXmlTextParts(xml, 't', cSpan.bodyStart, cSpan.bodyEnd));
         } else {
-          const valMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(body);
-          const rawVal = valMatch ? decodeXmlEntities(valMatch[1]!) : '';
+          let rawVal = '';
+          forEachXmlElement(xml, 'v', cSpan.bodyStart, cSpan.bodyEnd, (vSpan) => {
+            if (!vSpan.selfClosing) {
+              rawVal = decodeXmlEntities(xml.slice(vSpan.bodyStart, vSpan.bodyEnd));
+              return false;
+            }
+          });
           if (tAttr === 's') {
             const idx = Number(rawVal);
-            cells.push(Number.isInteger(idx) && sharedStrings[idx] !== undefined ? sharedStrings[idx]! : rawVal);
+            const sstVal = Number.isInteger(idx) && idx >= 0 ? getSharedString(idx) : undefined;
+            cells.push(sstVal !== undefined ? sstVal : rawVal);
           } else {
             cells.push(rawVal);
           }
         }
-      }
+      });
       if (cells.some((c) => c.length > 0)) {
-        lines.push(cells.join('\t'));
+        const rowLine = cells.join('\t');
+        lines.push(rowLine);
+        sheetChars += 1 + rowLine.length;
+        if (collectedChars + sepBetweenSheets + sheetChars >= maxChars) {
+          truncated = true;
+          return false;
+        }
+      }
+    });
+    if (lines.length > 1) {
+      const res = appendBoundedSegment(sheetsOut, lines.join('\n'), '\n\n', collectedChars, maxChars);
+      collectedChars = res.collectedChars;
+      if (res.truncated) {
+        truncated = true;
+        break;
       }
     }
-    if (lines.length > 1) sheetsOut.push(lines.join('\n'));
+    if (truncated) break;
   }
 
-  return sheetsOut.join('\n\n');
+  return { text: sheetsOut.join('\n\n'), truncated };
 }
 
-export function extractPptxText(buf: Buffer): string {
+export function extractXlsxText(buf: Buffer, maxChars = DEFAULT_OFFICE_MAX_CHARS): string {
+  return extractXlsxTextWithMeta(buf, maxChars).text;
+}
+
+function extractPptxTextWithMeta(
+  buf: Buffer,
+  maxChars = DEFAULT_OFFICE_MAX_CHARS,
+): { text: string; truncated: boolean } {
+  if (buf.length > MAX_DOC_EXTRACT_BYTES) {
+    return { text: '', truncated: false };
+  }
   const entries = parseZipBuffer(buf);
   const entryByName = new Map(entries.map((e) => [e.name, e]));
   const slides = entries
@@ -138,18 +580,45 @@ export function extractPptxText(buf: Buffer): string {
   const notesEntries = entries
     .filter((e) => /^ppt\/notesSlides\/notesSlide\d+\.xml$/i.test(e.name))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-  const extractSlideParagraphs = (xml: string) =>
-    extractXmlTagRuns(
-      xml.replace(/<a:br\b[^>]*\/>/g, '<a:t>\n</a:t>'),
-      /<a:p\b[^>]*?(?:\/>|>[\s\S]*?<\/a:p>)/g,
-      /<a:t\b[^>]*?(?:\/>|>([\s\S]*?)<\/a:t>)/g,
-    );
+  const extractSlideParagraphs = (xml: string, budget: number) =>
+    extractXmlParagraphRuns(xml, 'a:p', 'a:t', [{ tag: 'a:br', text: '\n' }], budget);
+  const notesXmlCache = new Map<string, string>();
+  const notesTextCache = new Map<string, { text: string; complete: boolean; budget: number }>();
+  const readNotesText = (
+    noteEntry: { name: string; readBuffer: () => Buffer },
+    budget: number,
+  ): string => {
+    const cachedText = notesTextCache.get(noteEntry.name);
+    if (cachedText && (cachedText.complete || budget <= cachedText.budget)) {
+      return cachedText.text.length > budget ? cachedText.text.slice(0, budget) : cachedText.text;
+    }
+    let xml = notesXmlCache.get(noteEntry.name);
+    if (xml === undefined) {
+      xml = noteEntry.readBuffer().toString('utf8');
+      notesXmlCache.set(noteEntry.name, xml);
+    }
+    const text = extractSlideParagraphs(xml, budget);
+    notesTextCache.set(noteEntry.name, { text, complete: text.length < budget, budget });
+    return text;
+  };
   const consumedNotes = new Set<string>();
   const out: string[] = [];
+  let collectedChars = 0;
+  let truncated = false;
   for (let i = 0; i < slides.length; i++) {
+    if (collectedChars >= maxChars) {
+      truncated = true;
+      break;
+    }
+    const sepLen = out.length > 0 ? 2 : 0;
+    const slideBudget = maxChars - collectedChars - sepLen;
+    if (slideBudget <= 0) {
+      truncated = true;
+      break;
+    }
     const slideEntry = slides[i]!;
     const xml = slideEntry.readBuffer().toString('utf8');
-    const txt = extractSlideParagraphs(xml);
+    const txt = extractSlideParagraphs(xml, slideBudget + 1);
     let notesTxt = '';
     const relsName = `ppt/slides/_rels/${path.basename(slideEntry.name)}.rels`;
     const relsEntry = entryByName.get(relsName);
@@ -164,7 +633,10 @@ export function extractPptxText(buf: Buffer): string {
         const noteEntry = entryByName.get(notePath);
         if (noteEntry) {
           consumedNotes.add(noteEntry.name);
-          notesTxt = extractSlideParagraphs(noteEntry.readBuffer().toString('utf8'));
+          const notesBudget = slideBudget - txt.length;
+          if (notesBudget > 0) {
+            notesTxt = readNotesText(noteEntry, notesBudget + 1);
+          }
         }
       }
     }
@@ -172,19 +644,51 @@ export function extractPptxText(buf: Buffer): string {
       const parts = [`## Slide ${i + 1}`];
       if (txt) parts.push(txt);
       if (notesTxt) parts.push(`[Notes]\n${notesTxt}`);
-      out.push(parts.join('\n'));
+      const res = appendBoundedSegment(out, parts.join('\n'), '\n\n', collectedChars, maxChars);
+      collectedChars = res.collectedChars;
+      if (res.truncated) {
+        truncated = true;
+        break;
+      }
     }
   }
-  const unlinkedNotes: string[] = [];
-  for (const noteEntry of notesEntries) {
-    if (consumedNotes.has(noteEntry.name)) continue;
-    const notesTxt = extractSlideParagraphs(noteEntry.readBuffer().toString('utf8'));
-    if (notesTxt) unlinkedNotes.push(notesTxt);
+  if (!truncated) {
+    const unlinkedNotes: string[] = [];
+    const notesHeaderLen = (out.length > 0 ? 2 : 0) + '## Notes\n'.length;
+    let unlinkedChars = 0;
+    for (const noteEntry of notesEntries) {
+      if (consumedNotes.has(noteEntry.name)) continue;
+      const noteBudget = maxChars - (collectedChars + notesHeaderLen + unlinkedChars);
+      if (noteBudget <= 0) {
+        truncated = true;
+        break;
+      }
+      const notesTxt = readNotesText(noteEntry, noteBudget + 1);
+      if (notesTxt) {
+        const res = appendBoundedSegment(
+          unlinkedNotes,
+          notesTxt,
+          '\n\n',
+          collectedChars + notesHeaderLen + unlinkedChars,
+          maxChars,
+        );
+        unlinkedChars = res.collectedChars - (collectedChars + notesHeaderLen);
+        if (res.truncated) {
+          truncated = true;
+          break;
+        }
+      }
+    }
+    if (unlinkedNotes.length > 0) {
+      const res = appendBoundedSegment(out, `## Notes\n${unlinkedNotes.join('\n\n')}`, '\n\n', collectedChars, maxChars);
+      if (res.truncated) truncated = true;
+    }
   }
-  if (unlinkedNotes.length > 0) {
-    out.push(`## Notes\n${unlinkedNotes.join('\n\n')}`);
-  }
-  return out.join('\n\n');
+  return { text: out.join('\n\n'), truncated };
+}
+
+export function extractPptxText(buf: Buffer, maxChars = DEFAULT_OFFICE_MAX_CHARS): string {
+  return extractPptxTextWithMeta(buf, maxChars).text;
 }
 
 const WIN_ANSI_C1_MAP: Readonly<Record<number, string>> = {
@@ -405,6 +909,59 @@ function extractBalancedDictAt(src: string, fromPos: number): string | null {
   return null;
 }
 
+function isInlineImgWs(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d) || code === 0xa0;
+}
+
+function findPdfInlineImageId(
+  content: string,
+  startIdx: number,
+): { idIdx: number; dataStart: number } | null {
+  const n = content.length;
+  let pos = startIdx;
+  while (pos < n) {
+    const idx = content.indexOf('ID', pos);
+    if (idx < 0 || idx + 2 >= n) return null;
+    const beforeOk = idx === startIdx || isInlineImgWs(content.charCodeAt(idx - 1));
+    const afterCode = content.charCodeAt(idx + 2);
+    if (beforeOk && isInlineImgWs(afterCode)) {
+      const dataStart =
+        afterCode === 0x0d && idx + 3 < n && content.charCodeAt(idx + 3) === 0x0a
+          ? idx + 4
+          : idx + 3;
+      return { idIdx: idx, dataStart };
+    }
+    pos = idx + 2;
+  }
+  return null;
+}
+
+function findPdfInlineImageEi(
+  content: string,
+  dataStart: number,
+): { eiIdx: number; afterEi: number } | null {
+  const n = content.length;
+  let pos = dataStart + 1;
+  while (pos < n) {
+    const idx = content.indexOf('EI', pos);
+    if (idx < 0) return null;
+    if (isInlineImgWs(content.charCodeAt(idx - 1))) {
+      const afterIdx = idx + 2;
+      if (afterIdx >= n) return { eiIdx: idx, afterEi: n };
+      const afterCode = content.charCodeAt(afterIdx);
+      if (isInlineImgWs(afterCode)) {
+        const afterEi =
+          afterCode === 0x0d && afterIdx + 1 < n && content.charCodeAt(afterIdx + 1) === 0x0a
+            ? afterIdx + 2
+            : afterIdx + 1;
+        return { eiIdx: idx, afterEi };
+      }
+    }
+    pos = idx + 2;
+  }
+  return null;
+}
+
 function extractPdfContentSegments(
   content: string,
   state: { inBt: boolean; pendingDoName?: string } = { inBt: false },
@@ -423,6 +980,30 @@ function extractPdfContentSegments(
   let blockStart = state.inBt ? 0 : -1;
   let orphanStart = 0;
   let parenDepth = 0;
+  let cachedIdSearch: { startIdx: number; idIdx: number; dataStart: number } | null = null;
+  let cachedEiSearch: { dataStart: number; eiIdx: number; afterEi: number } | null = null;
+  const lookupNextId = (startIdx: number): number => {
+    if (cachedIdSearch && startIdx >= cachedIdSearch.startIdx) {
+      if (cachedIdSearch.idIdx < 0) return -1;
+      if (startIdx <= cachedIdSearch.idIdx) return cachedIdSearch.dataStart;
+    }
+    const found = findPdfInlineImageId(content, startIdx);
+    cachedIdSearch = found
+      ? { startIdx, idIdx: found.idIdx, dataStart: found.dataStart }
+      : { startIdx, idIdx: -1, dataStart: -1 };
+    return cachedIdSearch.dataStart;
+  };
+  const lookupNextEi = (dataStart: number): number => {
+    if (cachedEiSearch && dataStart >= cachedEiSearch.dataStart) {
+      if (cachedEiSearch.eiIdx < 0) return -1;
+      if (dataStart < cachedEiSearch.eiIdx) return cachedEiSearch.afterEi;
+    }
+    const found = findPdfInlineImageEi(content, dataStart);
+    cachedEiSearch = found
+      ? { dataStart, eiIdx: found.eiIdx, afterEi: found.afterEi }
+      : { dataStart, eiIdx: -1, afterEi: -1 };
+    return cachedEiSearch.afterEi;
+  };
   if (!state.inBt && state.pendingDoName && emitDoTokens) {
     let lead = 0;
     while (lead < n) {
@@ -503,12 +1084,11 @@ function extractPdfContentSegments(
     }
     // Skip inline image operators (`BI ... ID <binary> EI`) outside BT..ET text blocks
     if (parenDepth === 0 && matchesKw(i, 'BI') && i + 2 < n && (content.charCodeAt(i + 2) <= 0x20 || content[i + 2] === '/')) {
-      const idMatch = /(?:^|\s)ID(?:\r\n|\n|\r|\s)/.exec(content.slice(i + 2));
-      if (idMatch) {
-        const dataStart = i + 2 + idMatch.index + idMatch[0].length;
-        const eiMatch = /(?:\r\n|\n|\r|\s)EI(?:\r\n|\n|\r|\s|$)/.exec(content.slice(dataStart));
-        if (eiMatch) {
-          i = dataStart + eiMatch.index + eiMatch[0].length;
+      const dataStart = lookupNextId(i + 2);
+      if (dataStart >= 0) {
+        const afterEi = lookupNextEi(dataStart);
+        if (afterEi >= 0) {
+          i = afterEi;
           orphanStart = i;
           continue;
         }
@@ -732,30 +1312,80 @@ function lookupPdfCMapRange(range: PdfCMapRange, code: number): string {
   return range.dstPrefix + String.fromCharCode(unit);
 }
 
+function forEachPdfCMapSection(
+  cmapText: string,
+  beginKw: string,
+  endKw: string,
+  onBody: (body: string) => boolean | void,
+): void {
+  const n = cmapText.length;
+  const isWord = (c: number) =>
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
+  let pos = 0;
+  while (pos < n) {
+    const startIdx = cmapText.indexOf(beginKw, pos);
+    if (startIdx < 0) break;
+    const bodyStart = startIdx + beginKw.length;
+    if (bodyStart < n && isWord(cmapText.charCodeAt(bodyStart))) {
+      pos = bodyStart;
+      continue;
+    }
+    const endIdx = cmapText.indexOf(endKw, bodyStart);
+    if (endIdx < 0) break;
+    if (onBody(cmapText.slice(bodyStart, endIdx)) === false) break;
+    pos = endIdx + endKw.length;
+  }
+}
+
+function readCMapHexToken(
+  body: string,
+  openIdx: number,
+): { hex: string; nextPos: number; eof?: boolean } {
+  const n = body.length;
+  let i = openIdx + 1;
+  while (i < n) {
+    const c = body.charCodeAt(i);
+    if (c === 0x3e /* > */) {
+      if (i > openIdx + 1) {
+        return { hex: body.slice(openIdx + 1, i), nextPos: i + 1 };
+      }
+      return { hex: '', nextPos: i + 1 };
+    }
+    const isHexOrWs =
+      (c >= 0x30 && c <= 0x39) ||
+      (c >= 0x41 && c <= 0x46) ||
+      (c >= 0x61 && c <= 0x66) ||
+      c <= 0x20;
+    if (!isHexOrWs) {
+      return { hex: '', nextPos: c === 0x3c /* < */ ? i : i + 1 };
+    }
+    i++;
+  }
+  return { hex: '', nextPos: n, eof: true };
+}
+
 function parsePdfToUnicodeCMap(rawCmapText: string): PdfToUnicodeCMap | null {
   const cmapText = stripPdfCommentsAndStrings(rawCmapText, false);
   const map = new Map<string, string>();
   const ranges: PdfCMapRange[] = [];
   const codeLenSet = new Set<number>();
 
-  const csRe = /begincodespacerange\b([\s\S]*?)endcodespacerange/g;
-  let m: RegExpExecArray | null;
-  while ((m = csRe.exec(cmapText)) !== null) {
+  forEachPdfCMapSection(cmapText, 'begincodespacerange', 'endcodespacerange', (body) => {
     const pairRe = /<([0-9a-fA-F\s]+)>\s*<([0-9a-fA-F\s]+)>/g;
     let pm: RegExpExecArray | null;
-    while ((pm = pairRe.exec(m[1]!)) !== null) {
+    while ((pm = pairRe.exec(body)) !== null) {
       const loHex = pm[1]!.replace(/\s+/g, '');
       if (!loHex) continue;
       const byteLen = Math.ceil(loHex.length / 2);
       if (byteLen >= 1 && byteLen <= 4) codeLenSet.add(byteLen);
     }
-  }
+  });
 
-  const bfCharRe = /beginbfchar\b([\s\S]*?)endbfchar/g;
-  while ((m = bfCharRe.exec(cmapText)) !== null && map.size < MAX_CMAP_ENTRIES) {
+  forEachPdfCMapSection(cmapText, 'beginbfchar', 'endbfchar', (body) => {
+    if (map.size >= MAX_CMAP_ENTRIES) return false;
     const pairRe = /<([0-9a-fA-F\s]+)>\s*<([0-9a-fA-F\s]+)>/g;
     let pm: RegExpExecArray | null;
-    while ((pm = pairRe.exec(m[1]!)) !== null && map.size < MAX_CMAP_ENTRIES) {
+    while ((pm = pairRe.exec(body)) !== null && map.size < MAX_CMAP_ENTRIES) {
       const src = pm[1]!.replace(/\s+/g, '').toUpperCase();
       if (!src) continue;
       const dst = decodePdfUtf16BeHex(pm[2]!);
@@ -765,7 +1395,7 @@ function parsePdfToUnicodeCMap(rawCmapText: string): PdfToUnicodeCMap | null {
         if (byteLen >= 1 && byteLen <= 4) codeLenSet.add(byteLen);
       }
     }
-  }
+  });
 
   const sliceCMapRange = (r: PdfCMapRange, subLo: number, subHi: number): PdfCMapRange => ({
     ...r,
@@ -783,14 +1413,53 @@ function parsePdfToUnicodeCMap(rawCmapText: string): PdfToUnicodeCMap | null {
 
   const normalizeDisjointCMapRanges = (raw: PdfCMapRange[]): PdfCMapRange[] => {
     if (raw.length <= 1) return raw;
-    const bounds = new Set<number>();
+    const boundsSet = new Set<number>();
     for (const r of raw) {
-      bounds.add(r.lo);
-      bounds.add(r.hi + 1);
+      boundsSet.add(r.lo);
+      boundsSet.add(r.hi + 1);
     }
-    const pts = [...bounds].sort((a, b) => a - b);
+    const pts = [...boundsSet].sort((a, b) => a - b);
     const sortedByLo = [...raw].sort((a, b) => (a.lo - b.lo) || (a.hi - b.hi));
-    const active: PdfCMapRange[] = [];
+
+    // Binary max-heap ordered by isHigherPriorityRange so active range lookup & expiration are O(R log R).
+    const heap: PdfCMapRange[] = [];
+    const heapPush = (item: PdfCMapRange) => {
+      let i = heap.length;
+      heap.push(item);
+      while (i > 0) {
+        const p = (i - 1) >>> 1;
+        if (isHigherPriorityRange(heap[i]!, heap[p]!)) {
+          const tmp = heap[i]!;
+          heap[i] = heap[p]!;
+          heap[p] = tmp;
+          i = p;
+        } else {
+          break;
+        }
+      }
+    };
+    const heapPop = () => {
+      const n = heap.length;
+      if (n <= 1) {
+        heap.pop();
+        return;
+      }
+      heap[0] = heap.pop()!;
+      let i = 0;
+      while (true) {
+        const l = (i << 1) + 1;
+        const r = l + 1;
+        let best = i;
+        if (l < heap.length && isHigherPriorityRange(heap[l]!, heap[best]!)) best = l;
+        if (r < heap.length && isHigherPriorityRange(heap[r]!, heap[best]!)) best = r;
+        if (best === i) break;
+        const tmp = heap[i]!;
+        heap[i] = heap[best]!;
+        heap[best] = tmp;
+        i = best;
+      }
+    };
+
     const out: PdfCMapRange[] = [];
     let rPtr = 0;
     for (let i = 0; i + 1 < pts.length && out.length < MAX_CMAP_NORMALIZED_SEGMENTS; i++) {
@@ -798,20 +1467,13 @@ function parsePdfToUnicodeCMap(rawCmapText: string): PdfToUnicodeCMap | null {
       const segHi = pts[i + 1]! - 1;
       if (segLo > segHi) continue;
       while (rPtr < sortedByLo.length && sortedByLo[rPtr]!.lo <= segLo) {
-        if (sortedByLo[rPtr]!.hi >= segLo) active.push(sortedByLo[rPtr]!);
-        rPtr++;
+        const cand = sortedByLo[rPtr++]!;
+        if (cand.hi >= segLo) heapPush(cand);
       }
-      let winner: PdfCMapRange | null = null;
-      for (let j = active.length - 1; j >= 0; j--) {
-        const cand = active[j]!;
-        if (cand.hi < segLo) {
-          active.splice(j, 1);
-          continue;
-        }
-        if (!winner || isHigherPriorityRange(cand, winner)) {
-          winner = cand;
-        }
+      while (heap.length > 0 && heap[0]!.hi < segLo) {
+        heapPop();
       }
+      const winner = heap[0];
       if (winner) {
         const piece = sliceCMapRange(winner, segLo, segHi);
         const prev = out[out.length - 1];
@@ -821,7 +1483,7 @@ function parsePdfToUnicodeCMap(rawCmapText: string): PdfToUnicodeCMap | null {
           prev.dstPrefix === piece.dstPrefix &&
           prev.isSurrogateRange === piece.isSurrogateRange &&
           prev.maxUnit === piece.maxUnit &&
-          prev.dstStartCode + (piece.lo - prev.lo) === prev.dstStartCode
+          prev.dstStartCode + (piece.lo - prev.lo) === piece.dstStartCode
         ) {
           prev.hi = piece.hi;
         } else {
@@ -832,30 +1494,54 @@ function parsePdfToUnicodeCMap(rawCmapText: string): PdfToUnicodeCMap | null {
     return out;
   };
 
-  const bfRangeRe = /beginbfrange\b([\s\S]*?)endbfrange/g;
   let rangeOrder = 0;
-  while ((m = bfRangeRe.exec(cmapText)) !== null) {
-    const body = m[1]!;
-    const entryRe = /<([0-9a-fA-F\s]+)>\s*<([0-9a-fA-F\s]+)>\s*(?:\[([\s\S]*?)\]|<([0-9a-fA-F\s]+)>)/g;
-    let em: RegExpExecArray | null;
-    while ((em = entryRe.exec(body)) !== null) {
-      const loHex = em[1]!.replace(/\s+/g, '').toUpperCase();
-      const hiHex = em[2]!.replace(/\s+/g, '').toUpperCase();
-      if (!loHex || !hiHex) continue;
+  forEachPdfCMapSection(cmapText, 'beginbfrange', 'endbfrange', (body) => {
+    const bn = body.length;
+    let pos = 0;
+    while (pos < bn) {
+      const loOpen = body.indexOf('<', pos);
+      if (loOpen < 0) break;
+      const loTok = readCMapHexToken(body, loOpen);
+      if (loTok.eof) break;
+      pos = loTok.nextPos;
+      if (!loTok.hex) continue;
+      while (pos < bn && body.charCodeAt(pos) <= 0x20) pos++;
+      if (pos >= bn || body.charCodeAt(pos) !== 0x3c /* < */) continue;
+      const hiTok = readCMapHexToken(body, pos);
+      if (hiTok.eof) break;
+      pos = hiTok.nextPos;
+      if (!hiTok.hex) continue;
+      while (pos < bn && body.charCodeAt(pos) <= 0x20) pos++;
+      if (pos >= bn) break;
+
+      const loHex = loTok.hex.replace(/\s+/g, '').toUpperCase();
+      const hiHex = hiTok.hex.replace(/\s+/g, '').toUpperCase();
       const hexWidth = loHex.length;
       const byteLen = Math.ceil(hexWidth / 2);
-      if (byteLen < 1 || byteLen > 4) continue;
-      const lo = parseInt(loHex, 16);
-      const hi = parseInt(hiHex, 16);
-      if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi < lo) continue;
-      codeLenSet.add(byteLen);
-      if (em[3] !== undefined) {
+      const lo = loHex ? parseInt(loHex, 16) : NaN;
+      const hi = hiHex ? parseInt(hiHex, 16) : NaN;
+      const validRange =
+        Boolean(loHex && hiHex) &&
+        byteLen >= 1 &&
+        byteLen <= 4 &&
+        Number.isFinite(lo) &&
+        Number.isFinite(hi) &&
+        hi >= lo;
+
+      const nextCh = body.charCodeAt(pos);
+      if (nextCh === 0x5b /* [ */) {
+        const closeBracket = body.indexOf(']', pos + 1);
+        if (closeBracket < 0) break;
+        const arrBody = body.slice(pos + 1, closeBracket);
+        pos = closeBracket + 1;
+        if (!validRange) continue;
+        codeLenSet.add(byteLen);
         if (map.size >= MAX_CMAP_ENTRIES) continue;
         const count = Math.min(hi - lo + 1, MAX_CMAP_RANGE);
         const arrRe = /<([0-9a-fA-F\s]+)>/g;
         let am: RegExpExecArray | null;
         let offset = 0;
-        while ((am = arrRe.exec(em[3])) !== null && offset < count && map.size < MAX_CMAP_ENTRIES) {
+        while ((am = arrRe.exec(arrBody)) !== null && offset < count && map.size < MAX_CMAP_ENTRIES) {
           const dst = decodePdfUtf16BeHex(am[1]!);
           if (dst !== null) {
             const key = (lo + offset).toString(16).toUpperCase().padStart(hexWidth, '0');
@@ -863,15 +1549,22 @@ function parsePdfToUnicodeCMap(rawCmapText: string): PdfToUnicodeCMap | null {
           }
           offset += 1;
         }
-      } else if (em[4] !== undefined && ranges.length < MAX_CMAP_SCALAR_RANGES) {
-        const range = buildPdfCMapRange(byteLen, lo, hi, em[4]!);
-        if (range) {
-          range.order = ++rangeOrder;
-          ranges.push(range);
+      } else if (nextCh === 0x3c /* < */) {
+        const dstTok = readCMapHexToken(body, pos);
+        if (dstTok.eof) break;
+        pos = dstTok.nextPos;
+        if (!dstTok.hex || !validRange) continue;
+        codeLenSet.add(byteLen);
+        if (ranges.length < MAX_CMAP_SCALAR_RANGES) {
+          const range = buildPdfCMapRange(byteLen, lo, hi, dstTok.hex);
+          if (range) {
+            range.order = ++rangeOrder;
+            ranges.push(range);
+          }
         }
       }
     }
-  }
+  });
 
   if (map.size === 0 && ranges.length === 0) return null;
   const rangesByByteLen = new Map<number, PdfCMapRange[]>();
@@ -1606,6 +2299,7 @@ function collectLogicalStreamOrder(
   let nextScopeId = 1;
   let nextFontScopeId = 1;
 
+  const fontRefRe = /(\d+)[ \t\r\n\f\x00]+\d+[ \t\r\n\f\x00]+R\b/y;
   const parseFontDict = (dictBody: string): FontMap | null => {
     const trimmed = stripPdfCommentsAndStrings(dictBody, true).trim();
     const cleanBody =
@@ -1656,7 +2350,8 @@ function collectLogicalStreamOrder(
               continue;
             }
           } else {
-            const refM = /^(\d+)[ \t\r\n\f\x00]+\d+[ \t\r\n\f\x00]+R\b/.exec(cleanBody.slice(p));
+            fontRefRe.lastIndex = p;
+            const refM = fontRefRe.exec(cleanBody);
             if (refM) {
               if (!map) map = new Map();
               if (!map.has(name)) map.set(name, { fontObjId: Number(refM[1]) });
@@ -2002,6 +2697,9 @@ function extractPdfTextWithMeta(
   buf: Buffer,
   maxChars = 128 * 1024,
 ): { text: string; truncated: boolean } {
+  if (buf.length > MAX_DOC_EXTRACT_BYTES) {
+    return { text: '', truncated: false };
+  }
   const latin = buf.toString('latin1');
   const snippets: string[] = [];
 
@@ -2421,17 +3119,26 @@ export function isRichDocumentExtension(extOrFilename: string): boolean {
 }
 
 export function extractDocumentText(buf: Buffer, filenameOrMime: string): { kind: 'text' | 'empty'; text: string; truncated: boolean } | null {
+  if (buf.length > MAX_DOC_EXTRACT_BYTES) {
+    return { kind: 'empty', text: '', truncated: false };
+  }
   const lower = filenameOrMime.toLowerCase();
-  const maxChars = 128 * 1024;
+  const maxChars = DEFAULT_OFFICE_MAX_CHARS;
   let text = '';
   let truncated = false;
   try {
     if (lower.endsWith('.docx') || lower.includes('wordprocessingml')) {
-      text = extractDocxText(buf);
+      const res = extractDocxTextWithMeta(buf, maxChars);
+      text = res.text;
+      truncated = res.truncated;
     } else if (lower.endsWith('.xlsx') || lower.includes('spreadsheetml')) {
-      text = extractXlsxText(buf);
+      const res = extractXlsxTextWithMeta(buf, maxChars);
+      text = res.text;
+      truncated = res.truncated;
     } else if (lower.endsWith('.pptx') || lower.includes('presentationml')) {
-      text = extractPptxText(buf);
+      const res = extractPptxTextWithMeta(buf, maxChars);
+      text = res.text;
+      truncated = res.truncated;
     } else if (lower.endsWith('.pdf') || lower === 'application/pdf') {
       const pdfRes = extractPdfTextWithMeta(buf, maxChars);
       text = pdfRes.text;

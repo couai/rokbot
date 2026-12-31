@@ -1,5 +1,6 @@
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { HostDatabase } from '../../storage/db.js';
+import { loadModelVisibleActiveTranscript } from '../transcript-filter.js';
 import { estimateTextTokens } from './context-cache-tracker.js';
 import { analyzeLegacyToolBloat } from './context-slimming.js';
 import type { ToolSpillStore } from './tool-spill.js';
@@ -45,7 +46,7 @@ export function hasMicroCompactableBloat(
 
   const latestCmp = db.getLatestActiveCompaction(agentId);
   const afterSeq = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
-  const entries = db.getActiveTranscriptAfterSeq(agentId, afterSeq, 800, {
+  const entries = loadModelVisibleActiveTranscript(db, agentId, afterSeq, 800, {
     excludeTurnMarkers: true,
   });
   if (entries.length === 0) return false;
@@ -110,7 +111,7 @@ export function microCompactTranscript(params: {
 
   const latestCmp = db.getLatestActiveCompaction(agentId);
   const afterSeq = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
-  const entries = db.getActiveTranscriptAfterSeq(agentId, afterSeq, 800, {
+  const entries = loadModelVisibleActiveTranscript(db, agentId, afterSeq, 800, {
     excludeTurnMarkers: true,
   });
   if (entries.length === 0) {

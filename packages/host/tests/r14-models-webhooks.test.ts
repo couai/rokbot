@@ -319,7 +319,7 @@ describe('Round 14: Free Model Presets, Webhooks, Admin UI & Performance', () =>
       afterTail.some((e) => e.kind === 'message' && String((e as { content?: string }).content).includes('Inbound webhook turn hello')),
     ).toBe(true);
 
-    // 6. SSRF check blocks link-local metadata 169.254.169.254
+    // 6. SSRF check blocks link-local metadata 169.254.169.254 at both CRUD and delivery time
     const ssrfRes = await fetch(`${server.url}/local/webhooks`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
@@ -330,9 +330,16 @@ describe('Round 14: Free Model Presets, Webhooks, Admin UI & Performance', () =>
         targetUrl: 'http://169.254.169.254/latest/meta-data/iam/security-credentials/',
       }),
     });
-    expect(ssrfRes.status).toBe(201);
-    const ssrfHook = (await ssrfRes.json()) as { id: string };
-    const ssrfTest = await fetch(`${server.url}/local/webhooks/${ssrfHook.id}/test`, {
+    expect(ssrfRes.status).toBe(400);
+
+    const ssrfStoredId = uuid();
+    server.db.db
+      .prepare(
+        `INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, secret, enabled, created_at_ms)
+         VALUES (?, 'main', ?, 'Stored SSRF Metadata Hook', 'outbound', 'http://169.254.169.254/latest/meta-data/iam/security-credentials/', '["*"]', 'ssrf-secret', 1, ?)`,
+      )
+      .run(ssrfStoredId, server.db.getAgentRecord('main')!.ownerUserId, Date.now());
+    const ssrfTest = await fetch(`${server.url}/local/webhooks/${ssrfStoredId}/test`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
       body: '{}',

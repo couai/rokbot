@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type Database from 'better-sqlite3';
 import { NOTIFICATION_SOUND_IDS, normalizeLocaleCode, type HostSettings, type LocalToolPermission, type ModelRoutingConfig, type NotificationSound, type SupportedLocale } from '@rokbot/protocol';
 import { badRequest, forbidden } from '../../util/http.js';
 import type { UserRole } from '../db-types.js';
@@ -21,7 +22,148 @@ interface SettingsStore extends SqliteStore, JsonScopes {
   mutateModelConfig: BoundOperation<typeof mutateModelConfig>;
 }
 
+type ModelConfigRowResult = {
+  config: ModelRoutingConfig;
+  revision: number;
+  status: string;
+  error: string | null;
+  updatedAt: string;
+};
+
+interface SettingsRepoCache {
+  modelConfigTriggersActive: boolean;
+  hostSettingsTriggersActive: boolean;
+  triggersAttempted: boolean;
+  modelConfig: { value: ModelConfigRowResult; dataVersion: number } | null;
+  hostSettingsByUser: Map<string, { value: HostSettings; dataVersion: number }>;
+}
+
+const MAX_HOST_SETTINGS_CACHE_ENTRIES = 512;
+const settingsRepoCaches = new WeakMap<Database.Database, SettingsRepoCache>();
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function getDbDataVersion(db: Database.Database | undefined | null): number {
+  if (!db) return 0;
+  try {
+    if (typeof db.pragma === 'function') {
+      const v = db.pragma('data_version', { simple: true });
+      return typeof v === 'number' ? v : Number(v ?? 0);
+    }
+    const row = db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined;
+    return Number(row?.data_version ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+function invalidateHostSettingsScope(cache: SettingsRepoCache, scope: unknown): void {
+  if (typeof scope !== 'string') return;
+  if (scope === 'global') {
+    cache.hostSettingsByUser.clear();
+  } else if (scope.startsWith('user:')) {
+    cache.hostSettingsByUser.delete(scope.slice(5));
+  }
+}
+
+function getRepoCache(db: Database.Database): SettingsRepoCache {
+  let cache = settingsRepoCaches.get(db);
+  if (!cache) {
+    cache = {
+      modelConfigTriggersActive: false,
+      hostSettingsTriggersActive: false,
+      triggersAttempted: false,
+      modelConfig: null,
+      hostSettingsByUser: new Map(),
+    };
+    settingsRepoCaches.set(db, cache);
+  }
+  if (!cache.triggersAttempted) {
+    cache.triggersAttempted = true;
+    const sqlite = db as Partial<Pick<Database.Database, 'function' | 'exec'>>;
+    if (typeof sqlite.function === 'function' && typeof sqlite.exec === 'function') {
+      try {
+        sqlite.function('__rokbot_settings_mc_inv', () => {
+          cache!.modelConfig = null;
+          return 0;
+        });
+        sqlite.exec(`
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_mc_ins AFTER INSERT ON model_config
+          BEGIN SELECT __rokbot_settings_mc_inv(); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_mc_upd AFTER UPDATE ON model_config
+          BEGIN SELECT __rokbot_settings_mc_inv(); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_mc_del AFTER DELETE ON model_config
+          BEGIN SELECT __rokbot_settings_mc_inv(); END;
+        `);
+        cache.modelConfigTriggersActive = true;
+      } catch {
+        cache.modelConfigTriggersActive = false;
+      }
+
+      try {
+        sqlite.function('__rokbot_settings_hs_inv', (s1: unknown, s2: unknown) => {
+          invalidateHostSettingsScope(cache!, s1);
+          if (s2 !== s1) invalidateHostSettingsScope(cache!, s2);
+          return 0;
+        });
+        sqlite.function('__rokbot_settings_usr_inv', (u1: unknown, u2: unknown) => {
+          if (typeof u1 === 'string') cache!.hostSettingsByUser.delete(u1);
+          if (typeof u2 === 'string' && u2 !== u1) cache!.hostSettingsByUser.delete(u2);
+          return 0;
+        });
+        sqlite.function('__rokbot_settings_rc_inv', (u1: unknown, u2: unknown) => {
+          if (typeof u1 === 'string') cache!.hostSettingsByUser.delete(u1);
+          if (typeof u2 === 'string' && u2 !== u1) cache!.hostSettingsByUser.delete(u2);
+          return 0;
+        });
+        sqlite.exec(`
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_hs_ins AFTER INSERT ON host_settings
+          BEGIN SELECT __rokbot_settings_hs_inv(NEW.scope, NULL); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_hs_upd AFTER UPDATE ON host_settings
+          BEGIN SELECT __rokbot_settings_hs_inv(NEW.scope, OLD.scope); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_hs_del AFTER DELETE ON host_settings
+          BEGIN SELECT __rokbot_settings_hs_inv(OLD.scope, NULL); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_usr_ins AFTER INSERT ON users
+          BEGIN SELECT __rokbot_settings_usr_inv(NEW.id, NULL); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_usr_upd AFTER UPDATE ON users
+          BEGIN SELECT __rokbot_settings_usr_inv(NEW.id, OLD.id); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_usr_del AFTER DELETE ON users
+          BEGIN SELECT __rokbot_settings_usr_inv(OLD.id, NULL); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_rc_ins AFTER INSERT ON registered_computers
+          BEGIN SELECT __rokbot_settings_rc_inv(NEW.user_id, NULL); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_rc_upd AFTER UPDATE ON registered_computers
+          BEGIN SELECT __rokbot_settings_rc_inv(NEW.user_id, OLD.user_id); END;
+          CREATE TEMP TRIGGER IF NOT EXISTS __rokbot_settings_rc_del AFTER DELETE ON registered_computers
+          BEGIN SELECT __rokbot_settings_rc_inv(OLD.user_id, NULL); END;
+        `);
+        cache.hostSettingsTriggersActive = true;
+      } catch {
+        cache.hostSettingsTriggersActive = false;
+      }
+    }
+  }
+  return cache;
+}
+
 export function getHostSettings(self: SettingsStore, userId: string): HostSettings {
+  const cache = getRepoCache(self.db);
+  const cacheKey = userId ?? '';
+  const dataVersion = cache.hostSettingsTriggersActive ? getDbDataVersion(self.db) : -1;
+  if (cache.hostSettingsTriggersActive) {
+    const cached = cache.hostSettingsByUser.get(cacheKey);
+    if (cached && cached.dataVersion === dataVersion) {
+      return structuredClone(cached.value);
+    }
+  }
+
   const globalRow = self.db
     .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
     .get('global') as { settings_json: string } | undefined;
@@ -82,6 +224,14 @@ export function getHostSettings(self: SettingsStore, userId: string): HostSettin
   delete (merged as Record<string, unknown>).localToolPermissionMachineId;
   delete (merged as Record<string, unknown>).executionMode;
   delete (merged as Record<string, unknown>).dualBrainFrontdesk;
+  if (cache.hostSettingsTriggersActive && !self.db.inTransaction) {
+    setBoundedMap(
+      cache.hostSettingsByUser,
+      cacheKey,
+      { value: structuredClone(merged), dataVersion },
+      MAX_HOST_SETTINGS_CACHE_ENTRIES,
+    );
+  }
   return merged;
 }
 
@@ -235,6 +385,14 @@ export function setHostSettings(self: SettingsStore, userId: string, role: UserR
         'INSERT INTO host_settings (scope, settings_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET settings_json = excluded.settings_json, updated_at_ms = excluded.updated_at_ms',
       )
       .run(`user:${userId}`, JSON.stringify(userSettings), now);
+  }
+  if (globalDirty || userDirty) {
+    const cache = getRepoCache(self.db);
+    if (globalDirty) {
+      cache.hostSettingsByUser.clear();
+    } else {
+      cache.hostSettingsByUser.delete(userId ?? '');
+    }
   }
 
   return {
@@ -422,6 +580,7 @@ export function setJsonScope(self: SettingsStore, scope: string, val: unknown, o
     )
     .run(scope, JSON.stringify(val), Date.now());
   if (opts?.requireWrite && write.changes !== 1) throw new Error('Required settings row was not written');
+  invalidateHostSettingsScope(getRepoCache(self.db), scope);
 }
 
 export function getModelConfigRow(self: SettingsStore): {
@@ -431,14 +590,23 @@ export function getModelConfigRow(self: SettingsStore): {
     error: string | null;
     updatedAt: string;
   } {
+  const cache = getRepoCache(self.db);
+  const dataVersion = cache.modelConfigTriggersActive ? getDbDataVersion(self.db) : -1;
+  if (cache.modelConfigTriggersActive && cache.modelConfig && cache.modelConfig.dataVersion === dataVersion) {
+    return structuredClone(cache.modelConfig.value);
+  }
   const r = self.db.prepare('SELECT * FROM model_config WHERE id = 1').get() as Record<string, unknown>;
-  return {
+  const value: ModelConfigRowResult = {
     config: JSON.parse(String(r.config_json)) as ModelRoutingConfig,
     revision: Number(r.revision),
     status: String(r.reload_status),
     error: typeof r.reload_error === 'string' ? r.reload_error : null,
     updatedAt: String(r.updated_at_iso),
   };
+  if (cache.modelConfigTriggersActive && !self.db.inTransaction) {
+    cache.modelConfig = { value: structuredClone(value), dataVersion };
+  }
+  return value;
 }
 
 export function saveModelConfig(self: SettingsStore, config: ModelRoutingConfig, status = 'ok', error: string | null = null): {
@@ -448,6 +616,7 @@ export function saveModelConfig(self: SettingsStore, config: ModelRoutingConfig,
     updatedAt: string;
   } {
   const res = self.mutateModelConfig(() => ({ config, status, error }));
+  getRepoCache(self.db).modelConfig = null;
   return {
     revision: res.revision,
     status: res.status,
@@ -469,6 +638,7 @@ export function mutateModelConfig<T = void>(self: SettingsStore, updater: (confi
     config: ModelRoutingConfig;
     result: T;
   } {
+  const cache = getRepoCache(self.db);
   const tx = self.db.transaction(() => {
     const cur = self.getModelConfigRow();
     const cloned = JSON.parse(JSON.stringify(cur.config)) as ModelRoutingConfig;
@@ -482,6 +652,7 @@ export function mutateModelConfig<T = void>(self: SettingsStore, updater: (confi
         'UPDATE model_config SET config_json = ?, revision = ?, reload_status = ?, reload_error = ?, updated_at_iso = ? WHERE id = 1',
       )
       .run(JSON.stringify(out.config), revision, status, error, updatedAt);
+    cache.modelConfig = null;
     return {
       revision,
       status,
@@ -491,5 +662,7 @@ export function mutateModelConfig<T = void>(self: SettingsStore, updater: (confi
       result: out.result as T,
     };
   });
-  return tx();
+  const res = tx();
+  cache.modelConfig = null;
+  return res;
 }

@@ -319,10 +319,10 @@ public enum RokBotDeepLink: Sendable, Equatable {
         if host == "agent", let id = comps.first, !id.isEmpty {
             let voiceVal = q?.first(where: { $0.name.lowercased() == "voice" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let incomingCallId = q?.first(where: { $0.name.lowercased() == "incomingcallid" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let callAction = q?.first(where: { $0.name.lowercased() == "callaction" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if let incomingCallId, !incomingCallId.isEmpty {
-                let autoAccept = callAction == "accept" || voiceVal == "1" || voiceVal == "true" || voiceVal == "yes"
-                return .incomingCall(agentId: id, callId: incomingCallId, autoAccept: autoAccept)
+                // External URLs must never auto-accept an incoming call; auto-accept is reserved
+                // exclusively for in-process verified UNUserNotificationCenter action tokens.
+                return .incomingCall(agentId: id, callId: incomingCallId, autoAccept: false)
             }
             if voiceVal == "1" || voiceVal == "true" || voiceVal == "yes" {
                 return .agentVoice(id: id)
@@ -427,13 +427,16 @@ public final class AppSessionViewModel {
     public private(set) var isCheckingAppUpdate: Bool = false
     public private(set) var updatesConfigRevision: Int = 0
     private var lastUpdateCheckAt: Date?
-    private var sessionEpoch: Int = 0
+    private(set) var sessionEpoch: UInt64 = 0
+    private(set) var isSigningOut = false
+    private(set) var isHandlingUnauthorized = false
+    private var unauthorizedHandlingToken: UInt64 = 0
     private var transcriptTailCache: [String: [TranscriptEntry]] = [:]
     private var transcriptCacheRevision: Int = 0
     private var transcriptCacheEntryRevisions: [String: [String: Int]] = [:]
     private var tailPrefetchTimestamps: [String: Date] = [:]
     private var tailPrefetchInFlight: Set<String> = []
-    private var deferredRefreshTask: Task<Void, Never>?
+    private(set) var deferredRefreshTask: Task<Void, Never>?
     private var lastMarkReadSentAt: [String: Date] = [:]
 
     public var appearance: AppAppearance = .system
@@ -533,6 +536,7 @@ public final class AppSessionViewModel {
     public var showOnboarding: Bool = false
     public var avatarStyleTargetAgentId: String?
     public var pendingConnectParams: RokBotConnectUriParams?
+    public var pendingConnectConfirmation: RokBotConnectUriParams?
     public var isAutoPairing: Bool = false
     public var toastMessage: String?
 
@@ -543,7 +547,15 @@ public final class AppSessionViewModel {
     public var voiceCallFeedbackAgentId: String?
     public var voiceCallFeedbackReceipt: VoiceCallReceipt?
     public private(set) var pendingOptimisticVoiceReceiptsByAgent: [String: [VoiceCallReceipt]] = [:]
-    public var onOptimisticVoiceReceiptCreated: (@MainActor (String, VoiceCallReceipt) -> Void)?
+    private var activeVoiceReceiptToken: UUID?
+    private var isUpdatingVoiceReceiptViaToken = false
+    public var onOptimisticVoiceReceiptCreated: (@MainActor (String, VoiceCallReceipt) -> Void)? {
+        didSet {
+            if !isUpdatingVoiceReceiptViaToken {
+                activeVoiceReceiptToken = nil
+            }
+        }
+    }
 
     public let http: RokBotHTTPClient
     public let secrets: any SecretStore
@@ -568,15 +580,57 @@ public final class AppSessionViewModel {
     private var audioRouteObserver: NSObjectProtocol?
     private var audioRouteRefreshTask: Task<Void, Never>?
     private var lastObservedWidgetContext: String?
-    private var scenePhaseTask: Task<Void, Never>?
-    private var offlineGraceTask: Task<Void, Never>?
-    private var snapshotSaveTask: Task<Void, Never>?
-    private var foregroundRetryTask: Task<Void, Never>?
+    private(set) var scenePhaseTask: Task<Void, Never>?
+    private(set) var offlineGraceTask: Task<Void, Never>?
+    private(set) var snapshotSaveTask: Task<Void, Never>?
+    private(set) var foregroundRetryTask: Task<Void, Never>?
     private var lastSyncedHostLocaleKey: String?
     private var backgroundedAt: Date?
     private var pendingLastEventIds: [String: (hostId: String, id: String)] = [:]
     private var lastEventIdFlushTask: Task<Void, Never>?
+    private struct ActiveOutboxPass {
+        let id: UUID
+        let task: Task<Void, Never>
+        let ignoreBackoff: Bool
+        let generationAtStart: UInt64
+    }
+
+    @MainActor
+    private final class OutboxAsyncGate {
+        private var isLocked = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func withLock<T>(_ operation: @MainActor () async throws -> T) async rethrows -> T {
+            await acquire()
+            defer { release() }
+            return try await operation()
+        }
+
+        private func acquire() async {
+            if !isLocked {
+                isLocked = true
+                return
+            }
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+
+        private func release() {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.resume()
+            } else {
+                isLocked = false
+            }
+        }
+    }
+
     private var outboxTask: Task<Void, Never>?
+    private var activeOutboxPass: ActiveOutboxPass?
+    private let outboxStoreGate = OutboxAsyncGate()
+    private var outboxMutationGeneration: UInt64 = 0
+    private var activeChatListenerToken: UUID?
     private var activeTranscriptListener: (@MainActor (HostSSEEvent) -> Void)?
     private var activeExtrasListener: (@MainActor (HostSSEEvent) -> Void)?
     private var activeTranscriptRefreshTail: (@MainActor () -> Void)?
@@ -624,11 +678,8 @@ public final class AppSessionViewModel {
         streamingReplies = await store.loadStreamingReplies()
         RokBotHaptics.isEnabled = hapticsEnabled
 
-        await http.setUnauthorizedHandler { [weak self] in
-            await MainActor.run {
-                self?.handleUnauthorized()
-            }
-        }
+        let bootEpoch = sessionEpoch
+        await installHTTPUnauthorizedHandler(forEpoch: bootEpoch)
         await http.setTailcatFailureHandler { [weak self] in
             await MainActor.run {
                 self?.handleTailcatTransportFailure()
@@ -636,8 +687,10 @@ public final class AppSessionViewModel {
         }
 
         self.savedAccounts = await store.loadSavedAccounts()
+        guard sessionEpoch == bootEpoch else { return }
 
         if let savedHost = await store.loadHostProfile(),
+           sessionEpoch == bootEpoch,
            let token = try? secrets.loadSecret(forAccount: savedHost.hostId),
            !token.isEmpty {
             let isTcGateway = TailcatTunnelManager.looksLikeTailcatInput(savedHost.gatewayUrl)
@@ -661,6 +714,10 @@ public final class AppSessionViewModel {
                 if let started = await tailcat.startAndProbe(link: tc, timeoutSeconds: 10, probe: { [http] u in
                     await http.probeHealth(baseURL: u)
                 }) {
+                    guard sessionEpoch == bootEpoch else {
+                        await tailcat.stop()
+                        return
+                    }
                     await http.configureDualPath(directBaseURL: nil, tailcatBaseURL: started.localURL, token: token)
                     self.isTailcatActive = true
                     self.routeMode = await tailcat.routeLabel(hasConfiguredLink: true, preferTailcat: true)
@@ -920,20 +977,8 @@ public final class AppSessionViewModel {
     ) async throws {
         var trimmed = hostURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         let isTailcatEntry = TailcatTunnelManager.looksLikeTailcatInput(trimmed)
-        UserDefaults.standard.set(preferTailcat, forKey: "rokbot.preferTailcat")
-
-        if isPaired {
-            await syncCurrentAccountToStore()
-        }
-
-        let clientId = getOrCreateInstallId()
-        let deviceName = currentDeviceName()
-        let req = PairRequest(
-            deviceName: deviceName,
-            clientDeviceId: clientId,
-            username: username.isEmpty ? "admin" : username,
-            password: password
-        )
+        let validatedTailcat: String?
+        let validatedHTTPURL: URL?
 
         if isTailcatEntry {
             guard await tailcat.isRuntimeAvailable() else {
@@ -947,6 +992,45 @@ public final class AppSessionViewModel {
             guard let normalizedTc = TailcatTunnelManager.normalizeLink(trimmed) else {
                 throw RokBotError.invalidURL(L10n.t("请输入有效的 Tailcat 链接", "Enter a valid Tailcat link"))
             }
+            validatedTailcat = normalizedTc
+            validatedHTTPURL = nil
+        } else {
+            if !trimmed.contains("://") {
+                trimmed = "http://\(trimmed)"
+            }
+            while trimmed.hasSuffix("/") {
+                trimmed.removeLast()
+            }
+            guard let url = URL(string: trimmed), url.host != nil else {
+                throw RokBotError.invalidURL(L10n.t("请输入有效的 Host 地址", "Enter a valid Host URL"))
+            }
+            validatedTailcat = nil
+            validatedHTTPURL = url
+        }
+
+        UserDefaults.standard.set(preferTailcat, forKey: "rokbot.preferTailcat")
+
+        if isPaired {
+            await syncCurrentAccountToStore()
+        }
+
+        let loginEpoch = invalidateSessionLifecycle(bumpEpoch: true)
+        http.resetConnectionsSync()
+        await stopStreams()
+        await tailcat.stop()
+        isTailcatActive = false
+        await installHTTPUnauthorizedHandler(forEpoch: loginEpoch)
+
+        let clientId = getOrCreateInstallId()
+        let deviceName = currentDeviceName()
+        let req = PairRequest(
+            deviceName: deviceName,
+            clientDeviceId: clientId,
+            username: username.isEmpty ? "admin" : username,
+            password: password
+        )
+
+        if let normalizedTc = validatedTailcat {
             guard let started = await tailcat.startAndProbe(link: normalizedTc, timeoutSeconds: 12, probe: { [http] u in
                 await http.probeHealth(baseURL: u)
             }) else {
@@ -1005,15 +1089,7 @@ public final class AppSessionViewModel {
             return
         }
 
-        if !trimmed.contains("://") {
-            trimmed = "http://\(trimmed)"
-        }
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        guard let url = URL(string: trimmed), url.host != nil else {
-            throw RokBotError.invalidURL(L10n.t("请输入有效的 Host 地址", "Enter a valid Host URL"))
-        }
+        guard let url = validatedHTTPURL else { return }
 
         let resp = try await http.login(hostURL: url, request: req)
         let canonicalOrigin = Self.resolveCanonicalOrigin(enteredURL: url, reportedGatewayURL: resp.gatewayUrl)
@@ -1049,7 +1125,7 @@ public final class AppSessionViewModel {
         await startStreams(profile: profile, baseURL: canonicalOrigin, token: resp.token)
         await refreshAll()
         if preferTailcat, let tc = discoveredTailcat, await tailcat.isRuntimeAvailable() {
-            scheduleTailcatActivation(link: tc, directURL: canonicalOrigin, token: resp.token, epoch: sessionEpoch)
+            scheduleTailcatActivation(link: tc, directURL: canonicalOrigin, token: resp.token, epoch: loginEpoch)
         }
         startNetworkMonitor()
         startAudioRouteMonitoring()
@@ -1066,10 +1142,12 @@ public final class AppSessionViewModel {
             return false
         }
 
-        sessionEpoch += 1
+        let switchEpoch = invalidateSessionLifecycle(bumpEpoch: true)
+        http.resetConnectionsSync()
         await stopStreams()
         await tailcat.stop()
         isTailcatActive = false
+        await installHTTPUnauthorizedHandler(forEpoch: switchEpoch)
         endVoiceCall(showFeedbackIfTurns: false)
         activeChatAgentId = nil
         pendingJumpEntryId = nil
@@ -1095,9 +1173,6 @@ public final class AppSessionViewModel {
             preferTailcat: account.preferTailcat
         )
 
-        await tailcat.stop()
-        self.isTailcatActive = false
-
         home.reset()
         await home.configure(hostId: profile.hostId)
         notifications = []
@@ -1118,7 +1193,6 @@ public final class AppSessionViewModel {
         transcriptTailCache.removeAll()
         tailPrefetchTimestamps.removeAll()
         tailPrefetchInFlight.removeAll()
-        deferredRefreshTask?.cancel()
 
         try? secrets.saveSecret(token, forAccount: profile.hostId)
         try? await store.saveHostProfile(profile)
@@ -1134,7 +1208,7 @@ public final class AppSessionViewModel {
         await startStreams(profile: profile, baseURL: baseURL, token: token)
         await refreshAll()
         if profile.preferTailcat, let tc = profile.tailcatLink, await tailcat.isRuntimeAvailable() {
-            scheduleTailcatActivation(link: tc, directURL: baseURL, token: token, epoch: sessionEpoch)
+            scheduleTailcatActivation(link: tc, directURL: baseURL, token: token, epoch: switchEpoch)
         }
         await syncCurrentAccountToStore(token: token)
         startNetworkMonitor()
@@ -1211,12 +1285,21 @@ public final class AppSessionViewModel {
     }
 
     public func signOut(revokeOnHost: Bool = false) async {
+        guard !isSigningOut else { return }
+        isSigningOut = true
+        defer { isSigningOut = false }
+
+        let signOutEpoch = invalidateSessionLifecycle(bumpEpoch: true)
         if revokeOnHost {
             try? await http.revokeThisDevice()
         }
+        http.resetConnectionsSync()
         await stopStreams()
         await tailcat.stop()
         isTailcatActive = false
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastNetworkSignature = nil
         endVoiceCall(showFeedbackIfTurns: false)
         if let profile = hostProfile {
             if revokeOnHost {
@@ -1227,10 +1310,14 @@ public final class AppSessionViewModel {
             await store.purgeHostData(hostId: profile.hostId)
         }
         try? await store.saveHostProfile(nil)
+        await installHTTPUnauthorizedHandler(forEpoch: signOutEpoch)
         await http.configure(baseURL: nil, token: nil)
         hostProfile = nil
         lastSyncedHostLocaleKey = nil
         isPaired = false
+        shouldShowOfflineUI = false
+        isManualReconnecting = false
+        lastReconnectError = nil
         activeChatAgentId = nil
         isSettingsPresented = false
         isConnectorsPresented = false
@@ -1251,7 +1338,6 @@ public final class AppSessionViewModel {
         transcriptTailCache.removeAll()
         tailPrefetchTimestamps.removeAll()
         tailPrefetchInFlight.removeAll()
-        deferredRefreshTask?.cancel()
         home.reset()
         notifications = []
         WidgetDeckSharedStore.save(.unpaired())
@@ -1324,10 +1410,67 @@ public final class AppSessionViewModel {
         return res
     }
 
-    private func handleUnauthorized() {
-        Task {
-            await signOut(revokeOnHost: false)
-            showToast(L10n.t("登录凭据已失效，请重新登录", "Session expired, please sign in again"))
+    @discardableResult
+    func invalidateSessionLifecycle(bumpEpoch: Bool) -> UInt64 {
+        if bumpEpoch {
+            sessionEpoch &+= 1
+            isHandlingUnauthorized = false
+        }
+        foregroundRetryTask?.cancel()
+        foregroundRetryTask = nil
+        deferredRefreshTask?.cancel()
+        deferredRefreshTask = nil
+        scenePhaseTask?.cancel()
+        scenePhaseTask = nil
+        offlineGraceTask?.cancel()
+        offlineGraceTask = nil
+        snapshotSaveTask?.cancel()
+        snapshotSaveTask = nil
+        audioRouteRefreshTask?.cancel()
+        audioRouteRefreshTask = nil
+        outboxTask?.cancel()
+        outboxTask = nil
+        activeOutboxPass?.task.cancel()
+        activeOutboxPass = nil
+        lastEventIdFlushTask?.cancel()
+        lastEventIdFlushTask = nil
+        isManualReconnecting = false
+        return sessionEpoch
+    }
+
+    private func installHTTPUnauthorizedHandler(forEpoch epoch: UInt64) async {
+        await http.setUnauthorizedHandler { [weak self] in
+            await MainActor.run {
+                self?.handleUnauthorized(expectedEpoch: epoch)
+            }
+        }
+    }
+
+    func handleUnauthorized(expectedEpoch: UInt64? = nil) {
+        if let expectedEpoch, expectedEpoch != sessionEpoch {
+            return
+        }
+        guard isPaired, !isSigningOut, !isHandlingUnauthorized else {
+            return
+        }
+        isHandlingUnauthorized = true
+        unauthorizedHandlingToken &+= 1
+        let token = unauthorizedHandlingToken
+        let capturedEpoch = expectedEpoch ?? sessionEpoch
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.unauthorizedHandlingToken == token {
+                    self.isHandlingUnauthorized = false
+                }
+            }
+            guard self.sessionEpoch == capturedEpoch,
+                  self.isPaired,
+                  !self.isSigningOut else {
+                return
+            }
+            await self.signOut(revokeOnHost: false)
+            self.showToast(L10n.t("登录凭据已失效，请重新登录", "Session expired, please sign in again"))
         }
     }
 
@@ -1618,13 +1761,14 @@ public final class AppSessionViewModel {
             }
         } catch {
             // Keep cached snapshot on failure and retry quickly if still foreground.
-            if isForegroundScene {
+            if isForegroundScene, isPaired, reqEpoch == sessionEpoch {
                 scheduleForegroundRefreshRetry()
             }
         }
     }
 
     private func scheduleForegroundRefreshRetry(attempt: Int = 0) {
+        guard isPaired, isForegroundScene else { return }
         let delays: [UInt64] = [700_000_000, 1_500_000_000, 3_000_000_000, 5_000_000_000]
         guard attempt < delays.count else { return }
         foregroundRetryTask?.cancel()
@@ -1635,12 +1779,14 @@ public final class AppSessionViewModel {
             guard let self, !Task.isCancelled, self.isForegroundScene, self.isPaired, self.sessionEpoch == reqEpoch else { return }
             if attempt >= 1 {
                 await self.http.resetConnectionsForForegroundResume()
+                guard !Task.isCancelled, self.isForegroundScene, self.isPaired, self.sessionEpoch == reqEpoch else { return }
                 if self.connectionState != .connected {
                     await self.mainSSE?.resume(resetSession: true)
                     await self.notifSSE?.resume(resetSession: true)
                 }
             }
             await self.refreshAll()
+            guard !Task.isCancelled, self.isForegroundScene, self.isPaired, self.sessionEpoch == reqEpoch else { return }
             if self.isSnapshotStale && attempt + 1 < delays.count {
                 self.scheduleForegroundRefreshRetry(attempt: attempt + 1)
             }
@@ -1662,7 +1808,7 @@ public final class AppSessionViewModel {
     }
 
     public func evaluateOfflineGrace(state: SSEConnectionState, isStale: Bool, isForeground: Bool) {
-        guard isForeground else {
+        guard isPaired, !isSigningOut, isForeground else {
             offlineGraceTask?.cancel()
             offlineGraceTask = nil
             shouldShowOfflineUI = false
@@ -1693,9 +1839,10 @@ public final class AppSessionViewModel {
         }
         if offlineGraceTask == nil && !shouldShowOfflineUI {
             let graceNs = UInt64(Self.foregroundOfflineGraceSeconds * 1_000_000_000)
+            let reqEpoch = sessionEpoch
             offlineGraceTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: graceNs)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.sessionEpoch == reqEpoch, self.isPaired else { return }
                 self.offlineGraceTask = nil
                 if self.isForegroundScene && (self.connectionState != .connected || self.isSnapshotStale) {
                     self.shouldShowOfflineUI = true
@@ -1761,8 +1908,9 @@ public final class AppSessionViewModel {
                 // Reset synchronously before launching async tasks so ChatView's onChange(scenePhase) uses fresh sockets.
                 http.resetConnectionsSync()
             }
+            let reqEpoch = sessionEpoch
             scenePhaseTask = Task { [weak self] in
-                guard let self, !Task.isCancelled, self.isForegroundScene else { return }
+                guard let self, !Task.isCancelled, self.isForegroundScene, self.sessionEpoch == reqEpoch else { return }
                 var resetSSE = shouldResetSockets
                 if !resetSSE {
                     let mainStale = await self.mainSSE?.isStale(maxIdleSeconds: 20) ?? true
@@ -1825,12 +1973,15 @@ public final class AppSessionViewModel {
         isManualReconnecting = true
         lastReconnectError = nil
         shouldShowOfflineUI = true
+        let reqEpoch = sessionEpoch
         scenePhaseTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.sessionEpoch == reqEpoch else { return }
             await self.http.resetConnectionsForForegroundResume()
+            guard !Task.isCancelled, self.sessionEpoch == reqEpoch else { return }
             await self.mainSSE?.resume(resetSession: true)
             await self.notifSSE?.resume(resetSession: true)
             let baseURL = await self.http.currentBaseURL() ?? self.hostProfile.flatMap { URL(string: $0.gatewayUrl) }
+            guard !Task.isCancelled, self.sessionEpoch == reqEpoch else { return }
             guard let targetURL = baseURL else {
                 self.isManualReconnecting = false
                 let reason = L10n.t("未配置 Host 地址", "No Host URL configured")
@@ -1843,7 +1994,7 @@ public final class AppSessionViewModel {
             do {
                 _ = try await self.http.checkHealth(hostURL: targetURL)
             } catch {
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, self.sessionEpoch == reqEpoch else {
                     self.isManualReconnecting = false
                     return
                 }
@@ -1855,8 +2006,16 @@ public final class AppSessionViewModel {
                 self.showToast(L10n.t("未连接到 Host：\(reason)", "Could not connect to Host: \(reason)"))
                 return
             }
+            guard !Task.isCancelled, self.sessionEpoch == reqEpoch else {
+                self.isManualReconnecting = false
+                return
+            }
             await self.refreshAll()
             await self.processOutboxQueue(ignoreBackoff: true)
+            guard !Task.isCancelled, self.sessionEpoch == reqEpoch else {
+                self.isManualReconnecting = false
+                return
+            }
             self.isManualReconnecting = false
             self.lastReconnectError = nil
             self.markConnectionHealthy()
@@ -2000,26 +2159,110 @@ public final class AppSessionViewModel {
     }
 
     public static func parseMarkdownDeepLink(_ url: URL) -> RokBotDeepLink? {
-        return RokBotDeepLink.parse(url)
+        guard let target = RokBotDeepLink.parse(url) else { return nil }
+        switch target {
+        case .agent, .plugin, .settings, .home, .connectors, .avatarStyle:
+            return target
+        case .connect, .agentVoice, .incomingCall:
+            return nil
+        }
     }
 
     public func handleMarkdownDeepLink(_ url: URL) {
+        guard Self.parseMarkdownDeepLink(url) != nil else { return }
         handleDeepLink(url)
     }
 
-    public func handleDeepLink(_ url: URL) {
+    public func confirmPendingConnect() async {
+        guard let params = pendingConnectConfirmation ?? pendingConnectParams else { return }
+        pendingConnectConfirmation = nil
+        if let theme = params.theme {
+            setAppearance(theme)
+        }
+        if params.auto && (params.password != nil || params.token != nil) && (params.url != nil || params.tailcat != nil) {
+            await performAutoConnect(params)
+        } else if isPaired {
+            navigateForDeepLinkTab(params.tab, agentId: params.agentId)
+            pendingConnectParams = nil
+        }
+    }
+
+    public func cancelPendingConnect() {
+        pendingConnectConfirmation = nil
+        pendingConnectParams = nil
+    }
+
+    private struct VerifiedIncomingCallAcceptEntry {
+        let agentId: String
+        let callId: String
+        let expiresAt: Date
+    }
+
+    private static let verifiedIncomingCallAcceptLock = NSLock()
+    nonisolated(unsafe) private static var verifiedIncomingCallAcceptTokens: [String: VerifiedIncomingCallAcceptEntry] = [:]
+
+    /// Issues a one-time in-process token authorizing auto-accept of `callId` for `agentId`
+    /// when invoked by `UNUserNotificationCenter` notification-action delegates.
+    public static func issueVerifiedIncomingCallAcceptToken(agentId: String, callId: String) -> String {
+        let trimmedAgent = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCall = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = UUID().uuidString
+        let now = Date()
+        verifiedIncomingCallAcceptLock.lock()
+        defer { verifiedIncomingCallAcceptLock.unlock() }
+        verifiedIncomingCallAcceptTokens = verifiedIncomingCallAcceptTokens.filter { $0.value.expiresAt > now }
+        if verifiedIncomingCallAcceptTokens.count >= 32 {
+            verifiedIncomingCallAcceptTokens.removeAll()
+        }
+        verifiedIncomingCallAcceptTokens[token] = VerifiedIncomingCallAcceptEntry(
+            agentId: trimmedAgent,
+            callId: trimmedCall,
+            expiresAt: now.addingTimeInterval(60)
+        )
+        return token
+    }
+
+    private static func consumeVerifiedIncomingCallAcceptToken(
+        _ token: String?,
+        agentId: String,
+        callId: String
+    ) -> Bool {
+        guard let token, !token.isEmpty else { return false }
+        let now = Date()
+        verifiedIncomingCallAcceptLock.lock()
+        defer { verifiedIncomingCallAcceptLock.unlock() }
+        guard let entry = verifiedIncomingCallAcceptTokens.removeValue(forKey: token) else {
+            return false
+        }
+        return entry.expiresAt > now && entry.agentId == agentId && entry.callId == callId
+    }
+
+    public func handleDeepLink(_ url: URL, verifiedNotificationActionToken: String? = nil) {
         guard let target = RokBotDeepLink.parse(url) else { return }
         switch target {
         case .connect(let params):
+            let hasConnectTarget = (params.url?.isEmpty == false)
+                || (params.tailcat?.isEmpty == false)
+                || (params.password?.isEmpty == false)
+                || (params.token?.isEmpty == false)
+
+            if hasConnectTarget {
+                // Never silently pair, re-pair, or overwrite Keychain credentials / Host URL
+                // (paired or unpaired); always require explicit user confirmation before
+                // changing appearance, writing credentials, or auto-connecting.
+                pendingConnectParams = params
+                pendingConnectConfirmation = params
+                return
+            }
+
             if let theme = params.theme {
                 setAppearance(theme)
             }
-            pendingConnectParams = params
-            if params.auto && (params.password != nil || params.token != nil) && params.url != nil {
-                Task { await performAutoConnect(params) }
-            } else if isPaired {
+            if isPaired {
                 navigateForDeepLinkTab(params.tab, agentId: params.agentId)
+                return
             }
+            pendingConnectParams = params
         case .home:
             guard isPaired else { return }
             isSettingsPresented = false
@@ -2084,17 +2327,28 @@ public final class AppSessionViewModel {
             isAvatarStylePresented = false
             activeChatAgentId = id
             let target = home.agent(for: id)
-            if target?.isGroup != true {
-                startVoiceCall(agentId: id)
+            if target?.isGroup != true, !voiceCall.isCallActive {
+                // External ?voice=1 deep links must require an explicit user tap instead of
+                // immediately starting mic capture.
+                activeVoiceCallNudge = VoiceCallNudge(
+                    id: "deeplink-voice-\(id)",
+                    agentId: id,
+                    label: L10n.t("开启语音通话", "Start Voice Call")
+                )
             }
-        case .incomingCall(let agentId, let callId, let autoAccept):
+        case .incomingCall(let agentId, let callId, _):
             guard isPaired else { return }
             isSettingsPresented = false
             isConnectorsPresented = false
             isAvatarStylePresented = false
             activeChatAgentId = agentId
-            onCancelIncomingCallNotification?(callId)
-            if autoAccept {
+            let isVerifiedAccept = Self.consumeVerifiedIncomingCallAcceptToken(
+                verifiedNotificationActionToken,
+                agentId: agentId,
+                callId: callId
+            )
+            if isVerifiedAccept {
+                onCancelIncomingCallNotification?(callId)
                 if activeIncomingCall?.callId == callId {
                     activeIncomingCall = nil
                 }
@@ -2104,6 +2358,21 @@ public final class AppSessionViewModel {
                 }
                 startVoiceCall(agentId: agentId, incomingCallId: callId)
             } else {
+                // External deep links must never auto-accept or start mic capture; show
+                // the incoming call confirmation UI and require explicit user tap.
+                if activeIncomingCall == nil {
+                    let agent = home.agent(for: agentId)
+                    activeIncomingCall = IncomingVoiceCall(
+                        callId: callId,
+                        agentId: agentId,
+                        agentName: agent?.name,
+                        agentTitle: agent?.title,
+                        avatarColor: agent?.avatarColor,
+                        avatarShape: agent?.avatarShape,
+                        avatarStyle: agent?.avatarStyle.rawValue,
+                        avatarUrl: agent?.avatarUrl
+                    )
+                }
                 Task { [weak self] in
                     await self?.refreshActiveIncomingCall()
                 }
@@ -2155,6 +2424,12 @@ public final class AppSessionViewModel {
                 )
             } else if let token = params.token, !token.isEmpty,
                       let baseURL = URL(string: targetUrl) {
+                let nextEpoch = invalidateSessionLifecycle(bumpEpoch: true)
+                http.resetConnectionsSync()
+                await stopStreams()
+                await tailcat.stop()
+                isTailcatActive = false
+                await installHTTPUnauthorizedHandler(forEpoch: nextEpoch)
                 let profile = HostProfile(
                     gatewayUrl: baseURL.absoluteString,
                     deviceId: getOrCreateInstallId(),
@@ -2207,20 +2482,51 @@ public final class AppSessionViewModel {
         }
     }
 
+    @discardableResult
     public func registerChatListeners(
         transcript: @escaping @MainActor (HostSSEEvent) -> Void,
         extras: @escaping @MainActor (HostSSEEvent) -> Void,
-        refreshTail: (@MainActor () -> Void)? = nil
-    ) {
+        refreshTail: (@MainActor () -> Void)? = nil,
+        optimisticVoiceReceipt: (@MainActor (String, VoiceCallReceipt) -> Void)? = nil
+    ) -> UUID {
+        let token = UUID()
+        activeChatListenerToken = token
         activeTranscriptListener = transcript
         activeExtrasListener = extras
         activeTranscriptRefreshTail = refreshTail
+        if let optimisticVoiceReceipt {
+            activeVoiceReceiptToken = token
+            isUpdatingVoiceReceiptViaToken = true
+            onOptimisticVoiceReceiptCreated = optimisticVoiceReceipt
+            isUpdatingVoiceReceiptViaToken = false
+        }
+        return token
     }
 
-    public func clearChatListeners() {
+    public func clearChatListeners(token: UUID? = nil) {
+        if let token {
+            if activeChatListenerToken == token {
+                activeChatListenerToken = nil
+                activeTranscriptListener = nil
+                activeExtrasListener = nil
+                activeTranscriptRefreshTail = nil
+            }
+            if activeVoiceReceiptToken == token {
+                activeVoiceReceiptToken = nil
+                isUpdatingVoiceReceiptViaToken = true
+                onOptimisticVoiceReceiptCreated = nil
+                isUpdatingVoiceReceiptViaToken = false
+            }
+            return
+        }
+        activeChatListenerToken = nil
         activeTranscriptListener = nil
         activeExtrasListener = nil
         activeTranscriptRefreshTail = nil
+        activeVoiceReceiptToken = nil
+        isUpdatingVoiceReceiptViaToken = true
+        onOptimisticVoiceReceiptCreated = nil
+        isUpdatingVoiceReceiptViaToken = false
     }
 
     public func showToast(_ message: String) {
@@ -2322,44 +2628,144 @@ public final class AppSessionViewModel {
 
     public func enqueueOutbox(_ item: OutboxItem) async {
         guard let hostId = hostProfile?.hostId else { return }
-        var list = await store.loadOutbox(hostId: hostId)
-        list.append(item)
-        try? await store.saveOutbox(list, hostId: hostId)
+        let entryEpoch = sessionEpoch
+        await outboxStoreGate.withLock {
+            guard self.sessionEpoch == entryEpoch, self.hostProfile?.hostId == hostId else { return }
+            var list = await self.store.loadOutbox(hostId: hostId)
+            if let idx = list.firstIndex(where: {
+                $0.id == item.id || (!item.clientNonce.isEmpty && $0.clientNonce == item.clientNonce)
+            }) {
+                list[idx] = item
+            } else {
+                list.append(item)
+            }
+            self.outboxMutationGeneration &+= 1
+            try? await self.store.saveOutbox(list, hostId: hostId)
+        }
     }
 
     public func retryOutboxItem(id: String) async {
         guard let hostId = hostProfile?.hostId else { return }
-        var list = await store.loadOutbox(hostId: hostId)
-        if let idx = list.firstIndex(where: { $0.id == id }) {
-            list[idx].isPermanentFailure = false
-            list[idx].nextAttemptAtMs = 0
-            list[idx].attempts = 0
-            try? await store.saveOutbox(list, hostId: hostId)
+        let entryEpoch = sessionEpoch
+        await outboxStoreGate.withLock {
+            guard self.sessionEpoch == entryEpoch, self.hostProfile?.hostId == hostId else { return }
+            var list = await self.store.loadOutbox(hostId: hostId)
+            if let idx = list.firstIndex(where: { $0.id == id }) {
+                list[idx].isPermanentFailure = false
+                list[idx].nextAttemptAtMs = 0
+                list[idx].attempts = 0
+                self.outboxMutationGeneration &+= 1
+                try? await self.store.saveOutbox(list, hostId: hostId)
+            }
         }
         await processOutboxQueue()
     }
 
     public func discardOutboxItem(id: String) async {
         guard let hostId = hostProfile?.hostId else { return }
-        var list = await store.loadOutbox(hostId: hostId)
-        list.removeAll { $0.id == id }
-        try? await store.saveOutbox(list, hostId: hostId)
+        let entryEpoch = sessionEpoch
+        await outboxStoreGate.withLock {
+            guard self.sessionEpoch == entryEpoch, self.hostProfile?.hostId == hostId else { return }
+            var list = await self.store.loadOutbox(hostId: hostId)
+            list.removeAll { $0.id == id }
+            try? await self.store.saveOutbox(list, hostId: hostId)
+        }
     }
 
     public func processOutboxQueue(ignoreBackoff: Bool = false) async {
         guard isPaired, let hostId = hostProfile?.hostId else { return }
-        let queue = await store.loadOutbox(hostId: hostId)
-        guard !queue.isEmpty else { return }
+        let entryEpoch = sessionEpoch
 
-        let now = Date().timeIntervalSince1970 * 1000
+        while true {
+            guard !Task.isCancelled,
+                  isPaired,
+                  sessionEpoch == entryEpoch,
+                  hostProfile?.hostId == hostId else {
+                return
+            }
+
+            if let active = activeOutboxPass {
+                await active.task.value
+                let satisfiedIgnoreBackoff = !ignoreBackoff || active.ignoreBackoff
+                let noMutationsDuringPass = active.generationAtStart == outboxMutationGeneration
+                if satisfiedIgnoreBackoff && noMutationsDuringPass {
+                    return
+                }
+                continue
+            }
+
+            let passId = UUID()
+            let genAtStart = outboxMutationGeneration
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.activeOutboxPass?.id == passId {
+                        self.activeOutboxPass = nil
+                        self.outboxTask = nil
+                    }
+                }
+                await self.runOutboxProcessingPass(
+                    ignoreBackoff: ignoreBackoff,
+                    passEpoch: entryEpoch,
+                    hostId: hostId
+                )
+            }
+            activeOutboxPass = ActiveOutboxPass(
+                id: passId,
+                task: task,
+                ignoreBackoff: ignoreBackoff,
+                generationAtStart: genAtStart
+            )
+            outboxTask = task
+            await task.value
+            return
+        }
+    }
+
+    private func runOutboxProcessingPass(
+        ignoreBackoff: Bool,
+        passEpoch: UInt64,
+        hostId: String
+    ) async {
+        let candidateIds: [String] = await outboxStoreGate.withLock {
+            guard !Task.isCancelled,
+                  self.isPaired,
+                  self.sessionEpoch == passEpoch,
+                  self.hostProfile?.hostId == hostId else {
+                return []
+            }
+            return await self.store.loadOutbox(hostId: hostId).map(\.id)
+        }
+        guard !candidateIds.isEmpty else { return }
+
         var blockedAgents: Set<String> = []
-        var updated: [OutboxItem] = []
 
-        for var item in queue {
+        for itemId in candidateIds {
+            guard !Task.isCancelled,
+                  isPaired,
+                  sessionEpoch == passEpoch,
+                  hostProfile?.hostId == hostId else {
+                return
+            }
+
+            // Re-read each item under the store gate so concurrent discard/retry updates are honored.
+            let currentItem: OutboxItem? = await outboxStoreGate.withLock {
+                guard !Task.isCancelled,
+                      self.isPaired,
+                      self.sessionEpoch == passEpoch,
+                      self.hostProfile?.hostId == hostId else {
+                    return nil
+                }
+                return await self.store.loadOutbox(hostId: hostId).first(where: { $0.id == itemId })
+            }
+            guard var item = currentItem else {
+                continue
+            }
+
+            let now = Date().timeIntervalSince1970 * 1000
             // FIFO per agent (`UX_SPEC` §9.3)
             if blockedAgents.contains(item.agentId) || item.isPermanentFailure || item.attempts >= 5 || (!ignoreBackoff && item.nextAttemptAtMs > now) {
                 blockedAgents.insert(item.agentId)
-                updated.append(item)
                 continue
             }
 
@@ -2377,12 +2783,16 @@ public final class AppSessionViewModel {
                         if let path = att.committedPath {
                             committedPaths.append(path)
                             committedNames.append(att.name)
-                        } else if let fileData = try? Data(contentsOf: URL(fileURLWithPath: att.localPath)) {
+                        } else {
+                            let fileURL = URL(fileURLWithPath: att.localPath)
+                            guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                                throw RokBotError.validation(L10n.t("本地附件文件不可用", "Local attachment file unavailable"))
+                            }
                             let path = try await http.uploadAttachmentChunked(
                                 agentId: item.agentId,
                                 uploadId: att.uploadId,
                                 filename: att.name,
-                                data: fileData,
+                                fileURL: fileURL,
                                 startOffset: att.uploadedOffset
                             )
                             committedPaths.append(path)
@@ -2399,30 +2809,67 @@ public final class AppSessionViewModel {
                     )
                     admittedEntries = result.entries
                 }
-                applyOutboxAdmittedEntries(agentId: item.agentId, entries: admittedEntries)
-                // Succeeded — drop from outbox!
-            } catch let err as RokBotError {
-                item.lastError = err.localizedDescription
-                item.attempts += 1
-                if err.isPermanentSendFailure {
-                    item.isPermanentFailure = true
-                } else {
-                    let backoffSec = min(60.0, pow(2.0, Double(item.attempts)))
-                    item.nextAttemptAtMs = now + backoffSec * 1000
+
+                guard !Task.isCancelled,
+                      isPaired,
+                      sessionEpoch == passEpoch,
+                      hostProfile?.hostId == hostId else {
+                    return
                 }
-                blockedAgents.insert(item.agentId)
-                updated.append(item)
+
+                let wasStillPresent: Bool = await outboxStoreGate.withLock {
+                    guard !Task.isCancelled,
+                          self.isPaired,
+                          self.sessionEpoch == passEpoch,
+                          self.hostProfile?.hostId == hostId else {
+                        return false
+                    }
+                    var list = await self.store.loadOutbox(hostId: hostId)
+                    let existed = list.contains(where: { $0.id == item.id })
+                    if existed {
+                        list.removeAll { $0.id == item.id }
+                        try? await self.store.saveOutbox(list, hostId: hostId)
+                    }
+                    return existed
+                }
+                if wasStillPresent {
+                    applyOutboxAdmittedEntries(agentId: item.agentId, entries: admittedEntries)
+                }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled,
+                      isPaired,
+                      sessionEpoch == passEpoch,
+                      hostProfile?.hostId == hostId else {
+                    return
+                }
                 item.lastError = error.localizedDescription
                 item.attempts += 1
-                let backoffSec = min(60.0, pow(2.0, Double(item.attempts)))
-                item.nextAttemptAtMs = now + backoffSec * 1000
+                if (error as? RokBotError)?.isPermanentSendFailure == true {
+                    item.isPermanentFailure = true
+                } else {
+                    let failNow = Date().timeIntervalSince1970 * 1000
+                    let backoffSec = min(60.0, pow(2.0, Double(item.attempts)))
+                    item.nextAttemptAtMs = failNow + backoffSec * 1000
+                }
                 blockedAgents.insert(item.agentId)
-                updated.append(item)
+                let updatedItem = item
+                await outboxStoreGate.withLock {
+                    guard !Task.isCancelled,
+                          self.isPaired,
+                          self.sessionEpoch == passEpoch,
+                          self.hostProfile?.hostId == hostId else {
+                        return
+                    }
+                    var list = await self.store.loadOutbox(hostId: hostId)
+                    if let idx = list.firstIndex(where: { $0.id == updatedItem.id }) {
+                        list[idx] = updatedItem
+                        try? await self.store.saveOutbox(list, hostId: hostId)
+                    }
+                }
             }
         }
-
-        try? await store.saveOutbox(updated, hostId: hostId)
     }
 
     // MARK: - Private SSE & Cache
@@ -2439,6 +2886,7 @@ public final class AppSessionViewModel {
 
     private func startStreams(profile: HostProfile, baseURL: URL, token: String) async {
         await stopStreams()
+        let streamEpoch = sessionEpoch
 
         let lastMainId = await store.loadLastEventId(hostId: profile.hostId, stream: "main")
         // Subscribe to unfiltered /events so all channels (incl. app-update, notifications-read, voice-transfer, skills-review, main-agent) arrive.
@@ -2458,7 +2906,7 @@ public final class AppSessionViewModel {
                 }
             },
             onUnauthorized: { [weak self] in
-                await MainActor.run { self?.handleUnauthorized() }
+                await MainActor.run { self?.handleUnauthorized(expectedEpoch: streamEpoch) }
             }
         )
         self.mainSSE = main
@@ -2478,7 +2926,7 @@ public final class AppSessionViewModel {
             },
             onState: { _ in },
             onUnauthorized: { [weak self] in
-                await MainActor.run { self?.handleUnauthorized() }
+                await MainActor.run { self?.handleUnauthorized(expectedEpoch: streamEpoch) }
             }
         )
         self.notifSSE = notif
@@ -2625,7 +3073,9 @@ public final class AppSessionViewModel {
                 transcriptTailCache.removeValue(forKey: id)
                 home.removeAgent(id: id)
                 if let hostId = hostProfile?.hostId {
-                    await store.purgeAgentData(hostId: hostId, agentId: id)
+                    await outboxStoreGate.withLock {
+                        await self.store.purgeAgentData(hostId: hostId, agentId: id)
+                    }
                 }
                 if activeChatAgentId == id {
                     activeChatAgentId = nil
@@ -3027,9 +3477,14 @@ public final class AppSessionViewModel {
 
     private func scheduleSnapshotSave() {
         snapshotSaveTask?.cancel()
+        let reqEpoch = sessionEpoch
         snapshotSaveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard !Task.isCancelled, let self, let hostId = self.hostProfile?.hostId else { return }
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionEpoch == reqEpoch,
+                  self.isPaired,
+                  let hostId = self.hostProfile?.hostId else { return }
             let snap = HomeSnapshot(
                 agents: self.home.agents,
                 pinnedAgentIds: self.home.settings.pinnedAgentIds,
@@ -3218,7 +3673,7 @@ public final class AppSessionViewModel {
         }
     }
 
-    private func scheduleTailcatActivation(link: String, directURL: URL, token: String, epoch: Int) {
+    private func scheduleTailcatActivation(link: String, directURL: URL, token: String, epoch: UInt64) {
         Task { [weak self] in
             guard let self else { return }
             guard let started = await self.tailcat.startAndProbe(link: link, timeoutSeconds: 8, probe: { [http = self.http] u in

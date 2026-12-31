@@ -27,7 +27,7 @@ import { buildOAuthHeaders, type ProviderRuntime } from './router-credentials.js
 import { classifyAdaptiveRoute, resolveDecisionProvider } from './router-decision.js';
 import { probeModelProfile } from './router-probe.js';
 import { normalizeLegacyProfileContextModes, patchModelProfile } from './router-profiles.js';
-import { resolveCandidates } from './router/candidates.js';
+import { clearResolvedCandidateCache, resolveCandidates } from './router/candidates.js';
 import {
   clearObservedContextCeilings,
   getAdaptationState,
@@ -58,6 +58,38 @@ export { MAX_ROUTE_COOLDOWN_MS } from './router/stream.js';
 export type { ResolvedCandidate, RoutingLogEntry, TurnRouteSnapshot } from './router/types.js';
 
 const MAX_ROUTE_PINS = 256;
+const MAX_OAUTH_PROVIDERS_CACHE = 64;
+
+interface CachedOAuthProviderEntry {
+  fetchImpl: FetchLike | undefined;
+  oauthManager: ModelOAuthManager | undefined;
+  provider: LlmProvider;
+}
+
+function buildOAuthProviderCacheKey(
+  provCfg: ModelProvider,
+  baseUrl: string,
+  apiKey: string,
+  headers: Record<string, string> | undefined,
+  variant: string,
+): string {
+  const headerEntries = headers
+    ? Object.keys(headers)
+        .sort()
+        .map((k) => [k, headers[k]])
+    : null;
+  return JSON.stringify([
+    variant,
+    provCfg.id,
+    provCfg.name,
+    provCfg.apiFormat,
+    baseUrl,
+    provCfg.oauthProviderId ?? '',
+    provCfg.oauthAccountId ?? '',
+    apiKey,
+    headerEntries,
+  ]);
+}
 
 export class ModelRouter {
   private readonly routingLog: RoutingLogEntry[] = [];
@@ -70,6 +102,8 @@ export class ModelRouter {
   private readonly routePinUsers = new Map<string, { active: number }>();
   private readonly activeUserRequests = new Map<string, number>();
   private readonly activeProviderRequests = new Map<string, number>();
+  private readonly oauthProviderCache = new Map<string, CachedOAuthProviderEntry>();
+  private observedCeilingVersion = 0;
   private readonly runtime: ProviderRuntime;
 
   constructor(
@@ -120,6 +154,7 @@ export class ModelRouter {
 
   setOAuthManager(oauthManager: ModelOAuthManager): void {
     this.runtime.oauthManager = oauthManager;
+    this.oauthProviderCache.clear();
   }
 
   setMagpiePlugins(magpiePlugins: MagpiePluginHost): void {
@@ -227,6 +262,8 @@ export class ModelRouter {
     this.adaptationStates.clear();
     this.pinnedCandidate.clear();
     this.routePinUsers.clear();
+    this.oauthProviderCache.clear();
+    clearResolvedCandidateCache(this.demoProvider);
     this.refreshExportedUsagePrices();
     return this.getPublicResponse(true);
   }
@@ -275,6 +312,8 @@ export class ModelRouter {
     this.routeCooldownUntil.clear();
     this.pinnedCandidate.clear();
     this.routePinUsers.clear();
+    this.oauthProviderCache.clear();
+    clearResolvedCandidateCache(this.demoProvider);
     this.refreshExportedUsagePrices();
   }
 
@@ -305,6 +344,8 @@ export class ModelRouter {
       this.adaptationStates.clear();
       this.pinnedCandidate.clear();
       this.routePinUsers.clear();
+      this.oauthProviderCache.clear();
+      clearResolvedCandidateCache(this.demoProvider);
     }
     const row = this.db.getModelConfigRow();
     if (!opts?.agentId) {
@@ -315,6 +356,8 @@ export class ModelRouter {
 
   clearObservedContextCeilings(): void {
     clearObservedContextCeilings(this.db, this.observedCeilings);
+    this.observedCeilingVersion += 1;
+    clearResolvedCandidateCache(this.demoProvider);
   }
 
   private getAdaptationState(apiFormat: string, baseUrl: string, model: string): ProviderAdaptationState {
@@ -336,7 +379,12 @@ export class ModelRouter {
     maxTokens?: number,
     now = Date.now(),
   ): ObservedCeilingEntry | null {
-    return recordObservedContextCeiling(this.db, this.observedCeilings, cand, errorMessage, maxTokens, now);
+    const entry = recordObservedContextCeiling(this.db, this.observedCeilings, cand, errorMessage, maxTokens, now);
+    if (entry) {
+      this.observedCeilingVersion += 1;
+      clearResolvedCandidateCache(this.demoProvider);
+    }
+    return entry;
   }
 
   snapshotRoute(agentId: string, scenario?: ScenarioKey): TurnRouteSnapshot {
@@ -350,7 +398,7 @@ export class ModelRouter {
   }): Promise<{ provider: DecisionProvider; providerId: string; model: string } | null> {
     if (this.isDemoForced()) return null;
     const { config } = this.db.getModelConfigRow();
-    return resolveDecisionProvider(config, this.runtime, () => this.getSyncedCatalogV2(), opts);
+    return resolveDecisionProvider(config, this.runtime, () => readSyncedCatalog(this.db, { readonly: true }), opts);
   }
 
   async resolveAdaptiveRouteSnapshot(
@@ -398,9 +446,42 @@ export class ModelRouter {
       routePinUsers: this.routePinUsers,
       isDemoForced: () => this.isDemoForced(),
       snapshotRoute: (id, sc) => this.snapshotRoute(id, sc),
-      getSyncedCatalogV2: () => this.getSyncedCatalogV2(),
+      getSyncedCatalogV2: () => readSyncedCatalog(this.db, { readonly: true }),
+      getObservedCeilingVersion: () => this.observedCeilingVersion,
       getObservedContextCeiling: (...args) => this.getObservedContextCeiling(...args),
     }, agentId, scenario, snapshot);
+  }
+
+  private async getCachedOAuthProvider(
+    cacheKey: string,
+    fetchImpl: FetchLike | undefined,
+    forceRefresh: boolean,
+    factory: () => LlmProvider | Promise<LlmProvider>,
+  ): Promise<LlmProvider> {
+    const existing = this.oauthProviderCache.get(cacheKey);
+    if (
+      !forceRefresh &&
+      existing &&
+      existing.fetchImpl === fetchImpl &&
+      existing.oauthManager === this.runtime.oauthManager
+    ) {
+      this.oauthProviderCache.delete(cacheKey);
+      this.oauthProviderCache.set(cacheKey, existing);
+      return existing.provider;
+    }
+    const provider = await factory();
+    if (this.oauthProviderCache.has(cacheKey)) {
+      this.oauthProviderCache.delete(cacheKey);
+    } else if (this.oauthProviderCache.size >= MAX_OAUTH_PROVIDERS_CACHE) {
+      const oldest = this.oauthProviderCache.keys().next().value;
+      if (oldest !== undefined) this.oauthProviderCache.delete(oldest);
+    }
+    this.oauthProviderCache.set(cacheKey, {
+      fetchImpl,
+      oauthManager: this.runtime.oauthManager,
+      provider,
+    });
+    return provider;
   }
 
   private async buildProviderForCandidate(
@@ -428,38 +509,57 @@ export class ModelRouter {
         const rt = await this.runtime.magpiePlugins.createRuntimeFetch(
           mpId, provCfg.oauthAccountId, magpieRequestContext(cand.model, reqCtx),
         );
+        const baseUrl = rt.baseUrl || provCfg.baseUrl;
+        const apiKey = rt.apiKey || meta.token;
+        const headers = { ...(oauthHeaders ?? {}), ...(provCfg.headers ?? {}), ...rt.headers };
+        const fetchFn = rt.fetchImpl ?? this.runtime.fetchImpl;
+        const cacheKey = buildOAuthProviderCacheKey(provCfg, baseUrl, apiKey, headers, 'magpie');
+        return this.getCachedOAuthProvider(cacheKey, fetchFn, forceRefresh, () =>
+          createProvider(
+            {
+              id: provCfg.id,
+              name: provCfg.name,
+              apiFormat: provCfg.apiFormat,
+              baseUrl,
+              apiKey,
+              authMode: 'oauth',
+              oauthProviderId: provCfg.oauthProviderId,
+              headers,
+            },
+            fetchFn,
+          ),
+        );
+      }
+      const isCursor =
+        provCfg.oauthProviderId === 'cursor' || provCfg.baseUrl.toLowerCase().includes('api2.cursor.sh');
+      const headers = (oauthHeaders || provCfg.headers)
+        ? { ...(oauthHeaders ?? {}), ...(provCfg.headers ?? {}) }
+        : undefined;
+      const cacheKey = buildOAuthProviderCacheKey(
+        provCfg,
+        provCfg.baseUrl,
+        meta.token,
+        headers,
+        isCursor ? 'cursor' : 'oauth',
+      );
+      return this.getCachedOAuthProvider(cacheKey, this.runtime.fetchImpl, forceRefresh, async () => {
+        const fetchFn = isCursor
+          ? await createCursorChatFetch(meta.token, { customFetchImpl: this.runtime.fetchImpl })
+          : this.runtime.fetchImpl;
         return createProvider(
           {
             id: provCfg.id,
             name: provCfg.name,
             apiFormat: provCfg.apiFormat,
-            baseUrl: rt.baseUrl || provCfg.baseUrl,
-            apiKey: rt.apiKey || meta.token,
+            baseUrl: provCfg.baseUrl,
+            apiKey: meta.token,
             authMode: 'oauth',
-            oauthProviderId: provCfg.oauthProviderId,
-            headers: { ...(oauthHeaders ?? {}), ...(provCfg.headers ?? {}), ...rt.headers },
+            ...(provCfg.oauthProviderId ? { oauthProviderId: provCfg.oauthProviderId } : {}),
+            ...(headers ? { headers } : {}),
           },
-          rt.fetchImpl ?? this.runtime.fetchImpl,
+          fetchFn,
         );
-      }
-      const isCursor =
-        provCfg.oauthProviderId === 'cursor' || provCfg.baseUrl.toLowerCase().includes('api2.cursor.sh');
-      const fetchFn = isCursor
-        ? await createCursorChatFetch(meta.token, { customFetchImpl: this.runtime.fetchImpl })
-        : this.runtime.fetchImpl;
-      return createProvider(
-        {
-          id: provCfg.id,
-          name: provCfg.name,
-          apiFormat: provCfg.apiFormat,
-          baseUrl: provCfg.baseUrl,
-          apiKey: meta.token,
-          authMode: 'oauth',
-          ...(provCfg.oauthProviderId ? { oauthProviderId: provCfg.oauthProviderId } : {}),
-          ...((oauthHeaders || provCfg.headers) ? { headers: { ...(oauthHeaders ?? {}), ...(provCfg.headers ?? {}) } } : {}),
-        },
-        fetchFn,
-      );
+      });
     }
     return cand.provider;
   }
@@ -472,7 +572,7 @@ export class ModelRouter {
     selectMessagesForProvider?: (maxImages?: number) => StreamRequest['messages'],
   ): AsyncGenerator<{ event: StreamEvent; candidate: ResolvedCandidate }, void, void> {
     const routeSnapshot = snapshot ?? this.snapshotRoute(agentId, scenario);
-    const candidates = this.resolveCandidates(agentId, scenario, snapshot);
+    const candidates = this.resolveCandidates(agentId, scenario, routeSnapshot);
     yield* streamWithFallback({
       db: this.db,
       runtime: this.runtime,
@@ -587,6 +687,6 @@ export class ModelRouter {
   }
 
   listCatalog() {
-    return listModelCatalog(this.db, () => this.getSyncedCatalogV2());
+    return listModelCatalog(this.db, () => readSyncedCatalog(this.db, { readonly: true }));
   }
 }

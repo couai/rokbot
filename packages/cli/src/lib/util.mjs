@@ -199,24 +199,42 @@ export function isInteractive() {
   return Boolean(process.stdin.isTTY && process.stdout.isTTY);
 }
 
-export function openBrowser(url) {
-  if (!url) return false;
+export function openBrowser(url, { platform = process.platform, spawnImpl = spawn } = {}) {
+  const raw = String(url ?? '').trim();
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return false;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  const safeUrl = parsed.href;
   try {
     let cmd;
     let args;
-    if (process.platform === 'darwin') {
+    const spawnOpts = { stdio: 'ignore', detached: true };
+    if (platform === 'darwin') {
       cmd = 'open';
-      args = [url];
-    } else if (process.platform === 'win32') {
-      cmd = 'cmd';
-      args = ['/c', 'start', '', url];
+      args = [safeUrl];
+    } else if (platform === 'win32') {
+      cmd = 'powershell';
+      args = [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Start-Process -FilePath '${safeUrl.replace(/'/g, "''")}'`,
+      ];
+      spawnOpts.windowsHide = true;
     } else {
       cmd = 'xdg-open';
-      args = [url];
+      args = [safeUrl];
     }
-    const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
-    child.on('error', () => {});
-    child.unref();
+    const child = spawnImpl(cmd, args, spawnOpts);
+    child?.on?.('error', () => {});
+    child?.unref?.();
     return true;
   } catch {
     return false;

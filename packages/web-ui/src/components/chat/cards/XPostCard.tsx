@@ -1,5 +1,21 @@
 import React from 'react';
 import { BadgeCheck, ExternalLink, Heart, MessageCircle, Repeat2 } from 'lucide-react';
+import { getSafeHttpUrl } from '@/lib/url-safety';
+
+function getSafeCardMediaUrl(rawUrl: string | undefined | null): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.startsWith('/\\')) {
+    try {
+      const parsed = new URL(trimmed, 'https://localhost');
+      if (parsed.origin === 'https://localhost') return trimmed;
+    } catch {
+      return null;
+    }
+  }
+  return getSafeHttpUrl(trimmed);
+}
 
 export interface XQuotedPost {
   authorName?: string;
@@ -34,12 +50,16 @@ export const XPostCard: React.FC<{
   const handle = data.handle || subtitle || '';
   const postText = data.text || data.body || '';
   const quoted = data.quotedPost ?? data.quote;
+  const safePostUrl = getSafeHttpUrl(data.url);
   const mediaUrls = [
     ...(Array.isArray(data.media)
-      ? data.media.map((m) => (typeof m === 'string' ? m : m?.url || '')).filter(Boolean)
+      ? data.media.map((m) => (typeof m === 'string' ? m : m?.url || ''))
       : []),
-    ...(Array.isArray(data.images) ? data.images.filter(Boolean) : []),
-  ].slice(0, 4);
+    ...(Array.isArray(data.images) ? data.images : []),
+  ]
+    .map((u) => getSafeCardMediaUrl(u))
+    .filter((u): u is string => Boolean(u))
+    .slice(0, 4);
 
   return (
     <div
@@ -59,9 +79,9 @@ export const XPostCard: React.FC<{
           )}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          {data.url && /^https?:\/\//i.test(data.url) && (
+          {safePostUrl && (
             <a
-              href={data.url}
+              href={safePostUrl}
               target="_blank"
               rel="noopener noreferrer"
               aria-label="Open on X"

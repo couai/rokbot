@@ -2,7 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthContext } from '../../auth/service.js';
-import { isHttpsRequest } from '../../util/http.js';
+import { HttpError, isHttpsRequest, validateSameOriginCookieRequest } from '../../util/http.js';
 import {
   AGY_REMOTE_MACHINE_COOKIE,
   AGY_REMOTE_MOUNT_PREFIX,
@@ -14,10 +14,19 @@ import { renderAgyOfflineHtml, rewriteAgyHtml, rewriteManifestJson } from './pag
 import { getMachineCookie, getMachineFromReferer, rewriteHeaderUrl, stripTicketFromPath } from './proxy-request.js';
 import { checkAgyAuth, SESSION_TTL_MS, type AgyRemoteHttpDeps } from './session.js';
 
+export const MAX_AGY_BUFFERED_RESPONSE_BYTES = 16 * 1024 * 1024;
+
 function readReqBodyBuffer(req: IncomingMessage, maxBytes = 32 * 1024 * 1024): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     if (req.method === 'GET' || req.method === 'HEAD') {
       resolve(Buffer.alloc(0));
+      return;
+    }
+    const declared = Number(req.headers['content-length'] ?? '0');
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      const err = new HttpError(413, 'Request body too large');
+      req.destroy(err);
+      reject(err);
       return;
     }
     const chunks: Buffer[] = [];
@@ -25,8 +34,9 @@ function readReqBodyBuffer(req: IncomingMessage, maxBytes = 32 * 1024 * 1024): P
     req.on('data', (c: Buffer) => {
       total += c.length;
       if (total > maxBytes) {
-        req.destroy(new Error('Request body too large'));
-        reject(new Error('Request body too large'));
+        const err = new HttpError(413, 'Request body too large');
+        req.destroy(err);
+        reject(err);
         return;
       }
       chunks.push(c);
@@ -70,6 +80,16 @@ export async function handleAgyRemoteHttp(
       res.end(JSON.stringify({ ok: false, error: 'authentication required for agy-remote' }));
     }
     return true;
+  }
+
+  const method = (req.method ?? 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const csrfErr = validateSameOriginCookieRequest(req, { isBearerAuth: authCheck.isBearerAuth });
+    if (csrfErr) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: csrfErr }));
+      return true;
+    }
   }
 
   const cookiesToSet: string[] = [];
@@ -159,6 +179,7 @@ export async function handleAgyRemoteHttp(
     const fwdHeaders: Record<string, string | string[] | undefined> = { ...req.headers };
     if (isLikelyRewrite) fwdHeaders['accept-encoding'] = 'identity';
     delete fwdHeaders['authorization'];
+    delete fwdHeaders['cookie'];
     delete fwdHeaders['x-forwarded-host'];
     delete fwdHeaders['x-forwarded-proto'];
     delete fwdHeaders['connection'];
@@ -217,6 +238,7 @@ export async function handleAgyRemoteHttp(
         headers: fwdHeaders,
         body: reqBody,
         streamTo: res,
+        maxBufferedBytes: MAX_AGY_BUFFERED_RESPONSE_BYTES,
         shouldStream: (status, hdrs) => {
           if (wantsFriendlyOffline(status, hdrs)) return false;
           const { isHtml, isManifest } = isRewritableResponse(hdrs);
@@ -292,12 +314,24 @@ export async function handleAgyRemoteHttp(
     forwardHeaders['accept-encoding'] = 'identity';
   }
   delete forwardHeaders['authorization'];
+  delete forwardHeaders['cookie'];
   delete forwardHeaders['x-forwarded-host'];
   delete forwardHeaders['x-forwarded-proto'];
 
   const mod = up.protocol === 'https:' ? https : http;
 
   await new Promise<void>((resolve) => {
+    let upstreamRes: http.IncomingMessage | null = null;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const cleanupUpstream = () => {
+      if (upstreamRes && !upstreamRes.destroyed) upstreamRes.destroy();
+      if (!proxyReq.destroyed) proxyReq.destroy();
+    };
     const proxyReq = mod.request(
       {
         hostname: up.hostname,
@@ -307,6 +341,7 @@ export async function handleAgyRemoteHttp(
         headers: forwardHeaders,
       },
       (proxyRes) => {
+        upstreamRes = proxyRes;
         const ct = String(proxyRes.headers['content-type'] ?? '').toLowerCase();
         const outHeaders: Record<string, string | string[] | undefined> = { ...proxyRes.headers };
         delete outHeaders['content-security-policy'];
@@ -367,9 +402,40 @@ export async function handleAgyRemoteHttp(
         }
 
         if (isHtml || isManifest) {
+          let settled = false;
+          const failTooLarge = () => {
+            if (settled) return;
+            settled = true;
+            proxyRes.destroy();
+            proxyReq.destroy();
+            if (!res.headersSent) {
+              res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+              res.end(JSON.stringify({ ok: false, error: 'Upstream buffered response too large' }));
+            } else if (!res.writableEnded) {
+              res.end();
+            }
+            resolve();
+          };
+          const declaredLen = Number(proxyRes.headers['content-length'] ?? '0');
+          if (Number.isFinite(declaredLen) && declaredLen > MAX_AGY_BUFFERED_RESPONSE_BYTES) {
+            failTooLarge();
+            return;
+          }
           const chunks: Buffer[] = [];
-          proxyRes.on('data', (c: Buffer) => chunks.push(c));
+          let totalBytes = 0;
+          proxyRes.on('data', (c: Buffer) => {
+            if (settled) return;
+            totalBytes += c.length;
+            if (totalBytes > MAX_AGY_BUFFERED_RESPONSE_BYTES) {
+              chunks.length = 0;
+              failTooLarge();
+              return;
+            }
+            chunks.push(c);
+          });
           proxyRes.on('end', () => {
+            if (settled) return;
+            settled = true;
             const rawText = Buffer.concat(chunks).toString('utf8');
             const rewritten = isHtml
               ? rewriteAgyHtml(rawText, AGY_REMOTE_MOUNT_PREFIX, defaultLang, effectiveMachineId)
@@ -386,6 +452,8 @@ export async function handleAgyRemoteHttp(
             resolve();
           });
           proxyRes.on('error', () => {
+            if (settled) return;
+            settled = true;
             if (!res.headersSent) res.writeHead(502);
             res.end();
             resolve();
@@ -408,24 +476,38 @@ export async function handleAgyRemoteHttp(
           if (isStream) res.flushHeaders?.();
         }
         proxyRes.pipe(res);
-        proxyRes.on('end', resolve);
-        proxyRes.on('close', resolve);
-        res.on('close', () => {
-          proxyReq.destroy();
-          resolve();
+        proxyRes.on('end', finish);
+        proxyRes.on('close', finish);
+        proxyRes.on('error', (err) => {
+          cleanupUpstream();
+          if (!res.writableEnded) res.destroy(err);
+          finish();
         });
       },
     );
 
     proxyReq.on('error', (err) => {
       invalidateAgyUpstreamCache();
+      cleanupUpstream();
       if (!res.headersSent) {
         res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(renderAgyOfflineHtml(err.message));
-      } else {
-        res.end();
+      } else if (!res.writableEnded) {
+        res.destroy(err);
       }
-      resolve();
+      finish();
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) cleanupUpstream();
+      finish();
+    });
+    res.on('error', () => {
+      cleanupUpstream();
+      finish();
+    });
+    req.on('error', () => {
+      cleanupUpstream();
+      finish();
     });
 
     req.pipe(proxyReq);

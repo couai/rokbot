@@ -1,6 +1,22 @@
 import { evaluateMemoryWrite } from '../../../kernel/engine/memory-guard.js';
+import { getDecryptedEnvForAgent } from '../../../storage/vault.js';
 import { badRequest, forbidden, notFound, readJson, sendJson } from '../../../util/http.js';
 import type { LocalRouteContext } from './helpers.js';
+
+function loadVaultPlaintexts(db: LocalRouteContext['deps']['db'], userId: string, agentId = ''): string[] {
+  try {
+    return getDecryptedEnvForAgent(db, userId, agentId).plaintexts;
+  } catch {
+    return [];
+  }
+}
+
+function invalidateUserPromptBaselines(deps: LocalRouteContext['deps'], userId: string): void {
+  deps.db.clearPromptBaselinesForUser(userId);
+  for (const ag of deps.db.listOwnedAgentRecords?.(userId) ?? []) {
+    deps.kernel?.invalidateSentPrefixState?.(ag.id);
+  }
+}
 
 export async function handleLocalMemoryInboxRoutes(ctx: LocalRouteContext): Promise<boolean> {
   const { req, res, url, pathname, method, auth, deps } = ctx;
@@ -61,16 +77,19 @@ export async function handleLocalMemoryInboxRoutes(ctx: LocalRouteContext): Prom
       const body = (await readJson(req, 512 * 1024)) as Record<string, unknown>;
       const content = typeof body.content === 'string' ? body.content : typeof body.memory === 'string' ? body.memory : null;
       if (content === null) throw badRequest('content must be a string');
+      let nextContent = content;
       if (content.trim()) {
-        const verdict = evaluateMemoryWrite({ content, source: 'manual', enforceAntiPoisoning: false });
+        const vaultPlaintexts = loadVaultPlaintexts(deps.db, auth.user.id);
+        const verdict = evaluateMemoryWrite({ content, source: 'manual', vaultPlaintexts, enforceAntiPoisoning: false });
         if (!verdict.allowed) {
           sendJson(res, 400, { ok: false, error: verdict.code ?? 'rejected', reason: verdict.reason, hint: verdict.hint });
           return true;
         }
+        nextContent = verdict.sanitizedContent;
       }
-      const saved = deps.db.setUserMemory(auth.user.id, content);
-      deps.kernel.memoryEngine.reconcileMarkdownToItems('user', auth.user.id, content, 'manual');
-      deps.db.clearPromptBaselinesForUser(auth.user.id);
+      const saved = deps.db.setUserMemory(auth.user.id, nextContent);
+      deps.kernel.memoryEngine.reconcileMarkdownToItems('user', auth.user.id, nextContent, 'manual');
+      invalidateUserPromptBaselines(deps, auth.user.id);
       deps.bus.publish('memory-updated', { userId: auth.user.id, scope: 'user', action: 'replace' }, { ownerUserId: auth.user.id });
       const items = deps.db.listMemoryItems({
         owners: [{ scope: 'user', ownerId: auth.user.id }],
@@ -146,7 +165,15 @@ export async function handleLocalMemoryInboxRoutes(ctx: LocalRouteContext): Prom
         if (!agentId) throw badRequest('agentId is required for agent-scoped memory item');
         deps.auth.assertAgentAccess(auth, agentId);
       }
-      const verdict = evaluateMemoryWrite({ content, source: 'manual', enforceAntiPoisoning: false });
+      const vaultPlaintexts = loadVaultPlaintexts(deps.db, auth.user.id, scope === 'agent' ? agentId : '');
+      const rawTitle = typeof body.title === 'string' ? body.title : '';
+      const verdict = evaluateMemoryWrite({
+        content,
+        title: rawTitle,
+        source: 'manual',
+        vaultPlaintexts,
+        enforceAntiPoisoning: false,
+      });
       if (!verdict.allowed) {
         sendJson(res, 400, { ok: false, error: verdict.code ?? 'rejected', reason: verdict.reason, hint: verdict.hint });
         return true;
@@ -160,7 +187,7 @@ export async function handleLocalMemoryInboxRoutes(ctx: LocalRouteContext): Prom
         scope,
         ownerId,
         category,
-        title: typeof body.title === 'string' ? body.title : '',
+        title: verdict.sanitizedTitle,
         content: verdict.sanitizedContent,
         tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : [],
         importance: typeof body.importance === 'number' ? body.importance : 1.0,
@@ -193,16 +220,27 @@ export async function handleLocalMemoryInboxRoutes(ctx: LocalRouteContext): Prom
     }
     if (method === 'PATCH' || method === 'PUT') {
       const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      let nextContent: string | undefined;
       if (typeof body.content === 'string' && body.content.trim()) {
-        const verdict = evaluateMemoryWrite({ content: body.content, source: 'manual', enforceAntiPoisoning: false });
+        const vaultPlaintexts = loadVaultPlaintexts(
+          deps.db,
+          existing.scope === 'user' ? existing.ownerId : auth.user.id,
+          existing.scope === 'agent' ? existing.ownerId : '',
+        );
+        const verdict = evaluateMemoryWrite({
+          content: body.content,
+          source: 'manual',
+          vaultPlaintexts,
+          enforceAntiPoisoning: false,
+        });
         if (!verdict.allowed) {
           sendJson(res, 400, { ok: false, error: verdict.code ?? 'rejected', reason: verdict.reason, hint: verdict.hint });
           return true;
         }
+        nextContent = verdict.sanitizedContent ?? body.content.trim();
       }
       const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
       const validStatuses = new Set(['active', 'superseded', 'archived', 'rejected']);
-      const nextContent = typeof body.content === 'string' && body.content.trim() ? body.content.trim() : undefined;
       const updated = deps.db.updateMemoryItem(itemId, {
         ...(typeof body.title === 'string' ? { title: body.title } : {}),
         ...(nextContent ? { content: nextContent } : {}),
@@ -233,8 +271,11 @@ export async function handleLocalMemoryInboxRoutes(ctx: LocalRouteContext): Prom
         } else if (existing.status !== 'active' && updated.status === 'active') {
           deps.kernel.memoryEngine.materializeItemsToMarkdown(existing.scope, existing.ownerId, { added: updated.content });
         }
-        if (existing.scope === 'user') deps.db.clearPromptBaselinesForUser(existing.ownerId);
-        else deps.db.clearPromptBaselines(existing.ownerId);
+        if (existing.scope === 'user') invalidateUserPromptBaselines(deps, existing.ownerId);
+        else {
+          deps.db.clearPromptBaselines(existing.ownerId);
+          deps.kernel?.invalidateSentPrefixState?.(existing.ownerId);
+        }
         deps.bus.publish(
           'memory-updated',
           { agentId: existing.scope === 'agent' ? existing.ownerId : undefined, userId: auth.user.id, scope: existing.scope, action: 'update' },
@@ -247,8 +288,11 @@ export async function handleLocalMemoryInboxRoutes(ctx: LocalRouteContext): Prom
     if (method === 'DELETE') {
       deps.db.deleteMemoryItem(itemId);
       deps.kernel.memoryEngine.materializeItemsToMarkdown(existing.scope, existing.ownerId, { removed: existing.content });
-      if (existing.scope === 'user') deps.db.clearPromptBaselinesForUser(existing.ownerId);
-      else deps.db.clearPromptBaselines(existing.ownerId);
+      if (existing.scope === 'user') invalidateUserPromptBaselines(deps, existing.ownerId);
+      else {
+        deps.db.clearPromptBaselines(existing.ownerId);
+        deps.kernel?.invalidateSentPrefixState?.(existing.ownerId);
+      }
       void deps.kernel.memoryManager.propagateForget({
         agentId: existing.scope === 'agent' ? existing.ownerId : undefined,
         userId: auth.user.id,
@@ -325,7 +369,17 @@ export async function handleLocalMemoryInboxRoutes(ctx: LocalRouteContext): Prom
     const rawLimit = url.searchParams.get('limit');
     const limit = rawLimit ? Math.max(1, Math.min(200, Number(rawLimit) || 50)) : 50;
     const items = deps.db.listActivityInbox(auth.user.id, { status: rawStatus, agentId, limit });
-    const unreadCount = deps.db.listActivityInbox(auth.user.id, { status: 'unread', limit: 200 }).length;
+    let unreadCount: number;
+    if (rawStatus === 'unread' && !agentId && items.length < limit) {
+      unreadCount = items.length;
+    } else if (rawStatus === undefined && !agentId && items.length < limit) {
+      unreadCount = items.filter((item) => item.status === 'unread').length;
+    } else {
+      const row = deps.db.db
+        .prepare("SELECT COUNT(*) AS cnt FROM activity_inbox WHERE user_id = ? AND status = 'unread'")
+        .get(auth.user.id) as { cnt?: number } | undefined;
+      unreadCount = Number(row?.cnt ?? 0);
+    }
     sendJson(res, 200, { ok: true, items, unreadCount });
     return true;
   }

@@ -3,9 +3,12 @@ import type { EventBus } from '../events/bus.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
 import { hasVisibleText, isExplicitSilentReply, isSilentSentinelText } from '../util/silent-reply.js';
-import { isSyntheticTimeAnchorMessage, type ChatHistory } from './chat-history.js';
-import { isContextReminder } from './context-planner.js';
-import { autoCompactionThreshold, compactMessagesInPlaceForOverflow } from './compaction.js';
+import type { ChatHistory } from './chat-history.js';
+import {
+  autoCompactionThreshold,
+  compactMessagesInPlaceForOverflow,
+  resolveOverflowCompactionBoundary,
+} from './compaction.js';
 import {
   createLoopReminderMessage, DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT,
   detectPhantomDispatchText, EMPTY_RESPONSE_NUDGE_PROMPT, LENGTH_CONTINUATION_PROMPT,
@@ -80,6 +83,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
   let phantomDispatchRetries = 0;
   let inlineCompactionRetries = 0;
   let lastStopWasIntentionalSilence = false;
+  let lastStopWasDuplicateHiddenReply = false;
   let lastCompactionSnapshot: {
     previousBoundary: number;
     entries: TolerantTranscriptEntry[];
@@ -142,15 +146,6 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
   }
 
   function applyCompaction(compacted: Compacted) {
-    // The synthetic summary and Host nudges have no corresponding transcript rows.
-    // One assistant message may cover a prose row plus multiple tool-call rows.
-    const retainedCount = (compacted.retainedTail ?? []).reduce((count, m) => {
-      if (m.role === 'user' && (m.turnContinuation || isSyntheticTimeAnchorMessage(m) || isContextReminder(m))) return count;
-      if (m.role === 'assistant' && m.toolCalls?.length) {
-        return count + m.toolCalls.length + (m.content.trim() ? 1 : 0);
-      }
-      return count + 1;
-    }, 0);
     clearMidStreamContinuation();
     messages.splice(0, messages.length, ...compacted.messages);
     // A member's or hidden automation's in-flight context can contain private reminders,
@@ -162,16 +157,15 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       return;
     }
     deps.invalidateSentPrefixState(convId, 'overflow');
-    // Map the retained message count back onto the transcript snapshot captured
-    // before asynchronous summarization began, so any prompt or attachment
-    // admitted while summarizing stays after the checkpoint.
+    // Derive `compactedThroughSeq` directly from the actual `seq` boundaries of
+    // retained vs summarized transcript entries captured before async summarization,
+    // so any prompt or attachment admitted while summarizing stays after the checkpoint.
     const { previousBoundary, activeBeforeCmp } = compacted;
-    const archiveEndIdx = Math.max(0, activeBeforeCmp.length - retainedCount);
-    // A second overflow can re-summarize just the previous handoff. Omitting
-    // its boundary would make the new checkpoint hide the entire retained batch.
-    const compactedThroughSeq = activeBeforeCmp
-      .slice(0, archiveEndIdx)
-      .reduce((maxSeq, item) => (typeof item.seq === 'number' && item.seq > maxSeq ? item.seq : maxSeq), previousBoundary);
+    const { archiveEndIdx, compactedThroughSeq } = resolveOverflowCompactionBoundary(activeBeforeCmp, {
+      previousBoundary,
+      summarizedMessages: compacted.summarizedMessages,
+      retainedTail: compacted.retainedTail,
+    });
     lastCompactionSnapshot = {
       previousBoundary: compactedThroughSeq,
       entries: activeBeforeCmp.slice(archiveEndIdx),
@@ -261,7 +255,14 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     opts?: { hasDeferredTools?: boolean; toolResults?: ReadonlyMap<string, Record<string, unknown>> },
   ): 'retry' | 'stop' | 'tools' {
     lastStopWasIntentionalSilence = false;
+    lastStopWasDuplicateHiddenReply = false;
     const { reply, toolCalls, loopDetected: stepLoopDetected, stopReason: stepStopReason } = stream;
+    if (
+      toolCalls.length > 0 &&
+      (stepStopReason === 'error' || stepStopReason === 'length' || stepStopReason === 'cancelled')
+    ) {
+      stream.resetSpeculativeTools();
+    }
     const raw = reply.draft.text;
     const stepCallsNonSilentSendToUser = toolCalls.some((tc) => {
       if (tc.name !== 'SendToUser') return false;
@@ -367,6 +368,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       !silenceAllowed &&
       !verificationEcho &&
       !intentionalSilentReply &&
+      !duplicateHiddenReply &&
       canRetryAfterEmpty &&
       !(delivery.explicitDeliveries > 0 && !delivery.workAfterDelivery) &&
       !(delivery.hasVoiceReply && !delivery.workAfterDelivery) &&
@@ -455,6 +457,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     }
     if (textEntryId && hasVisibleText(textAccum)) delivery.reportDelivered(turnState.stepIndex);
     lastStopWasIntentionalSilence = !turnOpts?.requireVisibleReply && intentionalSilentReply;
+    lastStopWasDuplicateHiddenReply = Boolean(duplicateHiddenReply);
     return 'stop';
   }
 
@@ -465,6 +468,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       if (!skipPerStepCounterReset) turnState.resetPerStepCounters();
       skipPerStepCounterReset = false;
       lastStopWasIntentionalSilence = false;
+      lastStopWasDuplicateHiddenReply = false;
     },
     onSteer(isGroupTurn = false) {
       verificationReply = undefined;
@@ -476,6 +480,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       hiddenTurn = false;
       silenceAllowed = isGroupTurn;
       lastStopWasIntentionalSilence = false;
+      lastStopWasDuplicateHiddenReply = false;
       clearMidStreamContinuation();
       pendingDraft = undefined;
     },
@@ -487,5 +492,6 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     get verifyingReply() { return verificationReply !== undefined; },
     get turnLocalCompacted() { return turnLocalCompacted; },
     get stoppedByIntentionalSilence() { return lastStopWasIntentionalSilence; },
+    get stoppedByDuplicateHiddenReply() { return lastStopWasDuplicateHiddenReply; },
   };
 }

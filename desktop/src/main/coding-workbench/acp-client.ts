@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import {
+  resolveContainedAcpPath,
   SharedAcpConnection,
   type SharedAcpMcpConfig,
   type SharedAcpPermissionDecision,
@@ -196,6 +197,7 @@ export class AcpAgentClient {
       mcpConfig: opts.mcpConfig,
       clientName: 'rokbot-workbench',
       clientVersion: '0.3.8',
+      validatePath: (relPath) => resolveContainedAcpPath(opts.cwd, relPath),
       callbacks: {
         onUpdate: (update) => {
           if (update.type === 'agent_message_chunk') {

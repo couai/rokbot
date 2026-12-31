@@ -547,4 +547,55 @@ describe('Host hardening, voice adapters, and Bot tool parity', () => {
     expect(callTurns[1]?.text).toContain('[interrupted]');
     gateway.closeAll();
   });
+
+  it('retries transient HTTP 504 on single/last TTS config candidate without delaying primary-to-fallback failover', async () => {
+    const { synthesizeSpeechFromConfigWithResult } = await import('../src/server/external-services.js');
+    const dirSingle = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-tts-504-single-'));
+    const dirPair = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-tts-504-pair-'));
+    try {
+      fs.writeFileSync(
+        path.join(dirSingle, 'voice.json'),
+        JSON.stringify({
+          enabled: true,
+          tts: { enabled: true, provider: 'openai', endpoint: 'https://tts.example.test/v1/audio/speech', apiKey: 'k', model: 'tts-1' },
+        }),
+      );
+      let singleCalls = 0;
+      const okAudio = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64, 0x55)]);
+      const singleFetch: FetchLike = async () => {
+        singleCalls += 1;
+        if (singleCalls === 1) return new Response('<html>504 Gateway Timeout</html>', { status: 504, headers: { 'content-type': 'text/html' } });
+        return new Response(okAudio, { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+      };
+      const resSingle = await synthesizeSpeechFromConfigWithResult(dirSingle, { text: 'hello', fetchImpl: singleFetch });
+      expect(resSingle.ok).toBe(true);
+      expect(singleCalls).toBe(2);
+
+      fs.writeFileSync(
+        path.join(dirPair, 'voice.json'),
+        JSON.stringify({
+          enabled: true,
+          tts: { enabled: true, provider: 'openai', endpoint: 'https://primary.example.test/v1/audio/speech', apiKey: 'k', model: 'tts-1' },
+          ttsFallbacks: [{ enabled: true, provider: 'openai', endpoint: 'https://backup.example.test/v1/audio/speech', apiKey: 'k', model: 'tts-1' }],
+        }),
+      );
+      const hitUrls: string[] = [];
+      const pairFetch: FetchLike = async (url) => {
+        hitUrls.push(String(url));
+        if (String(url).includes('primary')) {
+          return new Response('503', { status: 503 });
+        }
+        return new Response(okAudio, { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+      };
+      const resPair = await synthesizeSpeechFromConfigWithResult(dirPair, { text: 'hello', fetchImpl: pairFetch });
+      expect(resPair.ok).toBe(true);
+      expect(hitUrls).toEqual([
+        'https://primary.example.test/v1/audio/speech',
+        'https://backup.example.test/v1/audio/speech',
+      ]);
+    } finally {
+      fs.rmSync(dirSingle, { recursive: true, force: true });
+      fs.rmSync(dirPair, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyHttpActionProjection, validateDeclarativeHttpActions } from '../src/connectors/http-actions.js';
 import { findCatalogItem } from '../src/connectors/catalog.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
@@ -214,5 +214,247 @@ describe('Gitea/Forgejo preset, custom UI httpActions, and resultsPath/fields tr
     });
     expect(errExec.isError).toBe(true);
     expect(errExec.output).toEqual({ error: 'Not Found' });
+  });
+
+  it('validates description/parameters/readOnlyHint, warns on unknown fields, synthesizes schemas, and refreshes on updateConnector (#736)', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const validated = validateDeclarativeHttpActions({
+        list_items: {
+          method: 'GET',
+          urlTemplate: '{{config.baseUrl}}/api/v1/items',
+          description: 'List items filtered by status',
+          readOnlyHint: false,
+          parameters: {
+            type: 'object',
+            required: ['status'],
+            properties: {
+              status: { type: 'string', enum: ['open', 'closed'] },
+            },
+          },
+          futureHint: 'should-warn-not-throw',
+        },
+      });
+      expect(validated.list_items?.description).toBe('List items filtered by status');
+      expect(validated.list_items?.readOnlyHint).toBe(false);
+      expect(validated.list_items?.parameters).toEqual({
+        type: 'object',
+        required: ['status'],
+        properties: {
+          status: { type: 'string', enum: ['open', 'closed'] },
+        },
+      });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0]?.[0]).toContain('futureHint');
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    expect(() =>
+      validateDeclarativeHttpActions({
+        bad: { method: 'GET', urlTemplate: 'https://example.com', parameters: ['not-an-object'] },
+      }),
+    ).toThrow(/parameters/i);
+    expect(() =>
+      validateDeclarativeHttpActions({
+        bad: {
+          method: 'GET',
+          urlTemplate: 'https://example.com',
+          parameters: { type: 'object', properties: { blob: { type: 'string', description: 'x'.repeat(33 * 1024) } } },
+        },
+      }),
+    ).toThrow(/parameters/i);
+    expect(() =>
+      validateDeclarativeHttpActions({
+        bad: { method: 'GET', urlTemplate: 'https://example.com', description: 'x'.repeat(1001) },
+      }),
+    ).toThrow(/description/i);
+    expect(() =>
+      validateDeclarativeHttpActions({
+        bad: { method: 'GET', urlTemplate: 'https://example.com', readOnlyHint: 'yes' },
+      }),
+    ).toThrow(/readOnlyHint/i);
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-http-actions-736-'));
+    tmpDirs.push(dataDir);
+    const server = createHostServer({ dataDir, port: 0, forceDemoLlm: false });
+    servers.push(server);
+    await server.start(false);
+
+    const setupRes = await fetch(`${server.url}/admin/api/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({ username: 'admin', displayName: 'Admin', password: 'password123' }),
+    });
+    expect(setupRes.status).toBe(201);
+    const cookie = (setupRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+    const adminHeaders = { Cookie: cookie, 'Content-Type': 'application/json', 'x-rokbot-csrf': '1' };
+
+    // 1. Install custom http-api connector with parameters, description, readOnlyHint, and fallback action
+    const installRes = await fetch(`${server.url}/admin/api/connectors`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'custom-tracker',
+        name: 'Custom Tracker',
+        kind: 'http-api',
+        category: 'custom',
+        url: 'https://tracker.example.com',
+        httpActions: {
+          search_items: {
+            method: 'POST',
+            urlTemplate: '{{config.baseUrl}}/api/v1/items/search',
+            description: 'Search tracker items by query',
+            readOnlyHint: true,
+            parameters: {
+              type: 'object',
+              required: ['q'],
+              properties: { q: { type: 'string' } },
+            },
+          },
+          legacy_ping: {
+            method: 'GET',
+            urlTemplate: '{{config.baseUrl}}/ping',
+          },
+        },
+      }),
+    });
+    expect(installRes.status).toBe(201);
+    const installed = (await installRes.json()) as {
+      connector: {
+        tools: Array<{ name: string; description: string; readOnlyHint?: boolean; inputSchema: Record<string, unknown> }>;
+      };
+    };
+    const searchTool = installed.connector.tools.find((t) => t.name === 'search_items');
+    expect(searchTool).toMatchObject({
+      name: 'search_items',
+      description: 'Search tracker items by query',
+      readOnlyHint: true,
+      inputSchema: {
+        type: 'object',
+        required: ['q'],
+        properties: { q: { type: 'string' } },
+      },
+    });
+    const pingTool = installed.connector.tools.find((t) => t.name === 'legacy_ping');
+    expect(pingTool).toMatchObject({
+      name: 'legacy_ping',
+      description: 'Declarative GET HTTP action',
+      readOnlyHint: true,
+      inputSchema: { type: 'object', properties: {} },
+    });
+
+    // 2. updateConnector refreshes tools when httpActions changes (even when tools_json was non-empty)
+    const updateRes = await fetch(`${server.url}/admin/api/connectors/custom-tracker`, {
+      method: 'PUT',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        httpActions: {
+          search_items: {
+            method: 'POST',
+            urlTemplate: '{{config.baseUrl}}/api/v2/items/search',
+            description: 'Search tracker items v2',
+            readOnlyHint: false,
+            parameters: {
+              type: 'object',
+              required: ['q', 'limit'],
+              properties: { q: { type: 'string' }, limit: { type: 'number' } },
+            },
+          },
+          create_item: {
+            method: 'POST',
+            urlTemplate: '{{config.baseUrl}}/api/v1/items',
+            description: 'Create a tracker item',
+            parameters: {
+              type: 'object',
+              required: ['title'],
+              properties: { title: { type: 'string' } },
+            },
+          },
+        },
+      }),
+    });
+    expect(updateRes.status).toBe(200);
+    const updated = (await updateRes.json()) as {
+      connector: {
+        tools: Array<{ name: string; description: string; readOnlyHint?: boolean; inputSchema: Record<string, unknown> }>;
+      };
+    };
+    expect(updated.connector.tools.map((t) => t.name)).toEqual(['search_items', 'create_item']);
+    expect(updated.connector.tools.find((t) => t.name === 'search_items')).toMatchObject({
+      description: 'Search tracker items v2',
+      readOnlyHint: false,
+      inputSchema: {
+        type: 'object',
+        required: ['q', 'limit'],
+        properties: { q: { type: 'string' }, limit: { type: 'number' } },
+      },
+    });
+    expect(updated.connector.tools.find((t) => t.name === 'create_item')).toMatchObject({
+      description: 'Create a tracker item',
+      readOnlyHint: false,
+      inputSchema: {
+        type: 'object',
+        required: ['title'],
+        properties: { title: { type: 'string' } },
+      },
+    });
+
+    // 3. Plugin connector pack with httpActions (no defaultTools) exposes synthesized tools in catalog & on install
+    const packRes = await fetch(`${server.url}/admin/api/connectors/plugins/install`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        manifest: {
+          id: 'notes-api-pack',
+          name: 'Notes API Pack',
+          version: '1.0.0',
+          connectors: [
+            {
+              id: 'notes-api',
+              name: 'Notes API',
+              category: 'office',
+              authType: 'bearer',
+              httpActions: {
+                notes_query: {
+                  method: 'GET',
+                  urlTemplate: 'https://notes.example.com/api/search',
+                  description: 'Query remote notes',
+                  parameters: {
+                    type: 'object',
+                    required: ['tag'],
+                    properties: { tag: { type: 'string' } },
+                  },
+                },
+              },
+            },
+          ],
+        },
+      }),
+    });
+    expect(packRes.status).toBe(201);
+    const catalogEntry = server.connectors.findCatalogEntry('notes-api');
+    expect(catalogEntry?.defaultTools).toHaveLength(1);
+    expect(catalogEntry?.defaultTools[0]).toMatchObject({
+      name: 'notes_query',
+      description: 'Query remote notes',
+      readOnlyHint: true,
+      inputSchema: {
+        type: 'object',
+        required: ['tag'],
+        properties: { tag: { type: 'string' } },
+      },
+    });
+    const instPackConn = server.connectors.installConnector({ catalogId: 'notes-api' });
+    expect(instPackConn.tools[0]).toMatchObject({
+      name: 'notes_query',
+      description: 'Query remote notes',
+      readOnlyHint: true,
+      inputSchema: {
+        type: 'object',
+        required: ['tag'],
+        properties: { tag: { type: 'string' } },
+      },
+    });
   });
 });

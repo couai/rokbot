@@ -6,7 +6,12 @@ import type { ComposioGatewayManager } from './composio.js';
 import type { ConnectorsManager } from './manager.js';
 import { assertValidAddAccountCredentials, buildSanitizedAddAccountInput } from './manager/accounts.js';
 import { isHostOnlyConnectorMeta, normalizeConnectorId } from './manager/records.js';
-import { validateOAuthEndpointUrl, type OAuthPkceManager, type TokenEndpointAuthMethod } from './oauth.js';
+import {
+  validateOAuthEndpointUrl,
+  validateOAuthRedirectUri,
+  type OAuthPkceManager,
+  type TokenEndpointAuthMethod,
+} from './oauth.js';
 
 export interface ConnectorRouteContext {
   oauth?: OAuthPkceManager;
@@ -450,12 +455,11 @@ export async function handleConnectorRoutes(
     const defaultScopes = explicitScopes ?? (Array.isArray(connector?.scopes) && connector.scopes.length > 0 ? connector.scopes.map(String) : cat?.oauthProvider?.scopes ?? cat?.scopes);
 
     const parseRedirectUri = () => {
-      try {
-        return new URL(redirectUri);
-      } catch {
-        throw badRequest('redirectUri: invalid URL');
-      }
+      return validateOAuthRedirectUri(redirectUri);
     };
+    if (body.mode !== 'demo') {
+      parseRedirectUri();
+    }
 
     // 1. Explicit request-body authorizeUrl + clientId (backwards-compatible)
     if (rawAuthUrl && rawClientId) {

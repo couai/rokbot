@@ -1,4 +1,5 @@
 import { getDesktopBridge } from '@/transport/desktop-bridge';
+import { useSessionStore } from '@/stores/session-store';
 
 export interface OAuthCallbackPayload {
   ok: boolean;
@@ -111,17 +112,86 @@ export interface OAuthPopupResult {
   error?: string;
 }
 
+function validateOAuthAuthUrl(authUrl: string): string | null {
+  if (typeof authUrl !== 'string') return null;
+  const trimmed = authUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function collectAllowedCallbackOrigins(parsedAuthUrl: URL): Set<string> {
+  const origins = new Set<string>();
+  if (
+    typeof window !== 'undefined' &&
+    window.location?.origin &&
+    /^https?:\/\//i.test(window.location.origin)
+  ) {
+    origins.add(window.location.origin);
+  }
+  for (const key of ['redirect_uri', 'redirectUri', 'callback', 'callback_url']) {
+    const raw = parsedAuthUrl.searchParams.get(key);
+    if (!raw) continue;
+    try {
+      const u = new URL(raw);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        origins.add(u.origin);
+      }
+    } catch {
+      // ignore invalid redirect_uri
+    }
+  }
+  try {
+    const gatewayUrl = useSessionStore.getState().activeAccount?.gatewayUrl;
+    if (gatewayUrl) {
+      const u = new URL(gatewayUrl);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        origins.add(u.origin);
+      }
+    }
+  } catch {
+    // ignore store/URL errors
+  }
+  return origins;
+}
+
+function isAllowedCallbackMessage(
+  event: MessageEvent,
+  popup: Window | null,
+  allowedOrigins: Set<string>,
+): boolean {
+  if (!popup || event.source !== popup) return false;
+  if (event.origin === 'null') return false;
+  if (event.origin && allowedOrigins.size > 0 && !allowedOrigins.has(event.origin)) {
+    return false;
+  }
+  return true;
+}
+
 export function launchOAuthPopupFlow(
   authUrl: string,
   expectedState?: string,
   timeoutMs = 120_000,
 ): Promise<OAuthPopupResult> {
+  const safeAuthUrl = validateOAuthAuthUrl(authUrl);
+  if (!safeAuthUrl) {
+    return Promise.resolve({ status: 'error', error: 'Invalid OAuth authorization URL' });
+  }
   if (typeof window === 'undefined' || typeof window.open !== 'function') {
     return Promise.resolve({ status: 'blocked', error: 'Popup window unavailable' });
   }
 
+  const allowedOrigins = collectAllowedCallbackOrigins(new URL(safeAuthUrl));
+  const normalizedExpectedState = expectedState?.trim() || '';
+
   const popup = window.open(
-    authUrl,
+    safeAuthUrl,
     'rokbot-oauth',
     'width=560,height=720,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes',
   );
@@ -151,7 +221,9 @@ export function launchOAuthPopupFlow(
 
     const handlePayload = (payload: OAuthCallbackPayload | null) => {
       if (!payload) return;
-      if (expectedState && payload.state && payload.state !== expectedState) return;
+      if (normalizedExpectedState && (!payload.state || payload.state !== normalizedExpectedState)) {
+        return;
+      }
       if (!payload.ok) {
         finish({ status: 'error', payload, error: payload.error || 'OAuth authorization failed' });
       } else {
@@ -160,6 +232,7 @@ export function launchOAuthPopupFlow(
     };
 
     const onMessage = (event: MessageEvent) => {
+      if (!isAllowedCallbackMessage(event, popup, allowedOrigins)) return;
       handlePayload(parseOAuthPostMessage(event.data));
     };
 
@@ -223,13 +296,21 @@ export async function launchConnectorOAuthFlow(opts: {
     return { status: 'blocked', error: 'Window unavailable' };
   }
 
+  const safeAuthUrl = validateOAuthAuthUrl(authUrl);
+  if (!safeAuthUrl) {
+    return { status: 'error', error: 'Invalid OAuth authorization URL' };
+  }
+
+  const allowedOrigins = collectAllowedCallbackOrigins(new URL(safeAuthUrl));
+  const normalizedExpectedState = expectedState?.trim() || '';
+
   const bridge = getDesktopBridge();
   let popup: Window | null = null;
   let openedExternal = false;
 
   if (bridge?.app?.openExternal) {
     try {
-      await bridge.app.openExternal(authUrl);
+      await bridge.app.openExternal(safeAuthUrl);
       openedExternal = true;
     } catch {
       openedExternal = false;
@@ -241,7 +322,7 @@ export async function launchConnectorOAuthFlow(opts: {
       return { status: 'blocked', error: 'Popup window unavailable' };
     }
     popup = window.open(
-      authUrl,
+      safeAuthUrl,
       'rokbot-oauth',
       'width=560,height=720,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes',
     );
@@ -275,7 +356,9 @@ export async function launchConnectorOAuthFlow(opts: {
 
     const handlePayload = (payload: OAuthCallbackPayload | null) => {
       if (!payload) return;
-      if (expectedState && payload.state && payload.state !== expectedState) return;
+      if (normalizedExpectedState && (!payload.state || payload.state !== normalizedExpectedState)) {
+        return;
+      }
       if (!payload.ok) {
         finish({ status: 'error', payload, error: payload.error || 'OAuth authorization failed' });
       } else {
@@ -284,6 +367,7 @@ export async function launchConnectorOAuthFlow(opts: {
     };
 
     const onMessage = (event: MessageEvent) => {
+      if (!isAllowedCallbackMessage(event, popup, allowedOrigins)) return;
       handlePayload(parseOAuthPostMessage(event.data));
     };
 

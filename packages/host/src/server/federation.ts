@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthContext } from '../auth/service.js';
 import type { FetchLike } from '../kernel/providers/types.js';
@@ -6,6 +7,14 @@ import type { HostDatabase } from '../storage/db.js';
 import { validateWebhookTargetUrl } from '../kernel/kernel.js';
 import { badRequest, forbidden, notFound, readBody, readJson, sendJson } from '../util/http.js';
 import { newToken, uuid } from '../util/ids.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  type DnsLookupFn,
+} from '../util/ssrf.js';
+
+const NATIVE_FETCH = globalThis.fetch;
 
 /**
  * Cleanroom Multi-Host Federation Registry & HMAC-SHA256 Signed Relay.
@@ -76,6 +85,26 @@ export async function handlePublicFederationIncoming(
   sendJson(res, 200, { ok: true, accepted: true, kind: String(body.kind ?? 'relay') });
 }
 
+async function assertSafeFederationBaseUrl(
+  rawUrl: string,
+  fetchImpl: FetchLike,
+  lookupFn?: DnsLookupFn,
+): Promise<LookupAddress[]> {
+  const isCustomFetch = fetchImpl !== NATIVE_FETCH && fetchImpl !== globalThis.fetch;
+  try {
+    if (isCustomFetch && !lookupFn) {
+      assertSafeEndpointUrlSync(rawUrl, false);
+      return [];
+    }
+    const { addresses } = await assertSafeFetchAddresses(rawUrl, false, lookupFn);
+    return addresses;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'blocked federation peer URL';
+    if (/SSRF blocked/i.test(msg)) throw forbidden(msg);
+    throw badRequest(msg);
+  }
+}
+
 export async function handleFederationLocalRoutes(
   req: IncomingMessage,
   res: ServerResponse,
@@ -83,6 +112,7 @@ export async function handleFederationLocalRoutes(
   auth: AuthContext,
   db: HostDatabase,
   fetchImpl: FetchLike = globalThis.fetch as FetchLike,
+  lookupFn?: DnsLookupFn,
 ): Promise<boolean> {
   const pathname = url.pathname;
   const method = (req.method ?? 'GET').toUpperCase();
@@ -105,6 +135,7 @@ export async function handleFederationLocalRoutes(
     if (!name || !baseUrl) throw badRequest('name and baseUrl are required');
     const urlCheck = validateWebhookTargetUrl(baseUrl);
     if (!urlCheck.ok) throw badRequest(urlCheck.reason);
+    await assertSafeFederationBaseUrl(baseUrl, fetchImpl, lookupFn);
 
     const peers = db.getJsonScope<FederationPeer[]>('federation_peers', []);
     const peer: FederationPeer = {
@@ -140,10 +171,16 @@ export async function handleFederationLocalRoutes(
     const peer = peers.find((p) => p.id === peerId);
     if (!peer) throw notFound(`peer not found: ${peerId}`);
 
+    const addresses = await assertSafeFederationBaseUrl(peer.baseUrl, fetchImpl, lookupFn);
+    const isCustomFetch = fetchImpl !== NATIVE_FETCH && fetchImpl !== globalThis.fetch;
+    const safeFetch: FetchLike =
+      !isCustomFetch && addresses.length > 0
+        ? (createPinnedFetch(addresses, { defaultMethod: 'POST' }) as FetchLike)
+        : fetchImpl;
     const ts = String(Date.now());
     const payload = JSON.stringify({ kind: 'ping', fromPeerId: peer.id, sentAtMs: Number(ts) });
     const sig = signFederationPayload(peer.sharedSecret, ts, payload);
-    const resp = await fetchImpl(`${peer.baseUrl}/api/federation/incoming`, {
+    const resp = await safeFetch(`${peer.baseUrl}/api/federation/incoming`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -152,7 +189,13 @@ export async function handleFederationLocalRoutes(
         'x-rokbot-fed-sig': sig,
       },
       body: payload,
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
     });
+    await resp.body?.cancel?.().catch(() => {});
+    if (resp.status >= 300 && resp.status < 400) {
+      throw forbidden(`federation peer redirects are not allowed (HTTP ${resp.status})`);
+    }
     const ok = resp.ok;
     peer.lastPingAtMs = Date.now();
     peer.lastStatus = ok ? 'ok' : `http_${resp.status}`;

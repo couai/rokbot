@@ -24,6 +24,16 @@ interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | '
   promoteSignal?: AbortSignal;
 }
 
+const USER_DELIVERY_TOOLS = new Set([
+  'SendToUser',
+  'SendVoiceNote',
+  'send_voice_note',
+  'CallUser',
+  'call_user',
+  'EndVoiceCall',
+  'end_voice_call',
+]);
+
 /** Use one execution context for streamed reads, normal reads and journaled writes.
  * Permission checks are repeated at execution time, even for prefetched reads. */
 export function createStepTools(tools: ToolRunner, context: StepToolContext) {
@@ -34,8 +44,11 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
   let activeModel: { providerId: string; model: string; profileId?: string } | undefined;
 
   function executeApproved(tc: ToolCall, signal: AbortSignal) {
-    const resolvedDefaultReplyTo =
-      typeof context.defaultReplyTo === 'function' ? context.defaultReplyTo() : context.defaultReplyTo;
+    const resolvedDefaultReplyTo = USER_DELIVERY_TOOLS.has(tc.name)
+      ? typeof context.defaultReplyTo === 'function'
+        ? context.defaultReplyTo()
+        : context.defaultReplyTo
+      : undefined;
     return tools.execute(speaker.id, userId, tc.name, tc.arguments, {
       conversationAgentId: convId,
       requestId,
@@ -48,6 +61,7 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
       sessionTools: offeredTools,
       modelSupportsVision: context.modelSupportsVision,
       proactiveTurn: context.proactiveTurn,
+      ...(context.role ? { role: context.role } : {}),
       automationRun: context.automationRun,
       approvalExpiredFallback: context.approvalExpiredFallback,
       ...(activeModel ? { activeModel } : {}),

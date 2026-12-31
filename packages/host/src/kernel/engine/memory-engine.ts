@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { MemoryCategory } from '@rokbot/protocol';
 import type { HostDatabase, MemoryItemRow } from '../../storage/db.js';
 import { truncateUtf16Safe } from '../../util/text-safe.js';
-import { evaluateMemoryWrite } from './memory-guard.js';
+import { evaluateMemoryWrite, stripMemoryFenceTags } from './memory-guard.js';
 
 export interface HybridMemoryHit extends MemoryItemRow {
   score: number;
@@ -322,18 +322,59 @@ export class HybridMemoryEngine {
       status: 'active',
       limit: 300,
     });
-    if (activeItems.length === 0) {
+    const sortedActive = [...activeItems].sort((a, b) => {
+      if (a.pinned !== b.pinned) return Number(b.pinned) - Number(a.pinned);
+      const catDiff = (CATEGORY_PRIORITY[b.category] ?? 0) - (CATEGORY_PRIORITY[a.category] ?? 0);
+      if (catDiff !== 0) return catDiff;
+      return b.updatedAtMs - a.updatedAtMs;
+    });
+    const trimmedCurrent = current.trim();
+    const hasMarkdownStructure = /^\s*#{1,6}\s+/m.test(trimmedCurrent);
+    if (sortedActive.length === 0 && !hasMarkdownStructure) {
       this.setMarkdownContent(scope, ownerId, '');
       return '';
     }
-    const lines = activeItems
-      .sort((a, b) => {
-        if (a.pinned !== b.pinned) return Number(b.pinned) - Number(a.pinned);
-        const catDiff = (CATEGORY_PRIORITY[b.category] ?? 0) - (CATEGORY_PRIORITY[a.category] ?? 0);
-        if (catDiff !== 0) return catDiff;
-        return b.updatedAtMs - a.updatedAtMs;
-      })
-      .map((i) => `- ${i.pinned ? '[pinned] ' : ''}${i.content}`);
+    if (trimmedCurrent) {
+      const activeByNorm = new Map<string, MemoryItemRow>();
+      for (const item of sortedActive) {
+        const norm = normalizeMemoryText(item.content);
+        if (norm && !activeByNorm.has(norm)) activeByNorm.set(norm, item);
+      }
+      const seenNorms = new Set<string>();
+      const preservedLines: string[] = [];
+      for (const rawLine of current.split('\n')) {
+        const lineTrim = rawLine.trim();
+        if (!lineTrim) {
+          preservedLines.push('');
+          continue;
+        }
+        if (/^#{1,6}\s+/.test(lineTrim) || /^---+$/.test(lineTrim) || /^<!--/.test(lineTrim)) {
+          preservedLines.push(rawLine.trimEnd());
+          continue;
+        }
+        const stripped = stripBulletPrefix(rawLine);
+        const norm = normalizeMemoryText(stripped);
+        const matched = norm ? activeByNorm.get(norm) : undefined;
+        if (matched) {
+          seenNorms.add(norm);
+          if (/^\s*[-*•]\s+/.test(rawLine)) {
+            preservedLines.push(`- ${matched.pinned ? '[pinned] ' : ''}${matched.content}`);
+          } else {
+            preservedLines.push(rawLine.trimEnd());
+          }
+        }
+      }
+      for (const item of sortedActive) {
+        const norm = normalizeMemoryText(item.content);
+        if (!norm || seenNorms.has(norm)) continue;
+        seenNorms.add(norm);
+        preservedLines.push(`- ${item.pinned ? '[pinned] ' : ''}${item.content}`);
+      }
+      const next = preservedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+      this.setMarkdownContent(scope, ownerId, next);
+      return next;
+    }
+    const lines = sortedActive.map((i) => `- ${i.pinned ? '[pinned] ' : ''}${i.content}`);
     const next = lines.join('\n');
     this.setMarkdownContent(scope, ownerId, next);
     return next;
@@ -373,6 +414,8 @@ export class HybridMemoryEngine {
     content?: string;
     title?: string;
     category?: MemoryCategory;
+    tags?: readonly string[];
+    importance?: number;
     pinned?: boolean;
     source?: string;
     vaultPlaintexts?: readonly string[];
@@ -390,6 +433,7 @@ export class HybridMemoryEngine {
       const verdict = evaluateMemoryWrite({
         content: params.content ?? '',
         title: params.title,
+        ...(params.tags !== undefined ? { tags: params.tags } : {}),
         source,
         vaultPlaintexts: params.vaultPlaintexts,
         enforceAntiPoisoning: enforceGuard,
@@ -411,7 +455,24 @@ export class HybridMemoryEngine {
       const existingNorm = normalizeMemoryText(verdict.sanitizedContent);
       const duplicate = activeItems.find((i) => normalizeMemoryText(i.content) === existingNorm);
       if (duplicate) {
-        const reinforced = this.db.reinforceMemoryItem(duplicate.id, now) ?? duplicate;
+        let reinforced = this.db.reinforceMemoryItem(duplicate.id, now) ?? duplicate;
+        if (verdict.sanitizedTags && verdict.sanitizedTags.length > 0) {
+          const seen = new Set<string>();
+          const mergedTags: string[] = [];
+          for (const t of [...reinforced.tags, ...verdict.sanitizedTags]) {
+            const key = t.toLowerCase();
+            if (!t || seen.has(key)) continue;
+            seen.add(key);
+            mergedTags.push(t);
+            if (mergedTags.length >= 8) break;
+          }
+          const changed =
+            mergedTags.length !== reinforced.tags.length ||
+            mergedTags.some((t, idx) => t !== reinforced.tags[idx]);
+          if (changed) {
+            reinforced = this.db.updateMemoryItem(duplicate.id, { tags: mergedTags }) ?? reinforced;
+          }
+        }
         return {
           ok: true,
           action: 'add',
@@ -446,10 +507,21 @@ export class HybridMemoryEngine {
         category: params.category ?? (params.scope === 'user' ? 'preference' : 'fact'),
         title: verdict.sanitizedTitle,
         content: verdict.sanitizedContent,
+        ...(verdict.sanitizedTags !== undefined ? { tags: verdict.sanitizedTags } : {}),
+        ...(params.importance !== undefined ? { importance: params.importance } : {}),
         confidence: 1.0,
         pinned: Boolean(params.pinned),
         source,
       });
+      if (!saved || saved.status === 'rejected') {
+        return {
+          ok: false,
+          error: 'memory_write_rejected',
+          code: 'rejected',
+          reason: 'This memory entry was previously rejected and cannot be re-added.',
+          hint: 'Use a different wording or restore the rejected entry from Memory Inbox.',
+        };
+      }
       this.materializeItemsToMarkdown(params.scope, params.ownerId, { added: verdict.sanitizedContent });
       return {
         ok: true,
@@ -477,6 +549,7 @@ export class HybridMemoryEngine {
       const verdict = evaluateMemoryWrite({
         content: params.content ?? '',
         title: params.title ?? target.title,
+        ...(params.tags !== undefined ? { tags: params.tags } : {}),
         source,
         vaultPlaintexts: params.vaultPlaintexts,
         enforceAntiPoisoning: enforceGuard,
@@ -510,18 +583,38 @@ export class HybridMemoryEngine {
           budgetChars,
         };
       }
+      const nextTags = verdict.sanitizedTags !== undefined ? verdict.sanitizedTags : target.tags;
       const newItem = this.upsertItem({
         scope: params.scope,
         ownerId: params.ownerId,
         category: params.category ?? target.category,
         title: verdict.sanitizedTitle,
         content: verdict.sanitizedContent,
+        tags: nextTags,
         confidence: 1.0,
         pinned: params.pinned !== undefined ? params.pinned : target.pinned,
         source,
       });
-      if (newItem && newItem.id !== target.id) {
-        this.db.supersedeMemoryItem(target.id, newItem.id, now);
+      let finalItem = newItem;
+      if (!finalItem || finalItem.status === 'rejected') {
+        return {
+          ok: false,
+          error: 'memory_write_rejected',
+          code: 'rejected',
+          reason: 'This memory entry was previously rejected and cannot be re-added.',
+          hint: 'Use a different wording or restore the rejected entry from Memory Inbox.',
+        };
+      }
+      if (
+        finalItem.id === target.id &&
+        verdict.sanitizedTags !== undefined &&
+        verdict.sanitizedTags.length === 0 &&
+        finalItem.tags.length > 0
+      ) {
+        finalItem = this.db.updateMemoryItem(finalItem.id, { tags: [] }) ?? finalItem;
+      }
+      if (finalItem.id !== target.id) {
+        this.db.supersedeMemoryItem(target.id, finalItem.id, now);
       }
       this.materializeItemsToMarkdown(params.scope, params.ownerId, {
         replaced: { oldContent: target.content, newContent: verdict.sanitizedContent },
@@ -529,7 +622,7 @@ export class HybridMemoryEngine {
       return {
         ok: true,
         action: 'replace',
-        item: newItem,
+        item: finalItem,
         previousItem: target,
         budget: this.getScopeBudgetStatus(params.scope, params.ownerId),
       };
@@ -641,21 +734,27 @@ export class HybridMemoryEngine {
     }
 
     const ftsRanks = this.db.searchMemoryItemsFts(owners, query, 60);
+    const allCandidates = [...candidates];
+    if (ftsRanks.size > 0 && typeof this.db.getMemoryItemById === 'function') {
+      const candidateIds = new Set(allCandidates.map((item) => item.id));
+      for (const itemId of ftsRanks.keys()) {
+        if (candidateIds.has(itemId)) continue;
+        const item = this.db.getMemoryItemById(itemId);
+        if (!item) continue;
+        if (!owners.some((o) => o.scope === item.scope && o.ownerId === item.ownerId)) continue;
+        if (!params.includeArchived && item.status !== 'active') continue;
+        if (item.status === 'rejected') continue;
+        if (params.category && params.category !== 'all' && item.category !== params.category) continue;
+        allCandidates.push(item);
+        candidateIds.add(item.id);
+      }
+    }
+
     const queryLower = query.toLowerCase();
-    const queryTerms = extractBigramsAndTokens(query);
+    const queryTokens = queryLower.split(/\s+/).filter((t) => t.length >= 2);
     const now = Date.now();
 
-    const hits: HybridMemoryHit[] = [];
-    for (const item of candidates) {
-      if (!params.includeArchived && item.status !== 'active') continue;
-      if (item.status === 'rejected') continue;
-      const text = `${item.title} ${item.content} ${item.tags.join(' ')}`;
-      const textLower = text.toLowerCase();
-      const ftsScore = ftsRanks.get(item.id) ?? 0;
-      const substringBoost = textLower.includes(queryLower) ? 1.0 : 0;
-      const sim = jaccardSimilarity(queryTerms, extractBigramsAndTokens(text));
-      const relevance = ftsScore * 1.5 + substringBoost + sim * 2.0;
-      if (relevance <= 0) continue;
+    const scoreHit = (item: MemoryItemRow, relevance: number): HybridMemoryHit => {
       const ageDays = Math.max(0, (now - item.updatedAtMs) / MS_PER_DAY);
       const recency = Math.exp(-ageDays / 30);
       const evidenceBoost = Math.min(0.4, Math.max(0, item.evidenceCount - 1) * 0.1);
@@ -665,7 +764,47 @@ export class HybridMemoryEngine {
           (item.pinned ? 0.5 : 0) +
           evidenceBoost) *
         statusDiscount;
-      hits.push({ ...item, score: Number(score.toFixed(4)) });
+      return { ...item, score: Number(score.toFixed(4)) };
+    };
+
+    // Fast path: when FTS5 already matched >= limit active candidates with strong phrase/all-token
+    // matches (and archived/superseded rows aren't requested), skip expensive JS bigram Jaccard
+    // re-scoring across all candidates. Partial/CJK queries where FTS5 returns < limit preserve
+    // full bigram Jaccard recall below.
+    if (!params.includeArchived && ftsRanks.size >= limit) {
+      const ftsScored: HybridMemoryHit[] = [];
+      let strongCount = 0;
+      for (const item of allCandidates) {
+        if (item.status !== 'active') continue;
+        const ftsScore = ftsRanks.get(item.id);
+        if (!ftsScore) continue;
+        const textLower = `${item.title} ${item.content} ${item.tags.join(' ')}`.toLowerCase();
+        const hasPhrase = textLower.includes(queryLower);
+        const hasAllTokens =
+          queryTokens.length > 0 && queryTokens.every((tok) => textLower.includes(tok));
+        if (hasPhrase || hasAllTokens) strongCount += 1;
+        const relevance = ftsScore * 1.5 + (hasPhrase ? 1.0 : 0) + (hasAllTokens ? 0.5 : 0);
+        ftsScored.push(scoreHit(item, relevance));
+      }
+      if (strongCount >= limit) {
+        ftsScored.sort((a, b) => b.score - a.score || b.updatedAtMs - a.updatedAtMs);
+        return ftsScored.slice(0, limit);
+      }
+    }
+
+    const queryTerms = extractBigramsAndTokens(query);
+    const hits: HybridMemoryHit[] = [];
+    for (const item of allCandidates) {
+      if (!params.includeArchived && item.status !== 'active') continue;
+      if (item.status === 'rejected') continue;
+      const text = `${item.title} ${item.content} ${item.tags.join(' ')}`;
+      const textLower = text.toLowerCase();
+      const ftsScore = ftsRanks.get(item.id) ?? 0;
+      const substringBoost = textLower.includes(queryLower) ? 1.0 : 0;
+      const sim = jaccardSimilarity(queryTerms, extractBigramsAndTokens(text));
+      const relevance = ftsScore * 1.5 + substringBoost + sim * 2.0;
+      if (relevance <= 0) continue;
+      hits.push(scoreHit(item, relevance));
     }
     hits.sort((a, b) => b.score - a.score || b.updatedAtMs - a.updatedAtMs);
     return hits.slice(0, limit);
@@ -707,10 +846,14 @@ export class HybridMemoryEngine {
     readOnlyNote?: string;
   }): string {
     const maxChars = Math.max(400, params.maxChars ?? 3_000);
-    const manualTrimmed = String(params.manualMarkdown ?? '').trim();
+    const manualTrimmed = stripMemoryFenceTags(params.manualMarkdown ?? '');
     const manualNorm = normalizeMemoryText(manualTrimmed);
+    const sanitizedItems = params.activeItems.map((item) => {
+      const sanitizedContent = stripMemoryFenceTags(item.content);
+      return sanitizedContent === item.content ? item : { ...item, content: sanitizedContent };
+    });
 
-    const eligible = params.activeItems
+    const eligible = sanitizedItems
       .filter((item) => {
         if (item.status !== 'active') return false;
         if (item.confidence < 0.7 && !item.pinned) return false;
@@ -730,7 +873,7 @@ export class HybridMemoryEngine {
 
     if (!manualTrimmed && eligible.length === 0) return '';
 
-    const usedChars = this.measureActiveChars(params.activeItems, manualTrimmed);
+    const usedChars = this.measureActiveChars(sanitizedItems, manualTrimmed);
     const metaTags: string[] = [];
     if (params.scope) metaTags.push(params.scope === 'user' ? 'Cross-Bot shared' : 'Bot-scoped');
     metaTags.push(`${usedChars}/${maxChars} chars`);
@@ -742,7 +885,7 @@ export class HybridMemoryEngine {
 
     if (manualTrimmed) {
       const idByNormContent = new Map<string, MemoryItemRow>();
-      for (const item of params.activeItems) {
+      for (const item of sanitizedItems) {
         if (item.status !== 'active') continue;
         const norm = normalizeMemoryText(item.content);
         if (norm && !idByNormContent.has(norm)) idByNormContent.set(norm, item);

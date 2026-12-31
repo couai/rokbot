@@ -4,16 +4,17 @@ import { uuid } from '../util/ids.js';
 import { hasVisibleText } from '../util/silent-reply.js';
 import { registerPendingDeferredToolCommit, type ChatHistory } from './chat-history.js';
 import { autoCompactionThreshold, prepareAutoCompactionPlan } from './compaction.js';
-import { isContextReminder, turnReminder, type SentPrefixState } from './context-planner.js';
+import { cloneMessagePreservingMarkers, isContextReminder, turnReminder, type SentPrefixState } from './context-planner.js';
 import {
   checkForAgentMessageLooping, createLoopReminderMessage, createMaxStepsFallbackNotice,
   decideSemanticLoopProgress, estimateChatMessagesSize,
-  ExplorationBudgetTracker,
+  ExplorationBudgetTracker, isVerificationCommand,
   RepeatToolReminderTracker, resolveMaxSteps, summarizeTaskIntent, ToolTimeoutSuspension,
   TurnStateHandle, TurnVerificationTracker,
   type SummarizableEntry, type TurnSteerHandle,
 } from './engine/index.js';
 import type { ChatMessage, ToolCall, ToolSpec, Usage } from './providers/types.js';
+import { canonicalJsonStringify } from './providers/canonical-json.js';
 import type { TurnRouteSnapshot } from './router.js';
 import type { TurnAttachments } from './turn-attachments.js';
 import {
@@ -26,9 +27,11 @@ import { createInFlightKickoffGuard, resolveCatchUpReplyTarget } from './turn-ki
 import type { TurnOptions } from './turn-options.js';
 import type { HiddenTurnOptions } from './turn-queue.js';
 import { createTurnRetries, type TurnRetryDeps } from './turn-retry.js';
-import { prepareStepRequest, type StepCandidate, type StepRequestDeps } from './turn-step-request.js';
+import { createStepRequestTurnCache, prepareStepRequest, type StepCandidate, type StepRequestDeps } from './turn-step-request.js';
 import { createStepStream } from './turn-stream.js';
-import { createTurnToolBatch, type TurnToolBatchDeps, type TurnToolResult } from './turn-tool-batch.js';
+import {
+  createTurnToolBatch, patchAgentActiveProgress, type TurnToolBatchDeps, type TurnToolResult,
+} from './turn-tool-batch.js';
 import { appendToolFeedback, recentToolSteps } from './turn-tool-feedback.js';
 import type { ToolInteraction } from './turn-tool-pause.js';
 import { addUsage, createStepUsage, type StepUsageDeps } from './turn-usage.js';
@@ -47,6 +50,319 @@ const NO_HANDOFF_TOOL_NAMES = new Set([
   'stop_subagent',
   'list_subagents',
 ]);
+
+const SEMANTIC_LOOP_FALLBACK_MIN_STEP = 12;
+const SEMANTIC_LOOP_FALLBACK_INTERVAL = 4;
+
+const SEMANTIC_LOOP_MUTATING_OR_DELIVERABLE_TOOLS = new Set([
+  'box_write_file',
+  'box_edit_file',
+  'box_apply_patch',
+  'box_apply_edits',
+  'edit_files_batch',
+  'box_mkdir',
+  'SendToUser',
+  'SendVoiceNote',
+  'send_voice_note',
+  'WriteNote',
+  'GenerateImage',
+  'GenerateVideo',
+  'render_pdf',
+  'render_card',
+  'send_file',
+  'box_send_file',
+  'canvas_create',
+  'canvas_update',
+]);
+
+export type SemanticLoopTriggerReason =
+  | 'consecutive_errors'
+  | 'repeated_signature'
+  | 'identical_outputs'
+  | 'repeated_search_pattern'
+  | 'high_step_fallback';
+
+function normalizeLoopPath(raw: string): string {
+  let s = raw.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (s.startsWith('/workspace/')) s = s.slice('/workspace/'.length);
+  if (s.startsWith('./')) s = s.slice(2);
+  return s || '.';
+}
+
+function normalizeLoopArgValue(value: unknown, keyHint?: string): unknown {
+  if (typeof value === 'string') {
+    const collapsed = value.trim().replace(/\s+/g, ' ');
+    if (keyHint === 'path' || keyHint === 'cwd') {
+      return normalizeLoopPath(collapsed);
+    }
+    return collapsed;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeLoopArgValue(item, keyHint === 'paths' ? 'path' : undefined));
+  }
+  if (value && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(rec).sort()) {
+      if (rec[k] !== undefined) {
+        out[k] = normalizeLoopArgValue(rec[k], k);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function extractLoopCallTargets(tc: ToolCall): string[] {
+  const args = tc.arguments ?? {};
+  const targets: string[] = [];
+  if (typeof args.path === 'string' && args.path.trim()) {
+    const norm = normalizeLoopPath(args.path);
+    const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? `@${args.offset}` : '';
+    targets.push(`path:${norm}${offset}`);
+  }
+  if (Array.isArray(args.paths)) {
+    for (const p of args.paths) {
+      if (typeof p === 'string' && p.trim()) targets.push(`path:${normalizeLoopPath(p)}`);
+    }
+  }
+  if (Array.isArray(args.edits)) {
+    for (const e of args.edits) {
+      if (e && typeof e === 'object' && typeof (e as { path?: unknown }).path === 'string') {
+        const p = (e as { path: string }).path.trim();
+        if (p) targets.push(`path:${normalizeLoopPath(p)}`);
+      }
+    }
+  }
+  if (typeof args.cwd === 'string' && args.cwd.trim()) {
+    targets.push(`cwd:${normalizeLoopPath(args.cwd)}`);
+  }
+  if (typeof args.pattern === 'string' && args.pattern.trim()) {
+    targets.push(`pattern:${args.pattern.trim().replace(/\s+/g, ' ')}`);
+  }
+  if (typeof args.query === 'string' && args.query.trim()) {
+    targets.push(`query:${args.query.trim().replace(/\s+/g, ' ')}`);
+  }
+  if (typeof args.url === 'string' && args.url.trim()) {
+    targets.push(`url:${args.url.trim()}`);
+  }
+  if (typeof args.command === 'string' && args.command.trim()) {
+    targets.push(`cmd:${args.command.trim().replace(/\s+/g, ' ')}`);
+  }
+  return targets;
+}
+
+function isTurnLoopUserBoundary(m: ChatMessage): boolean {
+  if (m.role !== 'user' || isContextReminder(m)) return false;
+  if (typeof m.content === 'string') {
+    const trimmed = m.content.trimStart();
+    if (trimmed.startsWith('<system-reminder>') || trimmed.startsWith('<system_reminder>')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeErrorFingerprintText(raw: unknown): string {
+  return String(raw ?? '')
+    .slice(0, 800)
+    .toLowerCase()
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<uuid>')
+    .replace(/0x[0-9a-f]+|\b[0-9a-f]{8,}\b/g, '<hex>')
+    .replace(/\btmp[-_.]?[a-z0-9]+\b/g, '<tmp>')
+    .replace(/(?:[a-z]:\\|\/)[^\s:'",)}\]]+/g, '<path>')
+    .replace(/:\d+(?::\d+)?/g, ':#')
+    .replace(/\d+/g, '#')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 400);
+}
+
+/**
+ * Determine whether `decideSemanticLoopProgress` should be consulted after the current step.
+ * Avoids blocking healthy forward-progressing turns on decision-model calls while catching
+ * consecutive failures, repeated normalized signatures, identical outputs, stagnant search loops,
+ * and high-step fallback budgets (`>= 12`).
+ */
+export function shouldRunSemanticLoopCheck(params: {
+  messages: ChatMessage[];
+  stepIndex: number;
+}): { run: boolean; reason?: SemanticLoopTriggerReason } {
+  const { messages, stepIndex } = params;
+  if (recentToolSteps(messages).length < 3) {
+    return { run: false };
+  }
+
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isTurnLoopUserBoundary(messages[i]!)) {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  interface ParsedToolStep {
+    signatures: Array<{ sig: string; mutating: boolean }>;
+    toolNames: string[];
+    toolNamesKey: string;
+    targets: string[];
+    hasError: boolean;
+    hasMutatingSuccess: boolean;
+    errorFingerprint: string;
+    resultFingerprint: string;
+  }
+
+  const steps: ParsedToolStep[] = [];
+  for (let i = lastUserIdx + 1; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (msg.role !== 'assistant' || !msg.toolCalls || msg.toolCalls.length === 0) continue;
+
+    const toolMsgs: Array<Extract<ChatMessage, { role: 'tool' }>> = [];
+    while (i + 1 < messages.length && messages[i + 1]!.role === 'tool') {
+      i += 1;
+      toolMsgs.push(messages[i] as Extract<ChatMessage, { role: 'tool' }>);
+    }
+
+    const signatures: Array<{ sig: string; mutating: boolean }> = [];
+    const nameSet = new Set<string>();
+    const targetSet = new Set<string>();
+    let hasMutatingSuccess = false;
+
+    const errorByCallId = new Map<string, boolean>();
+    for (const tm of toolMsgs) {
+      if (tm.toolCallId) errorByCallId.set(tm.toolCallId, tm.isError === true);
+    }
+    const anyToolError = toolMsgs.some((tm) => tm.isError === true);
+
+    for (const tc of msg.toolCalls) {
+      const mutating = SEMANTIC_LOOP_MUTATING_OR_DELIVERABLE_TOOLS.has(tc.name);
+      const normArgs = canonicalJsonStringify(normalizeLoopArgValue(tc.arguments ?? {}));
+      signatures.push({ sig: `${tc.name}:${normArgs}`, mutating });
+      nameSet.add(tc.name);
+      for (const t of extractLoopCallTargets(tc)) {
+        targetSet.add(t);
+      }
+      if (mutating) {
+        const failed = tc.id ? errorByCallId.get(tc.id) === true : anyToolError;
+        if (!failed) hasMutatingSuccess = true;
+      } else if (tc.name === 'box_exec' || tc.name === 'await_shell') {
+        const cmd = typeof tc.arguments?.command === 'string' ? tc.arguments.command : '';
+        const failed = tc.id ? errorByCallId.get(tc.id) === true : anyToolError;
+        if (!failed && cmd && isVerificationCommand(cmd)) {
+          hasMutatingSuccess = true;
+        }
+      }
+    }
+
+    const toolNames = [...nameSet].sort();
+    const errorFingerprint = [...new Set(
+      toolMsgs
+        .filter((tm) => tm.isError === true)
+        .map((tm) => `${tm.name ?? ''}:${normalizeErrorFingerprintText(tm.content)}`),
+    )]
+      .sort()
+      .join('\n')
+      .trim();
+    const resultFingerprint = toolMsgs
+      .map((tm) => `${tm.name ?? ''}:${tm.isError === true ? 'err' : 'ok'}:${String(tm.content ?? '').slice(0, 400)}`)
+      .join('\n')
+      .trim();
+
+    steps.push({
+      signatures,
+      toolNames,
+      toolNamesKey: toolNames.join('|'),
+      targets: [...targetSet],
+      hasError: anyToolError,
+      hasMutatingSuccess,
+      errorFingerprint,
+      resultFingerprint,
+    });
+  }
+
+  let lastMutatingSuccessIdx = -1;
+  for (let i = 0; i < steps.length; i++) {
+    if (steps[i]!.hasMutatingSuccess) {
+      lastMutatingSuccessIdx = i;
+    }
+  }
+
+  if (
+    steps.length >= 2 &&
+    lastMutatingSuccessIdx < steps.length - 2 &&
+    steps.at(-1)!.hasError &&
+    steps.at(-2)!.hasError &&
+    steps.at(-1)!.errorFingerprint.length > 0 &&
+    steps.at(-1)!.errorFingerprint === steps.at(-2)!.errorFingerprint
+  ) {
+    return { run: true, reason: 'consecutive_errors' };
+  }
+
+  const recentWindow = steps.slice(-6);
+  const seenNonMutatingSigs = new Set<string>();
+  const seenMutatingSigs = new Set<string>();
+  for (let i = 0; i < recentWindow.length; i++) {
+    const s = recentWindow[i]!;
+    if (s.hasMutatingSuccess) {
+      seenNonMutatingSigs.clear();
+    }
+    if (i === recentWindow.length - 1) {
+      for (const { sig } of s.signatures) {
+        if (seenNonMutatingSigs.has(sig) || seenMutatingSigs.has(sig)) {
+          return { run: true, reason: 'repeated_signature' };
+        }
+      }
+    } else {
+      for (const { sig, mutating } of s.signatures) {
+        if (mutating) seenMutatingSigs.add(sig);
+        else seenNonMutatingSigs.add(sig);
+      }
+    }
+  }
+
+  if (steps.length >= 2) {
+    const prev = steps.at(-2)!;
+    const curr = steps.at(-1)!;
+    if (
+      !curr.hasMutatingSuccess &&
+      !prev.hasMutatingSuccess &&
+      curr.resultFingerprint.length > 0 &&
+      curr.resultFingerprint === prev.resultFingerprint
+    ) {
+      return { run: true, reason: 'identical_outputs' };
+    }
+  }
+
+  if (steps.length >= 3) {
+    const tail3 = steps.slice(-3);
+    if (tail3.every((s) => !s.hasMutatingSuccess)) {
+      const priorTargets = new Set<string>();
+      for (let i = lastMutatingSuccessIdx + 1; i < steps.length - 1; i++) {
+        for (const t of steps[i]!.targets) priorTargets.add(t);
+      }
+      const [s0, s1, s2] = [tail3[0]!, tail3[1]!, tail3[2]!];
+      if (
+        s2.toolNamesKey === s1.toolNamesKey &&
+        s1.toolNames.some((n) => s0.toolNames.includes(n)) &&
+        s2.targets.length > 0 &&
+        s2.targets.every((t) => priorTargets.has(t))
+      ) {
+        return { run: true, reason: 'repeated_search_pattern' };
+      }
+    }
+  }
+
+  const lastStep = steps.at(-1);
+  if (
+    !lastStep?.hasMutatingSuccess &&
+    stepIndex >= SEMANTIC_LOOP_FALLBACK_MIN_STEP &&
+    stepIndex % SEMANTIC_LOOP_FALLBACK_INTERVAL === 0
+  ) {
+    return { run: true, reason: 'high_step_fallback' };
+  }
+
+  return { run: false };
+}
 
 function hasCleanToolResultBoundary(msgs: readonly ChatMessage[]): boolean {
   let idx = msgs.length - 1;
@@ -122,7 +438,6 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   const lastUserTurnAtMs = deps.getLastUserTurnAtMs?.(convId) ?? 0;
   const dedupeHiddenReplies =
     Boolean(isHiddenTurn) &&
-    !turnOpts?.requireVisibleReply &&
     !isGroup &&
     !turnOpts?.groupRelay &&
     !turnOpts?.groupSpeakerIds;
@@ -146,9 +461,15 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   const prefixCacheKey = `${convId}:${speaker.id}:${effectivePrefixScenario ?? 'chat'}`;
   let sentState: SentPrefixState | null = deps.getSentPrefixState(prefixCacheKey);
   const addReminder = (message: ChatMessage) => messages.push(turnReminder(message));
+  let currentTargetUserEntryId = turnOpts?.targetUserEntryId;
+  let currentTargetUserSeq = turnOpts?.targetUserSeq;
   const getDefaultReplyTo = (): string | undefined => {
     if (isGroup) return undefined;
-    return resolveCatchUpReplyTarget(deps.db, convId, turnOpts?.targetUserEntryId, turnOpts?.targetUserSeq);
+    return resolveCatchUpReplyTarget(deps.db, convId, currentTargetUserEntryId, currentTargetUserSeq, {
+      currentRequestId: requestId,
+      originRequestIds: turnOpts?.originRequestIds,
+      originSubagentIds: turnOpts?.originSubagentIds,
+    });
   };
 
   function appendStopNotice(content: string) {
@@ -174,7 +495,6 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   turn.assertLive();
   const turnTaskIntent = !isHiddenTurn ? summarizeTaskIntent(lastUserPromptText, 44) : '';
   let progressPrompt = lastUserPromptText;
-  let currentTargetUserEntryId = turnOpts?.targetUserEntryId;
   const steerHandle: TurnSteerHandle | null = !isGroup
     ? deps.turnSteer.registerTurn(convId, turnTaskIntent || undefined)
     : null;
@@ -236,35 +556,20 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
     !deps.isDemoLlmMode() &&
     !isExactConstrainedReplyPrompt(progressPrompt)
   ) {
-    const estimatedTokens = sentState?.rebuiltTokens ?? estimateChatMessagesSize(messages).tokens;
     const contagion = detectRecentSilentToolContagion(messages, {
-      estimatedTokens,
+      estimatedTokens: () => sentState?.rebuiltTokens ?? estimateChatMessagesSize(messages).tokens,
       reusablePrefixMessages: sentState?.messages,
     });
     if (contagion.shouldReinforce) {
-      let lastUserIdx = -1;
-      for (let mi = messages.length - 1; mi >= 0; mi--) {
-        const msg = messages[mi]!;
-        if (msg.role === 'user' && !isContextReminder(msg)) {
-          lastUserIdx = mi;
-          break;
-        }
+      const reinforcement = turnReminder(buildStepZeroKickoffReinforcement(progressPrompt));
+      let insertIdx = messages.length - 1;
+      while (insertIdx > 0 && messages[insertIdx - 1]?.role === 'user') {
+        insertIdx -= 1;
       }
-      if (lastUserIdx > 0) {
-        let insertIdx = lastUserIdx;
-        while (insertIdx > 0) {
-          const prev = messages[insertIdx - 1]!;
-          const prevTxt = typeof prev.content === 'string' ? prev.content : '';
-          if (
-            prev.role === 'user' &&
-            prevTxt.startsWith('<system-reminder>\nThe following runtime context has been updated')
-          ) {
-            insertIdx -= 1;
-          } else {
-            break;
-          }
-        }
-        messages.splice(insertIdx, 0, buildStepZeroKickoffReinforcement(progressPrompt));
+      if (insertIdx >= 0 && messages[insertIdx]?.role === 'user') {
+        messages.splice(insertIdx, 0, reinforcement);
+      } else {
+        addReminder(reinforcement);
       }
     }
   }
@@ -276,8 +581,13 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   let pendingSteerOnlyRetry = false;
   let completedToolSteps = 0;
   let lastOfferedTools: ToolSpec[] = [];
+  let lastBaseToolCount: number | undefined;
   let lastCandidateForHandoff: StepCandidate | null = null;
+  let lastSemanticCheckStep = -1;
+  let bgSummaryAttemptedThisTurn = false;
+  const stepRequestTurnCache = createStepRequestTurnCache();
 
+  let currentStepSignal: AbortSignal | undefined;
   const kickoffGuard = createInFlightKickoffGuard(
     { db: deps.db, bus: deps.bus },
     {
@@ -289,6 +599,9 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       isGroup,
       isHiddenTurn,
       turnOpts,
+      signal,
+      getStepSignal: () => currentStepSignal,
+      isAgentAlive: () => deps.isAgentAlive(convId),
       isDemoLlmMode: () => deps.isDemoLlmMode(),
       getTargetUserPrompt: () => progressPrompt,
       getCatchUpReplyTo: getDefaultReplyTo,
@@ -297,9 +610,9 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   delivery.setOnVisible(() => kickoffGuard.cancel());
 
   const autoHandoffEnabled = process.env.ROKBOT_AUTO_BG_TURN_HANDOFF !== '0';
-  const autoHandoffSteps = Math.max(1, Number(process.env.ROKBOT_AUTO_BG_TURN_STEPS ?? 4));
-  const autoHandoffMinElapsedMs = Math.max(0, Number(process.env.ROKBOT_AUTO_BG_TURN_MIN_ELAPSED_MS ?? 12_000));
-  const autoHandoffMaxElapsedMs = Math.max(0, Number(process.env.ROKBOT_AUTO_BG_TURN_MS ?? 20_000));
+  const autoHandoffSteps = Math.max(1, Number(process.env.ROKBOT_AUTO_BG_TURN_STEPS ?? 8));
+  const autoHandoffMinElapsedMs = Math.max(0, Number(process.env.ROKBOT_AUTO_BG_TURN_MIN_ELAPSED_MS ?? 30_000));
+  const autoHandoffMaxElapsedMs = Math.max(0, Number(process.env.ROKBOT_AUTO_BG_TURN_MS ?? 60_000));
 
   const isPreemptableHiddenTurn = (): boolean =>
     Boolean(isHiddenTurn && !turnOpts?.requireVisibleReply && !isGroup && !turnOpts?.isOnboarding && turnOpts?.role !== 'automation');
@@ -340,11 +653,12 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       userId,
       prompt: turnTaskIntent || progressPrompt.slice(0, 300),
       requireParentReport: !isHiddenTurn || Boolean(turnOpts?.requireVisibleReply),
-      ...(turnOpts?.targetUserEntryId ? { targetUserEntryId: turnOpts.targetUserEntryId } : {}),
-      ...(turnOpts?.targetUserSeq ? { targetUserSeq: turnOpts.targetUserSeq } : {}),
+      ...(currentTargetUserEntryId ? { targetUserEntryId: currentTargetUserEntryId } : {}),
+      ...(currentTargetUserSeq ? { targetUserSeq: currentTargetUserSeq } : {}),
+      originRequestIds: [...new Set([...(turnOpts?.originRequestIds ?? []), requestId])].slice(-16),
       ...(progressPrompt ? { targetUserPrompt: progressPrompt.slice(0, 400) } : {}),
       handoff: {
-        messages: messages.map((m) => ({ ...m })),
+        messages: messages.map(cloneMessagePreservingMarkers),
         sentState,
         tools: lastOfferedTools,
         routeSnapshot,
@@ -387,6 +701,10 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
               progressPrompt = s.text;
               if (s.entryId) {
                 currentTargetUserEntryId = s.entryId;
+                const steeredSeq = deps.db.getTranscriptEntry(convId, s.entryId)?.seq;
+                if (typeof steeredSeq === 'number' && steeredSeq > 0) {
+                  currentTargetUserSeq = steeredSeq;
+                }
                 turn.recordSteeredEntryId(s.entryId);
                 const tsEntry = deps.db.getTranscriptEntry(convId, `ts-${turn.id}`);
                 if (tsEntry && tsEntry.kind === 'turn-started') {
@@ -410,6 +728,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             retries.onSteer(isGroup);
             explorationTracker.reset();
             repeatTracker.reset();
+            lastSemanticCheckStep = -1;
           } else if (wasSteerOnlyWait) {
             loopBrokeEarly = true;
             break;
@@ -423,6 +742,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       // Composition outlives model streaming and remains attached through every
       // prefetched read, tool, approval decision and result in this step.
       const stepSignal = AbortSignal.any([signal, stepAbort.signal]);
+      currentStepSignal = stepSignal;
       turn.assertLive();
       let pivoted = false;
       if (steerHandle) deps.turnSteer.setStepPivot(convId, steerHandle, () => {
@@ -446,9 +766,11 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         ...params, sentState, lastStepWasCuaVisual, stepSignal, promoteSignal: promoteAbort.signal, dedupeHiddenReplies,
         defaultReplyTo: getDefaultReplyTo,
         ...(currentTargetUserEntryId ? { targetUserEntryId: currentTargetUserEntryId } : {}),
+        turnCache: stepRequestTurnCache,
       });
-      const { stepScenario, stepRouteSnapshot, stepEffortOverride, offeredTools, offeredToolNames, hasDeferredTools, stepTools } = request;
+      const { stepScenario, stepRouteSnapshot, stepEffortOverride, offeredTools, baseToolCount, offeredToolNames, hasDeferredTools, stepTools } = request;
       lastOfferedTools = offeredTools;
+      lastBaseToolCount = baseToolCount;
       const plan = await request.plan.catch((error) => {
         // A pivot can arrive while an image is being compressed, before the
         // provider stream's error handler has been installed.
@@ -498,7 +820,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       const usage = createStepUsage(deps, {
         convId, userId, requestId, botId: speaker.id, stepIndex: turnState.stepIndex, stepStartMs,
         stepScenario, stepEffortOverride, stepCompactionSeq: request.stepCompactionSeq,
-        offeredTools, prefixCacheKey, ephemeralTailHash: params.ephemeralTailHash,
+        offeredTools, baseToolCount, prefixCacheKey, ephemeralTailHash: params.ephemeralTailHash,
         skipPrefixCommit: retries.turnLocalCompacted, plan, agg,
       });
       let retryProgressSnap: {
@@ -509,56 +831,45 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         if (!retryProgressSnap) return;
         const { retryTag, stepText } = retryProgressSnap;
         retryProgressSnap = null;
-        if (!deps.db.db.open) return;
-        const cur = deps.db.getAgentRecord(convId);
-        if (!cur) return;
-        const curAp =
-          cur.activeProgress && typeof cur.activeProgress === 'object'
-            ? (cur.activeProgress as Record<string, unknown>)
-            : null;
-        const curRetryStep = curAp?.retryStep as
-          | { retryTag?: unknown; detail?: unknown; activeRetries?: unknown }
-          | undefined;
-        const prevList = Array.isArray(curRetryStep?.activeRetries)
-          ? (curRetryStep!.activeRetries as Array<{ retryTag?: unknown; detail?: unknown }>)
-              .filter(
-                (entry): entry is { retryTag: string; detail: string } =>
-                  Boolean(entry && typeof entry.retryTag === 'string' && typeof entry.detail === 'string'),
-              )
-          : typeof curRetryStep?.retryTag === 'string' && typeof curRetryStep?.detail === 'string'
-            ? [{ retryTag: curRetryStep.retryTag, detail: curRetryStep.detail }]
-            : [];
-        const ownedInList = prevList.some((entry) => entry.retryTag === retryTag);
-        if (!ownedInList) {
-          return;
-        }
-        const remaining = prevList.filter((entry) => entry.retryTag !== retryTag);
-        const strippedAp: Record<string, unknown> = { ...(curAp ?? {}) };
-        if (remaining.length > 0) {
-          const nextActive = remaining[remaining.length - 1]!;
-          strippedAp.retryStep = {
-            retryTag: nextActive.retryTag,
-            detail: nextActive.detail,
-            activeRetries: remaining,
-          };
-          if (strippedAp.currentStep === stepText) strippedAp.currentStep = nextActive.detail;
-          if (strippedAp.summary === stepText) strippedAp.summary = nextActive.detail;
-        } else {
-          delete strippedAp.retryStep;
-          if (strippedAp.currentStep === stepText) delete strippedAp.currentStep;
-          if (strippedAp.summary === stepText) delete strippedAp.summary;
-          if (strippedAp.title === stepText) delete strippedAp.title;
-        }
-        deps.db.updateAgentFields(convId, { activeProgress: strippedAp });
-        deps.db.recomputeActiveProgress(convId);
-        const latest = deps.db.getAgentRecord(convId);
-        if (latest) {
-          deps.bus.publish(
-            'agent-upserted',
-            { agent: deps.db.toAgentSummary(latest, false) },
-            { ownerUserId: conversation.ownerUserId, agentId: convId },
-          );
-        }
+        patchAgentActiveProgress(deps, {
+          agentId: convId,
+          ownerUserId: conversation.ownerUserId,
+          mutate: (_cur, curAp) => {
+            const curRetryStep = curAp?.retryStep as
+              | { retryTag?: unknown; detail?: unknown; activeRetries?: unknown }
+              | undefined;
+            const prevList = Array.isArray(curRetryStep?.activeRetries)
+              ? (curRetryStep!.activeRetries as Array<{ retryTag?: unknown; detail?: unknown }>)
+                  .filter(
+                    (entry): entry is { retryTag: string; detail: string } =>
+                      Boolean(entry && typeof entry.retryTag === 'string' && typeof entry.detail === 'string'),
+                  )
+              : typeof curRetryStep?.retryTag === 'string' && typeof curRetryStep?.detail === 'string'
+                ? [{ retryTag: curRetryStep.retryTag, detail: curRetryStep.detail }]
+                : [];
+            if (!prevList.some((entry) => entry.retryTag === retryTag)) {
+              return null;
+            }
+            const remaining = prevList.filter((entry) => entry.retryTag !== retryTag);
+            const strippedAp: Record<string, unknown> = { ...(curAp ?? {}) };
+            if (remaining.length > 0) {
+              const nextActive = remaining[remaining.length - 1]!;
+              strippedAp.retryStep = {
+                retryTag: nextActive.retryTag,
+                detail: nextActive.detail,
+                activeRetries: remaining,
+              };
+              if (strippedAp.currentStep === stepText) strippedAp.currentStep = nextActive.detail;
+              if (strippedAp.summary === stepText) strippedAp.summary = nextActive.detail;
+            } else {
+              delete strippedAp.retryStep;
+              if (strippedAp.currentStep === stepText) delete strippedAp.currentStep;
+              if (strippedAp.summary === stepText) delete strippedAp.summary;
+              if (strippedAp.title === stepText) delete strippedAp.title;
+            }
+            return { activeProgress: strippedAp, recompute: true, publish: true };
+          },
+        });
       };
       try {
         for await (const { event, candidate } of deps.router.streamWithFallback(
@@ -567,94 +878,87 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             messages: plan.messages,
             tools: offeredTools,
             toolOrder: 'session',
+            baseToolCount,
             ...(stepEffortOverride ? { effort: stepEffortOverride } : {}),
             signal: stepSignal,
             retryBudget: isHiddenTurn ? 'background' : 'interactive',
             onToolCallStart: (name) => stream.onToolCallStart(name),
-            onSpeculativeToolsReset: () => stream.resetSpeculativeTools(),
+            onSpeculativeToolsReset: () => stream.resetPreVisibleAttempt(),
             onRetryDelay: ({ attempt, delayMs, status }) => {
               if (isHiddenTurn) return;
-              const cur = deps.db.getAgentRecord(convId);
-              if (!cur?.isRunning) return;
-              const existingAp =
-                cur.activeProgress && typeof cur.activeProgress === 'object'
-                  ? (cur.activeProgress as Record<string, unknown>)
-                  : null;
-              const existingRetry = existingAp?.retryStep as
-                | { retryTag?: unknown; detail?: unknown; activeRetries?: unknown }
-                | undefined;
-              if (
-                existingAp?.kind === 'needs_you' ||
-                existingAp?.phase === 'blocked' ||
-                cur.awaitingUserResponse != null
-              ) {
-                return;
-              }
-              const retryTag = `retry:${speaker.id}:${requestId}:${turnState.stepIndex}:${attempt}`;
-              const waitSec = Math.max(1, Math.ceil(delayMs / 1000));
-              const stepText = status === 429 || status === 503
-                ? `服务繁忙，${waitSec}s 后自动重试…`
-                : `连接波动，${waitSec}s 后自动重试…`;
-              const priorRetries = Array.isArray(existingRetry?.activeRetries)
-                ? (existingRetry!.activeRetries as Array<{ retryTag?: unknown; detail?: unknown }>)
-                    .filter(
-                      (entry): entry is { retryTag: string; detail: string } =>
-                        Boolean(
-                          entry &&
-                            typeof entry.retryTag === 'string' &&
-                            typeof entry.detail === 'string' &&
-                            entry.retryTag !== retryTag,
-                        ),
-                    )
-                : typeof existingRetry?.retryTag === 'string' &&
-                    typeof existingRetry?.detail === 'string' &&
-                    existingRetry.retryTag !== retryTag
-                  ? [{ retryTag: existingRetry.retryTag, detail: existingRetry.detail }]
-                  : [];
-              const activeRetries = [...priorRetries, { retryTag, detail: stepText }];
-              retryProgressSnap = { retryTag, stepText };
-              const hasExistingTitle = typeof existingAp?.title === 'string' && existingAp.title.trim().length > 0;
-              const hasExistingSummary = typeof existingAp?.summary === 'string' && existingAp.summary.trim().length > 0;
-              const baseAp: Record<string, unknown> = { ...(existingAp ?? {}) };
-              // Only clear finished-tool liveStep on 1:1 turns when steerHook reports no active tool
-              if (!isGroup && !deps.db.getLiveStepForAgent?.(convId)) {
-                delete baseAp.liveStep;
-              }
-              const updated = deps.db.updateAgentFields(convId, {
-                activeProgress: {
-                  done: 0,
-                  total: 0,
-                  open: 0,
-                  blocked: 0,
-                  runningWorkers: 0,
-                  ...baseAp,
-                  phase: typeof existingAp?.phase === 'string' && existingAp.phase === 'blocked' ? 'blocked' : 'working',
-                  kind:
-                    typeof existingAp?.kind === 'string' && existingAp.kind !== 'idle' && existingAp.kind !== 'tasks'
-                      ? existingAp.kind
-                      : 'live_step',
-                  title: hasExistingTitle ? existingAp!.title : (turnTaskIntent || stepText),
-                  // Preserve active sibling tool's currentStep when a sibling liveStep already owns display
-                  currentStep: baseAp.liveStep ? (typeof existingAp?.currentStep === 'string' && existingAp.currentStep ? existingAp.currentStep : stepText) : stepText,
-                  summary: hasExistingSummary ? existingAp!.summary : (turnTaskIntent || stepText),
-                  retryStep: {
-                    retryTag,
-                    detail: stepText,
-                    activeRetries,
-                  },
+              patchAgentActiveProgress(deps, {
+                agentId: convId,
+                ownerUserId: conversation.ownerUserId,
+                requireRunning: true,
+                mutate: (cur, existingAp) => {
+                  const existingRetry = existingAp?.retryStep as
+                    | { retryTag?: unknown; detail?: unknown; activeRetries?: unknown }
+                    | undefined;
+                  if (
+                    existingAp?.kind === 'needs_you' ||
+                    existingAp?.phase === 'blocked' ||
+                    cur.awaitingUserResponse != null
+                  ) {
+                    return null;
+                  }
+                  const retryTag = `retry:${speaker.id}:${requestId}:${turnState.stepIndex}:${attempt}`;
+                  const waitSec = Math.max(1, Math.ceil(delayMs / 1000));
+                  const stepText = status === 429 || status === 503
+                    ? `服务繁忙，${waitSec}s 后自动重试…`
+                    : `连接波动，${waitSec}s 后自动重试…`;
+                  const priorRetries = Array.isArray(existingRetry?.activeRetries)
+                    ? (existingRetry!.activeRetries as Array<{ retryTag?: unknown; detail?: unknown }>)
+                        .filter(
+                          (entry): entry is { retryTag: string; detail: string } =>
+                            Boolean(
+                              entry &&
+                                typeof entry.retryTag === 'string' &&
+                                typeof entry.detail === 'string' &&
+                                entry.retryTag !== retryTag,
+                            ),
+                        )
+                    : typeof existingRetry?.retryTag === 'string' &&
+                        typeof existingRetry?.detail === 'string' &&
+                        existingRetry.retryTag !== retryTag
+                      ? [{ retryTag: existingRetry.retryTag, detail: existingRetry.detail }]
+                      : [];
+                  const activeRetries = [...priorRetries, { retryTag, detail: stepText }];
+                  retryProgressSnap = { retryTag, stepText };
+                  const hasExistingTitle = typeof existingAp?.title === 'string' && existingAp.title.trim().length > 0;
+                  const hasExistingSummary = typeof existingAp?.summary === 'string' && existingAp.summary.trim().length > 0;
+                  const baseAp: Record<string, unknown> = { ...(existingAp ?? {}) };
+                  // Only clear finished-tool liveStep on 1:1 turns when steerHook reports no active tool
+                  if (!isGroup && !deps.db.getLiveStepForAgent?.(convId)) {
+                    delete baseAp.liveStep;
+                  }
+                  return {
+                    activeProgress: {
+                      done: 0,
+                      total: 0,
+                      open: 0,
+                      blocked: 0,
+                      runningWorkers: 0,
+                      ...baseAp,
+                      phase: typeof existingAp?.phase === 'string' && existingAp.phase === 'blocked' ? 'blocked' : 'working',
+                      kind:
+                        typeof existingAp?.kind === 'string' && existingAp.kind !== 'idle' && existingAp.kind !== 'tasks'
+                          ? existingAp.kind
+                          : 'live_step',
+                      title: hasExistingTitle ? existingAp!.title : (turnTaskIntent || stepText),
+                      // Preserve active sibling tool's currentStep when a sibling liveStep already owns display
+                      currentStep: baseAp.liveStep ? (typeof existingAp?.currentStep === 'string' && existingAp.currentStep ? existingAp.currentStep : stepText) : stepText,
+                      summary: hasExistingSummary ? existingAp!.summary : (turnTaskIntent || stepText),
+                      retryStep: {
+                        retryTag,
+                        detail: stepText,
+                        activeRetries,
+                      },
+                    },
+                    recompute: true,
+                    publish: true,
+                  };
                 },
               });
-              if (updated) {
-                deps.db.recomputeActiveProgress(convId);
-                const canonical = deps.db.getAgentRecord(convId);
-                if (canonical) {
-                  deps.bus.publish(
-                    'agent-upserted',
-                    { agent: deps.db.toAgentSummary(canonical, false) },
-                    { ownerUserId: conversation.ownerUserId, agentId: convId },
-                  );
-                }
-              }
             },
             onRetrySettled: clearRetryProgress,
             metadata: {
@@ -688,6 +992,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             steerHandle &&
             deps.turnSteer.isYieldRequested(convId, steerHandle)
           ) {
+            currentStepSignal = undefined;
             if (isHandoffEligible() && tryHandOffToBackground()) {
               loopBrokeEarly = true;
               break;
@@ -701,6 +1006,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
                 groupSpeakerIds: turnOpts.groupSpeakerIds,
                 targetUserSeq: turnOpts.targetUserSeq,
                 targetUserEntryId: turnOpts.targetUserEntryId,
+                originRequestIds: turnOpts.originRequestIds,
+                originSubagentIds: turnOpts.originSubagentIds,
                 requireVisibleReply: turnOpts.requireVisibleReply,
               });
               loopBrokeEarly = true;
@@ -733,6 +1040,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             if (compacted) {
               sentState = null;
               retries.applyCompaction(compacted);
+              stepRequestTurnCache.invalidateCompaction();
+              bgSummaryAttemptedThisTurn = false;
               turnState.stepIndex--;
               continue;
             }
@@ -754,6 +1063,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           steerHandle &&
           deps.turnSteer.isYieldRequested(convId, steerHandle)
         ) {
+          currentStepSignal = undefined;
           if (isHandoffEligible() && tryHandOffToBackground()) {
             loopBrokeEarly = true;
             break;
@@ -767,6 +1077,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
               groupSpeakerIds: turnOpts.groupSpeakerIds,
               targetUserSeq: turnOpts.targetUserSeq,
               targetUserEntryId: turnOpts.targetUserEntryId,
+              originRequestIds: turnOpts.originRequestIds,
+              originSubagentIds: turnOpts.originSubagentIds,
               requireVisibleReply: turnOpts.requireVisibleReply,
             });
             loopBrokeEarly = true;
@@ -792,7 +1104,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           (Boolean(turnOpts?.requireVisibleReply) ||
             (!isSilenceAllowedTurn &&
               !retries.stoppedByIntentionalSilence &&
-              (stream.loopDetected || !hasVisibleText(stream.reply.draft.text))));
+              (stream.loopDetected || !hasVisibleText(stream.reply.draft.text)))) &&
+          !retries.stoppedByDuplicateHiddenReply;
         if (mustDeliverFallback) {
           appendStopNotice(
             /[\u4e00-\u9fff]/.test(lastUserPromptText || progressPrompt)
@@ -831,6 +1144,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             for (const name of names) {
               if (typeof name === 'string' && name) stagedActivatedTools.add(name);
             }
+            stepRequestTurnCache.invalidateTools();
           },
         } : {}),
       });
@@ -874,6 +1188,13 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         continue;
       } finally {
         kickoffGuard.cancel();
+        currentStepSignal = undefined;
+        for (const tc of toolCalls) {
+          if (tc.name === 'ToolSearch' && batch.toolOutcomeOkById.get(tc.id) === true) {
+            stepRequestTurnCache.invalidateTools();
+            break;
+          }
+        }
         if (interjectPromoteTimer) {
           clearTimeout(interjectPromoteTimer);
           interjectPromoteTimer = undefined;
@@ -933,26 +1254,34 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         shouldOnlyCheckToolArgs: true,
       });
       let semanticLoopTriggered = false;
-      if (
-        !loopCheck.loopDetected &&
-        turnState.stepIndex >= 6 &&
-        turnState.stepIndex % 3 === 0 &&
-        !deps.isDemoLlmMode()
-      ) {
-        const loopGate = await deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
-        if (loopGate && loopGate.provider.kind !== 'openai-moderation') {
-          const recentSteps = recentToolSteps(messages);
-          const sem = await decideSemanticLoopProgress(loopGate.provider, { recentSteps, signal });
-          deps.router.recordDecisionLog({
-            agentId: convId,
-            scenario: 'semanticLoop',
-            providerId: loopGate.providerId,
-            model: loopGate.model,
-            ok: sem.decision !== null,
-            label: sem.decision,
-            ...(sem.latencyMs !== undefined ? { latencyMs: sem.latencyMs } : {}),
-          });
-          semanticLoopTriggered = sem.decision === 'STUCK_LOOP';
+      if (!loopCheck.loopDetected && !deps.isDemoLlmMode()) {
+        const semGate = shouldRunSemanticLoopCheck({ messages, stepIndex: turnState.stepIndex });
+        const cooldownBlocked =
+          lastSemanticCheckStep >= 0 &&
+          turnState.stepIndex - lastSemanticCheckStep < 2 &&
+          semGate.reason !== 'consecutive_errors' &&
+          semGate.reason !== 'repeated_signature';
+        if (semGate.run && !cooldownBlocked) {
+          const loopGate = await deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
+          if (loopGate && loopGate.provider.kind !== 'openai-moderation') {
+            lastSemanticCheckStep = turnState.stepIndex;
+            const recentSteps = recentToolSteps(messages);
+            const sem = await decideSemanticLoopProgress(loopGate.provider, {
+              recentSteps,
+              signal: stepSignal,
+              timeoutMs: semGate.reason === 'high_step_fallback' ? 800 : 1500,
+            });
+            deps.router.recordDecisionLog({
+              agentId: convId,
+              scenario: 'semanticLoop',
+              providerId: loopGate.providerId,
+              model: loopGate.model,
+              ok: sem.decision !== null,
+              label: sem.decision,
+              ...(sem.latencyMs !== undefined ? { latencyMs: sem.latencyMs } : {}),
+            });
+            semanticLoopTriggered = sem.decision === 'STUCK_LOOP';
+          }
         }
       }
       turn.assertLive();
@@ -997,18 +1326,30 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       const thresholdTokens = autoCompactionThreshold(lastCandidateInfo);
       if (!deps.isDemoLlmMode() && thresholdTokens > 0) {
         if (plan.estimatedTokens >= Math.floor(thresholdTokens * 0.85)) {
-          const bgPlan = prepareAutoCompactionPlan(deps.db, convId);
-          if (bgPlan.toArchive.length > 0) {
-            deps.summarizer.maybeStartBackgroundSummarization({
-              agentId: convId,
-              entries: bgPlan.toArchive as unknown as SummarizableEntry[],
-              ...(bgPlan.priorSummary ? { priorSummary: bgPlan.priorSummary } : {}),
-              ...(bgPlan.priorAnchored ? { priorAnchored: bgPlan.priorAnchored } : {}),
-              estimatedTokens: plan.estimatedTokens,
-              summaryThresholdTokens: thresholdTokens,
-              warmPrefix: deps.buildWarmCompactionPrefix(convId),
-              streamSummaryFn: (p) => deps.summaries.streamSummaryText(p),
-            });
+          const skipBgSummary =
+            bgSummaryAttemptedThisTurn ||
+            Boolean(deps.summarizer.hasInFlightBackgroundSummarization?.(convId));
+          if (!skipBgSummary) {
+            const bgPlan = prepareAutoCompactionPlan(deps.db, convId, undefined, { preferTailFastPath: true });
+            if (bgPlan.toArchive.length > 0) {
+              const started = deps.summarizer.maybeStartBackgroundSummarization({
+                agentId: convId,
+                entries: bgPlan.toArchive as unknown as SummarizableEntry[],
+                ...(bgPlan.priorSummary ? { priorSummary: bgPlan.priorSummary } : {}),
+                ...(bgPlan.priorAnchored ? { priorAnchored: bgPlan.priorAnchored } : {}),
+                estimatedTokens: plan.estimatedTokens,
+                summaryThresholdTokens: thresholdTokens,
+                warmPrefix: () => deps.buildWarmCompactionPrefix(convId),
+                streamSummaryFn: (p) => deps.summaries.streamSummaryText({ ...p, ownerUserId: userId }),
+              });
+              if (
+                started ||
+                deps.summarizer.hasInFlightBackgroundSummarization?.(convId) ||
+                deps.summarizer.hasCachedBackgroundSummary?.(convId)
+              ) {
+                bgSummaryAttemptedThisTurn = true;
+              }
+            }
           }
         }
       }
@@ -1030,7 +1371,10 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           speaker, conversation, userId, requestId, messages, signal, streamingRepliesEnabled,
           scenario, routeSnapshot, author, regeneratedFromEntryId, maxSteps: turnState.maxSteps,
           defaultReplyTo: getDefaultReplyTo(),
-          prefixCacheKey, isSilenceAllowedTurn, isHiddenTurn: dedupeHiddenReplies, isDuplicateHiddenReply,
+          prefixCacheKey, localSentState: sentState, ephemeralTailHash: params.ephemeralTailHash,
+          skipPrefixCommit: retries.turnLocalCompacted, preservedTools: lastOfferedTools,
+          preservedBaseToolCount: lastBaseToolCount,
+          isSilenceAllowedTurn, isHiddenTurn: dedupeHiddenReplies, isDuplicateHiddenReply,
         });
         addUsage(agg, wrapUp.usage);
         wrapUpText = wrapUp.text;

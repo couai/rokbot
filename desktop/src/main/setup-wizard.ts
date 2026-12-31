@@ -3,8 +3,15 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
+import {
+  assertAllowedSender,
+  isAllowedSenderFrame,
+  type SenderFrameLike,
+  type SenderValidationOptions,
+} from './ipc-security.js';
 import { buildSetupWizardHtml } from './setup-wizard-html.js';
 import type { SetupInitPayload, SetupInstallOptions } from '../preload/setup-preload.js';
 
@@ -719,6 +726,165 @@ function loadSetupIconDataUrl(assetsDir: string): string {
   }
 }
 
+export interface SetupWizardIpcContext {
+  ipc: Pick<Electron.IpcMain, 'handle' | 'on'>;
+  win: {
+    isDestroyed: () => boolean;
+    minimize: () => void;
+    close: () => void;
+    webContents: {
+      send: (channel: string, ...args: unknown[]) => void;
+    };
+  };
+  mode: 'install' | 'uninstall';
+  version: string;
+  stageDir: string;
+  appGuid: string;
+  language: 'zh' | 'en';
+  isDark: boolean;
+  getInitialDir: () => string;
+  setInitialDir: (dir: string) => void;
+  detectPromise: Promise<{ dir: string; detectedExisting: boolean }>;
+  onUninstallPrepared: (cleanup: { installDir: string; cleanUserData: boolean }) => void;
+  showOpenDialog?: (defaultPath: string) => Promise<string[] | null>;
+  installFn?: typeof performWindowsInstall;
+  uninstallFn?: typeof performWindowsUninstall;
+  spawnFn?: typeof spawn;
+  existsSyncFn?: typeof fsSync.existsSync;
+  senderValidation?: SenderValidationOptions;
+}
+
+interface SetupIpcEventLike {
+  senderFrame?: SenderFrameLike | null;
+  sender?: unknown;
+}
+
+export function registerSetupWizardIpcHandlers(ctx: SetupWizardIpcContext): void {
+  let installedDir: string | null = null;
+  const senderOpts = (): SenderValidationOptions => ctx.senderValidation ?? {};
+
+  const assertSetupSender = (event: SetupIpcEventLike | null | undefined): void => {
+    assertAllowedSender(event ?? {}, senderOpts());
+    if (event?.sender !== undefined && event.sender !== ctx.win.webContents) {
+      throw new Error('Untrusted IPC sender webContents');
+    }
+  };
+
+  const isSetupEventAllowed = (event: SetupIpcEventLike | null | undefined): boolean => {
+    if (!isAllowedSenderFrame(event?.senderFrame, senderOpts())) return false;
+    if (event?.sender !== undefined && event.sender !== ctx.win.webContents) return false;
+    return true;
+  };
+
+  const runInstall = ctx.installFn ?? performWindowsInstall;
+  const runUninstall = ctx.uninstallFn ?? performWindowsUninstall;
+  const runSpawn = ctx.spawnFn ?? spawn;
+  const fileExists = ctx.existsSyncFn ?? fsSync.existsSync;
+
+  ctx.ipc.handle('rokbot-setup:init', async (event): Promise<SetupInitPayload> => {
+    assertSetupSender(event);
+    const detected = await ctx.detectPromise;
+    ctx.setInitialDir(detected.dir);
+    return {
+      mode: ctx.mode,
+      version: ctx.version,
+      installDir: detected.dir,
+      detectedExisting: detected.detectedExisting,
+      appFolderName: DEFAULT_APP_FOLDER_NAME,
+      language: ctx.language,
+      isDark: ctx.isDark,
+    };
+  });
+
+  ctx.ipc.handle('rokbot-setup:browse-dir', async (event, currentDir: string) => {
+    assertSetupSender(event);
+    const defaultPath = currentDir || ctx.getInitialDir();
+    let selectedPaths: string[] | null = null;
+    if (ctx.showOpenDialog) {
+      selectedPaths = await ctx.showOpenDialog(defaultPath);
+    } else {
+      const res = await dialog.showOpenDialog(ctx.win as unknown as BrowserWindow, {
+        defaultPath,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      selectedPaths = res.canceled ? null : res.filePaths;
+    }
+    if (!selectedPaths?.[0]) return null;
+    return normalizeInstallDir(selectedPaths[0]);
+  });
+
+  ctx.ipc.handle('rokbot-setup:start-install', async (event, opts: SetupInstallOptions) => {
+    assertSetupSender(event);
+    try {
+      const result = await runInstall({
+        stageDir: ctx.stageDir,
+        opts,
+        appGuid: ctx.appGuid,
+        version: ctx.version,
+        onProgress: (pct, step) => {
+          if (!ctx.win.isDestroyed()) {
+            ctx.win.webContents.send('rokbot-setup:progress', { pct, step });
+          }
+        },
+      });
+      if (result.ok && result.installDir && !result.installDir.includes('\0')) {
+        installedDir = result.installDir;
+      }
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendSetupLog(`start-install failed: ${msg}`);
+      return { ok: false, error: msg };
+    }
+  });
+
+  ctx.ipc.handle(
+    'rokbot-setup:start-uninstall',
+    async (event, opts: { cleanUserData: boolean }) => {
+      assertSetupSender(event);
+      try {
+        const dir = ctx.getInitialDir();
+        await runUninstall({ installDir: dir, appGuid: ctx.appGuid });
+        ctx.onUninstallPrepared({
+          installDir: dir,
+          cleanUserData: Boolean(opts?.cleanUserData),
+        });
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        appendSetupLog(`start-uninstall failed: ${msg}`);
+        return { ok: false, error: msg };
+      }
+    },
+  );
+
+  ctx.ipc.handle('rokbot-setup:launch-installed', async (event, _rendererInstallDir?: string) => {
+    assertSetupSender(event);
+    if (!installedDir) {
+      throw new Error('No verified installation directory available to launch');
+    }
+    const exePath = path.join(installedDir, 'RokBot.exe');
+    if (fileExists(exePath)) {
+      const child = runSpawn(exePath, [], {
+        detached: true,
+        stdio: 'ignore',
+        cwd: path.dirname(exePath),
+      });
+      child.unref();
+    }
+  });
+
+  ctx.ipc.on('rokbot-setup:minimize', (event) => {
+    if (!isSetupEventAllowed(event)) return;
+    if (!ctx.win.isDestroyed()) ctx.win.minimize();
+  });
+
+  ctx.ipc.on('rokbot-setup:close', (event) => {
+    if (!isSetupEventAllowed(event)) return;
+    if (!ctx.win.isDestroyed()) ctx.win.close();
+  });
+}
+
 export async function runDesktopSetupWizard(params: {
   mode: 'install' | 'uninstall';
   argv: string[];
@@ -833,84 +999,29 @@ export async function runDesktopSetupWizard(params: {
 
     let pendingUninstallCleanup: { installDir: string; cleanUserData: boolean } | null = null;
 
-    ipcMain.handle('rokbot-setup:init', async (): Promise<SetupInitPayload> => {
-      const detected = await detectPromise;
-      initialDir = detected.dir;
-      return {
-        mode,
-        version,
-        installDir: detected.dir,
-        detectedExisting: detected.detectedExisting,
-        appFolderName: DEFAULT_APP_FOLDER_NAME,
-        language,
-        isDark,
-      };
-    });
+    const htmlFilePath = path.join(tempUserDataDir, 'setup-wizard.html');
+    const allowedSetupFileUrl = pathToFileURL(htmlFilePath).href;
 
-    ipcMain.handle('rokbot-setup:browse-dir', async (_e, currentDir: string) => {
-      const res = await dialog.showOpenDialog(win, {
-        defaultPath: currentDir || initialDir,
-        properties: ['openDirectory', 'createDirectory'],
-      });
-      if (res.canceled || !res.filePaths[0]) return null;
-      return normalizeInstallDir(res.filePaths[0]);
-    });
-
-    ipcMain.handle('rokbot-setup:start-install', async (_e, opts: SetupInstallOptions) => {
-      try {
-        return await performWindowsInstall({
-          stageDir,
-          opts,
-          appGuid,
-          version,
-          onProgress: (pct, step) => {
-            if (!win.isDestroyed()) {
-              win.webContents.send('rokbot-setup:progress', { pct, step });
-            }
-          },
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        appendSetupLog(`start-install failed: ${msg}`);
-        return { ok: false, error: msg };
-      }
-    });
-
-    ipcMain.handle(
-      'rokbot-setup:start-uninstall',
-      async (_e, opts: { cleanUserData: boolean }) => {
-        try {
-          await performWindowsUninstall({ installDir: initialDir, appGuid });
-          pendingUninstallCleanup = {
-            installDir: initialDir,
-            cleanUserData: Boolean(opts?.cleanUserData),
-          };
-          return { ok: true };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          appendSetupLog(`start-uninstall failed: ${msg}`);
-          return { ok: false, error: msg };
-        }
+    registerSetupWizardIpcHandlers({
+      ipc: ipcMain,
+      win,
+      mode,
+      version,
+      stageDir,
+      appGuid,
+      language,
+      isDark,
+      getInitialDir: () => initialDir,
+      setInitialDir: (dir) => {
+        initialDir = dir;
       },
-    );
-
-    ipcMain.handle('rokbot-setup:launch-installed', async (_e, installDir: string) => {
-      const exePath = path.join(installDir || initialDir, 'RokBot.exe');
-      if (fsSync.existsSync(exePath)) {
-        const child = spawn(exePath, [], {
-          detached: true,
-          stdio: 'ignore',
-          cwd: path.dirname(exePath),
-        });
-        child.unref();
-      }
-    });
-
-    ipcMain.on('rokbot-setup:minimize', () => {
-      if (!win.isDestroyed()) win.minimize();
-    });
-    ipcMain.on('rokbot-setup:close', () => {
-      if (!win.isDestroyed()) win.close();
+      detectPromise,
+      onUninstallPrepared: (cleanup) => {
+        pendingUninstallCleanup = cleanup;
+      },
+      senderValidation: {
+        allowedFileUrls: [allowedSetupFileUrl],
+      },
     });
 
     if (isHeadlessSmoke) {
@@ -976,7 +1087,6 @@ export async function runDesktopSetupWizard(params: {
       appIconDataUrl: loadSetupIconDataUrl(assetsDir),
     });
     await fs.mkdir(tempUserDataDir, { recursive: true });
-    const htmlFilePath = path.join(tempUserDataDir, 'setup-wizard.html');
     await fs.writeFile(htmlFilePath, html, 'utf8');
     await win.loadFile(htmlFilePath);
 

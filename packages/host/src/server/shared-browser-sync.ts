@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import WebSocket from 'ws';
 import type { BoxClientLike } from '../box/client.js';
+import { isPrivateOrBlockedIp } from '../util/ssrf.js';
 
 export const SHARED_BROWSER_BOUNDS = Object.freeze({
   maxHosts: 32,
@@ -55,10 +56,25 @@ export interface SharedBrowserSyncResult {
 
 const ALLOWED_STORAGE_SCHEMES = new Set(['http:', 'https:']);
 
-function isPrivateOrLoopbackHost(host: string): boolean {
-  const h = host.toLowerCase();
-  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
-  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+export function isPrivateOrLoopbackHost(host: string): boolean {
+  const h = String(host ?? '').trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '');
+  if (!h) return true;
+  const bare = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
+  if (
+    bare === 'localhost' ||
+    bare.endsWith('.localhost') ||
+    bare.endsWith('.local') ||
+    bare === 'metadata' ||
+    bare === 'metadata.google.internal' ||
+    bare.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const zoneIdx = bare.indexOf('%');
+  const zoneStripped = zoneIdx !== -1 ? bare.slice(0, zoneIdx) : bare;
+  if (net.isIP(zoneStripped) !== 0) {
+    return isPrivateOrBlockedIp(zoneStripped, false, false);
+  }
   return false;
 }
 
@@ -432,11 +448,144 @@ function storeKey(ownerUserId: string, agentId: string): string {
   return `${slug}_${digest}`;
 }
 
+const storeLocks = new Map<string, Promise<void>>();
+
+function storeLockKey(hostDataDir: string, ownerUserId: string, agentId: string): string {
+  return `${path.resolve(hostDataDir)}:${storeKey(ownerUserId, agentId)}`;
+}
+
+function withStoreLock<T>(key: string, fn: () => Promise<T> | T): Promise<T> {
+  const prev = storeLocks.get(key);
+  const run = async (): Promise<T> => {
+    if (prev) {
+      await prev.catch(() => undefined);
+    }
+    return await fn();
+  };
+  const resultPromise = run();
+  const tail = resultPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  storeLocks.set(key, tail);
+  void tail.finally(() => {
+    if (storeLocks.get(key) === tail) {
+      storeLocks.delete(key);
+    }
+  });
+  return resultPromise;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+function sendSignalToProcessOrGroup(pid: number, signal: NodeJS.Signals): void {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) return;
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EPERM') return;
+    }
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // already exited or inaccessible
+  }
+}
+
+async function terminatePidWithFallback(pid: number | null | undefined, graceMs = 500): Promise<void> {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) {
+    return;
+  }
+  if (!isPidAlive(pid)) return;
+  sendSignalToProcessOrGroup(pid, 'SIGTERM');
+  const deadline = Date.now() + Math.max(50, graceMs);
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 40));
+    if (!isPidAlive(pid)) return;
+  }
+  if (isPidAlive(pid)) {
+    sendSignalToProcessOrGroup(pid, 'SIGKILL');
+  }
+}
+
+function readVerifiedPortPid(
+  portFile: string,
+  expectedOwnerUserId: string,
+  expectedAgentId: string,
+): number | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(portFile, 'utf8')) as {
+      pid?: unknown;
+      ownerUserId?: unknown;
+      agentId?: unknown;
+    };
+    if (parsed.ownerUserId !== expectedOwnerUserId || parsed.agentId !== expectedAgentId) {
+      return null;
+    }
+    if (
+      typeof parsed.pid === 'number' &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 1 &&
+      parsed.pid !== process.pid &&
+      parsed.pid !== process.ppid
+    ) {
+      return parsed.pid;
+    }
+  } catch {
+    // missing or malformed cdp-port.json
+  }
+  return null;
+}
+
+export function removeSharedBrowserStoreForAgent(
+  hostDataDir: string,
+  ownerUserId: string,
+  agentId: string,
+  opts?: { graceMs?: number },
+): Promise<void> {
+  const key = storeLockKey(hostDataDir, ownerUserId, agentId);
+  return withStoreLock(key, async () => {
+    try {
+      const baseDir = path.resolve(hostDataDir, 'shared-browser');
+      const dir = path.resolve(baseDir, storeKey(ownerUserId, agentId));
+      if (dir === baseDir || !dir.startsWith(baseDir + path.sep)) return;
+      const pid = readVerifiedPortPid(path.join(dir, 'cdp-port.json'), ownerUserId, agentId);
+      if (pid !== null) {
+        await terminatePidWithFallback(pid, opts?.graceMs ?? 500);
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  });
+}
+
 function writeJsonAtomic(filePath: string, data: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
 }
 
 interface StoredBrowserState {
@@ -458,25 +607,33 @@ function readStoredState(filePath: string): StoredBrowserState {
   }
 }
 
-function readSavedPort(filePath: string): number | null {
+function readSavedPort(filePath: string, expectedOwnerUserId: string, expectedAgentId: string): number | null {
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as { port?: number };
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+      port?: number;
+      pid?: number | null;
+      ownerUserId?: string;
+      agentId?: string;
+    };
+    if (typeof parsed.ownerUserId === 'string' && parsed.ownerUserId !== expectedOwnerUserId) {
+      return null;
+    }
+    if (typeof parsed.agentId === 'string' && parsed.agentId !== expectedAgentId) {
+      return null;
+    }
+    if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      try {
+        process.kill(parsed.pid, 0);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'EPERM') return null;
+      }
+    }
     const p = Number(parsed.port);
     return Number.isInteger(p) && p > 0 && p < 65536 ? p : null;
   } catch {
     return null;
   }
-}
-
-function isPortFree(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const srv = net.createServer();
-    srv.once('error', () => resolve(false));
-    srv.once('listening', () => {
-      srv.close(() => resolve(true));
-    });
-    srv.listen(port, '127.0.0.1');
-  });
 }
 
 function allocateFreePort(): Promise<number> {
@@ -505,7 +662,14 @@ async function probeCdp(port: number, timeoutMs = 1200): Promise<{ port: number;
   return null;
 }
 
-async function findLiveCdp(portFile: string, cdpPortOverride?: number): Promise<{ port: number; wsUrl: string } | null> {
+async function findLiveCdp(opts: {
+  portFile: string;
+  ownerUserId: string;
+  agentId: string;
+  ownerRole?: 'admin' | 'member';
+  allowGlobalCdp?: boolean;
+  cdpPortOverride?: number;
+}): Promise<{ port: number; wsUrl: string } | null> {
   const candidates: number[] = [];
   const pushPort = (raw: unknown) => {
     const p = Number(raw);
@@ -513,11 +677,15 @@ async function findLiveCdp(portFile: string, cdpPortOverride?: number): Promise<
       candidates.push(p);
     }
   };
-  pushPort(cdpPortOverride);
-  pushPort(process.env.ROKBOT_SHARED_BROWSER_CDP_PORT);
-  pushPort(process.env.CHROMIUM_CDP_PORT);
-  pushPort(readSavedPort(portFile));
-  pushPort(9222);
+  pushPort(opts.cdpPortOverride);
+  pushPort(readSavedPort(opts.portFile, opts.ownerUserId, opts.agentId));
+  // Never fall back to global 9222 or process-wide CDP env ports for members/default callers;
+  // only allow explicit admin opt-in so per-user/per-agent Host CDP sessions stay isolated.
+  if (opts.ownerRole === 'admin' && opts.allowGlobalCdp === true) {
+    pushPort(process.env.ROKBOT_SHARED_BROWSER_CDP_PORT);
+    pushPort(process.env.CHROMIUM_CDP_PORT);
+    pushPort(9222);
+  }
 
   for (const p of candidates) {
     const hit = await probeCdp(p, 1000);
@@ -529,14 +697,28 @@ async function findLiveCdp(portFile: string, cdpPortOverride?: number): Promise<
 async function ensureHostCdpBrowser(opts: {
   profileDir: string;
   portFile: string;
+  ownerUserId: string;
+  agentId: string;
   guiAvailable: boolean;
+  startupTimeoutMs?: number;
+  pollIntervalMs?: number;
+  terminateGraceMs?: number;
 }): Promise<{ port: number; wsUrl: string } | null> {
   const bin = findHostChromiumBinary();
   if (!bin) return null;
 
+  const stalePid = readVerifiedPortPid(opts.portFile, opts.ownerUserId, opts.agentId);
+  if (stalePid !== null) {
+    await terminatePidWithFallback(stalePid, opts.terminateGraceMs ?? 500);
+    try {
+      fs.rmSync(opts.portFile, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+
   fs.mkdirSync(opts.profileDir, { recursive: true, mode: 0o700 });
-  const preferredFree = await isPortFree(9222);
-  const port = preferredFree ? 9222 : await allocateFreePort();
+  const port = await allocateFreePort();
 
   const args = [
     `--user-data-dir=${opts.profileDir}`,
@@ -551,25 +733,44 @@ async function ensureHostCdpBrowser(opts: {
   }
   args.push('about:blank');
 
+  let pid: number | null = null;
+  let childExited = false;
   try {
     const child = spawn(bin, args, {
       stdio: 'ignore',
       detached: true,
+    });
+    pid = typeof child.pid === 'number' ? child.pid : null;
+    child.on('error', () => {
+      childExited = true;
+    });
+    child.on('exit', () => {
+      childExited = true;
     });
     child.unref();
   } catch {
     return null;
   }
 
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
+  const startupTimeoutMs = opts.startupTimeoutMs ?? 8000;
+  const pollIntervalMs = opts.pollIntervalMs ?? 250;
+  const deadline = Date.now() + startupTimeoutMs;
+  while (Date.now() < deadline && !childExited) {
     const hit = await probeCdp(port, 800);
     if (hit) {
-      writeJsonAtomic(opts.portFile, { port, startedAtMs: Date.now() });
+      writeJsonAtomic(opts.portFile, {
+        port,
+        pid,
+        ownerUserId: opts.ownerUserId,
+        agentId: opts.agentId,
+        startedAtMs: Date.now(),
+      });
       return hit;
     }
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
+
+  await terminatePidWithFallback(pid, opts.terminateGraceMs ?? 500);
   return null;
 }
 
@@ -600,127 +801,146 @@ export async function syncSharedBrowserOnHost(opts: {
   hostDataDir: string;
   agentId: string;
   ownerUserId: string;
+  ownerRole?: 'admin' | 'member';
+  allowGlobalCdp?: boolean;
   allowedHosts: string[];
   cookies?: NormalizedSharedCookie[];
   storage?: NormalizedSharedStorage[];
   guiAvailable: boolean;
   allowAutoLaunch?: boolean;
   cdpPortOverride?: number;
+  cdpStartupTimeoutMs?: number;
 }): Promise<SharedBrowserSyncResult> {
-  const dir = path.join(opts.hostDataDir, 'shared-browser', storeKey(opts.ownerUserId, opts.agentId));
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const stateFile = path.join(dir, 'state.json');
-  const portFile = path.join(dir, 'cdp-port.json');
-  const profileDir = path.join(dir, 'chrome-profile');
+  const lockKey = storeLockKey(opts.hostDataDir, opts.ownerUserId, opts.agentId);
+  return withStoreLock(lockKey, async () => {
+    const dir = path.join(opts.hostDataDir, 'shared-browser', storeKey(opts.ownerUserId, opts.agentId));
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stateFile = path.join(dir, 'state.json');
+    const portFile = path.join(dir, 'cdp-port.json');
+    const profileDir = path.join(dir, 'chrome-profile');
 
-  const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
-  const allowAutoLaunch = opts.allowAutoLaunch ?? !isTestEnv;
+    const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+    const allowAutoLaunch = opts.allowAutoLaunch ?? !isTestEnv;
 
-  let cdp = await findLiveCdp(portFile, opts.cdpPortOverride);
+    let cdp = await findLiveCdp({
+      portFile,
+      ownerUserId: opts.ownerUserId,
+      agentId: opts.agentId,
+      ownerRole: opts.ownerRole,
+      allowGlobalCdp: opts.allowGlobalCdp,
+      cdpPortOverride: opts.cdpPortOverride,
+    });
 
-  if (opts.action === 'import') {
-    const incomingCookies = opts.cookies ?? [];
-    const incomingStorage = opts.storage ?? [];
-    const stored = readStoredState(stateFile);
+    if (opts.action === 'import') {
+      const incomingCookies = opts.cookies ?? [];
+      const incomingStorage = opts.storage ?? [];
+      const stored = readStoredState(stateFile);
 
-    const cookieMap = new Map<string, NormalizedSharedCookie>();
-    for (const c of stored.cookies) cookieMap.set(cookieIdentity(c), c);
-    for (const c of incomingCookies) cookieMap.set(cookieIdentity(c), c);
+      const cookieMap = new Map<string, NormalizedSharedCookie>();
+      for (const c of stored.cookies) cookieMap.set(cookieIdentity(c), c);
+      for (const c of incomingCookies) cookieMap.set(cookieIdentity(c), c);
 
-    const storageMap = new Map<string, NormalizedSharedStorage>();
-    for (const s of stored.storage) storageMap.set(s.origin, s);
-    for (const s of incomingStorage) storageMap.set(s.origin, s);
+      const storageMap = new Map<string, NormalizedSharedStorage>();
+      for (const s of stored.storage) storageMap.set(s.origin, s);
+      for (const s of incomingStorage) storageMap.set(s.origin, s);
 
-    writeJsonAtomic(stateFile, {
-      cookies: [...cookieMap.values()],
-      storage: [...storageMap.values()],
-      updatedAtMs: Date.now(),
-    } satisfies StoredBrowserState);
+      const nextState: StoredBrowserState = {
+        cookies: [...cookieMap.values()],
+        storage: [...storageMap.values()],
+        updatedAtMs: Date.now(),
+      };
 
-    if (!cdp && allowAutoLaunch) {
-      cdp = await ensureHostCdpBrowser({
-        profileDir,
-        portFile,
-        guiAvailable: opts.guiAvailable,
-      });
+      if (!cdp && allowAutoLaunch) {
+        cdp = await ensureHostCdpBrowser({
+          profileDir,
+          portFile,
+          ownerUserId: opts.ownerUserId,
+          agentId: opts.agentId,
+          guiAvailable: opts.guiAvailable,
+          startupTimeoutMs: opts.cdpStartupTimeoutMs,
+        });
+      }
+
+      let cdpSynced = false;
+      if (cdp) {
+        let existingCookies: NormalizedSharedCookie[] = [];
+        try {
+          const [getRes] = await cdpCall(cdp.wsUrl, [{ method: 'Storage.getCookies', params: {} }], 5000);
+          const rawList = Array.isArray(getRes?.cookies) ? getRes.cookies : [];
+          existingCookies = rawList
+            .map((c) => normalizeCdpCookie(c as Record<string, unknown>))
+            .filter((c): c is NormalizedSharedCookie => c !== null);
+          if (incomingCookies.length > 0) {
+            await cdpCall(cdp.wsUrl, [{ method: 'Storage.setCookies', params: { cookies: incomingCookies } }], 8000);
+          }
+          cdpSynced = true;
+          writeJsonAtomic(stateFile, nextState);
+        } catch {
+          const restore = buildRollbackCookies(existingCookies, incomingCookies);
+          if (restore.length > 0) {
+            await cdpCall(cdp.wsUrl, [{ method: 'Storage.setCookies', params: { cookies: restore } }], 5000).catch(
+              () => undefined,
+            );
+          }
+          cdpSynced = false;
+        }
+      } else {
+        writeJsonAtomic(stateFile, nextState);
+      }
+
+      return {
+        ok: true,
+        mode: cdpSynced ? 'host-cdp' : 'host-store',
+        cdpSynced,
+        ...(cdp ? { cdpPort: cdp.port } : {}),
+        importedCookies: incomingCookies.length,
+        importedOrigins: incomingStorage.length,
+        allowedHosts: opts.allowedHosts,
+      };
     }
 
-    let cdpSynced = false;
+    // action === 'export'
+    const stored = readStoredState(stateFile);
+    const filteredStorage = stored.storage.filter((s) => {
+      try {
+        return hostMatchesAllowed(new URL(s.origin).hostname, opts.allowedHosts);
+      } catch {
+        return false;
+      }
+    });
+    const cookieMap = new Map<string, NormalizedSharedCookie>();
+    for (const c of stored.cookies) {
+      if (hostMatchesAllowed(c.domain, opts.allowedHosts)) {
+        cookieMap.set(cookieIdentity(c), c);
+      }
+    }
+
+    let cdpConnected = false;
     if (cdp) {
-      let existingCookies: NormalizedSharedCookie[] = [];
       try {
         const [getRes] = await cdpCall(cdp.wsUrl, [{ method: 'Storage.getCookies', params: {} }], 5000);
         const rawList = Array.isArray(getRes?.cookies) ? getRes.cookies : [];
-        existingCookies = rawList
-          .map((c) => normalizeCdpCookie(c as Record<string, unknown>))
-          .filter((c): c is NormalizedSharedCookie => c !== null);
-        if (incomingCookies.length > 0) {
-          await cdpCall(cdp.wsUrl, [{ method: 'Storage.setCookies', params: { cookies: incomingCookies } }], 8000);
+        for (const item of rawList) {
+          const norm = normalizeCdpCookie(item as Record<string, unknown>);
+          if (norm && hostMatchesAllowed(norm.domain, opts.allowedHosts)) {
+            cookieMap.set(cookieIdentity(norm), norm);
+          }
         }
-        cdpSynced = true;
+        cdpConnected = true;
       } catch {
-        const restore = buildRollbackCookies(existingCookies, incomingCookies);
-        if (restore.length > 0) {
-          await cdpCall(cdp.wsUrl, [{ method: 'Storage.setCookies', params: { cookies: restore } }], 5000).catch(
-            () => undefined,
-          );
-        }
-        cdpSynced = false;
+        cdpConnected = false;
       }
     }
 
     return {
       ok: true,
-      mode: cdpSynced ? 'host-cdp' : 'host-store',
-      cdpSynced,
-      ...(cdp ? { cdpPort: cdp.port } : {}),
-      importedCookies: incomingCookies.length,
-      importedOrigins: incomingStorage.length,
+      mode: cdpConnected ? 'host-cdp' : 'host-store',
+      ...(cdpConnected && cdp ? { cdpPort: cdp.port } : {}),
       allowedHosts: opts.allowedHosts,
+      cookies: [...cookieMap.values()],
+      storage: filteredStorage,
     };
-  }
-
-  // action === 'export'
-  const stored = readStoredState(stateFile);
-  const filteredStorage = stored.storage.filter((s) => {
-    try {
-      return hostMatchesAllowed(new URL(s.origin).hostname, opts.allowedHosts);
-    } catch {
-      return false;
-    }
   });
-  const cookieMap = new Map<string, NormalizedSharedCookie>();
-  for (const c of stored.cookies) {
-    if (hostMatchesAllowed(c.domain, opts.allowedHosts)) {
-      cookieMap.set(cookieIdentity(c), c);
-    }
-  }
-
-  let cdpConnected = false;
-  if (cdp) {
-    try {
-      const [getRes] = await cdpCall(cdp.wsUrl, [{ method: 'Storage.getCookies', params: {} }], 5000);
-      const rawList = Array.isArray(getRes?.cookies) ? getRes.cookies : [];
-      for (const item of rawList) {
-        const norm = normalizeCdpCookie(item as Record<string, unknown>);
-        if (norm && hostMatchesAllowed(norm.domain, opts.allowedHosts)) {
-          cookieMap.set(cookieIdentity(norm), norm);
-        }
-      }
-      cdpConnected = true;
-    } catch {
-      cdpConnected = false;
-    }
-  }
-
-  return {
-    ok: true,
-    mode: cdpConnected ? 'host-cdp' : 'host-store',
-    ...(cdpConnected && cdp ? { cdpPort: cdp.port } : {}),
-    allowedHosts: opts.allowedHosts,
-    cookies: [...cookieMap.values()],
-    storage: filteredStorage,
-  };
 }
 
 const CONTAINER_FALLBACK_PYTHON = String.raw`
@@ -738,6 +958,7 @@ import urllib.request
 import uuid
 
 PAUSE_DIR = "/run/boxd/session-sync-pause"
+MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
 
 def _parse_display_num():
     raw = str(os.environ.get("DISPLAY") or ":1").strip()
@@ -848,6 +1069,7 @@ class MiniWS:
 
     def _recv(self):
         chunks = []
+        total_bytes = 0
         while True:
             b1, b2 = self._read_exact(2)
             fin = (b1 & 0x80) != 0
@@ -858,6 +1080,11 @@ class MiniWS:
                 ln = struct.unpack("!H", self._read_exact(2))[0]
             elif ln == 127:
                 ln = struct.unpack("!Q", self._read_exact(8))[0]
+            if ln > MAX_WS_MESSAGE_BYTES:
+                raise RuntimeError(f"WebSocket frame exceeds limit ({ln} > {MAX_WS_MESSAGE_BYTES} bytes)")
+            total_bytes += ln
+            if total_bytes > MAX_WS_MESSAGE_BYTES:
+                raise RuntimeError(f"WebSocket message exceeds limit ({total_bytes} > {MAX_WS_MESSAGE_BYTES} bytes)")
             mask = self._read_exact(4) if masked else None
             data = self._read_exact(ln)
             if mask is not None:
@@ -932,7 +1159,6 @@ def main():
             return
         if action == "import":
             cookies = payload.get("cookies") or []
-            storage = payload.get("storage") or []
             cur = ws.call("Storage.getCookies", {}).get("cookies") or []
             cur_map = {cookie_id(c): c for c in cur}
             restore = [cur_map[cookie_id(c)] for c in cookies if cookie_id(c) in cur_map]
@@ -946,7 +1172,7 @@ def main():
                     except Exception:
                         pass
                 raise
-            print(json.dumps({"ok": True, "importedCookies": len(cookies), "importedOrigins": len(storage), "allowedHosts": allowed}))
+            print(json.dumps({"ok": True, "importedCookies": len(cookies), "importedOrigins": 0, "allowedHosts": allowed}))
             return
         raise RuntimeError(f"Unsupported action: {action}")
     finally:

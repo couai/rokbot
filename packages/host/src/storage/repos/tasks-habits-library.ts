@@ -1,4 +1,4 @@
-import { harmonyRunSnapshot } from '../harmony-runs.js';
+import { hasHarmonyDevice, harmonyRunSnapshot } from '../harmony-runs.js';
 import { formatSemanticToolStep, summarizeTaskIntent } from '../../kernel/engine/turn-steer.js';
 import { badRequest } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
@@ -19,34 +19,46 @@ interface TaskStore extends SqliteStore, AgentRecords, ProgressHooks, JsonScopes
   recomputeActiveProgress: BoundOperation<typeof recomputeActiveProgress>;
 }
 
+function mapAgentTaskRow(r: Record<string, unknown>): AgentTaskRow {
+  const id = String(r.id);
+  const done = Boolean(r.done);
+  const status = normalizeTaskStatus(r.status, done);
+  return {
+    id,
+    key: typeof r.task_key === 'string' && r.task_key.trim() ? r.task_key.trim() : id,
+    agentId: String(r.agent_id),
+    title: String(r.title),
+    status,
+    notes: typeof r.notes === 'string' ? r.notes : '',
+    done: done || status === 'done',
+    read: Boolean(r.read),
+    pinned: Boolean(r.pinned),
+    createdAtMs: Number(r.created_at_ms ?? 0),
+    updatedAtMs: Number(r.updated_at_ms),
+  };
+}
+
 export function listAgentTasks(self: TaskStore, agentId: string): AgentTaskRow[] {
   const rows = self.db
     .prepare('SELECT * FROM agent_tasks WHERE agent_id = ? ORDER BY pinned DESC, updated_at_ms DESC, created_at_ms DESC')
     .all(agentId) as Record<string, unknown>[];
-  return rows.map((r) => {
-    const id = String(r.id);
-    const done = Boolean(r.done);
-    const status = normalizeTaskStatus(r.status, done);
-    return {
-      id,
-      key: typeof r.task_key === 'string' && r.task_key.trim() ? r.task_key.trim() : id,
-      agentId: String(r.agent_id),
-      title: String(r.title),
-      status,
-      notes: typeof r.notes === 'string' ? r.notes : '',
-      done: done || status === 'done',
-      read: Boolean(r.read),
-      pinned: Boolean(r.pinned),
-      createdAtMs: Number(r.created_at_ms ?? 0),
-      updatedAtMs: Number(r.updated_at_ms),
-    };
-  });
+  return rows.map(mapAgentTaskRow);
 }
 
-export function recomputeActiveProgress(self: TaskStore, agentId: string): Record<string, unknown> | null {
-  const agent = self.getAgentRecord(agentId);
-  if (!agent) return null;
-  const tasks = self.listAgentTasks(agentId);
+interface PreloadedProgressContext {
+  pendingApprovals: number;
+  plan: ReturnType<TaskStore['getAgentPlan']>;
+  goal: ReturnType<TaskStore['getAgentGoal']>;
+  workingState: ReturnType<TaskStore['getAgentWorkingState']>;
+}
+
+function computeActiveProgress(
+  self: TaskStore,
+  agent: AgentRecord,
+  tasks: readonly AgentTaskRow[],
+  preloaded?: PreloadedProgressContext,
+): Record<string, unknown> | null {
+  const agentId = agent.id;
   const doneTotal = tasks.filter((t) => t.status === 'done' || t.done).length;
   const RECENT_DONE_WINDOW_MS = 24 * 60 * 60 * 1000;
   const doneCutoffMs = Date.now() - RECENT_DONE_WINDOW_MS;
@@ -67,45 +79,60 @@ export function recomputeActiveProgress(self: TaskStore, agentId: string): Recor
   const hasOpenTasks = open > 0 || blocked > 0;
 
   let pendingApprovals = 0;
-  try {
-    const pendingRow = self.db
-      .prepare("SELECT COUNT(*) AS cnt FROM approvals WHERE agent_id = ? AND status = 'pending'")
-      .get(agentId) as { cnt?: number } | undefined;
-    pendingApprovals = Math.max(0, Number(pendingRow?.cnt ?? 0));
-  } catch {
-    pendingApprovals = 0;
+  if (preloaded) {
+    pendingApprovals = preloaded.pendingApprovals;
+  } else {
+    try {
+      const pendingRow = self.db
+        .prepare("SELECT COUNT(*) AS cnt FROM approvals WHERE agent_id = ? AND status = 'pending'")
+        .get(agentId) as { cnt?: number } | undefined;
+      pendingApprovals = Math.max(0, Number(pendingRow?.cnt ?? 0));
+    } catch {
+      pendingApprovals = 0;
+    }
   }
 
   let plan: ReturnType<TaskStore['getAgentPlan']> = null;
-  try {
-    plan = self.getAgentPlan(agentId);
-  } catch {
-    plan = null;
+  if (preloaded) {
+    plan = preloaded.plan;
+  } else {
+    try {
+      plan = self.getAgentPlan(agentId);
+    } catch {
+      plan = null;
+    }
   }
   const planActive = Boolean(
     plan && (plan.status === 'awaiting_approval' || plan.status === 'planning'),
   );
 
   let goal: ReturnType<TaskStore['getAgentGoal']> = null;
-  try {
-    goal = self.getAgentGoal(agentId);
-  } catch {
-    goal = null;
+  if (preloaded) {
+    goal = preloaded.goal;
+  } else {
+    try {
+      goal = self.getAgentGoal(agentId);
+    } catch {
+      goal = null;
+    }
   }
   const goalActive = Boolean(goal && (goal.status === 'active' || goal.status === 'blocked'));
 
   let workingState: ReturnType<TaskStore['getAgentWorkingState']> = null;
-  try {
-    workingState = self.getAgentWorkingState(agentId);
-  } catch {
-    workingState = null;
+  if (preloaded) {
+    workingState = preloaded.workingState;
+  } else {
+    try {
+      workingState = self.getAgentWorkingState(agentId);
+    } catch {
+      workingState = null;
+    }
   }
   const touchedFilesCount = workingState?.touchedFiles?.length ?? 0;
   const lastVerif =
     workingState?.verifications && workingState.verifications.length > 0
       ? workingState.verifications[workingState.verifications.length - 1]
       : null;
-  const lastVerificationPassed = lastVerif ? Boolean(lastVerif.passed) : null;
 
   const liveStepFromHook = agent.isRunning ? self.getLiveStepForAgent?.(agentId) ?? null : null;
   const prevLiveStep =
@@ -310,7 +337,34 @@ export function recomputeActiveProgress(self: TaskStore, agentId: string): Recor
     goalActive ||
     agent.awaitingUserResponse != null;
 
+  const VERIFICATION_FRESHNESS_MS = 30 * 60_000;
   const nowForPreview = Date.now();
+  const activeStartCandidates: number[] = [];
+  for (const w of liveWorkers) {
+    if (typeof w.startedAtMs === 'number' && Number.isFinite(w.startedAtMs) && w.startedAtMs > 0) {
+      activeStartCandidates.push(w.startedAtMs);
+    }
+  }
+  for (const j of runningJobsList) {
+    if (typeof j.startedAtMs === 'number' && Number.isFinite(j.startedAtMs) && j.startedAtMs > 0) {
+      activeStartCandidates.push(j.startedAtMs);
+    }
+  }
+  const liveStepStart = liveStep?.startedAtMs;
+  if (typeof liveStepStart === 'number' && Number.isFinite(liveStepStart) && liveStepStart > 0) {
+    activeStartCandidates.push(liveStepStart);
+  }
+  const minActiveStartMs = activeStartCandidates.length > 0 ? Math.min(...activeStartCandidates) : null;
+  const lastVerifAtMs =
+    lastVerif && typeof lastVerif.atMs === 'number' && Number.isFinite(lastVerif.atMs) && lastVerif.atMs > 0
+      ? lastVerif.atMs
+      : null;
+  const isLastVerifFresh =
+    lastVerif != null &&
+    (lastVerifAtMs === null ||
+      (nowForPreview - lastVerifAtMs <= VERIFICATION_FRESHNESS_MS &&
+        (minActiveStartMs === null || lastVerifAtMs >= minActiveStartMs - 60_000)));
+  const lastVerificationPassed = isLastVerifFresh ? Boolean(lastVerif.passed) : null;
   const workersPreview = [
     ...liveWorkers.map((w) => {
       const rawAct = (w.lastActivity ?? '').trim();
@@ -383,6 +437,14 @@ export function recomputeActiveProgress(self: TaskStore, agentId: string): Recor
         ...(workersPreview.length > 0 ? { workersPreview } : {}),
       }
     : null;
+  return activeProgress;
+}
+
+export function recomputeActiveProgress(self: TaskStore, agentId: string): Record<string, unknown> | null {
+  const agent = self.getAgentRecord(agentId);
+  if (!agent) return null;
+  const tasks = self.listAgentTasks(agentId);
+  const activeProgress = computeActiveProgress(self, agent, tasks);
   self.updateAgentFields(agentId, { activeProgress });
   return activeProgress;
 }
@@ -453,24 +515,177 @@ export function getAgentProgressSnapshot(self: TaskStore, agentId: string) {
   };
 }
 
+function chunkIds(ids: readonly string[], size = 400): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += size) {
+    chunks.push(ids.slice(i, i + size));
+  }
+  return chunks;
+}
+
 export function getTasksOverview(self: TaskStore, userId: string, role: UserRole, includeRuns = false) {
   const agents = self.listAgentRecordsForUser(userId, role);
-  const items: Record<string, unknown>[] = [];
+  if (agents.length === 0) return [];
+
+  const allAgentIds = agents.map((ag) => ag.id);
+  const tasksByAgent = new Map<string, AgentTaskRow[]>();
+  for (const batch of chunkIds(allAgentIds)) {
+    const placeholders = batch.map(() => '?').join(', ');
+    const rows = self.db
+      .prepare(
+        `SELECT * FROM agent_tasks WHERE agent_id IN (${placeholders})
+         ORDER BY pinned DESC, updated_at_ms DESC, created_at_ms DESC`,
+      )
+      .all(...batch) as Record<string, unknown>[];
+    for (const r of rows) {
+      const task = mapAgentTaskRow(r);
+      let list = tasksByAgent.get(task.agentId);
+      if (!list) {
+        list = [];
+        tasksByAgent.set(task.agentId, list);
+      }
+      list.push(task);
+    }
+  }
+
+  const runningWorkerCountByAgent = new Map<string, number>();
+  const recomputeIds: string[] = [];
   for (const ag of agents) {
-    const tasks = self.listAgentTasks(ag.id);
-    const openTaskCount = tasks.filter((t) => t.status === 'queued' || t.status === 'in_progress' || t.status === 'for_review').length;
-    const blockedTaskCount = tasks.filter((t) => t.status === 'for_review').length;
+    const tasks = tasksByAgent.get(ag.id) ?? [];
     const runningWorkerCount = (self.getLiveWorkersForAgent?.(ag.id) ?? []).length;
+    runningWorkerCountByAgent.set(ag.id, runningWorkerCount);
     const hasStaleWorking = Boolean(
       ag.activeProgress &&
         typeof ag.activeProgress === 'object' &&
         (ag.activeProgress as { phase?: unknown }).phase === 'working',
     );
-    const activeProgress =
-      tasks.length > 0 || ag.isRunning || runningWorkerCount > 0 || hasStaleWorking
-        ? self.recomputeActiveProgress(ag.id)
-        : ag.activeProgress;
+    if (tasks.length > 0 || ag.isRunning || runningWorkerCount > 0 || hasStaleWorking) {
+      recomputeIds.push(ag.id);
+    }
+  }
+
+  const pendingApprovalsByAgent = new Map<string, number>();
+  const plansByAgent = new Map<string, ReturnType<TaskStore['getAgentPlan']>>();
+  const goalsByAgent = new Map<string, ReturnType<TaskStore['getAgentGoal']>>();
+  const workingStatesByAgent = new Map<string, ReturnType<TaskStore['getAgentWorkingState']>>();
+
+  for (const batch of chunkIds(recomputeIds)) {
+    const placeholders = batch.map(() => '?').join(', ');
+    try {
+      const approvalRows = self.db
+        .prepare(
+          `SELECT agent_id, COUNT(*) AS cnt FROM approvals
+           WHERE agent_id IN (${placeholders}) AND status = 'pending'
+           GROUP BY agent_id`,
+        )
+        .all(...batch) as Array<{ agent_id: string; cnt: number }>;
+      for (const r of approvalRows) {
+        pendingApprovalsByAgent.set(String(r.agent_id), Math.max(0, Number(r.cnt ?? 0)));
+      }
+    } catch {
+      // ignore on partial schemas
+    }
+
+    try {
+      const planRows = self.db
+        .prepare(`SELECT * FROM agent_plans WHERE agent_id IN (${placeholders})`)
+        .all(...batch) as Record<string, unknown>[];
+      for (const r of planRows) {
+        const aid = String(r.agent_id);
+        plansByAgent.set(aid, {
+          agentId: aid,
+          status: String(r.status) as 'inactive' | 'planning' | 'awaiting_approval' | 'approved' | 'rejected',
+          title: String(r.title ?? ''),
+          content: String(r.content ?? ''),
+          feedback: String(r.feedback ?? ''),
+          version: Number(r.version ?? 1),
+          updatedAtMs: Number(r.updated_at_ms ?? 0),
+        });
+      }
+    } catch {
+      // ignore on partial schemas
+    }
+
+    try {
+      const goalRows = self.db
+        .prepare(`SELECT * FROM agent_goals WHERE agent_id IN (${placeholders})`)
+        .all(...batch) as Record<string, unknown>[];
+      for (const r of goalRows) {
+        const aid = String(r.agent_id);
+        goalsByAgent.set(aid, {
+          agentId: aid,
+          objective: String(r.objective),
+          acceptanceCriteria: String(r.acceptance_criteria ?? ''),
+          status: String(r.status) as 'active' | 'paused' | 'completed' | 'blocked',
+          mode: String(r.mode) as 'same_session' | 'ralph_fresh',
+          roundsCompleted: Number(r.rounds_completed ?? 0),
+          maxRounds: Number(r.max_rounds ?? 64),
+          tokensUsed: Number(r.tokens_used ?? 0),
+          maxTokenBudget:
+            r.max_token_budget !== null && r.max_token_budget !== undefined ? Number(r.max_token_budget) : null,
+          consecutiveNoProgress: Number(r.consecutive_no_progress ?? 0),
+          consecutiveErrors: Number(r.consecutive_errors ?? 0),
+          lastProgressFingerprint: String(r.last_progress_fingerprint ?? ''),
+          lastHandoff: String(r.last_handoff ?? ''),
+          blockCode: r.block_code ? String(r.block_code) : null,
+          blockReason: r.block_reason ? String(r.block_reason) : null,
+          version: Number(r.version ?? 1),
+          updatedAtMs: Number(r.updated_at_ms ?? 0),
+        });
+      }
+    } catch {
+      // ignore on partial schemas
+    }
+
+    try {
+      const wsRows = self.db
+        .prepare(`SELECT agent_id, state_json, updated_at_ms FROM agent_working_states WHERE agent_id IN (${placeholders})`)
+        .all(...batch) as Array<{ agent_id: string; state_json?: string; updated_at_ms?: number }>;
+      for (const r of wsRows) {
+        if (!r.state_json) continue;
+        const parsed = safeJsonParse<{
+          touchedFiles: string[];
+          verifications: Array<{ command: string; passed: boolean; summary: string; atMs: number }>;
+          keyDecisions: string[];
+          activeConstraints: string[];
+        } | null>(r.state_json, null);
+        if (!parsed) continue;
+        workingStatesByAgent.set(String(r.agent_id), {
+          ...parsed,
+          ...(typeof r.updated_at_ms === 'number' ? { updatedAtMs: r.updated_at_ms } : {}),
+        });
+      }
+    } catch {
+      // ignore on partial schemas
+    }
+  }
+
+  const recomputeSet = new Set(recomputeIds);
+  const harmonyByOwner = new Map<string, boolean>();
+  const items: Record<string, unknown>[] = [];
+  for (const ag of agents) {
+    const tasks = tasksByAgent.get(ag.id) ?? [];
+    const openTaskCount = tasks.filter((t) => t.status === 'queued' || t.status === 'in_progress' || t.status === 'for_review').length;
+    const blockedTaskCount = tasks.filter((t) => t.status === 'for_review').length;
+    const runningWorkerCount = runningWorkerCountByAgent.get(ag.id) ?? 0;
+    const activeProgress = recomputeSet.has(ag.id)
+      ? computeActiveProgress(self, ag, tasks, {
+          pendingApprovals: pendingApprovalsByAgent.get(ag.id) ?? 0,
+          plan: plansByAgent.get(ag.id) ?? null,
+          goal: goalsByAgent.get(ag.id) ?? null,
+          workingState: workingStatesByAgent.get(ag.id) ?? null,
+        })
+      : ag.activeProgress;
     if (ag.isRunning || tasks.length > 0 || runningWorkerCount > 0 || activeProgress) {
+      let includeHarmonyRun = false;
+      if (includeRuns) {
+        let hasHarmony = harmonyByOwner.get(ag.ownerUserId);
+        if (hasHarmony === undefined) {
+          hasHarmony = hasHarmonyDevice(self, ag.ownerUserId);
+          harmonyByOwner.set(ag.ownerUserId, hasHarmony);
+        }
+        includeHarmonyRun = hasHarmony;
+      }
       items.push({
         agentId: ag.id,
         name: ag.name,
@@ -479,7 +694,7 @@ export function getTasksOverview(self: TaskStore, userId: string, role: UserRole
         openTaskCount,
         blockedTaskCount,
         runningWorkerCount,
-        ...(includeRuns ? { run: harmonyRunSnapshot(self, ag.ownerUserId, ag.id, tasks).run } : {}),
+        ...(includeHarmonyRun ? { run: harmonyRunSnapshot(self, ag.ownerUserId, ag.id, tasks).run } : {}),
         activeProgress: activeProgress ?? null,
       });
     }

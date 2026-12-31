@@ -8,6 +8,7 @@ function createBridgeVm(opts: {
   ancestorOrigins?: string[];
   parentSameOrigin?: boolean;
   initiallyConnected?: boolean;
+  trustedOrigins?: string[];
 }) {
   const html = injectVncEmbedBridge('<html><head></head><body><div id="noVNC_container"></div></body></html>');
   const scriptMatch = /<script id="rokbot-vnc-embed-bridge">([\s\S]*?)<\/script>/.exec(html);
@@ -39,6 +40,7 @@ function createBridgeVm(opts: {
 
   const windowObj: Record<string, unknown> = {
     parent: parentObj,
+    ...(opts.trustedOrigins ? { __rokbotVncTrustedOrigins: opts.trustedOrigins } : {}),
     location: {
       origin: iframeOrigin,
       search: '?resize=scale&autoconnect=true&view_only=true',
@@ -174,13 +176,29 @@ describe('VNC embed bridge parent-origin resolution & state sync', () => {
     expect(vmEnv.posted[vmEnv.posted.length - 1]!.targetOrigin).toBe('rokbot-app://app');
   });
 
-  it('learns trusted cross-origin parent origin when ancestorOrigins and referrer are both empty', () => {
+  it('learns configured trusted cross-origin parent origin when ancestorOrigins and referrer are empty while rejecting unconfigured sites', () => {
+    const blockedVm = createBridgeVm({
+      iframeOrigin: 'https://host.example.com',
+      referrer: '',
+      ancestorOrigins: [],
+      parentSameOrigin: false,
+      initiallyConnected: true,
+    });
+    const beforeBlocked = blockedVm.posted.length;
+    blockedVm.dispatchMessage({
+      origin: 'https://web.example.org',
+      source: blockedVm.parentObj,
+      data: { rokbotVncCmd: 'probeFirstPaint' },
+    });
+    expect(blockedVm.posted.length).toBe(beforeBlocked);
+
     const vmEnv = createBridgeVm({
       iframeOrigin: 'https://host.example.com',
       referrer: '',
       ancestorOrigins: [],
       parentSameOrigin: false,
       initiallyConnected: true,
+      trustedOrigins: ['https://web.example.org'],
     });
 
     vmEnv.dispatchMessage({

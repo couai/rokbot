@@ -9,13 +9,93 @@ import {
   messageDigest, type ContextCacheTracker, type ModelObservationRecorder, type SpanCollector,
 } from './engine/index.js';
 import { computeUsageCostUsd } from './model-pricing.js';
+import { resolvePromptCacheRetentionMs } from './prompt-retention.js';
 import { sortToolsDeterministically } from './providers/canonical-json.js';
 import type { ChatMessage, ToolSpec, Usage } from './providers/types.js';
+import { getCandidateAdaptationDigest } from './router/stream.js';
 import type { ModelRouter, ResolvedCandidate } from './router.js';
 import type { StepCandidate } from './turn-step-request.js';
 import type { StepStream } from './turn-stream.js';
 
 const ESTIMATED_IMAGE_TOKENS = 1000;
+const MAX_MODEL_CACHE_STATS = 256;
+
+interface ModelCacheActivityStats {
+  warmEligibleSteps: number;
+  sawCacheActivity: boolean;
+}
+
+const modelCacheStatsByFingerprints = new WeakMap<
+  ReadonlyMap<string, RequestFingerprint>,
+  Map<string, ModelCacheActivityStats>
+>();
+
+function getModelCacheStats(
+  fingerprints: ReadonlyMap<string, RequestFingerprint>,
+  providerId: string,
+  model: string,
+): ModelCacheActivityStats {
+  let byModel = modelCacheStatsByFingerprints.get(fingerprints);
+  if (!byModel) {
+    byModel = new Map();
+    modelCacheStatsByFingerprints.set(fingerprints, byModel);
+  }
+  const key = `${providerId}\n${model}`;
+  let entry = byModel.get(key);
+  if (entry) {
+    byModel.delete(key);
+    byModel.set(key, entry);
+    return entry;
+  }
+  entry = { warmEligibleSteps: 0, sawCacheActivity: false };
+  if (byModel.size >= MAX_MODEL_CACHE_STATS) {
+    const oldest = byModel.keys().next().value;
+    if (oldest !== undefined) byModel.delete(oldest);
+  }
+  byModel.set(key, entry);
+  return entry;
+}
+
+interface CachedToolsDigest {
+  snapshot: ToolSpec[];
+  digest: string;
+}
+
+const frozenToolTreeCache = new WeakMap<object, boolean>();
+const offeredToolsDigestCache = new WeakMap<readonly ToolSpec[], CachedToolsDigest>();
+
+function isToolTreeFrozen(value: unknown, seen = new Set<object>()): boolean {
+  if (!value || typeof value !== 'object') return true;
+  if (frozenToolTreeCache.get(value) === true) return true;
+  if (seen.has(value)) return true;
+  if (!Object.isFrozen(value)) return false;
+  seen.add(value);
+  for (const child of Object.values(value)) {
+    if (!isToolTreeFrozen(child, seen)) return false;
+  }
+  seen.delete(value);
+  frozenToolTreeCache.set(value, true);
+  return true;
+}
+
+function resolveOfferedToolsDigest(offeredTools: readonly ToolSpec[]): string {
+  const cached = offeredToolsDigestCache.get(offeredTools);
+  if (
+    cached &&
+    cached.snapshot.length === offeredTools.length &&
+    cached.snapshot.every((t, i) => t === offeredTools[i])
+  ) {
+    return cached.digest;
+  }
+  const digest = messageDigest(sortToolsDeterministically(offeredTools, 'session'));
+  if (offeredTools.every((t) => isToolTreeFrozen(t))) {
+    offeredToolsDigestCache.set(offeredTools, {
+      snapshot: offeredTools.slice(),
+      digest,
+    });
+  }
+  return digest;
+}
 
 export interface StepUsageDeps {
   db: HostDatabase;
@@ -52,6 +132,7 @@ export function createStepUsage(deps: StepUsageDeps, params: {
   stepEffortOverride?: string;
   stepCompactionSeq: number;
   offeredTools: ToolSpec[];
+  baseToolCount?: number;
   prefixCacheKey: string;
   ephemeralTailHash?: string;
   skipPrefixCommit?: boolean;
@@ -62,18 +143,21 @@ export function createStepUsage(deps: StepUsageDeps, params: {
     convId, userId, requestId, botId, stepIndex, stepStartMs, stepScenario,
     stepEffortOverride, stepCompactionSeq, offeredTools, prefixCacheKey, ephemeralTailHash, plan, agg,
   } = params;
-  const toolsDigest = messageDigest(sortToolsDeterministically(offeredTools, 'session'));
   // A fallback can select a different image budget. Hash the final snapshot
   // lazily, once for both usage telemetry and the provider cache tracker.
+  let toolsDigest: string | undefined;
   let digested: { messages: ChatMessage[]; digests: string[] } | undefined;
   function requestFingerprint(candidate: StepCandidate): RequestFingerprint {
+    toolsDigest ??= resolveOfferedToolsDigest(offeredTools);
     if (digested?.messages !== plan.messages) {
       digested = { messages: plan.messages, digests: plan.messages.map(messageDigest) };
     }
+    const adaptationVersion = getCandidateAdaptationDigest(candidate);
     return {
       providerId: candidate.providerId,
       model: candidate.model,
       effort: stepEffortOverride ?? candidate.effort,
+      ...(adaptationVersion ? { adaptationVersion } : {}),
       toolsDigest,
       messageDigests: digested.digests,
       compactionSeq: stepCompactionSeq,
@@ -81,6 +165,8 @@ export function createStepUsage(deps: StepUsageDeps, params: {
   }
 
   let stepCacheReadTokens: number | undefined;
+  let stepCacheWriteTokens: number | undefined;
+  let stepInputTokens: number | undefined;
   let sawUsage = false;
 
   function persist(candidate: StepCandidate, usage: Usage, stepFirstTokenMs: number | null) {
@@ -121,24 +207,55 @@ export function createStepUsage(deps: StepUsageDeps, params: {
   function record(candidate: ResolvedCandidate, usage: Usage, stepFirstTokenMs: number | null) {
     sawUsage = true;
     stepCacheReadTokens = usage.cacheRead;
+    stepCacheWriteTokens = usage.cacheWrite;
+    stepInputTokens = usage.input;
     addUsage(agg, usage);
+    const prev = deps.lastRequestFingerprints.get(prefixCacheKey);
+    const prevInputTokens = prev?.inputTokens;
     const hitRatio =
-      usage.input > 0 ? (usage.cacheRead ?? 0) / usage.input : 1;
-    const envelopeStatus = classifyPrefixCacheStatus(
-      deps.lastRequestFingerprints.get(prefixCacheKey), requestFingerprint(candidate),
-    );
+      prevInputTokens !== undefined && prevInputTokens > 0
+        ? Math.min(1, Math.max(0, (usage.cacheRead ?? 0) / prevInputTokens))
+        : usage.input > 0
+          ? Math.min(1, Math.max(0, (usage.cacheRead ?? 0) / usage.input))
+          : 1;
+    const envelopeStatus = classifyPrefixCacheStatus(prev, requestFingerprint(candidate));
     const expectedCacheStatus = plan.rebuildReason === 'compacted' ? 'compacted'
       : envelopeStatus === 'warm-append' && plan.rebuildReason !== 'none' ? 'history-rewritten'
       : envelopeStatus;
+    const now = Date.now();
+    const prevCacheActive = prev?.cacheActive ?? false;
+    const apiFormat = candidate.providerConfig?.apiFormat ?? candidate.provider?.apiFormat ?? '';
+    const retentionMs = resolvePromptCacheRetentionMs(apiFormat, candidate.model);
+    const expiredByRetention =
+      retentionMs > 0 &&
+      prev?.committedAtMs !== undefined &&
+      now - prev.committedAtMs > retentionMs;
+    const tooSmallWithoutCache =
+      (prevInputTokens !== undefined ? prevInputTokens < 4_096 : usage.input < 4_096) && !prevCacheActive;
+    const isWarmEligible =
+      expectedCacheStatus === 'warm-append' &&
+      !tooSmallWithoutCache &&
+      !expiredByRetention &&
+      apiFormat !== 'demo';
+    const modelCacheStats = getModelCacheStats(deps.lastRequestFingerprints, candidate.providerId, candidate.model);
+    const stepCacheActive = (usage.cacheRead ?? 0) > 0 || (usage.cacheWrite ?? 0) > 0;
+    if (stepCacheActive || prevCacheActive) {
+      modelCacheStats.sawCacheActivity = true;
+    }
+    const priorWarmZeroCache =
+      isWarmEligible && modelCacheStats.warmEligibleSteps > 0 && !modelCacheStats.sawCacheActivity;
+    if (isWarmEligible) {
+      modelCacheStats.warmEligibleSteps += 1;
+    }
     const cacheBreakReason: PrefixBreakReason =
       expectedCacheStatus !== 'warm-append'
         ? expectedCacheStatus
-        : usage.input >= 4_096 && hitRatio < 0.5
+        : isWarmEligible && !priorWarmZeroCache && hitRatio < 0.5
           ? 'provider-evicted-or-cold'
           : null;
     if (cacheBreakReason === 'provider-evicted-or-cold') {
       console.warn(
-        `[rokbot-cache] unexpected miss agent=${convId} model=${candidate.model} in=${usage.input} cacheRead=${usage.cacheRead ?? 0} ratio=${(hitRatio * 100).toFixed(1)}%`,
+        `[rokbot-cache] unexpected miss agent=${convId} model=${candidate.model} in=${usage.input} prevIn=${prevInputTokens ?? usage.input} cacheRead=${usage.cacheRead ?? 0} ratio=${(hitRatio * 100).toFixed(1)}%`,
       );
     }
     deps.lastObservedContext.set(convId, {
@@ -152,7 +269,7 @@ export function createStepUsage(deps: StepUsageDeps, params: {
       providerId: candidate.providerId,
       providerName: candidate.providerConfig?.name ?? candidate.providerId,
       apiFormat: candidate.providerConfig?.apiFormat ?? candidate.provider?.apiFormat ?? 'unknown',
-      observedAtMs: Date.now(),
+      observedAtMs: now,
       inFlight: true,
       cacheStatus: expectedCacheStatus,
       rebuildReason: plan.rebuildReason,
@@ -162,13 +279,19 @@ export function createStepUsage(deps: StepUsageDeps, params: {
   }
 
   function commit(candidate: StepCandidate, stream: StepStream): SentPrefixState {
-    const sentState = {
+    const sentState: SentPrefixState = {
       ...plan.nextSentState,
       tools: offeredTools,
+      ...(typeof params.baseToolCount === 'number' ? { baseToolCount: params.baseToolCount } : {}),
       model: candidate.model,
       providerId: candidate.providerId,
     };
-    const sentFingerprint = requestFingerprint(candidate);
+    const sentFingerprint: RequestFingerprint = {
+      ...requestFingerprint(candidate),
+      committedAtMs: Date.now(),
+      inputTokens: stepInputTokens ?? 0,
+      cacheActive: (stepCacheReadTokens ?? 0) > 0 || (stepCacheWriteTokens ?? 0) > 0,
+    };
     const cut = ephemeralTailHash ? sentState.sourceHashes.lastIndexOf(ephemeralTailHash) : -1;
     if (params.skipPrefixCommit) {
       // Turn-local overflow compaction rewrote messages for this hidden automation turn;
@@ -190,6 +313,7 @@ export function createStepUsage(deps: StepUsageDeps, params: {
     deps.contextCacheTracker.record(
       { scope: `${candidate.providerId}\n${candidate.model}`, prefixDigests: sentFingerprint.messageDigests },
       stepCacheReadTokens,
+      stepInputTokens,
     );
 
     const textAccum = stream.reply.draft.text;

@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.ProtocolException;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -29,6 +30,7 @@ public class WebSocketClient {
     }
 
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    static final int MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
     // Most audio that may wait in the send queue. VoiceManager sends a 40 ms frame (1920 bytes of 24 kHz
     // mono 16-bit PCM, about 2.6 KB as base64 JSON) 25 times a second, so 64 KiB is about one second of
@@ -340,7 +342,7 @@ public class WebSocketClient {
         }
     }
 
-    private void readFrames(InputStream in) throws IOException {
+    void readFrames(InputStream in) throws IOException {
         ByteArrayOutputStream fragmentBuf = new ByteArrayOutputStream();
         int fragmentOpcode = -1;
 
@@ -366,8 +368,22 @@ public class WebSocketClient {
                 }
             }
 
-            if (len > 16L * 1024 * 1024) {
-                throw new IOException("WebSocket frame too large: " + len);
+            if (len < 0 || len > MAX_MESSAGE_BYTES) {
+                fragmentBuf.reset();
+                throw new ProtocolException("WebSocket frame too large: " + len);
+            }
+            if (opcode == 0x0) {
+                if (fragmentOpcode == -1) {
+                    fragmentBuf.reset();
+                    throw new ProtocolException("Unexpected WebSocket continuation frame");
+                }
+                long cumulativeBytes = (long) fragmentBuf.size() + len;
+                if (cumulativeBytes > MAX_MESSAGE_BYTES) {
+                    fragmentBuf.reset();
+                    throw new ProtocolException(
+                        "WebSocket fragmented message too large: " + cumulativeBytes + " > " + MAX_MESSAGE_BYTES
+                    );
+                }
             }
 
             byte[] maskKey = masked ? readExact(in, 4) : null;
@@ -400,11 +416,24 @@ public class WebSocketClient {
                     fragmentOpcode = opcode;
                     fragmentBuf.reset();
                 }
+                long cumulativeBytes = (long) fragmentBuf.size() + payload.length;
+                if (cumulativeBytes > MAX_MESSAGE_BYTES) {
+                    fragmentBuf.reset();
+                    throw new ProtocolException(
+                        "WebSocket fragmented message too large: " + cumulativeBytes + " > " + MAX_MESSAGE_BYTES
+                    );
+                }
                 fragmentBuf.write(payload);
                 if (fin) {
                     byte[] full = fragmentBuf.toByteArray();
-                    fragmentBuf.reset();
-                    if (fragmentOpcode == 0x1 && mListener != null) {
+                    if (fragmentBuf.size() > 64 * 1024) {
+                        fragmentBuf = new ByteArrayOutputStream();
+                    } else {
+                        fragmentBuf.reset();
+                    }
+                    int completedOpcode = fragmentOpcode;
+                    fragmentOpcode = -1;
+                    if (completedOpcode == 0x1 && mListener != null) {
                         mListener.onTextMessage(new String(full, StandardCharsets.UTF_8));
                     }
                 }

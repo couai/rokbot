@@ -1,4 +1,6 @@
+import type { ConnectorsManager } from '../../connectors/manager.js';
 import { isValidToolFunctionName, sanitizeConnectorToolName } from '../../connectors/tool-names.js';
+import type { FetchLike } from '../../kernel/providers/types.js';
 import type { ToolExecutionResult } from '../../kernel/tools/result.js';
 import type { HostDatabase } from '../../storage/db.js';
 import {
@@ -8,12 +10,39 @@ import {
   toggleAgyCaffeinate,
   type AgyRuntimeContext,
 } from '../agy-remote.js';
+import { executeDeclarativeHttpHandler } from '../declarative-http.js';
 import { executeDeclarativeScheduleHandler } from '../declarative-schedule.js';
 import { executeDeclarativeStateHandler } from '../declarative-state.js';
 import type { PluginStateStore } from '../state-store.js';
 import type { PluginTriggerEngine } from '../triggers.js';
 import type { InstalledPluginRecord, PluginToolDef } from '../types.js';
 import type { FireWebhook } from './webhook.js';
+
+export const PLATFORM_TRIGGERS_PLUGIN_RECORD: InstalledPluginRecord = {
+  id: 'plugin-platform',
+  name: 'Plugin Platform',
+  nameI18n: { zh: '插件平台', en: 'Plugin Platform' },
+  description: 'Cross-plugin event trigger management platform',
+  descriptionI18n: { zh: '跨插件事件触发器管理平台', en: 'Cross-plugin event trigger management platform' },
+  icon: 'zap',
+  category: 'platform',
+  version: '1.0.0',
+  author: 'RokBot',
+  experimental: false,
+  thirdParty: false,
+  removable: false,
+  enabled: true,
+  available: true,
+  running: true,
+  hasUi: false,
+  source: 'builtin',
+  capabilities: [],
+  permissions: [],
+  config: {},
+  manifest: null,
+  updatedAtMs: 0,
+  createdAtMs: 0,
+};
 
 export function createPlatformTriggersTool(): PluginToolDef {
   return {
@@ -83,8 +112,7 @@ export function findEnabledTool(
     if (found) return { plugin, tool: found };
   }
   if (toolName === 'plugin_platform_triggers' && triggers?.hasEventfulPlugins(enabled)) {
-    const dummy: InstalledPluginRecord = enabled[0]!;
-    return { plugin: dummy, tool: platformTriggersTool };
+    return { plugin: PLATFORM_TRIGGERS_PLUGIN_RECORD, tool: platformTriggersTool };
   }
   return null;
 }
@@ -94,6 +122,8 @@ interface ToolDispatchHost {
   stateStore: PluginStateStore;
   triggers?: PluginTriggerEngine;
   agyRuntime?: AgyRuntimeContext;
+  connectors?: ConnectorsManager;
+  fetchImpl: FetchLike;
   findEnabledTool(toolName: string): ReturnType<typeof findEnabledTool>;
   fireWebhook: FireWebhook;
   executeAgyExtendedTool(plugin: InstalledPluginRecord): Promise<ToolExecutionResult>;
@@ -106,6 +136,7 @@ export async function dispatchTool(
   userId: string,
   toolName: string,
   args: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<ToolExecutionResult> {
   if (toolName === 'plugin_platform_triggers' && host.triggers) {
     return host.triggers.executePlatformTool(agentId, userId, args);
@@ -115,6 +146,7 @@ export async function dispatchTool(
     return { output: { error: `Plugin tool "${toolName}" is not installed or enabled` }, isError: true };
   }
   const effectiveName = match.tool.name;
+  const callerRole = host.db.getUserById(userId)?.role ?? 'member';
 
   if (effectiveName === 'plugin_fire_webhook') {
     const dispatched = await host.fireWebhook(match.plugin, agentId, args, userId);
@@ -125,7 +157,6 @@ export async function dispatchTool(
   }
 
   if (effectiveName === 'plugin_agy_remote_status') {
-    const callerRole = host.db.getUserById(userId)?.role ?? 'member';
     const [health, portsRes] = await Promise.all([
       fetchAgyHealth(match.plugin.config, host.agyRuntime, userId, undefined, callerRole),
       discoverAgyLanPorts(match.plugin.config, host.agyRuntime, userId, undefined, callerRole),
@@ -145,7 +176,7 @@ export async function dispatchTool(
 
   if (effectiveName === 'plugin_agy_remote_caffeinate') {
     const desired = typeof args.enabled === 'boolean' ? args.enabled : undefined;
-    const res = await toggleAgyCaffeinate(match.plugin.config, desired, host.agyRuntime, userId);
+    const res = await toggleAgyCaffeinate(match.plugin.config, desired, host.agyRuntime, userId, undefined, callerRole);
     return {
       output: res,
       isError: !res.ok,
@@ -153,7 +184,7 @@ export async function dispatchTool(
   }
 
   if (effectiveName === 'plugin_agy_remote_list_machines') {
-    const health = await fetchAgyHealth(match.plugin.config, host.agyRuntime, userId);
+    const health = await fetchAgyHealth(match.plugin.config, host.agyRuntime, userId, undefined, callerRole);
     return {
       output: { ok: health.online, machines: health.machines ?? [] },
     };
@@ -161,7 +192,7 @@ export async function dispatchTool(
 
   if (effectiveName === 'plugin_agy_remote_list_ports') {
     const machineId = typeof args.machineId === 'string' && args.machineId.trim() ? args.machineId.trim() : null;
-    const portsRes = await discoverAgyLanPorts(match.plugin.config, host.agyRuntime, userId, machineId);
+    const portsRes = await discoverAgyLanPorts(match.plugin.config, host.agyRuntime, userId, machineId, callerRole);
     return {
       output: {
         ok: portsRes.ok,
@@ -182,7 +213,7 @@ export async function dispatchTool(
     if (conversationId) qs.set('c', conversationId);
     if (machineId) qs.set('machine', machineId);
     const deepLink = `rokbot://plugins/agy-remote${qs.toString() ? `?${qs.toString()}` : ''}`;
-    const health = await fetchAgyHealth(match.plugin.config, host.agyRuntime, userId);
+    const health = await fetchAgyHealth(match.plugin.config, host.agyRuntime, userId, undefined, callerRole);
     return {
       output: {
         ok: true,
@@ -205,6 +236,18 @@ export async function dispatchTool(
 
   if (match.tool.handler) {
     const h = match.tool.handler;
+    if (h.op === 'http.request') {
+      return await executeDeclarativeHttpHandler({
+        db: host.db,
+        connectors: host.connectors,
+        fetchImpl: host.fetchImpl,
+        plugin: match.plugin,
+        handler: h,
+        args,
+        userId,
+        signal,
+      });
+    }
     const res =
       h.op.startsWith('schedule.')
         ? executeDeclarativeScheduleHandler({

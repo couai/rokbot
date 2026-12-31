@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { httpUrlSchema } from './common.js';
 
 // Plugins
 export const PluginSummarySchema = z.object({
@@ -256,8 +257,8 @@ export type LibraryUnifiedResponse = z.infer<typeof LibraryUnifiedResponseSchema
 
 // Link Preview Unfurl
 export const LinkPreviewSchema = z.object({
-  url: z.string().url(),
-  canonicalUrl: z.string().url(),
+  url: httpUrlSchema,
+  canonicalUrl: httpUrlSchema,
   title: z.string(),
   description: z.string(),
   siteName: z.string(),

@@ -194,10 +194,58 @@ async function runWithConcurrencyLimit<T, R>(
   return results;
 }
 
+export interface ToolBatchPartition {
+  concurrent: boolean;
+  items: Array<{ tc: ToolCall; index: number }>;
+}
+
+/**
+ * Partition tool calls into contiguous concurrent runs vs sequential barriers.
+ * When `canShareConcurrentBatch` is provided, a concurrent-safe tool that conflicts
+ * with an earlier item in the current concurrent run (e.g. overlapping file path)
+ * starts a new run instead of running alongside it.
+ */
+export function partitionToolBatches(
+  toolCalls: readonly ToolCall[],
+  opts: {
+    readOnlySet?: ReadonlySet<string>;
+    isConcurrentSafe?: (tc: ToolCall) => boolean;
+    canShareConcurrentBatch?: (batch: readonly ToolCall[], candidate: ToolCall) => boolean;
+  } = {},
+): ToolBatchPartition[] {
+  const readOnlySet = opts.readOnlySet ?? READ_ONLY_CONCURRENT_TOOLS;
+  const canRunConcurrently = (tc: ToolCall) =>
+    opts.isConcurrentSafe ? opts.isConcurrentSafe(tc) : readOnlySet.has(tc.name);
+
+  const partitions: ToolBatchPartition[] = [];
+  for (let index = 0; index < toolCalls.length; index++) {
+    const tc = toolCalls[index]!;
+    if (!canRunConcurrently(tc)) {
+      partitions.push({ concurrent: false, items: [{ tc, index }] });
+      continue;
+    }
+    const prev = partitions[partitions.length - 1];
+    if (
+      prev &&
+      prev.concurrent &&
+      (!opts.canShareConcurrentBatch ||
+        opts.canShareConcurrentBatch(
+          prev.items.map((item) => item.tc),
+          tc,
+        ))
+    ) {
+      prev.items.push({ tc, index });
+    } else {
+      partitions.push({ concurrent: true, items: [{ tc, index }] });
+    }
+  }
+  return partitions;
+}
+
 /**
  * Executes a batch of tool calls from one assistant response:
- * - Contiguous read-only runs execute concurrently (up to `maxConcurrency`, default 4).
- * - Any non-read-only tool executes sequentially as a barrier.
+ * - Contiguous concurrent-safe runs execute concurrently (up to `maxConcurrency`, default 8).
+ * - Any non-concurrent tool (or conflicting tool split by `partitionToolBatches`) acts as a barrier.
  * - Results are emitted via `onOutcome` in strict original tool-call replay order.
  * - If any call returns `{ status: 'paused' }` (approval / widget / form), already-started
  *   sibling calls finish cleanly and ALL remaining calls are returned in `remainingToolCalls`.
@@ -208,36 +256,32 @@ export async function executeToolBatch<TResult>(
     maxConcurrency?: number;
     readOnlySet?: ReadonlySet<string>;
     isConcurrentSafe?: (tc: ToolCall) => boolean;
+    canShareConcurrentBatch?: (batch: readonly ToolCall[], candidate: ToolCall) => boolean;
     executeOne: (tc: ToolCall, index: number) => Promise<ToolBatchStepResult<TResult>>;
+    prepareOutcome?: (outcome: ExecutedToolOutcome<TResult>) => Promise<void> | void;
     onOutcome?: (outcome: ExecutedToolOutcome<TResult>) => Promise<void> | void;
     step?: ToolStep;
   },
 ): Promise<ToolBatchResult<TResult>> {
   const maxConcurrency = Math.max(1, opts.maxConcurrency ?? 8);
-  const readOnlySet = opts.readOnlySet ?? READ_ONLY_CONCURRENT_TOOLS;
-  const canRunConcurrently = (tc: ToolCall) =>
-    opts.isConcurrentSafe ? opts.isConcurrentSafe(tc) : readOnlySet.has(tc.name);
-
+  const partitions = partitionToolBatches(toolCalls, opts);
   const completedOutcomes: ExecutedToolOutcome<TResult>[] = [];
-  let i = 0;
 
-  while (i < toolCalls.length) {
-    const first = toolCalls[i]!;
-    if (canRunConcurrently(first)) {
-      const runStart = i;
-      const run: Array<{ tc: ToolCall; index: number }> = [];
-      while (i < toolCalls.length) {
-        const candidate = toolCalls[i]!;
-        if (!canRunConcurrently(candidate)) break;
-        run.push({ tc: candidate, index: i });
-        i += 1;
-      }
-
+  for (const partition of partitions) {
+    if (partition.concurrent) {
+      const run = partition.items;
+      const shouldPrepare = Boolean(opts.prepareOutcome && run.length > 1);
       const stepResults = await runWithConcurrencyLimit(
         run,
         maxConcurrency,
         async ({ tc, index }) => {
-          const p = opts.executeOne(tc, index);
+          const p = (async () => {
+            const res = await opts.executeOne(tc, index);
+            if (shouldPrepare && res.status === 'completed') {
+              await opts.prepareOutcome!(res.outcome);
+            }
+            return res;
+          })();
           opts.step?.track(tc.id, tc.name, p, (v) => v.status === 'completed' && v.outcome.isError);
           return await p;
         },
@@ -260,11 +304,8 @@ export async function executeToolBatch<TResult>(
         completedOutcomes.push(res.outcome);
         await opts.onOutcome?.(res.outcome);
       }
-      void runStart;
     } else {
-      const tc = first;
-      const index = i;
-      i += 1;
+      const { tc, index } = partition.items[0]!;
       const p = opts.executeOne(tc, index);
       opts.step?.track(tc.id, tc.name, p, (v) => v.status === 'completed' && v.outcome.isError);
       const res = await p;

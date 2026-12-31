@@ -212,6 +212,38 @@ describe('Issue #725 Phase 2 — Anchored Iterative Summarization', () => {
     expect(step4.decisions).toEqual(['Use PostgreSQL 16 (rejected SQLite).']);
   });
 
+  it('parses anchored delta JSON when "recent" contains fenced code blocks (bare or outer-fenced)', () => {
+    const recentWithFences = [
+      '## 4. Recent Dated State & Open Tasks',
+      '- Ran migration check:',
+      '```bash',
+      'psql -c "SELECT {count}"',
+      '```',
+      '## 7. Current Work & Next Step',
+      '- Verify config:',
+      '```json',
+      '{"port": 18990}',
+      '```',
+    ].join('\n');
+
+    // Bare JSON with inner code blocks
+    const bareRaw = JSON.stringify({
+      ops: [{ op: 'add', section: 'facts', text: 'Port: 18990' }],
+      recent: recentWithFences,
+    });
+    const parsedBare = parseAnchoredDeltaJson(bareRaw);
+    expect(parsedBare).not.toBeNull();
+    expect(parsedBare!.ops).toEqual([{ op: 'add', section: 'facts', text: 'Port: 18990' }]);
+    expect(parsedBare!.recent).toBe(recentWithFences);
+
+    // Outer ```json ... ``` fence wrapping JSON that contains inner fenced code blocks + trailing braced text
+    const outerFencedRaw = `\`\`\`json\n${bareRaw}\n\`\`\`\nNote: {ok}`;
+    const parsedOuter = parseAnchoredDeltaJson(outerFencedRaw);
+    expect(parsedOuter).not.toBeNull();
+    expect(parsedOuter!.ops).toEqual([{ op: 'add', section: 'facts', text: 'Port: 18990' }]);
+    expect(parsedOuter!.recent).toBe(recentWithFences);
+  });
+
   it('deduplicates repeated/placeholder items and enforces item, section, and total budget caps', () => {
     const deduped = dedupeAnchoredItems([
       '- Always use /srv/data/',

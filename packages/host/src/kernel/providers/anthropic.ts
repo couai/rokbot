@@ -15,7 +15,7 @@ import {
   isLoopbackBaseUrl,
   sortToolsDeterministically,
 } from './canonical-json.js';
-import { isReplayRejectedError } from './model-errors.js';
+import { isReplayRejectedError, isValidFunctionName, redactApiKey } from './model-errors.js';
 import { claudeTraits, explicitEffort, normalizeModelId, supportedClaudeEffort } from './model-policy.js';
 import {
   driveSseStream,
@@ -41,8 +41,369 @@ import {
   type StreamEvent,
   type StreamRequest,
   type ThinkingBlock,
+  type ToolSpec,
   type Usage,
 } from './types.js';
+
+const CHILD_SLOT = Symbol('child');
+const MAX_MEMO_NODES = 256;
+const MAX_MEMO_KEYS_PER_NODE = 64;
+
+type TreeNodeCheck =
+  | {
+      kind: 'array';
+      node: unknown[];
+      proto: object | null;
+      length: number;
+      values: unknown[];
+      children: object[];
+    }
+  | {
+      kind: 'object';
+      node: Record<string, unknown>;
+      proto: object | null;
+      keys: string[];
+      values: unknown[];
+      children: object[];
+    };
+
+interface CanonicalJsonMemo {
+  frozen: boolean;
+  checks: TreeNodeCheck[];
+  canonical: unknown;
+}
+
+type AnthropicCacheControl = { type: 'ephemeral'; ttl?: '1h' };
+
+interface AnthropicMappedTool {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+  cache_control?: AnthropicCacheControl;
+}
+
+interface AnthropicCachedToolBundle {
+  arrayFrozen: boolean;
+  snapshot: ToolSpec[];
+  allFrozen: boolean;
+  toolChecks: Array<{ frozen: boolean; checks: TreeNodeCheck[] }> | null;
+  unsortedTools?: readonly AnthropicMappedTool[];
+  sortedToolOrder?: 'session';
+  sortedBaseTools?: readonly AnthropicMappedTool[];
+  withCacheControl5m?: readonly AnthropicMappedTool[];
+  withCacheControl1h?: readonly AnthropicMappedTool[];
+}
+
+const canonicalArgsMemo = new WeakMap<object, CanonicalJsonMemo>();
+const frozenTreeCache = new WeakMap<object, boolean>();
+const mappedWireToolCache = new WeakMap<ToolSpec, AnthropicMappedTool>();
+const anthropicToolBundleCache = new WeakMap<readonly ToolSpec[], AnthropicCachedToolBundle>();
+
+function isSafeMemoScalar(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  );
+}
+
+function captureTreeChecks(root: object): { frozen: boolean; checks: TreeNodeCheck[] } | null {
+  const checks: TreeNodeCheck[] = [];
+  const ancestors = new Set<object>();
+  const visited = new Set<object>();
+  let allFrozen = true;
+
+  const visit = (node: object): boolean => {
+    if (ancestors.has(node)) return false;
+    if (visited.has(node)) return true;
+    if (checks.length >= MAX_MEMO_NODES) return false;
+    const proto = Object.getPrototypeOf(node);
+    if (Array.isArray(node)) {
+      if (proto !== Array.prototype) return false;
+      const keys = Object.keys(node);
+      if (keys.length !== node.length) return false;
+      ancestors.add(node);
+      visited.add(node);
+      if (!Object.isFrozen(node)) allFrozen = false;
+      const values: unknown[] = new Array(node.length);
+      const children: object[] = [];
+      checks.push({ kind: 'array', node, proto, length: node.length, values, children });
+      for (let i = 0; i < node.length; i++) {
+        const desc = Object.getOwnPropertyDescriptor(node, i);
+        if (!desc || desc.get || desc.set) {
+          ancestors.delete(node);
+          return false;
+        }
+        const item = desc.value;
+        if (isSafeMemoScalar(item)) {
+          values[i] = item;
+        } else if (item && typeof item === 'object') {
+          values[i] = CHILD_SLOT;
+          children.push(item as object);
+          if (!visit(item as object)) {
+            ancestors.delete(node);
+            return false;
+          }
+        } else {
+          ancestors.delete(node);
+          return false;
+        }
+      }
+      ancestors.delete(node);
+      return true;
+    }
+
+    if (proto !== Object.prototype && proto !== null) return false;
+    const rec = node as Record<string, unknown>;
+    if (typeof rec.toJSON === 'function') return false;
+    const keys = Object.keys(rec);
+    if (keys.length > MAX_MEMO_KEYS_PER_NODE) return false;
+    ancestors.add(node);
+    visited.add(node);
+    if (!Object.isFrozen(node)) allFrozen = false;
+    const values: unknown[] = new Array(keys.length);
+    const children: object[] = [];
+    checks.push({ kind: 'object', node: rec, proto, keys, values, children });
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const desc = Object.getOwnPropertyDescriptor(rec, k);
+      if (!desc || desc.get || desc.set) {
+        ancestors.delete(node);
+        return false;
+      }
+      const prop = desc.value;
+      if (isSafeMemoScalar(prop)) {
+        values[i] = prop;
+      } else if (prop && typeof prop === 'object') {
+        values[i] = CHILD_SLOT;
+        children.push(prop as object);
+        if (!visit(prop as object)) {
+          ancestors.delete(node);
+          return false;
+        }
+      } else {
+        ancestors.delete(node);
+        return false;
+      }
+    }
+    ancestors.delete(node);
+    return true;
+  };
+
+  if (!visit(root)) return null;
+  return { frozen: allFrozen, checks };
+}
+
+function verifyTreeChecks(checks: TreeNodeCheck[]): boolean {
+  for (let i = 0; i < checks.length; i++) {
+    const check = checks[i]!;
+    if (Object.getPrototypeOf(check.node) !== check.proto) return false;
+    if (check.kind === 'array') {
+      const arr = check.node;
+      if (arr.length !== check.length) return false;
+      let childIdx = 0;
+      for (let j = 0; j < check.length; j++) {
+        const expected = check.values[j];
+        const actual = arr[j];
+        if (expected === CHILD_SLOT) {
+          if (actual !== check.children[childIdx++]) return false;
+        } else if (!Object.is(actual, expected)) {
+          return false;
+        }
+      }
+    } else {
+      const obj = check.node;
+      const keys = Object.keys(obj);
+      if (keys.length !== check.keys.length) return false;
+      let childIdx = 0;
+      for (let j = 0; j < keys.length; j++) {
+        const k = keys[j]!;
+        if (k !== check.keys[j]) return false;
+        const expected = check.values[j];
+        const actual = obj[k];
+        if (expected === CHILD_SLOT) {
+          if (actual !== check.children[childIdx++]) return false;
+        } else if (!Object.is(actual, expected)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+function freezeCanonicalTree<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeCanonicalTree(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** Memoize canonical JSON normalization for immutable or verified-unchanged argument trees. */
+function cachedCanonicalizeJson(value: unknown): unknown {
+  if (!value || typeof value !== 'object') {
+    return canonicalizeJson(value);
+  }
+  const cached = canonicalArgsMemo.get(value);
+  if (cached && (cached.frozen || verifyTreeChecks(cached.checks))) {
+    return cached.canonical;
+  }
+  const captured = captureTreeChecks(value);
+  const canonical = canonicalizeJson(value);
+  if (captured) {
+    canonicalArgsMemo.set(value, {
+      frozen: captured.frozen,
+      checks: captured.checks,
+      canonical: freezeCanonicalTree(canonical),
+    });
+  }
+  return canonical;
+}
+
+function isDeeplyFrozen(value: unknown, seen = new Set<object>()): boolean {
+  if (!value || typeof value !== 'object') return true;
+  if (frozenTreeCache.get(value) === true) return true;
+  if (seen.has(value)) return true;
+  if (!Object.isFrozen(value)) return false;
+  seen.add(value);
+  for (const child of Object.values(value)) {
+    if (!isDeeplyFrozen(child, seen)) return false;
+  }
+  seen.delete(value);
+  frozenTreeCache.set(value, true);
+  return true;
+}
+
+function mapAnthropicWireTool(t: ToolSpec): AnthropicMappedTool {
+  if (Object.isFrozen(t)) {
+    const cached = mappedWireToolCache.get(t);
+    if (cached) return cached;
+    const mapped: AnthropicMappedTool = Object.freeze({
+      name: t.name,
+      description: t.description,
+      input_schema: t.parameters,
+    });
+    mappedWireToolCache.set(t, mapped);
+    return mapped;
+  }
+  return Object.freeze({
+    name: t.name,
+    description: t.description,
+    input_schema: t.parameters,
+  });
+}
+
+function appendCacheControlToLastTool(
+  baseTools: readonly AnthropicMappedTool[],
+  cacheControl: AnthropicCacheControl,
+): readonly AnthropicMappedTool[] {
+  if (baseTools.length === 0) return baseTools;
+  const out = baseTools.slice();
+  const lastIdx = out.length - 1;
+  out[lastIdx] = Object.freeze({
+    ...out[lastIdx]!,
+    cache_control: Object.freeze({ ...cacheControl }),
+  });
+  return Object.freeze(out);
+}
+
+function resolveAnthropicTools(
+  tools: readonly ToolSpec[] | undefined,
+  toolOrder: 'session' | undefined,
+  cacheControl: AnthropicCacheControl | null,
+): readonly AnthropicMappedTool[] {
+  if (!tools || tools.length === 0) {
+    return [];
+  }
+  const existing = anthropicToolBundleCache.get(tools);
+  if (
+    existing &&
+    (existing.arrayFrozen ||
+      (existing.snapshot.length === tools.length &&
+        existing.snapshot.every((t, i) => t === tools[i]))) &&
+    (existing.allFrozen ||
+      (existing.toolChecks !== null &&
+        existing.toolChecks.every((tc) => tc.frozen || verifyTreeChecks(tc.checks))))
+  ) {
+    if (!cacheControl) {
+      if (!existing.unsortedTools) {
+        existing.unsortedTools = Object.freeze(tools.map(mapAnthropicWireTool));
+      }
+      return existing.unsortedTools;
+    }
+    if (existing.sortedBaseTools === undefined || existing.sortedToolOrder !== toolOrder) {
+      existing.sortedBaseTools = Object.freeze(
+        sortToolsDeterministically(tools, toolOrder).map(mapAnthropicWireTool),
+      );
+      existing.sortedToolOrder = toolOrder;
+      existing.withCacheControl5m = undefined;
+      existing.withCacheControl1h = undefined;
+    }
+    if (cacheControl.ttl === '1h') {
+      if (!existing.withCacheControl1h) {
+        existing.withCacheControl1h = appendCacheControlToLastTool(existing.sortedBaseTools, cacheControl);
+      }
+      return existing.withCacheControl1h;
+    }
+    if (!existing.withCacheControl5m) {
+      existing.withCacheControl5m = appendCacheControlToLastTool(existing.sortedBaseTools, cacheControl);
+    }
+    return existing.withCacheControl5m;
+  }
+
+  const arrayFrozen = Object.isFrozen(tools);
+  const allFrozen = tools.every((t) => isDeeplyFrozen(t));
+  let toolChecks: Array<{ frozen: boolean; checks: TreeNodeCheck[] }> | null = null;
+  if (!allFrozen) {
+    const capturedList: Array<{ frozen: boolean; checks: TreeNodeCheck[] }> = [];
+    let ok = true;
+    for (const t of tools) {
+      const cap = captureTreeChecks(t);
+      if (!cap) {
+        ok = false;
+        break;
+      }
+      capturedList.push(cap);
+    }
+    if (ok) toolChecks = capturedList;
+  }
+
+  const bundle: AnthropicCachedToolBundle = {
+    arrayFrozen,
+    snapshot: arrayFrozen ? [] : tools.slice(),
+    allFrozen,
+    toolChecks,
+  };
+
+  let result: readonly AnthropicMappedTool[];
+  if (!cacheControl) {
+    const unsorted = Object.freeze(tools.map(mapAnthropicWireTool));
+    bundle.unsortedTools = unsorted;
+    result = unsorted;
+  } else {
+    const sortedBase = Object.freeze(
+      sortToolsDeterministically(tools, toolOrder).map(mapAnthropicWireTool),
+    );
+    bundle.sortedBaseTools = sortedBase;
+    bundle.sortedToolOrder = toolOrder;
+    const withCc = appendCacheControlToLastTool(sortedBase, cacheControl);
+    if (cacheControl.ttl === '1h') {
+      bundle.withCacheControl1h = withCc;
+    } else {
+      bundle.withCacheControl5m = withCc;
+    }
+    result = withCc;
+  }
+
+  if (allFrozen || toolChecks !== null) {
+    anthropicToolBundleCache.set(tools, bundle);
+  }
+
+  return result;
+}
 
 const ANTHROPIC_VERSION = '2023-06-01';
 const DEFAULT_MAX_TOKENS = 4096;
@@ -70,7 +431,10 @@ interface PendingToolBlock {
   initialInput?: Record<string, unknown>;
 }
 
-function completedToolCall(pending: PendingToolBlock, args: Record<string, unknown>): StreamEvent {
+function completedToolCall(pending: PendingToolBlock, args: Record<string, unknown>, providerId: string): StreamEvent {
+  if (!isValidFunctionName(pending.name)) {
+    throw new ProviderError('Model response included an invalid function name', 502, false, providerId);
+  }
   return { type: 'tool-call', call: { id: pending.id, name: pending.name, arguments: args } };
 }
 
@@ -164,14 +528,24 @@ function buildMessagesAndSystem(
     const blocks = Array.isArray(content) ? content : content.length > 0 ? [{ type: 'text', text: content }] : [];
     if (blocks.length === 0) return;
     if (opts.cacheControl && !continuation) {
+      let sawEligibleTextOrToolResult = false;
+      let lastMediaBlock: Block | undefined;
       for (const block of blocks) {
         if (block.type === 'text' && typeof block.text === 'string' && block.text.trim() &&
             !/^\s*<system[-_](?:reminder|message)\b/i.test(block.text)) {
           if (role === 'user') firstUser ??= block;
           lastStable = block;
+          sawEligibleTextOrToolResult = true;
         } else if (block.type === 'tool_result' && block.content) {
           lastStable = block;
+          sawEligibleTextOrToolResult = true;
+        } else if (role === 'user' && (block.type === 'image' || block.type === 'document')) {
+          lastMediaBlock = block;
         }
+      }
+      if (role === 'user' && !sawEligibleTextOrToolResult && lastMediaBlock) {
+        firstUser ??= lastMediaBlock;
+        lastStable = lastMediaBlock;
       }
     }
     const prev = mapped[mapped.length - 1];
@@ -281,7 +655,7 @@ function buildMessagesAndSystem(
               type: 'tool_use',
               id: tc.id,
               name: tc.name,
-              input: opts.cacheControl ? canonicalizeJson(tc.arguments) : tc.arguments,
+              input: opts.cacheControl ? cachedCanonicalizeJson(tc.arguments) : tc.arguments,
             });
           }
           pushMerged('assistant', blocks);
@@ -318,7 +692,14 @@ function buildMessagesAndSystem(
       // Keep bot/session details and later compaction summaries out of the
       // shared cache entry. Preserve the exact original text and separators.
       system = [{ type: 'text', text: joined.slice(0, systemPrefixLength), cache_control: { ...opts.cacheControl } }];
-      if (systemPrefixLength < joined.length) system.push({ type: 'text', text: joined.slice(systemPrefixLength) });
+      if (systemPrefixLength < joined.length) {
+        const suffix = joined.slice(systemPrefixLength);
+        system.push({
+          type: 'text',
+          text: suffix,
+          ...(!firstUser && suffix.trim().length > 0 ? { cache_control: { ...opts.cacheControl } } : {}),
+        });
+      }
     } else {
       system = joined;
     }
@@ -339,7 +720,7 @@ function buildMessagesAndSystem(
   };
 }
 
-function mapStopReason(raw: unknown, sawToolUse: boolean): DoneReason {
+function mapStopReason(raw: unknown, sawToolUse: boolean, finished: boolean): DoneReason {
   switch (raw) {
     case 'tool_use':
       return 'tool_calls';
@@ -347,11 +728,17 @@ function mapStopReason(raw: unknown, sawToolUse: boolean): DoneReason {
       return 'length';
     case 'end_turn':
     case 'stop_sequence':
+      return 'stop';
     case 'pause_turn':
     case 'refusal':
-      return 'stop';
-    default:
+    case 'content_filter':
+      return 'error';
+    case undefined:
+    case null:
+      if (!finished) return 'error';
       return sawToolUse ? 'tool_calls' : 'stop';
+    default:
+      return 'error';
   }
 }
 
@@ -385,6 +772,7 @@ class AnthropicDecoder implements StreamDecoder {
   constructor(
     private readonly providerId: string,
     private readonly requestModel: string,
+    private readonly apiKey?: string,
   ) {
     this.responseModel = requestModel;
   }
@@ -476,7 +864,7 @@ class AnthropicDecoder implements StreamDecoder {
             this.sawToolUse = true;
             const flushed = this.thinkSplitter.finish();
             const toolName = typeof block.name === 'string' ? block.name : '';
-            if (!this.toolCallStartEmitted) {
+            if (!this.toolCallStartEmitted && isValidFunctionName(toolName)) {
               this.toolCallStartEmitted = true;
               this.pendingToolCallStartName = toolName;
             }
@@ -619,7 +1007,7 @@ class AnthropicDecoder implements StreamDecoder {
         const args = pending.argsJson.trim() ? parseCompleteToolArgs(pending.argsJson) : pending.initialInput ?? {};
         if (!args) return [];
         this.pendingBlocks.delete(index);
-        return [completedToolCall(pending, args)];
+        return [completedToolCall(pending, args, this.providerId)];
       }
 
       case 'message_delta': {
@@ -648,7 +1036,7 @@ class AnthropicDecoder implements StreamDecoder {
         return [];
 
       case 'error': {
-        const msg = pickErrorMessage(data) ?? 'Anthropic stream error';
+        const msg = redactApiKey(pickErrorMessage(data) ?? 'Anthropic stream error', this.apiKey);
         throw new ProviderError(msg, null, isRetryableStreamError(data), this.providerId);
       }
 
@@ -658,7 +1046,14 @@ class AnthropicDecoder implements StreamDecoder {
   }
 
   finish(): { events: StreamEvent[]; stopReason: DoneReason } {
-    if (this.stopReason === 'max_tokens') this.pendingBlocks.clear();
+    if (
+      this.stopReason === 'max_tokens' ||
+      this.stopReason === 'pause_turn' ||
+      this.stopReason === 'refusal' ||
+      this.stopReason === 'content_filter'
+    ) {
+      this.pendingBlocks.clear();
+    }
     // Some relays omit content_block_stop but still terminate the message.
     // A bare disconnect must never execute a start-only tool input.
     if (this.pendingBlocks.size && !this.finished && this.stopReason !== 'tool_use') {
@@ -668,7 +1063,7 @@ class AnthropicDecoder implements StreamDecoder {
     const remaining = [...this.pendingBlocks.values()].sort((a, b) => a.index - b.index);
     for (const pending of remaining) {
       const args = pending.argsJson.trim() ? parseToolArgs(pending.argsJson) : pending.initialInput ?? {};
-      events.push(completedToolCall(pending, args));
+      events.push(completedToolCall(pending, args, this.providerId));
     }
     this.pendingBlocks.clear();
     // message_delta counters are cumulative. The Host adds every usage
@@ -676,7 +1071,7 @@ class AnthropicDecoder implements StreamDecoder {
     if (this.pendingUsage) events.push({ type: 'usage', usage: this.pendingUsage });
     return {
       events,
-      stopReason: mapStopReason(this.stopReason, this.sawToolUse),
+      stopReason: mapStopReason(this.stopReason, this.sawToolUse, this.finished),
     };
   }
 }
@@ -716,14 +1111,7 @@ export function createAnthropicProvider(
       const level = explicitEffort(req.effort);
       const deepSeek = /^deepseek-(?:v4|flash)(?:[.-]|$)/.test(normalizeModelId(req.model));
 
-      const convertedTools =
-        req.tools && req.tools.length > 0
-          ? (cacheControl ? sortToolsDeterministically(req.tools, req.toolOrder) : req.tools)
-              .map(t => ({ name: t.name, description: t.description, input_schema: t.parameters }))
-          : [];
-      if (convertedTools.length > 0 && cacheControl) {
-        (convertedTools[convertedTools.length - 1] as Record<string, unknown>).cache_control = { ...cacheControl };
-      }
+      const convertedTools = resolveAnthropicTools(req.tools, req.toolOrder, cacheControl);
 
       let lastReplayedThinking = false;
       const buildPayload = (): Record<string, unknown> => {
@@ -937,7 +1325,7 @@ export function createAnthropicProvider(
           idleTimeoutMs: req.idleTimeoutMs,
           onToolCallStart: req.onToolCallStart,
         },
-        new AnthropicDecoder(cfg.id, req.model),
+        new AnthropicDecoder(cfg.id, req.model, cfg.apiKey),
       );
     },
   };

@@ -141,8 +141,11 @@ public actor SSEStreamClient {
     public typealias UnauthorizedHandler = @Sendable () async -> Void
 
     public static let defaultHeaderTimeoutSeconds: TimeInterval = 8
-    private var session: URLSession
+    public static let defaultMaxLineBufferBytes: Int = 4 * 1024 * 1024
+    private let sessionLock: OSAllocatedUnfairLock<URLSession?>
     private let ownsSession: Bool
+    private let makeSession: @Sendable () -> URLSession
+    private let maxLineBufferBytes: Int
     public nonisolated let headerTimeoutSeconds: TimeInterval
     private var baseURL: URL
     private var token: String
@@ -170,7 +173,11 @@ public actor SSEStreamClient {
         cfg.timeoutIntervalForResource = 0
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.waitsForConnectivity = false
-        return URLSession(configuration: cfg)
+        return URLSession(
+            configuration: cfg,
+            delegate: RedirectSanitizingSessionDelegate.shared,
+            delegateQueue: nil
+        )
     }
 
     public init(
@@ -191,20 +198,88 @@ public actor SSEStreamClient {
         self.backoff = SSEBackoffPolicy(baseDelaySeconds: 1.0)
         self.silenceTimeoutSeconds = silenceTimeoutSeconds
         self.headerTimeoutSeconds = headerTimeoutSeconds
+        self.maxLineBufferBytes = Self.defaultMaxLineBufferBytes
+        self.makeSession = Self.makeDefaultSession
         if let session {
-            self.session = session
+            self.sessionLock = OSAllocatedUnfairLock(initialState: session)
             self.ownsSession = false
         } else {
-            self.session = Self.makeDefaultSession()
+            self.sessionLock = OSAllocatedUnfairLock(initialState: Self.makeDefaultSession())
             self.ownsSession = true
         }
     }
 
+    package init(
+        baseURL: URL,
+        token: String,
+        path: String,
+        extraHeaders: [String: String] = [:],
+        initialLastEventId: String? = nil,
+        silenceTimeoutSeconds: TimeInterval = 45,
+        headerTimeoutSeconds: TimeInterval = SSEStreamClient.defaultHeaderTimeoutSeconds,
+        maxLineBufferBytes: Int = SSEStreamClient.defaultMaxLineBufferBytes,
+        sessionFactory: (@Sendable () -> URLSession)? = nil,
+        session: URLSession? = nil
+    ) {
+        self.baseURL = baseURL
+        self.token = token
+        self.path = path
+        self.extraHeaders = extraHeaders
+        self.lastEventId = initialLastEventId
+        self.backoff = SSEBackoffPolicy(baseDelaySeconds: 1.0)
+        self.silenceTimeoutSeconds = silenceTimeoutSeconds
+        self.headerTimeoutSeconds = headerTimeoutSeconds
+        self.maxLineBufferBytes = max(1, maxLineBufferBytes)
+        let factory = sessionFactory ?? Self.makeDefaultSession
+        self.makeSession = factory
+        if let session {
+            self.sessionLock = OSAllocatedUnfairLock(initialState: session)
+            self.ownsSession = false
+        } else {
+            self.sessionLock = OSAllocatedUnfairLock(initialState: factory())
+            self.ownsSession = true
+        }
+    }
+
+    deinit {
+        if ownsSession {
+            let old = sessionLock.withLock { current -> URLSession? in
+                let prev = current
+                current = nil
+                return prev
+            }
+            old?.invalidateAndCancel()
+        }
+    }
+
+    private func currentOrCreateSession() -> URLSession {
+        if let existing = sessionLock.withLock({ $0 }) {
+            return existing
+        }
+        let fresh = makeSession()
+        sessionLock.withLock { $0 = fresh }
+        return fresh
+    }
+
+    private func invalidateOwnedSession() {
+        guard ownsSession else { return }
+        let old = sessionLock.withLock { current -> URLSession? in
+            let prev = current
+            current = nil
+            return prev
+        }
+        old?.invalidateAndCancel()
+    }
+
     private func rebuildSessionIfOwned() {
         guard ownsSession else { return }
-        let old = session
-        session = Self.makeDefaultSession()
-        old.invalidateAndCancel()
+        let fresh = makeSession()
+        let old = sessionLock.withLock { current -> URLSession? in
+            let prev = current
+            current = fresh
+            return prev
+        }
+        old?.invalidateAndCancel()
     }
 
     public func setHandlers(
@@ -243,6 +318,7 @@ public actor SSEStreamClient {
         let gen = streamGeneration
         streamTask?.cancel()
         streamTask = nil
+        invalidateOwnedSession()
         let handler = onState
         Task { [weak self] in
             guard await self?.isCurrentGeneration(gen) == true else { return }
@@ -326,6 +402,7 @@ public actor SSEStreamClient {
                 await onUnauthorized?()
                 return
             } catch {
+                guard isRunning && !isPaused && !Task.isCancelled && streamGeneration == gen else { return }
                 // Transient drop or timeout; rebuild session so retries never reuse a zombie socket.
                 isConnectedNow = false
                 rebuildSessionIfOwned()
@@ -382,7 +459,7 @@ public actor SSEStreamClient {
             req.setValue(v, forHTTPHeaderField: k)
         }
 
-        let activeSession = session
+        let activeSession = currentOrCreateSession()
         let request = req
         let delegate = SSEChunkDelegate()
         let task = activeSession.dataTask(with: request)
@@ -394,20 +471,25 @@ public actor SSEStreamClient {
         }
 
         let headerTimeoutNs = UInt64(max(1.0, headerTimeoutSeconds) * 1_000_000_000)
-        let response: URLResponse = try await withThrowingTaskGroup(of: URLResponse.self) { group in
-            group.addTask {
-                try await delegate.waitForResponse()
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: headerTimeoutNs)
-                throw RokBotError.network("SSE header timeout")
-            }
-            guard let first = try await group.next() else {
+        let response: URLResponse = try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: URLResponse.self) { group in
+                group.addTask {
+                    try await delegate.waitForResponse()
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: headerTimeoutNs)
+                    throw RokBotError.network("SSE header timeout")
+                }
+                guard let first = try await group.next() else {
+                    group.cancelAll()
+                    throw RokBotError.network("SSE header timeout")
+                }
                 group.cancelAll()
-                throw RokBotError.network("SSE header timeout")
+                return first
             }
-            group.cancelAll()
-            return first
+        } onCancel: {
+            delegate.cancel()
+            task.cancel()
         }
         guard streamGeneration == gen, !Task.isCancelled else {
             throw CancellationError()
@@ -428,12 +510,15 @@ public actor SSEStreamClient {
 
         let dataStream = delegate.makeDataStream()
         let watchdog = SilenceWatchdog(timeout: silenceTimeoutSeconds)
+        let timedOutByWatchdog = OSAllocatedUnfairLock(initialState: false)
         let readTask = Task {
             try await self.consumeChunks(from: dataStream, watchdog: watchdog, generation: gen)
         }
         let watchdogTask = Task {
             let timedOut = await watchdog.waitForTimeout()
             if timedOut {
+                timedOutByWatchdog.withLock { $0 = true }
+                delegate.cancel()
                 task.cancel()
                 readTask.cancel()
             }
@@ -445,7 +530,18 @@ public actor SSEStreamClient {
             watchdogTask.cancel()
         }
 
-        try await readTask.value
+        do {
+            try await withTaskCancellationHandler {
+                try await readTask.value
+            } onCancel: {
+                delegate.cancel()
+                task.cancel()
+                readTask.cancel()
+                watchdogTask.cancel()
+            }
+        } catch is CancellationError where !Task.isCancelled && streamGeneration == gen && timedOutByWatchdog.withLock({ $0 }) {
+            throw RokBotError.network("SSE silence timeout")
+        }
     }
 
     private func consumeChunks(
@@ -465,11 +561,16 @@ public actor SSEStreamClient {
             var startIdx = chunk.startIndex
             let endIdx = chunk.endIndex
             while startIdx < endIdx, let nlIdx = chunk[startIdx..<endIdx].firstIndex(of: 0x0A) {
+                let lineSegment = chunk[startIdx..<nlIdx]
+                if lineBuffer.count + lineSegment.count > maxLineBufferBytes {
+                    lineBuffer.removeAll(keepingCapacity: false)
+                    throw RokBotError.invalidResponse("SSE line exceeded \(maxLineBufferBytes) bytes")
+                }
                 let lineData: Data
                 if lineBuffer.isEmpty {
-                    lineData = Data(chunk[startIdx..<nlIdx])
+                    lineData = Data(lineSegment)
                 } else {
-                    lineBuffer.append(contentsOf: chunk[startIdx..<nlIdx])
+                    lineBuffer.append(contentsOf: lineSegment)
                     lineData = lineBuffer
                     lineBuffer.removeAll(keepingCapacity: true)
                 }
@@ -480,7 +581,12 @@ public actor SSEStreamClient {
                 startIdx = chunk.index(after: nlIdx)
             }
             if startIdx < endIdx {
-                lineBuffer.append(contentsOf: chunk[startIdx..<endIdx])
+                let remaining = chunk[startIdx..<endIdx]
+                if lineBuffer.count + remaining.count > maxLineBufferBytes {
+                    lineBuffer.removeAll(keepingCapacity: false)
+                    throw RokBotError.invalidResponse("SSE line exceeded \(maxLineBufferBytes) bytes")
+                }
+                lineBuffer.append(contentsOf: remaining)
             }
         }
 
@@ -521,7 +627,11 @@ public actor SSEStreamClient {
     }
 }
 
-private final class SSEChunkDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+package final class SSEChunkDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    package override init() {
+        super.init()
+    }
+
     private struct State {
         var response: URLResponse?
         var responseError: Error?
@@ -612,7 +722,23 @@ private final class SSEChunkDelegate: NSObject, URLSessionDataDelegate, @uncheck
         pending.1?.finish(throwing: CancellationError())
     }
 
-    func urlSession(
+    package func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(
+            RedirectSanitizingSessionDelegate.sanitizedRedirectRequest(
+                for: task,
+                response: response,
+                newRequest: request
+            )
+        )
+    }
+
+    package func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
@@ -628,7 +754,7 @@ private final class SSEChunkDelegate: NSObject, URLSessionDataDelegate, @uncheck
         completionHandler(.allow)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    package func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !data.isEmpty else { return }
         let cont: AsyncThrowingStream<Data, Error>.Continuation? = lock.withLock { state in
             if let sCont = state.streamContinuation {
@@ -642,7 +768,7 @@ private final class SSEChunkDelegate: NSObject, URLSessionDataDelegate, @uncheck
         cont?.yield(data)
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    package func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let pending: (CheckedContinuation<URLResponse, Error>?, AsyncThrowingStream<Data, Error>.Continuation?) = lock.withLock { state in
             state.completed = true
             state.completionError = error

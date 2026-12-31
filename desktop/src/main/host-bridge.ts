@@ -613,7 +613,33 @@ export class HostBridge {
   private readonly streams = new Map<'events' | 'notifications', ManagedSseStream>();
   private readonly streamStates = new Map<'events' | 'notifications', HostConnectionState>();
   private readonly inflightRequests = new Map<string, AbortController>();
+  private static readonly MAX_VNC_TICKET_CACHE_ENTRIES = 128;
   private readonly vncTicketCache = new Map<string, string>();
+
+  private setCachedVncTicket(key: string, ticket: string): void {
+    if (this.vncTicketCache.has(key)) {
+      this.vncTicketCache.delete(key);
+    }
+    this.vncTicketCache.set(key, ticket);
+    while (this.vncTicketCache.size > HostBridge.MAX_VNC_TICKET_CACHE_ENTRIES) {
+      const oldestKey = this.vncTicketCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.vncTicketCache.delete(oldestKey);
+    }
+  }
+
+  private getCachedVncTicket(key: string): string | undefined {
+    const ticket = this.vncTicketCache.get(key);
+    if (ticket !== undefined) {
+      this.vncTicketCache.delete(key);
+      this.vncTicketCache.set(key, ticket);
+    }
+    return ticket;
+  }
+
+  clearVncTicketCache(): void {
+    this.vncTicketCache.clear();
+  }
   private readonly voiceWsProxy = new VoiceWsProxy();
   private subscribedChannels = new Set<string>();
   private foreground = true;
@@ -645,6 +671,9 @@ export class HostBridge {
   private async confirmAuthInvalid(accountId: string, baseUrl: string, token: string): Promise<void> {
     if (!this.onAuthInvalid || this.verifyingAuthAccountId === accountId) return;
     this.verifyingAuthAccountId = accountId;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10_000);
+    timer.unref?.();
     try {
       const checkRes = await this.fetchImpl(`${baseUrl.replace(/\/+$/, '')}/connect/status`, {
         method: 'GET',
@@ -652,13 +681,15 @@ export class HostBridge {
           Authorization: `Bearer ${token}`,
           'x-rokbot-client': `rokbot-desktop/${this.clientVersion}`,
         },
+        signal: ctrl.signal,
       });
       if (checkRes.status === 401) {
         this.onAuthInvalid(accountId);
       }
     } catch {
-      // Network error while verifying 401 -> do not falsely force-logout user.
+      // Network error or timeout while verifying 401 -> do not falsely force-logout user.
     } finally {
+      clearTimeout(timer);
       if (this.verifyingAuthAccountId === accountId) {
         this.verifyingAuthAccountId = null;
       }
@@ -1651,7 +1682,7 @@ export class HostBridge {
       }
     }
     if (slotMatch?.[1] && ticket) {
-      this.vncTicketCache.set(`${finalUrl.origin}|${slotMatch[1]}`, ticket);
+      this.setCachedVncTicket(`${finalUrl.origin}|${slotMatch[1]}`, ticket);
     }
 
     return finalUrl.toString();
@@ -1708,10 +1739,11 @@ export class HostBridge {
     if (!allowedOrigins.has(normalizedOrigin)) return null;
 
     const urlTicket = target.searchParams.get('ticket');
+    const cacheKey = `${normalizedOrigin}|${slot}`;
     if (urlTicket) {
-      this.vncTicketCache.set(`${normalizedOrigin}|${slot}`, urlTicket);
+      this.setCachedVncTicket(cacheKey, urlTicket);
     }
-    const cachedTicket = urlTicket || this.vncTicketCache.get(`${normalizedOrigin}|${slot}`);
+    const cachedTicket = urlTicket || this.getCachedVncTicket(cacheKey);
     if (cachedTicket) {
       return {
         cookie: `rokbot_vnc_${slot}=${cachedTicket}`,
@@ -1932,6 +1964,17 @@ export class HostBridge {
     };
   }
 
+  private isAllowedVoiceWsPathname(pathname: string): boolean {
+    const normalized = pathname.replace(/\/+$/, '') || '/';
+    return (
+      normalized === '/local/voice/realtime' ||
+      normalized === '/local/voice/ws' ||
+      normalized === '/ws/voice' ||
+      normalized === '/voice/ws' ||
+      normalized === '/voice'
+    );
+  }
+
   /**
    * Registers a Host-issued Voice WebSocket URL behind the local loopback relay so:
    * - `Origin` is rewritten to the upstream origin (avoiding `rokbot-app://app` 403 rejections).
@@ -1946,14 +1989,27 @@ export class HostBridge {
       throw buildRpcError(401, { error: 'Not paired with a RokBot Host' }, 'Not paired with a RokBot Host');
     }
     let parsed: URL;
+    let decodedPathname: string;
     const trimmed = rawUrl.trim();
-    if (trimmed.startsWith('/')) {
-      parsed = new URL(trimmed, creds.account.gatewayUrl);
-    } else {
-      parsed = new URL(trimmed);
+    if (trimmed.startsWith('//') || trimmed.includes('\\') || trimmed.includes('..')) {
+      throw buildRpcError(400, { error: 'Invalid voice WebSocket URL' }, 'Invalid voice WebSocket URL');
+    }
+    try {
+      parsed = trimmed.startsWith('/') ? new URL(trimmed, creds.account.gatewayUrl) : new URL(trimmed);
+      decodedPathname = decodeURIComponent(parsed.pathname);
+    } catch {
+      throw buildRpcError(400, { error: 'Invalid voice WebSocket URL' }, 'Invalid voice WebSocket URL');
     }
     if (!['ws:', 'wss:', 'http:', 'https:'].includes(parsed.protocol)) {
       throw buildRpcError(400, { error: 'Invalid voice WebSocket protocol' }, 'Invalid voice WebSocket protocol');
+    }
+    if (
+      decodedPathname.includes('..') ||
+      decodedPathname.includes('\\') ||
+      !this.isAllowedVoiceWsPathname(parsed.pathname) ||
+      !this.isAllowedVoiceWsPathname(decodedPathname)
+    ) {
+      throw buildRpcError(400, { error: 'Invalid voice WebSocket path' }, 'Invalid voice WebSocket path');
     }
     const effective = this.resolveEffectiveBaseUrl(creds.account);
     const primaryBase = new URL(effective.url);

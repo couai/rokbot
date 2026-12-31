@@ -45,6 +45,8 @@ export interface AgyEmbeddedHealth {
 const DEFAULT_VERSION = '1.1.0-embedded';
 const HUB_CACHE_TTL_MS = 1_500;
 const PORTS_CACHE_TTL_MS = 3_000;
+const DEFAULT_UPGRADE_CONNECT_TIMEOUT_MS = 10_000;
+export const MAX_AGY_EMBEDDED_BUFFER_BYTES = 16 * 1024 * 1024;
 const LAN_PRIVATE_RE =
   /^(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|[a-z0-9][a-z0-9.-]*\.(?:local|lan))$/i;
 const IGNORED_PORT_CMD_RE =
@@ -319,6 +321,48 @@ function readJsonBody(req: http.IncomingMessage, maxBytes = 64 * 1024): Promise<
   });
 }
 
+function readCappedHttpResponse(
+  proxyRes: http.IncomingMessage,
+  proxyReq: http.ClientRequest,
+  maxBytes: number,
+  onSuccess: (buf: Buffer) => void,
+  onError: (err: Error, tooLarge: boolean) => void,
+): void {
+  let settled = false;
+  const fail = (err: Error, tooLarge: boolean) => {
+    if (settled) return;
+    settled = true;
+    proxyRes.destroy();
+    proxyReq.destroy();
+    onError(err, tooLarge);
+  };
+  const declared = Number(proxyRes.headers['content-length'] ?? '0');
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    fail(new Error(`Upstream response exceeded ${maxBytes} bytes`), true);
+    return;
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  proxyRes.on('data', (c: Buffer) => {
+    if (settled) return;
+    total += c.length;
+    if (total > maxBytes) {
+      chunks.length = 0;
+      fail(new Error(`Upstream response exceeded ${maxBytes} bytes`), true);
+      return;
+    }
+    chunks.push(c);
+  });
+  proxyRes.on('end', () => {
+    if (settled) return;
+    settled = true;
+    onSuccess(Buffer.concat(chunks));
+  });
+  proxyRes.on('error', (err) => {
+    fail(err, false);
+  });
+}
+
 function buildLanShim(hostPort: string): string {
   return `<script>(function(){
   var HP=${JSON.stringify(hostPort)},BASE='/__lan/'+HP;
@@ -338,6 +382,9 @@ export interface AgyEmbeddedProxyOptions {
   overridesPath?: string;
   version?: string;
   verifyDesktopProcess?: boolean;
+  maxBufferedResponseBytes?: number;
+  upgradeConnectTimeoutMs?: number;
+  trustedOrigins?: string[];
 }
 
 export class AgyEmbeddedProxy {
@@ -348,6 +395,9 @@ export class AgyEmbeddedProxy {
   private readonly overridesPath?: string;
   private readonly version: string;
   private readonly verifyDesktopProcess?: boolean;
+  private readonly maxBufferedResponseBytes: number;
+  private readonly upgradeConnectTimeoutMs: number;
+  private readonly trustedOrigins: Set<string>;
 
   private server: http.Server | null = null;
   private actualPort = 0;
@@ -375,6 +425,11 @@ export class AgyEmbeddedProxy {
     this.overridesPath = opts.overridesPath;
     this.version = opts.version ?? DEFAULT_VERSION;
     this.verifyDesktopProcess = opts.verifyDesktopProcess;
+    this.maxBufferedResponseBytes = opts.maxBufferedResponseBytes ?? MAX_AGY_EMBEDDED_BUFFER_BYTES;
+    this.upgradeConnectTimeoutMs = Math.max(50, opts.upgradeConnectTimeoutMs ?? DEFAULT_UPGRADE_CONNECT_TIMEOUT_MS);
+    this.trustedOrigins = new Set(
+      (opts.trustedOrigins ?? []).map((o) => o.trim().replace(/\/+$/, '')).filter(Boolean),
+    );
   }
 
   get port(): number {
@@ -636,9 +691,13 @@ export class AgyEmbeddedProxy {
             reject(new Error(`hub ${urlPath} returned HTTP ${pr.statusCode}`));
             return;
           }
-          const chunks: Buffer[] = [];
-          pr.on('data', (c: Buffer) => chunks.push(c));
-          pr.on('end', () => resolve(Buffer.concat(chunks)));
+          readCappedHttpResponse(
+            pr,
+            r,
+            this.maxBufferedResponseBytes,
+            (buf) => resolve(buf),
+            (err) => reject(err),
+          );
         },
       );
       r.on('timeout', () => r.destroy(new Error('hub timeout')));
@@ -748,6 +807,85 @@ export class AgyEmbeddedProxy {
 </html>`;
   }
 
+  private validateLocalRequestHeaders(
+    req: http.IncomingMessage,
+    opts?: { allowCrossPortLoopbackOrigin?: boolean },
+  ): string | null {
+    const rawHost = req.headers.host;
+    if (Array.isArray(rawHost)) {
+      return 'Forbidden Host header';
+    }
+    const hostHdr = typeof rawHost === 'string' ? rawHost.trim() : '';
+    if (hostHdr) {
+      const hm = hostHdr.match(/^(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i);
+      if (!hm) {
+        return 'Forbidden Host header';
+      }
+      if (hm[2] && this.actualPort > 0 && Number(hm[2]) !== this.actualPort) {
+        return 'Forbidden Host header';
+      }
+    }
+    const rawOrigin = req.headers.origin;
+    if (Array.isArray(rawOrigin)) {
+      return 'Forbidden Origin header';
+    }
+    const originHdr = typeof rawOrigin === 'string' ? rawOrigin.trim() : '';
+    if (!originHdr) return null;
+    if (originHdr === 'null') {
+      return 'Forbidden Origin header';
+    }
+    if (
+      originHdr.startsWith('file://') ||
+      originHdr.startsWith('app://') ||
+      originHdr.startsWith('rokbot-app://') ||
+      originHdr.startsWith('capacitor://')
+    ) {
+      return null;
+    }
+    try {
+      const parsedOrigin = new URL(originHdr);
+      if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+        return 'Forbidden Origin header';
+      }
+      if (this.trustedOrigins.has(parsedOrigin.origin)) {
+        return null;
+      }
+      const h = parsedOrigin.hostname.toLowerCase();
+      if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
+        return 'Forbidden cross-origin request';
+      }
+      if (!opts?.allowCrossPortLoopbackOrigin && this.actualPort > 0) {
+        const originPort = Number(parsedOrigin.port || (parsedOrigin.protocol === 'https:' ? 443 : 80));
+        if (originPort !== this.actualPort) {
+          return 'Forbidden cross-origin request';
+        }
+      }
+    } catch {
+      return 'Forbidden Origin header';
+    }
+    return null;
+  }
+
+  private pipeReadStreamToResponse(stream: fs.ReadStream, res: http.ServerResponse): void {
+    const destroyStream = () => {
+      if (!stream.destroyed) stream.destroy();
+    };
+    stream.on('error', (err) => {
+      destroyStream();
+      if (!res.headersSent) {
+        res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end(err.message);
+      } else if (!res.writableEnded) {
+        res.destroy(err);
+      }
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) destroyStream();
+    });
+    res.on('error', destroyStream);
+    stream.pipe(res);
+  }
+
   private serveBrainFile(req: http.IncomingMessage, res: http.ServerResponse, filePath: string): void {
     const cors = {
       'access-control-allow-origin': '*',
@@ -791,7 +929,7 @@ export class AgyEmbeddedProxy {
         res.end();
         return;
       }
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      this.pipeReadStreamToResponse(fs.createReadStream(filePath, { start, end }), res);
       return;
     }
     res.writeHead(200, { ...baseHeaders, 'content-length': String(size) });
@@ -799,7 +937,7 @@ export class AgyEmbeddedProxy {
       res.end();
       return;
     }
-    fs.createReadStream(filePath).pipe(res);
+    this.pipeReadStreamToResponse(fs.createReadStream(filePath), res);
   }
 
   private proxyLanHttp(req: http.IncomingMessage, res: http.ServerResponse, lan: { host: string; port: number; hostPort: string; rest: string }): void {
@@ -809,7 +947,16 @@ export class AgyEmbeddedProxy {
     delete headers.referer;
     delete headers['x-codeium-csrf-token'];
     delete headers['authorization'];
+    delete headers['cookie'];
     headers['accept-encoding'] = 'identity';
+    let upstreamRes: http.IncomingMessage | null = null;
+    let cleanedUp = false;
+    const cleanupUpstream = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (upstreamRes && !upstreamRes.destroyed) upstreamRes.destroy();
+      if (!proxyReq.destroyed) proxyReq.destroy();
+    };
     const proxyReq = http.request(
       {
         host: lan.host,
@@ -820,6 +967,7 @@ export class AgyEmbeddedProxy {
         timeout: 15_000,
       },
       (proxyRes) => {
+        upstreamRes = proxyRes;
         const ct = String(proxyRes.headers['content-type'] ?? '').toLowerCase();
         const outHeaders: Record<string, string | string[] | undefined> = { ...proxyRes.headers };
         delete outHeaders['content-security-policy'];
@@ -833,44 +981,76 @@ export class AgyEmbeddedProxy {
           }
         }
         if (ct.includes('text/html')) {
-          const chunks: Buffer[] = [];
-          proxyRes.on('data', (c: Buffer) => chunks.push(c));
-          proxyRes.on('end', () => {
-            const pref = `/__lan/${lan.hostPort}/`;
-            let body = Buffer.concat(chunks).toString('utf8');
-            body = body.replace(
-              /(\b(?:src|href|action|poster|data-src)\s*=\s*)(["'])\/(?!\/|__lan\/)([^"']*)\2/gi,
-              (_m, a: string, q: string, rest: string) => `${a}${q}${pref}${rest}${q}`,
-            );
-            const shim = buildLanShim(lan.hostPort);
-            const hi = body.search(/<head[^>]*>/i);
-            body = hi >= 0 ? body.slice(0, body.indexOf('>', hi) + 1) + shim + body.slice(body.indexOf('>', hi) + 1) : shim + body;
-            const buf = Buffer.from(body, 'utf8');
-            outHeaders['content-length'] = String(buf.length);
-            delete outHeaders['transfer-encoding'];
-            delete outHeaders['content-encoding'];
-            res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
-            res.end(buf);
-          });
+          readCappedHttpResponse(
+            proxyRes,
+            proxyReq,
+            this.maxBufferedResponseBytes,
+            (rawBuf) => {
+              const pref = `/__lan/${lan.hostPort}/`;
+              let body = rawBuf.toString('utf8');
+              body = body.replace(
+                /(\b(?:src|href|action|poster|data-src)\s*=\s*)(["'])\/(?!\/|__lan\/)([^"']*)\2/gi,
+                (_m, a: string, q: string, rest: string) => `${a}${q}${pref}${rest}${q}`,
+              );
+              const shim = buildLanShim(lan.hostPort);
+              const hi = body.search(/<head[^>]*>/i);
+              body = hi >= 0 ? body.slice(0, body.indexOf('>', hi) + 1) + shim + body.slice(body.indexOf('>', hi) + 1) : shim + body;
+              const buf = Buffer.from(body, 'utf8');
+              outHeaders['content-length'] = String(buf.length);
+              delete outHeaders['transfer-encoding'];
+              delete outHeaders['content-encoding'];
+              if (!res.headersSent) {
+                res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+              }
+              res.end(buf);
+            },
+            (err) => {
+              if (!res.headersSent) {
+                sendJson(res, 502, { ok: false, error: err.message });
+              } else if (!res.writableEnded) {
+                res.end();
+              }
+            },
+          );
           return;
         }
         res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+        proxyRes.on('error', (err) => {
+          cleanupUpstream();
+          if (!res.writableEnded) res.destroy(err);
+        });
         proxyRes.pipe(res);
       },
     );
+    proxyReq.on('timeout', () => {
+      proxyReq.destroy(new Error('LAN upstream timeout'));
+    });
     proxyReq.on('error', (err) => {
+      cleanupUpstream();
       if (!res.headersSent) {
         sendJson(res, 502, { ok: false, error: err.message });
-      } else {
-        res.end();
+      } else if (!res.writableEnded) {
+        res.destroy(err);
       }
     });
+    res.on('close', () => {
+      if (!res.writableEnded) cleanupUpstream();
+    });
+    res.on('error', cleanupUpstream);
+    req.on('error', cleanupUpstream);
     req.pipe(proxyReq);
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const rawUrl = req.url || '/';
     const staticPath = rawUrl.split('?')[0] || '/';
+    const headerErr = this.validateLocalRequestHeaders(req, {
+      allowCrossPortLoopbackOrigin: staticPath === '/__agy_health',
+    });
+    if (headerErr) {
+      sendJson(res, 403, { ok: false, error: headerErr });
+      return;
+    }
 
     if (staticPath === '/__agy_health') {
       sendJson(res, 200, this.getHealth());
@@ -979,6 +1159,14 @@ export class AgyEmbeddedProxy {
 
     const reqLang = getLangFromCookie(req.headers.cookie);
     const headers = rewriteHubHeaders(req.headers, hub);
+    let hubRes: http.IncomingMessage | null = null;
+    let hubCleaned = false;
+    const cleanupHub = () => {
+      if (hubCleaned) return;
+      hubCleaned = true;
+      if (hubRes && !hubRes.destroyed) hubRes.destroy();
+      if (!proxyReq.destroyed) proxyReq.destroy();
+    };
     const proxyReq = http.request(
       {
         host: '127.0.0.1',
@@ -988,6 +1176,7 @@ export class AgyEmbeddedProxy {
         headers,
       },
       (proxyRes) => {
+        hubRes = proxyRes;
         const ct = String(proxyRes.headers['content-type'] ?? '').toLowerCase();
         const outHeaders: Record<string, string | string[] | undefined> = { ...proxyRes.headers };
         delete outHeaders['content-security-policy'];
@@ -995,22 +1184,35 @@ export class AgyEmbeddedProxy {
         delete outHeaders['strict-transport-security'];
         delete outHeaders['x-frame-options'];
         if (ct.includes('text/html')) {
-          const chunks: Buffer[] = [];
-          proxyRes.on('data', (c: Buffer) => chunks.push(c));
-          proxyRes.on('end', () => {
-            let body = Buffer.concat(chunks).toString('utf8');
-            body = body.replace(/"csrfToken"\s*:\s*"[^"]*"/, `"csrfToken":"${hub.csrfToken}"`);
-            if (reqLang === 'zh') {
-              body = body.replace(/<html\s+lang=["']en["']/i, '<html lang="zh-CN"');
-            }
-            const buf = Buffer.from(body, 'utf8');
-            outHeaders['content-length'] = String(buf.length);
-            outHeaders['cache-control'] = 'no-store';
-            delete outHeaders['transfer-encoding'];
-            delete outHeaders['content-encoding'];
-            res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
-            res.end(buf);
-          });
+          readCappedHttpResponse(
+            proxyRes,
+            proxyReq,
+            this.maxBufferedResponseBytes,
+            (rawBuf) => {
+              let body = rawBuf.toString('utf8');
+              body = body.replace(/"csrfToken"\s*:\s*"[^"]*"/, `"csrfToken":"${hub.csrfToken}"`);
+              if (reqLang === 'zh') {
+                body = body.replace(/<html\s+lang=["']en["']/i, '<html lang="zh-CN"');
+              }
+              const buf = Buffer.from(body, 'utf8');
+              outHeaders['content-length'] = String(buf.length);
+              outHeaders['cache-control'] = 'no-store';
+              delete outHeaders['transfer-encoding'];
+              delete outHeaders['content-encoding'];
+              if (!res.headersSent) {
+                res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+              }
+              res.end(buf);
+            },
+            (err) => {
+              if (!res.headersSent) {
+                res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+                res.end(`proxy error: ${err.message}`);
+              } else if (!res.writableEnded) {
+                res.end();
+              }
+            },
+          );
           return;
         }
         if (
@@ -1028,68 +1230,72 @@ export class AgyEmbeddedProxy {
         } else {
           res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
         }
-        proxyRes.pipe(res);
-        res.on('close', () => {
-          if (!res.writableEnded) proxyReq.destroy();
+        proxyRes.on('error', (err) => {
+          cleanupHub();
+          if (!res.writableEnded) res.destroy(err);
         });
+        proxyRes.pipe(res);
       },
     );
     proxyReq.on('error', (err) => {
       this.invalidateHubCache();
+      cleanupHub();
       if (!res.headersSent) {
         res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
         res.end(`proxy error: ${err.message}`);
-      } else {
-        res.end();
+      } else if (!res.writableEnded) {
+        res.destroy(err);
       }
     });
+    res.on('close', () => {
+      if (!res.writableEnded) cleanupHub();
+    });
+    res.on('error', cleanupHub);
+    req.on('error', cleanupHub);
     req.pipe(proxyReq);
   }
 
-  private handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
-    const rawUrl = req.url || '/';
-    if (rawUrl.startsWith('/__lan/')) {
-      const lan = parseLanTarget(rawUrl);
-      if (!lan) {
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        socket.destroy();
+  private bridgeUpgrade(
+    req: http.IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    targetHost: string,
+    targetPort: number,
+    targetPath: string,
+    headers: Record<string, string | string[] | undefined>,
+    onBackendError?: () => void,
+  ): void {
+    let connected = false;
+    let cleaned = false;
+    let closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanupBoth = () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (closeGraceTimer) {
+        clearTimeout(closeGraceTimer);
+        closeGraceTimer = null;
+      }
+      if (!backend.destroyed) backend.destroy();
+      if (!socket.destroyed) socket.destroy();
+    };
+
+    const backend = net.connect(targetPort, targetHost, () => {
+      if (cleaned || socket.destroyed) {
+        cleanupBoth();
         return;
       }
-      const backend = net.connect(lan.port, lan.host, () => {
-        const headers: Record<string, string | string[] | undefined> = { ...req.headers };
-        headers.host = lan.hostPort;
-        headers.origin = `http://${lan.hostPort}`;
-        delete headers['x-codeium-csrf-token'];
-        delete headers['authorization'];
-        let raw = `${req.method || 'GET'} ${lan.rest} HTTP/1.1\r\n`;
-        for (const [k, v] of Object.entries(headers)) {
-          if (v === undefined) continue;
-          if (Array.isArray(v)) {
-            for (const item of v) raw += `${k}: ${item}\r\n`;
-          } else {
-            raw += `${k}: ${v}\r\n`;
-          }
-        }
-        raw += '\r\n';
-        backend.write(raw);
-        if (head?.length) backend.write(head);
-        backend.pipe(socket);
-        socket.pipe(backend);
-      });
-      backend.on('error', () => socket.destroy());
-      socket.on('error', () => backend.destroy());
-      return;
-    }
-
-    const hub = this.getHub();
-    if (!hub) {
-      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    const backend = net.connect(hub.httpPort, '127.0.0.1', () => {
-      const headers = rewriteHubHeaders(req.headers, hub);
-      let raw = `${req.method || 'GET'} ${rawUrl} HTTP/1.1\r\n`;
+      connected = true;
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      let raw = `${req.method || 'GET'} ${targetPath} HTTP/1.1\r\n`;
       for (const [k, v] of Object.entries(headers)) {
         if (v === undefined) continue;
         if (Array.isArray(v)) {
@@ -1104,10 +1310,94 @@ export class AgyEmbeddedProxy {
       backend.pipe(socket);
       socket.pipe(backend);
     });
+
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      if (cleaned || connected) return;
+      onBackendError?.();
+      if (!backend.destroyed) backend.destroy(new Error('Upgrade connect timeout'));
+      if (!socket.destroyed) {
+        try {
+          socket.write('HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n');
+        } catch {
+          // ignore
+        }
+        socket.destroy();
+      }
+      cleaned = true;
+    }, this.upgradeConnectTimeoutMs);
+    connectTimer.unref?.();
+
     backend.on('error', () => {
-      this.invalidateHubCache();
-      socket.destroy();
+      onBackendError?.();
+      if (!connected && !socket.destroyed && !cleaned) {
+        try {
+          socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        } catch {
+          // ignore
+        }
+      }
+      cleanupBoth();
     });
-    socket.on('error', () => backend.destroy());
+    backend.on('close', () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (cleaned || socket.destroyed) return;
+      if (!connected || socket.writableLength === 0) {
+        cleanupBoth();
+        return;
+      }
+      if (!socket.writableEnded) {
+        try {
+          socket.end();
+        } catch {
+          cleanupBoth();
+          return;
+        }
+      }
+      closeGraceTimer = setTimeout(cleanupBoth, 500);
+      closeGraceTimer.unref?.();
+    });
+    socket.on('error', cleanupBoth);
+    socket.on('close', cleanupBoth);
+  }
+
+  private handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
+    const headerErr = this.validateLocalRequestHeaders(req);
+    if (headerErr) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const rawUrl = req.url || '/';
+    if (rawUrl.startsWith('/__lan/')) {
+      const lan = parseLanTarget(rawUrl);
+      if (!lan) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const headers: Record<string, string | string[] | undefined> = { ...req.headers };
+      headers.host = lan.hostPort;
+      headers.origin = `http://${lan.hostPort}`;
+      delete headers['x-codeium-csrf-token'];
+      delete headers['authorization'];
+      delete headers['cookie'];
+      this.bridgeUpgrade(req, socket, head, lan.host, lan.port, lan.rest, headers);
+      return;
+    }
+
+    const hub = this.getHub();
+    if (!hub) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const headers = rewriteHubHeaders(req.headers, hub);
+    this.bridgeUpgrade(req, socket, head, '127.0.0.1', hub.httpPort, rawUrl, headers, () => {
+      this.invalidateHubCache();
+    });
   }
 }

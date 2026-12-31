@@ -244,24 +244,46 @@ function parseSectionKey(raw: unknown): AnchoredSectionKey | null {
   return null;
 }
 
-export function parseAnchoredDeltaJson(raw: string): AnchoredSummaryDelta | null {
-  let cleaned = String(raw ?? '').trim();
-  if (!cleaned) return null;
-  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned);
-  if (fenceMatch?.[1]) cleaned = fenceMatch[1].trim();
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
+function tryParseJsonObjectSlice(text: string): Record<string, unknown> | null {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
   if (start < 0 || end <= start) return null;
-  cleaned = cleaned.slice(start, end + 1);
-
-  let parsed: Record<string, unknown>;
   try {
-    const val = JSON.parse(cleaned) as unknown;
-    if (!val || typeof val !== 'object' || Array.isArray(val)) return null;
-    parsed = val as Record<string, unknown>;
+    const val = JSON.parse(text.slice(start, end + 1)) as unknown;
+    return val && typeof val === 'object' && !Array.isArray(val)
+      ? (val as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
+}
+
+export function parseAnchoredDeltaJson(raw: string): AnchoredSummaryDelta | null {
+  const cleaned = String(raw ?? '').trim();
+  if (!cleaned) return null;
+
+  // Try parsing the outermost `{...}` JSON candidate first so fenced code blocks inside
+  // `"recent"` never truncate the JSON. Only strip outer fences when direct parsing fails.
+  let parsed = tryParseJsonObjectSlice(cleaned);
+  if (!parsed && cleaned.startsWith('```')) {
+    const anchoredFence = /^```(?:json)?\s*([\s\S]*)\s*```$/i.exec(cleaned);
+    if (anchoredFence?.[1]) {
+      parsed = tryParseJsonObjectSlice(anchoredFence[1].trim());
+    }
+  }
+  if (!parsed) {
+    const greedyFence = /```(?:json)?\s*([\s\S]*)```/i.exec(cleaned);
+    if (greedyFence?.[1]) {
+      parsed = tryParseJsonObjectSlice(greedyFence[1].trim());
+    }
+  }
+  if (!parsed) {
+    const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned);
+    if (fenceMatch?.[1]) {
+      parsed = tryParseJsonObjectSlice(fenceMatch[1].trim());
+    }
+  }
+  if (!parsed) return null;
 
   const rawOps = Array.isArray(parsed.ops)
     ? parsed.ops

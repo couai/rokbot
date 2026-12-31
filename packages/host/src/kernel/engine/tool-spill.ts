@@ -38,6 +38,175 @@ const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const SPILL_READ_MAX_BYTES = 32 * 1024;
 const SPILL_PAGE_BYTES = SPILL_READ_MAX_BYTES - 256;
 const SPILL_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
+const SPILL_STREAM_HIGH_WATER_MARK = 64 * 1024;
+const MAX_GREP_QUERY_CHARS = 256;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function readRegexQuantifier(
+  pattern: string,
+  index: number,
+): { len: number; isAnyQuantifier: boolean; isRepeating: boolean; isUnbounded: boolean } | null {
+  const ch = pattern[index];
+  if (ch === '*' || ch === '+' || ch === '?') {
+    const lazy = pattern[index + 1] === '?' ? 1 : 0;
+    const unbounded = ch === '*' || ch === '+';
+    return { len: 1 + lazy, isAnyQuantifier: true, isRepeating: unbounded, isUnbounded: unbounded };
+  }
+  if (ch === '{') {
+    const match = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(index));
+    if (match) {
+      const min = Number(match[1]);
+      const maxStr = match[2];
+      const max = maxStr === undefined ? min : maxStr === '' ? Infinity : Number(maxStr);
+      const lazy = pattern[index + match[0].length] === '?' ? 1 : 0;
+      return {
+        len: match[0].length + lazy,
+        isAnyQuantifier: max > 1 || min !== max,
+        isRepeating: max > 1,
+        isUnbounded: max === Infinity,
+      };
+    }
+  }
+  return null;
+}
+
+const DISJOINT_ATOM_PAIRS = new Set([
+  '\\w|\\s',
+  '\\s|\\w',
+  '\\d|\\s',
+  '\\s|\\d',
+  '\\w|\\W',
+  '\\W|\\w',
+  '\\d|\\D',
+  '\\D|\\d',
+  '\\s|\\S',
+  '\\S|\\s',
+]);
+
+function recordUnboundedQuantifier(atoms: string[], atom: string): boolean {
+  if (atoms.length >= 2) return true;
+  if (atoms.length === 1 && !DISJOINT_ATOM_PAIRS.has(`${atoms[0]!}|${atom}`)) {
+    return true;
+  }
+  atoms.push(atom);
+  return false;
+}
+
+interface RegexFrame {
+  hasQuantifier: boolean;
+  hasAlternation: boolean;
+  hasUnbounded: boolean;
+  unboundedAtoms: string[];
+  lastAtom: string | null;
+}
+
+function hasRegexDosHazard(pattern: string): boolean {
+  const stack: RegexFrame[] = [
+    { hasQuantifier: false, hasAlternation: false, hasUnbounded: false, unboundedAtoms: [], lastAtom: null },
+  ];
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    const top = stack[stack.length - 1]!;
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (next === undefined) return false;
+      if (!inCharClass) {
+        if ((next >= '1' && next <= '9') || next === 'k') return true;
+        top.lastAtom = `\\${next}`;
+      }
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') {
+        inCharClass = false;
+        top.lastAtom = 'CLASS';
+      }
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({
+        hasQuantifier: false,
+        hasAlternation: false,
+        hasUnbounded: false,
+        unboundedAtoms: [],
+        lastAtom: null,
+      });
+      if (pattern[i + 1] === '?') {
+        const rest = pattern.slice(i + 2);
+        if (rest.startsWith('<=') || rest.startsWith('<!')) i += 3;
+        else if (rest.startsWith(':') || rest.startsWith('=') || rest.startsWith('!')) i += 2;
+        else if (rest.startsWith('<')) {
+          const close = pattern.indexOf('>', i + 3);
+          if (close !== -1) i = close;
+        }
+      }
+      continue;
+    }
+    if (ch === '|') {
+      top.hasAlternation = true;
+      top.unboundedAtoms = [];
+      top.lastAtom = null;
+      continue;
+    }
+    if (ch === ')') {
+      if (stack.length <= 1) return false;
+      const group = stack.pop()!;
+      const parent = stack[stack.length - 1]!;
+      const quant = readRegexQuantifier(pattern, i + 1);
+      if (quant) {
+        if (quant.isRepeating && (group.hasQuantifier || group.hasAlternation)) return true;
+        i += quant.len;
+      }
+      if (group.hasQuantifier || quant?.isAnyQuantifier) {
+        parent.hasQuantifier = true;
+      }
+      if (group.hasUnbounded || quant?.isUnbounded) {
+        parent.hasUnbounded = true;
+        if (recordUnboundedQuantifier(parent.unboundedAtoms, 'GROUP')) return true;
+      }
+      parent.lastAtom = 'GROUP';
+      continue;
+    }
+    const quant = readRegexQuantifier(pattern, i);
+    if (quant) {
+      if (quant.isAnyQuantifier) {
+        top.hasQuantifier = true;
+      }
+      if (quant.isRepeating && quant.isUnbounded) {
+        top.hasUnbounded = true;
+        if (recordUnboundedQuantifier(top.unboundedAtoms, top.lastAtom ?? 'UNKNOWN')) return true;
+      }
+      top.lastAtom = null;
+      i += quant.len - 1;
+      continue;
+    }
+    top.lastAtom = ch;
+  }
+  return false;
+}
+
+/** Compile a grep query into a RegExp, falling back to literal matching on ReDoS hazards or syntax errors. */
+export function compileSafeGrepRegex(grepQuery: string, caseInsensitive?: boolean): RegExp {
+  const flags = caseInsensitive === false ? 'g' : 'gi';
+  const query = String(grepQuery ?? '');
+  if (query.length > MAX_GREP_QUERY_CHARS || hasRegexDosHazard(query)) {
+    return new RegExp(escapeRegExp(query.slice(0, MAX_GREP_QUERY_CHARS)), flags);
+  }
+  try {
+    return new RegExp(query, flags);
+  } catch {
+    return new RegExp(escapeRegExp(query), flags);
+  }
+}
 
 function sanitizeSegment(raw: string): string {
   const cleaned = String(raw || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -126,6 +295,54 @@ function* grepWindows(line: string, re: RegExp, first: RegExpExecArray) {
   }
 }
 
+export interface SpillReadOptions {
+  offset?: number;
+  limit?: number;
+  grep?: string;
+  caseInsensitive?: boolean;
+}
+
+function normalizeLimit(raw?: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 200;
+  return Math.max(1, Math.min(500, Math.floor(raw)));
+}
+
+function normalizeOffset(raw?: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 1;
+  return Math.max(1, Math.floor(raw));
+}
+
+function createGrepProcessor(
+  page: SpillPage,
+  grepQuery: string,
+  limit: number,
+  caseInsensitive?: boolean,
+) {
+  const re = compileSafeGrepRegex(grepQuery, caseInsensitive);
+  let matchCount = 0;
+  let full = false;
+  return {
+    processLine(line: string, lineNum: number) {
+      re.lastIndex = 0;
+      const first = re.exec(line);
+      if (!first) return;
+      matchCount++; // Preserve grep's count of matching physical lines.
+      if (full || page.rows.length >= limit) {
+        page.truncated = true;
+        return;
+      }
+      for (const window of grepWindows(line, re, first)) {
+        if (page.rows.length >= limit || !page.append(`${lineNum}: ${window}`)) {
+          full = page.truncated = true;
+          break;
+        }
+        if (window !== line) page.truncated = true;
+      }
+    },
+    getMatchCount: () => matchCount,
+  };
+}
+
 interface SpillDirectory {
   scannedAt: number;
   entries: Map<string, { mtimeMs: number; size: number }>;
@@ -192,6 +409,51 @@ export class ToolSpillStore {
     return record;
   }
 
+  private compressedPreviewPathFromSpillFile(file: string): string {
+    return file.endsWith('.txt') ? `${file.slice(0, -4)}.compressed.json` : `${file}.compressed.json`;
+  }
+
+  saveCompressedPreview(agentId: string, spillId: string, preview: string, isError: boolean): void {
+    const id = String(spillId ?? '').trim();
+    if (!SPILL_ID_RE.test(id) || !preview) return;
+    const dir = this.agentDir(agentId);
+    const candidate = path.resolve(dir, `${id}.compressed.json`);
+    if (!candidate.startsWith(dir + path.sep)) return;
+    const spillTxt = path.resolve(dir, `${id}.txt`);
+    const spillStat = fs.lstatSync(spillTxt, { throwIfNoEntry: false });
+    if (!spillStat || spillStat.isSymbolicLink() || !spillStat.isFile()) return;
+    fs.mkdirSync(dir, { recursive: true });
+    const existing = fs.lstatSync(candidate, { throwIfNoEntry: false });
+    if (existing?.isSymbolicLink() || (existing && !existing.isFile())) return;
+    fs.writeFileSync(candidate, JSON.stringify({ isError: Boolean(isError), preview }), 'utf8');
+  }
+
+  /** Read-only: replaying a compressed summary must never write or recreate files. */
+  findCompressedPreview(agentId: string, spillId: string, isError: boolean): string | undefined {
+    const id = String(spillId ?? '').trim();
+    if (!SPILL_ID_RE.test(id)) return undefined;
+    const dir = this.agentDir(agentId);
+    if (!fs.existsSync(dir)) return undefined;
+    const candidate = path.resolve(dir, `${id}.compressed.json`);
+    if (!candidate.startsWith(dir + path.sep)) return undefined;
+    const st = fs.lstatSync(candidate, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isFile()) return undefined;
+    try {
+      const realDir = fs.realpathSync(dir);
+      const realCandidate = fs.realpathSync(candidate);
+      if (!realCandidate.startsWith(realDir + path.sep)) return undefined;
+      const parsed = JSON.parse(fs.readFileSync(realCandidate, 'utf8')) as {
+        isError?: unknown;
+        preview?: unknown;
+      };
+      if (parsed.isError !== Boolean(isError)) return undefined;
+      if (typeof parsed.preview !== 'string' || !parsed.preview) return undefined;
+      return parsed.preview;
+    } catch {
+      return undefined;
+    }
+  }
+
   formatPreview(
     rawText: string,
     record: SpillRecord,
@@ -211,7 +473,7 @@ export class ToolSpillStore {
   read(
     agentId: string,
     spillId: string,
-    opts: { offset?: number; limit?: number; grep?: string; caseInsensitive?: boolean } = {},
+    opts: SpillReadOptions = {},
   ): SpillReadResult {
     const id = String(spillId ?? '').trim();
     if (!SPILL_ID_RE.test(id)) {
@@ -240,36 +502,13 @@ export class ToolSpillStore {
     const totalLines = lines.length;
     const totalBytes = st.size;
     const page = new SpillPage();
-    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 200)));
+    const limit = normalizeLimit(opts.limit);
 
     const grepQuery = typeof opts.grep === 'string' && opts.grep.length > 0 ? opts.grep : '';
     if (grepQuery) {
-      const flags = opts.caseInsensitive === false ? 'g' : 'gi';
-      let re: RegExp;
-      try {
-        re = new RegExp(grepQuery, flags);
-      } catch {
-        re = new RegExp(grepQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
-      }
-      let matchCount = 0;
-      let full = false;
+      const grep = createGrepProcessor(page, grepQuery, limit, opts.caseInsensitive);
       for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!;
-        re.lastIndex = 0;
-        const first = re.exec(line);
-        if (!first) continue;
-        matchCount++; // Preserve grep's count of matching physical lines.
-        if (full || page.rows.length >= limit) {
-          page.truncated = true;
-          continue;
-        }
-        for (const window of grepWindows(line, re, first)) {
-          if (page.rows.length >= limit || !page.append(`${i + 1}: ${window}`)) {
-            full = page.truncated = true;
-            break;
-          }
-          if (window !== line) page.truncated = true;
-        }
+        grep.processLine(lines[i]!, i + 1);
       }
       return {
         ok: true,
@@ -277,17 +516,173 @@ export class ToolSpillStore {
         content: page.rows.join('\n'),
         totalLines,
         totalBytes,
-        matchCount,
+        matchCount: grep.getMatchCount(),
         truncated: page.truncated,
       };
     }
 
-    const offset = Math.max(1, Math.floor(opts.offset ?? 1));
+    const offset = normalizeOffset(opts.offset);
     const startIdx = offset - 1;
     const endIdx = Math.min(totalLines, startIdx + limit);
     for (let i = startIdx; i < endIdx; i++) {
       if (!page.append(`${i + 1}: ${lines[i]}`)) break;
     }
+    return {
+      ok: true,
+      spillId: id,
+      content: page.rows.join('\n'),
+      totalLines,
+      totalBytes,
+      offset,
+      limit,
+      truncated: page.truncated || endIdx < totalLines,
+    };
+  }
+
+  async readAsync(
+    agentId: string,
+    spillId: string,
+    opts: SpillReadOptions = {},
+  ): Promise<SpillReadResult> {
+    const id = String(spillId ?? '').trim();
+    if (!SPILL_ID_RE.test(id)) {
+      return { ok: false, spillId: id, error: 'Invalid spillId format' };
+    }
+    const dir = this.agentDir(agentId);
+    let realDir: string;
+    try {
+      realDir = await fs.promises.realpath(dir);
+    } catch {
+      return { ok: false, spillId: id, error: `Spilled output not found: ${id}` };
+    }
+    const candidate = path.resolve(dir, `${id}.txt`);
+    if (!candidate.startsWith(dir + path.sep)) {
+      return { ok: false, spillId: id, error: `Spilled output not found: ${id}` };
+    }
+    let st: fs.Stats;
+    try {
+      st = await fs.promises.lstat(candidate);
+    } catch {
+      return { ok: false, spillId: id, error: `Spilled output not found: ${id}` };
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { ok: false, spillId: id, error: 'Invalid spilled output entry' };
+    }
+    let realCandidate: string;
+    try {
+      realCandidate = await fs.promises.realpath(candidate);
+    } catch {
+      return { ok: false, spillId: id, error: `Spilled output not found: ${id}` };
+    }
+    if (!realCandidate.startsWith(realDir + path.sep)) {
+      return { ok: false, spillId: id, error: 'Access denied to spilled output path' };
+    }
+
+    const totalBytes = st.size;
+    const page = new SpillPage();
+    const limit = normalizeLimit(opts.limit);
+    const grepQuery = typeof opts.grep === 'string' && opts.grep.length > 0 ? opts.grep : '';
+    const stream = fs.createReadStream(realCandidate, {
+      encoding: 'utf8',
+      highWaterMark: SPILL_STREAM_HIGH_WATER_MARK,
+    });
+
+    if (grepQuery) {
+      const grep = createGrepProcessor(page, grepQuery, limit, opts.caseInsensitive);
+      let lineIdx = 0;
+      let carry = '';
+      try {
+        for await (const chunk of stream as AsyncIterable<string>) {
+          let pos = 0;
+          while (true) {
+            const nl = chunk.indexOf('\n', pos);
+            if (nl === -1) {
+              carry = carry ? carry + chunk.slice(pos) : chunk.slice(pos);
+              break;
+            }
+            const slice = chunk.slice(pos, nl);
+            const line = carry ? carry + slice : slice;
+            carry = '';
+            pos = nl + 1;
+            grep.processLine(line, lineIdx + 1);
+            lineIdx++;
+          }
+        }
+      } finally {
+        stream.destroy();
+      }
+      grep.processLine(carry, lineIdx + 1);
+      const totalLines = lineIdx + 1;
+      return {
+        ok: true,
+        spillId: id,
+        content: page.rows.join('\n'),
+        totalLines,
+        totalBytes,
+        matchCount: grep.getMatchCount(),
+        truncated: page.truncated,
+      };
+    }
+
+    const offset = normalizeOffset(opts.offset);
+    const startIdx = offset - 1;
+    const endIdxTarget = startIdx + limit;
+    let pageDone = false;
+    let lineIdx = 0;
+    let carry = '';
+    let carryCapped = false;
+    try {
+      for await (const chunk of stream as AsyncIterable<string>) {
+        let pos = 0;
+        if (!pageDone) {
+          while (true) {
+            const nl = chunk.indexOf('\n', pos);
+            if (nl === -1) {
+              if (lineIdx >= startIdx && !carryCapped) {
+                carry = carry ? carry + chunk.slice(pos) : chunk.slice(pos);
+                if (carry.length > SPILL_READ_MAX_BYTES) {
+                  carry = truncateUtf16Safe(carry, SPILL_READ_MAX_BYTES);
+                  carryCapped = true;
+                }
+              }
+              pos = chunk.length;
+              break;
+            }
+            if (lineIdx >= startIdx) {
+              const line = carryCapped ? carry : carry ? carry + chunk.slice(pos, nl) : chunk.slice(pos, nl);
+              carry = '';
+              carryCapped = false;
+              if (!page.append(`${lineIdx + 1}: ${line}`)) {
+                pageDone = true;
+                lineIdx++;
+                pos = nl + 1;
+                break;
+              }
+            }
+            lineIdx++;
+            pos = nl + 1;
+            if (lineIdx >= endIdxTarget) {
+              pageDone = true;
+              break;
+            }
+          }
+        }
+        if (pageDone && pos < chunk.length) {
+          let idx = chunk.indexOf('\n', pos);
+          while (idx !== -1) {
+            lineIdx++;
+            idx = chunk.indexOf('\n', idx + 1);
+          }
+        }
+      }
+    } finally {
+      stream.destroy();
+    }
+    if (!pageDone && lineIdx >= startIdx && lineIdx < endIdxTarget) {
+      page.append(`${lineIdx + 1}: ${carry}`);
+    }
+    const totalLines = lineIdx + 1;
+    const endIdx = Math.min(totalLines, endIdxTarget);
     return {
       ok: true,
       spillId: id,
@@ -332,6 +727,7 @@ export class ToolSpillStore {
         const expired = this.maxAgeMs > 0 && now - oldest.mtimeMs > this.maxAgeMs;
         if (!expired && state.entries.size <= this.maxFilesPerAgent && state.totalBytes <= this.maxBytesPerAgent) break;
         fs.rmSync(file, { force: true });
+        fs.rmSync(this.compressedPreviewPathFromSpillFile(file), { force: true });
         state.entries.delete(file);
         state.totalBytes -= oldest.size;
       }

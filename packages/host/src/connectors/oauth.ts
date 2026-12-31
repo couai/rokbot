@@ -3,7 +3,13 @@ import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound } from '../util/http.js';
 import { newToken } from '../util/ids.js';
-import { assertSafeEndpointUrlSync, assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseText,
+  type DnsLookupFn,
+} from '../util/ssrf.js';
 import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from '../util/vault-crypto.js';
 import type { ComposioGatewayManager } from './composio.js';
 import { isHostOnlyConnectorMeta, type ConnectorsManager } from './manager.js';
@@ -103,8 +109,56 @@ export interface McpOAuthDiscoveryResult {
 
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const COMPLETED_STATE_TTL_MS = 2 * 60 * 1000;
+const MAX_PENDING_OAUTH_STATES = 500;
+const MAX_COMPLETED_OAUTH_STATES = 500;
+const OAUTH_DEFAULT_TIMEOUT_MS = 30_000;
+const OAUTH_MAX_RESPONSE_BYTES = 512 * 1024;
 const OAUTH_APPS_SCOPE = 'connector_oauth_apps';
 const DCR_CLIENTS_SCOPE = 'connector_dcr_clients';
+
+const BLOCKED_REDIRECT_SCHEMES = new Set([
+  'javascript:',
+  'data:',
+  'file:',
+  'vbscript:',
+  'blob:',
+  'about:',
+  'ftp:',
+]);
+
+export function validateOAuthRedirectUri(raw: string): URL {
+  if (typeof raw !== 'string') {
+    throw badRequest('redirectUri: invalid URL');
+  }
+  if (/[\r\n\0]/.test(raw)) {
+    throw badRequest('redirectUri: control characters are not allowed');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw badRequest('redirectUri: URL is required');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw badRequest('redirectUri: invalid URL');
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (BLOCKED_REDIRECT_SCHEMES.has(protocol)) {
+    throw badRequest(`redirectUri: unsupported scheme "${protocol}"`);
+  }
+  if (protocol === 'http:' || protocol === 'https:') {
+    if (!parsed.hostname) {
+      throw badRequest('redirectUri: missing hostname');
+    }
+    return parsed;
+  }
+  // Allow valid app custom schemes (e.g. rokbot://oauth/callback) per RFC 3986
+  if (!/^[a-z][a-z0-9+.-]*:$/.test(protocol) || (!parsed.host && !parsed.pathname)) {
+    throw badRequest(`redirectUri: invalid scheme "${protocol}"`);
+  }
+  return parsed;
+}
 
 export function generatePkcePair(): { codeVerifier: string; codeChallenge: string } {
   const codeVerifier = randomBytes(32).toString('base64url');
@@ -113,11 +167,19 @@ export function generatePkcePair(): { codeVerifier: string; codeChallenge: strin
 }
 
 export function validateOAuthEndpointUrl(raw: string, label: string): URL {
+  let parsed: URL;
   try {
-    return assertSafeEndpointUrlSync(raw, false);
+    parsed = assertSafeEndpointUrlSync(raw, false);
   } catch (err) {
     throw badRequest(`${label}: ${err instanceof Error ? err.message : 'invalid URL'}`);
   }
+  if (parsed.username || parsed.password) {
+    throw badRequest(`${label}: must not contain embedded credentials`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw badRequest(`${label}: must use https`);
+  }
+  return parsed;
 }
 
 function envPrefixForConnector(connectorId: string): string {
@@ -142,6 +204,43 @@ function parseResourceMetadataHeader(wwwAuth: string | null): string | null {
   const m = /resource_metadata\s*=\s*(?:"([^"]+)"|([^\s,;]+))/i.exec(wwwAuth);
   const url = (m?.[1] ?? m?.[2] ?? '').trim();
   return url || null;
+}
+
+const NATIVE_FETCH = globalThis.fetch;
+
+function isCustomFetchImpl(fetchImpl: FetchLike | undefined): boolean {
+  return Boolean(
+    fetchImpl &&
+      fetchImpl !== (globalThis.fetch as unknown as FetchLike) &&
+      fetchImpl !== (NATIVE_FETCH as unknown as FetchLike),
+  );
+}
+
+function wrapNoRedirectFetch(fetchFn: FetchLike): FetchLike {
+  return async (target, init = {}) => {
+    let res: Response;
+    try {
+      res = await fetchFn(target, { ...init, redirect: 'error' });
+    } catch (err) {
+      const causeMsg =
+        err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object' && 'message' in err.cause
+          ? String((err.cause as { message?: unknown }).message ?? '')
+          : '';
+      if (/unexpected redirect/i.test(causeMsg)) {
+        throw Object.assign(new Error(causeMsg || 'unexpected redirect'), {
+          cause: { message: causeMsg || 'unexpected redirect' },
+        });
+      }
+      throw err;
+    }
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Error(`unexpected redirect (HTTP ${res.status})`), {
+        cause: { message: 'unexpected redirect' },
+      });
+    }
+    return res;
+  };
 }
 
 export class OAuthPkceManager implements AccountTokenRefresher {
@@ -279,16 +378,34 @@ export class OAuthPkceManager implements AccountTokenRefresher {
 
   /* -------------- MCP OAuth 2.1 Discovery & DCR (RFC 9728/8414/7591) -------------- */
 
+  private async resolveSafeFetch(rawUrl: string): Promise<{ url: URL; fetchFn: FetchLike }> {
+    const { url, addresses } = await assertSafeFetchAddresses(rawUrl, false, this.lookupFn);
+    if (url.username || url.password) {
+      throw badRequest('OAuth endpoint URL must not contain embedded credentials');
+    }
+    if (url.protocol !== 'https:') {
+      throw badRequest('OAuth endpoint URL must use https');
+    }
+    if (isCustomFetchImpl(this.fetchImpl)) {
+      return { url, fetchFn: wrapNoRedirectFetch(this.fetchImpl) };
+    }
+    return { url, fetchFn: createPinnedFetch(addresses) as FetchLike };
+  }
+
   private async safeFetchJson(rawUrl: string): Promise<{ ok: boolean; status: number; headers: Headers; json: Record<string, unknown> | null }> {
-    await assertSafeFetchUrl(rawUrl, false, this.lookupFn);
-    const resp = await this.fetchImpl(rawUrl, {
+    const { url: safeUrl, fetchFn } = await this.resolveSafeFetch(rawUrl);
+    const resp = await fetchFn(safeUrl.toString(), {
       method: 'GET',
       headers: { Accept: 'application/json' },
       redirect: 'error',
+      signal: AbortSignal.timeout(OAUTH_DEFAULT_TIMEOUT_MS),
     });
     let json: Record<string, unknown> | null = null;
     try {
-      const text = await resp.text();
+      const { text } = await readBoundedResponseText(resp, OAUTH_MAX_RESPONSE_BYTES, {
+        throwOnExceed: true,
+        label: 'OAuth metadata response',
+      });
       if (text.trim()) {
         const parsed = JSON.parse(text);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -307,9 +424,11 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     redirectUri: string;
     clientName?: string;
   }): Promise<McpOAuthDiscoveryResult> {
+    validateOAuthRedirectUri(params.redirectUri);
     let parsedEndpoint: URL;
+    let probeFetchFn: FetchLike;
     try {
-      parsedEndpoint = await assertSafeFetchUrl(params.endpointUrl, false, this.lookupFn);
+      ({ url: parsedEndpoint, fetchFn: probeFetchFn } = await this.resolveSafeFetch(params.endpointUrl));
     } catch (err) {
       return { ok: false, reason: err instanceof Error ? err.message : 'Unsafe MCP endpoint URL' };
     }
@@ -320,7 +439,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
 
     // 1. Probe MCP endpoint for WWW-Authenticate resource_metadata hint
     try {
-      const probeResp = await this.fetchImpl(parsedEndpoint.toString(), {
+      const probeResp = await probeFetchFn(parsedEndpoint.toString(), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -333,8 +452,10 @@ export class OAuthPkceManager implements AccountTokenRefresher {
           params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'rokbot-host', version: '0.1.0' } },
         }),
         redirect: 'error',
+        signal: AbortSignal.timeout(OAUTH_DEFAULT_TIMEOUT_MS),
       });
       const hinted = parseResourceMetadataHeader(probeResp.headers.get('www-authenticate'));
+      void probeResp.body?.cancel().catch(() => {});
       if (hinted) candidateResourceMetaUrls.push(hinted);
     } catch {
       // continue to well-known probes
@@ -415,6 +536,9 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     try {
       validateOAuthEndpointUrl(authorizeUrl, 'authorizeUrl');
       validateOAuthEndpointUrl(tokenUrl, 'tokenUrl');
+      if (registrationUrl) {
+        validateOAuthEndpointUrl(registrationUrl, 'registrationUrl');
+      }
     } catch (err) {
       return { ok: false, resource, scopes, reason: err instanceof Error ? err.message : 'Unsafe discovered OAuth endpoint' };
     }
@@ -467,8 +591,8 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     }
 
     try {
-      await assertSafeFetchUrl(registrationUrl, false, this.lookupFn);
-      const regResp = await this.fetchImpl(registrationUrl, {
+      const { url: safeRegUrl, fetchFn: regFetchFn } = await this.resolveSafeFetch(registrationUrl);
+      const regResp = await regFetchFn(safeRegUrl.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({
@@ -479,9 +603,13 @@ export class OAuthPkceManager implements AccountTokenRefresher {
           token_endpoint_auth_method: preferredMethod,
         }),
         redirect: 'error',
+        signal: AbortSignal.timeout(OAUTH_DEFAULT_TIMEOUT_MS),
+      });
+      const { text: regText } = await readBoundedResponseText(regResp, OAUTH_MAX_RESPONSE_BYTES, {
+        throwOnExceed: true,
+        label: 'OAuth DCR response',
       });
       if (!regResp.ok) {
-        const errText = await regResp.text();
         return {
           ok: false,
           authorizeUrl,
@@ -489,10 +617,10 @@ export class OAuthPkceManager implements AccountTokenRefresher {
           registrationUrl,
           resource,
           scopes,
-          reason: `Dynamic Client Registration failed (${regResp.status}): ${errText.slice(0, 160)}`,
+          reason: `Dynamic Client Registration failed (${regResp.status}): ${regText.slice(0, 160)}`,
         };
       }
-      const regJson = (await regResp.json()) as Record<string, unknown>;
+      const regJson = JSON.parse(regText) as Record<string, unknown>;
       const clientId = String(regJson.client_id ?? '').trim();
       const clientSecret = typeof regJson.client_secret === 'string' && regJson.client_secret.trim()
         ? regJson.client_secret.trim()
@@ -570,7 +698,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     redirectUri: string;
     scopes?: string[];
   }): { state: string; codeChallenge: string; codeChallengeMethod: 'S256'; authorizeUrl: string } {
-    this.pruneExpired();
+    validateOAuthRedirectUri(params.redirectUri);
     const authUrl = validateOAuthEndpointUrl(params.authorizeUrl, 'authorizeUrl');
     if (params.tokenUrl) {
       validateOAuthEndpointUrl(params.tokenUrl, 'tokenUrl');
@@ -578,7 +706,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     const { codeVerifier, codeChallenge } = generatePkcePair();
     const state = newToken();
     const now = Date.now();
-    this.states.set(state, {
+    this.setPendingState({
       state,
       userId: params.userId,
       connectorId: params.connectorId,
@@ -637,10 +765,10 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     label?: string;
     returnTo?: string;
   }): { state: string } {
-    this.pruneExpired();
+    validateOAuthRedirectUri(params.redirectUri);
     const state = params.state || newToken();
     const now = Date.now();
-    this.states.set(state, {
+    this.setPendingState({
       state,
       userId: params.userId,
       connectorId: params.connectorId,
@@ -691,7 +819,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     const pending = this.states.get(state);
     if (pending) {
       this.states.delete(state);
-      this.completedStates.set(state, {
+      this.setCompletedState({
         state,
         userId: pending.userId,
         connectorId: pending.connectorId,
@@ -721,7 +849,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
       const expectedExtId = entry.connectedAccountId?.trim() || '';
       const queryExtId = params.connectedAccountId?.trim() || '';
       if (!expectedExtId) {
-        this.completedStates.set(params.state, {
+        this.setCompletedState({
           state: params.state,
           userId: entry.userId,
           connectorId: entry.connectorId,
@@ -732,7 +860,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
         throw badRequest('Composio connectedAccountId is missing from OAuth state');
       }
       if (queryExtId && queryExtId !== expectedExtId) {
-        this.completedStates.set(params.state, {
+        this.setCompletedState({
           state: params.state,
           userId: entry.userId,
           connectorId: entry.connectorId,
@@ -745,7 +873,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
       const extId = expectedExtId;
       let email: string | undefined;
       if (!this.composio || !this.composio.isEnabled()) {
-        this.completedStates.set(params.state, {
+        this.setCompletedState({
           state: params.state,
           userId: entry.userId,
           connectorId: entry.connectorId,
@@ -772,7 +900,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
         if (typeof stateObj?.email === 'string') email = stateObj.email;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        this.completedStates.set(params.state, {
+        this.setCompletedState({
           state: params.state,
           userId: entry.userId,
           connectorId: entry.connectorId,
@@ -809,7 +937,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
         }
       }
 
-      this.completedStates.set(params.state, {
+      this.setCompletedState({
         state: params.state,
         userId: entry.userId,
         connectorId: entry.connectorId,
@@ -828,7 +956,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     }
 
     if (!params.code.trim()) {
-      this.completedStates.set(params.state, {
+      this.setCompletedState({
         state: params.state,
         userId: entry.userId,
         connectorId: entry.connectorId,
@@ -839,112 +967,121 @@ export class OAuthPkceManager implements AccountTokenRefresher {
       throw badRequest('authorization code is required');
     }
 
-    let tokenPayload: Record<string, unknown> = {
-      accessToken: `oauth2-pkce-${newToken().slice(0, 16)}`,
-      refreshToken: `refresh-${newToken().slice(0, 16)}`,
-      tokenType: 'Bearer',
-      codeVerifierUsed: entry.codeVerifier,
-      expiresAtMs: Date.now() + 3600_000,
-    };
-
-    if (entry.tokenUrl && entry.clientId) {
-      try {
-        await assertSafeFetchUrl(entry.tokenUrl, false, this.lookupFn);
-      } catch (err) {
-        const msg = `tokenUrl blocked: ${err instanceof Error ? err.message : 'unsafe URL'}`;
-        this.completedStates.set(params.state, {
-          state: params.state,
-          userId: entry.userId,
-          connectorId: entry.connectorId,
-          status: 'error',
-          error: msg,
-          completedAtMs: Date.now(),
-        });
-        throw badRequest(msg);
-      }
-      const form = new URLSearchParams({
-        grant_type: 'authorization_code',
-        code: params.code,
-        redirect_uri: entry.redirectUri,
-        client_id: entry.clientId,
-        code_verifier: entry.codeVerifier,
+    if (!entry.tokenUrl || !entry.clientId) {
+      const msg = 'OAuth tokenUrl and clientId are required to complete authorization code exchange';
+      this.setCompletedState({
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'error',
+        error: msg,
+        completedAtMs: Date.now(),
       });
-      if (entry.resource) {
-        form.set('resource', entry.resource);
-      }
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      };
-      const authMethod: TokenEndpointAuthMethod =
-        entry.tokenEndpointAuthMethod ?? (entry.clientSecret ? 'client_secret_post' : 'none');
-      if (entry.clientSecret && authMethod === 'client_secret_basic') {
-        const basic = Buffer.from(`${entry.clientId}:${entry.clientSecret}`, 'utf8').toString('base64');
-        headers.Authorization = `Basic ${basic}`;
-      } else if (entry.clientSecret && authMethod === 'client_secret_post') {
-        form.set('client_secret', entry.clientSecret);
-      }
-
-      const resp = await this.fetchImpl(entry.tokenUrl, {
-        method: 'POST',
-        headers,
-        body: form.toString(),
-        redirect: 'error',
-      });
-      const rawText = await resp.text();
-      if (!resp.ok) {
-        const msg = `OAuth token exchange failed (${resp.status}): ${rawText.slice(0, 200)}`;
-        this.completedStates.set(params.state, {
-          state: params.state,
-          userId: entry.userId,
-          connectorId: entry.connectorId,
-          status: 'error',
-          error: msg,
-          completedAtMs: Date.now(),
-        });
-        throw badRequest(msg);
-      }
-      const tokJson = parseTokenResponseText(rawText, resp.headers.get('content-type') ?? '');
-      if (tokJson.ok === false || (typeof tokJson.error === 'string' && tokJson.error.trim())) {
-        const errCode = typeof tokJson.error === 'string' && tokJson.error.trim() ? tokJson.error.trim() : 'provider_error';
-        const msg = `OAuth token exchange failed: ${errCode}`;
-        this.completedStates.set(params.state, {
-          state: params.state,
-          userId: entry.userId,
-          connectorId: entry.connectorId,
-          status: 'error',
-          error: msg,
-          completedAtMs: Date.now(),
-        });
-        throw badRequest(msg);
-      }
-      const accessTok = typeof tokJson.access_token === 'string' ? tokJson.access_token.trim() : '';
-      if (!accessTok) {
-        const msg = `OAuth token response missing access_token`;
-        this.completedStates.set(params.state, {
-          state: params.state,
-          userId: entry.userId,
-          connectorId: entry.connectorId,
-          status: 'error',
-          error: msg,
-          completedAtMs: Date.now(),
-        });
-        throw badRequest(msg);
-      }
-      tokenPayload = {
-        accessToken: accessTok,
-        ...(typeof tokJson.refresh_token === 'string' ? { refreshToken: tokJson.refresh_token } : {}),
-        tokenType: String(tokJson.token_type ?? 'Bearer'),
-        expiresAtMs:
-          typeof tokJson.expires_in === 'number' ? Date.now() + tokJson.expires_in * 1000 : Date.now() + 3600_000,
-        tokenUrl: entry.tokenUrl,
-        clientId: entry.clientId,
-        ...(entry.clientSecret ? { clientSecret: entry.clientSecret } : {}),
-        tokenEndpointAuthMethod: authMethod,
-        ...(entry.resource ? { resource: entry.resource } : {}),
-        ...(entry.mcpEndpointUrl ? { mcpEndpointUrl: entry.mcpEndpointUrl } : {}),
-      };
+      throw badRequest(msg);
     }
+
+    let safeTokenUrl: URL;
+    let tokenFetchFn: FetchLike;
+    try {
+      ({ url: safeTokenUrl, fetchFn: tokenFetchFn } = await this.resolveSafeFetch(entry.tokenUrl));
+    } catch (err) {
+      const msg = `tokenUrl blocked: ${err instanceof Error ? err.message : 'unsafe URL'}`;
+      this.setCompletedState({
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'error',
+        error: msg,
+        completedAtMs: Date.now(),
+      });
+      throw badRequest(msg);
+    }
+    const form = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: params.code,
+      redirect_uri: entry.redirectUri,
+      client_id: entry.clientId,
+      code_verifier: entry.codeVerifier,
+    });
+    if (entry.resource) {
+      form.set('resource', entry.resource);
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    };
+    const authMethod: TokenEndpointAuthMethod =
+      entry.tokenEndpointAuthMethod ?? (entry.clientSecret ? 'client_secret_post' : 'none');
+    if (entry.clientSecret && authMethod === 'client_secret_basic') {
+      const basic = Buffer.from(`${entry.clientId}:${entry.clientSecret}`, 'utf8').toString('base64');
+      headers.Authorization = `Basic ${basic}`;
+    } else if (entry.clientSecret && authMethod === 'client_secret_post') {
+      form.set('client_secret', entry.clientSecret);
+    }
+
+    const resp = await tokenFetchFn(safeTokenUrl.toString(), {
+      method: 'POST',
+      headers,
+      body: form.toString(),
+      redirect: 'error',
+      signal: AbortSignal.timeout(OAUTH_DEFAULT_TIMEOUT_MS),
+    });
+    const { text: rawText } = await readBoundedResponseText(resp, OAUTH_MAX_RESPONSE_BYTES, {
+      throwOnExceed: true,
+      label: 'OAuth token response',
+    });
+    if (!resp.ok) {
+      const msg = `OAuth token exchange failed (${resp.status}): ${rawText.slice(0, 200)}`;
+      this.setCompletedState({
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'error',
+        error: msg,
+        completedAtMs: Date.now(),
+      });
+      throw badRequest(msg);
+    }
+    const tokJson = parseTokenResponseText(rawText, resp.headers.get('content-type') ?? '');
+    if (tokJson.ok === false || (typeof tokJson.error === 'string' && tokJson.error.trim())) {
+      const errCode = typeof tokJson.error === 'string' && tokJson.error.trim() ? tokJson.error.trim() : 'provider_error';
+      const msg = `OAuth token exchange failed: ${errCode}`;
+      this.setCompletedState({
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'error',
+        error: msg,
+        completedAtMs: Date.now(),
+      });
+      throw badRequest(msg);
+    }
+    const accessTok = typeof tokJson.access_token === 'string' ? tokJson.access_token.trim() : '';
+    if (!accessTok) {
+      const msg = `OAuth token response missing access_token`;
+      this.setCompletedState({
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'error',
+        error: msg,
+        completedAtMs: Date.now(),
+      });
+      throw badRequest(msg);
+    }
+    const tokenPayload: Record<string, unknown> = {
+      accessToken: accessTok,
+      ...(typeof tokJson.refresh_token === 'string' ? { refreshToken: tokJson.refresh_token } : {}),
+      tokenType: String(tokJson.token_type ?? 'Bearer'),
+      expiresAtMs:
+        typeof tokJson.expires_in === 'number' ? Date.now() + tokJson.expires_in * 1000 : Date.now() + 3600_000,
+      tokenUrl: entry.tokenUrl,
+      clientId: entry.clientId,
+      ...(entry.clientSecret ? { clientSecret: entry.clientSecret } : {}),
+      tokenEndpointAuthMethod: authMethod,
+      ...(entry.resource ? { resource: entry.resource } : {}),
+      ...(entry.mcpEndpointUrl ? { mcpEndpointUrl: entry.mcpEndpointUrl } : {}),
+    };
 
     const entryUser = this.db.getUserById(entry.userId);
     const account = this.connectors.addAccount(entry.connectorId, {
@@ -980,7 +1117,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
         .catch(() => {});
     }
 
-    this.completedStates.set(params.state, {
+    this.setCompletedState({
       state: params.state,
       userId: entry.userId,
       connectorId: entry.connectorId,
@@ -1001,9 +1138,12 @@ export class OAuthPkceManager implements AccountTokenRefresher {
   }
 
   async ensureFreshAccountToken(params: AccountTokenRequest): Promise<void> {
-    const acct = this.connectors.listAccounts(params.connectorId).find((a) => a.id === params.accountId);
-    if (!acct || !acct.expiresAtMs) return;
-    if (acct.expiresAtMs - Date.now() > 60_000) return;
+    const row = this.db.db
+      .prepare('SELECT expires_at_ms FROM connector_accounts WHERE id = ? AND connector_id = ?')
+      .get(params.accountId, params.connectorId) as { expires_at_ms: number | null } | undefined;
+    if (!row || row.expires_at_ms === null || row.expires_at_ms === undefined) return;
+    const expiresAtMs = Number(row.expires_at_ms);
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs - Date.now() > 60_000) return;
     const creds = this.connectors.getAccountCredentials(params.accountId);
     if (typeof creds.refreshToken !== 'string' || !creds.refreshToken) return;
     await this.refreshAccountToken(params);
@@ -1075,8 +1215,10 @@ export class OAuthPkceManager implements AccountTokenRefresher {
       let nextExp = Date.now() + 3600_000;
 
       if (tokenUrl && clientId) {
+        let safeTokenUrl: URL;
+        let tokenFetchFn: FetchLike;
         try {
-          await assertSafeFetchUrl(tokenUrl, false, this.lookupFn);
+          ({ url: safeTokenUrl, fetchFn: tokenFetchFn } = await this.resolveSafeFetch(tokenUrl));
         } catch (err) {
           throw badRequest(`tokenUrl blocked: ${err instanceof Error ? err.message : 'unsafe URL'}`);
         }
@@ -1095,13 +1237,17 @@ export class OAuthPkceManager implements AccountTokenRefresher {
         } else if (clientSecret && authMethod === 'client_secret_post') {
           form.set('client_secret', clientSecret);
         }
-        const resp = await this.fetchImpl(tokenUrl, {
+        const resp = await tokenFetchFn(safeTokenUrl.toString(), {
           method: 'POST',
           headers,
           body: form.toString(),
           redirect: 'error',
+          signal: AbortSignal.timeout(OAUTH_DEFAULT_TIMEOUT_MS),
         });
-        const rawText = await resp.text();
+        const { text: rawText } = await readBoundedResponseText(resp, OAUTH_MAX_RESPONSE_BYTES, {
+          throwOnExceed: true,
+          label: 'OAuth refresh response',
+        });
         if (!resp.ok) {
           throw badRequest(`OAuth token refresh failed (${resp.status})`);
         }
@@ -1144,6 +1290,32 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     } finally {
       this.inflightRefreshes.delete(accountId);
     }
+  }
+
+  private setPendingState(entry: PendingOAuthState): void {
+    this.pruneExpired();
+    if (this.states.has(entry.state)) {
+      this.states.delete(entry.state);
+    }
+    while (this.states.size >= MAX_PENDING_OAUTH_STATES) {
+      const oldestKey = this.states.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.states.delete(oldestKey);
+    }
+    this.states.set(entry.state, entry);
+  }
+
+  private setCompletedState(entry: CompletedOAuthState): void {
+    this.pruneExpired();
+    if (this.completedStates.has(entry.state)) {
+      this.completedStates.delete(entry.state);
+    }
+    while (this.completedStates.size >= MAX_COMPLETED_OAUTH_STATES) {
+      const oldestKey = this.completedStates.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.completedStates.delete(oldestKey);
+    }
+    this.completedStates.set(entry.state, entry);
   }
 
   private pruneExpired(): void {

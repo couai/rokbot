@@ -92,6 +92,7 @@ export class TeachDesktopCaptureController {
   private lastNote: string | null = null;
   private inFlight = false;
   private epoch = 0;
+  private activeCaptureToken = 0;
 
   constructor(opts: TeachDesktopCaptureOptions) {
     this.captureScreenFn = opts.captureScreen;
@@ -108,6 +109,8 @@ export class TeachDesktopCaptureController {
 
   reset(sessionId: string | null = null): void {
     this.epoch += 1;
+    this.activeCaptureToken += 1;
+    this.inFlight = false;
     this.activeSessionId = sessionId;
     this.frameCount = 0;
     this.lastCaptureAtMs = null;
@@ -160,6 +163,7 @@ export class TeachDesktopCaptureController {
     const ny = Math.max(0, Math.min(999, Math.round((relY / dispH) * 999)));
 
     const myEpoch = this.epoch;
+    const myToken = ++this.activeCaptureToken;
     this.inFlight = true;
     try {
       const [shot, activeWin, hit] = await Promise.all([
@@ -170,7 +174,7 @@ export class TeachDesktopCaptureController {
           : Promise.resolve(null),
       ]);
 
-      if (myEpoch !== this.epoch) {
+      if (myEpoch !== this.epoch || myToken !== this.activeCaptureToken) {
         return {
           ok: false,
           skippedReason: 'capture_failed',
@@ -261,7 +265,9 @@ export class TeachDesktopCaptureController {
         capturedAtMs: ts,
       };
     } finally {
-      this.inFlight = false;
+      if (myEpoch === this.epoch && myToken === this.activeCaptureToken) {
+        this.inFlight = false;
+      }
     }
   }
 }

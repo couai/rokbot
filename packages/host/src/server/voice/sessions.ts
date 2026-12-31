@@ -17,6 +17,52 @@ export type CreateVoiceSessionParams = {
   incomingCallId?: string;
 };
 
+const pendingExpiryTimers = new WeakMap<
+  Map<string, PendingVoiceSession>,
+  Map<string, ReturnType<typeof setTimeout>>
+>();
+
+function ensureTrackedPendingMap(
+  pending: Map<string, PendingVoiceSession>,
+): Map<string, ReturnType<typeof setTimeout>> {
+  let timers = pendingExpiryTimers.get(pending);
+  if (timers) return timers;
+  timers = new Map();
+  pendingExpiryTimers.set(pending, timers);
+
+  const origDelete = pending.delete.bind(pending);
+  const origClear = pending.clear.bind(pending);
+  const origSet = pending.set.bind(pending);
+
+  pending.delete = (key: string) => {
+    const timer = timers!.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      timers!.delete(key);
+    }
+    return origDelete(key);
+  };
+
+  pending.clear = () => {
+    for (const timer of timers!.values()) {
+      clearTimeout(timer);
+    }
+    timers!.clear();
+    origClear();
+  };
+
+  pending.set = (key: string, value: PendingVoiceSession) => {
+    const timer = timers!.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      timers!.delete(key);
+    }
+    return origSet(key, value);
+  };
+
+  return timers;
+}
+
 export function createVoiceSession(
   params: CreateVoiceSessionParams,
   db: HostDatabase,
@@ -24,6 +70,7 @@ export function createVoiceSession(
   incomingCalls: IncomingVoiceCalls,
   kernel?: AgentKernel,
 ) {
+  const timers = ensureTrackedPendingMap(pending);
   const now = Date.now();
   for (const [k, v] of pending) {
     if (v.expiresAtMs <= now) {
@@ -66,7 +113,7 @@ export function createVoiceSession(
   const callId = matchedIncoming?.callId ?? `vcall-${uuid().slice(0, 12)}`;
   const clientSecret = newToken(); // 43-char base64url
   const expiresAtMs = now + 60_000;
-  pending.set(clientSecret, {
+  const entry: PendingVoiceSession = {
     secret: clientSecret,
     callId,
     agentId: params.agentId,
@@ -78,7 +125,17 @@ export function createVoiceSession(
     ...(matchedIncoming?.openingLine ? { openingLine: matchedIncoming.openingLine } : {}),
     ...(matchedIncoming?.reason ? { callReason: matchedIncoming.reason } : {}),
     ...(pregenOpening ? { pregenOpening } : {}),
-  });
+  };
+  pending.set(clientSecret, entry);
+  const expiryTimer = setTimeout(() => {
+    timers.delete(clientSecret);
+    if (pending.get(clientSecret) === entry) {
+      entry.pregenOpening?.abortController.abort();
+      pending.delete(clientSecret);
+    }
+  }, Math.max(0, expiresAtMs - now));
+  expiryTimer.unref?.();
+  timers.set(clientSecret, expiryTimer);
   const wsOrigin = params.origin.replace(/^http/i, 'ws');
   const transferTargets = db
     .listAgentRecordsForUser(params.userId, 'member')

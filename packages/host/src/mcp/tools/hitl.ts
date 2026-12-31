@@ -12,6 +12,9 @@ import {
 import type { BuiltinMcpToolDeps } from './deps.js';
 import { clip, publishNotificationRow } from './shared.js';
 
+const MAX_PENDING_QUESTIONS_PER_USER = 20;
+const MAX_PENDING_QUESTIONS_PER_AGENT = 10;
+
 function resolveDefaultAgentId(auth: McpAuthContext, db: HostDatabase, preferred?: string): string {
   const clean = typeof preferred === 'string' ? preferred.trim() : '';
   if (clean) return assertMcpAgentAccess(auth, db, clean).id;
@@ -119,6 +122,26 @@ export function createHitlModule(deps: BuiltinMcpToolDeps): McpModule {
           }
           const agentId = resolveDefaultAgentId(auth, deps.db, preferredAgentId || undefined);
           const agent = deps.db.getAgentRecord(agentId)!;
+          const pendingForUser = (
+            deps.db.db
+              .prepare("SELECT COUNT(*) as cnt FROM mcp_user_questions WHERE user_id = ? AND status = 'pending'")
+              .get(auth.user.id) as { cnt: number }
+          ).cnt;
+          if (pendingForUser >= MAX_PENDING_QUESTIONS_PER_USER) {
+            return errorTextResult(
+              `Too many pending ask-user questions for user (limit ${MAX_PENDING_QUESTIONS_PER_USER})`,
+            );
+          }
+          const pendingForAgent = (
+            deps.db.db
+              .prepare("SELECT COUNT(*) as cnt FROM mcp_user_questions WHERE agent_id = ? AND status = 'pending'")
+              .get(agentId) as { cnt: number }
+          ).cnt;
+          if (pendingForAgent >= MAX_PENDING_QUESTIONS_PER_AGENT) {
+            return errorTextResult(
+              `Too many pending ask-user questions for bot ${agentId} (limit ${MAX_PENDING_QUESTIONS_PER_AGENT})`,
+            );
+          }
           const cardTitle = String(args.title ?? '').trim() || `来自 ${auth.clientKind || '编程工具'} 的确认请求`;
 
           const normalizedOptions = Array.isArray(args.options)
@@ -233,9 +256,9 @@ export function createHitlModule(deps: BuiltinMcpToolDeps): McpModule {
             ok: true,
             askId,
             entryId: String(entry.id),
-            status: resolved?.status ?? 'pending',
+            status: resolved?.status ?? 'expired',
             answer: resolved?.answer ?? null,
-            timedOut: resolved?.status === 'pending',
+            timedOut: resolved?.status === 'expired',
           });
         },
       },

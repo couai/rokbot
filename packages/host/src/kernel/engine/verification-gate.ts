@@ -79,12 +79,33 @@ export class TurnVerificationTracker {
   }
 }
 
+const READ_ONLY_DUPLICATE_NUDGE_TOOLS: ReadonlySet<string> = new Set([
+  'box_read_file',
+  'box_read_files',
+  'box_glob',
+  'box_grep',
+  'box_list_files',
+  'ReadNote',
+  'SearchNotes',
+  'ListNotes',
+  'RecallMemory',
+  'search_transcripts',
+  'ListTrackedTasks',
+  'ReadTrackedTask',
+  'WebFetch',
+]);
+
 export class RepeatToolReminderTracker {
   private readonly counts = new Map<string, number>();
   private readonly remindedAt = new Set<string>();
   private lastFailure?: { key: string; exitCode: number; stdout: string; stderr: string; streak: number };
 
-  observe(toolName: string, args: Record<string, unknown>, failedCommand?: Record<string, unknown>): {
+  observe(
+    toolName: string,
+    args: Record<string, unknown>,
+    failedCommand?: Record<string, unknown>,
+    opts?: { readOnly?: boolean },
+  ): {
     count: number;
     reminder: string | null;
     shouldBreak: boolean;
@@ -116,6 +137,21 @@ export class RepeatToolReminderTracker {
           `<system-reminder>Repeated identical call detected: \`${toolName}\` has now been called ${count} times ` +
           `with the exact same arguments. Stop repeating it and either change approach or report the blocker.</system-reminder>`,
         shouldBreak: true,
+      };
+    }
+
+    if (
+      count === 2 &&
+      (opts?.readOnly || READ_ONLY_DUPLICATE_NUDGE_TOOLS.has(toolName)) &&
+      !this.remindedAt.has(`${key}:2`)
+    ) {
+      this.remindedAt.add(`${key}:2`);
+      return {
+        count,
+        reminder:
+          `<system-reminder>Notice: you already called \`${toolName}\` 2 times with identical arguments in this turn. ` +
+          `Reuse the previous output instead of repeating the same read-only call unless you expect new changes.</system-reminder>`,
+        shouldBreak: false,
       };
     }
 

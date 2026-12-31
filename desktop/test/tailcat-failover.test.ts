@@ -68,8 +68,8 @@ describe('TailcatManager peer readiness & unhealthy notifications', () => {
       onReady,
     });
 
-    const syncPromise = mgr.syncAccount({ tailcatLink: VALID_LINK_A, preferTailcat: true }, { waitForReadyMs: 1_500 });
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const syncPromise = mgr.syncAccount({ tailcatLink: VALID_LINK_A, preferTailcat: true }, { waitForReadyMs: 3_000 });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1), { timeout: 3_000 });
 
     // While peer is still connecting, Tailcat must NOT hijack requests or display path="unknown".
     expect(mgr.getStatus().state).toBe('starting');

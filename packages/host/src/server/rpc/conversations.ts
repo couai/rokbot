@@ -1,9 +1,170 @@
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { AgentRecord, HostDatabase } from '../../storage/db.js';
-import { isOffChatChannel } from '../../storage/db-helpers.js';
+import { isOffChatChannel, safeJsonParse } from '../../storage/db-helpers.js';
 import { badRequest, notFound, optBool, optStr, str } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import type { RpcCall } from './context.js';
+
+const TOPIC_HIDDEN_KINDS = new Set(['reasoning', 'thinking', 'runtime-context', 'topic-divider']);
+const TOPIC_EXCLUDED_KINDS_SQL = "kind NOT IN ('reasoning', 'thinking', 'runtime-context', 'topic-divider')";
+
+function isUserTurnEntry(e: TolerantTranscriptEntry): boolean {
+  return (e.kind === 'message' && (e as { role?: string }).role === 'user') || e.kind === 'user-attachment';
+}
+
+function isSameUserBatch(
+  cand: TolerantTranscriptEntry,
+  batchId: string | undefined,
+  clientNonce: string | undefined,
+): boolean {
+  if (!isUserTurnEntry(cand)) return false;
+  const candBatchId = (cand as { batchId?: string }).batchId;
+  const candClientNonce = (cand as { clientNonce?: string }).clientNonce;
+  return Boolean((batchId && candBatchId === batchId) || (clientNonce && candClientNonce === clientNonce));
+}
+
+function parseEntryRow(row: { seq: number; payload_json: string }): TolerantTranscriptEntry | null {
+  const parsed = safeJsonParse<TolerantTranscriptEntry | null>(row.payload_json, null);
+  if (!parsed) return null;
+  return typeof parsed.seq === 'number' ? parsed : ({ ...parsed, seq: row.seq } as TolerantTranscriptEntry);
+}
+
+function findUserBatchEntriesInTopic(
+  db: HostDatabase,
+  agentId: string,
+  topicEpoch: number,
+  pivot: TolerantTranscriptEntry,
+): TolerantTranscriptEntry[] {
+  const batchId = (pivot as { batchId?: string }).batchId;
+  const clientNonce = (pivot as { clientNonce?: string }).clientNonce;
+  if (!batchId && !clientNonce) return [pivot];
+
+  const pivotSeq = typeof pivot.seq === 'number' ? pivot.seq : 0;
+  const pageSize = 64;
+  const prevStmt = db.db.prepare(
+    `SELECT seq, payload_json FROM transcript_entries
+     WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq < ? AND ${TOPIC_EXCLUDED_KINDS_SQL}
+     ORDER BY seq DESC LIMIT ?`,
+  );
+  const nextStmt = db.db.prepare(
+    `SELECT seq, payload_json FROM transcript_entries
+     WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq > ? AND ${TOPIC_EXCLUDED_KINDS_SQL}
+     ORDER BY seq ASC LIMIT ?`,
+  );
+
+  const before: TolerantTranscriptEntry[] = [];
+  let backSeq = pivotSeq;
+  while (true) {
+    const rows = prevStmt.all(agentId, topicEpoch, backSeq, pageSize) as Array<{ seq: number; payload_json: string }>;
+    if (rows.length === 0) break;
+    let done = false;
+    for (const r of rows) {
+      backSeq = r.seq;
+      const cand = parseEntryRow(r);
+      if (!cand || !isSameUserBatch(cand, batchId, clientNonce)) {
+        done = true;
+        break;
+      }
+      before.push(cand);
+    }
+    if (done || rows.length < pageSize) break;
+  }
+
+  const after: TolerantTranscriptEntry[] = [];
+  let fwdSeq = pivotSeq;
+  while (true) {
+    const rows = nextStmt.all(agentId, topicEpoch, fwdSeq, pageSize) as Array<{ seq: number; payload_json: string }>;
+    if (rows.length === 0) break;
+    let done = false;
+    for (const r of rows) {
+      fwdSeq = r.seq;
+      const cand = parseEntryRow(r);
+      if (!cand || !isSameUserBatch(cand, batchId, clientNonce)) {
+        done = true;
+        break;
+      }
+      after.push(cand);
+    }
+    if (done || rows.length < pageSize) break;
+  }
+
+  before.reverse();
+  return [...before, pivot, ...after];
+}
+
+function findUserEntryInTopic(
+  db: HostDatabase,
+  agentId: string,
+  topicEpoch: number,
+  beforeSeq?: number,
+): TolerantTranscriptEntry | null {
+  const pageSize = 200;
+  const stmt =
+    beforeSeq !== undefined
+      ? db.db.prepare(
+          `SELECT seq, payload_json FROM transcript_entries
+           WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq < ? AND kind IN ('message', 'user-attachment')
+           ORDER BY seq DESC LIMIT ?`,
+        )
+      : db.db.prepare(
+          `SELECT seq, payload_json FROM transcript_entries
+           WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND kind IN ('message', 'user-attachment')
+           ORDER BY seq DESC LIMIT ?`,
+        );
+  const nextStmt = db.db.prepare(
+    `SELECT seq, payload_json FROM transcript_entries
+     WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq < ? AND kind IN ('message', 'user-attachment')
+     ORDER BY seq DESC LIMIT ?`,
+  );
+
+  let cursorSeq = beforeSeq;
+  let firstPass = true;
+  while (true) {
+    const rows = (
+      firstPass
+        ? beforeSeq !== undefined
+          ? stmt.all(agentId, topicEpoch, beforeSeq, pageSize)
+          : stmt.all(agentId, topicEpoch, pageSize)
+        : nextStmt.all(agentId, topicEpoch, cursorSeq!, pageSize)
+    ) as Array<{ seq: number; payload_json: string }>;
+    firstPass = false;
+    if (rows.length === 0) return null;
+    for (const r of rows) {
+      cursorSeq = r.seq;
+      const cand = parseEntryRow(r);
+      if (cand && isUserTurnEntry(cand)) return cand;
+    }
+    if (rows.length < pageSize) return null;
+  }
+}
+
+function findFirstAssistantReplyAfterSeq(
+  db: HostDatabase,
+  agentId: string,
+  topicEpoch: number,
+  afterSeq: number,
+): string | undefined {
+  const pageSize = 200;
+  const stmt = db.db.prepare(
+    `SELECT seq, payload_json FROM transcript_entries
+     WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq > ? AND kind IN ('send-message', 'message')
+     ORDER BY seq ASC LIMIT ?`,
+  );
+  let cursorSeq = afterSeq;
+  while (true) {
+    const rows = stmt.all(agentId, topicEpoch, cursorSeq, pageSize) as Array<{ seq: number; payload_json: string }>;
+    if (rows.length === 0) return undefined;
+    for (const r of rows) {
+      cursorSeq = r.seq;
+      const cand = parseEntryRow(r);
+      if (!cand) continue;
+      if (cand.kind === 'send-message' || (cand.kind === 'message' && (cand as { role?: string }).role === 'assistant')) {
+        return cand.id;
+      }
+    }
+    if (rows.length < pageSize) return undefined;
+  }
+}
 
 function buildCarryOverTopicSummary(db: HostDatabase, agentId: string): string | null {
   const latestCmp = db.getLatestActiveCompaction(agentId);
@@ -214,32 +375,10 @@ export function editMessage({ deps, method, args, auth }: RpcCall): unknown {
   );
   if (rerun) {
     const editedSeq = typeof updatedEntry.seq === 'number' ? updatedEntry.seq : 0;
-    let seq = editedSeq;
-    const batchId = (updatedEntry as { batchId?: string }).batchId;
-    const clientNonce = (updatedEntry as { clientNonce?: string }).clientNonce;
-    if (batchId || clientNonce) {
-      const active = deps.db.getCurrentTopicTail(agentId, 2000).filter(
-        (e) => !(e as { branched?: boolean }).branched,
-      );
-      const pos = active.findIndex((e) => e.id === updatedEntry.id);
-      if (pos !== -1) {
-        let j = pos;
-        while (j + 1 < active.length) {
-          const next = active[j + 1]!;
-          const nextIsUser =
-            (next.kind === 'message' && (next as { role?: string }).role === 'user') ||
-            next.kind === 'user-attachment';
-          const nextBatch = (next as { batchId?: string }).batchId;
-          const nextNonce = (next as { clientNonce?: string }).clientNonce;
-          const sameBatch =
-            nextIsUser &&
-            ((batchId && nextBatch === batchId) || (clientNonce && nextNonce === clientNonce));
-          if (!sameBatch) break;
-          j += 1;
-        }
-        seq = typeof active[j]!.seq === 'number' ? active[j]!.seq! : seq;
-      }
-    }
+    const currentEpoch = deps.db.getCurrentTopicEpoch(agentId);
+    const batch = findUserBatchEntriesInTopic(deps.db, agentId, currentEpoch, updatedEntry);
+    const lastBatchEntry = batch[batch.length - 1] ?? updatedEntry;
+    const seq = typeof lastBatchEntry.seq === 'number' ? lastBatchEntry.seq : editedSeq;
     branchedIds = deps.db.markBranchedFromSeq(agentId, seq + 1, editedSeq);
     deps.db.expirePendingApprovalsForEntries(agentId, branchedIds);
     deps.db.updateAgentFields(agentId, { awaitingUserResponse: null });
@@ -261,103 +400,58 @@ export function regenerateMessage({ deps, method, args, auth }: RpcCall): unknow
   const rec = deps.auth.assertAgentAccess(auth, agentId);
   deps.kernel.interruptAgentRun(agentId, { discardSteers: true });
 
-  const all = deps.db.getCurrentTopicTail(agentId, 2000).filter(
-    (e) => !(e as { branched?: boolean }).branched,
-  );
-
-  const isUserTurnEntry = (e: TolerantTranscriptEntry): boolean =>
-    (e.kind === 'message' && (e as { role?: string }).role === 'user') ||
-    e.kind === 'user-attachment';
-
+  const currentEpoch = deps.db.getCurrentTopicEpoch(agentId);
   let targetUser: TolerantTranscriptEntry | null = null;
-  let targetIdx = -1;
-  let cutSeq = 0;
   let regeneratedFromId: string | undefined;
 
   if (entryId) {
-    const idx = all.findIndex((e) => e.id === entryId);
-    if (idx === -1) throw notFound(`entry not found: ${entryId}`);
-    const target = all[idx]!;
+    const target = deps.db.getTranscriptEntry(agentId, entryId);
+    const targetEpoch = target ? deps.db.getTranscriptEntryTopicEpoch(agentId, entryId) : null;
+    if (
+      !target ||
+      targetEpoch !== currentEpoch ||
+      (target as { branched?: boolean }).branched ||
+      TOPIC_HIDDEN_KINDS.has(target.kind)
+    ) {
+      throw notFound(`entry not found: ${entryId}`);
+    }
     if (isUserTurnEntry(target)) {
       targetUser = target;
-      targetIdx = idx;
     } else {
       regeneratedFromId = target.id;
-      for (let i = idx - 1; i >= 0; i--) {
-        const cand = all[i]!;
-        if (isUserTurnEntry(cand)) {
-          targetUser = cand;
-          targetIdx = i;
-          break;
-        }
-      }
+      const targetSeq = typeof target.seq === 'number' ? target.seq : 0;
+      targetUser = findUserEntryInTopic(deps.db, agentId, currentEpoch, targetSeq);
     }
   } else {
-    for (let i = all.length - 1; i >= 0; i--) {
-      const cand = all[i]!;
-      if (isUserTurnEntry(cand)) {
-        targetUser = cand;
-        targetIdx = i;
-        break;
-      }
-    }
+    targetUser = findUserEntryInTopic(deps.db, agentId, currentEpoch);
   }
 
-  if (!targetUser || targetIdx === -1) {
+  if (!targetUser) {
     throw badRequest(`${method}: no user message found to regenerate from`);
   }
 
-  const targetBatchId = (targetUser as { batchId?: string }).batchId;
-  const targetClientNonce = (targetUser as { clientNonce?: string }).clientNonce;
-  let firstBatchIdx = targetIdx;
-  if (targetBatchId || targetClientNonce) {
-    while (firstBatchIdx - 1 >= 0) {
-      const cand = all[firstBatchIdx - 1]!;
-      if (!isUserTurnEntry(cand)) break;
-      const candBatchId = (cand as { batchId?: string }).batchId;
-      const candClientNonce = (cand as { clientNonce?: string }).clientNonce;
-      const sameBatch =
-        (targetBatchId && candBatchId === targetBatchId) ||
-        (targetClientNonce && candClientNonce === targetClientNonce);
-      if (!sameBatch) break;
-      firstBatchIdx -= 1;
-    }
-  }
-  let lastBatchIdx = targetIdx;
-  if (targetBatchId || targetClientNonce) {
-    while (lastBatchIdx + 1 < all.length) {
-      const cand = all[lastBatchIdx + 1]!;
-      if (!isUserTurnEntry(cand)) break;
-      const candBatchId = (cand as { batchId?: string }).batchId;
-      const candClientNonce = (cand as { clientNonce?: string }).clientNonce;
-      const sameBatch =
-        (targetBatchId && candBatchId === targetBatchId) ||
-        (targetClientNonce && candClientNonce === targetClientNonce);
-      if (!sameBatch) break;
-      lastBatchIdx += 1;
-    }
-  }
-  cutSeq = (all[lastBatchIdx]!.seq ?? 0) + 1;
+  const batchEntries = findUserBatchEntriesInTopic(deps.db, agentId, currentEpoch, targetUser);
+  const lastBatchEntry = batchEntries[batchEntries.length - 1]!;
+  const lastBatchSeq = typeof lastBatchEntry.seq === 'number' ? lastBatchEntry.seq : 0;
+  const cutSeq = lastBatchSeq + 1;
 
   if (!regeneratedFromId) {
-    const nextAssistant = all
-      .slice(lastBatchIdx + 1)
-      .find((e) => e.kind === 'send-message' || (e.kind === 'message' && (e as { role?: string }).role === 'assistant'));
-    regeneratedFromId = nextAssistant?.id ?? (entryId || undefined);
+    regeneratedFromId =
+      findFirstAssistantReplyAfterSeq(deps.db, agentId, currentEpoch, lastBatchSeq) ?? (entryId || undefined);
   }
 
   let promptText = '';
-  for (let k = firstBatchIdx; k <= lastBatchIdx; k++) {
-    const item = all[k] as { content?: string; caption?: string };
+  for (const itemEntry of batchEntries) {
+    const item = itemEntry as { content?: string; caption?: string };
     const text = String(item.content ?? item.caption ?? '').trim();
     if (text) {
       promptText = text;
-      if (all[k]!.kind === 'message') break;
+      if (itemEntry.kind === 'message') break;
     }
   }
   if (!promptText) {
-    for (let k = firstBatchIdx; k <= lastBatchIdx; k++) {
-      const fallbackAtt = all[k] as {
+    for (const itemEntry of batchEntries) {
+      const fallbackAtt = itemEntry as {
         caption?: string;
         fileName?: string;
         file_name?: string;
@@ -400,9 +494,19 @@ export function branchConversation({ deps, method, args, auth, slim }: RpcCall):
   const id = optStr(args, 'id', method) ?? str(args, 'agentId', method, { min: 1 });
   const toEntryId = str(args, 'toEntryId', method, { min: 1 });
   const src = deps.auth.assertAgentAccess(auth, id);
+  const currentEpoch = deps.db.getCurrentTopicEpoch(id);
+  const targetRow = deps.db.db
+    .prepare('SELECT seq, branched, topic_epoch FROM transcript_entries WHERE agent_id = ? AND id = ?')
+    .get(id, toEntryId) as { seq: number; branched: number; topic_epoch: number } | undefined;
   const target = deps.db.getTranscriptEntry(id, toEntryId);
-  if (!target || typeof target.seq !== 'number') {
+  if (!target || typeof target.seq !== 'number' || !targetRow) {
     throw notFound(`entry not found: ${toEntryId}`);
+  }
+  if (targetRow.branched !== 0 || (target as { branched?: boolean }).branched) {
+    throw badRequest(`${method}: cannot branch from a branched entry`);
+  }
+  if (targetRow.topic_epoch !== currentEpoch) {
+    throw badRequest(`${method}: cannot branch from an archived topic`);
   }
   const rawName = optStr(args, 'name', method)?.trim();
   const name = rawName && rawName.length > 0 ? rawName.slice(0, 120) : `${src.name} (Branch)`;
@@ -440,31 +544,44 @@ export function branchConversation({ deps, method, args, auth, slim }: RpcCall):
     createdAtMs: now,
     updatedAtMs: now,
   };
-  deps.db.insertAgent(clonedRec, memberIds);
-
-  const srcRows = deps.db.db
-    .prepare(
-      'SELECT payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq <= ? ORDER BY seq ASC',
-    )
-    .all(id, target.seq) as { payload_json: string }[];
   const branchedFrom = { agentId: id, entryId: toEntryId };
-  const copiedEntries: TolerantTranscriptEntry[] = [];
-  for (const r of srcRows) {
-    const parsed = JSON.parse(r.payload_json) as Record<string, unknown>;
-    const copied = deps.db.appendTranscriptEntry(newId, {
-      ...parsed,
-      id: `${String(parsed.id ?? uuid())}-br`,
-      seq: undefined,
-      branchedFrom,
-    } as unknown as TolerantTranscriptEntry);
-    copiedEntries.push(copied);
-  }
-  const finalRec = deps.db.recomputeLastActivityAt(newId) ?? deps.db.getAgentRecord(newId)!;
+  const copyBatchSize = 200;
+  const selectFirstBatch = deps.db.db.prepare(
+    'SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq <= ? ORDER BY seq ASC LIMIT ?',
+  );
+  const selectNextBatch = deps.db.db.prepare(
+    'SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND topic_epoch = ? AND branched = 0 AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?',
+  );
+  const finalRec = deps.db.db.transaction(() => {
+    deps.db.insertAgent(clonedRec, memberIds);
+    let lastSeq: number | null = null;
+    while (true) {
+      const batch = (
+        lastSeq === null
+          ? selectFirstBatch.all(id, currentEpoch, target.seq, copyBatchSize)
+          : selectNextBatch.all(id, currentEpoch, lastSeq, target.seq, copyBatchSize)
+      ) as Array<{ seq: number; payload_json: string }>;
+      if (batch.length === 0) break;
+      for (const r of batch) {
+        const parsed = JSON.parse(r.payload_json) as Record<string, unknown>;
+        deps.db.appendTranscriptEntry(newId, {
+          ...parsed,
+          id: `${String(parsed.id ?? uuid())}-br`,
+          seq: undefined,
+          branchedFrom,
+        } as unknown as TolerantTranscriptEntry);
+      }
+      lastSeq = batch[batch.length - 1]!.seq;
+      if (batch.length < copyBatchSize) break;
+    }
+    return deps.db.recomputeLastActivityAt(newId) ?? deps.db.getAgentRecord(newId)!;
+  })();
   const summary = deps.db.toAgentSummary(finalRec, slim);
+  const transcript = deps.db.getTranscriptTail(newId, undefined, 500).entries;
   deps.bus.publish(
     'agent-upserted',
     { activeAgentId: newId, agent: summary },
     { ownerUserId: auth.user.id, agentId: newId },
   );
-  return { ok: true, agent: summary, transcript: copiedEntries, branchedFrom };
+  return { ok: true, agent: summary, transcript, branchedFrom };
 }

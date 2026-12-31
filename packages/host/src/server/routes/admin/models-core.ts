@@ -1,7 +1,12 @@
-import dns from 'node:dns';
-import net from 'node:net';
-
-import { isBlockedIpv4, isBlockedIpv6, isForbiddenHostname } from '../../link-preview.js';
+import type { LookupAddress } from 'node:dns';
+import dns from 'node:dns/promises';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseBuffer,
+  readBoundedResponseText,
+} from '../../../util/ssrf.js';
 import type { EffortLevel } from '@rokbot/protocol';
 import { resolveModelCapabilities } from '../../../kernel/providers/model-policy.js';
 
@@ -15,7 +20,7 @@ import { createDedicatedDecisionProvider, detectDecisionProviderKind } from '../
 
 import { ProviderError, type FetchLike } from '../../../kernel/providers/types.js';
 
-import { badRequest, notFound, readJson, sendJson } from '../../../util/http.js';
+import { badRequest, forbidden, notFound, readJson, sendJson } from '../../../util/http.js';
 import type { HotReloadScope } from '../../hot-reload.js';
 import { clearExternalServiceConfigCache } from '../../external-services.js';
 import { deriveMediaEndpointForProvider, detectMediaProviderKind, getOriginOrCleanBase, normalizeMediaConfig, redactMediaConfig, resolveMediaSectionFromModelProvider } from '../../admin-media-config.js';
@@ -24,6 +29,58 @@ import { resolveActiveProviderCredentials } from '../../../kernel/router.js';
 
 import { syncBoundMediaFromModelConfig, syncMediaFilesFromAdminConfig } from './media-helpers.js';
 import type { AdminRouteContext } from './context.js';
+
+const NATIVE_FETCH = globalThis.fetch;
+const NATIVE_DNS_LOOKUP = dns.lookup;
+const MAX_PROVIDER_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_PROBE_ERROR_BYTES = 64 * 1024;
+const MAX_ICON_HTML_BYTES = 64 * 1024;
+
+function wrapNoRedirectFetch(fetchFn: FetchLike): FetchLike {
+  return async (target, init) => {
+    const res = await fetchFn(target, { ...init, redirect: 'error' });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`Redirects are not allowed (HTTP ${res.status})`);
+    }
+    return res;
+  };
+}
+
+async function resolveSafeProviderProbeTarget(
+  rawUrl: string,
+  rawFetchFn: FetchLike,
+  hasMockFetch: boolean,
+  fieldName = 'baseUrl',
+): Promise<{ url: URL; fetchFn: FetchLike }> {
+  let parsed: URL;
+  try {
+    parsed = assertSafeEndpointUrlSync(rawUrl, false);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : `Invalid ${fieldName}`;
+    if (/SSRF blocked/i.test(msg)) throw forbidden(msg);
+    throw badRequest(msg);
+  }
+  if (parsed.username || parsed.password) {
+    throw badRequest(`${fieldName} must not contain credentials`);
+  }
+  let addresses: LookupAddress[] = [];
+  if (!hasMockFetch || dns.lookup !== NATIVE_DNS_LOOKUP) {
+    try {
+      const checked = await assertSafeFetchAddresses(rawUrl, false);
+      parsed = checked.url;
+      addresses = checked.addresses;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Blocked ${fieldName}`;
+      if (/SSRF blocked/i.test(msg)) throw forbidden(msg);
+      throw badRequest(msg);
+    }
+  }
+  const fetchFn: FetchLike = hasMockFetch
+    ? wrapNoRedirectFetch(rawFetchFn)
+    : (createPinnedFetch(addresses) as FetchLike);
+  return { url: parsed, fetchFn };
+}
 
 export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promise<boolean> {
   const { req, res, url, method, sub, deps } = ctx;
@@ -201,10 +258,12 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
 
   if (sub === '/model/providers/detect-protocol' && method === 'POST') {
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
-    const fetchFn = deps.fetchImpl ?? (globalThis.fetch as FetchLike);
+    const rawFetchFn = deps.fetchImpl ?? (globalThis.fetch as FetchLike);
+    const hasMockFetch = Boolean(deps.fetchImpl && deps.fetchImpl !== NATIVE_FETCH);
     const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
     if (!rawBaseUrl) throw badRequest('baseUrl is required');
     const cleanBase = rawBaseUrl.replace(/\/+$/, '');
+    const { fetchFn } = await resolveSafeProviderProbeTarget(cleanBase, rawFetchFn, hasMockFetch, 'baseUrl');
     const baseNoV1 = cleanBase.replace(/\/v1$/i, '');
     const providerId = typeof body.providerId === 'string' ? body.providerId.trim() : '';
     const storedProv = providerId
@@ -240,13 +299,19 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
         signal: AbortSignal.timeout(5000),
       });
       if (mr.ok) {
-        const mj = (await mr.json()) as { data?: Array<{ id?: unknown }>; models?: Array<{ id?: unknown } | string> };
+        const { text: modelsText } = await readBoundedResponseText(mr, MAX_PROVIDER_JSON_BYTES, {
+          throwOnExceed: true,
+          label: 'Provider models response',
+        });
+        const mj = JSON.parse(modelsText) as { data?: Array<{ id?: unknown }>; models?: Array<{ id?: unknown } | string> };
         const arr = Array.isArray(mj.data) ? mj.data : Array.isArray(mj.models) ? mj.models : [];
         discoveredModels = arr
           .map((x) => (typeof x === 'string' ? x : String(x?.id ?? '')))
           .map((s) => s.trim())
           .filter(Boolean)
           .slice(0, 200);
+      } else {
+        await mr.body?.cancel?.().catch(() => {});
       }
     } catch {
       // non-fatal
@@ -272,7 +337,13 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
           signal: AbortSignal.timeout(6000),
         });
         const latencyMs = Date.now() - t0;
-        const snippet = r.ok ? '' : (await r.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 140);
+        let snippet = '';
+        if (r.ok) {
+          await r.body?.cancel?.().catch(() => {});
+        } else {
+          const { text } = await readBoundedResponseText(r, MAX_PROBE_ERROR_BYTES).catch(() => ({ text: '' }));
+          snippet = text.replace(/\s+/g, ' ').trim().slice(0, 140);
+        }
         const modelErrHint = r.status === 400 && /model|not found|does not exist|unsupported/i.test(snippet);
         return { format, ok: r.ok, status: r.status, latencyMs, modelErrHint, ...(snippet ? { error: snippet } : {}) };
       } catch (err) {
@@ -327,10 +398,12 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
 
   if (sub === '/model/providers/test-models' && method === 'POST') {
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
-    const fetchFn = deps.fetchImpl ?? (globalThis.fetch as FetchLike);
+    const rawFetchFn = deps.fetchImpl ?? (globalThis.fetch as FetchLike);
+    const hasMockFetch = Boolean(deps.fetchImpl && deps.fetchImpl !== NATIVE_FETCH);
     const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
     if (!rawBaseUrl) throw badRequest('baseUrl is required');
     const cleanBase = rawBaseUrl.replace(/\/+$/, '');
+    const { fetchFn } = await resolveSafeProviderProbeTarget(cleanBase, rawFetchFn, hasMockFetch, 'baseUrl');
     const baseNoV1 = cleanBase.replace(/\/v1$/i, '');
     const rawFmt = String(body.apiFormat ?? 'openai').trim();
     const apiFormat: 'openai' | 'openai-responses' | 'anthropic' =
@@ -364,6 +437,15 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
         if (v) mergedExtraEndpoints[ek] = v;
       }
     }
+    let decisionFetchFn = fetchFn;
+    if (mergedExtraEndpoints.decision) {
+      ({ fetchFn: decisionFetchFn } = await resolveSafeProviderProbeTarget(
+        mergedExtraEndpoints.decision,
+        rawFetchFn,
+        hasMockFetch,
+        'extraEndpoints.decision',
+      ));
+    }
     const rawModels = Array.isArray(body.models) ? body.models.map((m) => String(m ?? '').trim()).filter(Boolean) : [];
     const models = Array.from(new Set(rawModels)).slice(0, 20);
     if (models.length === 0) throw badRequest('models must contain at least 1 model id');
@@ -392,7 +474,7 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
               ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
               ...(epOverride ? { endpointUrl: epOverride } : {}),
             },
-            fetchFn,
+            decisionFetchFn,
           );
           try {
             await decisionProv.decide({
@@ -437,8 +519,12 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
           signal: AbortSignal.timeout(12_000),
         });
         const latencyMs = Date.now() - t0;
-        if (r.ok) return { model, ok: true, status: r.status, latencyMs };
-        const snippet = (await r.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 140);
+        if (r.ok) {
+          await r.body?.cancel?.().catch(() => {});
+          return { model, ok: true, status: r.status, latencyMs };
+        }
+        const { text } = await readBoundedResponseText(r, MAX_PROBE_ERROR_BYTES).catch(() => ({ text: '' }));
+        const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 140);
         return { model, ok: false, status: r.status, latencyMs, error: snippet || `HTTP ${r.status}` };
       } catch (err) {
         return {
@@ -462,7 +548,8 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
 
   if (sub === '/model/providers/fetch-icon' && method === 'POST') {
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    const fetchFn = deps.fetchImpl ?? (globalThis.fetch as FetchLike);
+    const rawFetchFn = deps.fetchImpl ?? (globalThis.fetch as FetchLike);
+    const hasMockFetch = Boolean(deps.fetchImpl && deps.fetchImpl !== NATIVE_FETCH);
     const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
     let parsed: URL;
     try {
@@ -475,21 +562,29 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
       sendJson(res, 200, { ok: false, error: 'Only http/https URLs are supported' });
       return true;
     }
-    const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    const isUnsafeHost = async (host: string): Promise<boolean> => {
-      if (!host || isForbiddenHostname(host)) return true;
-      const ipVer = net.isIP(host);
-      if (ipVer === 4) return isBlockedIpv4(host);
-      if (ipVer === 6) return isBlockedIpv6(host);
-      if (deps.fetchImpl) return false;
+    if (parsed.username || parsed.password) {
+      sendJson(res, 200, { ok: false, error: 'URL credentials are not allowed' });
+      return true;
+    }
+    const resolveIconTargetFetch = async (candidate: URL): Promise<FetchLike | null> => {
+      if (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') return null;
+      if (candidate.username || candidate.password) return null;
       try {
-        const addrs = await dns.promises.lookup(host, { all: true });
-        return addrs.some((a) => (a.family === 4 ? isBlockedIpv4(a.address) : isBlockedIpv6(a.address)));
+        assertSafeEndpointUrlSync(candidate.toString(), false);
+        let addresses: LookupAddress[] = [];
+        if (!hasMockFetch || dns.lookup !== NATIVE_DNS_LOOKUP) {
+          const checked = await assertSafeFetchAddresses(candidate.toString(), false);
+          addresses = checked.addresses;
+        }
+        return hasMockFetch
+          ? wrapNoRedirectFetch(rawFetchFn)
+          : (createPinnedFetch(addresses) as FetchLike);
       } catch {
-        return true;
+        return null;
       }
     };
-    if (await isUnsafeHost(hostname)) {
+    const baseFetchFn = await resolveIconTargetFetch(parsed);
+    if (!baseFetchFn) {
       sendJson(res, 200, { ok: false, error: 'Private or local hostnames are blocked' });
       return true;
     }
@@ -499,13 +594,20 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
       try {
         const iu = new URL(iconUrl);
         if (iu.protocol !== 'http:' && iu.protocol !== 'https:') return null;
-        const ih = iu.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-        if (ih !== hostname && (await isUnsafeHost(ih))) return null;
-        const r = await fetchFn(iu.toString(), { method: 'GET', signal: AbortSignal.timeout(5000) });
-        if (!r.ok) return null;
+        if (iu.username || iu.password) return null;
+        const targetFetchFn = iu.hostname === parsed.hostname ? baseFetchFn : await resolveIconTargetFetch(iu);
+        if (!targetFetchFn) return null;
+        const r = await targetFetchFn(iu.toString(), { method: 'GET', signal: AbortSignal.timeout(5000) });
+        if (!r.ok) {
+          await r.body?.cancel?.().catch(() => {});
+          return null;
+        }
         const ct = (r.headers.get('content-type') || '').split(';')[0]!.trim().toLowerCase();
-        const buf = Buffer.from(await r.arrayBuffer());
-        if (buf.length === 0 || buf.length > MAX_ICON_BYTES) return null;
+        const { buffer: buf } = await readBoundedResponseBuffer(r, MAX_ICON_BYTES, {
+          throwOnExceed: true,
+          label: 'Provider icon',
+        });
+        if (buf.length === 0) return null;
         const isImgCt = ct.startsWith('image/') || ct === 'image/x-icon';
         const looksPng = buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
         const looksIco = buf.length >= 4 && buf[0] === 0 && buf[1] === 0 && buf[2] === 1 && buf[3] === 0;
@@ -540,9 +642,9 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
       }
     }
     try {
-      const htmlResp = await fetchFn(parsed.origin, { method: 'GET', signal: AbortSignal.timeout(5000) });
+      const htmlResp = await baseFetchFn(parsed.origin, { method: 'GET', signal: AbortSignal.timeout(5000) });
       if (htmlResp.ok) {
-        const html = (await htmlResp.text()).slice(0, 64 * 1024);
+        const { text: html } = await readBoundedResponseText(htmlResp, MAX_ICON_HTML_BYTES);
         const m = /<link[^>]*rel=["'][^"']*icon[^"']*["'][^>]*href=["']([^"']+)["']/i.exec(html) ||
           /<link[^>]*href=["']([^"']+)["'][^>]*rel=["'][^"']*icon[^"']*["']/i.exec(html);
         if (m?.[1]) {
@@ -552,6 +654,8 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
             return true;
           }
         }
+      } else {
+        await htmlResp.body?.cancel?.().catch(() => {});
       }
     } catch {
       // ignore fallback HTML fetch error
@@ -564,7 +668,8 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
   if (provCreditsMatch && method === 'POST') {
     const providerId = decodeURIComponent(provCreditsMatch[1]!);
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
-    const fetchFn = deps.fetchImpl ?? (globalThis.fetch as FetchLike);
+    const rawFetchFn = deps.fetchImpl ?? (globalThis.fetch as FetchLike);
+    const hasMockFetch = Boolean(deps.fetchImpl && deps.fetchImpl !== NATIVE_FETCH);
     const { config: rawCfg } = deps.db.getModelConfigRow();
     const provider = rawCfg.providers.find((p) => p.id === providerId);
     if (!provider) throw notFound(`provider not found: ${providerId}`);
@@ -586,7 +691,15 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
       return true;
     }
     const cleanBase = provider.baseUrl.replace(/\/+$/, '');
-    const creditsUrl = cleanBase.includes('openrouter.ai')
+    const { url: parsedBase, fetchFn } = await resolveSafeProviderProbeTarget(
+      cleanBase,
+      rawFetchFn,
+      hasMockFetch,
+      'baseUrl',
+    );
+    const hostname = parsedBase.hostname.toLowerCase();
+    const isOpenRouter = hostname === 'openrouter.ai' || hostname.endsWith('.openrouter.ai');
+    const creditsUrl = isOpenRouter
       ? `${getOriginOrCleanBase(cleanBase)}/api/v1/credits`
       : `${cleanBase}/credits`;
     try {
@@ -596,12 +709,12 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
           Authorization: `Bearer ${apiKey}`,
           Accept: 'application/json',
           ...resolveCommonProviderDefaultHeaders(cleanBase),
-          ...(cleanBase.includes('openrouter.ai') ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' } : {}),
+          ...(isOpenRouter ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' } : {}),
         },
         signal: AbortSignal.timeout(8_000),
       });
       if (!r.ok) {
-        const rawTxt = await r.text().catch(() => '');
+        const { text: rawTxt } = await readBoundedResponseText(r, MAX_PROBE_ERROR_BYTES).catch(() => ({ text: '' }));
         let errMsg = '';
         if (rawTxt) {
           try {
@@ -619,7 +732,11 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
         sendJson(res, 200, { ok: false, status: r.status, error: (errMsg || rawTxt.slice(0, 160) || `HTTP ${r.status}`).slice(0, 200) });
         return true;
       }
-      const j = (await r.json()) as {
+      const { text: creditsText } = await readBoundedResponseText(r, MAX_PROVIDER_JSON_BYTES, {
+        throwOnExceed: true,
+        label: 'Provider credits response',
+      });
+      const j = JSON.parse(creditsText) as {
         data?: { total_credits?: unknown; total_usage?: unknown };
         total_credits?: unknown;
         total_usage?: unknown;

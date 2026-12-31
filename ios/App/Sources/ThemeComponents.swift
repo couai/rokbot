@@ -513,7 +513,8 @@ struct AgentAvatarView: View {
             }
             await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 90_000_000)
             guard !Task.isCancelled else { return }
-            let diskKey = "avatar:\(key)"
+            let hostKey = await http.currentHostCacheKey()
+            let diskKey = "avatar:\(hostKey):\(key)"
             let maxPx = max(64, size * 3)
             if let (diskImg, byteCount) = await Task.detached(priority: .userInitiated, operation: { () -> (UIImage, Int)? in
                 guard let diskData = MediaDiskCache.shared.readImageData(forKey: diskKey),
@@ -1356,43 +1357,12 @@ func resolveAttachmentStreamRequest(
     download: Bool = false,
     maxWidth: Int? = nil
 ) async -> (url: URL, headers: [String: String])? {
-    guard let path = att.path, !path.isEmpty else { return nil }
-    let token = await http.currentToken()
-    var headers: [String: String] = [:]
-    if let token, !token.isEmpty {
-        headers["Authorization"] = "Bearer \(token)"
-    }
-    if path.hasPrefix("http://") || path.hasPrefix("https://"), let direct = URL(string: path) {
-        return (direct, headers)
-    }
-    let kind = TranscriptNormaliser.inferAttachmentKind(mime: att.mimeType, filename: att.name)
-    if !download && kind == "audio",
-       let ticketed = try? await http.issueAudioStreamTicket(path: path, agentId: agentId) {
-        return (ticketed.url, [:])
-    }
-    let streamSupported = await http.supportsAttachmentStream(agentId: agentId, path: path)
-    if !streamSupported {
-        // For video playback, let StreamingMediaResourceLoader stream via readAttachmentChunk RPC
-        // instead of blocking on a full download.
-        if !download && kind == "video" {
-            return nil
-        }
-        if let localFile = try? await http.downloadAttachmentToTempFile(
-            agentId: agentId,
-            path: path,
-            filenameHint: att.name
-        ) {
-            return (localFile, [:])
-        }
-        return nil
-    }
-    guard let url = await http.attachmentStreamURL(
+    await http.resolveAttachmentStreamRequest(
+        att: att,
         agentId: agentId,
-        path: path,
         download: download,
         maxWidth: maxWidth
-    ) else { return nil }
-    return (url, headers)
+    )
 }
 
 func makeStreamingAVPlayer(url: URL, headers: [String: String]) -> AVPlayer {
@@ -1406,18 +1376,37 @@ enum ProgressiveImageLoader {
         url: URL,
         headers: [String: String],
         maxPixelSize: CGFloat,
+        http: RokBotHTTPClient? = nil,
         onProgressiveUpdate: (@MainActor (UIImage) -> Void)? = nil
     ) async -> (image: UIImage, rawData: Data)? {
-        var req = URLRequest(url: url, timeoutInterval: 25)
-        headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
-        guard let (data, response) = try? await URLSession.shared.data(for: req) else {
-            return nil
+        let fm = FileManager.default
+        let tempFile = fm.temporaryDirectory.appendingPathComponent("rokbot_img_\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tempFile) }
+
+        if let http {
+            guard let res = try? await http.downloadURLToTempFile(
+                url: url,
+                headers: headers,
+                destinationURL: tempFile,
+                timeout: 25
+            ), (200...299).contains(res.statusCode) else {
+                return nil
+            }
+        } else {
+            var req = URLRequest(url: url, timeoutInterval: 25)
+            headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+            guard let (data, response) = try? await URLSession.shared.data(for: req) else {
+                return nil
+            }
+            if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+                return nil
+            }
+            guard !data.isEmpty else { return nil }
+            try? data.write(to: tempFile, options: .atomic)
         }
-        if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
-            return nil
-        }
-        guard !data.isEmpty, !Task.isCancelled else { return nil }
-        let image = await Task.detached(priority: .utility) { () -> UIImage? in
+
+        guard !Task.isCancelled else { return nil }
+        let result = await Task.detached(priority: .utility) { () -> (UIImage, Data)? in
             let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
             let thumbOpts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -1425,14 +1414,22 @@ enum ProgressiveImageLoader {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             ]
-            if let source = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary),
+            let image: UIImage?
+            if let source = CGImageSourceCreateWithURL(tempFile as CFURL, sourceOpts as CFDictionary),
                let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
-                return UIImage(cgImage: cg)
+                image = UIImage(cgImage: cg)
+            } else {
+                image = UIImage(contentsOfFile: tempFile.path)
             }
-            return UIImage(data: data)
+            guard let image,
+                  let rawData = try? Data(contentsOf: tempFile, options: .mappedIfSafe),
+                  !rawData.isEmpty else {
+                return nil
+            }
+            return (image, rawData)
         }.value
-        guard let image, !Task.isCancelled else { return nil }
-        return (image, data)
+        guard let result, !Task.isCancelled else { return nil }
+        return result
     }
 }
 
@@ -1603,8 +1600,8 @@ final class StreamingMediaResourceLoader: NSObject, AVAssetResourceLoaderDelegat
                 var req = URLRequest(url: url, timeoutInterval: 15)
                 httpHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
                 req.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                if let httpResp = resp as? HTTPURLResponse {
+                let (data, resp) = try await http.fetchHTTPBytes(req)
+                if let httpResp = resp as HTTPURLResponse? {
                     if httpResp.statusCode == 404 || httpResp.statusCode == 405 || httpResp.statusCode == 501 {
                         markChunkFallback()
                     } else if (200...299).contains(httpResp.statusCode) {
@@ -1694,8 +1691,8 @@ final class StreamingMediaResourceLoader: NSObject, AVAssetResourceLoaderDelegat
             var req = URLRequest(url: url, timeoutInterval: 25)
             httpHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
             req.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            if let httpResp = resp as? HTTPURLResponse {
+            let (data, resp) = try await http.fetchHTTPBytes(req)
+            if let httpResp = resp as HTTPURLResponse? {
                 if httpResp.statusCode == 404 || httpResp.statusCode == 405 || httpResp.statusCode == 501 {
                     markChunkFallback()
                 } else if httpResp.statusCode == 200 {
@@ -1849,12 +1846,73 @@ enum VoiceMemoTranscriptState: Equatable {
     case gone
 }
 
+struct VoiceMemoPlaybackSource {
+    let memoId: String
+    let agentId: String
+    let entryId: String?
+    let att: AttachmentRef?
+    let isUser: Bool
+    let fallbackTranscript: String?
+    let http: RokBotHTTPClient
+
+    static func makeMemoId(agentId: String, entryId: String?, att: AttachmentRef?, fallback: String) -> String {
+        if let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
+            return "\(agentId):\(eid)"
+        }
+        let suffix = att?.id ?? att?.path ?? att?.dataUrl ?? fallback
+        return "\(agentId):\(suffix)"
+    }
+
+    var hasAudioFile: Bool {
+        if let p = att?.path?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            return true
+        }
+        if let d = att?.dataUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    var isSynthesizing: Bool {
+        !hasAudioFile && att?.audioStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "synthesizing"
+    }
+
+    var hasLiveStream: Bool {
+        isSynthesizing && !(att?.liveStreamUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    var isSynthesisFailed: Bool {
+        !hasAudioFile && att?.audioStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
+    }
+
+    var resolvedPresetTranscript: String? {
+        if let t = att?.transcript?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        if let f = fallbackTranscript?.trimmingCharacters(in: .whitespacesAndNewlines), !f.isEmpty {
+            return f
+        }
+        return nil
+    }
+}
+
 @MainActor
 @Observable
 final class VoiceMemoPlaybackCoordinator {
     static let shared = VoiceMemoPlaybackCoordinator()
 
     private(set) var activeMemoId: String?
+    private(set) var loadedMemoId: String?
+    private(set) var activeAgentId: String?
+    private(set) var isPlaying: Bool = false
+    private(set) var isLoading: Bool = false
+    private(set) var waitingForSynthesisMemoId: String? = nil
+    private(set) var isPlayingLiveStream: Bool = false
+    private(set) var currentTime: Double = 0
+    private(set) var duration: Double = 0
+    private(set) var speed: Float = 1.0
+    private(set) var errorMemoId: String? = nil
+    private(set) var loadError: String? = nil
     var autoAdvanceEnabled: Bool = false
 
     private struct Registration {
@@ -1863,7 +1921,46 @@ final class VoiceMemoPlaybackCoordinator {
         var play: () -> Void
     }
 
-    private var entries: [Registration] = []
+    @ObservationIgnored private var entries: [Registration] = []
+    @ObservationIgnored private var player: AVPlayer?
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var endObserver: NSObjectProtocol? = nil
+    @ObservationIgnored private var failObserver: NSObjectProtocol? = nil
+    @ObservationIgnored private var tempSynthURL: URL? = nil
+    @ObservationIgnored private var retriedFinalizedAfterLiveError: Bool = false
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
+    @ObservationIgnored private var activeSource: VoiceMemoPlaybackSource? = nil
+    @ObservationIgnored private var speedByMemoId: [String: Float] = [:]
+    @ObservationIgnored private var pendingSeekAfterSynthesis: [String: Double] = [:]
+    @ObservationIgnored private var sawSynthesizingMemoIds: Set<String> = []
+    @ObservationIgnored private var suppressedAutoPlayMemoIds: Set<String> = []
+    @ObservationIgnored private var playlistAgentId: String? = nil
+    @ObservationIgnored private var playlist: [VoiceMemoPlaybackSource] = []
+    @ObservationIgnored private var isScrubbingActive: Bool = false
+
+    func speed(for memoId: String) -> Float {
+        speedByMemoId[memoId] ?? 1.0
+    }
+
+    @discardableResult
+    func cycleSpeed(for memoId: String) -> Float {
+        let cur = speed(for: memoId)
+        let next: Float = abs(cur - 1.0) < 0.05 ? 1.5 : (abs(cur - 1.5) < 0.05 ? 2.0 : 1.0)
+        speedByMemoId[memoId] = next
+        if loadedMemoId == memoId {
+            speed = next
+            if isPlaying, let player {
+                player.rate = next
+            }
+        }
+        return next
+    }
+
+    func setScrubbing(_ active: Bool, for memoId: String) {
+        if loadedMemoId == memoId || !active {
+            isScrubbingActive = active
+        }
+    }
 
     func register(id: String, pause: @escaping () -> Void, play: @escaping () -> Void) {
         if let idx = entries.firstIndex(where: { $0.id == id }) {
@@ -1876,15 +1973,43 @@ final class VoiceMemoPlaybackCoordinator {
 
     func unregister(id: String) {
         entries.removeAll { $0.id == id }
-        if activeMemoId == id {
+        if activeMemoId == id && loadedMemoId != id && waitingForSynthesisMemoId != id {
             activeMemoId = nil
         }
     }
 
+    func updatePlaylist(agentId: String, items: [VoiceMemoPlaybackSource]) {
+        playlistAgentId = agentId
+        playlist = items
+        if let currentId = activeMemoId ?? loadedMemoId ?? waitingForSynthesisMemoId,
+           let updated = items.first(where: { $0.memoId == currentId }) {
+            handleSourceUpdated(updated)
+        }
+    }
+
+    func clearPlaylist(agentId: String) {
+        if playlistAgentId == agentId {
+            playlistAgentId = nil
+            playlist = []
+        }
+    }
+
     func activate(id: String) {
-        if let current = activeMemoId, current != id,
-           let match = entries.first(where: { $0.id == current }) {
-            match.pause()
+        if (activeMemoId != id) || (isLoading && loadedMemoId != id) {
+            loadGeneration &+= 1
+            isLoading = false
+        }
+        if let current = activeMemoId, current != id {
+            if loadedMemoId == current {
+                player?.pause()
+                isPlaying = false
+            }
+            if waitingForSynthesisMemoId == current {
+                waitingForSynthesisMemoId = nil
+            }
+            if let match = entries.first(where: { $0.id == current }) {
+                match.pause()
+            }
         }
         activeMemoId = id
     }
@@ -1892,6 +2017,9 @@ final class VoiceMemoPlaybackCoordinator {
     func deactivate(id: String) {
         if activeMemoId == id {
             activeMemoId = nil
+        }
+        if waitingForSynthesisMemoId == id {
+            waitingForSynthesisMemoId = nil
         }
     }
 
@@ -1904,18 +2032,556 @@ final class VoiceMemoPlaybackCoordinator {
     }
 
     func handleEnded(id: String) {
-        let wasActive = activeMemoId == id
-        if wasActive {
+        let wasActive = activeMemoId == id || loadedMemoId == id
+        if loadedMemoId == id {
+            if isPlayingLiveStream {
+                cleanupPlayer()
+                loadedMemoId = nil
+                activeSource = nil
+                currentTime = 0
+            } else {
+                isPlaying = false
+                player?.seek(to: .zero)
+                player?.pause()
+                currentTime = 0
+            }
+        }
+        if activeMemoId == id {
             activeMemoId = nil
         }
-        guard wasActive,
-              autoAdvanceEnabled,
-              let idx = entries.firstIndex(where: { $0.id == id }),
-              idx + 1 < entries.count else {
+        guard wasActive, autoAdvanceEnabled else {
             return
         }
-        let next = entries[idx + 1]
-        next.play()
+        if let pIdx = playlist.firstIndex(where: { $0.memoId == id }),
+           pIdx + 1 < playlist.count {
+            let nextSource = playlist[pIdx + 1]
+            Task { [weak self] in
+                await self?.startPlayback(for: nextSource)
+            }
+            return
+        }
+        if let idx = entries.firstIndex(where: { $0.id == id }),
+           idx + 1 < entries.count {
+            entries[idx + 1].play()
+        }
+    }
+
+    func stopIfAgent(_ agentId: String) {
+        clearPlaylist(agentId: agentId)
+        guard activeAgentId == agentId || activeSource?.agentId == agentId else { return }
+        stopAll()
+    }
+
+    func stopAll() {
+        loadGeneration &+= 1
+        cleanupPlayer()
+        activeMemoId = nil
+        loadedMemoId = nil
+        activeAgentId = nil
+        activeSource = nil
+        waitingForSynthesisMemoId = nil
+        isLoading = false
+        currentTime = 0
+        duration = 0
+        errorMemoId = nil
+        loadError = nil
+        isScrubbingActive = false
+        retriedFinalizedAfterLiveError = false
+    }
+
+    func handleSourceUpdated(_ source: VoiceMemoPlaybackSource) {
+        if loadedMemoId == source.memoId || activeSource?.memoId == source.memoId {
+            activeSource = source
+            if (player == nil || duration <= 0), let ms = source.att?.durationMs, ms > 0 {
+                duration = ms / 1000.0
+            }
+        }
+
+        if source.isSynthesisFailed {
+            sawSynthesizingMemoIds.remove(source.memoId)
+            suppressedAutoPlayMemoIds.remove(source.memoId)
+            if waitingForSynthesisMemoId == source.memoId {
+                waitingForSynthesisMemoId = nil
+                deactivate(id: source.memoId)
+            }
+            let detail = source.att?.audioError?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if activeMemoId == source.memoId || loadedMemoId == source.memoId {
+                errorMemoId = source.memoId
+                loadError = (detail?.isEmpty == false) ? detail : L10n.t("语音合成失败", "Voice synthesis failed")
+            }
+            return
+        }
+
+        if source.isSynthesizing {
+            sawSynthesizingMemoIds.insert(source.memoId)
+            if errorMemoId == source.memoId {
+                errorMemoId = nil
+                loadError = nil
+            }
+            if source.hasLiveStream &&
+                !source.isUser &&
+                !(loadedMemoId == source.memoId && (player != nil || isLoading)) &&
+                !suppressedAutoPlayMemoIds.contains(source.memoId) &&
+                claimAutoPlayIfIdle(id: source.memoId) {
+                Task { [weak self] in
+                    await self?.startPlayback(for: source)
+                }
+            }
+            return
+        }
+
+        guard source.hasAudioFile else { return }
+
+        if loadedMemoId == source.memoId && isPlayingLiveStream {
+            sawSynthesizingMemoIds.remove(source.memoId)
+            suppressedAutoPlayMemoIds.remove(source.memoId)
+            if waitingForSynthesisMemoId == source.memoId {
+                waitingForSynthesisMemoId = nil
+            }
+            if isPlaying || isLoading {
+                return
+            }
+            if let queuedSeek = pendingSeekAfterSynthesis.removeValue(forKey: source.memoId) {
+                if player != nil {
+                    cleanupPlayer()
+                    loadedMemoId = nil
+                }
+                Task { [weak self] in
+                    guard let self else { return }
+                    self.activate(id: source.memoId)
+                    guard let p = await self.ensurePlayerLoaded(for: source, forceFinalized: true) else {
+                        self.deactivate(id: source.memoId)
+                        return
+                    }
+                    let effDur = self.duration > 0 ? self.duration : (p.currentItem?.duration.seconds ?? 0)
+                    if effDur.isFinite, effDur > 0 {
+                        let targetSec = max(0, min(effDur, queuedSeek * effDur))
+                        await p.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                        self.currentTime = targetSec
+                    }
+                    p.playImmediately(atRate: self.speed(for: source.memoId))
+                    self.isPlaying = true
+                }
+                return
+            }
+            // Preserve a paused non-ended live player when there is no pending seek.
+            if player != nil {
+                return
+            }
+            return
+        }
+
+        let wasSynthesizing = sawSynthesizingMemoIds.remove(source.memoId) != nil
+        let wasSuppressed = suppressedAutoPlayMemoIds.remove(source.memoId) != nil
+        let wasWaiting = waitingForSynthesisMemoId == source.memoId
+        if wasWaiting {
+            waitingForSynthesisMemoId = nil
+        }
+
+        let claimedAutoPlay =
+            !wasWaiting &&
+            !source.isUser &&
+            wasSynthesizing &&
+            !wasSuppressed &&
+            claimAutoPlayIfIdle(id: source.memoId)
+
+        guard wasWaiting || claimedAutoPlay else { return }
+
+        let queuedSeek = pendingSeekAfterSynthesis.removeValue(forKey: source.memoId)
+        Task { [weak self] in
+            guard let self else { return }
+            if wasWaiting {
+                self.activate(id: source.memoId)
+            }
+            guard let p = await self.ensurePlayerLoaded(for: source, forceFinalized: true) else {
+                self.deactivate(id: source.memoId)
+                return
+            }
+            if let frac = queuedSeek {
+                let effDur = self.duration > 0 ? self.duration : (p.currentItem?.duration.seconds ?? 0)
+                if effDur.isFinite, effDur > 0 {
+                    let targetSec = max(0, min(effDur, frac * effDur))
+                    await p.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                    self.currentTime = targetSec
+                }
+            }
+            p.playImmediately(atRate: self.speed(for: source.memoId))
+            self.isPlaying = true
+        }
+    }
+
+    func togglePlayback(for source: VoiceMemoPlaybackSource) async {
+        if loadedMemoId == source.memoId, let player {
+            if isPlaying {
+                player.pause()
+                isPlaying = false
+                deactivate(id: source.memoId)
+            } else {
+                activate(id: source.memoId)
+                errorMemoId = nil
+                loadError = nil
+                let rate = speed(for: source.memoId)
+                speed = rate
+                if let itemDur = player.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0, currentTime >= itemDur - 0.08 {
+                    await player.seek(to: .zero)
+                    currentTime = 0
+                }
+                player.playImmediately(atRate: rate)
+                isPlaying = true
+            }
+            return
+        }
+        if source.isSynthesizing && !source.hasLiveStream {
+            if waitingForSynthesisMemoId == source.memoId {
+                suppressedAutoPlayMemoIds.insert(source.memoId)
+                waitingForSynthesisMemoId = nil
+                deactivate(id: source.memoId)
+            } else {
+                errorMemoId = nil
+                loadError = nil
+                suppressedAutoPlayMemoIds.remove(source.memoId)
+                sawSynthesizingMemoIds.insert(source.memoId)
+                activeAgentId = source.agentId
+                activeSource = source
+                waitingForSynthesisMemoId = source.memoId
+                activate(id: source.memoId)
+            }
+            return
+        }
+        if source.isSynthesisFailed,
+           let eid = source.entryId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !eid.isEmpty {
+            await retrySynthesisAndPlay(for: source, entryId: eid)
+            return
+        }
+        await startPlayback(for: source)
+    }
+
+    func startPlayback(for source: VoiceMemoPlaybackSource) async {
+        activate(id: source.memoId)
+        guard let p = await ensurePlayerLoaded(for: source) else {
+            deactivate(id: source.memoId)
+            return
+        }
+        let rate = speed(for: source.memoId)
+        speed = rate
+        p.playImmediately(atRate: rate)
+        isPlaying = true
+    }
+
+    func seek(for source: VoiceMemoPlaybackSource, fraction: Double) async {
+        let clamped = max(0, min(1, fraction))
+        if loadedMemoId == source.memoId && isPlayingLiveStream && source.hasAudioFile {
+            cleanupPlayer()
+            loadedMemoId = nil
+            guard let p = await ensurePlayerLoaded(for: source, forceFinalized: true) else { return }
+            let effDur = duration > 0 ? duration : (p.currentItem?.duration.seconds ?? 0)
+            if effDur.isFinite, effDur > 0 {
+                let targetSeconds = max(0, min(effDur, clamped * effDur))
+                let target = CMTime(seconds: targetSeconds, preferredTimescale: 600)
+                await p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                currentTime = targetSeconds
+            }
+            p.playImmediately(atRate: speed(for: source.memoId))
+            isPlaying = true
+            return
+        }
+        if source.isSynthesizing {
+            pendingSeekAfterSynthesis[source.memoId] = clamped
+            if !(loadedMemoId == source.memoId && isPlayingLiveStream && isPlaying) {
+                suppressedAutoPlayMemoIds.remove(source.memoId)
+                sawSynthesizingMemoIds.insert(source.memoId)
+                activeAgentId = source.agentId
+                activeSource = source
+                waitingForSynthesisMemoId = source.memoId
+                activate(id: source.memoId)
+            }
+            return
+        }
+        if source.isSynthesisFailed,
+           let eid = source.entryId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !eid.isEmpty {
+            pendingSeekAfterSynthesis[source.memoId] = clamped
+            await retrySynthesisAndPlay(for: source, entryId: eid)
+            return
+        }
+        if let cur = activeMemoId, cur != source.memoId {
+            if loadedMemoId == cur {
+                player?.pause()
+                isPlaying = false
+            }
+            if waitingForSynthesisMemoId == cur {
+                waitingForSynthesisMemoId = nil
+            }
+            if let match = entries.first(where: { $0.id == cur }) {
+                match.pause()
+            }
+            deactivate(id: cur)
+        }
+        guard let p = await ensurePlayerLoaded(for: source) else { return }
+        let effectiveDuration: Double
+        if duration > 0 {
+            effectiveDuration = duration
+        } else if let itemDur = p.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
+            duration = itemDur
+            effectiveDuration = itemDur
+        } else {
+            return
+        }
+        let targetSeconds = max(0, min(effectiveDuration, clamped * effectiveDuration))
+        let target = CMTime(seconds: targetSeconds, preferredTimescale: 600)
+        await p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        currentTime = targetSeconds
+    }
+
+    func retrySynthesisAndPlay(for source: VoiceMemoPlaybackSource, entryId: String) async {
+        errorMemoId = nil
+        loadError = nil
+        suppressedAutoPlayMemoIds.remove(source.memoId)
+        sawSynthesizingMemoIds.insert(source.memoId)
+        retriedFinalizedAfterLiveError = false
+        activeAgentId = source.agentId
+        activeSource = source
+        waitingForSynthesisMemoId = source.memoId
+        activate(id: source.memoId)
+        let gen = loadGeneration
+        do {
+            try await source.http.retryVoiceMemo(agentId: source.agentId, entryId: entryId)
+        } catch {
+            guard gen == loadGeneration && waitingForSynthesisMemoId == source.memoId else { return }
+            waitingForSynthesisMemoId = nil
+            deactivate(id: source.memoId)
+            errorMemoId = source.memoId
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func ensurePlayerLoaded(for source: VoiceMemoPlaybackSource, forceFinalized: Bool = false) async -> AVPlayer? {
+        if loadedMemoId == source.memoId, let player, (!forceFinalized || !isPlayingLiveStream) {
+            return player
+        }
+
+        if loadedMemoId != source.memoId || (forceFinalized && isPlayingLiveStream) {
+            cleanupPlayer()
+            loadedMemoId = source.memoId
+            activeAgentId = source.agentId
+            activeSource = source
+            currentTime = 0
+            if let ms = source.att?.durationMs, ms > 0 {
+                duration = ms / 1000.0
+            } else if let txt = source.resolvedPresetTranscript, !txt.isEmpty {
+                duration = TranscriptEntry.estimateSpokenDurationMs(txt) / 1000.0
+            } else {
+                duration = 0
+            }
+            speed = speed(for: source.memoId)
+        }
+
+        loadGeneration &+= 1
+        let generation = loadGeneration
+
+        if source.isSynthesizing && !forceFinalized {
+            guard source.hasLiveStream else {
+                waitingForSynthesisMemoId = source.memoId
+                return nil
+            }
+            isLoading = true
+            errorMemoId = nil
+            loadError = nil
+            defer {
+                if generation == loadGeneration {
+                    isLoading = false
+                }
+            }
+
+            var resolvedPlayer: AVPlayer? = nil
+            if let eid = source.entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty,
+               let ticketURL = try? await source.http.issueVoiceMemoStreamTicket(agentId: source.agentId, entryId: eid) {
+                guard generation == loadGeneration else { return nil }
+                resolvedPlayer = makeStreamingAVPlayer(url: ticketURL, headers: [:])
+            } else if let raw = source.att?.liveStreamUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+                      let resolvedURL = await source.http.resolveRelativeURL(raw) {
+                guard generation == loadGeneration else { return nil }
+                var headers: [String: String] = [:]
+                if await source.http.isPairedHostURL(resolvedURL),
+                   let token = await source.http.currentToken(),
+                   !token.isEmpty {
+                    guard generation == loadGeneration else { return nil }
+                    headers["Authorization"] = "Bearer \(token)"
+                }
+                guard generation == loadGeneration else { return nil }
+                resolvedPlayer = makeStreamingAVPlayer(url: resolvedURL, headers: headers)
+            }
+            guard generation == loadGeneration else { return nil }
+            guard let streamPlayer = resolvedPlayer else {
+                waitingForSynthesisMemoId = source.memoId
+                return nil
+            }
+            isPlayingLiveStream = true
+            attachStreamObservers(to: streamPlayer, memoId: source.memoId, source: source, isLive: true)
+            let memoId = source.memoId
+            let obs = streamPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.08, preferredTimescale: 600), queue: .main) { [weak self] time in
+                Task { @MainActor in
+                    guard let self, self.player === streamPlayer, self.loadedMemoId == memoId else { return }
+                    if !self.isScrubbingActive {
+                        self.currentTime = time.seconds.isFinite ? max(0, time.seconds) : 0
+                    }
+                    if let itemDur = streamPlayer.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
+                        self.duration = itemDur
+                    }
+                }
+            }
+            timeObserver = obs
+            player = streamPlayer
+            return streamPlayer
+        }
+
+        isLoading = true
+        errorMemoId = nil
+        loadError = nil
+        defer {
+            if generation == loadGeneration {
+                isLoading = false
+            }
+        }
+
+        let streamPlayer: AVPlayer
+        if let att = source.att, let spec = await resolveAttachmentStreamRequest(att: att, agentId: source.agentId, http: source.http) {
+            guard generation == loadGeneration else { return nil }
+            streamPlayer = makeStreamingAVPlayer(url: spec.url, headers: spec.headers)
+        } else if let text = source.resolvedPresetTranscript, !text.isEmpty {
+            do {
+                let (data, _) = try await source.http.synthesizeSpeech(text: text, agentId: source.agentId)
+                guard generation == loadGeneration else { return nil }
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("rokbot-vm-\(UUID().uuidString).mp3")
+                try data.write(to: url)
+                guard generation == loadGeneration else {
+                    try? FileManager.default.removeItem(at: url)
+                    return nil
+                }
+                tempSynthURL = url
+                streamPlayer = AVPlayer(url: url)
+            } catch {
+                guard generation == loadGeneration else { return nil }
+                errorMemoId = source.memoId
+                loadError = error.localizedDescription
+                return nil
+            }
+        } else {
+            errorMemoId = source.memoId
+            loadError = L10n.t("语音资源不可用", "Audio unavailable")
+            return nil
+        }
+
+        guard generation == loadGeneration else { return nil }
+        isPlayingLiveStream = false
+        if let item = streamPlayer.currentItem,
+           let loaded = try? await item.asset.load(.duration),
+           generation == loadGeneration,
+           loaded.seconds.isFinite, loaded.seconds > 0 {
+            duration = loaded.seconds
+        }
+        guard generation == loadGeneration else { return nil }
+
+        let memoId = source.memoId
+        attachStreamObservers(to: streamPlayer, memoId: memoId, source: source, isLive: false)
+        let obs = streamPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.08, preferredTimescale: 600), queue: .main) { [weak self] time in
+            Task { @MainActor in
+                guard let self, self.player === streamPlayer, self.loadedMemoId == memoId else { return }
+                if !self.isScrubbingActive {
+                    self.currentTime = time.seconds.isFinite ? max(0, time.seconds) : 0
+                }
+                if let itemDur = streamPlayer.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
+                    self.duration = itemDur
+                    if self.isPlaying, self.currentTime >= itemDur - 0.06 {
+                        self.isPlaying = false
+                        streamPlayer.seek(to: .zero)
+                        streamPlayer.pause()
+                        self.currentTime = 0
+                        self.handleEnded(id: memoId)
+                    }
+                }
+            }
+        }
+        timeObserver = obs
+        player = streamPlayer
+        return streamPlayer
+    }
+
+    private func attachStreamObservers(to streamPlayer: AVPlayer, memoId: String, source: VoiceMemoPlaybackSource, isLive: Bool) {
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        if let obs = failObserver {
+            NotificationCenter.default.removeObserver(obs)
+            failObserver = nil
+        }
+        guard let item = streamPlayer.currentItem else { return }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.player === streamPlayer else { return }
+                if isLive {
+                    self.handleEnded(id: memoId)
+                } else if self.isPlaying || self.currentTime > 0 {
+                    self.isPlaying = false
+                    streamPlayer.seek(to: .zero)
+                    streamPlayer.pause()
+                    self.currentTime = 0
+                    self.handleEnded(id: memoId)
+                }
+            }
+        }
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.player === streamPlayer else { return }
+                let latest = self.activeSource ?? source
+                if isLive && latest.hasAudioFile && !self.retriedFinalizedAfterLiveError {
+                    self.retriedFinalizedAfterLiveError = true
+                    self.cleanupPlayer()
+                    self.loadedMemoId = nil
+                    if let finalized = await self.ensurePlayerLoaded(for: latest, forceFinalized: true) {
+                        finalized.playImmediately(atRate: self.speed(for: latest.memoId))
+                        self.isPlaying = true
+                    }
+                } else {
+                    self.isPlaying = false
+                    self.errorMemoId = memoId
+                    self.loadError = L10n.t("语音播放失败", "Playback failed")
+                }
+            }
+        }
+    }
+
+    private func cleanupPlayer() {
+        if let obs = timeObserver, let player {
+            player.removeTimeObserver(obs)
+        }
+        timeObserver = nil
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        if let obs = failObserver {
+            NotificationCenter.default.removeObserver(obs)
+            failObserver = nil
+        }
+        player?.pause()
+        player = nil
+        isPlayingLiveStream = false
+        isPlaying = false
+        if let tempSynthURL {
+            try? FileManager.default.removeItem(at: tempSynthURL)
+            self.tempSynthURL = nil
+        }
     }
 }
 
@@ -2230,34 +2896,15 @@ struct VoiceMemoTranscriptSheet: View {
 
         do {
             let audioData: Data
-            if let dataUrl = att.dataUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !dataUrl.isEmpty,
-               let comma = dataUrl.firstIndex(of: ","),
-               let decoded = Data(base64Encoded: String(dataUrl[dataUrl.index(after: comma)...])) {
-                audioData = decoded
-            } else {
-                guard let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http) else {
-                    state = .gone
-                    return
-                }
-                var req = URLRequest(url: spec.url)
-                spec.headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
-                let (data, response) = try await URLSession.shared.data(for: req)
-                if let httpResp = response as? HTTPURLResponse {
-                    if httpResp.statusCode == 404 || httpResp.statusCode == 410 {
-                        state = .gone
-                        return
-                    }
-                    if !(200..<300).contains(httpResp.statusCode) {
-                        state = .failed(RokBotError.defaultMessage(for: httpResp.statusCode))
-                        return
-                    }
-                }
-                guard !data.isEmpty else {
-                    state = .gone
-                    return
-                }
+            switch await fetchAttachmentAudioForTranscription(att: att, agentId: agentId, http: http) {
+            case .data(let data):
                 audioData = data
+            case .gone:
+                state = .gone
+                return
+            case .failed(let msg):
+                state = .failed(msg)
+                return
             }
 
             let transcript = try await http.transcribeAudio(
@@ -2280,6 +2927,63 @@ struct VoiceMemoTranscriptSheet: View {
         } catch {
             state = .failed(error.localizedDescription)
         }
+    }
+}
+
+@MainActor
+private enum FetchedAudioForTranscription {
+    case data(Data)
+    case gone
+    case failed(String)
+}
+
+@MainActor
+private func fetchAttachmentAudioForTranscription(
+    att: AttachmentRef,
+    agentId: String,
+    http: RokBotHTTPClient
+) async -> FetchedAudioForTranscription {
+    if let dataUrl = att.dataUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !dataUrl.isEmpty,
+       let comma = dataUrl.firstIndex(of: ","),
+       let decoded = Data(base64Encoded: String(dataUrl[dataUrl.index(after: comma)...])),
+       !decoded.isEmpty {
+        return .data(decoded)
+    }
+    guard let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http) else {
+        return .gone
+    }
+    if spec.url.isFileURL {
+        guard let data = try? Data(contentsOf: spec.url, options: .mappedIfSafe), !data.isEmpty else {
+            return .gone
+        }
+        return .data(data)
+    }
+    let hostKey = await http.currentHostCacheKey()
+    let sizePart = att.sizeBytes.map(String.init) ?? ""
+    let digest = MediaDiskCache.sha256Hex("audio|\(hostKey)|\(agentId)|\(MediaDiskCache.normalizePath(att.path ?? att.name))|\(sizePart)")
+    let safeExt = (att.name as NSString).pathExtension
+    let ext = safeExt.isEmpty ? "m4a" : safeExt
+    let dest = FileManager.default.temporaryDirectory.appendingPathComponent("rokbot_aud_\(digest.prefix(20)).\(ext)")
+    do {
+        let res = try await http.downloadURLToTempFile(url: spec.url, headers: spec.headers, destinationURL: dest, timeout: 45)
+        if res.statusCode == 404 || res.statusCode == 410 {
+            return .gone
+        }
+        if !(200..<300).contains(res.statusCode) {
+            return .failed(RokBotError.defaultMessage(for: res.statusCode))
+        }
+        guard let data = try? Data(contentsOf: res.url, options: .mappedIfSafe), !data.isEmpty else {
+            return .gone
+        }
+        return .data(data)
+    } catch let err as RokBotError {
+        if err.statusCode == 404 || err.statusCode == 410 {
+            return .gone
+        }
+        return .failed(err.localizedDescription)
+    } catch {
+        return .failed(error.localizedDescription)
     }
 }
 
@@ -2324,24 +3028,10 @@ struct VoiceMemoPellet: View {
     var fallbackTranscript: String? = nil
     var onLongPress: (() -> Void)? = nil
 
-    @State private var player: AVPlayer?
-    @State private var isPlaying = false
-    @State private var isLoading = false
-    @State private var waitingForSynthesis = false
-    @State private var sawSynthesizing = false
-    @State private var suppressedAutoPlay = false
-    @State private var pendingSeekAfterSynthesis: Double? = nil
     @State private var synthPulse = false
     @State private var autoExpandedForFailure = false
-    @State private var loadError: String? = nil
-    @State private var currentTime: Double = 0
-    @State private var duration: Double = 0
-    @State private var speed: Float = 1.0
-    @State private var timeObserver: Any?
-    @State private var endObserver: NSObjectProtocol? = nil
-    @State private var failObserver: NSObjectProtocol? = nil
-    @State private var isPlayingLiveStream = false
-    @State private var retriedFinalizedAfterLiveError = false
+    @State private var preloadedDuration: Double = 0
+    @State private var localSpeed: Float = 1.0
     @State private var isScrubbing = false
     @State private var scrubFraction: Double = 0
     @State private var inlineTranscriptOpen = false
@@ -2349,16 +3039,65 @@ struct VoiceMemoPellet: View {
     @State private var transcriptReloadNonce: Int = 0
     @State private var copiedTranscript = false
     @State private var cachedTranscript: String? = nil
-    @State private var tempSynthURL: URL? = nil
-    @State private var livePlayback = VoiceMemoLivePlaybackState()
     @State private var fallbackInstanceId = UUID().uuidString
     private var coordinator: VoiceMemoPlaybackCoordinator { VoiceMemoPlaybackCoordinator.shared }
 
     private var memoId: String {
-        if let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
-            return eid
+        VoiceMemoPlaybackSource.makeMemoId(agentId: agentId, entryId: entryId, att: att, fallback: fallbackInstanceId)
+    }
+
+    private var currentSource: VoiceMemoPlaybackSource {
+        VoiceMemoPlaybackSource(
+            memoId: memoId,
+            agentId: agentId,
+            entryId: entryId,
+            att: att,
+            isUser: isUser,
+            fallbackTranscript: fallbackTranscript,
+            http: http
+        )
+    }
+
+    private var isLoadedHere: Bool {
+        coordinator.loadedMemoId == memoId
+    }
+
+    private var isPlayingHere: Bool {
+        isLoadedHere && coordinator.isPlaying
+    }
+
+    private var isLoadingHere: Bool {
+        isLoadedHere && coordinator.isLoading
+    }
+
+    private var waitingForSynthesisHere: Bool {
+        coordinator.waitingForSynthesisMemoId == memoId
+    }
+
+    private var currentTimeHere: Double {
+        isLoadedHere ? coordinator.currentTime : 0
+    }
+
+    private var durationHere: Double {
+        if isLoadedHere && coordinator.duration > 0 {
+            return coordinator.duration
         }
-        return att?.id ?? att?.path ?? att?.dataUrl ?? fallbackInstanceId
+        return preloadedDuration
+    }
+
+    private var speedHere: Float {
+        isLoadedHere ? coordinator.speed : localSpeed
+    }
+
+    private var loadErrorHere: String? {
+        if coordinator.errorMemoId == memoId, let err = coordinator.loadError, !err.isEmpty {
+            return err
+        }
+        if isSynthesisFailed {
+            let detail = att?.audioError?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (detail?.isEmpty == false) ? detail : L10n.t("语音合成失败", "Voice synthesis failed")
+        }
+        return nil
     }
 
     private var hasAudioFile: Bool {
@@ -2431,14 +3170,16 @@ struct VoiceMemoPellet: View {
     }
 
     private var speedLabel: String {
-        if abs(speed - 1.5) < 0.05 { return "1.5×" }
-        if abs(speed - 2.0) < 0.05 { return "2×" }
+        let s = speedHere
+        if abs(s - 1.5) < 0.05 { return "1.5×" }
+        if abs(s - 2.0) < 0.05 { return "2×" }
         return "1×"
     }
 
     private var liveProgress: Double {
-        guard duration > 0.0 else { return 0.0 }
-        let ratio: Double = currentTime / duration
+        let dur = durationHere
+        guard dur > 0.0 else { return 0.0 }
+        let ratio: Double = currentTimeHere / dur
         return min(Double(1.0), max(Double(0.0), ratio))
     }
 
@@ -2447,12 +3188,13 @@ struct VoiceMemoPellet: View {
     }
 
     private var remainingDuration: Double {
-        let elapsed: Double = (isScrubbing && duration > 0.0) ? (scrubFraction * duration) : currentTime
-        return max(Double(0.0), duration - elapsed)
+        let dur = durationHere
+        let elapsed: Double = (isScrubbing && dur > 0.0) ? (scrubFraction * dur) : currentTimeHere
+        return max(Double(0.0), dur - elapsed)
     }
 
     private var isSpeedActive: Bool {
-        abs(Double(speed) - 1.0) > 0.05
+        abs(Double(speedHere) - 1.0) > 0.05
     }
 
     private func autoExpandTranscriptIfFailed() {
@@ -2468,42 +3210,15 @@ struct VoiceMemoPellet: View {
     }
 
     private func handleVoiceMemoAppear() {
-        coordinator.register(
-            id: memoId,
-            pause: {
-                waitingForSynthesis = false
-                player?.pause()
-                isPlaying = false
-            },
-            play: {
-                Task {
-                    if !isPlaying {
-                        await togglePlayback()
-                    }
-                }
-            }
-        )
-        if isSynthesizing {
-            sawSynthesizing = true
-        }
-        if isSynthesisFailed {
-            let detail = att?.audioError?.trimmingCharacters(in: .whitespacesAndNewlines)
-            loadError = (detail?.isEmpty == false) ? detail : L10n.t("语音合成失败", "Voice synthesis failed")
-        }
+        localSpeed = coordinator.speed(for: memoId)
+        coordinator.handleSourceUpdated(currentSource)
         autoExpandTranscriptIfFailed()
-        livePlayback.duration = duration
-        livePlayback.seekHandler = { fraction in
-            Task { await seek(fraction: fraction) }
-        }
-        livePlayback.togglePlayHandler = {
-            Task { await togglePlayback() }
-        }
     }
 
     private func preloadVoiceMemoDuration() async {
-        if hasAudioFile && player == nil {
+        if hasAudioFile && !isLoadedHere {
             if let ms = att?.durationMs, ms > 0 {
-                duration = ms / 1000.0
+                preloadedDuration = ms / 1000.0
                 return
             }
             await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 140_000_000)
@@ -2511,12 +3226,12 @@ struct VoiceMemoPellet: View {
             await preloadDurationIfNeeded()
             return
         }
-        if duration <= 0, let ms = att?.durationMs, ms > 0 {
-            duration = ms / 1000.0
-        } else if duration <= 0, let txt = resolvedPresetTranscript, !txt.isEmpty {
-            duration = TranscriptEntry.estimateSpokenDurationMs(txt) / 1000.0
+        if preloadedDuration <= 0, let ms = att?.durationMs, ms > 0 {
+            preloadedDuration = ms / 1000.0
+        } else if preloadedDuration <= 0, let txt = resolvedPresetTranscript, !txt.isEmpty {
+            preloadedDuration = TranscriptEntry.estimateSpokenDurationMs(txt) / 1000.0
         }
-        if duration <= 0 {
+        if preloadedDuration <= 0 {
             await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 140_000_000)
             guard !Task.isCancelled else { return }
             await preloadDurationIfNeeded()
@@ -2534,110 +3249,22 @@ struct VoiceMemoPellet: View {
             await loadInlineTranscriptIfNeeded()
         }
         .onAppear(perform: handleVoiceMemoAppear)
-        .onChange(of: currentTime) { _, newTime in
-            livePlayback.currentTime = newTime
-        }
-        .onChange(of: duration) { _, newDur in
-            livePlayback.duration = newDur
-        }
-        .onChange(of: isPlaying) { _, playing in
-            livePlayback.isPlaying = playing
-        }
         .onChange(of: hasAudioFile) { _, ready in
-            guard ready else { return }
-            if (player == nil || duration <= 0), let ms = att?.durationMs, ms > 0 {
-                duration = ms / 1000.0
+            if ready, let ms = att?.durationMs, ms > 0, preloadedDuration <= 0 {
+                preloadedDuration = ms / 1000.0
             }
-            let wasSynthesizing = sawSynthesizing
-            sawSynthesizing = false
-            let wasSuppressed = suppressedAutoPlay
-            suppressedAutoPlay = false
-            let wasWaiting = waitingForSynthesis
-            waitingForSynthesis = false
-            if isPlayingLiveStream {
-                if isPlaying {
-                    return
-                }
-                if player != nil {
-                    cleanupPlayer()
-                }
-                if let queuedSeek = pendingSeekAfterSynthesis {
-                    pendingSeekAfterSynthesis = nil
-                    Task {
-                        coordinator.activate(id: memoId)
-                        guard let p = await ensurePlayerLoaded(forceFinalized: true) else {
-                            coordinator.deactivate(id: memoId)
-                            return
-                        }
-                        let effDur = duration > 0 ? duration : (p.currentItem?.duration.seconds ?? 0)
-                        if effDur.isFinite, effDur > 0 {
-                            let targetSec = max(0, min(effDur, queuedSeek * effDur))
-                            await p.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-                            currentTime = targetSec
-                        }
-                        p.playImmediately(atRate: speed)
-                        isPlaying = true
-                    }
-                }
-                return
-            }
-            let claimedAutoPlay =
-                !wasWaiting &&
-                !isUser &&
-                wasSynthesizing &&
-                !wasSuppressed &&
-                coordinator.claimAutoPlayIfIdle(id: memoId)
-            guard wasWaiting || claimedAutoPlay else { return }
-            let queuedSeek = pendingSeekAfterSynthesis
-            pendingSeekAfterSynthesis = nil
-            Task {
-                if wasWaiting {
-                    coordinator.activate(id: memoId)
-                }
-                guard let p = await ensurePlayerLoaded(forceFinalized: true) else {
-                    coordinator.deactivate(id: memoId)
-                    return
-                }
-                if let frac = queuedSeek {
-                    let effDur = duration > 0 ? duration : (p.currentItem?.duration.seconds ?? 0)
-                    if effDur.isFinite, effDur > 0 {
-                        let targetSec = max(0, min(effDur, frac * effDur))
-                        await p.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-                        currentTime = targetSec
-                    }
-                }
-                p.playImmediately(atRate: speed)
-                isPlaying = true
-            }
+            coordinator.handleSourceUpdated(currentSource)
         }
         .onChange(of: att?.audioStatus) { _, _ in
-            if isSynthesisFailed {
-                sawSynthesizing = false
-                suppressedAutoPlay = false
-                waitingForSynthesis = false
-                coordinator.deactivate(id: memoId)
-                let detail = att?.audioError?.trimmingCharacters(in: .whitespacesAndNewlines)
-                loadError = (detail?.isEmpty == false) ? detail : L10n.t("语音合成失败", "Voice synthesis failed")
-            } else if isSynthesizing {
-                sawSynthesizing = true
-                loadError = nil
-            }
+            coordinator.handleSourceUpdated(currentSource)
             autoExpandTranscriptIfFailed()
         }
         .task(id: "\(isSynthesizing)|\(att?.liveStreamUrl ?? "")") {
             if isSynthesizing {
-                sawSynthesizing = true
                 withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
                     synthPulse = true
                 }
-                if hasLiveStream && !isUser && player == nil && !isLoading && !suppressedAutoPlay && coordinator.claimAutoPlayIfIdle(id: memoId) {
-                    guard let p = await ensurePlayerLoaded() else {
-                        coordinator.deactivate(id: memoId)
-                        return
-                    }
-                    p.playImmediately(atRate: speed)
-                    isPlaying = true
-                }
+                coordinator.handleSourceUpdated(currentSource)
             } else {
                 withAnimation(.easeOut(duration: 0.15)) {
                     synthPulse = false
@@ -2648,8 +3275,10 @@ struct VoiceMemoPellet: View {
             await preloadVoiceMemoDuration()
         }
         .onDisappear {
-            coordinator.unregister(id: memoId)
-            cleanupPlayer()
+            // Do NOT unregister or stop the player when scrolled off-screen.
+            if isScrubbing {
+                coordinator.setScrubbing(false, for: memoId)
+            }
         }
     }
 
@@ -2674,39 +3303,42 @@ struct VoiceMemoPellet: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
             }
 
-            if isPlaying || coordinator.activeMemoId == memoId {
+            if isPlayingHere || coordinator.activeMemoId == memoId {
                 autoAdvanceToggleRow
             }
 
-            if let loadError, !loadError.isEmpty {
+            if let loadError = loadErrorHere, !loadError.isEmpty {
                 loadErrorButton()
             }
         }
     }
 
     private var playToggleButton: some View {
-        Button {
+        let playing = isPlayingHere
+        let loading = isLoadingHere
+        let waiting = waitingForSynthesisHere
+        return Button {
             RokBotHaptics.tick()
-            Task { await togglePlayback() }
+            Task { await coordinator.togglePlayback(for: currentSource) }
         } label: {
             ZStack {
                 Color.clear
                     .frame(width: 38, height: 38)
                     .contentShape(Circle())
-                if isLoading || waitingForSynthesis {
+                if loading || waiting {
                     ProgressView()
                         .scaleEffect(0.72)
                         .tint(palette.textPrimary)
                 } else {
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: playing ? "pause.fill" : "play.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
-                        .offset(x: isPlaying ? 0 : 1)
+                        .offset(x: playing ? 0 : 1)
                 }
             }
         }
         .buttonStyle(RokBotTactileButtonStyle(pressedScale: 0.90))
-        .accessibilityLabel(isPlaying ? L10n.t("暂停语音", "Pause audio") : L10n.t("播放语音", "Play audio"))
+        .accessibilityLabel(playing ? L10n.t("暂停语音", "Pause audio") : L10n.t("播放语音", "Play audio"))
     }
 
     private func waveformScrubberView(displayProgress: Double) -> some View {
@@ -2737,7 +3369,7 @@ struct VoiceMemoPellet: View {
         .frame(minWidth: 120, maxWidth: .infinity)
         .frame(height: isScrubbing ? 24 : 20)
         .frame(height: 38)
-        .opacity((isSynthesizing && !isPlaying && currentTime <= 0) ? (synthPulse ? 0.42 : 0.92) : 1.0)
+        .opacity((isSynthesizing && !isPlayingHere && currentTimeHere <= 0) ? (synthPulse ? 0.42 : 0.92) : 1.0)
         .contentShape(Rectangle())
         .overlay {
             HorizontalScrubOverlay(
@@ -2745,6 +3377,7 @@ struct VoiceMemoPellet: View {
                 onScrubFraction: { frac in
                     if !isScrubbing {
                         isScrubbing = true
+                        coordinator.setScrubbing(true, for: memoId)
                         RokBotHaptics.tick()
                     }
                     scrubFraction = frac
@@ -2752,7 +3385,8 @@ struct VoiceMemoPellet: View {
                 onScrubEnded: { frac in
                     if isScrubbing {
                         isScrubbing = false
-                        Task { await seek(fraction: frac) }
+                        coordinator.setScrubbing(false, for: memoId)
+                        Task { await coordinator.seek(for: currentSource, fraction: frac) }
                     } else {
                         RokBotHaptics.tick()
                         withAnimation(.easeInOut(duration: 0.20)) {
@@ -2766,16 +3400,13 @@ struct VoiceMemoPellet: View {
     }
 
     private func speedAndDurationStack(remaining: Double, speedActive: Bool) -> some View {
-        let showSynthesizingPlaceholder = isSynthesizing && !isPlaying && currentTime <= 0
+        let showSynthesizingPlaceholder = isSynthesizing && !isPlayingHere && currentTimeHere <= 0
+        let dur = durationHere
         return VStack(alignment: .center, spacing: 1) {
             Button {
                 RokBotHaptics.tick()
-                let next: Float = abs(speed - 1.0) < 0.05 ? 1.5 : (abs(speed - 1.5) < 0.05 ? 2.0 : 1.0)
                 withAnimation(.easeInOut(duration: 0.16)) {
-                    speed = next
-                }
-                if isPlaying, let player {
-                    player.rate = next
+                    localSpeed = coordinator.cycleSpeed(for: memoId)
                 }
             } label: {
                 Text(speedLabel)
@@ -2796,7 +3427,7 @@ struct VoiceMemoPellet: View {
                     .lineLimit(1)
                     .foregroundStyle(palette.textSecondary)
             } else {
-                Text(!isSynthesisFailed ? (duration > 0 ? formatShortClock(remaining) : formatShortClock(currentTime)) : "--:--")
+                Text(!isSynthesisFailed ? (dur > 0 ? formatShortClock(remaining) : formatShortClock(currentTimeHere)) : "--:--")
                     .font(.system(size: 11.5, weight: .regular))
                     .monospacedDigit()
                     .foregroundStyle(palette.textSecondary)
@@ -2831,12 +3462,11 @@ struct VoiceMemoPellet: View {
     private func loadErrorButton() -> some View {
         Button {
             RokBotHaptics.lightClick()
-            self.loadError = nil
             Task {
                 if isSynthesisFailed, let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
-                    await retrySynthesisAndPlay(entryId: eid)
+                    await coordinator.retrySynthesisAndPlay(for: currentSource, entryId: eid)
                 } else {
-                    await togglePlayback()
+                    await coordinator.togglePlayback(for: currentSource)
                 }
             }
         } label: {
@@ -2947,7 +3577,7 @@ struct VoiceMemoPellet: View {
     }
 
     private func karaokeAttributedTranscript(text: String, displayProgress: Double) -> AttributedString {
-        guard isPlaying || isScrubbing || displayProgress > 0.001 else {
+        guard isPlayingHere || isScrubbing || displayProgress > 0.001 else {
             var plain = AttributedString(text)
             plain.foregroundColor = palette.textPrimary
             return plain
@@ -2985,34 +3615,15 @@ struct VoiceMemoPellet: View {
         transcriptState = .loading
         do {
             let audioData: Data
-            if let dataUrl = att.dataUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !dataUrl.isEmpty,
-               let comma = dataUrl.firstIndex(of: ","),
-               let decoded = Data(base64Encoded: String(dataUrl[dataUrl.index(after: comma)...])) {
-                audioData = decoded
-            } else {
-                guard let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http) else {
-                    transcriptState = .gone
-                    return
-                }
-                var req = URLRequest(url: spec.url)
-                spec.headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
-                let (data, response) = try await URLSession.shared.data(for: req)
-                if let httpResp = response as? HTTPURLResponse {
-                    if httpResp.statusCode == 404 || httpResp.statusCode == 410 {
-                        transcriptState = .gone
-                        return
-                    }
-                    if !(200..<300).contains(httpResp.statusCode) {
-                        transcriptState = .failed(RokBotError.defaultMessage(for: httpResp.statusCode))
-                        return
-                    }
-                }
-                guard !data.isEmpty else {
-                    transcriptState = .gone
-                    return
-                }
+            switch await fetchAttachmentAudioForTranscription(att: att, agentId: agentId, http: http) {
+            case .data(let data):
                 audioData = data
+            case .gone:
+                transcriptState = .gone
+                return
+            case .failed(let msg):
+                transcriptState = .failed(msg)
+                return
             }
 
             let rawText = try await http.transcribeAudio(
@@ -3043,281 +3654,7 @@ struct VoiceMemoPellet: View {
         let options: [String: Any] = spec.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": spec.headers]
         let asset = AVURLAsset(url: spec.url, options: options)
         if let loaded = try? await asset.load(.duration), loaded.seconds.isFinite, loaded.seconds > 0 {
-            duration = loaded.seconds
-        }
-    }
-
-    private func ensurePlayerLoaded(forceFinalized: Bool = false) async -> AVPlayer? {
-        if let player { return player }
-        if isSynthesizing && !forceFinalized {
-            guard hasLiveStream else {
-                waitingForSynthesis = true
-                return nil
-            }
-            isLoading = true
-            loadError = nil
-            defer { isLoading = false }
-
-            var resolvedPlayer: AVPlayer? = nil
-            if let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty,
-               let ticketURL = try? await http.issueVoiceMemoStreamTicket(agentId: agentId, entryId: eid) {
-                resolvedPlayer = makeStreamingAVPlayer(url: ticketURL, headers: [:])
-            } else if let raw = att?.liveStreamUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
-                      let resolvedURL = await http.resolveRelativeURL(raw) {
-                let token = await http.currentToken()
-                var headers: [String: String] = [:]
-                if let token, !token.isEmpty {
-                    headers["Authorization"] = "Bearer \(token)"
-                }
-                resolvedPlayer = makeStreamingAVPlayer(url: resolvedURL, headers: headers)
-            }
-            guard let streamPlayer = resolvedPlayer else {
-                waitingForSynthesis = true
-                return nil
-            }
-            isPlayingLiveStream = true
-            // Do NOT await item.asset.load(.duration) on a live chunked stream — it blocks until EOF.
-            attachStreamObservers(to: streamPlayer, isLive: true)
-            let obs = streamPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.08, preferredTimescale: 600), queue: .main) { time in
-                Task { @MainActor in
-                    if !isScrubbing {
-                        currentTime = time.seconds.isFinite ? max(0, time.seconds) : 0
-                    }
-                    if let itemDur = streamPlayer.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
-                        duration = itemDur
-                    }
-                }
-            }
-            timeObserver = obs
-            player = streamPlayer
-            return streamPlayer
-        }
-
-        isLoading = true
-        loadError = nil
-        defer { isLoading = false }
-
-        let streamPlayer: AVPlayer
-        if let att, let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http) {
-            streamPlayer = makeStreamingAVPlayer(url: spec.url, headers: spec.headers)
-        } else if let text = resolvedPresetTranscript, !text.isEmpty {
-            do {
-                let (data, _) = try await http.synthesizeSpeech(text: text, agentId: agentId)
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("rokbot-vm-\(UUID().uuidString).mp3")
-                try data.write(to: url)
-                tempSynthURL = url
-                streamPlayer = AVPlayer(url: url)
-            } catch {
-                loadError = error.localizedDescription
-                return nil
-            }
-        } else {
-            loadError = L10n.t("语音资源不可用", "Audio unavailable")
-            return nil
-        }
-
-        isPlayingLiveStream = false
-        if let item = streamPlayer.currentItem,
-           let loaded = try? await item.asset.load(.duration),
-           loaded.seconds.isFinite, loaded.seconds > 0 {
-            duration = loaded.seconds
-        }
-
-        attachStreamObservers(to: streamPlayer, isLive: false)
-        let obs = streamPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.08, preferredTimescale: 600), queue: .main) { time in
-            Task { @MainActor in
-                if !isScrubbing {
-                    currentTime = time.seconds.isFinite ? max(0, time.seconds) : 0
-                }
-                if let itemDur = streamPlayer.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
-                    duration = itemDur
-                    if isPlaying, currentTime >= itemDur - 0.06 {
-                        isPlaying = false
-                        streamPlayer.seek(to: .zero)
-                        streamPlayer.pause()
-                        currentTime = 0
-                        coordinator.handleEnded(id: memoId)
-                    }
-                }
-            }
-        }
-        timeObserver = obs
-        player = streamPlayer
-        return streamPlayer
-    }
-
-    private func attachStreamObservers(to streamPlayer: AVPlayer, isLive: Bool) {
-        if let obs = endObserver {
-            NotificationCenter.default.removeObserver(obs)
-            endObserver = nil
-        }
-        if let obs = failObserver {
-            NotificationCenter.default.removeObserver(obs)
-            failObserver = nil
-        }
-        guard let item = streamPlayer.currentItem else { return }
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { _ in
-            Task { @MainActor in
-                guard player === streamPlayer else { return }
-                if isLive {
-                    cleanupPlayer()
-                    currentTime = 0
-                    coordinator.handleEnded(id: memoId)
-                } else if isPlaying || currentTime > 0 {
-                    isPlaying = false
-                    streamPlayer.seek(to: .zero)
-                    streamPlayer.pause()
-                    currentTime = 0
-                    coordinator.handleEnded(id: memoId)
-                }
-            }
-        }
-        failObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemFailedToPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { _ in
-            Task { @MainActor in
-                guard player === streamPlayer else { return }
-                if isLive && hasAudioFile && !retriedFinalizedAfterLiveError {
-                    retriedFinalizedAfterLiveError = true
-                    cleanupPlayer()
-                    if let finalized = await ensurePlayerLoaded(forceFinalized: true) {
-                        finalized.playImmediately(atRate: speed)
-                        isPlaying = true
-                    }
-                } else {
-                    isPlaying = false
-                    loadError = L10n.t("语音播放失败", "Playback failed")
-                }
-            }
-        }
-    }
-
-    private func retrySynthesisAndPlay(entryId: String) async {
-        loadError = nil
-        suppressedAutoPlay = false
-        retriedFinalizedAfterLiveError = false
-        waitingForSynthesis = true
-        coordinator.activate(id: memoId)
-        do {
-            try await http.retryVoiceMemo(agentId: agentId, entryId: entryId)
-        } catch {
-            waitingForSynthesis = false
-            coordinator.deactivate(id: memoId)
-            loadError = error.localizedDescription
-        }
-    }
-
-    private func togglePlayback() async {
-        if let player {
-            if isPlaying {
-                player.pause()
-                isPlaying = false
-                coordinator.deactivate(id: memoId)
-            } else {
-                coordinator.activate(id: memoId)
-                loadError = nil
-                player.playImmediately(atRate: speed)
-                isPlaying = true
-            }
-            return
-        }
-        if isSynthesizing && !hasLiveStream {
-            if waitingForSynthesis {
-                suppressedAutoPlay = true
-                waitingForSynthesis = false
-                coordinator.deactivate(id: memoId)
-            } else {
-                loadError = nil
-                suppressedAutoPlay = false
-                waitingForSynthesis = true
-                coordinator.activate(id: memoId)
-            }
-            return
-        }
-        if isSynthesisFailed, let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
-            await retrySynthesisAndPlay(entryId: eid)
-            return
-        }
-        coordinator.activate(id: memoId)
-        guard let p = await ensurePlayerLoaded() else {
-            coordinator.deactivate(id: memoId)
-            return
-        }
-        p.playImmediately(atRate: speed)
-        isPlaying = true
-    }
-
-    private func seek(fraction: Double) async {
-        if isPlayingLiveStream && hasAudioFile {
-            cleanupPlayer()
-            guard let p = await ensurePlayerLoaded(forceFinalized: true) else { return }
-            let effDur = duration > 0 ? duration : (p.currentItem?.duration.seconds ?? 0)
-            if effDur.isFinite, effDur > 0 {
-                let targetSeconds = max(0, min(effDur, fraction * effDur))
-                let target = CMTime(seconds: targetSeconds, preferredTimescale: 600)
-                await p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-                currentTime = targetSeconds
-            }
-            p.playImmediately(atRate: speed)
-            isPlaying = true
-            return
-        }
-        if isSynthesizing {
-            pendingSeekAfterSynthesis = fraction
-            if !(isPlayingLiveStream && isPlaying) {
-                suppressedAutoPlay = false
-                waitingForSynthesis = true
-                coordinator.activate(id: memoId)
-            }
-            return
-        }
-        if isSynthesisFailed, let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
-            pendingSeekAfterSynthesis = fraction
-            await retrySynthesisAndPlay(entryId: eid)
-            return
-        }
-        guard let p = await ensurePlayerLoaded() else { return }
-        let effectiveDuration: Double
-        if duration > 0 {
-            effectiveDuration = duration
-        } else if let itemDur = p.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
-            duration = itemDur
-            effectiveDuration = itemDur
-        } else {
-            return
-        }
-        let targetSeconds = max(0, min(effectiveDuration, fraction * effectiveDuration))
-        let target = CMTime(seconds: targetSeconds, preferredTimescale: 600)
-        await p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-        currentTime = targetSeconds
-    }
-
-    private func cleanupPlayer() {
-        if let obs = timeObserver, let player {
-            player.removeTimeObserver(obs)
-        }
-        timeObserver = nil
-        if let obs = endObserver {
-            NotificationCenter.default.removeObserver(obs)
-            endObserver = nil
-        }
-        if let obs = failObserver {
-            NotificationCenter.default.removeObserver(obs)
-            failObserver = nil
-        }
-        player?.pause()
-        player = nil
-        isPlayingLiveStream = false
-        isPlaying = false
-        if let tempSynthURL {
-            try? FileManager.default.removeItem(at: tempSynthURL)
-            self.tempSynthURL = nil
+            preloadedDuration = loaded.seconds
         }
     }
 }
@@ -3574,32 +3911,48 @@ struct FileAttachmentCard: View {
 
     private func resolveLocalFileURL() async -> URL? {
         let safeName = att.name.replacingOccurrences(of: "/", with: "_")
-        let rawKey = "file:\(agentId):\(att.path ?? safeName)"
+        let hostKey = await http.currentHostCacheKey()
+        let sizePart = att.sizeBytes.map(String.init) ?? ""
+        let rawKey = "file|\(hostKey)|\(agentId)|\(MediaDiskCache.normalizePath(att.path ?? safeName))|\(sizePart)"
         let stableKey = MediaDiskCache.sha256Hex(rawKey)
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("ql_\(stableKey.prefix(16))_\(safeName)")
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("ql_\(stableKey.prefix(20))_\(safeName)")
         if FileManager.default.fileExists(atPath: dest.path) {
             return dest
         }
         if let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http, download: true) {
-            var req = URLRequest(url: spec.url)
-            spec.headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let httpResp = resp as? HTTPURLResponse,
-               (200...299).contains(httpResp.statusCode),
-               !data.isEmpty {
-                try? data.write(to: dest)
-                return dest
+            if spec.url.isFileURL {
+                return spec.url
+            }
+            if let res = try? await http.downloadURLToTempFile(
+                url: spec.url,
+                headers: spec.headers,
+                destinationURL: dest,
+                timeout: 90
+            ), (200...299).contains(res.statusCode) {
+                return res.url
             }
         }
         // Fallback for legacy Hosts where /local/attachments/stream returns 404 or ENOENT
         if let rawPath = att.path, !rawPath.isEmpty {
-            if let tempURL = try? await http.downloadAttachmentToTempFile(agentId: agentId, path: rawPath, filenameHint: safeName) {
+            if let tempURL = try? await http.downloadAttachmentToTempFile(
+                agentId: agentId,
+                path: rawPath,
+                filenameHint: safeName,
+                sizeBytes: att.sizeBytes
+            ) {
                 return tempURL
             }
-            if rawPath.hasPrefix("http://") || rawPath.hasPrefix("https://") || rawPath.hasPrefix("/local/") {
-                if let bytes = try? await http.fetchAuthenticatedBytes(pathOrUrl: rawPath), !bytes.isEmpty {
-                    try? bytes.write(to: dest)
-                    return dest
+            let lowerRaw = rawPath.lowercased()
+            if lowerRaw.hasPrefix("http://") || lowerRaw.hasPrefix("https://") || rawPath.hasPrefix("/local/") {
+                if let url = await http.resolveAbsoluteURL(pathOrUrl: rawPath) {
+                    var headers: [String: String] = [:]
+                    if await http.isPairedHostURL(url), let token = await http.currentToken(), !token.isEmpty {
+                        headers["Authorization"] = "Bearer \(token)"
+                    }
+                    if let res = try? await http.downloadURLToTempFile(url: url, headers: headers, destinationURL: dest, timeout: 90),
+                       (200...299).contains(res.statusCode) {
+                        return res.url
+                    }
                 }
             }
         }
@@ -4610,26 +4963,17 @@ struct LibraryFilePreviewModal: View {
         errorMessage = nil
         cleanupPlayer()
 
-        let safeName = item.name.replacingOccurrences(of: "/", with: "_")
-        let dest = FileManager.default.temporaryDirectory
-            .appendingPathComponent("rokbot_lib_\(abs(item.id.hashValue))_\(safeName)")
-
         do {
-            let data: Data
-            if FileManager.default.fileExists(atPath: dest.path),
-               let cached = try? Data(contentsOf: dest),
-               !cached.isEmpty {
-                data = cached
-            } else {
-                let fetched = try await http.fetchLibraryFileContent(agentId: item.agentId, name: item.name)
-                try fetched.data.write(to: dest)
-                data = fetched.data
-            }
+            let dest = try await http.downloadLibraryFileToTempFile(
+                agentId: item.agentId,
+                name: item.name,
+                sizeBytes: item.sizeBytes.map(Int64.init)
+            )
 
             localURL = dest
             switch item.previewKind {
             case .image:
-                if let img = UIImage(data: data) {
+                if let img = UIImage(contentsOfFile: dest.path) {
                     loadedImage = img
                 } else {
                     errorMessage = L10n.t("无法解析此图片", "Could not decode image")

@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { handlePluginRoutes } from '../../plugins/routes.js';
-import { badRequest, forbidden, HttpError, isHttpsRequest, notFound, resolveAllowedCorsOrigin, sendJson } from '../../util/http.js';
+import { badRequest, forbidden, HttpError, isSameRequestOrigin, notFound, resolveAllowedCorsOrigin, resolveForwardedProto, sendJson } from '../../util/http.js';
 import { handleAdminApi } from '../admin-routes.js';
 import { handlePublicFederationIncoming } from '../federation.js';
 import { handlePublicMigrationInbox } from '../migrate.js';
@@ -30,30 +30,64 @@ const CORS_COMMON_HEADERS: Record<string, string> = {
     'Accept-Ranges, Content-Range, Content-Length, Content-Disposition, Content-Type, x-rokbot-speedtest-bytes, x-rokbot-route, Mcp-Session-Id',
 };
 
+const CORS_COMMON_HEADER_ENTRIES = Object.entries(CORS_COMMON_HEADERS);
+
+function sanitizeHostHeader(rawHost: string | undefined, fallbackPort: number): string {
+  if (typeof rawHost !== 'string') return `127.0.0.1:${fallbackPort}`;
+  const trimmed = rawHost.trim();
+  if (!trimmed) return `127.0.0.1:${fallbackPort}`;
+  if (/[\s/\\?#@]/.test(trimmed)) {
+    throw badRequest('invalid request URL or Host header');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${trimmed}`);
+  } catch {
+    throw badRequest('invalid request URL or Host header');
+  }
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    throw badRequest('invalid request URL or Host header');
+  }
+  return trimmed;
+}
+
 function getOrigin(req: IncomingMessage, port: number): string {
-  const rawXf = req.headers['x-forwarded-proto'];
-  const proto =
-    typeof rawXf === 'string' && rawXf.trim()
-      ? rawXf.split(',')[0]!.trim().toLowerCase()
-      : isHttpsRequest(req)
-        ? 'https'
-        : 'http';
-  const host = req.headers.host ?? `127.0.0.1:${port}`;
+  const proto: 'http' | 'https' =
+    resolveForwardedProto(req) ??
+    ((req.socket as { encrypted?: boolean } | undefined)?.encrypted ? 'https' : 'http');
+  const host = sanitizeHostHeader(req.headers.host, port);
   return `${proto}://${host}`;
 }
 
 function applyCors(services: HttpServices, req: IncomingMessage, res: ServerResponse): void {
-  const globalSettings = services.db.getJsonScope<Record<string, unknown>>('global', {});
-  const extraAllowlist = Array.isArray(globalSettings.corsAllowedOrigins)
-    ? globalSettings.corsAllowedOrigins.filter((x): x is string => typeof x === 'string')
-    : [];
-  const allowedOrigin = resolveAllowedCorsOrigin(req, extraAllowlist);
+  const rawOrigin = req.headers.origin;
+  const hasOrigin = typeof rawOrigin === 'string' && rawOrigin.trim().length > 0;
+  const sameOrigin = hasOrigin && isSameRequestOrigin(req);
+  const rawPath = (req.url || '/').split('?')[0] || '/';
+  const isPluginProxyRoute = rawPath === '/plugins' || rawPath.startsWith('/plugins/');
+
+  let allowedOrigin: string | null = null;
+  if (hasOrigin && (!isPluginProxyRoute || sameOrigin)) {
+    allowedOrigin = resolveAllowedCorsOrigin(req);
+    if (!allowedOrigin) {
+      const globalSettings = services.db.getJsonScope<Record<string, unknown>>('global', {});
+      const extraAllowlist = Array.isArray(globalSettings.corsAllowedOrigins)
+        ? globalSettings.corsAllowedOrigins.filter((x): x is string => typeof x === 'string')
+        : [];
+      if (extraAllowlist.length > 0) {
+        allowedOrigin = resolveAllowedCorsOrigin(req, extraAllowlist);
+      }
+    }
+  }
+
   if (allowedOrigin) {
     res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
+  } else if (hasOrigin) {
+    res.setHeader('Vary', 'Origin');
   }
-  for (const [k, v] of Object.entries(CORS_COMMON_HEADERS)) {
+  for (const [k, v] of CORS_COMMON_HEADER_ENTRIES) {
     res.setHeader(k, v);
   }
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -223,7 +257,7 @@ export async function handleRequest(http: HttpContext, req: IncomingMessage, res
 
     const avatarMatch = /^\/avatars\/([^/]+)$/.exec(pathname);
     if (avatarMatch && (method === 'GET' || method === 'HEAD')) {
-      serveAvatar(ctx, avatarMatch[1]!);
+      await serveAvatar(ctx, avatarMatch[1]!);
       return;
     }
 
@@ -270,7 +304,7 @@ export async function handleRequest(http: HttpContext, req: IncomingMessage, res
     }
 
     // All remaining routes, including unticketed media, require a device session.
-    const auth = services.auth.authenticateDeviceRequest(req);
+    const auth = await services.auth.authenticateDeviceRequestAsync(req);
     await handleDeviceRoutes(ctx, auth);
   } catch (err) {
     if (err instanceof HttpError) {

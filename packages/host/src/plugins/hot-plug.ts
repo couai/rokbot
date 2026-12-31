@@ -1,15 +1,27 @@
 import { createHash } from 'node:crypto';
+import { rmSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BUILTIN_PLUGIN_STATIC_ASSETS } from './catalog.js';
 import type { FetchLike } from '../kernel/providers/types.js';
+import {
+  assertSafeEndpointUrlSync,
+  assertSafeFetchAddresses,
+  createPinnedFetch,
+  readBoundedResponseText,
+  type DnsLookupFn,
+} from '../util/ssrf.js';
 import type { I18nText, MarketplacePluginItem, PluginCategory } from './types.js';
 import { PLUGIN_CATEGORIES } from './types.js';
 
 export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const MAX_BUNDLE_FILES = 40;
 const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
-const REGISTRY_CACHE_TTL_MS = 60_000;
+const MAX_REGISTRY_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_BUNDLE_RESPONSE_BYTES = MAX_BUNDLE_BYTES * 2;
+const NATIVE_FETCH = globalThis.fetch;
+export const REGISTRY_CACHE_TTL_MS = 60_000;
+export const MAX_REGISTRY_CACHE_ENTRIES = 128;
 const REGISTRY_TIMEOUT_MS = 8_000;
 
 export function compareSemver(a: string, b: string): -1 | 0 | 1 {
@@ -93,6 +105,48 @@ export function clearRegistryCache(): void {
   registryCache.clear();
 }
 
+export function getRegistryCacheSize(): number {
+  return registryCache.size;
+}
+
+/** Sweep expired entries from `registryCache`. */
+export function sweepExpiredRegistryCache(now = Date.now()): number {
+  let removed = 0;
+  for (const [key, entry] of registryCache) {
+    if (entry.fetchedAt + REGISTRY_CACHE_TTL_MS <= now) {
+      registryCache.delete(key);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+function getRegistryCacheEntry(url: string, now = Date.now()): RemoteMarketplaceItem[] | undefined {
+  const entry = registryCache.get(url);
+  if (!entry) return undefined;
+  if (entry.fetchedAt + REGISTRY_CACHE_TTL_MS <= now) {
+    registryCache.delete(url);
+    return undefined;
+  }
+  // Refresh LRU order on cache hit
+  registryCache.delete(url);
+  registryCache.set(url, entry);
+  return entry.items;
+}
+
+function setRegistryCacheEntry(url: string, items: RemoteMarketplaceItem[], now = Date.now()): void {
+  sweepExpiredRegistryCache(now);
+  if (registryCache.has(url)) {
+    registryCache.delete(url);
+  }
+  registryCache.set(url, { fetchedAt: now, items });
+  while (registryCache.size > MAX_REGISTRY_CACHE_ENTRIES) {
+    const oldestKey = registryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    registryCache.delete(oldestKey);
+  }
+}
+
 function isPrivateHost(hostname: string): boolean {
   let host = hostname.trim().toLowerCase();
   if (!host) return true;
@@ -128,10 +182,35 @@ export function validateRegistryUrl(rawUrl: string, allowLocalHttp = false): str
   if (proto !== 'https:') {
     throw new Error('Registry URL must use HTTPS');
   }
-  if (!allowLocalHttp && isPrivateHost(parsed.hostname)) {
-    throw new Error('Private or loopback registry hosts are not allowed');
+  if (!allowLocalHttp) {
+    if (isPrivateHost(parsed.hostname)) {
+      throw new Error('Private or loopback registry hosts are not allowed');
+    }
+    try {
+      assertSafeEndpointUrlSync(parsed.toString(), false);
+    } catch (err) {
+      throw new Error(`Private or loopback registry hosts are not allowed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   return parsed.toString();
+}
+
+async function resolveSafeRegistryFetch(
+  validUrl: string,
+  allowLocalHttp: boolean,
+  fetchImpl: FetchLike,
+  lookupFn?: DnsLookupFn,
+): Promise<FetchLike> {
+  const isCustomFetch = fetchImpl !== NATIVE_FETCH && fetchImpl !== globalThis.fetch;
+  if (isCustomFetch && !lookupFn) {
+    assertSafeEndpointUrlSync(validUrl, allowLocalHttp);
+    return fetchImpl;
+  }
+  const { addresses } = await assertSafeFetchAddresses(validUrl, allowLocalHttp, lookupFn);
+  if (isCustomFetch) {
+    return fetchImpl;
+  }
+  return createPinnedFetch(addresses) as FetchLike;
 }
 
 export function sanitizeRelativePluginPath(rawPath: string): string {
@@ -205,12 +284,13 @@ function toCategory(val: unknown): PluginCategory {
 
 export async function fetchRemoteRegistryItems(
   registries: RemoteRegistryEntry[],
-  opts: { fetchImpl?: FetchLike; allowLocalHttp?: boolean } = {},
+  opts: { fetchImpl?: FetchLike; allowLocalHttp?: boolean; lookupFn?: DnsLookupFn } = {},
 ): Promise<{ items: RemoteMarketplaceItem[]; errors: Array<{ url: string; error: string }> }> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const allowLocalHttp = opts.allowLocalHttp === true;
   const items: RemoteMarketplaceItem[] = [];
   const errors: Array<{ url: string; error: string }> = [];
+  sweepExpiredRegistryCache(Date.now());
 
   for (const reg of registries) {
     if (!reg?.url) continue;
@@ -222,19 +302,37 @@ export async function fetchRemoteRegistryItems(
       continue;
     }
 
-    const cached = registryCache.get(validUrl);
-    if (cached && Date.now() - cached.fetchedAt < REGISTRY_CACHE_TTL_MS) {
-      items.push(...cached.items);
+    const cachedItems = getRegistryCacheEntry(validUrl, Date.now());
+    if (cachedItems) {
+      items.push(...cachedItems);
       continue;
     }
 
     try {
-      const res = await fetchImpl(validUrl, {
+      const safeFetch = await resolveSafeRegistryFetch(validUrl, allowLocalHttp, fetchImpl, opts.lookupFn);
+      const res = await safeFetch(validUrl, {
         headers: { accept: 'application/json' },
+        redirect: 'error',
         signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = (await res.json()) as { plugins?: unknown[] };
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new Error(`Redirects are not allowed (HTTP ${res.status})`);
+      }
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const declaredLen = Number(res.headers?.get?.('content-length') ?? NaN);
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_REGISTRY_RESPONSE_BYTES) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new Error(`Plugin registry response exceeds maximum size (${MAX_REGISTRY_RESPONSE_BYTES} bytes)`);
+      }
+      const { text: rawRegistryText } = await readBoundedResponseText(res, MAX_REGISTRY_RESPONSE_BYTES, {
+        throwOnExceed: true,
+        label: 'Plugin registry response',
+      });
+      const body = JSON.parse(rawRegistryText) as { plugins?: unknown[] };
       const rawList = Array.isArray(body?.plugins) ? body.plugins : [];
       const parsed: RemoteMarketplaceItem[] = [];
       for (const raw of rawList) {
@@ -271,7 +369,7 @@ export async function fetchRemoteRegistryItems(
             : {}),
         });
       }
-      registryCache.set(validUrl, { fetchedAt: Date.now(), items: parsed });
+      setRegistryCacheEntry(validUrl, parsed, Date.now());
       items.push(...parsed);
     } catch (err) {
       errors.push({ url: validUrl, error: err instanceof Error ? err.message : String(err) });
@@ -286,18 +384,34 @@ export async function fetchAndVerifyRemoteBundle(opts: {
   expectedSha256?: string;
   fetchImpl?: FetchLike;
   allowLocalHttp?: boolean;
+  lookupFn?: DnsLookupFn;
 }): Promise<RemotePluginBundle> {
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const validUrl = validateRegistryUrl(opts.bundleUrl, opts.allowLocalHttp === true);
-  const res = await fetchImpl(validUrl, {
+  const allowLocalHttp = opts.allowLocalHttp === true;
+  const validUrl = validateRegistryUrl(opts.bundleUrl, allowLocalHttp);
+  const safeFetch = await resolveSafeRegistryFetch(validUrl, allowLocalHttp, fetchImpl, opts.lookupFn);
+  const res = await safeFetch(validUrl, {
     headers: { accept: 'application/json' },
+    redirect: 'error',
     signal: AbortSignal.timeout(15_000),
   });
-  if (!res.ok) throw new Error(`Failed to fetch plugin bundle (HTTP ${res.status})`);
-  const rawText = await res.text();
-  if (rawText.length > MAX_BUNDLE_BYTES * 2) {
-    throw new Error('Plugin bundle response exceeds maximum allowed size');
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new Error(`Redirects are not allowed (HTTP ${res.status})`);
   }
+  if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new Error(`Failed to fetch plugin bundle (HTTP ${res.status})`);
+  }
+  const declaredLen = Number(res.headers?.get?.('content-length') ?? NaN);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BUNDLE_RESPONSE_BYTES) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new Error(`Plugin bundle response exceeds maximum size (${MAX_BUNDLE_RESPONSE_BYTES} bytes)`);
+  }
+  const { text: rawText } = await readBoundedResponseText(res, MAX_BUNDLE_RESPONSE_BYTES, {
+    throwOnExceed: true,
+    label: 'Plugin bundle response',
+  });
   if (opts.expectedSha256) {
     const digest = createHash('sha256').update(rawText).digest('hex').toLowerCase();
     if (digest !== opts.expectedSha256.trim().toLowerCase()) {
@@ -366,6 +480,16 @@ export async function removePluginFromDisk(dataDir: string, pluginId: string): P
   if (!PLUGIN_ID_RE.test(pluginId.trim().toLowerCase())) return;
   const targetDir = pluginInstallDir(dataDir, pluginId);
   await fs.rm(targetDir, { recursive: true, force: true }).catch(() => {});
+}
+
+export function removePluginFromDiskSync(dataDir: string, pluginId: string): void {
+  if (!PLUGIN_ID_RE.test(pluginId.trim().toLowerCase())) return;
+  const targetDir = pluginInstallDir(dataDir, pluginId);
+  try {
+    rmSync(targetDir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup failure
+  }
 }
 
 export async function readInstalledPluginStaticAsset(opts: {

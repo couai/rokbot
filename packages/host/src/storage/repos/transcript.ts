@@ -699,27 +699,54 @@ export function getTranscriptWindowForDisplay(self: TranscriptStore, agentId: st
   return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
 }
 
+export const MAX_EXCHANGE_SCAN_ROWS = 25_000;
+
 export function getAgentExchange(self: TranscriptStore, agentId: string, peerAgentId: string, limit = 100): TolerantTranscriptEntry[] {
   const capped = Math.max(1, Math.min(500, Math.floor(limit)));
-  const rows = self.db
-    .prepare(
-      `SELECT payload_json FROM transcript_entries
-       WHERE agent_id = ? AND branched = 0
-         AND kind IN ('message', 'agent-message', 'send-message')
-       ORDER BY seq ASC`,
-    )
-    .all(agentId) as { payload_json: string }[];
+  const batchSize = Math.min(1000, Math.max(capped * 4, 200));
+  const canFilterSubstring = peerAgentId.length > 0 && !/["\\\u0000-\u001f]/.test(peerAgentId);
+  const firstStmt = self.db.prepare(
+    `SELECT seq, payload_json FROM transcript_entries
+     WHERE agent_id = ? AND branched = 0
+       AND kind IN ('message', 'agent-message', 'send-message')
+     ORDER BY seq DESC LIMIT ?`,
+  );
+  const nextStmt = self.db.prepare(
+    `SELECT seq, payload_json FROM transcript_entries
+     WHERE agent_id = ? AND branched = 0
+       AND kind IN ('message', 'agent-message', 'send-message')
+       AND seq < ?
+     ORDER BY seq DESC LIMIT ?`,
+  );
   const matches: TolerantTranscriptEntry[] = [];
-  for (const r of rows) {
-    const entry = safeJsonParse<TolerantTranscriptEntry | null>(r.payload_json, null);
-    if (!entry) continue;
-    const fromId = (entry as { fromAgent?: { id?: string } }).fromAgent?.id;
-    const toId = (entry as { toAgent?: { id?: string } }).toAgent?.id;
-    if (fromId === peerAgentId || toId === peerAgentId) {
-      matches.push(entry);
+  let beforeSeq: number | undefined;
+  let scannedRows = 0;
+  while (matches.length < capped && scannedRows < MAX_EXCHANGE_SCAN_ROWS) {
+    const remainingBudget = MAX_EXCHANGE_SCAN_ROWS - scannedRows;
+    const fetchLimit = Math.min(batchSize, remainingBudget);
+    const rows = (
+      beforeSeq === undefined
+        ? firstStmt.all(agentId, fetchLimit)
+        : nextStmt.all(agentId, beforeSeq, fetchLimit)
+    ) as { seq: number; payload_json: string }[];
+    if (rows.length === 0) break;
+    scannedRows += rows.length;
+    for (const r of rows) {
+      beforeSeq = r.seq;
+      if (canFilterSubstring && !r.payload_json.includes(peerAgentId)) continue;
+      const entry = safeJsonParse<TolerantTranscriptEntry | null>(r.payload_json, null);
+      if (!entry) continue;
+      const fromId = (entry as { fromAgent?: { id?: string } }).fromAgent?.id;
+      const toId = (entry as { toAgent?: { id?: string } }).toAgent?.id;
+      if (fromId === peerAgentId || toId === peerAgentId) {
+        matches.push(entry);
+        if (matches.length >= capped) break;
+      }
     }
+    if (rows.length < fetchLimit) break;
   }
-  return matches.slice(-capped);
+  matches.reverse();
+  return matches;
 }
 
 export function deleteTranscriptEntries(self: TranscriptStore, agentId: string, ids: string[]): string[] {
@@ -880,82 +907,119 @@ export function restoreCompactionArchivedEntries(self: TranscriptStore): Compact
 }
 
 function supersededTranscriptSeqRanges(self: TranscriptStore, agentId: string): Array<[number, number]> {
-  type Row = { seq: number; payload: Record<string, unknown> };
-  const rows = (
-    self.db
-      .prepare('SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? ORDER BY seq ASC')
-      .all(agentId) as { seq: number; payload_json: string }[]
-  ).flatMap((r): Row[] => {
+  type RowMeta = {
+    seq: number;
+    isUser: boolean;
+    isTurnStarted: boolean;
+    batchId?: unknown;
+    clientNonce?: unknown;
+    editedAtMs?: number;
+    timestampMs?: number;
+  };
+  const rows: RowMeta[] = [];
+  const byId = new Map<string, number>();
+  const firstReplacementIdx = new Map<string, number>();
+  const editedIndices: number[] = [];
+
+  const stmt = self.db.prepare('SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? ORDER BY seq ASC');
+  for (const r of stmt.iterate(agentId) as IterableIterator<{ seq: number; payload_json: string }>) {
+    let p: Record<string, unknown>;
     try {
-      return [{ seq: r.seq, payload: JSON.parse(r.payload_json) as Record<string, unknown> }];
+      const parsed = JSON.parse(r.payload_json);
+      if (!parsed || typeof parsed !== 'object') continue;
+      p = parsed as Record<string, unknown>;
     } catch {
-      return [];
+      continue;
     }
-  });
-  const isUserEntry = (p: Record<string, unknown>) =>
-    (p.kind === 'message' && p.role === 'user') || p.kind === 'user-attachment';
+    const isUser = (p.kind === 'message' && p.role === 'user') || p.kind === 'user-attachment';
+    const isTurnStarted = p.kind === 'turn-started';
+    const timestampMs = typeof p.timestampMs === 'number' ? p.timestampMs : undefined;
+    const editedAtMs = isUser && typeof p.editedAtMs === 'number' ? p.editedAtMs : undefined;
+    const meta: RowMeta = {
+      seq: r.seq,
+      isUser,
+      isTurnStarted,
+      ...(isUser && p.batchId ? { batchId: p.batchId } : {}),
+      ...(isUser && p.clientNonce ? { clientNonce: p.clientNonce } : {}),
+      ...(editedAtMs !== undefined ? { editedAtMs } : {}),
+      ...(timestampMs !== undefined ? { timestampMs } : {}),
+    };
+    const idx = rows.length;
+    rows.push(meta);
+
+    if (typeof p.id === 'string') {
+      byId.set(p.id, idx);
+    }
+    if (typeof p.regeneratedFromEntryId === 'string' && !firstReplacementIdx.has(p.regeneratedFromEntryId)) {
+      firstReplacementIdx.set(p.regeneratedFromEntryId, idx);
+    }
+    if (editedAtMs !== undefined) {
+      editedIndices.push(idx);
+    }
+  }
+
+  if (rows.length === 0) return [];
+
   // An edit or regeneration cuts after the whole batch of user entries that share its batch id
   // or client nonce, exactly as `editMessage` and `regenerateMessage` do.
-  const batchEndSeq = (index: number): number => {
-    const first = rows[index]!.payload;
+  const batchEndIndex = (index: number): number => {
+    const first = rows[index]!;
     for (let j = index + 1; j < rows.length; j += 1) {
-      const next = rows[j]!.payload;
+      const next = rows[j]!;
       const sameBatch =
-        isUserEntry(next) &&
+        next.isUser &&
         ((Boolean(first.batchId) && next.batchId === first.batchId) ||
           (Boolean(first.clientNonce) && next.clientNonce === first.clientNonce));
-      if (!sameBatch) return rows[j - 1]!.seq;
+      if (!sameBatch) return j - 1;
     }
-    return rows[rows.length - 1]!.seq;
+    return rows.length - 1;
   };
-  const userEntryBefore = (seq: number): Row | undefined => {
-    for (let j = rows.length - 1; j >= 0; j -= 1) {
-      if (rows[j]!.seq >= seq) continue;
-      if (isUserEntry(rows[j]!.payload)) return rows[j];
+  const userEntryIdxBefore = (beforeIndex: number): number | undefined => {
+    for (let j = beforeIndex - 1; j >= 0; j -= 1) {
+      if (rows[j]!.isUser) return j;
     }
     return undefined;
   };
 
   const ranges: Array<[number, number]> = [];
-  const byId = new Map(rows.map((r) => [r.payload.id, r] as const));
-  const firstReplacementSeq = new Map<string, number>();
-  for (const r of rows) {
-    const origin = r.payload.regeneratedFromEntryId;
-    if (typeof origin !== 'string') continue;
-    firstReplacementSeq.set(origin, Math.min(firstReplacementSeq.get(origin) ?? Infinity, r.seq));
-  }
   // Regeneration cuts after the user batch and stamps the replacement with `regeneratedFromEntryId`.
-  for (const [originId, replacementSeq] of firstReplacementSeq) {
-    const origin = byId.get(originId);
-    if (!origin) continue;
-    const question = isUserEntry(origin.payload) ? origin : userEntryBefore(origin.seq);
-    const from = question ? batchEndSeq(rows.indexOf(question)) + 1 : origin.seq;
+  for (const [originId, replacementIdx] of firstReplacementIdx) {
+    const originIdx = byId.get(originId);
+    if (originIdx === undefined) continue;
+    const origin = rows[originIdx]!;
+    const questionIdx = origin.isUser ? originIdx : userEntryIdxBefore(originIdx);
+    const from = questionIdx !== undefined ? rows[batchEndIndex(questionIdx)]!.seq + 1 : origin.seq;
     // The replacement turn opens with its own `turn-started` marker, which is not superseded.
-    const before = rows[rows.findIndex((r) => r.seq === replacementSeq) - 1];
-    const to = before?.payload.kind === 'turn-started' ? before.seq : replacementSeq;
+    const before = replacementIdx > 0 ? rows[replacementIdx - 1] : undefined;
+    const replacementSeq = rows[replacementIdx]!.seq;
+    const to = before?.isTurnStarted ? before.seq : replacementSeq;
     if (from < to) ranges.push([from, to]);
   }
   // An edit with rerun leaves no mark on the new turn. It is recognisable because the turn starts
   // at once without a new user entry: the first `turn-started` after the edited batch began right
   // at the edit, and nothing was written after the edit before it. An edit without rerun starts
   // no turn, and a later user message is itself written before its `turn-started`.
-  for (let i = 0; i < rows.length; i += 1) {
-    const edited = rows[i]!.payload;
-    if (!isUserEntry(edited) || typeof edited.editedAtMs !== 'number') continue;
-    const from = batchEndSeq(i) + 1;
-    const editedAt = edited.editedAtMs;
-    const createdAfterEdit = (r: Row) =>
-      typeof r.payload.timestampMs === 'number' && r.payload.timestampMs > editedAt;
-    const turnStart = rows.find(
-      (r) =>
-        r.seq >= from &&
-        r.payload.kind === 'turn-started' &&
-        typeof r.payload.timestampMs === 'number' &&
-        r.payload.timestampMs >= editedAt &&
-        r.payload.timestampMs - editedAt <= 10_000,
-    );
-    if (!turnStart || rows.some((r) => r.seq >= from && r.seq < turnStart.seq && createdAfterEdit(r))) continue;
-    if (from < turnStart.seq) ranges.push([from, turnStart.seq]);
+  for (const i of editedIndices) {
+    const edited = rows[i]!;
+    const editedAt = edited.editedAtMs!;
+    const endIdx = batchEndIndex(i);
+    const from = rows[endIdx]!.seq + 1;
+    for (let m = endIdx + 1; m < rows.length; m += 1) {
+      const r = rows[m]!;
+      if (r.seq < from) continue;
+      if (
+        r.isTurnStarted &&
+        r.timestampMs !== undefined &&
+        r.timestampMs >= editedAt &&
+        r.timestampMs - editedAt <= 10_000
+      ) {
+        if (from < r.seq) ranges.push([from, r.seq]);
+        break;
+      }
+      if (r.timestampMs !== undefined && r.timestampMs > editedAt) {
+        break;
+      }
+    }
   }
 
   ranges.sort((a, b) => a[0] - b[0]);

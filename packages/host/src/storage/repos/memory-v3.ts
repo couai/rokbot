@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type Database from 'better-sqlite3';
 import type { AgentMemoryPolicy, AgentSharedMemoryAccess, ExternalMemoryCustomEndpoints, ExternalMemoryMcpTools, ExternalMemoryProviderKind, ExternalMemoryProviderMode, ExternalMemoryScopePolicy, MemoryCategory, MemoryExtractionSettings, MemoryStatus } from '@rokbot/protocol';
 import { uuid } from '../../util/ids.js';
 import { decryptVaultSecret, encryptVaultSecret } from '../../util/vault-crypto.js';
@@ -21,17 +22,95 @@ interface MemoryStore extends SqliteStore, JsonScopes {
   saveMemoryConfig: BoundOperation<typeof saveMemoryConfig>;
 }
 
+const VALID_MEMORY_CATEGORIES = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+const VALID_MEMORY_STATUSES = new Set(['active', 'superseded', 'archived', 'rejected']);
+
+interface CachedMemoryConfig {
+  dataVersion: number;
+  config: RawMemoryConfig;
+}
+
+const memoryConfigCache = new WeakMap<Database.Database, CachedMemoryConfig>();
+const memoryConfigRevisions = new WeakMap<Database.Database, number>();
+const memoryConfigListeners = new WeakMap<
+  Database.Database,
+  Set<{ ref: WeakRef<object>; onSave: (target: object) => void }>
+>();
+
+function getDbDataVersion(db: Database.Database | undefined | null): number {
+  if (!db) return 0;
+  try {
+    if (typeof db.pragma === 'function') {
+      const v = db.pragma('data_version', { simple: true });
+      return typeof v === 'number' ? v : Number(v ?? 0);
+    }
+    const row = db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined;
+    return Number(row?.data_version ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function getMemoryConfigRevision(db: Database.Database | undefined | null): number {
+  if (!db || typeof db !== 'object') return 0;
+  return memoryConfigRevisions.get(db) ?? 0;
+}
+
+function bumpMemoryConfigRevision(db: Database.Database | undefined | null): void {
+  if (!db || typeof db !== 'object') return;
+  memoryConfigRevisions.set(db, (memoryConfigRevisions.get(db) ?? 0) + 1);
+}
+
+export function invalidateMemoryConfigCache(db: Database.Database | undefined | null): void {
+  if (!db || typeof db !== 'object') return;
+  memoryConfigCache.delete(db);
+  bumpMemoryConfigRevision(db);
+}
+
+export function onMemoryConfigSaved<T extends object>(
+  db: Database.Database | undefined | null,
+  target: T,
+  onSave: (target: T) => void,
+): void {
+  if (!db || typeof db !== 'object') return;
+  let set = memoryConfigListeners.get(db);
+  if (!set) {
+    set = new Set();
+    memoryConfigListeners.set(db, set);
+  }
+  set.add({
+    ref: new WeakRef(target),
+    onSave: onSave as (t: object) => void,
+  });
+}
+
+function notifyMemoryConfigSaved(db: Database.Database | undefined | null): void {
+  if (!db || typeof db !== 'object') return;
+  const set = memoryConfigListeners.get(db);
+  if (!set) return;
+  for (const entry of set) {
+    const target = entry.ref.deref();
+    if (!target) {
+      set.delete(entry);
+      continue;
+    }
+    try {
+      entry.onSave(target);
+    } catch {
+      // non-fatal
+    }
+  }
+}
+
 function mapMemoryItemRow(self: MemoryStore, r: Record<string, unknown>): MemoryItemRow {
   const rawCat = String(r.category ?? 'fact');
-  const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
   const rawStatus = String(r.status ?? 'active');
-  const validStatuses = new Set(['active', 'superseded', 'archived', 'rejected']);
   return {
     id: String(r.id),
     scope: String(r.scope) as 'agent' | 'user',
     ownerId: String(r.owner_id),
-    category: (validCats.has(rawCat) ? rawCat : 'fact') as MemoryCategory,
-    status: (validStatuses.has(rawStatus) ? rawStatus : 'active') as MemoryStatus,
+    category: (VALID_MEMORY_CATEGORIES.has(rawCat) ? rawCat : 'fact') as MemoryCategory,
+    status: (VALID_MEMORY_STATUSES.has(rawStatus) ? rawStatus : 'active') as MemoryStatus,
     title: String(r.title ?? ''),
     content: String(r.content ?? ''),
     tags: safeJsonParse<string[]>(String(r.tags_json ?? '[]'), []),
@@ -46,6 +125,33 @@ function mapMemoryItemRow(self: MemoryStore, r: Record<string, unknown>): Memory
     sourceEntryIds: safeJsonParse<string[]>(String(r.source_entry_ids_json ?? '[]'), []),
     contentHash: String(r.content_hash ?? ''),
     createdAtMs: Number(r.created_at_ms ?? 0),
+    updatedAtMs: Number(r.updated_at_ms ?? 0),
+  };
+}
+
+function mapMemoryItemPromptRow(r: Record<string, unknown>): MemoryItemRow {
+  const rawCat = String(r.category ?? 'fact');
+  const rawStatus = String(r.status ?? 'active');
+  return {
+    id: String(r.id),
+    scope: String(r.scope) as 'agent' | 'user',
+    ownerId: String(r.owner_id),
+    category: (VALID_MEMORY_CATEGORIES.has(rawCat) ? rawCat : 'fact') as MemoryCategory,
+    status: (VALID_MEMORY_STATUSES.has(rawStatus) ? rawStatus : 'active') as MemoryStatus,
+    title: '',
+    content: String(r.content ?? ''),
+    tags: [],
+    importance: Number(r.importance ?? 1.0),
+    confidence: Number.isFinite(Number(r.confidence)) ? Number(r.confidence) : 1.0,
+    pinned: Boolean(r.pinned),
+    source: 'manual',
+    evidenceCount: Math.max(1, Math.floor(Number(r.evidence_count ?? 1) || 1)),
+    supersededBy: null,
+    validAtMs: null,
+    invalidAtMs: null,
+    sourceEntryIds: [],
+    contentHash: '',
+    createdAtMs: 0,
     updatedAtMs: Number(r.updated_at_ms ?? 0),
   };
 }
@@ -297,24 +403,27 @@ export function deleteMemoryItem(self: MemoryStore, id: string): boolean {
 export function deleteMemoryItemsForOwner(self: MemoryStore, scope: 'agent' | 'user', ownerId: string): number {
   let deleted = 0;
   try {
-    const rows = self.db
-      .prepare('SELECT id FROM memory_items WHERE scope = ? AND owner_id = ?')
-      .all(scope, ownerId) as Array<{ id: string }>;
-    if (rows.length > 0) {
-      const delFts = self.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?');
-      for (const r of rows) {
-        try {
-          delFts.run(r.id);
-        } catch {
-          // ignore if FTS unavailable
+    const run = self.db.transaction(() => {
+      const rows = self.db
+        .prepare('SELECT id FROM memory_items WHERE scope = ? AND owner_id = ?')
+        .all(scope, ownerId) as Array<{ id: string }>;
+      if (rows.length > 0) {
+        const delFts = self.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?');
+        for (const r of rows) {
+          try {
+            delFts.run(r.id);
+          } catch {
+            // ignore if FTS unavailable
+          }
         }
       }
-    }
-    const res = self.db.prepare('DELETE FROM memory_items WHERE scope = ? AND owner_id = ?').run(scope, ownerId);
-    deleted = res.changes;
-    if (scope === 'agent') {
-      self.db.prepare('DELETE FROM memory_extraction_cursors WHERE agent_id = ?').run(ownerId);
-    }
+      const res = self.db.prepare('DELETE FROM memory_items WHERE scope = ? AND owner_id = ?').run(scope, ownerId);
+      deleted = res.changes;
+      if (scope === 'agent') {
+        self.db.prepare('DELETE FROM memory_extraction_cursors WHERE agent_id = ?').run(ownerId);
+      }
+    });
+    run();
   } catch {
     // tolerate older schemas
   }
@@ -326,70 +435,74 @@ export function runMemoryV3MigrationIfNeeded(self: MemoryStore): void {
     const sentinel = self.getJsonScope<{ version?: number } | null>('memory_v3_migrated', null);
     if (sentinel && Number(sentinel.version ?? 0) >= 3) return;
 
-    const now = Date.now();
-    const autoSources = new Set([
-      'auto_extract',
-      'auto-consolidation',
-      'pre_compaction',
-      'dream_consolidation',
-      'manual_extract',
-    ]);
-    const activeRows = self.db
-      .prepare("SELECT * FROM memory_items WHERE status = 'active'")
-      .all() as Record<string, unknown>[];
+    const run = self.db.transaction(() => {
+      const now = Date.now();
+      const autoSources = new Set([
+        'auto_extract',
+        'auto-consolidation',
+        'pre_compaction',
+        'dream_consolidation',
+        'manual_extract',
+      ]);
+      const activeRows = self.db
+        .prepare("SELECT * FROM memory_items WHERE status = 'active'")
+        .all() as Record<string, unknown>[];
 
-    const normCache = new Map<string, string>();
-    const getManualNorm = (scope: 'agent' | 'user', ownerId: string): string => {
-      const key = `${scope}:${ownerId}`;
-      if (normCache.has(key)) return normCache.get(key)!;
-      const txt = scope === 'user' ? self.getUserMemory(ownerId).content : self.getAgentMemory(ownerId).content;
-      const norm = txt.toLowerCase().replace(/\s+/g, ' ').trim();
-      normCache.set(key, norm);
-      return norm;
-    };
+      const normCache = new Map<string, string>();
+      const getManualNorm = (scope: 'agent' | 'user', ownerId: string): string => {
+        const key = `${scope}:${ownerId}`;
+        if (normCache.has(key)) return normCache.get(key)!;
+        const txt = scope === 'user' ? self.getUserMemory(ownerId).content : self.getAgentMemory(ownerId).content;
+        const norm = txt.toLowerCase().replace(/\s+/g, ' ').trim();
+        normCache.set(key, norm);
+        return norm;
+      };
 
-    const archiveStmt = self.db.prepare(
-      "UPDATE memory_items SET status = 'archived', invalid_at_ms = ?, updated_at_ms = ? WHERE id = ?",
-    );
-    const delFtsStmt = self.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?');
-    let archivedCount = 0;
+      const archiveStmt = self.db.prepare(
+        "UPDATE memory_items SET status = 'archived', invalid_at_ms = ?, updated_at_ms = ? WHERE id = ?",
+      );
+      const delFtsStmt = self.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?');
+      let archivedCount = 0;
 
-    for (const r of activeRows) {
-      const source = String(r.source ?? 'manual');
-      if (!autoSources.has(source)) continue;
-      const scope = String(r.scope) === 'user' ? 'user' : 'agent';
-      const ownerId = String(r.owner_id ?? '');
-      const contentNorm = String(r.content ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
-      const manualNorm = getManualNorm(scope, ownerId);
-      if (manualNorm && contentNorm && manualNorm.includes(contentNorm)) continue;
-      const id = String(r.id);
-      archiveStmt.run(now, now, id);
-      try {
-        delFtsStmt.run(id);
-      } catch {
-        // ignore if FTS unavailable
+      for (const r of activeRows) {
+        const source = String(r.source ?? 'manual');
+        if (!autoSources.has(source)) continue;
+        const scope = String(r.scope) === 'user' ? 'user' : 'agent';
+        const ownerId = String(r.owner_id ?? '');
+        const contentNorm = String(r.content ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+        const manualNorm = getManualNorm(scope, ownerId);
+        if (manualNorm && contentNorm && manualNorm.includes(contentNorm)) continue;
+        const id = String(r.id);
+        archiveStmt.run(now, now, id);
+        try {
+          delFtsStmt.run(id);
+        } catch {
+          // ignore if FTS unavailable
+        }
+        archivedCount += 1;
       }
-      archivedCount += 1;
-    }
 
-    const storedCfg = self.getJsonScope<Partial<RawMemoryConfig> | null>('memory_config', null);
-    if (storedCfg && Number(storedCfg.configVersion ?? 0) < 3) {
-      self.setJsonScope('memory_config', {
-        ...storedCfg,
-        configVersion: 3,
-        enabled: false,
-        autoDreamEnabled: false,
-        extractFromGroupChat: false,
-        preCompactionFlush: false,
-        writeGuardEnabled: storedCfg.writeGuardEnabled !== undefined ? Boolean(storedCfg.writeGuardEnabled) : true,
+      const storedCfg = self.getJsonScope<Partial<RawMemoryConfig> | null>('memory_config', null);
+      if (storedCfg && Number(storedCfg.configVersion ?? 0) < 3) {
+        self.setJsonScope('memory_config', {
+          ...storedCfg,
+          configVersion: 3,
+          enabled: false,
+          autoDreamEnabled: false,
+          extractFromGroupChat: false,
+          preCompactionFlush: false,
+          writeGuardEnabled: storedCfg.writeGuardEnabled !== undefined ? Boolean(storedCfg.writeGuardEnabled) : true,
+        });
+        invalidateMemoryConfigCache(self.db);
+      }
+
+      self.setJsonScope('memory_v3_migrated', {
+        version: 3,
+        migratedAtMs: now,
+        archivedLegacyAutoItems: archivedCount,
       });
-    }
-
-    self.setJsonScope('memory_v3_migrated', {
-      version: 3,
-      migratedAtMs: now,
-      archivedLegacyAutoItems: archivedCount,
     });
+    run();
   } catch {
     // non-fatal during startup
   }
@@ -421,6 +534,33 @@ export function listMemoryItems(self: MemoryStore, params: {
     .prepare(`SELECT * FROM memory_items WHERE ${where.join(' AND ')} ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?`)
     .all(...bind) as Record<string, unknown>[];
   return rows.map((r) => mapMemoryItemRow(self, r));
+}
+
+export function listMemoryItemsForPrompt(
+  self: SqliteStore,
+  params: {
+    owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>;
+    limit?: number;
+  },
+): MemoryItemRow[] {
+  if (params.owners.length === 0) return [];
+  const ownerClause = params.owners.map(() => '(scope = ? AND owner_id = ?)').join(' OR ');
+  const bind: unknown[] = [];
+  for (const o of params.owners) {
+    bind.push(o.scope, o.ownerId);
+  }
+  bind.push(Math.max(1, Math.min(500, params.limit ?? 100)));
+  const rows = self.db
+    .prepare(
+      `SELECT id, scope, owner_id, category, status, content, importance, confidence,
+              pinned, evidence_count, updated_at_ms
+       FROM memory_items
+       WHERE (${ownerClause}) AND status = 'active'
+       ORDER BY pinned DESC, updated_at_ms DESC
+       LIMIT ?`,
+    )
+    .all(...bind) as Record<string, unknown>[];
+  return rows.map((r) => mapMemoryItemPromptRow(r));
 }
 
 export function listMemoryItemsForOwners(self: MemoryStore, owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>, limit = 250): MemoryItemRow[] {
@@ -518,6 +658,18 @@ export function getMemoryStats(self: MemoryStore): {
 }
 
 export function getMemoryConfigRaw(self: MemoryStore): RawMemoryConfig {
+  const db = self.db;
+  const dataVersion = getDbDataVersion(db);
+  if (db && typeof db === 'object') {
+    const cached = memoryConfigCache.get(db);
+    if (cached && cached.dataVersion === dataVersion) {
+      return cached.config;
+    }
+    if (cached && cached.dataVersion !== dataVersion) {
+      bumpMemoryConfigRevision(db);
+    }
+  }
+
   const defaults: RawMemoryConfig = {
     configVersion: 3,
     enabled: false,
@@ -592,7 +744,7 @@ export function getMemoryConfigRaw(self: MemoryStore): RawMemoryConfig {
   }
   const mcpToolsRaw = (ext.mcpTools ?? {}) as Partial<ExternalMemoryMcpTools>;
   const legacyBudget = Number(stored.promptBudgetChars ?? 0);
-  return {
+  const parsedConfig: RawMemoryConfig = {
     configVersion: Number(stored.configVersion ?? 3),
     enabled: stored.enabled !== undefined ? Boolean(stored.enabled) : defaults.enabled,
     fallbackToChatModel:
@@ -656,6 +808,10 @@ export function getMemoryConfigRaw(self: MemoryStore): RawMemoryConfig {
       ...(ext.customEndpoints && typeof ext.customEndpoints === 'object' ? { customEndpoints: { ...ext.customEndpoints } } : {}),
     },
   };
+  if (db && typeof db === 'object') {
+    memoryConfigCache.set(db, { dataVersion, config: parsedConfig });
+  }
+  return parsedConfig;
 }
 
 export function getMemoryConfigPublic(self: MemoryStore): MemoryExtractionSettings {
@@ -710,6 +866,11 @@ export function getExternalMemoryApiKey(self: MemoryStore): string | null {
   } catch {
     return null;
   }
+}
+
+function clampFiniteInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
 }
 
 export function saveMemoryConfig(self: MemoryStore, patch: {
@@ -770,17 +931,17 @@ export function saveMemoryConfig(self: MemoryStore, patch: {
     fallbackToChatModel: patch.fallbackToChatModel ?? cur.fallbackToChatModel,
     extractFromCron: patch.extractFromCron ?? cur.extractFromCron,
     extractFromGroupChat: patch.extractFromGroupChat ?? cur.extractFromGroupChat,
-    minNewTurns: patch.minNewTurns !== undefined ? Math.max(1, Math.min(20, Math.round(patch.minNewTurns))) : cur.minNewTurns,
-    idleSeconds: patch.idleSeconds !== undefined ? Math.max(10, Math.min(3600, Math.round(patch.idleSeconds))) : cur.idleSeconds,
+    minNewTurns: clampFiniteInt(patch.minNewTurns, 1, 20, cur.minNewTurns),
+    idleSeconds: clampFiniteInt(patch.idleSeconds, 10, 3600, cur.idleSeconds),
     preCompactionFlush: patch.preCompactionFlush ?? cur.preCompactionFlush,
     autoDreamEnabled: patch.autoDreamEnabled ?? cur.autoDreamEnabled,
-    dreamIdleMinutes: patch.dreamIdleMinutes !== undefined ? Math.max(5, Math.min(1440, Math.round(patch.dreamIdleMinutes))) : cur.dreamIdleMinutes,
-    dreamIntervalHours: patch.dreamIntervalHours !== undefined ? Math.max(1, Math.min(168, Math.round(patch.dreamIntervalHours))) : cur.dreamIntervalHours,
-    dreamMinNewItems: patch.dreamMinNewItems !== undefined ? Math.max(2, Math.min(200, Math.round(patch.dreamMinNewItems))) : cur.dreamMinNewItems,
+    dreamIdleMinutes: clampFiniteInt(patch.dreamIdleMinutes, 5, 1440, cur.dreamIdleMinutes),
+    dreamIntervalHours: clampFiniteInt(patch.dreamIntervalHours, 1, 168, cur.dreamIntervalHours),
+    dreamMinNewItems: clampFiniteInt(patch.dreamMinNewItems, 2, 200, cur.dreamMinNewItems),
     writeGuardEnabled: patch.writeGuardEnabled ?? cur.writeGuardEnabled,
-    agentBudgetChars: patch.agentBudgetChars !== undefined ? Math.max(500, Math.min(16000, Math.round(patch.agentBudgetChars))) : cur.agentBudgetChars,
-    userBudgetChars: patch.userBudgetChars !== undefined ? Math.max(500, Math.min(16000, Math.round(patch.userBudgetChars))) : cur.userBudgetChars,
-    promptBudgetChars: patch.promptBudgetChars !== undefined ? Math.max(500, Math.min(16000, Math.round(patch.promptBudgetChars))) : cur.promptBudgetChars,
+    agentBudgetChars: clampFiniteInt(patch.agentBudgetChars, 500, 16000, cur.agentBudgetChars),
+    userBudgetChars: clampFiniteInt(patch.userBudgetChars, 500, 16000, cur.userBudgetChars),
+    promptBudgetChars: clampFiniteInt(patch.promptBudgetChars, 500, 16000, cur.promptBudgetChars),
     perBotDisabledAgentIds: patch.perBotDisabledAgentIds !== undefined
       ? [...new Set(patch.perBotDisabledAgentIds.filter((s) => typeof s === 'string' && s.trim().length > 0))]
       : cur.perBotDisabledAgentIds,
@@ -795,7 +956,7 @@ export function saveMemoryConfig(self: MemoryStore, patch: {
       apiKeyEncrypted,
       apiKeyMasked,
       namespace: extPatch?.namespace !== undefined ? extPatch.namespace.trim() : cur.externalProvider.namespace,
-      timeoutMs: extPatch?.timeoutMs !== undefined ? Math.max(2000, Math.min(30000, Math.round(extPatch.timeoutMs))) : cur.externalProvider.timeoutMs,
+      timeoutMs: clampFiniteInt(extPatch?.timeoutMs, 2000, 30000, cur.externalProvider.timeoutMs),
       allowLocalhost: extPatch?.allowLocalhost ?? cur.externalProvider.allowLocalhost,
       headers: extPatch?.headers !== undefined ? { ...extPatch.headers } : cur.externalProvider.headers,
       pluginId: extPatch?.pluginId !== undefined ? extPatch.pluginId.trim() : cur.externalProvider.pluginId,
@@ -810,9 +971,7 @@ export function saveMemoryConfig(self: MemoryStore, patch: {
         : cur.externalProvider.mcpTools,
       scopePolicy: extPatch?.scopePolicy ?? cur.externalProvider.scopePolicy,
       prefetchEnabled: extPatch?.prefetchEnabled ?? cur.externalProvider.prefetchEnabled,
-      prefetchTimeoutMs: extPatch?.prefetchTimeoutMs !== undefined
-        ? Math.max(200, Math.min(5000, Math.round(extPatch.prefetchTimeoutMs)))
-        : cur.externalProvider.prefetchTimeoutMs,
+      prefetchTimeoutMs: clampFiniteInt(extPatch?.prefetchTimeoutMs, 200, 5000, cur.externalProvider.prefetchTimeoutMs),
       syncTurnEnabled: extPatch?.syncTurnEnabled ?? cur.externalProvider.syncTurnEnabled,
       forgetEnabled: extPatch?.forgetEnabled ?? cur.externalProvider.forgetEnabled,
       ...(extPatch?.customEndpoints !== undefined
@@ -832,6 +991,8 @@ export function saveMemoryConfig(self: MemoryStore, patch: {
     },
   };
   self.setJsonScope('memory_config', next);
+  invalidateMemoryConfigCache(self.db);
+  notifyMemoryConfigSaved(self.db);
   return self.getMemoryConfigPublic();
 }
 

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentSummary } from '@rokbot/protocol';
+import type { AgentSummary, TolerantTranscriptEntry } from '@rokbot/protocol';
 import {
   buildOfficialBotSections,
   classifyAgentGroup,
@@ -7,7 +7,14 @@ import {
   readStoredListArrangement,
   useRosterStore,
 } from '@/stores/roster-store';
-import { StreamFlushPacer, shouldReconcileOptimisticMessage, useChatStore } from '@/stores/chat-store';
+import {
+  MAX_IN_MEMORY_ENTRY_AGENTS,
+  StreamFlushPacer,
+  mergeTranscriptEntries,
+  resetChatRuntime,
+  shouldReconcileOptimisticMessage,
+  useChatStore,
+} from '@/stores/chat-store';
 import { useOutboxStore } from '@/stores/outbox-store';
 import { readNotificationWatermark, useSessionStore } from '@/stores/session-store';
 import { api, TransportError } from '@/transport';
@@ -457,5 +464,149 @@ describe('stores (roster, chat, outbox)', () => {
     await pending;
     expect(useChatStore.getState().entriesByAgent['bot-1']!.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
     deleteSpy.mockRestore();
+  });
+
+  it('evicts inactive off-screen agents from entriesByAgent LRU beyond MAX_IN_MEMORY_ENTRY_AGENTS while protecting active, running/streaming, and dirty-draft bots', () => {
+    resetChatRuntime();
+    useRosterStore.setState({
+      selectedAgentId: 'bot-active',
+      agents: [
+        makeAgent('bot-active'),
+        makeAgent('bot-running', { isRunning: true }),
+      ],
+    });
+    useChatStore.setState({
+      draftByAgent: {
+        'bot-dirty': { text: 'unsent draft', attachments: [], updatedAt: Date.now() },
+      },
+    });
+
+    const chat = useChatStore.getState();
+    chat.applyTranscriptSnapshot('bot-active', [
+      { id: 'e-active', kind: 'message', role: 'assistant', content: 'active', timestampMs: 1 },
+    ]);
+    chat.applyTranscriptSnapshot('bot-running', [
+      { id: 'e-run', kind: 'message', role: 'assistant', content: 'running', timestampMs: 2 },
+    ]);
+    chat.applyTranscriptSnapshot('bot-dirty', [
+      { id: 'e-dirty', kind: 'message', role: 'assistant', content: 'dirty', timestampMs: 3 },
+    ]);
+    chat.applyTranscriptSnapshot('bot-streaming', [
+      {
+        id: 'e-stream',
+        kind: 'message',
+        role: 'assistant',
+        content: 'streaming...',
+        isStreaming: true,
+        timestampMs: 4,
+      },
+    ]);
+
+    // Visit enough inactive bots to exceed MAX_IN_MEMORY_ENTRY_AGENTS
+    const totalInactive = MAX_IN_MEMORY_ENTRY_AGENTS + 5;
+    for (let i = 0; i < totalInactive; i += 1) {
+      chat.applyTranscriptSnapshot(`bot-idle-${i}`, [
+        { id: `e-${i}`, kind: 'message', role: 'assistant', content: `idle-${i}`, timestampMs: 10 + i },
+      ]);
+    }
+
+    const entries = useChatStore.getState().entriesByAgent;
+    // All 4 protected agents must remain intact
+    expect(entries['bot-active']).toBeDefined();
+    expect(entries['bot-running']).toBeDefined();
+    expect(entries['bot-dirty']).toBeDefined();
+    expect(entries['bot-streaming']).toBeDefined();
+
+    // Total keys capped at MAX_IN_MEMORY_ENTRY_AGENTS
+    expect(Object.keys(entries).length).toBe(MAX_IN_MEMORY_ENTRY_AGENTS);
+
+    // Oldest inactive bots evicted, newest inactive bots retained
+    expect(entries['bot-idle-0']).toBeUndefined();
+    expect(entries[`bot-idle-${totalInactive - 1}`]).toBeDefined();
+  });
+
+  it('mergeTranscriptEntries preserves reactions/myReactions on same-id and attDedupKey replacements', () => {
+    const existingMsg = {
+      id: 'm-1',
+      kind: 'message',
+      role: 'assistant',
+      content: 'hello',
+      seq: 1,
+      timestampMs: 1000,
+      reactions: { '👍': 2 },
+      myReactions: ['👍'],
+    } as unknown as TolerantTranscriptEntry;
+    const incomingMsgWithoutReactions = {
+      id: 'm-1',
+      kind: 'message',
+      role: 'assistant',
+      content: 'hello updated',
+      seq: 1,
+      timestampMs: 1000,
+    } as unknown as TolerantTranscriptEntry;
+
+    const upserted = mergeTranscriptEntries([existingMsg], [incomingMsgWithoutReactions], 'upsert');
+    expect(upserted).toHaveLength(1);
+    expect((upserted[0] as { content?: string }).content).toBe('hello updated');
+    expect((upserted[0] as { reactions?: Record<string, number> }).reactions).toEqual({ '👍': 2 });
+    expect((upserted[0] as { myReactions?: string[] }).myReactions).toEqual(['👍']);
+
+    // attDedupKey replacement (no id -> real id) carries reactions/myReactions
+    const existingAtt = {
+      id: '',
+      kind: 'user-attachment',
+      clientNonce: 'n-att',
+      path: 'file:///tmp/photo.png',
+      seq: 2,
+      timestampMs: 2000,
+      reactions: { '❤️': 1 },
+      myReactions: ['❤️'],
+    } as unknown as TolerantTranscriptEntry;
+    const incomingAtt = {
+      id: 'att-real-1',
+      kind: 'user-attachment',
+      clientNonce: 'n-att',
+      path: '/tmp/photo.png',
+      seq: 2,
+      timestampMs: 2000,
+    } as unknown as TolerantTranscriptEntry;
+
+    const attMerged = mergeTranscriptEntries([existingAtt], [incomingAtt], 'upsert');
+    expect(attMerged).toHaveLength(1);
+    expect(attMerged[0]?.id).toBe('att-real-1');
+    expect((attMerged[0] as { reactions?: Record<string, number> }).reactions).toEqual({ '❤️': 1 });
+    expect((attMerged[0] as { myReactions?: string[] }).myReactions).toEqual(['❤️']);
+  });
+
+  it('mergeTranscriptEntries enforces strictly transitive ordering across mixed seq and seq-less entries', () => {
+    const a = { id: 'a', kind: 'message', role: 'user', content: 'A', seq: 1, timestampMs: 3000 } as TolerantTranscriptEntry;
+    const b = { id: 'b', kind: 'message', role: 'assistant', content: 'B', seq: 2, timestampMs: 1000 } as TolerantTranscriptEntry;
+    const c = { id: 'c', kind: 'message', role: 'user', content: 'C', timestampMs: 2000 } as TolerantTranscriptEntry;
+    const d = { id: 'd', kind: 'message', role: 'user', content: 'D', timestampMs: 3500 } as TolerantTranscriptEntry;
+
+    const items = [a, b, c, d];
+    // Every permutation must yield the exact same deterministic total order:
+    // seq=1 (a) must precede seq=2 (b), c (ts=2000 < 3000) precedes a, d (ts=3500 >= 3000) follows b.
+    const permute = <T,>(arr: T[]): T[][] => {
+      if (arr.length <= 1) return [arr];
+      const out: T[][] = [];
+      for (let i = 0; i < arr.length; i += 1) {
+        const rest = arr.slice(0, i).concat(arr.slice(i + 1));
+        for (const p of permute(rest)) out.push([arr[i]!, ...p]);
+      }
+      return out;
+    };
+
+    const expected = ['c', 'a', 'b', 'd'];
+    for (const p of permute(items)) {
+      const merged = mergeTranscriptEntries([], p, 'upsert');
+      expect(merged.map((e) => e.id)).toEqual(expected);
+    }
+
+    // Normal monotonic timestamps place seq-less entry between surrounding seq entries
+    const s1 = { id: 's1', kind: 'message', role: 'user', content: '1', seq: 1, timestampMs: 1000 } as TolerantTranscriptEntry;
+    const s2 = { id: 's2', kind: 'message', role: 'assistant', content: '2', seq: 2, timestampMs: 2000 } as TolerantTranscriptEntry;
+    const mid = { id: 'mid', kind: 'message', role: 'user', content: 'mid', timestampMs: 1500 } as TolerantTranscriptEntry;
+    expect(mergeTranscriptEntries([s1, s2], [mid], 'upsert').map((e) => e.id)).toEqual(['s1', 'mid', 's2']);
   });
 });

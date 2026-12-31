@@ -388,7 +388,7 @@ export function mergeDictationDraft(base: string, spoken: string): string {
   return base.trim() ? `${base.trimEnd()} ${cleanSpoken}` : cleanSpoken;
 }
 
-export const Composer: React.FC<ComposerProps> = ({
+const ComposerInner: React.FC<ComposerProps> = ({
   agent,
   compact = false,
   attachPopoverPlacement = 'up',
@@ -509,6 +509,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
   const completionAbortRef = useRef<AbortController | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const dictationRawStreamRef = useRef<MediaStream | null>(null);
+  const dictationRafRef = useRef<number | null>(null);
   const dictationBoostCleanupRef = useRef<(() => void) | null>(null);
   const dictationBoostPausedRef = useRef<{ current: boolean } | null>(null);
   const dictationCancelledRef = useRef(false);
@@ -522,8 +524,12 @@ export const Composer: React.FC<ComposerProps> = ({
   const dictationPausedRef = useRef(false);
   const lastDictationBlobRef = useRef<Blob | null>(null);
   const attachmentFilesRef = useRef<Map<string, File>>(new Map());
+  const createdObjectUrlsRef = useRef<Map<string, string>>(new Map());
+  const uploadAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const unmountedRef = useRef(false);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointerHoldRef = useRef<{ startX: number; startY: number; active: boolean } | null>(null);
+  const suppressNextMicClickRef = useRef(false);
   const dragIdxRef = useRef<number | null>(null);
   const lastPrefetchAtRef = useRef<number>(0);
   const wasRunningRef = useRef<boolean>(false);
@@ -636,15 +642,136 @@ export const Composer: React.FC<ComposerProps> = ({
     !hasUploading &&
     (draft.text.trim().length > 0 || draft.attachments.some((a) => a.status === 'ready'));
 
-  const currentAgentRef = useRef<string | null>(agent.id);
+  const revokeAttachmentObjectUrl = useCallback((attId: string) => {
+    const url = createdObjectUrlsRef.current.get(attId);
+    if (url && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+    createdObjectUrlsRef.current.delete(attId);
+  }, []);
+
+  const revokeAllAttachmentObjectUrls = useCallback((clearMeta = false) => {
+    if (typeof URL.revokeObjectURL === 'function') {
+      for (const url of createdObjectUrlsRef.current.values()) {
+        URL.revokeObjectURL(url);
+      }
+    }
+    createdObjectUrlsRef.current.clear();
+    if (clearMeta) {
+      setVideoMetaMap({});
+    }
+  }, []);
+
+  const getLiveDraftAttachmentIds = useCallback((): Set<string> => {
+    const liveIds = new Set<string>();
+    const allDrafts = useChatStore.getState().draftByAgent;
+    for (const d of Object.values(allDrafts)) {
+      for (const a of d.attachments) {
+        liveIds.add(a.id);
+      }
+    }
+    return liveIds;
+  }, []);
+
+  const pruneStaleAttachmentRefs = useCallback(() => {
+    const liveIds = getLiveDraftAttachmentIds();
+    for (const attId of Array.from(createdObjectUrlsRef.current.keys())) {
+      if (!liveIds.has(attId)) {
+        revokeAttachmentObjectUrl(attId);
+      }
+    }
+    for (const attId of Array.from(attachmentFilesRef.current.keys())) {
+      if (!liveIds.has(attId)) {
+        attachmentFilesRef.current.delete(attId);
+      }
+    }
+    setVideoMetaMap((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => liveIds.has(id))) return prev;
+      const next: typeof prev = {};
+      for (const id of keys) {
+        if (liveIds.has(id)) next[id] = prev[id]!;
+      }
+      return next;
+    });
+  }, [getLiveDraftAttachmentIds, revokeAttachmentObjectUrl]);
+
+  const stopActiveDictationResources = useCallback(() => {
+    dictationCancelledRef.current = true;
+    dictationAutoSendRef.current = false;
+    dictationSessionIdRef.current += 1;
+    dictationPausedRef.current = false;
+    dictationPartialInFlightRef.current = false;
+    if (dictationRafRef.current !== null) {
+      cancelAnimationFrame(dictationRafRef.current);
+      dictationRafRef.current = null;
+    }
+    const rec = recorderRef.current;
+    recorderRef.current = null;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        // ignore recorder stop errors
+      }
+    }
+    dictationBoostCleanupRef.current?.();
+    dictationBoostCleanupRef.current = null;
+    dictationBoostPausedRef.current = null;
+    if (dictationRawStreamRef.current) {
+      dictationRawStreamRef.current.getTracks().forEach((t) => t.stop());
+      dictationRawStreamRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
-    currentAgentRef.current = agent.id;
-    setSteerAckText(null);
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
       currentAgentRef.current = null;
-      if (steerAckTimerRef.current) clearTimeout(steerAckTimerRef.current);
+      stopActiveDictationResources();
+      if (holdTimerRef.current) {
+        clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      for (const ctrl of uploadAbortControllersRef.current.values()) {
+        ctrl.abort();
+      }
+      uploadAbortControllersRef.current.clear();
+      revokeAllAttachmentObjectUrls(false);
+      attachmentFilesRef.current.clear();
     };
-  }, [agent.id]);
+  }, [revokeAllAttachmentObjectUrls, stopActiveDictationResources]);
+
+  const currentAgentRef = useRef<string | null>(agent.id);
+  const agentSwitchSeqRef = useRef(0);
+  if (currentAgentRef.current !== agent.id) {
+    currentAgentRef.current = agent.id;
+    agentSwitchSeqRef.current += 1;
+  }
+  useEffect(() => {
+    setSteerAckText(null);
+    suppressNextMicClickRef.current = false;
+    return () => {
+      if (steerAckTimerRef.current) clearTimeout(steerAckTimerRef.current);
+      stopActiveDictationResources();
+      if (!unmountedRef.current) {
+        setDictating(false);
+        setDictationPaused(false);
+        setDictationLocked(false);
+        setHoldSlideCancel(false);
+        setDictationElapsedSec(0);
+      }
+    };
+  }, [agent.id, stopActiveDictationResources]);
+
+  useEffect(() => {
+    pruneStaleAttachmentRefs();
+  }, [draft.attachments, pruneStaleAttachmentRefs]);
 
   const submitDraft = useCallback(async (text: string) => {
     const trimmedCmd = text.trim().toLowerCase();
@@ -662,6 +789,7 @@ export const Composer: React.FC<ComposerProps> = ({
     setActiveSuggestionIndex(-1);
     onBeforeSend?.();
     if (!(await sendMessage(agent.id))) return;
+    pruneStaleAttachmentRefs();
     recordRecentSent(agent.id, text);
     if (currentAgentRef.current !== agent.id) return;
     if (isRunning && text.trim().length > 0) {
@@ -670,7 +798,7 @@ export const Composer: React.FC<ComposerProps> = ({
       steerAckTimerRef.current = setTimeout(() => setSteerAckText(null), 3500);
     }
     onSent?.();
-  }, [agent.id, isRunning, lang, sendMessage, setDraftText, onBeforeSend, onRequestFresh, onSent]);
+  }, [agent.id, isRunning, lang, pruneStaleAttachmentRefs, sendMessage, setDraftText, onBeforeSend, onRequestFresh, onSent]);
 
   const handleSend = useCallback(() => {
     if (canSend && !sending) void submitDraft(draft.text);
@@ -1362,9 +1490,13 @@ export const Composer: React.FC<ComposerProps> = ({
   );
 
   const uploadSingleAttachment = useCallback(
-    async (attId: string, file: File) => {
+    async (attId: string, file: File, targetAgentId = agent.id) => {
       const uploadId = generateNonce();
-      updateDraftAttachment(agent.id, attId, {
+      uploadAbortControllersRef.current.get(attId)?.abort();
+      const abortController = new AbortController();
+      let abortedByChunkError = false;
+      uploadAbortControllersRef.current.set(attId, abortController);
+      updateDraftAttachment(targetAgentId, attId, {
         status: 'uploading',
         uploadProgress: 0,
         error: undefined,
@@ -1376,10 +1508,11 @@ export const Composer: React.FC<ComposerProps> = ({
 
         if (totalSize === 0) {
           const res = await api.uploadAttachment({
-            agentId: agent.id,
+            agentId: targetAgentId,
             filename: file.name,
             bytesBase64: '',
           });
+          if (abortController.signal.aborted) return;
           committedPath = res.path;
         } else {
           const desktopAttachments = getDesktopBridge()?.attachments;
@@ -1394,13 +1527,13 @@ export const Composer: React.FC<ComposerProps> = ({
             }
           }
           try {
+            if (abortController.signal.aborted) return;
             const offsets: number[] = [];
             for (let off = 0; off < totalSize; off += CHUNK_SIZE) {
               offsets.push(off);
             }
             let uploadedBytes = 0;
             const useRawBinary = totalSize > 512 * 1024 && !stagedId && api.canParallelBinaryUpload();
-            const abortController = new AbortController();
             let firstError: unknown = null;
             const sendChunkAt = async (chunkOffset: number) => {
               if (abortController.signal.aborted) return;
@@ -1416,7 +1549,7 @@ export const Composer: React.FC<ComposerProps> = ({
               if (abortController.signal.aborted) return;
               const res = await api.uploadAttachmentChunk(
                 {
-                  agentId: agent.id,
+                  agentId: targetAgentId,
                   uploadId,
                   filename: file.name,
                   offset: chunkOffset,
@@ -1428,7 +1561,7 @@ export const Composer: React.FC<ComposerProps> = ({
               );
               if (abortController.signal.aborted) return;
               uploadedBytes += buf.byteLength;
-              updateDraftAttachment(agent.id, attId, {
+              updateDraftAttachment(targetAgentId, attId, {
                 uploadProgress: Math.round((uploadedBytes / totalSize) * 100),
               });
               if (res.committedPath) committedPath = res.committedPath;
@@ -1436,6 +1569,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
             // Probe chunk 0 first so legacy Hosts (falling back to sequential JSON RPC) stay strictly ordered.
             await sendChunkAt(offsets[0]!);
+            if (abortController.signal.aborted) return;
             if (offsets.length > 1) {
               const parallelBinary = useRawBinary && api.canParallelBinaryUpload();
               if (parallelBinary) {
@@ -1450,15 +1584,22 @@ export const Composer: React.FC<ComposerProps> = ({
                         await sendChunkAt(offsets[idx]!);
                       } catch (err) {
                         if (firstError === null) firstError = err;
-                        abortController.abort();
+                        if (!abortController.signal.aborted) {
+                          abortedByChunkError = true;
+                          abortController.abort();
+                        }
                         return;
                       }
                     }
                   }),
                 );
-                if (firstError !== null) throw firstError;
+                if (firstError !== null && (!abortController.signal.aborted || abortedByChunkError)) {
+                  throw firstError;
+                }
+                if (abortController.signal.aborted) return;
               } else {
                 for (let idx = 1; idx < offsets.length; idx += 1) {
+                  if (abortController.signal.aborted) return;
                   await sendChunkAt(offsets[idx]!);
                 }
               }
@@ -1470,19 +1611,25 @@ export const Composer: React.FC<ComposerProps> = ({
           }
         }
 
+        if (abortController.signal.aborted) return;
         attachmentFilesRef.current.delete(attId);
-        updateDraftAttachment(agent.id, attId, {
+        updateDraftAttachment(targetAgentId, attId, {
           status: 'ready',
           uploadProgress: 100,
           committedPath,
           error: undefined,
         });
       } catch (err) {
-        updateDraftAttachment(agent.id, attId, {
+        if (abortController.signal.aborted && !abortedByChunkError) return;
+        updateDraftAttachment(targetAgentId, attId, {
           status: 'error',
           error: err instanceof Error ? err.message : 'Upload failed',
         });
         pushToast(bi(`上传失败: ${file.name}`, `Upload failed: ${file.name}`, lang), 'danger');
+      } finally {
+        if (uploadAbortControllersRef.current.get(attId) === abortController) {
+          uploadAbortControllersRef.current.delete(attId);
+        }
       }
     },
     [agent.id, lang, pushToast, updateDraftAttachment],
@@ -1506,14 +1653,23 @@ export const Composer: React.FC<ComposerProps> = ({
   const handleUploadFiles = async (files: FileList | File[] | null) => {
     const fileArr = files ? dedupeFiles(Array.from(files)) : [];
     if (fileArr.length === 0) return;
+    const targetAgentId = agent.id;
+    const startSwitchSeq = agentSwitchSeqRef.current;
     setAttachOpen(false);
-    const curAtts = useChatStore.getState().draftByAgent[agent.id]?.attachments ?? draft.attachments;
+    const curAtts = useChatStore.getState().draftByAgent[targetAgentId]?.attachments ?? draft.attachments;
     let totalCount = curAtts.length;
     let mediaCount = curAtts.filter(
       (a) => a.mimeType.startsWith('image/') || a.mimeType.startsWith('video/') || IMAGE_EXT.test(a.name) || VIDEO_EXT.test(a.name),
     ).length;
 
     for (const file of fileArr) {
+      if (
+        unmountedRef.current ||
+        currentAgentRef.current !== targetAgentId ||
+        agentSwitchSeqRef.current !== startSwitchSeq
+      ) {
+        break;
+      }
       if (totalCount >= MAX_TOTAL_ATTACHMENTS) {
         pushToast(
           bi(`最多添加 ${MAX_TOTAL_ATTACHMENTS} 个附件`, `Maximum ${MAX_TOTAL_ATTACHMENTS} attachments allowed`, lang),
@@ -1539,8 +1695,10 @@ export const Composer: React.FC<ComposerProps> = ({
       let previewDataUrl: string | undefined;
       if (isImage && typeof URL.createObjectURL === 'function') {
         previewDataUrl = URL.createObjectURL(file);
+        createdObjectUrlsRef.current.set(attId, previewDataUrl);
       } else if (isVideo && typeof URL.createObjectURL === 'function') {
         const blobUrl = URL.createObjectURL(file);
+        createdObjectUrlsRef.current.set(attId, blobUrl);
         setVideoMetaMap((prev) => ({ ...prev, [attId]: { blobUrl } }));
         if (typeof document !== 'undefined') {
           const vid = document.createElement('video');
@@ -1549,6 +1707,7 @@ export const Composer: React.FC<ComposerProps> = ({
           vid.playsInline = true;
           vid.src = blobUrl;
           vid.onloadedmetadata = () => {
+            if (unmountedRef.current || createdObjectUrlsRef.current.get(attId) !== blobUrl) return;
             const dur = Number.isFinite(vid.duration) ? vid.duration : undefined;
             setVideoMetaMap((prev) => ({
               ...prev,
@@ -1561,29 +1720,34 @@ export const Composer: React.FC<ComposerProps> = ({
             }
           };
           vid.onseeked = () => {
-            try {
-              const canvas = document.createElement('canvas');
-              canvas.width = 176;
-              canvas.height = 176;
-              const ctx = canvas.getContext('2d');
-              if (ctx && vid.videoWidth > 0 && vid.videoHeight > 0) {
-                ctx.drawImage(vid, 0, 0, 176, 176);
-                const posterUrl = canvas.toDataURL('image/jpeg', 0.75);
-                setVideoMetaMap((prev) => ({
-                  ...prev,
-                  [attId]: { ...(prev[attId] ?? { blobUrl }), posterUrl },
-                }));
+            if (!unmountedRef.current && createdObjectUrlsRef.current.get(attId) === blobUrl) {
+              try {
+                const canvas = document.createElement('canvas');
+                canvas.width = 176;
+                canvas.height = 176;
+                const ctx = canvas.getContext('2d');
+                if (ctx && vid.videoWidth > 0 && vid.videoHeight > 0) {
+                  ctx.drawImage(vid, 0, 0, 176, 176);
+                  const posterUrl = canvas.toDataURL('image/jpeg', 0.75);
+                  setVideoMetaMap((prev) => ({
+                    ...prev,
+                    [attId]: { ...(prev[attId] ?? { blobUrl }), posterUrl },
+                  }));
+                }
+              } catch {
+                // ignore canvas errors
               }
-            } catch {
-              // ignore canvas errors
             }
+            vid.onloadedmetadata = null;
+            vid.onseeked = null;
+            vid.src = '';
           };
         }
       }
 
       const resolvedLocalPath = getDroppedFilePath(file);
       attachmentFilesRef.current.set(attId, file);
-      addDraftAttachment(agent.id, {
+      addDraftAttachment(targetAgentId, {
         id: attId,
         name: file.name,
         size: file.size,
@@ -1594,7 +1758,7 @@ export const Composer: React.FC<ComposerProps> = ({
         status: 'uploading',
       });
 
-      await uploadSingleAttachment(attId, file);
+      await uploadSingleAttachment(attId, file, targetAgentId);
     }
   };
   handleUploadFilesRef.current = handleUploadFiles;
@@ -1632,12 +1796,27 @@ export const Composer: React.FC<ComposerProps> = ({
     return () => clearInterval(secTimer);
   }, [dictating, dictationPaused]);
 
-  const transcribeDictationBlob = async (blob: Blob, autoSend = false) => {
+  const transcribeDictationBlob = async (blob: Blob, autoSend = false, sessionId?: number) => {
+    if (unmountedRef.current) return;
     setDictationTranscribing(true);
     setDictationError(null);
     try {
       const b64 = arrayBufferToBase64(await readBlobAsArrayBuffer(blob));
+      if (
+        unmountedRef.current ||
+        dictationCancelledRef.current ||
+        (sessionId !== undefined && sessionId !== dictationSessionIdRef.current)
+      ) {
+        return;
+      }
       const res = await api.transcribeAudio(b64, blob.type || 'audio/webm');
+      if (
+        unmountedRef.current ||
+        dictationCancelledRef.current ||
+        (sessionId !== undefined && sessionId !== dictationSessionIdRef.current)
+      ) {
+        return;
+      }
       if (res.text) {
         const merged = mergeDictationDraft(dictationBaseDraftRef.current, res.text);
         setDraftText(agent.id, merged);
@@ -1647,11 +1826,14 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       lastDictationBlobRef.current = null;
     } catch (err) {
+      if (unmountedRef.current) return;
       const msg = err instanceof Error && err.message ? err.message : bi('语音识别失败', 'Transcription failed', lang);
       setDictationError(msg);
       pushToast(bi('语音识别失败', 'Transcription failed', lang), 'danger');
     } finally {
-      setDictationTranscribing(false);
+      if (!unmountedRef.current) {
+        setDictationTranscribing(false);
+      }
     }
   };
 
@@ -1661,6 +1843,10 @@ export const Composer: React.FC<ComposerProps> = ({
     dictationSessionIdRef.current += 1;
     dictationPausedRef.current = false;
     dictationPartialInFlightRef.current = false;
+    if (dictationRafRef.current !== null) {
+      cancelAnimationFrame(dictationRafRef.current);
+      dictationRafRef.current = null;
+    }
     setDictating(false);
     setDictationPaused(false);
     setDictationLocked(false);
@@ -1668,12 +1854,26 @@ export const Composer: React.FC<ComposerProps> = ({
     setDictationElapsedSec(0);
     setDictationError(null);
     setDraftText(agent.id, dictationBaseDraftRef.current);
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop();
-    } else {
-      dictationBoostCleanupRef.current?.();
-      dictationBoostCleanupRef.current = null;
-      dictationBoostPausedRef.current = null;
+    const rec = recorderRef.current;
+    recorderRef.current = null;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+        return;
+      } catch {
+        // fall through to immediate cleanup
+      }
+    }
+    if (dictationRafRef.current !== null) {
+      cancelAnimationFrame(dictationRafRef.current);
+      dictationRafRef.current = null;
+    }
+    dictationBoostCleanupRef.current?.();
+    dictationBoostCleanupRef.current = null;
+    dictationBoostPausedRef.current = null;
+    if (dictationRawStreamRef.current) {
+      dictationRawStreamRef.current.getTracks().forEach((t) => t.stop());
+      dictationRawStreamRef.current = null;
     }
   };
 
@@ -1715,10 +1915,11 @@ export const Composer: React.FC<ComposerProps> = ({
     try {
       const micPref = readMicPreferences();
       const rawStream = await acquireMicStream('dictation', micPref);
-      if (dictationCancelledRef.current || sessionId !== dictationSessionIdRef.current) {
+      if (unmountedRef.current || dictationCancelledRef.current || sessionId !== dictationSessionIdRef.current) {
         rawStream.getTracks().forEach((t) => t.stop());
         return;
       }
+      dictationRawStreamRef.current = rawStream;
       const boosted = createBoostedDictationRecorderStream(rawStream, micPref);
       dictationBoostCleanupRef.current = boosted.cleanup;
       dictationBoostPausedRef.current = boosted.isPausedRef;
@@ -1739,12 +1940,19 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       const chunks: Blob[] = [];
 
-      let rafId = 0;
       const analyser = boosted.analyser;
       if (analyser) {
         try {
           const bins = new Uint8Array(analyser.frequencyBinCount || 32);
           const tick = () => {
+            if (
+              unmountedRef.current ||
+              sessionId !== dictationSessionIdRef.current ||
+              dictationCancelledRef.current
+            ) {
+              dictationRafRef.current = null;
+              return;
+            }
             if (typeof analyser.getByteFrequencyData === 'function') {
               analyser.getByteFrequencyData(bins);
             } else if (typeof analyser.getByteTimeDomainData === 'function') {
@@ -1755,9 +1963,9 @@ export const Composer: React.FC<ComposerProps> = ({
               return Math.max(0.18, Math.min(1, v / 180));
             });
             setDictationLevels(bars);
-            rafId = requestAnimationFrame(tick);
+            dictationRafRef.current = requestAnimationFrame(tick);
           };
-          rafId = requestAnimationFrame(tick);
+          dictationRafRef.current = requestAnimationFrame(tick);
         } catch {
           // fallback levels
         }
@@ -1766,6 +1974,7 @@ export const Composer: React.FC<ComposerProps> = ({
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunks.push(ev.data);
         if (
+          unmountedRef.current ||
           sessionId !== dictationSessionIdRef.current ||
           dictationCancelledRef.current ||
           dictationPausedRef.current ||
@@ -1786,9 +1995,16 @@ export const Composer: React.FC<ComposerProps> = ({
         void (async () => {
           try {
             const b64 = arrayBufferToBase64(await readBlobAsArrayBuffer(snap));
-            if (sessionId !== dictationSessionIdRef.current || dictationCancelledRef.current) return;
+            if (
+              unmountedRef.current ||
+              sessionId !== dictationSessionIdRef.current ||
+              dictationCancelledRef.current
+            ) {
+              return;
+            }
             const res = await api.transcribeAudio(b64, snap.type || 'audio/webm');
             if (
+              !unmountedRef.current &&
               sessionId === dictationSessionIdRef.current &&
               !dictationCancelledRef.current &&
               res.text?.trim()
@@ -1806,14 +2022,20 @@ export const Composer: React.FC<ComposerProps> = ({
         })();
       };
       recorder.onstop = async () => {
-        if (rafId) cancelAnimationFrame(rafId);
+        if (dictationRafRef.current !== null) {
+          cancelAnimationFrame(dictationRafRef.current);
+          dictationRafRef.current = null;
+        }
         boosted.cleanup();
         if (dictationBoostCleanupRef.current === boosted.cleanup) {
           dictationBoostCleanupRef.current = null;
           dictationBoostPausedRef.current = null;
         }
         rawStream.getTracks().forEach((t) => t.stop());
-        if (dictationCancelledRef.current || sessionId !== dictationSessionIdRef.current) {
+        if (dictationRawStreamRef.current === rawStream) {
+          dictationRawStreamRef.current = null;
+        }
+        if (unmountedRef.current || dictationCancelledRef.current || sessionId !== dictationSessionIdRef.current) {
           dictationCancelledRef.current = false;
           return;
         }
@@ -1836,7 +2058,7 @@ export const Composer: React.FC<ComposerProps> = ({
           lastDictationBlobRef.current = null;
           return;
         }
-        await transcribeDictationBlob(blob, autoSend);
+        await transcribeDictationBlob(blob, autoSend, sessionId);
       };
       recorderRef.current = recorder;
       try {
@@ -1864,13 +2086,31 @@ export const Composer: React.FC<ComposerProps> = ({
     setDictationPaused(false);
     setDictationLocked(false);
     setHoldSlideCancel(false);
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop();
+    const rec = recorderRef.current;
+    recorderRef.current = null;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+        return;
+      } catch {
+        // fall through to immediate cleanup
+      }
+    }
+    if (dictationRafRef.current !== null) {
+      cancelAnimationFrame(dictationRafRef.current);
+      dictationRafRef.current = null;
+    }
+    dictationBoostCleanupRef.current?.();
+    dictationBoostCleanupRef.current = null;
+    dictationBoostPausedRef.current = null;
+    if (dictationRawStreamRef.current) {
+      dictationRawStreamRef.current.getTracks().forEach((t) => t.stop());
+      dictationRawStreamRef.current = null;
     }
   };
 
   const toggleDictation = async () => {
-    if (dictating && recorderRef.current) {
+    if (dictating || recorderRef.current) {
       stopDictation(false);
       return;
     }
@@ -3368,10 +3608,16 @@ export const Composer: React.FC<ComposerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    uploadAbortControllersRef.current.get(att.id)?.abort();
+                    uploadAbortControllersRef.current.delete(att.id);
                     attachmentFilesRef.current.delete(att.id);
-                    if (vMeta?.blobUrl && typeof URL.revokeObjectURL === 'function') {
-                      URL.revokeObjectURL(vMeta.blobUrl);
-                    }
+                    revokeAttachmentObjectUrl(att.id);
+                    setVideoMetaMap((prev) => {
+                      if (!(att.id in prev)) return prev;
+                      const next = { ...prev };
+                      delete next[att.id];
+                      return next;
+                    });
                     removeDraftAttachment(agent.id, att.id);
                     onRemoveAttachment?.(att.id);
                   }}
@@ -3867,7 +4113,8 @@ export const Composer: React.FC<ComposerProps> = ({
               data-testid="composer-mic-btn"
               onPointerDown={(e) => {
                 prewarmAudioContext();
-                if (dictating || e.button !== 0) return;
+                suppressNextMicClickRef.current = false;
+                if (dictating || (typeof e.button === 'number' && e.button !== 0)) return;
                 pointerHoldRef.current = { startX: e.clientX, startY: e.clientY, active: false };
                 if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
                 holdTimerRef.current = setTimeout(() => {
@@ -3884,6 +4131,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 setHoldSlideCancel(dx < -60);
                 if (dy < -48) {
                   setDictationLocked(true);
+                  suppressNextMicClickRef.current = true;
                   pointerHoldRef.current = null;
                 }
               }}
@@ -3895,6 +4143,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 const h = pointerHoldRef.current;
                 pointerHoldRef.current = null;
                 if (h?.active) {
+                  suppressNextMicClickRef.current = true;
                   if (holdSlideCancel) {
                     cancelDictation();
                   } else {
@@ -3908,9 +4157,14 @@ export const Composer: React.FC<ComposerProps> = ({
                   holdTimerRef.current = null;
                 }
                 pointerHoldRef.current = null;
+                suppressNextMicClickRef.current = false;
                 setHoldSlideCancel(false);
               }}
               onClick={() => {
+                if (suppressNextMicClickRef.current) {
+                  suppressNextMicClickRef.current = false;
+                  return;
+                }
                 if (pointerHoldRef.current?.active) return;
                 void toggleDictation();
               }}
@@ -3998,3 +4252,6 @@ export const Composer: React.FC<ComposerProps> = ({
     </div>
   );
 };
+
+export const Composer = React.memo(ComposerInner);
+Composer.displayName = 'Composer';

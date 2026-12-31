@@ -1510,6 +1510,7 @@ export class RokBotApi {
       };
       activeSubagents?: Array<{
         id: string;
+        title?: string;
         prompt?: string;
         subagentType?: string;
         status?: string;

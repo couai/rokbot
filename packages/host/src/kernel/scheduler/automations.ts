@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { HostDatabase } from '../../storage/db.js';
-import { badRequest } from '../../util/http.js';
+import { badRequest, notFound } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import { computeNextCronRunMs, isValidCron } from './cron.js';
 import { normalizeExtraAllowedTools } from '../tools/role-policy.js';
@@ -26,11 +26,18 @@ export function backfillMissingNextRuns(db: HostDatabase): void {
       .all() as Array<{ id: string; cron: string; time_zone: string | null }>;
     if (rows.length === 0) return;
     const now = Date.now();
-    const update = db.db.prepare('UPDATE automations SET next_run_at_ms = ?, updated_at_ms = ? WHERE id = ?');
+    const updates: Array<{ id: string; next: number }> = [];
     for (const row of rows) {
       const next = computeNextCronRunMs(String(row.cron), now, row.time_zone ? String(row.time_zone) : null);
-      if (next !== null) update.run(next, now, String(row.id));
+      if (next !== null) updates.push({ id: String(row.id), next });
     }
+    if (updates.length === 0) return;
+    db.db.transaction(() => {
+      const update = db.db.prepare('UPDATE automations SET next_run_at_ms = ?, updated_at_ms = ? WHERE id = ?');
+      for (const item of updates) {
+        update.run(item.next, now, item.id);
+      }
+    })();
   } catch {
     // best-effort backfill; scheduler still runs if table is unavailable
   }
@@ -187,6 +194,169 @@ export function listPluginSchedules(
   return rows.map(mapAutomation);
 }
 
+export function updatePluginSchedule(
+  db: HostDatabase,
+  params: {
+    pluginId: string;
+    ownerUserId: string;
+    scheduleId: string;
+    name?: string;
+    cron?: string;
+    runAtMs?: number;
+    timeZone?: string | null;
+    enabled?: boolean;
+    payload?: Record<string, unknown>;
+  },
+): {
+  id: string;
+  agentId: string;
+  name: string;
+  cron: string;
+  nextRunAtMs: number | null;
+  isOneShot: boolean;
+  enabled: boolean;
+} | null {
+  const row = db.db
+    .prepare(
+      `SELECT a.* FROM automations a
+         JOIN agents g ON g.id = a.agent_id
+        WHERE a.id = ? AND a.trigger_type = 'plugin' AND a.plugin_id = ? AND g.owner_user_id = ?`,
+    )
+    .get(params.scheduleId, params.pluginId, params.ownerUserId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const now = Date.now();
+  const agentId = String(row.agent_id);
+  const existingName = String(row.name ?? `${params.pluginId} schedule`);
+  const nextName = params.name !== undefined ? params.name.trim() : existingName;
+  if (params.name !== undefined && !nextName) {
+    throw badRequest('schedule name cannot be empty');
+  }
+
+  const existingCron = String(row.cron ?? '').trim();
+  const existingTimeZone = row.time_zone ? String(row.time_zone) : null;
+  const ownerTimeZone = db.getHostSettings(params.ownerUserId).userTimeZone?.trim();
+  const nextTimeZone =
+    params.timeZone !== undefined ? ((params.timeZone ?? '').trim() || ownerTimeZone || null) : existingTimeZone;
+  const existingEnabled = Boolean(row.enabled);
+  const hasScheduleTimingChange = params.cron !== undefined || params.runAtMs !== undefined;
+  const nextEnabled =
+    params.enabled !== undefined ? Boolean(params.enabled) : hasScheduleTimingChange ? true : existingEnabled;
+
+  if (!existingEnabled && nextEnabled) {
+    const activeCount = countActivePluginSchedulesForUser(db, params.pluginId, params.ownerUserId);
+    if (activeCount >= MAX_PLUGIN_SCHEDULES_PER_USER) {
+      throw badRequest(`plugin schedule quota exceeded (max ${MAX_PLUGIN_SCHEDULES_PER_USER} active schedules per user)`);
+    }
+  }
+
+  let nextCron = existingCron;
+  let isOneShot = !nextCron;
+  let nextRunAtMs: number | null =
+    row.next_run_at_ms !== null && row.next_run_at_ms !== undefined ? Number(row.next_run_at_ms) : null;
+
+  if (params.cron !== undefined) {
+    const candidateCron = params.cron.trim();
+    if (candidateCron) {
+      if (!isValidCron(candidateCron)) {
+        throw badRequest('invalid cron expression');
+      }
+      nextCron = candidateCron;
+      isOneShot = false;
+      nextRunAtMs = nextEnabled ? computeNextCronRunMs(nextCron, now, nextTimeZone) : null;
+      if (nextEnabled && nextRunAtMs === null) {
+        throw badRequest('cron expression has no upcoming run time');
+      }
+    } else if (typeof params.runAtMs === 'number' && Number.isFinite(params.runAtMs)) {
+      if (params.runAtMs <= now - 1000) {
+        throw badRequest('runAtMs / dueAt must be in the future');
+      }
+      nextCron = '';
+      isOneShot = true;
+      nextRunAtMs = nextEnabled ? Math.floor(params.runAtMs) : null;
+    } else {
+      throw badRequest('either non-empty cron or future runAtMs / dueAt is required when clearing cron');
+    }
+  } else if (typeof params.runAtMs === 'number' && Number.isFinite(params.runAtMs)) {
+    if (params.runAtMs <= now - 1000) {
+      throw badRequest('runAtMs / dueAt must be in the future');
+    }
+    nextCron = '';
+    isOneShot = true;
+    nextRunAtMs = nextEnabled ? Math.floor(params.runAtMs) : null;
+  } else if (!nextEnabled) {
+    nextRunAtMs = null;
+  } else if (nextCron && (params.timeZone !== undefined || !existingEnabled || nextRunAtMs === null)) {
+    nextRunAtMs = computeNextCronRunMs(nextCron, now, nextTimeZone);
+    if (nextEnabled && nextRunAtMs === null) {
+      throw badRequest('cron expression has no upcoming run time');
+    }
+  }
+
+  let existingPayload: Record<string, unknown> = {};
+  try {
+    if (typeof row.plugin_payload_json === 'string' && row.plugin_payload_json) {
+      const parsed = JSON.parse(row.plugin_payload_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existingPayload = parsed as Record<string, unknown>;
+      }
+    }
+  } catch {
+    existingPayload = {};
+  }
+  const mergedPayload: Record<string, unknown> = {
+    ...existingPayload,
+    ...(params.payload ?? {}),
+  };
+  if (params.name !== undefined) {
+    mergedPayload.name = nextName;
+    if (params.payload?.message === undefined) {
+      mergedPayload.message = nextName;
+    }
+  }
+  if (params.cron !== undefined) {
+    if (nextCron) mergedPayload.cron = nextCron;
+    else delete mergedPayload.cron;
+  } else if (typeof params.runAtMs === 'number' && Number.isFinite(params.runAtMs)) {
+    delete mergedPayload.cron;
+  }
+
+  const nextPrompt =
+    params.name !== undefined
+      ? `[plugin:${params.pluginId}] ${nextName}`
+      : String(row.prompt ?? `[plugin:${params.pluginId}] ${nextName}`);
+
+  db.db
+    .prepare(
+      `UPDATE automations
+          SET name = ?, cron = ?, time_zone = ?, plugin_payload_json = ?,
+              prompt = ?, enabled = ?, next_run_at_ms = ?, updated_at_ms = ?
+        WHERE id = ? AND agent_id = ?`,
+    )
+    .run(
+      nextName,
+      nextCron,
+      nextTimeZone,
+      JSON.stringify(mergedPayload),
+      nextPrompt,
+      nextEnabled ? 1 : 0,
+      nextRunAtMs,
+      now,
+      params.scheduleId,
+      agentId,
+    );
+
+  return {
+    id: params.scheduleId,
+    agentId,
+    name: nextName,
+    cron: nextCron,
+    nextRunAtMs,
+    isOneShot,
+    enabled: nextEnabled,
+  };
+}
+
 export function cancelPluginSchedule(
   db: HostDatabase,
   params: { pluginId: string; ownerUserId: string; scheduleId: string },
@@ -199,7 +369,7 @@ export function cancelPluginSchedule(
     )
     .get(params.scheduleId, params.pluginId, params.ownerUserId) as { id: string; agent_id: string } | undefined;
   if (!row) return false;
-  return deleteAutomation(db, row.agent_id, row.id);
+  return deleteAutomation(db, row.agent_id, row.id, { includePlugin: true });
 }
 
 export function deletePluginSchedulesForPlugin(db: HostDatabase, pluginId: string): number {
@@ -287,6 +457,9 @@ export function updateAutomation(
   patch: Partial<AutomationInput>,
   ensureWebhook: (name: string) => void,
 ): void {
+  if (cur.triggerType === 'plugin') {
+    throw notFound('Routine not found');
+  }
   const now = Date.now();
   const rawKind = patch.triggerType ?? patch.schedule?.kind;
   const nextTriggerType: AutomationTriggerType =
@@ -307,9 +480,6 @@ export function updateAutomation(
   if (nextTriggerType !== 'cron') {
     nextCron = '';
     nextRunAtMs = null;
-    if (nextTriggerType === 'webhook') {
-      ensureWebhook(patch.name ?? cur.name);
-    }
   } else {
     const candidateCron = patch.cron !== undefined ? patch.cron : patch.schedule?.cron !== undefined ? patch.schedule.cron : cur.cron;
     nextCron = candidateCron.trim();
@@ -332,43 +502,64 @@ export function updateAutomation(
     }
   }
 
-  db.db
-    .prepare(
-      `UPDATE automations
-         SET name = ?, trigger_type = ?, cron = ?, time_zone = ?,
-             schedule_meta_json = COALESCE(?, schedule_meta_json),
-             trigger_presentation = COALESCE(?, trigger_presentation),
-             trigger_description = COALESCE(?, trigger_description),
-             event_trigger_json = COALESCE(?, event_trigger_json),
-             delivery_target = COALESCE(?, delivery_target),
-             unattended_policy = COALESCE(?, unattended_policy),
-             extra_allowed_tools_json = COALESCE(?, extra_allowed_tools_json),
-             prompt = ?, enabled = ?, next_run_at_ms = ?, updated_at_ms = ?
-         WHERE id = ? AND agent_id = ?`,
-    )
-    .run(
-      patch.name ?? cur.name,
-      nextTriggerType,
-      nextCron,
-      nextTimeZone,
-      patch.scheduleMeta !== undefined ? JSON.stringify(patch.scheduleMeta) : null,
-      patch.triggerPresentation ?? null,
-      patch.triggerDescription ?? null,
-      patch.eventTrigger !== undefined ? JSON.stringify(patch.eventTrigger) : null,
-      patch.deliveryTarget ?? null,
-      patch.unattendedPolicy !== undefined ? normalizeUnattendedPolicy(patch.unattendedPolicy) : null,
-      patch.extraAllowedTools !== undefined ? JSON.stringify(normalizeExtraAllowedTools(patch.extraAllowedTools)) : null,
-      patch.prompt ?? cur.prompt,
-      nextEnabled ? 1 : 0,
-      nextRunAtMs,
-      now,
-      automationId,
-      agentId,
-    );
+  db.db.transaction(() => {
+    const switchingAwayFromWebhook = cur.triggerType === 'webhook' && nextTriggerType !== 'webhook';
+    if (nextTriggerType === 'webhook') {
+      ensureWebhook(patch.name ?? cur.name);
+    } else if (switchingAwayFromWebhook) {
+      db.db.prepare('UPDATE webhooks SET enabled = 0 WHERE automation_id = ?').run(automationId);
+    }
+    db.db
+      .prepare(
+        `UPDATE automations
+           SET name = ?, trigger_type = ?, cron = ?, time_zone = ?,
+               schedule_meta_json = COALESCE(?, schedule_meta_json),
+               trigger_presentation = COALESCE(?, trigger_presentation),
+               trigger_description = COALESCE(?, trigger_description),
+               event_trigger_json = COALESCE(?, event_trigger_json),
+               delivery_target = COALESCE(?, delivery_target),
+               unattended_policy = COALESCE(?, unattended_policy),
+               extra_allowed_tools_json = COALESCE(?, extra_allowed_tools_json),
+               webhook_id = CASE WHEN ? = 1 THEN NULL ELSE webhook_id END,
+               prompt = ?, enabled = ?, next_run_at_ms = ?, updated_at_ms = ?
+           WHERE id = ? AND agent_id = ? AND (trigger_type IS NULL OR trigger_type <> 'plugin')`,
+      )
+      .run(
+        patch.name ?? cur.name,
+        nextTriggerType,
+        nextCron,
+        nextTimeZone,
+        patch.scheduleMeta !== undefined ? JSON.stringify(patch.scheduleMeta) : null,
+        patch.triggerPresentation ?? null,
+        patch.triggerDescription ?? null,
+        patch.eventTrigger !== undefined ? JSON.stringify(patch.eventTrigger) : null,
+        patch.deliveryTarget ?? null,
+        patch.unattendedPolicy !== undefined ? normalizeUnattendedPolicy(patch.unattendedPolicy) : null,
+        patch.extraAllowedTools !== undefined ? JSON.stringify(normalizeExtraAllowedTools(patch.extraAllowedTools)) : null,
+        switchingAwayFromWebhook ? 1 : 0,
+        patch.prompt ?? cur.prompt,
+        nextEnabled ? 1 : 0,
+        nextRunAtMs,
+        now,
+        automationId,
+        agentId,
+      );
+  })();
 }
 
-export function deleteAutomation(db: HostDatabase, agentId: string, automationId: string): boolean {
+export function deleteAutomation(
+  db: HostDatabase,
+  agentId: string,
+  automationId: string,
+  opts?: { includePlugin?: boolean },
+): boolean {
   const tx = db.db.transaction(() => {
+    const existing = db.db
+      .prepare('SELECT trigger_type FROM automations WHERE id = ? AND agent_id = ?')
+      .get(automationId, agentId) as { trigger_type?: string | null } | undefined;
+    if (!existing || (!opts?.includePlugin && existing.trigger_type === 'plugin')) {
+      return { changes: 0 };
+    }
     const now = Date.now();
     db.db
       .prepare(
@@ -378,7 +569,13 @@ export function deleteAutomation(db: HostDatabase, agentId: string, automationId
       )
       .run(now, now, now, automationId);
     db.db.prepare('DELETE FROM webhooks WHERE automation_id = ?').run(automationId);
-    return db.db.prepare('DELETE FROM automations WHERE id = ? AND agent_id = ?').run(automationId, agentId);
+    return db.db
+      .prepare(
+        opts?.includePlugin
+          ? 'DELETE FROM automations WHERE id = ? AND agent_id = ?'
+          : "DELETE FROM automations WHERE id = ? AND agent_id = ? AND (trigger_type IS NULL OR trigger_type <> 'plugin')",
+      )
+      .run(automationId, agentId);
   });
   return tx().changes > 0;
 }

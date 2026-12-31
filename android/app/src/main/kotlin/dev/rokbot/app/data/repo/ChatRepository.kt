@@ -2650,6 +2650,31 @@ class ChatRepository(
     }
 
     /**
+     * Read-only transcript tail fetch that preserves server unread state.
+     * Uses getAgentTranscriptWindow with fallback to getAgentTranscriptTail on legacy hosts;
+     * never calls openAgentWindowed.
+     */
+    private suspend fun fetchReadOnlyTranscriptWindow(
+        agentId: String,
+        limit: Int
+    ): TranscriptWindowResponse? {
+        return if (isTranscriptMethodKnownUnsupported(currentHostId, "getAgentTranscriptWindow")) {
+            runCatching { api.getAgentTranscriptTail(agentId, limit = limit) }.getOrNull()
+        } else {
+            runCatching { api.getAgentTranscriptWindow(agentId, limit = limit) }
+                .onFailure { err ->
+                    if (isUnsupportedTranscriptRpc(err)) {
+                        markTranscriptMethodUnsupported(currentHostId, "getAgentTranscriptWindow")
+                    }
+                }
+                .getOrNull()
+                ?: if (isTranscriptMethodKnownUnsupported(currentHostId, "getAgentTranscriptWindow")) {
+                    runCatching { api.getAgentTranscriptTail(agentId, limit = limit) }.getOrNull()
+                } else null
+        }
+    }
+
+    /**
      * Read-only background tail prefetch for stale non-active bots.
      * Strictly uses getAgentTranscriptWindow (never openAgentWindowed) so server unread state is preserved.
      */
@@ -2671,20 +2696,7 @@ class ChatRepository(
                     if (expectedEpoch != sessionEpoch.get() || activeAgentId == agentId || !Storage.isPaired(context)) {
                         return@withPermit
                     }
-                    val window = if (isTranscriptMethodKnownUnsupported(currentHostId, "getAgentTranscriptWindow")) {
-                        runCatching { api.getAgentTranscriptTail(agentId, limit = 30) }.getOrNull()
-                    } else {
-                        runCatching { api.getAgentTranscriptWindow(agentId, limit = 30) }
-                            .onFailure { err ->
-                                if (isUnsupportedTranscriptRpc(err)) {
-                                    markTranscriptMethodUnsupported(currentHostId, "getAgentTranscriptWindow")
-                                }
-                            }
-                            .getOrNull()
-                            ?: if (isTranscriptMethodKnownUnsupported(currentHostId, "getAgentTranscriptWindow")) {
-                                runCatching { api.getAgentTranscriptTail(agentId, limit = 30) }.getOrNull()
-                            } else null
-                    } ?: return@withPermit
+                    val window = fetchReadOnlyTranscriptWindow(agentId, limit = 30) ?: return@withPermit
                     if (window.entries.isEmpty() || expectedEpoch != sessionEpoch.get()) return@withPermit
                     var merged = agentTranscriptCache[agentId].orEmpty()
                     for (e in window.entries) {
@@ -2726,7 +2738,8 @@ class ChatRepository(
     /**
      * Touch-down prewarm helper called when user presses down on a Home bot row.
      * Hydrates in-memory transcript + normalized caches from Room on IO immediately and
-     * prefetches tail entries + suggestions with a 15-second per-agent cooldown.
+     * prefetches tail entries + suggestions via read-only RPCs (never openAgentWindowed)
+     * with a 15-second per-agent cooldown so server unread state is preserved.
      */
     fun prewarmChat(agentId: String) {
         if (agentId.isBlank() || !Storage.isPaired(context)) return
@@ -2754,7 +2767,7 @@ class ChatRepository(
             }
             launch {
                 runCatching {
-                    val window = api.openAgentWindowed(agentId, limit = 80)
+                    val window = fetchReadOnlyTranscriptWindow(agentId, limit = 80) ?: return@runCatching
                     val tail = window.entries.takeLast(80)
                     if (tail.isNotEmpty()) {
                         if (window.threadCounts.isNotEmpty()) {

@@ -1,10 +1,103 @@
+import type { ConnectorToolDef } from '@rokbot/protocol';
 import type { DeclarativeHttpActionDef } from './catalog/types.js';
 import { badRequest } from '../util/http.js';
 
 export const VALID_HTTP_ACTION_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
-const VALID_AUTH_PLACEMENTS = new Set(['bearer', 'header', 'query', 'none']);
-const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
-const LEADING_URL_OR_CONFIG_RE = /^(?:https?:\/\/|\{\{\s*config\.[a-zA-Z0-9_.-]+\s*\}\})/i;
+export const VALID_AUTH_PLACEMENTS = new Set(['bearer', 'header', 'query', 'none']);
+export const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+export const LEADING_URL_OR_CONFIG_RE = /^(?:https?:\/\/|\{\{\s*config\.[a-zA-Z0-9_.-]+\s*\}\})/i;
+export const MAX_HTTP_ACTION_DESCRIPTION_LEN = 1000;
+export const MAX_HTTP_ACTION_PARAMETERS_BYTES = 32 * 1024;
+const TEMPLATE_EXPR_RE = /\{\{([^}]*)\}\}/g;
+const TEMPLATE_KEY_RE = /^[a-zA-Z0-9_.-]+$/;
+const CONTROL_CHAR_OR_CRLF_RE = /[\x00-\x1f\x7f]/;
+
+export function validateHttpTemplatePlaceholders(value: unknown, label: string, depth = 0): void {
+  if (depth > 20 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    TEMPLATE_EXPR_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TEMPLATE_EXPR_RE.exec(value)) !== null) {
+      const inner = (match[1] ?? '').trim();
+      if (!inner) {
+        throw badRequest(`${label} contains empty template placeholder {{}}`);
+      }
+      if (!TEMPLATE_KEY_RE.test(inner)) {
+        throw badRequest(`${label} contains invalid template reference "{{${inner}}}"`);
+      }
+      const parts = inner.split('.');
+      if (parts.some((p) => !p || FORBIDDEN_PATH_SEGMENTS.has(p))) {
+        throw badRequest(`${label} contains unsafe template reference "{{${inner}}}"`);
+      }
+      if (parts.length > 1 && parts[0] !== 'args' && parts[0] !== 'config') {
+        throw badRequest(
+          `${label} template reference "{{${inner}}}" must use args.<name> or config.<key>`,
+        );
+      }
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      validateHttpTemplatePlaceholders(value[i], `${label}[${i}]`, depth + 1);
+    }
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_PATH_SEGMENTS.has(k)) {
+        throw badRequest(`${label} contains forbidden key "${k}"`);
+      }
+      validateHttpTemplatePlaceholders(v, `${label}.${k}`, depth + 1);
+    }
+  }
+}
+
+export function validateHeaderOrQueryMap(
+  raw: unknown,
+  label: string,
+  opts?: { rejectCrlf?: boolean },
+): Record<string, string> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw badRequest(`${label} must be a JSON object`);
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = k.trim();
+    if (!cleanKey || cleanKey.length > 128 || FORBIDDEN_PATH_SEGMENTS.has(cleanKey)) {
+      throw badRequest(`${label} contains invalid key "${k}"`);
+    }
+    if (opts?.rejectCrlf && CONTROL_CHAR_OR_CRLF_RE.test(cleanKey)) {
+      throw badRequest(`${label} key "${cleanKey}" contains control characters`);
+    }
+    const valStr = typeof v === 'string' ? v : String(v);
+    if (valStr.length > 2048) {
+      throw badRequest(`${label}.${cleanKey} exceeds 2048 character limit`);
+    }
+    if (opts?.rejectCrlf && CONTROL_CHAR_OR_CRLF_RE.test(valStr)) {
+      throw badRequest(`${label}.${cleanKey} contains control characters`);
+    }
+    validateHttpTemplatePlaceholders(valStr, `${label}.${cleanKey}`);
+    out[cleanKey] = valStr;
+  }
+  return out;
+}
+const KNOWN_HTTP_ACTION_FIELDS = new Set([
+  'method',
+  'urlTemplate',
+  'description',
+  'parameters',
+  'readOnlyHint',
+  'headers',
+  'queryParams',
+  'bodyTemplate',
+  'authPlacement',
+  'authHeaderName',
+  'authPrefix',
+  'resultsPath',
+  'fields',
+]);
 
 export function isSafeDotPath(raw: string): boolean {
   const trimmed = raw.trim();
@@ -15,6 +108,133 @@ export function isSafeDotPath(raw: string): boolean {
     if (!/^[a-zA-Z0-9_$-]+$/.test(part)) return false;
   }
   return true;
+}
+
+export const MAX_HTTP_ACTION_BODY_BYTES = 64 * 1024;
+
+export interface ValidatedHttpRequestFields {
+  method: DeclarativeHttpActionDef['method'];
+  urlTemplate: string;
+  readOnlyHint?: boolean;
+  headers?: Record<string, string>;
+  queryParams?: Record<string, string>;
+  bodyTemplate?: unknown;
+  authPlacement?: DeclarativeHttpActionDef['authPlacement'];
+  authHeaderName?: string;
+  authPrefix?: string;
+  resultsPath?: string;
+  fields?: string[];
+}
+
+export function validateHttpRequestFields(
+  aObj: Record<string, unknown>,
+  label: string,
+): ValidatedHttpRequestFields {
+  if (aObj.method !== undefined && typeof aObj.method !== 'string') {
+    throw badRequest(`${label}.method invalid: ${String(aObj.method)}`);
+  }
+  const method = String(aObj.method ?? 'GET').toUpperCase();
+  if (!VALID_HTTP_ACTION_METHODS.has(method)) {
+    throw badRequest(`${label}.method invalid: ${method}`);
+  }
+  const urlTemplate = typeof aObj.urlTemplate === 'string' ? aObj.urlTemplate.trim() : '';
+  if (!urlTemplate || urlTemplate.length > 1024 || !LEADING_URL_OR_CONFIG_RE.test(urlTemplate)) {
+    throw badRequest(`${label}.urlTemplate must start with http(s):// or {{config.<key>}}`);
+  }
+  validateHttpTemplatePlaceholders(urlTemplate, `${label}.urlTemplate`);
+
+  let readOnlyHint: boolean | undefined;
+  if (aObj.readOnlyHint !== undefined) {
+    if (typeof aObj.readOnlyHint !== 'boolean') {
+      throw badRequest(`${label}.readOnlyHint must be a boolean`);
+    }
+    readOnlyHint = aObj.readOnlyHint;
+  }
+
+  let resultsPath: string | undefined;
+  if (aObj.resultsPath !== undefined && aObj.resultsPath !== null && aObj.resultsPath !== '') {
+    if (typeof aObj.resultsPath !== 'string' || !isSafeDotPath(aObj.resultsPath)) {
+      throw badRequest(`${label}.resultsPath must be a valid dot-separated path (<= 128 chars)`);
+    }
+    resultsPath = aObj.resultsPath.trim();
+  }
+
+  let fields: string[] | undefined;
+  if (aObj.fields !== undefined && aObj.fields !== null) {
+    if (!Array.isArray(aObj.fields) || aObj.fields.length > 64) {
+      throw badRequest(`${label}.fields must be an array of at most 64 dot paths`);
+    }
+    const cleanedFields: string[] = [];
+    for (const f of aObj.fields) {
+      if (typeof f !== 'string' || !isSafeDotPath(f)) {
+        throw badRequest(`${label}.fields contains invalid path: ${String(f)}`);
+      }
+      cleanedFields.push(f.trim());
+    }
+    if (cleanedFields.length > 0) fields = cleanedFields;
+  }
+
+  let authPlacement: DeclarativeHttpActionDef['authPlacement'];
+  if (aObj.authPlacement !== undefined) {
+    if (typeof aObj.authPlacement !== 'string' || !VALID_AUTH_PLACEMENTS.has(aObj.authPlacement)) {
+      throw badRequest(`${label}.authPlacement invalid: ${String(aObj.authPlacement)}`);
+    }
+    authPlacement = aObj.authPlacement as DeclarativeHttpActionDef['authPlacement'];
+  }
+
+  let authHeaderName: string | undefined;
+  if (aObj.authHeaderName !== undefined && aObj.authHeaderName !== null) {
+    if (typeof aObj.authHeaderName !== 'string') {
+      throw badRequest(`${label}.authHeaderName must be a string`);
+    }
+    const trimmedHeader = aObj.authHeaderName.trim();
+    if (trimmedHeader) {
+      if (trimmedHeader.length > 128 || CONTROL_CHAR_OR_CRLF_RE.test(trimmedHeader)) {
+        throw badRequest(`${label}.authHeaderName invalid`);
+      }
+      authHeaderName = trimmedHeader;
+    }
+  }
+
+  let authPrefix: string | undefined;
+  if (aObj.authPrefix !== undefined && aObj.authPrefix !== null) {
+    if (typeof aObj.authPrefix !== 'string' || aObj.authPrefix.length > 64 || CONTROL_CHAR_OR_CRLF_RE.test(aObj.authPrefix)) {
+      throw badRequest(`${label}.authPrefix must be a safe string (<= 64 chars)`);
+    }
+    authPrefix = aObj.authPrefix;
+  }
+
+  const headers = validateHeaderOrQueryMap(aObj.headers, `${label}.headers`, { rejectCrlf: true });
+  const queryParams = validateHeaderOrQueryMap(aObj.queryParams, `${label}.queryParams`);
+
+  let bodyTemplate: unknown;
+  if (aObj.bodyTemplate !== undefined) {
+    let serializedBody: string | undefined;
+    try {
+      serializedBody = JSON.stringify(aObj.bodyTemplate);
+    } catch {
+      throw badRequest(`${label}.bodyTemplate must be JSON-serializable`);
+    }
+    if (serializedBody && Buffer.byteLength(serializedBody, 'utf8') > MAX_HTTP_ACTION_BODY_BYTES) {
+      throw badRequest(`${label}.bodyTemplate exceeds ${MAX_HTTP_ACTION_BODY_BYTES} byte limit`);
+    }
+    validateHttpTemplatePlaceholders(aObj.bodyTemplate, `${label}.bodyTemplate`);
+    bodyTemplate = aObj.bodyTemplate;
+  }
+
+  return {
+    method: method as DeclarativeHttpActionDef['method'],
+    urlTemplate,
+    ...(readOnlyHint !== undefined ? { readOnlyHint } : {}),
+    ...(headers ? { headers } : {}),
+    ...(queryParams ? { queryParams } : {}),
+    ...(bodyTemplate !== undefined ? { bodyTemplate } : {}),
+    ...(authPlacement ? { authPlacement } : {}),
+    ...(authHeaderName !== undefined ? { authHeaderName } : {}),
+    ...(authPrefix !== undefined ? { authPrefix } : {}),
+    ...(resultsPath ? { resultsPath } : {}),
+    ...(fields ? { fields } : {}),
+  };
 }
 
 export function validateDeclarativeHttpActions(
@@ -41,74 +261,73 @@ export function validateDeclarativeHttpActions(
       throw badRequest(`${prefix}.${cleanName} must be an object`);
     }
     const aObj = rawAct as Record<string, unknown>;
-    const method = String(aObj.method ?? 'GET').toUpperCase();
-    if (!VALID_HTTP_ACTION_METHODS.has(method)) {
-      throw badRequest(`${prefix}.${cleanName}.method invalid: ${method}`);
-    }
-    const urlTemplate = typeof aObj.urlTemplate === 'string' ? aObj.urlTemplate.trim() : '';
-    if (!urlTemplate || urlTemplate.length > 1024 || !LEADING_URL_OR_CONFIG_RE.test(urlTemplate)) {
-      throw badRequest(
-        `${prefix}.${cleanName}.urlTemplate must start with http(s):// or {{config.<key>}}`,
+    const fieldPrefix = `${prefix}.${cleanName}`;
+    const unknownFields = Object.keys(aObj).filter((k) => !KNOWN_HTTP_ACTION_FIELDS.has(k));
+    if (unknownFields.length > 0) {
+      console.warn(
+        `[${fieldPrefix}] Ignoring unknown httpAction field(s): ${unknownFields.join(', ')}`,
       );
     }
 
-    let resultsPath: string | undefined;
-    if (aObj.resultsPath !== undefined && aObj.resultsPath !== null && aObj.resultsPath !== '') {
-      if (typeof aObj.resultsPath !== 'string' || !isSafeDotPath(aObj.resultsPath)) {
-        throw badRequest(`${prefix}.${cleanName}.resultsPath must be a valid dot-separated path (<= 128 chars)`);
+    const core = validateHttpRequestFields(aObj, fieldPrefix);
+
+    let description: string | undefined;
+    if (aObj.description !== undefined && aObj.description !== null) {
+      if (typeof aObj.description !== 'string') {
+        throw badRequest(`${fieldPrefix}.description must be a string`);
       }
-      resultsPath = aObj.resultsPath.trim();
+      const trimmedDesc = aObj.description.trim();
+      if (trimmedDesc.length > MAX_HTTP_ACTION_DESCRIPTION_LEN) {
+        throw badRequest(
+          `${fieldPrefix}.description must be at most ${MAX_HTTP_ACTION_DESCRIPTION_LEN} characters`,
+        );
+      }
+      if (trimmedDesc.length > 0) {
+        description = trimmedDesc;
+      }
     }
 
-    let fields: string[] | undefined;
-    if (aObj.fields !== undefined && aObj.fields !== null) {
-      if (!Array.isArray(aObj.fields) || aObj.fields.length > 64) {
-        throw badRequest(`${prefix}.${cleanName}.fields must be an array of at most 64 dot paths`);
+    let parameters: Record<string, unknown> | undefined;
+    if (aObj.parameters !== undefined && aObj.parameters !== null) {
+      if (typeof aObj.parameters !== 'object' || Array.isArray(aObj.parameters)) {
+        throw badRequest(`${fieldPrefix}.parameters must be a JSON Schema object`);
       }
-      const cleanedFields: string[] = [];
-      for (const f of aObj.fields) {
-        if (typeof f !== 'string' || !isSafeDotPath(f)) {
-          throw badRequest(`${prefix}.${cleanName}.fields contains invalid path: ${String(f)}`);
-        }
-        cleanedFields.push(f.trim());
+      let serialized: string | undefined;
+      try {
+        serialized = JSON.stringify(aObj.parameters);
+      } catch {
+        throw badRequest(`${fieldPrefix}.parameters must be JSON-serializable`);
       }
-      if (cleanedFields.length > 0) fields = cleanedFields;
+      if (!serialized || Buffer.byteLength(serialized, 'utf8') > MAX_HTTP_ACTION_PARAMETERS_BYTES) {
+        throw badRequest(
+          `${fieldPrefix}.parameters exceeds ${MAX_HTTP_ACTION_PARAMETERS_BYTES} byte limit`,
+        );
+      }
+      parameters = aObj.parameters as Record<string, unknown>;
     }
-
-    let authPlacement: DeclarativeHttpActionDef['authPlacement'];
-    if (aObj.authPlacement !== undefined) {
-      if (typeof aObj.authPlacement !== 'string' || !VALID_AUTH_PLACEMENTS.has(aObj.authPlacement)) {
-        throw badRequest(`${prefix}.${cleanName}.authPlacement invalid: ${String(aObj.authPlacement)}`);
-      }
-      authPlacement = aObj.authPlacement as DeclarativeHttpActionDef['authPlacement'];
-    }
-
-    const headers =
-      aObj.headers && typeof aObj.headers === 'object' && !Array.isArray(aObj.headers)
-        ? Object.fromEntries(Object.entries(aObj.headers as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
-        : undefined;
-    const queryParams =
-      aObj.queryParams && typeof aObj.queryParams === 'object' && !Array.isArray(aObj.queryParams)
-        ? Object.fromEntries(Object.entries(aObj.queryParams as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
-        : undefined;
 
     out[cleanName] = {
-      method: method as DeclarativeHttpActionDef['method'],
-      urlTemplate,
-      ...(headers ? { headers } : {}),
-      ...(queryParams ? { queryParams } : {}),
-      ...(aObj.bodyTemplate !== undefined ? { bodyTemplate: aObj.bodyTemplate } : {}),
-      ...(authPlacement ? { authPlacement } : {}),
-      ...(typeof aObj.authHeaderName === 'string' && aObj.authHeaderName.trim()
-        ? { authHeaderName: aObj.authHeaderName.trim() }
-        : {}),
-      ...(typeof aObj.authPrefix === 'string' ? { authPrefix: aObj.authPrefix } : {}),
-      ...(resultsPath ? { resultsPath } : {}),
-      ...(fields ? { fields } : {}),
+      ...core,
+      ...(description !== undefined ? { description } : {}),
+      ...(parameters !== undefined ? { parameters } : {}),
     };
   }
 
   return out;
+}
+
+export function synthesizeHttpActionTools(
+  connectorId: string,
+  actions: Record<string, DeclarativeHttpActionDef>,
+): ConnectorToolDef[] {
+  return Object.entries(actions).map(([toolName, act]) => ({
+    name: toolName,
+    connectorId,
+    description: act.description ?? `Declarative ${act.method} HTTP action`,
+    readOnlyHint: act.readOnlyHint ?? act.method === 'GET',
+    enabled: true,
+    inputSchema: act.parameters ?? { type: 'object', properties: {} },
+  }));
 }
 
 export function getBySafeDotPath(obj: unknown, dotPath?: string): unknown {

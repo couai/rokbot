@@ -45,6 +45,7 @@ public final class UpdateManager {
     public static final String DEFAULT_PUBLIC_FEED_URL = "https://updates.rokbot.cosfoc.com/android.json";
     private static final String UPDATER_USER_AGENT = "RokBot-Updater/1.0";
     private static final long MAX_APK_BYTES = 512L * 1024L * 1024L;
+    private static final int MAX_REDIRECTS = 5;
 
     public interface Callback {
         void onStage(String message, int progressPercent);
@@ -1247,7 +1248,30 @@ public final class UpdateManager {
         return status == 401 || status == 403;
     }
 
-    private static byte[] fetchBytesWithHostFallback(Context ctx, String targetUrl, int maxBytes) throws IOException {
+    static boolean isSameOriginUrl(String urlA, String urlB) {
+        if (urlA == null || urlB == null) return false;
+        try {
+            URL a = new URL(urlA);
+            URL b = new URL(urlB);
+            String sa = a.getProtocol() != null ? a.getProtocol().toLowerCase(Locale.US) : "";
+            String sb = b.getProtocol() != null ? b.getProtocol().toLowerCase(Locale.US) : "";
+            String ha = a.getHost() != null ? a.getHost().toLowerCase(Locale.US) : "";
+            String hb = b.getHost() != null ? b.getHost().toLowerCase(Locale.US) : "";
+            if (sa.isEmpty() || !sa.equals(sb) || ha.isEmpty() || !ha.equals(hb)) return false;
+            int pa = a.getPort() != -1 ? a.getPort() : ("https".equals(sa) ? 443 : 80);
+            int pb = b.getPort() != -1 ? b.getPort() : ("https".equals(sb) ? 443 : 80);
+            return pa == pb;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static byte[] fetchBytesWithHostFallback(Context ctx, String targetUrl, int maxBytes) throws IOException {
+        return fetchBytesWithHostFallback(ctx, targetUrl, maxBytes, null);
+    }
+
+    static byte[] fetchBytesWithHostFallback(
+            Context ctx, String targetUrl, int maxBytes, String externalFallbackOverride) throws IOException {
         if (isPairedHostUrl(ctx, targetUrl)) {
             String token = Storage.getToken(ctx);
             String resolved = resolvePairedHostBase(ctx);
@@ -1257,10 +1281,12 @@ public final class UpdateManager {
                     return fetchBytesDirect(directHostUrl, token, maxBytes);
                 } catch (IOException hostErr) {
                     if (isTerminalHostStatus(hostErr)) throw hostErr;
-                    String extUrl = resolveExternalFallbackUrlForTarget(ctx, targetUrl, resolved);
+                    String extUrl = externalFallbackOverride != null
+                            ? externalFallbackOverride
+                            : resolveExternalFallbackUrlForTarget(ctx, targetUrl, resolved);
                     if (!extUrl.isEmpty()) {
                         try {
-                            return fetchBytesDirect(extUrl, token, maxBytes);
+                            return fetchBytesDirect(extUrl, null, maxBytes);
                         } catch (IOException ignored) {}
                     }
                     throw hostErr;
@@ -1270,9 +1296,11 @@ public final class UpdateManager {
                     && isReportedGatewayUrl(ctx, targetUrl)
                     && readBundledUpdateConfigUrl(ctx).isEmpty()
                     && (Storage.getUpdateFeedUrl(ctx) == null || Storage.getUpdateFeedUrl(ctx).trim().isEmpty());
-            String extUrl = tailcatBlockedReported ? "" : resolveExternalFallbackUrlForTarget(ctx, targetUrl, "");
+            String extUrl = externalFallbackOverride != null
+                    ? externalFallbackOverride
+                    : (tailcatBlockedReported ? "" : resolveExternalFallbackUrlForTarget(ctx, targetUrl, ""));
             if (!extUrl.isEmpty()) {
-                return fetchBytesDirect(extUrl, token, maxBytes);
+                return fetchBytesDirect(extUrl, null, maxBytes);
             }
             throw new IOException("Paired Host unavailable");
         }
@@ -1290,9 +1318,15 @@ public final class UpdateManager {
         }
     }
 
-    private static void downloadToFileWithHostFallback(
+    static void downloadToFileWithHostFallback(
             Context ctx, String targetUrl, long expectedSize, File outFile,
             DeltaPatcher.ProgressListener listener) throws IOException {
+        downloadToFileWithHostFallback(ctx, targetUrl, expectedSize, outFile, listener, null);
+    }
+
+    static void downloadToFileWithHostFallback(
+            Context ctx, String targetUrl, long expectedSize, File outFile,
+            DeltaPatcher.ProgressListener listener, String externalFallbackOverride) throws IOException {
         if (isPairedHostUrl(ctx, targetUrl)) {
             String token = Storage.getToken(ctx);
             String resolved = resolvePairedHostBase(ctx);
@@ -1303,10 +1337,12 @@ public final class UpdateManager {
                     return;
                 } catch (IOException hostErr) {
                     if (isTerminalHostStatus(hostErr)) throw hostErr;
-                    String extUrl = resolveExternalFallbackUrlForTarget(ctx, targetUrl, resolved);
+                    String extUrl = externalFallbackOverride != null
+                            ? externalFallbackOverride
+                            : resolveExternalFallbackUrlForTarget(ctx, targetUrl, resolved);
                     if (!extUrl.isEmpty()) {
                         try {
-                            downloadDirect(extUrl, token, expectedSize, outFile, listener);
+                            downloadDirect(extUrl, null, expectedSize, outFile, listener);
                             return;
                         } catch (IOException ignored) {}
                     }
@@ -1317,9 +1353,11 @@ public final class UpdateManager {
                     && isReportedGatewayUrl(ctx, targetUrl)
                     && readBundledUpdateConfigUrl(ctx).isEmpty()
                     && (Storage.getUpdateFeedUrl(ctx) == null || Storage.getUpdateFeedUrl(ctx).trim().isEmpty());
-            String extUrl = tailcatBlockedReported ? "" : resolveExternalFallbackUrlForTarget(ctx, targetUrl, "");
+            String extUrl = externalFallbackOverride != null
+                    ? externalFallbackOverride
+                    : (tailcatBlockedReported ? "" : resolveExternalFallbackUrlForTarget(ctx, targetUrl, ""));
             if (!extUrl.isEmpty()) {
-                downloadDirect(extUrl, token, expectedSize, outFile, listener);
+                downloadDirect(extUrl, null, expectedSize, outFile, listener);
                 return;
             }
             throw new IOException("Paired Host unavailable");
@@ -1358,8 +1396,8 @@ public final class UpdateManager {
         downloadDirect(proxyUrl, Storage.getToken(ctx), expectedSize, outFile, listener);
     }
 
-    private static byte[] fetchBytesDirect(String urlStr, String bearerToken, int maxBytes) throws IOException {
-        HttpURLConnection conn = openConnection(urlStr, bearerToken);
+    static byte[] fetchBytesDirect(String urlStr, String bearerToken, int maxBytes) throws IOException {
+        HttpURLConnection conn = openConnectionFollowingRedirects(urlStr, bearerToken, null);
         try {
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
@@ -1373,7 +1411,7 @@ public final class UpdateManager {
         }
     }
 
-    private static void downloadDirect(
+    static void downloadDirect(
             String urlStr, String bearerToken, long expectedSize, File outFile,
             DeltaPatcher.ProgressListener listener) throws IOException {
         final int maxAttempts = 3;
@@ -1390,10 +1428,8 @@ public final class UpdateManager {
                 outFile.delete();
                 resumeFrom = 0L;
             }
-            HttpURLConnection conn = openConnection(urlStr, bearerToken);
-            if (resumeFrom > 0L) {
-                conn.setRequestProperty("Range", "bytes=" + resumeFrom + "-");
-            }
+            String rangeHeader = resumeFrom > 0L ? ("bytes=" + resumeFrom + "-") : null;
+            HttpURLConnection conn = openConnectionFollowingRedirects(urlStr, bearerToken, rangeHeader);
             try {
                 int code = conn.getResponseCode();
                 if (code == 416) {
@@ -1449,11 +1485,57 @@ public final class UpdateManager {
         throw lastErr != null ? lastErr : new IOException("Download failed");
     }
 
+    private static HttpURLConnection openConnectionFollowingRedirects(
+            String urlStr, String bearerToken, String rangeHeader) throws IOException {
+        String currentUrl = urlStr;
+        String currentBearer = bearerToken;
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            HttpURLConnection conn = openConnection(currentUrl, currentBearer);
+            if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                conn.setRequestProperty("Range", rangeHeader);
+            }
+            int code;
+            try {
+                code = conn.getResponseCode();
+            } catch (IOException err) {
+                conn.disconnect();
+                throw err;
+            }
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307
+                    || code == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.trim().isEmpty()) {
+                    throw new HttpStatusException(code, "Redirect missing Location: HTTP " + code);
+                }
+                if (hop == MAX_REDIRECTS) {
+                    throw new HttpStatusException(code, "Too many redirects (" + MAX_REDIRECTS + ")");
+                }
+                URL nextParsed = new URL(new URL(currentUrl), location.trim());
+                String nextProtocol = nextParsed.getProtocol();
+                if (!"http".equalsIgnoreCase(nextProtocol) && !"https".equalsIgnoreCase(nextProtocol)) {
+                    throw new IOException("Unsupported redirect scheme: " + nextProtocol);
+                }
+                String nextUrl = nextParsed.toString();
+                if (!isSameOriginUrl(currentUrl, nextUrl)) {
+                    currentBearer = null;
+                }
+                currentUrl = nextUrl;
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("Too many redirects");
+    }
+
     private static HttpURLConnection openConnection(String urlStr, String bearerToken) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(60000);
-        conn.setInstanceFollowRedirects(true);
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestProperty("Cache-Control", "no-store");
         conn.setRequestProperty("User-Agent", UPDATER_USER_AGENT);
         conn.setRequestProperty("x-rokbot-client", "android-native/1.26.0");

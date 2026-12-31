@@ -1,4 +1,5 @@
-import { sha256Hex } from '../../util/ids.js';
+import { HybridMemoryEngine } from '../../kernel/engine/memory-engine.js';
+import { getDecryptedEnvForAgent } from '../../storage/vault.js';
 import {
   assertMcpAgentAccess,
   errorTextResult,
@@ -7,7 +8,6 @@ import {
   type McpModule,
 } from '../types.js';
 import type { BuiltinMcpToolDeps } from './deps.js';
-import { clip } from './shared.js';
 
 export function createMemoryModule(deps: BuiltinMcpToolDeps): McpModule {
   return {
@@ -77,6 +77,7 @@ export function createMemoryModule(deps: BuiltinMcpToolDeps): McpModule {
             title: { type: 'string' },
             scope: { type: 'string', enum: ['user', 'agent'], default: 'user' },
             agentId: { type: 'string', description: 'Required when scope="agent".' },
+            category: { type: 'string', enum: ['profile', 'preference', 'feedback', 'project', 'fact', 'reference'] },
             tags: { type: 'array', items: { type: 'string' } },
             pinned: { type: 'boolean', default: false },
             importance: { type: 'number', minimum: 0, maximum: 5, default: 1.5 },
@@ -91,18 +92,80 @@ export function createMemoryModule(deps: BuiltinMcpToolDeps): McpModule {
           const tags = Array.isArray(args.tags)
             ? args.tags.map((t) => String(t ?? '').trim()).filter(Boolean).slice(0, 12)
             : [];
-          const item = deps.db.upsertMemoryItem({
+          const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+          const category =
+            typeof args.category === 'string' && validCats.has(args.category)
+              ? (args.category as 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference')
+              : undefined;
+          const importance =
+            typeof args.importance === 'number' && Number.isFinite(args.importance)
+              ? Math.max(0.1, Math.min(2.0, args.importance))
+              : 1.5;
+          const title =
+            typeof args.title === 'string' && args.title.trim() ? args.title.trim().slice(0, 120) : undefined;
+
+          let vaultPlaintexts: string[] = [];
+          try {
+            const vaultAgentId =
+              scope === 'agent'
+                ? ownerId
+                : typeof args.agentId === 'string' && args.agentId.trim()
+                  ? assertMcpAgentAccess(auth, deps.db, args.agentId).id
+                  : '';
+            vaultPlaintexts = getDecryptedEnvForAgent(deps.db, auth.user.id, vaultAgentId).plaintexts;
+          } catch {
+            vaultPlaintexts = [];
+          }
+
+          const memoryEngine =
+            (deps as { memoryEngine?: HybridMemoryEngine }).memoryEngine ??
+            deps.kernel?.memoryEngine ??
+            new HybridMemoryEngine(deps.db);
+
+          const res = memoryEngine.manageItem({
+            action: 'add',
             scope,
             ownerId,
-            title: typeof args.title === 'string' && args.title.trim() ? args.title.trim().slice(0, 120) : clip(content, 48),
-            content: content.slice(0, 8000),
-            tags,
-            importance: typeof args.importance === 'number' && Number.isFinite(args.importance) ? Math.max(0, Math.min(5, args.importance)) : 1.5,
+            content,
+            ...(title ? { title } : {}),
+            ...(category ? { category } : {}),
+            ...(tags.length > 0 ? { tags } : {}),
+            importance,
             pinned: Boolean(args.pinned),
             source: 'mcp',
-            contentHash: sha256Hex(`${scope}:${ownerId}:${content.toLowerCase().replace(/\s+/g, ' ').trim()}`),
+            vaultPlaintexts,
           });
-          return jsonTextResult({ ok: true, memory: item });
+
+          if (!res.ok) {
+            return jsonTextResult(
+              {
+                ok: false,
+                error: res.error,
+                code: res.code,
+                reason: res.reason,
+                ...(res.hint ? { hint: res.hint } : {}),
+              },
+              [],
+              true,
+            );
+          }
+
+          if (scope === 'user') deps.db.clearPromptBaselinesForUser?.(ownerId);
+          else deps.db.clearPromptBaselines?.(ownerId);
+
+          deps.bus?.publish(
+            'memory-updated',
+            {
+              agentId: scope === 'agent' ? ownerId : undefined,
+              userId: auth.user.id,
+              scope,
+              action: 'add',
+              source: 'mcp',
+            },
+            { ownerUserId: auth.user.id, ...(scope === 'agent' ? { agentId: ownerId } : {}) },
+          );
+
+          return jsonTextResult({ ok: true, memory: res.item, budget: res.budget });
         },
       },
     ],

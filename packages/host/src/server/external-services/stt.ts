@@ -1,6 +1,6 @@
 import { buildCodexOAuthHeaders } from '../../kernel/model-catalog.js';
 import type { FetchLike } from '../../kernel/providers/types.js';
-import { fetchWithTransientRetry, retryTransientAsync } from '../../util/fetch-retry.js';
+import type { DnsLookupFn } from '../../util/ssrf.js';
 import { getMediaProviderDescriptor, resolveMediaProviderId } from '../media-provider-registry.js';
 import {
   getExternalOAuthResolver,
@@ -8,7 +8,17 @@ import {
   type ExternalOAuthResolver,
   type SpeechFileConfig,
 } from './config.js';
-import { readErrorSnippet } from './http.js';
+import {
+  computeCandidateAttemptTimeoutMs,
+  createSafeExternalFetch,
+  executeExternalFetchWithRetry,
+  readBoundedExternalJson,
+  readBoundedExternalText,
+  readErrorSnippet,
+  resolveOAuthWithSignal,
+} from './http.js';
+
+const MAX_STT_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 const MIME_TO_EXT: Record<string, string> = {
   'audio/wav': 'wav',
@@ -47,10 +57,14 @@ export async function transcribeAudioDirect(
     mimeType?: string;
     filename?: string;
     language?: string;
+    timeoutMs?: number;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
+    lookupFn?: DnsLookupFn;
     resolveOAuthToken?: ExternalOAuthResolver;
     dataDir?: string;
+    retryOn5xx?: boolean;
+    retryOn429?: boolean;
   },
 ): Promise<
   | { ok: true; text: string; language?: string; provider: string }
@@ -67,7 +81,11 @@ export async function transcribeAudioDirect(
     return { ok: false, error: 'Request aborted' };
   }
 
-  const fetchFn: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+  const fetchFn = createSafeExternalFetch({
+    fetchImpl: opts.fetchImpl,
+    allowLocalhost: true,
+    lookupFn: opts.lookupFn,
+  });
   const mimeType = (opts.mimeType ?? 'audio/wav').split(';')[0]!.trim().toLowerCase() || 'audio/wav';
   const ext = MIME_TO_EXT[mimeType] ?? 'wav';
   const filename = opts.filename?.trim() || `recording.${ext}`;
@@ -80,9 +98,20 @@ export async function transcribeAudioDirect(
   const isCodexDictation = sttProtocol === 'codex-transcribe';
   const isOpenRouterStt = sttProtocol === 'openrouter-audio-json';
 
-  const timeoutMs = typeof cfg.timeoutMs === 'number' && cfg.timeoutMs >= 1000 ? cfg.timeoutMs : 30_000;
+  const cfgTimeoutMs = typeof cfg.timeoutMs === 'number' && cfg.timeoutMs >= 1000 ? cfg.timeoutMs : 30_000;
+  const timeoutMs =
+    typeof opts.timeoutMs === 'number' && opts.timeoutMs >= 100
+      ? Math.min(cfgTimeoutMs, opts.timeoutMs)
+      : cfgTimeoutMs;
   const timeoutSig = AbortSignal.timeout(timeoutMs);
   const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
+
+  const retryOpts = {
+    delaysMs: [350, 1000],
+    signal,
+    retryOn5xx: Boolean(opts.retryOn5xx),
+    retryOn429: opts.retryOn429 ?? true,
+  };
 
   let authToken = cfg.apiKey?.trim() || '';
   let chatgptAccountId: string | null = null;
@@ -90,25 +119,7 @@ export async function transcribeAudioDirect(
     const resolver = opts.resolveOAuthToken ?? (opts.dataDir ? getExternalOAuthResolver(opts.dataDir) : undefined);
     if (!resolver) return { ok: false, error: 'OAuth token resolver unavailable' };
     try {
-      const oauthPromise = Promise.resolve(resolver(cfg.oauthAccountId));
-      let onAbort: (() => void) | undefined;
-      let resolved: Awaited<ReturnType<ExternalOAuthResolver>>;
-      try {
-        resolved = await Promise.race([
-          oauthPromise,
-          new Promise<never>((_resolve, reject) => {
-            if (signal.aborted) {
-              reject(signal.reason ?? new Error('Request aborted'));
-              return;
-            }
-            onAbort = () => reject(signal.reason ?? new Error('Request aborted'));
-            signal.addEventListener('abort', onAbort, { once: true });
-          }),
-        ]);
-      } finally {
-        if (onAbort) signal.removeEventListener('abort', onAbort);
-        oauthPromise.catch(() => {});
-      }
+      const resolved = await resolveOAuthWithSignal(resolver, cfg.oauthAccountId, signal);
       authToken = resolved.token;
       chatgptAccountId = resolved.chatgptAccountId ?? null;
     } catch (err) {
@@ -146,39 +157,39 @@ export async function transcribeAudioDirect(
       dgUrl.searchParams.set('detect_language', 'true');
     }
     try {
-      const resp = await fetchWithTransientRetry(
-        fetchFn,
-        dgUrl.toString(),
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': mimeType,
-            Accept: 'application/json',
-            ...(authToken ? { Authorization: `Token ${authToken}` } : {}),
-            ...sttExtraHeaders,
-            ...(cfg.headers ?? {}),
-          },
-          body: new Uint8Array(opts.audio),
-          signal,
-        },
-        { delaysMs: [350, 1000], signal },
+      const resp = await executeExternalFetchWithRetry(
+        () =>
+          fetchFn(dgUrl.toString(), {
+            method: 'POST',
+            headers: {
+              'Content-Type': mimeType,
+              Accept: 'application/json',
+              ...(authToken ? { Authorization: `Token ${authToken}` } : {}),
+              ...sttExtraHeaders,
+              ...(cfg.headers ?? {}),
+            },
+            body: new Uint8Array(opts.audio),
+            signal,
+          }),
+        retryOpts,
       );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
+        await resp.body?.cancel?.().catch(() => {});
         return {
           ok: false,
           status: resp.status,
           error: detail ? `STT HTTP ${resp.status}: ${detail}` : `STT HTTP ${resp.status}`,
         };
       }
-      const json = (await resp.json()) as {
+      const json = await readBoundedExternalJson<{
         results?: {
           channels?: Array<{
             detected_language?: unknown;
             alternatives?: Array<{ transcript?: unknown }>;
           }>;
         };
-      };
+      }>(resp, MAX_STT_RESPONSE_BYTES, 'Deepgram STT response');
       const ch = json?.results?.channels?.[0];
       const transcript = typeof ch?.alternatives?.[0]?.transcript === 'string' ? ch.alternatives[0].transcript : '';
       const detectedLang =
@@ -197,7 +208,7 @@ export async function transcribeAudioDirect(
 
   if (isFishAsr) {
     try {
-      const resp = await retryTransientAsync(
+      const resp = await executeExternalFetchWithRetry(
         async () => {
           const form = new FormData();
           form.append('audio', new Blob([new Uint8Array(opts.audio)], { type: mimeType }), filename);
@@ -216,17 +227,18 @@ export async function transcribeAudioDirect(
             signal,
           });
         },
-        { delaysMs: [350, 1000], signal },
+        retryOpts,
       );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
+        await resp.body?.cancel?.().catch(() => {});
         return {
           ok: false,
           status: resp.status,
           error: detail ? `STT HTTP ${resp.status}: ${detail}` : `STT HTTP ${resp.status}`,
         };
       }
-      const rawText = await resp.text();
+      const rawText = await readBoundedExternalText(resp, MAX_STT_RESPONSE_BYTES, 'Fish ASR response');
       let parsedText = rawText;
       let detectedLang: string | undefined = language && language.toLowerCase() !== 'auto' ? language : undefined;
       try {
@@ -267,26 +279,26 @@ export async function transcribeAudioDirect(
       ...(language && language.toLowerCase() !== 'auto' ? { language } : {}),
     };
     try {
-      const resp = await fetchWithTransientRetry(
-        fetchFn,
-        targetOrUrl,
-        {
-          method: 'POST',
-          headers: orHeaders,
-          body: JSON.stringify(orBody),
-          signal,
-        },
-        { delaysMs: [350, 1000], signal },
+      const resp = await executeExternalFetchWithRetry(
+        () =>
+          fetchFn(targetOrUrl, {
+            method: 'POST',
+            headers: orHeaders,
+            body: JSON.stringify(orBody),
+            signal,
+          }),
+        retryOpts,
       );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
+        await resp.body?.cancel?.().catch(() => {});
         return {
           ok: false,
           status: resp.status,
           error: detail ? `STT HTTP ${resp.status}: ${detail}` : `STT HTTP ${resp.status}`,
         };
       }
-      const rawText = await resp.text();
+      const rawText = await readBoundedExternalText(resp, MAX_STT_RESPONSE_BYTES, 'OpenRouter STT response');
       let parsedText = rawText;
       let detectedLang: string | undefined = language || undefined;
       try {
@@ -309,7 +321,7 @@ export async function transcribeAudioDirect(
 
   if (isElevenStt) {
     try {
-      const resp = await retryTransientAsync(
+      const resp = await executeExternalFetchWithRetry(
         async () => {
           const form = new FormData();
           form.append('file', new Blob([new Uint8Array(opts.audio)], { type: mimeType }), filename);
@@ -329,17 +341,22 @@ export async function transcribeAudioDirect(
             signal,
           });
         },
-        { delaysMs: [350, 1000], signal },
+        retryOpts,
       );
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
+        await resp.body?.cancel?.().catch(() => {});
         return {
           ok: false,
           status: resp.status,
           error: detail ? `STT HTTP ${resp.status}: ${detail}` : `STT HTTP ${resp.status}`,
         };
       }
-      const json = (await resp.json()) as { text?: unknown; language_code?: unknown };
+      const json = await readBoundedExternalJson<{ text?: unknown; language_code?: unknown }>(
+        resp,
+        MAX_STT_RESPONSE_BYTES,
+        'ElevenLabs STT response',
+      );
       return {
         ok: true,
         text: cleanSttTranscript(typeof json.text === 'string' ? json.text : ''),
@@ -371,7 +388,7 @@ export async function transcribeAudioDirect(
       };
 
   try {
-    const resp = await retryTransientAsync(
+    const resp = await executeExternalFetchWithRetry(
       async () => {
         const freshForm = new FormData();
         freshForm.append(
@@ -395,17 +412,18 @@ export async function transcribeAudioDirect(
           signal,
         });
       },
-      { delaysMs: [350, 1000], signal },
+      retryOpts,
     );
     if (!resp.ok) {
       const detail = await readErrorSnippet(resp);
+      await resp.body?.cancel?.().catch(() => {});
       return {
         ok: false,
         status: resp.status,
         error: detail ? `STT HTTP ${resp.status}: ${detail}` : `STT HTTP ${resp.status}`,
       };
     }
-    const rawText = await resp.text();
+    const rawText = await readBoundedExternalText(resp, MAX_STT_RESPONSE_BYTES, 'STT response');
     let parsedText = rawText;
     let detectedLang: string | undefined = language || undefined;
     try {
@@ -434,8 +452,10 @@ export async function transcribeAudio(
     mimeType?: string;
     filename?: string;
     language?: string;
+    timeoutMs?: number;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
+    lookupFn?: DnsLookupFn;
     resolveOAuthToken?: ExternalOAuthResolver;
     onError?: (err: string) => void;
   },
@@ -458,9 +478,27 @@ export async function transcribeAudio(
   if (candidates.length === 0) {
     return null;
   }
+
+  const totalBudgetMs = opts.timeoutMs ?? 60_000;
+  const deadlineMs = Date.now() + totalBudgetMs;
   let lastError = 'STT failed';
-  for (const candidateCfg of candidates) {
-    const result = await transcribeAudioDirect(candidateCfg, { ...opts, dataDir });
+  for (let i = 0; i < candidates.length; i++) {
+    if (opts.signal?.aborted) break;
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= (i > 0 ? 500 : 0)) break;
+    const attemptTimeoutMs = computeCandidateAttemptTimeoutMs(remainingMs, candidates.length - i, {
+      maxSingleMs: 45_000,
+      maxMultiMs: 30_000,
+      minMultiMs: 10_000,
+    });
+    const candidateCfg = candidates[i]!;
+    const result = await transcribeAudioDirect(candidateCfg, {
+      ...opts,
+      timeoutMs: attemptTimeoutMs,
+      retryOn5xx: i === candidates.length - 1,
+      retryOn429: i === candidates.length - 1,
+      dataDir,
+    });
     if (result.ok) {
       return {
         text: result.text,
@@ -471,10 +509,12 @@ export async function transcribeAudio(
     lastError = result.error;
     if (opts.signal?.aborted) break;
   }
-  opts.onError?.(lastError);
-  if (process.env.VITEST !== 'true') {
-    // eslint-disable-next-line no-console
-    console.error('[rokbot-voice] STT failed:', lastError);
+  if (!opts.signal?.aborted) {
+    opts.onError?.(lastError);
+    if (process.env.VITEST !== 'true') {
+      // eslint-disable-next-line no-console
+      console.error('[rokbot-voice] STT failed:', lastError);
+    }
   }
   return null;
 }

@@ -15,6 +15,7 @@ import {
   type Args,
 } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
+import { removeSharedBrowserStoreForAgent } from '../shared-browser-sync.js';
 import type { RpcCall } from './context.js';
 
 const ORGANIC_SHAPES = ['blob', 'cloud', 'hex', 'heart', 'star', 'tile'] as const;
@@ -67,11 +68,11 @@ export function getAgent({ deps, method, args, auth, slim }: RpcCall): unknown {
 export function createAgent({ deps, method, args, auth, slim }: RpcCall): unknown {
   const name = str(args, 'name', method, { min: 1, max: 120 }).trim();
   if (!name) throw badRequest(`${method}: args.name: must be non-empty string`);
-  const title = optStr(args, 'title', method) ?? '';
-  const description = optStr(args, 'description', method) ?? '';
-  const instructions = optStr(args, 'instructions', method) ?? '';
-  const avatarShape = optStr(args, 'avatarShape', method) ?? organicShapeFor(name);
-  const avatarColor = optStr(args, 'avatarColor', method) ?? organicColorFor(name);
+  const title = optStr(args, 'title', method, { max: 200 }) ?? '';
+  const description = optStr(args, 'description', method, { max: 1000 }) ?? '';
+  const instructions = optStr(args, 'instructions', method, { max: 32000 }) ?? '';
+  const avatarShape = optStr(args, 'avatarShape', method, { min: 1, max: 40 }) ?? organicShapeFor(name);
+  const avatarColor = optStr(args, 'avatarColor', method, { min: 1, max: 40 }) ?? organicColorFor(name);
   const explicitAvatarStyle = optStr(args, 'avatarStyle', method);
   const defaultStyleRaw = deps.db.getHostSettings(auth.user.id).defaultBotAvatarStyle;
   const avatarStyle = normalizeAvatarStyle(
@@ -218,10 +219,11 @@ export async function createAgentFromTemplate(
 export function duplicateAgent({ deps, method, args, auth, req }: RpcCall, dispatch: Dispatch): unknown {
   const id = str(args, 'id', method, { min: 1 });
   const src = deps.auth.assertAgentAccess(auth, id);
+  const copyName = `${src.name.length > 115 ? src.name.slice(0, 115).trimEnd() : src.name} Copy`;
   return dispatch(
     'createAgent',
     {
-      name: `${src.name} Copy`,
+      name: copyName,
       title: src.title,
       description: src.description,
       instructions: src.instructions ?? '',
@@ -280,6 +282,37 @@ export function setAvatarStyle({ deps, method, args, auth, slim }: RpcCall): unk
   return summary;
 }
 
+function isSupportedAvatarMagic(buf: Buffer): boolean {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return true; // PNG
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return true; // JPEG
+  }
+  if (buf.length >= 6) {
+    const head6 = buf.subarray(0, 6).toString('ascii');
+    if (head6 === 'GIF87a' || head6 === 'GIF89a') return true;
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function setAgentAvatarBytes({ deps, method, args, auth, slim }: RpcCall): unknown {
   const id = str(args, 'id', method, { min: 1 });
   const rec = deps.auth.assertAgentAccess(auth, id);
@@ -289,9 +322,16 @@ export function setAgentAvatarBytes({ deps, method, args, auth, slim }: RpcCall)
     if (avatarPath && fs.existsSync(avatarPath)) fs.unlinkSync(avatarPath);
     avatarPath = null;
   } else {
-    const cleaned = pngBase64.trim().replace(/^data:image\/[^;]+;base64,/i, '');
+    const trimmed = pngBase64.trim();
+    const cleaned = trimmed.replace(/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i, '');
+    if (cleaned.startsWith('data:')) {
+      throw badRequest(`${method}: args.pngBase64: unsupported image data URI`);
+    }
     const buf = Buffer.from(cleaned, 'base64');
     if (buf.length > 5 * 1024 * 1024) throw new HttpError(413, 'avatar exceeds 5 MB');
+    if (!isSupportedAvatarMagic(buf)) {
+      throw badRequest(`${method}: args.pngBase64: must be valid PNG, JPEG, WebP, or GIF image bytes`);
+    }
     const dir = path.join(deps.db.agentsDir, id);
     fs.mkdirSync(dir, { recursive: true });
     avatarPath = path.join(dir, 'avatar.png');
@@ -313,19 +353,46 @@ export function setAgentAvatarBytes({ deps, method, args, auth, slim }: RpcCall)
 export function deleteAgents({ deps, method, args, auth }: RpcCall): unknown {
   const ids = strArray(args, 'ids', method);
   const accessible: string[] = [];
+  const ownerById = new Map<string, string>();
+  const forkIdByAgent = new Map<string, number>();
   for (const id of ids) {
     const rec = deps.db.canUserAccessAgent(auth.user.id, auth.user.role, id);
-    if (rec) accessible.push(id);
+    if (rec) {
+      accessible.push(id);
+      ownerById.set(id, rec.ownerUserId);
+      try {
+        const row = deps.db.db
+          .prepare('SELECT fork_id FROM boxes WHERE agent_id = ?')
+          .get(id) as { fork_id?: number | null } | undefined;
+        if (typeof row?.fork_id === 'number' && Number.isFinite(row.fork_id)) {
+          forkIdByAgent.set(id, row.fork_id);
+        }
+      } catch {
+        // ignore if boxes table is unavailable
+      }
+    }
   }
   for (const id of accessible) {
     deps.kernel.interruptAgentRun(id, { discardSteers: true });
   }
   const deletedIds = deps.db.deleteAgents(accessible);
+  const affectedOwners = new Set<string>();
+  const boxManager = (deps as {
+    boxManager?: {
+      cleanupDeletedAgent?: (agentId: string, opts?: { ownerUserId?: string; forkId?: number }) => Promise<void>;
+    };
+  }).boxManager;
   for (const id of deletedIds) {
+    const ownerUserId = ownerById.get(id) ?? auth.user.id;
+    affectedOwners.add(ownerUserId);
     deps.kernel.resetAgentRuntime(id, { deleted: true });
-    deps.bus.publish('agent-deleted', { id }, { ownerUserId: auth.user.id });
+    void boxManager?.cleanupDeletedAgent?.(id, { ownerUserId, forkId: forkIdByAgent.get(id) });
+    removeSharedBrowserStoreForAgent(deps.db.dataDir, ownerUserId, id);
+    deps.bus.publish('agent-deleted', { id }, { ownerUserId });
   }
-  deps.bus.publishAgentsSnapshot(auth.user.role === 'admin' ? undefined : auth.user.id);
+  for (const ownerUserId of affectedOwners) {
+    deps.bus.publishAgentsSnapshot(ownerUserId);
+  }
   return { ok: true, deletedIds };
 }
 
@@ -341,9 +408,9 @@ export function createGroup({ deps, method, args, auth, slim }: RpcCall): unknow
     if (m.isGroup) throw badRequest(`${method}: group members cannot be groups (${mid})`);
     members.push(m);
   }
-  const rawName = optStr(args, 'name', method)?.trim();
-  const name = rawName && rawName.length > 0 ? rawName : members.map((m) => m.name).join(', ');
-  const description = optStr(args, 'description', method) ?? '';
+  const rawName = optStr(args, 'name', method, { max: 120 })?.trim();
+  const name = rawName && rawName.length > 0 ? rawName : members.map((m) => m.name).join(', ').slice(0, 120);
+  const description = optStr(args, 'description', method, { max: 1000 }) ?? '';
   const now = Date.now();
   const id = `grp-${uuid().slice(0, 12)}`;
   const rec: AgentRecord = {
@@ -355,8 +422,8 @@ export function createGroup({ deps, method, args, auth, slim }: RpcCall): unknow
     role: 'assistant',
     avatarPath: null,
     avatarVersion: 1,
-    avatarShape: optStr(args, 'avatarShape', method) ?? organicShapeFor(name),
-    avatarColor: optStr(args, 'avatarColor', method) ?? organicColorFor(name),
+    avatarShape: optStr(args, 'avatarShape', method, { min: 1, max: 40 }) ?? organicShapeFor(name),
+    avatarColor: optStr(args, 'avatarColor', method, { min: 1, max: 40 }) ?? organicColorFor(name),
     avatarStyle: normalizeAvatarStyle(optStr(args, 'avatarStyle', method) ?? 'orb'),
     isActive: false,
     isRunning: false,
@@ -405,7 +472,7 @@ export function setGroupMembers({ deps, method, args, auth, slim }: RpcCall): un
 export function setAgentInstructions({ deps, method, args, auth, slim }: RpcCall): unknown {
   const id = optStr(args, 'id', method) ?? str(args, 'agentId', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, id);
-  const instructions = optStr(args, 'instructions', method) ?? '';
+  const instructions = optStr(args, 'instructions', method, { max: 32000 }) ?? '';
   const updated = deps.db.updateAgentFields(id, { instructions })!;
   return { ok: true, agent: deps.db.toAgentSummary(updated, slim) };
 }
@@ -428,11 +495,16 @@ export function listBotTemplates({ deps, auth }: RpcCall): unknown {
   };
 }
 
-export function getAgentAvatar({ deps, method, args, auth }: RpcCall): unknown {
+export async function getAgentAvatar({ deps, method, args, auth }: RpcCall): Promise<unknown> {
   const id = str(args, 'id', method, { min: 1 });
   const rec = deps.auth.assertAgentAccess(auth, id);
-  if (rec.avatarPath && fs.existsSync(rec.avatarPath)) {
-    return { dataUrl: `data:image/png;base64,${fs.readFileSync(rec.avatarPath).toString('base64')}` };
+  if (rec.avatarPath) {
+    try {
+      const buf = await fs.promises.readFile(rec.avatarPath);
+      return { dataUrl: `data:image/png;base64,${buf.toString('base64')}` };
+    } catch {
+      return { dataUrl: null };
+    }
   }
   return { dataUrl: null };
 }

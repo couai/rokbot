@@ -142,6 +142,14 @@ const MODAL_ROUTES = new Set([
 
 const CONNECTOR_TABS = new Set(['catalog', 'cua', 'accounts', 'permissions']);
 
+function safeDecodeUriComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Parses `rokbot://` / `rokbot-local://` / `sand://` deep links for in-app routing.
  */
@@ -184,26 +192,35 @@ export function parseRokBotInAppUri(rawUri: string): RokBotInAppDeepLink | null 
   if (route === 'agent' || route === 'chat' || route === 'bot') {
     const rawId = rest[0] || parsed.searchParams.get('agentId') || parsed.searchParams.get('id');
     if (!rawId) return null;
-    const entryId =
+    const agentId = safeDecodeUriComponent(rawId);
+    if (!agentId) return null;
+    const rawEntryId =
       rest[1] ||
       parsed.searchParams.get('entryId') ||
       parsed.searchParams.get('entry') ||
       (parsed.hash ? parsed.hash.replace(/^#/, '') : undefined) ||
       undefined;
-    const panel = parsed.searchParams.get('panel')?.trim() || undefined;
+    const entryId = rawEntryId ? safeDecodeUriComponent(rawEntryId) : undefined;
+    if (rawEntryId && entryId === null) return null;
+    const rawPanel = parsed.searchParams.get('panel')?.trim() || undefined;
+    const panel = rawPanel ? safeDecodeUriComponent(rawPanel) : undefined;
+    if (rawPanel && panel === null) return null;
     return {
       kind: 'agent',
-      agentId: decodeURIComponent(rawId),
-      ...(entryId ? { entryId: decodeURIComponent(entryId) } : {}),
-      ...(panel ? { panel: decodeURIComponent(panel) } : {}),
+      agentId,
+      ...(entryId ? { entryId } : {}),
+      ...(panel ? { panel } : {}),
     };
   }
 
   if (route === 'message' && rest.length >= 2) {
+    const agentId = safeDecodeUriComponent(rest[0]!);
+    const entryId = safeDecodeUriComponent(rest[1]!);
+    if (!agentId || !entryId) return null;
     return {
       kind: 'agent',
-      agentId: decodeURIComponent(rest[0]!),
-      entryId: decodeURIComponent(rest[1]!),
+      agentId,
+      entryId,
     };
   }
 
@@ -214,7 +231,12 @@ export function parseRokBotInAppUri(rawUri: string): RokBotInAppDeepLink | null 
       parsed.searchParams.get('tab') ||
       parsed.searchParams.get('section') ||
       undefined;
-    const decoded = rawAnchor ? decodeURIComponent(rawAnchor) : undefined;
+    let decoded: string | undefined;
+    if (rawAnchor) {
+      const d = safeDecodeUriComponent(rawAnchor);
+      if (d === null) return null;
+      decoded = d;
+    }
     const lower = decoded?.trim().toLowerCase();
     const anchor =
       lower === 'cua' || lower === 'cua-driver' || lower === 'desktop-control'
@@ -224,16 +246,20 @@ export function parseRokBotInAppUri(rawUri: string): RokBotInAppDeepLink | null 
   }
 
   if (route === 'panel' || route === 'drawer') {
-    const tab =
+    const rawTab =
       rest[0] ||
       parsed.searchParams.get('tab') ||
       parsed.searchParams.get('id') ||
       'detail';
-    const agentId = parsed.searchParams.get('agentId')?.trim() || undefined;
+    const tab = safeDecodeUriComponent(rawTab);
+    if (!tab) return null;
+    const rawAgentId = parsed.searchParams.get('agentId')?.trim() || undefined;
+    const agentId = rawAgentId ? safeDecodeUriComponent(rawAgentId) : undefined;
+    if (rawAgentId && agentId === null) return null;
     return {
       kind: 'panel',
-      tab: decodeURIComponent(tab),
-      ...(agentId ? { agentId: decodeURIComponent(agentId) } : {}),
+      tab,
+      ...(agentId ? { agentId } : {}),
     };
   }
 
@@ -245,6 +271,8 @@ export function parseRokBotInAppUri(rawUri: string): RokBotInAppDeepLink | null 
   }
 
   if (route === 'plugins' && rest[0] && !CONNECTOR_TABS.has(rest[0].toLowerCase())) {
+    const pluginId = safeDecodeUriComponent(rest[0]);
+    if (!pluginId) return null;
     const query: Record<string, string> = {};
     parsed.searchParams.forEach((v, k) => {
       query[k] = v;
@@ -254,7 +282,7 @@ export function parseRokBotInAppUri(rawUri: string): RokBotInAppDeepLink | null 
     const machineId = query.machine?.trim() || undefined;
     return {
       kind: 'plugin',
-      pluginId: decodeURIComponent(rest[0]),
+      pluginId,
       ...(tabId ? { tabId } : {}),
       ...(conversationId ? { conversationId } : {}),
       ...(machineId ? { machineId } : {}),
@@ -263,17 +291,27 @@ export function parseRokBotInAppUri(rawUri: string): RokBotInAppDeepLink | null 
   }
 
   if (route === 'connectors' || route === 'plugins') {
-    const tab = rest[0] || parsed.searchParams.get('tab') || undefined;
-    return { kind: 'connectors', ...(tab ? { tab: decodeURIComponent(tab) } : {}) };
+    const rawTab = rest[0] || parsed.searchParams.get('tab') || undefined;
+    let tab: string | undefined;
+    if (rawTab) {
+      const d = safeDecodeUriComponent(rawTab);
+      if (d === null) return null;
+      tab = d;
+    }
+    return { kind: 'connectors', ...(tab ? { tab } : {}) };
   }
 
   if (route === 'admin') {
-    const page = rest[0] || parsed.searchParams.get('page') || undefined;
-    const tab = rest[1] || parsed.searchParams.get('tab') || undefined;
+    const rawPage = rest[0] || parsed.searchParams.get('page') || undefined;
+    const rawTab = rest[1] || parsed.searchParams.get('tab') || undefined;
+    const page = rawPage ? safeDecodeUriComponent(rawPage) : undefined;
+    if (rawPage && page === null) return null;
+    const tab = rawTab ? safeDecodeUriComponent(rawTab) : undefined;
+    if (rawTab && tab === null) return null;
     return {
       kind: 'admin',
-      ...(page ? { page: decodeURIComponent(page) } : {}),
-      ...(tab ? { tab: decodeURIComponent(tab) } : {}),
+      ...(page ? { page } : {}),
+      ...(tab ? { tab } : {}),
     };
   }
 
@@ -283,15 +321,19 @@ export function parseRokBotInAppUri(rawUri: string): RokBotInAppDeepLink | null 
   }
 
   if (route === 'computer' || route === 'box') {
-    const agentId = rest[0] || parsed.searchParams.get('agentId');
+    const rawAgentId = rest[0] || parsed.searchParams.get('agentId');
+    if (!rawAgentId) return null;
+    const agentId = safeDecodeUriComponent(rawAgentId);
     if (!agentId) return null;
-    return { kind: 'computer', agentId: decodeURIComponent(agentId) };
+    return { kind: 'computer', agentId };
   }
 
   if (route === 'voice' || route === 'call') {
-    const agentId = rest[0] || parsed.searchParams.get('agentId');
+    const rawAgentId = rest[0] || parsed.searchParams.get('agentId');
+    if (!rawAgentId) return null;
+    const agentId = safeDecodeUriComponent(rawAgentId);
     if (!agentId) return null;
-    return { kind: 'voice', agentId: decodeURIComponent(agentId) };
+    return { kind: 'voice', agentId };
   }
 
   return null;

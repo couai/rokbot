@@ -1,3 +1,4 @@
+import { redactAcpProfileForAdmin, validateAcpProbeCwd } from '../../../kernel/acp/registry.js';
 import { probeCliExecutable } from '../../../plugins/coding-workbench/codex-bridge.js';
 import { mapVaultSecretRow } from '../../../storage/vault.js';
 import { badRequest, notFound, readJson, sendJson } from '../../../util/http.js';
@@ -56,7 +57,7 @@ export async function handleAdminAcpAgentsRoutes(ctx: AdminRouteContext): Promis
     });
     sendJson(res, 200, {
       ok: true,
-      agents: registry.listProfiles(),
+      agents: registry.listProfiles().map(redactAcpProfileForAdmin),
       presets,
     });
     return true;
@@ -110,6 +111,13 @@ export async function handleAdminAcpAgentsRoutes(ctx: AdminRouteContext): Promis
     if (!command) throw badRequest('command is required');
     const sandbox =
       body.sandbox === 'read-only' || body.sandbox === 'none' ? body.sandbox : 'workspace-write';
+    let cwd: string | undefined;
+    if (body.cwd !== undefined && body.cwd !== null) {
+      if (typeof body.cwd !== 'string') throw badRequest('cwd must be a string');
+      if (body.cwd.trim()) {
+        cwd = validateAcpProbeCwd(body.cwd, deps.db.dataDir);
+      }
+    }
     const result = await registry.probeSpec(
       {
         command,
@@ -134,7 +142,7 @@ export async function handleAdminAcpAgentsRoutes(ctx: AdminRouteContext): Promis
           : undefined,
       },
       {
-        cwd: typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined,
+        cwd,
         userId: auth.user.id,
         timeoutMs: typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined,
       },
@@ -148,8 +156,15 @@ export async function handleAdminAcpAgentsRoutes(ctx: AdminRouteContext): Promis
     if (!registry) throw notFound('ACP registry unavailable');
     const id = decodeURIComponent(probeMatch[1]!);
     const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    let cwd: string | undefined;
+    if (body.cwd !== undefined && body.cwd !== null) {
+      if (typeof body.cwd !== 'string') throw badRequest('cwd must be a string');
+      if (body.cwd.trim()) {
+        cwd = validateAcpProbeCwd(body.cwd, deps.db.dataDir);
+      }
+    }
     const result = await registry.probeAgent(id, {
-      cwd: typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined,
+      cwd,
       userId: auth.user.id,
       timeoutMs: typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined,
     });
@@ -165,7 +180,7 @@ export async function handleAdminAcpAgentsRoutes(ctx: AdminRouteContext): Promis
       const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
       try {
         const agent = registry.upsertProfile(id, body);
-        sendJson(res, 200, { ok: true, agent });
+        sendJson(res, 200, { ok: true, agent: redactAcpProfileForAdmin(agent) });
       } catch (err) {
         throw badRequest(err instanceof Error ? err.message : String(err));
       }

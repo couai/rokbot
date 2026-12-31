@@ -149,6 +149,85 @@ struct MobileRunningCapsuleTests {
         #expect(proj?.backgroundJobs.first?.jobId == "job-1")
     }
 
+    @Test("ActivityPopoverSnapshot drops done subagents, terminal plans, and stale verifications while preserving ACP workers")
+    func filtersStaleActivityPopoverData() {
+        let nowMs: Double = 2_000_000_000
+        let ap = AgentActiveProgress(
+            runningWorkers: 2,
+            workersPreview: [
+                AgentActiveProgressWorkerPreview(
+                    id: "acp-1",
+                    title: "Codex refactor",
+                    activity: "Editing files",
+                    model: "codex-mini",
+                    steps: 4,
+                    startedAtMs: nowMs - 15_000,
+                    kind: "acp"
+                )
+            ]
+        )
+        let proj = SessionProjection(
+            agentId: "bot-1",
+            plan: SessionProjectionPlan(status: "approved", title: "Old plan"),
+            goal: nil,
+            touchedFilesCount: 2,
+            lastVerificationPassed: true,
+            lastVerificationAtMs: nowMs - 45 * 60 * 1000,
+            activeSubagents: [
+                SessionProjectionSubagent(id: "old-done", prompt: "Old done", status: "done", startedAtMs: nowMs - 300_000),
+                SessionProjectionSubagent(id: "old-failed", prompt: "Old failed", status: "failed", startedAtMs: nowMs - 200_000),
+                SessionProjectionSubagent(id: "live-sub", title: "Fresh audit", prompt: "Fresh prompt", status: "running", startedAtMs: nowMs - 10_000)
+            ],
+            backgroundJobs: [
+                SessionProjectionBackgroundJob(jobId: "j-done", command: "echo done", status: "completed"),
+                SessionProjectionBackgroundJob(jobId: "j-live", command: "swift test", status: "running", startedAtMs: nowMs - 8_000)
+            ]
+        )
+        let resolved = ActivityPopoverSnapshot.resolve(activeProgress: ap, projection: proj, isRunning: false, nowMs: nowMs)
+        #expect(resolved.workers.map(\.id) == ["live-sub", "acp-1"])
+        #expect(resolved.workers[0].title == "Fresh audit")
+        #expect(resolved.workers[1].kind == "acp")
+        #expect(resolved.jobs.map(\.jobId) == ["j-live"])
+        #expect(resolved.hasPlan == false)
+        #expect(resolved.freshVerificationPassed == nil)
+
+        let predatingProj = SessionProjection(
+            agentId: "bot-1",
+            plan: SessionProjectionPlan(status: "awaiting_approval", title: "New plan"),
+            lastVerificationPassed: true,
+            lastVerificationAtMs: nowMs - 120_000,
+            activeSubagents: proj.activeSubagents,
+            backgroundJobs: proj.backgroundJobs
+        )
+        let predating = ActivityPopoverSnapshot.resolve(activeProgress: ap, projection: predatingProj, isRunning: false, nowMs: nowMs)
+        #expect(predating.hasPlan == true)
+        #expect(predating.needsAttention == true)
+        #expect(predating.freshVerificationPassed == nil)
+
+        let freshProj = SessionProjection(
+            agentId: "bot-1",
+            lastVerificationPassed: true,
+            lastVerificationAtMs: nowMs - 5_000,
+            activeSubagents: proj.activeSubagents,
+            backgroundJobs: proj.backgroundJobs
+        )
+        #expect(ActivityPopoverSnapshot.resolve(activeProgress: ap, projection: freshProj, isRunning: false, nowMs: nowMs).freshVerificationPassed == true)
+
+        let untimestampedProj = SessionProjection(
+            agentId: "bot-1",
+            lastVerificationPassed: true,
+            lastVerificationAtMs: nil,
+            activeSubagents: proj.activeSubagents,
+            backgroundJobs: proj.backgroundJobs
+        )
+        #expect(ActivityPopoverSnapshot.resolve(activeProgress: ap, projection: untimestampedProj, isRunning: false, nowMs: nowMs).freshVerificationPassed == true)
+
+        #expect(ActivityPopoverSnapshot.formatCompactElapsed(seconds: 12) == "12s")
+        #expect(ActivityPopoverSnapshot.formatCompactElapsed(seconds: 64) == "1m 04s")
+        #expect(ActivityPopoverSnapshot.formatCompactElapsed(seconds: 120) == "2m")
+        #expect(ActivityPopoverSnapshot.formatCompactElapsed(seconds: 3720) == "1h 02m")
+    }
+
     @Test("RokBotDeepLink parses relative /plugins/agy-remote/c/<id> routes")
     func parsesRelativePluginDeepLink() {
         let url = URL(string: "/plugins/agy-remote/c/94e2d042-6c1a-43b6-89ac-b7a47e7764d1?machine=mbp")!

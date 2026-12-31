@@ -65,29 +65,30 @@ function formatModelLabel(modelRaw: unknown, providerNameRaw?: unknown): string 
   return provider ? `\`${model}\` (${provider})` : `\`${model}\``;
 }
 
-export function modelIdentityDirective(
+function resolveModelIdentityParts(
   config: ModelRoutingConfig | null | undefined,
   botId?: string,
   scenario?: ScenarioKey,
-): string | null {
+) {
   if (!config || typeof config !== 'object') return null;
-  const resolveProfile = (profileId?: string) => {
-    if (!profileId) return null;
-    const prof = config.profiles?.find((p) => p.id === profileId);
-    if (!prof) return null;
-    const prov = config.providers?.find((p) => p.id === prof.providerId);
-    return { model: prof.model, providerName: prov?.name };
-  };
   const labelForRoute = (profileId?: string) => {
-    const r = resolveProfile(profileId);
-    return r ? formatModelLabel(r.model, r.providerName) : '';
+    if (!profileId) return '';
+    const prof = config.profiles?.find((p) => p.id === profileId);
+    if (!prof) return '';
+    const prov = config.providers?.find((p) => p.id === prof.providerId);
+    return formatModelLabel(prof.model, prov?.name);
   };
 
   const primary = labelForRoute(config.defaultRoute?.profileId);
   if (!primary) return null;
-  const fallbacks = [...new Set((config.defaultRoute?.fallbacks ?? []).map((f) => labelForRoute(f.profileId)).filter(Boolean))];
-  const botRoutes = [...new Set(Object.values(config.botRoutes ?? {}).map((r) => labelForRoute(r.profileId)).filter((l) => l && l !== primary))];
-  const botOverride = botId && config.botRoutes?.[botId] ? labelForRoute(config.botRoutes[botId]!.profileId) : '';
+  const fallbacks = [
+    ...new Set((config.defaultRoute?.fallbacks ?? []).map((f) => labelForRoute(f.profileId)).filter(Boolean)),
+  ];
+  const botRoutes = [
+    ...new Set(Object.values(config.botRoutes ?? {}).map((r) => labelForRoute(r.profileId)).filter((l) => l && l !== primary)),
+  ];
+  const rawBotOverride = botId && config.botRoutes?.[botId] ? labelForRoute(config.botRoutes[botId]!.profileId) : '';
+  const botOverride = rawBotOverride && rawBotOverride !== primary ? rawBotOverride : '';
   const validProfileIds = new Set((config.profiles ?? []).map((p) => p.id));
   const resolvedScenarioRoute =
     scenario === 'voiceCall'
@@ -99,22 +100,64 @@ export function modelIdentityDirective(
       : scenario && config.scenarioRoutes?.[scenario]?.profileId && validProfileIds.has(config.scenarioRoutes[scenario]!.profileId)
         ? config.scenarioRoutes[scenario]
         : undefined;
-  const scenarioOverride = resolvedScenarioRoute ? labelForRoute(resolvedScenarioRoute.profileId) : '';
+  const rawScenarioOverride = resolvedScenarioRoute ? labelForRoute(resolvedScenarioRoute.profileId) : '';
+  const scenarioOverride =
+    rawScenarioOverride && rawScenarioOverride !== (rawBotOverride || primary) ? rawScenarioOverride : '';
 
-  const lines = [`Model configuration: default chat model ${primary}.`];
-  if (botOverride && botOverride !== primary) {
-    lines.push(`This bot's configured route uses ${botOverride}.`);
+  return { primary, fallbacks, botRoutes, botOverride, scenarioOverride };
+}
+
+export function cohortModelIdentityDirective(config: ModelRoutingConfig | null | undefined): string | null {
+  const parts = resolveModelIdentityParts(config);
+  if (!parts) return null;
+  const lines = [`Model configuration: default chat model ${parts.primary}.`];
+  if (parts.fallbacks.length > 0) {
+    lines.push(`If it is unavailable, requests fall back to ${parts.fallbacks.join(', ')}.`);
   }
-  if (scenarioOverride && scenarioOverride !== (botOverride || primary)) {
+  return lines.join(' ');
+}
+
+export function botModelOverrideDirective(
+  config: ModelRoutingConfig | null | undefined,
+  botId?: string,
+): string | null {
+  const parts = resolveModelIdentityParts(config, botId);
+  if (!parts?.botOverride) return null;
+  return `This bot's configured route uses ${parts.botOverride}.`;
+}
+
+export function scenarioModelOverrideDirective(
+  config: ModelRoutingConfig | null | undefined,
+  botId?: string,
+  scenario?: ScenarioKey,
+): string | null {
+  if (!scenario) return null;
+  const parts = resolveModelIdentityParts(config, botId, scenario);
+  if (!parts?.scenarioOverride) return null;
+  return `This ${scenario} turn is served by the configured "${scenario}" scenario route using ${parts.scenarioOverride}. When asked which model is answering right now, report ${parts.scenarioOverride}.`;
+}
+
+export function modelIdentityDirective(
+  config: ModelRoutingConfig | null | undefined,
+  botId?: string,
+  scenario?: ScenarioKey,
+): string | null {
+  const parts = resolveModelIdentityParts(config, botId, scenario);
+  if (!parts) return null;
+  const lines = [`Model configuration: default chat model ${parts.primary}.`];
+  if (parts.botOverride) {
+    lines.push(`This bot's configured route uses ${parts.botOverride}.`);
+  }
+  if (parts.scenarioOverride && scenario) {
     lines.push(
-      `This ${scenario} turn is served by the configured "${scenario}" scenario route using ${scenarioOverride}. When asked which model is answering right now, report ${scenarioOverride}.`,
+      `This ${scenario} turn is served by the configured "${scenario}" scenario route using ${parts.scenarioOverride}. When asked which model is answering right now, report ${parts.scenarioOverride}.`,
     );
   }
-  if (fallbacks.length > 0) {
-    lines.push(`If it is unavailable, requests fall back to ${fallbacks.join(', ')}.`);
+  if (parts.fallbacks.length > 0) {
+    lines.push(`If it is unavailable, requests fall back to ${parts.fallbacks.join(', ')}.`);
   }
-  if (botRoutes.length > 0) {
-    lines.push(`Some bots have their own route using ${botRoutes.join(', ')}; if you are not sure which applies to you, say so.`);
+  if (parts.botRoutes.length > 0) {
+    lines.push(`Some bots have their own route using ${parts.botRoutes.join(', ')}; if you are not sure which applies to you, say so.`);
   }
   return lines.join(' ');
 }

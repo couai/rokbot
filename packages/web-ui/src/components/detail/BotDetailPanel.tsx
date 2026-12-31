@@ -234,6 +234,8 @@ async function fileToResizedPngBase64(file: File, targetSize = 256): Promise<str
   }
 }
 
+const EMPTY_DETAIL_AGENTS: AgentSummary[] = [];
+
 const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }> = ({
   isCompact = false,
   isVisible = true,
@@ -242,8 +244,11 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
   const modelSummary = useSessionStore((s) => s.modelSummary);
   const loadModelSummary = useSessionStore((s) => s.loadModelSummary);
   const switchBotModelRoute = useSessionStore((s) => s.switchBotModelRoute);
-  const agents = useRosterStore((s) => s.agents);
   const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
+  const agent = useRosterStore((s) =>
+    s.selectedAgentId ? (s.agents.find((a) => a.id === s.selectedAgentId) ?? null) : null,
+  );
+  const groupRosterAgents = useRosterStore((s) => (agent?.isGroup ? s.agents : EMPTY_DETAIL_AGENTS));
   const loadAgents = useRosterStore((s) => s.loadAgents);
   const upsertAgent = useRosterStore((s) => s.upsertAgent);
   const deleteAgents = useRosterStore((s) => s.deleteAgents);
@@ -257,7 +262,6 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
   const openFullUsage = useUiStore((s) => s.openFullUsage);
   const pushToast = useUiStore((s) => s.pushToast);
 
-  const agent = agents.find((a) => a.id === selectedAgentId) ?? null;
   const agentId = agent?.id ?? null;
   const isGroup = Boolean(agent?.isGroup);
   const chatEntriesCount = useChatStore((s) =>
@@ -266,6 +270,19 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [localSubView, setLocalSubView] = useState<'model' | 'usage' | 'context' | 'persona' | null>(null);
+  const normalizedTab: RightPanelTab =
+    tab === 'library'
+      ? 'files'
+      : tab === 'context'
+        ? 'memory'
+        : tab === 'browser' || tab === 'canvas'
+          ? 'computer'
+          : tab;
+  const isSubTabActive = normalizedTab !== 'detail';
+  const needsContext =
+    isVisible && !isGroup && !isSubTabActive && (localSubView === null || localSubView === 'context');
+  const needsUsage =
+    isVisible && !isGroup && !isSubTabActive && (localSubView === null || localSubView === 'usage');
   const [usageRange, setUsageRange] = useState<'today' | '7d' | '30d' | 'all'>('today');
   const [usageTrendMode, setUsageTrendMode] = useState<UsageTrendMode>('type');
   const [contextChartMode, setContextChartMode] = useState<'treemap' | 'grid'>('treemap');
@@ -382,8 +399,10 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
     };
   }, [editOpen, agentId, isGroup]);
 
+  const loadContextSeqRef = useRef(0);
   const loadContext = useCallback(
     (force = false, workerId?: string | null) => {
+      const seq = ++loadContextSeqRef.current;
       if (!agentId || isGroup) {
         setContextDetail(null);
         setContextLoading(false);
@@ -395,9 +414,14 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
         setContextLoading(true);
         void api
           .getContextDetail(agentId, true, targetWorkerId)
-          .then((res) => setContextDetail(res))
+          .then((res) => {
+            if (seq !== loadContextSeqRef.current) return;
+            setContextDetail(res);
+          })
           .catch(() => undefined)
-          .finally(() => setContextLoading(false));
+          .finally(() => {
+            if (seq === loadContextSeqRef.current) setContextLoading(false);
+          });
         return;
       }
       const cached = getBotDetailCacheValue<ContextOverviewItem | null>(key);
@@ -408,14 +432,29 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
         setContextLoading(true);
       }
       void fetchWithSwr(key, () => api.getContextDetail(agentId, true), { force })
-        .then((res) => setContextDetail(res))
+        .then((res) => {
+          if (seq !== loadContextSeqRef.current) return;
+          setContextDetail(res);
+        })
         .catch(() => {
+          if (seq !== loadContextSeqRef.current) return;
           if (cached === undefined) setContextDetail(null);
         })
-        .finally(() => setContextLoading(false));
+        .finally(() => {
+          if (seq === loadContextSeqRef.current) setContextLoading(false);
+        });
     },
     [agentId, isGroup, selectedWorkerId],
   );
+
+  const pendingLiveContextRefreshRef = useRef(false);
+  const pendingLiveUsageRefreshRef = useRef(false);
+
+  useEffect(() => {
+    loadContextSeqRef.current += 1;
+    pendingLiveContextRefreshRef.current = false;
+    pendingLiveUsageRefreshRef.current = false;
+  }, [agentId]);
 
   useEffect(() => {
     if (!agentId || isGroup) {
@@ -423,6 +462,7 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
       setContextDetail(null);
       return;
     }
+    if (!isVisible) return;
     let cancelled = false;
     void loadModelSummary().then((summary) => {
       if (cancelled || summary) return;
@@ -460,7 +500,6 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
         })
         .catch(() => undefined);
     });
-    loadContext(false);
     // Defer secondary tab cache warm-up so switching bots paints the transcript at 60fps first.
     const warmTimer = window.setTimeout(() => {
       if (cancelled) return;
@@ -479,7 +518,22 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
       cancelled = true;
       window.clearTimeout(warmTimer);
     };
-  }, [agentId, isGroup, loadContext, loadModelSummary]);
+  }, [agentId, isGroup, isVisible, loadModelSummary]);
+
+  useEffect(() => {
+    if (!agentId || isGroup) {
+      setContextDetail(null);
+      setContextLoading(false);
+      return;
+    }
+    if (!needsContext) return;
+    const force = pendingLiveContextRefreshRef.current;
+    pendingLiveContextRefreshRef.current = false;
+    loadContext(force);
+    return () => {
+      loadContextSeqRef.current += 1;
+    };
+  }, [agentId, isGroup, needsContext, loadContext]);
 
   useEffect(() => {
     if (!agentId || isGroup) {
@@ -487,8 +541,11 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
       setUsageLoading(false);
       return;
     }
+    if (!needsUsage) return;
     const key = detailCacheKeys.usageReport(agentId, usageRange);
     const cached = getBotDetailCacheValue<UsageReportResponse | null>(key);
+    const force = pendingLiveUsageRefreshRef.current;
+    pendingLiveUsageRefreshRef.current = false;
     if (cached !== undefined) {
       setUsageReport(cached);
       setUsageLoading(false);
@@ -498,7 +555,11 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
     let cancelled = false;
     const usageTimer = window.setTimeout(() => {
       if (cancelled) return;
-      void fetchWithSwr(key, () => api.getUsageReport({ range: usageRange, agent: agentId, limit: 200 }))
+      void fetchWithSwr(
+        key,
+        () => api.getUsageReport({ range: usageRange, agent: agentId, limit: 200 }),
+        { force },
+      )
         .then((res) => {
           if (!cancelled) setUsageReport(res);
         })
@@ -513,7 +574,7 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
       cancelled = true;
       window.clearTimeout(usageTimer);
     };
-  }, [agentId, isGroup, usageRange]);
+  }, [agentId, isGroup, needsUsage, usageRange]);
 
   const liveRefreshRef = useRef<{
     agentId: string | null;
@@ -521,12 +582,12 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
     lastActivityAtMs: number;
     entryCount: number;
   }>({ agentId: null, wasRunning: false, lastActivityAtMs: 0, entryCount: 0 });
-  const pendingLiveRefreshRef = useRef(false);
 
   useEffect(() => {
     if (!agentId || isGroup) {
       liveRefreshRef.current = { agentId: null, wasRunning: false, lastActivityAtMs: 0, entryCount: 0 };
-      pendingLiveRefreshRef.current = false;
+      pendingLiveContextRefreshRef.current = false;
+      pendingLiveUsageRefreshRef.current = false;
       return;
     }
     const isRunning = Boolean(agent?.isRunning);
@@ -539,7 +600,6 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
         lastActivityAtMs: lastActivity,
         entryCount: chatEntriesCount,
       };
-      pendingLiveRefreshRef.current = false;
       return;
     }
     const finishedRun = prev.wasRunning && !isRunning;
@@ -551,45 +611,58 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
       lastActivityAtMs: Math.max(prev.lastActivityAtMs, lastActivity),
       entryCount: Math.max(prev.entryCount, chatEntriesCount),
     };
-    const shouldRefresh = finishedRun || advancedActivity || grewEntries || pendingLiveRefreshRef.current;
+    const shouldRefresh = finishedRun || advancedActivity || grewEntries;
     if (!shouldRefresh) return;
-    if (!isVisible) {
-      pendingLiveRefreshRef.current = true;
+    if (!needsContext) {
+      pendingLiveContextRefreshRef.current = true;
+    }
+    if (!needsUsage) {
+      pendingLiveUsageRefreshRef.current = true;
+    }
+    if (!needsContext && !needsUsage) {
       return;
     }
-    pendingLiveRefreshRef.current = false;
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
       if (cancelled) return;
-      loadContext(true);
-      const key = detailCacheKeys.usageReport(agentId, usageRange);
-      void fetchWithSwr(
-        key,
-        () => api.getUsageReport({ range: usageRange, agent: agentId, limit: 200 }),
-        { force: true },
-      )
-        .then((res) => {
-          if (!cancelled) setUsageReport(res);
-        })
-        .catch(() => undefined);
+      if (needsContext) {
+        pendingLiveContextRefreshRef.current = false;
+        loadContext(true);
+      }
+      if (needsUsage) {
+        pendingLiveUsageRefreshRef.current = false;
+        const key = detailCacheKeys.usageReport(agentId, usageRange);
+        void fetchWithSwr(
+          key,
+          () => api.getUsageReport({ range: usageRange, agent: agentId, limit: 200 }),
+          { force: true },
+        )
+          .then((res) => {
+            if (!cancelled) setUsageReport(res);
+          })
+          .catch(() => undefined);
+      }
     }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [agentId, isGroup, isVisible, agent?.isRunning, agent?.lastActivityAtMs, chatEntriesCount, usageRange, loadContext]);
+  }, [agentId, isGroup, needsContext, needsUsage, agent?.isRunning, agent?.lastActivityAtMs, chatEntriesCount, usageRange, loadContext]);
 
   useEffect(() => {
-    if (!agentId) return;
+    if (!agentId || !isVisible) return;
+    let cancelled = false;
     if (tab === 'skills') {
       const key = detailCacheKeys.workflows(agentId);
       const cached = getBotDetailCacheValue<WorkflowSummary[]>(key);
       if (cached !== undefined) setWorkflows(cached);
       void fetchWithSwr(key, () => api.getAgentWorkflows(agentId))
-        .then(setWorkflows)
+        .then((res) => {
+          if (!cancelled) setWorkflows(res);
+        })
         .catch(() => {
-          if (cached === undefined) setWorkflows([]);
+          if (!cancelled && cached === undefined) setWorkflows([]);
         });
     } else if (tab === 'notifications') {
       const key = detailCacheKeys.proactiveCfg(agentId);
@@ -601,22 +674,18 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
           return cfg && typeof cfg === 'object' ? (cfg as Record<string, unknown>) : {};
         }),
       )
-        .then(setProactiveCfg)
+        .then((res) => {
+          if (!cancelled) setProactiveCfg(res);
+        })
         .catch(() => {
-          if (cached === undefined) setProactiveCfg({});
+          if (!cancelled && cached === undefined) setProactiveCfg({});
         });
     }
-  }, [agentId, tab]);
+    return () => {
+      cancelled = true;
+    };
+  }, [agentId, isVisible, tab]);
 
-  const normalizedTab: RightPanelTab =
-    tab === 'library'
-      ? 'files'
-      : tab === 'context'
-        ? 'memory'
-        : tab === 'browser' || tab === 'canvas'
-          ? 'computer'
-          : tab;
-  const isSubTabActive = normalizedTab !== 'detail';
   const activeViewKey = isSubTabActive
     ? `tab:${normalizedTab}`
     : localSubView
@@ -639,7 +708,7 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
   if (!agent) return null;
 
   const members = agent.isGroup
-    ? agents.filter((a) => (agent.memberIds ?? []).includes(a.id))
+    ? groupRosterAgents.filter((a) => (agent.memberIds ?? []).includes(a.id))
     : [];
 
   const currentAvatarStyle = resolveCanonicalStyle(
@@ -1353,7 +1422,7 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
                     data-testid="group-member-manager"
                     className="px-3.5 py-2.5 space-y-1.5 max-h-44 overflow-y-auto bg-[var(--rok-bg-surface-2)]/25"
                   >
-                    {agents
+                    {groupRosterAgents
                       .filter((a) => !a.isGroup)
                       .map((candidate) => {
                         const checked = (agent.memberIds ?? []).includes(candidate.id);
@@ -2099,7 +2168,7 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
                         : bi('端到端平均', 'End-to-end avg', lang)}
                     {totalsObj.p95DurationMs != null ? ` · P95 ${formatLatencyMs(totalsObj.p95DurationMs)}` : ''}
                     {totalsObj.outputTokensPerSec != null && totalsObj.outputTokensPerSec > 0
-                      ? ` · ${totalsObj.outputTokensPerSec.toFixed(1)} tok/s`
+                      ? ` · ${formatSpeedTps(totalsObj.outputTokensPerSec)}`
                       : ''}
                   </div>
                 </div>
@@ -2259,6 +2328,7 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
                       const reqOutputTps = resolveRequestOutputTps({
                         outputTokensPerSec: it.outputTokensPerSec,
                         output: reqOutput,
+                        reasoning: it.reasoning,
                         generationMs: it.generationMs,
                         durationMs: reqDurationMs,
                       });
@@ -2297,7 +2367,9 @@ const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }
                             <span>{formatLatencyMs(reqDurationMs)}</span>
                           </div>
                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono tabular-nums text-[10px] text-[var(--rok-text-muted)] pl-3.5">
-                            <span>{bi('首字', 'TTFT', lang)} {formatLatencyMs(reqTtftMs)}</span>
+                            <span title={bi('首次可见输出延迟（不含思考缓冲阶段）', 'Time to first visible output (excludes buffered reasoning)', lang)}>
+                              {bi('首字', 'TTFT', lang)} {formatLatencyMs(reqTtftMs)}
+                            </span>
                             <span>{bi('速度', 'Speed', lang)} {formatSpeedTps(reqOutputTps)}</span>
                           </div>
                         </div>

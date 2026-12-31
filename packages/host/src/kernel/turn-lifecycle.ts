@@ -1,6 +1,6 @@
 import { uuid } from '../util/ids.js';
 
-export type TurnPhase = 'QUEUED' | 'RUNNING' | 'WAITING_TOOL' | 'CANCELLING' | 'CANCELLED' | 'COMPLETED';
+export type TurnPhase = 'QUEUED' | 'RUNNING' | 'WAITING_TOOL' | 'SETTLING' | 'CANCELLING' | 'CANCELLED' | 'COMPLETED';
 
 /** The turn ID is also the generation token. Never reuse a controller across queued turns. */
 export class TurnGeneration {
@@ -45,13 +45,21 @@ export class TurnGeneration {
     this.seal = seal;
   }
 
+  /** End the model/tool loop while keeping `signal` abortable during post-turn compaction. */
+  beginSettling(): void {
+    this.seal = undefined;
+    if (this.phase === 'RUNNING' || this.phase === 'WAITING_TOOL') {
+      this.phase = 'SETTLING';
+    }
+  }
+
   cancel(discardSteers = false): void {
     if (this.phase === 'QUEUED') {
       this.phase = 'CANCELLED';
       this.onQueuedCancel();
       return;
     }
-    if (this.phase !== 'RUNNING' && this.phase !== 'WAITING_TOOL') return;
+    if (this.phase !== 'RUNNING' && this.phase !== 'WAITING_TOOL' && this.phase !== 'SETTLING') return;
     this.phase = 'CANCELLING';
     this.discardSteers = discardSteers;
     // Abort listeners may synchronously submit a new prompt. Close the old inbox first.
