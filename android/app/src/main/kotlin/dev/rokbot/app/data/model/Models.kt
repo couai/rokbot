@@ -1017,7 +1017,8 @@ data class AutomationItem(
     val timeZone: String? = null,
     val triggerDescription: String? = null,
     val eventTrigger: JsonObject? = null,
-    val deliveryTarget: String? = null
+    val deliveryTarget: String? = null,
+    val unattendedPolicy: String? = null
 )
 
 @Serializable

@@ -37,7 +37,8 @@ struct Wave1ParityTests {
             prompt: "Run deploy checks",
             cron: "0 * * * *",
             triggerType: "webhook",
-            enabled: true
+            enabled: true,
+            unattendedPolicy: "allow-read-only"
         )
         let createReq = try #require(transport.recordedRequests.last)
         #expect(createReq.url?.path == "/api/createAgentAutomation")
@@ -48,6 +49,7 @@ struct Wave1ParityTests {
         #expect(createBody["automation"]?["cron"]?.string == "")
         #expect(createBody["automation"]?["prompt"]?.string == "Run deploy checks")
         #expect(createBody["automation"]?["enabled"]?.bool == true)
+        #expect(createBody["automation"]?["unattendedPolicy"]?.string == "allow-read-only")
 
         try await client.updateAgentAutomation(
             id: "bot-alpha",
@@ -56,7 +58,8 @@ struct Wave1ParityTests {
             prompt: "Sync",
             cron: "0 * * * *",
             enabled: false,
-            triggerType: "cron"
+            triggerType: "cron",
+            unattendedPolicy: "skip"
         )
         let updateReq = try #require(transport.recordedRequests.last)
         #expect(updateReq.url?.path == "/api/updateAgentAutomation")
@@ -66,6 +69,7 @@ struct Wave1ParityTests {
         #expect(updateBody["automation"]?["triggerType"]?.string == "cron")
         #expect(updateBody["automation"]?["cron"]?.string == "0 * * * *")
         #expect(updateBody["automation"]?["enabled"]?.bool == false)
+        #expect(updateBody["automation"]?["unattendedPolicy"]?.string == "skip")
 
         let cred = try await client.getAutomationWebhookCredential(id: "bot-alpha", automationId: "auto-1")
         #expect(cred["key"]?.string == "sec-123")

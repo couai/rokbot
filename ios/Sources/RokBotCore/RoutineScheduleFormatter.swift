@@ -593,3 +593,80 @@ public enum RoutineScheduleFormatter {
         return "\(weekdayEnShort[dow]), \(datePart), \(hhmm)"
     }
 }
+
+public enum RoutineUnattendedPolicy: String, CaseIterable, Sendable, Hashable {
+    case ask = "ask"
+    case allowReadOnly = "allow-read-only"
+    case skip = "skip"
+    case allowAll = "allow-all"
+
+    public static func normalize(_ raw: String?) -> RoutineUnattendedPolicy {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              let parsed = RoutineUnattendedPolicy(rawValue: trimmed) else {
+            return .ask
+        }
+        return parsed
+    }
+
+    public static func availablePolicies(isAdmin: Bool) -> [RoutineUnattendedPolicy] {
+        isAdmin ? [.ask, .allowReadOnly, .skip, .allowAll] : [.ask, .allowReadOnly, .skip]
+    }
+
+    public func label(isChinese: Bool) -> String {
+        switch self {
+        case .ask:
+            return isChinese ? "ask — 弹出审批卡" : "ask — Prompt for approval"
+        case .allowReadOnly:
+            return isChinese ? "allow-read-only — 仅放行只读" : "allow-read-only — Auto-allow read-only"
+        case .skip:
+            return isChinese ? "skip — 自动跳过" : "skip — Skip gated actions"
+        case .allowAll:
+            return isChinese ? "allow-all — 全部放行（仅管理员）" : "allow-all — Allow all (admin only)"
+        }
+    }
+
+    public func shortLabel(isChinese: Bool) -> String {
+        switch self {
+        case .ask:
+            return isChinese ? "弹出审批" : "Ask"
+        case .allowReadOnly:
+            return isChinese ? "仅放行只读" : "Read-only"
+        case .skip:
+            return isChinese ? "自动跳过" : "Skip"
+        case .allowAll:
+            return isChinese ? "全部放行" : "Allow all"
+        }
+    }
+
+    public func descriptionText(isChinese: Bool) -> String {
+        switch self {
+        case .ask:
+            return isChinese
+                ? "遇到需审批操作时弹出审批卡等待人工确认（超时将安全跳过）。"
+                : "Prompts with an approval card for gated actions (expires safely if unattended)."
+        case .allowReadOnly:
+            return isChinese
+                ? "自动放行只读工具与安全只读命令，写入或高风险操作仍需审批。"
+                : "Auto-allows verified read-only tools/commands; mutating actions still require approval."
+        case .skip:
+            return isChinese
+                ? "遇到需要审批的操作时直接跳过，不阻塞任务执行。"
+                : "Skips any approval-gated action immediately without blocking."
+        case .allowAll:
+            return isChinese
+                ? "自动放行全部运行时审批（仅管理员可配置，仍受全局拦截与角色禁用策略约束）。"
+                : "Auto-allows all runtime approval prompts (admin-only; global block & role deny policies still apply)."
+        }
+    }
+
+    public static func riskWarning(isAdmin: Bool, isChinese: Bool) -> String {
+        if !isAdmin {
+            return isChinese
+                ? "当前策略为 allow-all（仅管理员可修改此策略；如需更改请选择其他档位）。"
+                : "Currently set to allow-all (admin-only; choose another policy above to change it)."
+        }
+        return isChinese
+            ? "高危选项：allow-all 会在无人值守期间自动放行全部需审批的工具与命令，请仅在可信任务中开启（不放开角色禁用工具如 message_agent）。"
+            : "High risk: allow-all auto-approves all gated tools and commands during unattended runs. Enable only for trusted routines (role-denied tools like message_agent remain blocked)."
+    }
+}

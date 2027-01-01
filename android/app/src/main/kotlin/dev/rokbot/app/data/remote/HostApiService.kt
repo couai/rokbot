@@ -2355,9 +2355,11 @@ class HostApiService(
         name: String,
         cron: String = "",
         prompt: String,
-        triggerType: String = "cron"
+        triggerType: String = "cron",
+        unattendedPolicy: String? = null
     ): AutomationItem {
         val cleanTrigger = triggerType.trim().lowercase().takeIf { it == "webhook" } ?: "cron"
+        val cleanPolicy = unattendedPolicy?.trim()?.takeIf { it.isNotEmpty() }
         return rpc("createAgentAutomation", buildJsonObject {
             put("id", agentId)
             putJsonObject("automation") {
@@ -2366,6 +2368,7 @@ class HostApiService(
                 put("cron", if (cleanTrigger == "webhook") "" else cron)
                 put("prompt", prompt)
                 put("enabled", true)
+                if (cleanPolicy != null) put("unattendedPolicy", cleanPolicy)
             }
         })
     }
@@ -2377,9 +2380,11 @@ class HostApiService(
         cron: String? = null,
         prompt: String? = null,
         enabled: Boolean? = null,
-        triggerType: String? = null
+        triggerType: String? = null,
+        unattendedPolicy: String? = null
     ): AutomationItem {
         val cleanTrigger = triggerType?.trim()?.lowercase()?.takeIf { it == "cron" || it == "webhook" }
+        val cleanPolicy = unattendedPolicy?.trim()?.takeIf { it.isNotEmpty() }
         return rpc("updateAgentAutomation", buildJsonObject {
             put("id", agentId)
             putJsonObject("automation") {
@@ -2389,6 +2394,7 @@ class HostApiService(
                 if (cron != null) put("cron", if (cleanTrigger == "webhook") "" else cron)
                 if (prompt != null) put("prompt", prompt)
                 if (enabled != null) put("enabled", enabled)
+                if (cleanPolicy != null) put("unattendedPolicy", cleanPolicy)
             }
         })
     }
@@ -4869,8 +4875,10 @@ class HostApiService(
         prompt: String,
         triggerDescription: String? = null,
         eventTrigger: JsonObject? = null,
+        unattendedPolicy: String? = null,
         enabled: Boolean = true
     ): AutomationItem {
+        val cleanPolicy = unattendedPolicy?.trim()?.takeIf { it.isNotEmpty() }
         val raw = postJsonRaw(
             "/local/automations",
             buildJsonObject {
@@ -4881,6 +4889,7 @@ class HostApiService(
                 if (!timeZone.isNullOrBlank()) put("timeZone", timeZone)
                 if (!triggerDescription.isNullOrBlank()) put("triggerDescription", triggerDescription)
                 if (eventTrigger != null) put("eventTrigger", eventTrigger)
+                if (cleanPolicy != null) put("unattendedPolicy", cleanPolicy)
                 put("prompt", prompt)
                 put("enabled", enabled)
             }
@@ -4899,8 +4908,10 @@ class HostApiService(
         prompt: String? = null,
         triggerDescription: String? = null,
         eventTrigger: JsonObject? = null,
+        unattendedPolicy: String? = null,
         enabled: Boolean? = null
     ): AutomationItem {
+        val cleanPolicy = unattendedPolicy?.trim()?.takeIf { it.isNotEmpty() }
         val raw = requestRaw(
             "PATCH",
             "/local/automations/${encodeSegment(automationId)}",
@@ -4911,6 +4922,7 @@ class HostApiService(
                 if (timeZone != null) put("timeZone", timeZone)
                 if (triggerDescription != null) put("triggerDescription", triggerDescription)
                 if (eventTrigger != null) put("eventTrigger", eventTrigger)
+                if (cleanPolicy != null) put("unattendedPolicy", cleanPolicy)
                 if (prompt != null) put("prompt", prompt)
                 if (enabled != null) put("enabled", enabled)
             }.toString(),

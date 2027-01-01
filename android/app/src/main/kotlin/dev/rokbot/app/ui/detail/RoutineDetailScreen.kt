@@ -23,8 +23,10 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -425,6 +427,62 @@ internal fun RoutineDetailScreen(
                             text = tr("上次状态：${routine.lastStatus}", "Last status: ${routine.lastStatus}"),
                             color = colors.textMuted,
                             fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        // Unattended approval policy
+        val currentPolicy = normalizeUnattendedPolicy(routine.unattendedPolicy)
+        SectionLabel(tr("无人值守审批策略", "Unattended Approval Policy"))
+        InsetGroup {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = if (currentPolicy == "allow-all") Icons.Rounded.WarningAmber else Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = if (currentPolicy == "allow-all") colors.warning else colors.blueAccent,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Text(
+                        text = unattendedPolicyLabel(currentPolicy, isZh),
+                        color = colors.textPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Text(
+                    text = unattendedPolicyDescription(currentPolicy, isZh),
+                    color = colors.textSecondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp
+                )
+                if (currentPolicy == "allow-all") {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = colors.warning.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
+                        border = BorderStroke(RokBotSize.border, colors.warning.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = tr(
+                                "高危选项：运行期间将自动放行全部需审批操作（仅管理员可配置）。",
+                                "High risk: automatically approves all gated actions during unattended runs (admin-only)."
+                            ),
+                            color = colors.textPrimary,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(10.dp)
                         )
                     }
                 }

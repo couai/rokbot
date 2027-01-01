@@ -345,4 +345,25 @@ struct RoutineScheduleFormatterTests {
         #expect(empty.customCron == "")
         #expect(RoutineScheduleFormatter.buildCronFromVisual(empty) == "")
     }
+
+    @Test("unattended policy normalizes, gates allow-all to admins, and exposes descriptions")
+    func unattendedPolicyContracts() {
+        #expect(RoutineUnattendedPolicy.normalize(nil) == .ask)
+        #expect(RoutineUnattendedPolicy.normalize("unknown") == .ask)
+        #expect(RoutineUnattendedPolicy.normalize("allow-read-only") == .allowReadOnly)
+        #expect(RoutineUnattendedPolicy.normalize("SKIP") == .skip)
+        #expect(RoutineUnattendedPolicy.normalize("allow-all") == .allowAll)
+
+        let memberPolicies = RoutineUnattendedPolicy.availablePolicies(isAdmin: false)
+        #expect(memberPolicies == [.ask, .allowReadOnly, .skip])
+        #expect(!memberPolicies.contains(.allowAll))
+
+        let adminPolicies = RoutineUnattendedPolicy.availablePolicies(isAdmin: true)
+        #expect(adminPolicies == [.ask, .allowReadOnly, .skip, .allowAll])
+
+        #expect(RoutineUnattendedPolicy.allowAll.label(isChinese: true).contains("仅管理员"))
+        #expect(RoutineUnattendedPolicy.allowAll.descriptionText(isChinese: false).contains("admin-only"))
+        #expect(RoutineUnattendedPolicy.riskWarning(isAdmin: true, isChinese: true).contains("高危"))
+        #expect(RoutineUnattendedPolicy.riskWarning(isAdmin: false, isChinese: false).contains("admin-only"))
+    }
 }

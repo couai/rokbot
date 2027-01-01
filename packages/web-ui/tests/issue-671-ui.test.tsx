@@ -117,16 +117,44 @@ describe('Issue #671: Web UI parity (Plugin Studio v3, ACP entry & unattendedPol
     fireEvent.click(screen.getByRole('button', { name: /add|new|\+/i }));
     await waitFor(() => expect(screen.getByTestId('routine-unattended-policy-select')).toBeInTheDocument());
 
-    // Admin sees allow-all option
+    // Admin sees allow-all option and risk warning when selected
     fireEvent.click(screen.getByTestId('routine-unattended-policy-select'));
     await waitFor(() => expect(screen.getByText(/allow-all/i)).toBeInTheDocument());
+    fireEvent.click(screen.getByText(/allow-all/i));
+    await waitFor(() => expect(screen.getByTestId('routine-unattended-policy-risk-warning')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId('routine-unattended-policy-select'));
+    await waitFor(() => expect(screen.getByText(/allow-read-only/i)).toBeInTheDocument());
     fireEvent.click(screen.getByText(/allow-read-only/i));
+    expect(screen.queryByTestId('routine-unattended-policy-risk-warning')).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByTestId('routine-name-input'), { target: { value: 'Nightly Check' } });
     fireEvent.change(screen.getByTestId('routine-prompt-input'), { target: { value: 'Check' } });
     fireEvent.click(screen.getByTestId('routine-submit-btn'));
     await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
     expect(createSpy.mock.calls[0]![1].unattendedPolicy).toBe('allow-read-only');
+
+    // Detail view shows unattendedPolicy card and Edit persists updated policy
+    const updateSpy = vi.spyOn(api, 'updateAgentAutomation').mockResolvedValue({
+      id: 'auto-new',
+      agentId: 'bot-1',
+      name: 'Nightly Check',
+      cron: '0 9 * * *',
+      prompt: 'Check',
+      enabled: true,
+      unattendedPolicy: 'skip',
+    } as never);
+    fireEvent.click(screen.getByTestId('routine-item-auto-new'));
+    await waitFor(() => expect(screen.getByTestId('routine-detail-policy-card')).toBeInTheDocument());
+    expect(screen.getByTestId('routine-detail-policy-card')).toHaveTextContent(/allow-read-only/i);
+    fireEvent.click(screen.getByTestId('routine-detail-policy-edit-btn'));
+    await waitFor(() => expect(screen.getByTestId('routine-unattended-policy-select')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('routine-unattended-policy-select'));
+    await waitFor(() => expect(screen.getByText(/skip —/i)).toBeInTheDocument());
+    fireEvent.click(screen.getByText(/skip —/i));
+    fireEvent.click(screen.getByTestId('routine-submit-btn'));
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    expect(updateSpy.mock.calls[0]![2].unattendedPolicy).toBe('skip');
     unmount();
 
     // Member does NOT see allow-all option

@@ -41,6 +41,7 @@ export interface DemoAutomationRecord {
   timeZone?: string;
   prompt: string;
   enabled: boolean;
+  unattendedPolicy?: 'ask' | 'allow-read-only' | 'allow-all' | 'skip';
   schedule?: { kind: 'cron' | 'webhook' | 'event' | 'manual'; cron?: string; timeZone?: string };
   lastRunAtMs?: number | null;
   lastRunStatus?: 'ok' | 'error' | null;

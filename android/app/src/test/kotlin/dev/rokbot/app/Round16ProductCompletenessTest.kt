@@ -294,7 +294,8 @@ class Round16ProductCompletenessTest {
                 name = "Deploy Hook",
                 cron = "",
                 prompt = "Summarize deploy",
-                triggerType = "webhook"
+                triggerType = "webhook",
+                unattendedPolicy = "allow-read-only"
             )
             assertEquals("webhook", createdAuto.triggerType)
             assertEquals("", createdAuto.cron)
@@ -302,6 +303,39 @@ class Round16ProductCompletenessTest {
             assertEquals("/api/createAgentAutomation", createAutoReq.path)
             val createAutoBody = createAutoReq.body.readUtf8()
             assertTrue(createAutoBody.contains("\"triggerType\":\"webhook\""))
+            assertTrue(createAutoBody.contains("\"unattendedPolicy\":\"allow-read-only\""))
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"automation":{"id":"auto-loc-1","name":"Local Check","triggerType":"cron","cron":"0 9 * * *","enabled":true,"prompt":"Run","agentId":"bot-1","unattendedPolicy":"skip"}}"""
+                )
+            )
+            val createdLocal = api.createLocalAutomation(
+                agentId = "bot-1",
+                name = "Local Check",
+                triggerType = "cron",
+                cron = "0 9 * * *",
+                prompt = "Run",
+                unattendedPolicy = "skip"
+            )
+            assertEquals("skip", createdLocal.unattendedPolicy)
+            val localCreateReq = server.takeRequest()
+            assertEquals("/local/automations", localCreateReq.path)
+            assertTrue(localCreateReq.body.readUtf8().contains("\"unattendedPolicy\":\"skip\""))
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"automation":{"id":"auto-loc-1","name":"Local Check","triggerType":"cron","cron":"0 9 * * *","enabled":true,"prompt":"Run","agentId":"bot-1","unattendedPolicy":"allow-all"}}"""
+                )
+            )
+            val updatedLocal = api.updateLocalAutomation(
+                automationId = "auto-loc-1",
+                unattendedPolicy = "allow-all"
+            )
+            assertEquals("allow-all", updatedLocal.unattendedPolicy)
+            val localUpdateReq = server.takeRequest()
+            assertEquals("/local/automations/auto-loc-1", localUpdateReq.path)
+            assertTrue(localUpdateReq.body.readUtf8().contains("\"unattendedPolicy\":\"allow-all\""))
 
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(

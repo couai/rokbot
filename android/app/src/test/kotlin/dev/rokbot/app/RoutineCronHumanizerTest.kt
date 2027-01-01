@@ -2,6 +2,7 @@ package dev.rokbot.app
 
 import dev.rokbot.app.data.model.AutomationItem
 import dev.rokbot.app.ui.detail.RoutineVisualCronState
+import dev.rokbot.app.ui.detail.availableUnattendedPolicies
 import dev.rokbot.app.ui.detail.buildVisualCronFromState
 import dev.rokbot.app.ui.detail.describeRoutineCron
 import dev.rokbot.app.ui.detail.describeRoutineTrigger
@@ -10,7 +11,10 @@ import dev.rokbot.app.ui.detail.formatRoutineNextRunFull
 import dev.rokbot.app.ui.detail.isValidCronKt
 import dev.rokbot.app.ui.detail.isValidRoutineCron
 import dev.rokbot.app.ui.detail.normalizeCronMacroKt
+import dev.rokbot.app.ui.detail.normalizeUnattendedPolicy
 import dev.rokbot.app.ui.detail.parseRoutineCronVisual
+import dev.rokbot.app.ui.detail.unattendedPolicyDescription
+import dev.rokbot.app.ui.detail.unattendedPolicyLabel
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -290,10 +294,31 @@ class RoutineCronHumanizerTest {
     @Test
     fun decodesNextRunAtMsFieldFromHostPayload() {
         val json = """
-            {"id":"a1","name":"Weekly","triggerType":"cron","cron":"0 4 * * 0","enabled":true,"prompt":"Run","nextRunAtMs":1766777040000,"timeZone":"Asia/Shanghai"}
+            {"id":"a1","name":"Weekly","triggerType":"cron","cron":"0 4 * * 0","enabled":true,"prompt":"Run","nextRunAtMs":1766777040000,"timeZone":"Asia/Shanghai","unattendedPolicy":"allow-read-only"}
         """.trimIndent()
         val item = Json { ignoreUnknownKeys = true }.decodeFromString<AutomationItem>(json)
         assertEquals(1766777040000L, item.nextRunAtMs)
         assertEquals("Asia/Shanghai", item.timeZone)
+        assertEquals("allow-read-only", item.unattendedPolicy)
+    }
+
+    @Test
+    fun unattendedPolicyHelpersGateAllowAllToAdminAndProvideLabels() {
+        assertEquals("ask", normalizeUnattendedPolicy(null))
+        assertEquals("ask", normalizeUnattendedPolicy("unknown"))
+        assertEquals("allow-read-only", normalizeUnattendedPolicy("allow-read-only"))
+        assertEquals("skip", normalizeUnattendedPolicy("SKIP"))
+        assertEquals("allow-all", normalizeUnattendedPolicy("allow-all"))
+
+        val memberPolicies = availableUnattendedPolicies(isAdmin = false)
+        assertEquals(listOf("ask", "allow-read-only", "skip"), memberPolicies)
+        assertFalse(memberPolicies.contains("allow-all"))
+
+        val adminPolicies = availableUnattendedPolicies(isAdmin = true)
+        assertEquals(listOf("ask", "allow-read-only", "skip", "allow-all"), adminPolicies)
+
+        assertTrue(unattendedPolicyLabel("allow-all", isZh = true).contains("仅管理员"))
+        assertTrue(unattendedPolicyDescription("allow-all", isZh = false).contains("admin-only"))
+        assertTrue(unattendedPolicyDescription("allow-read-only", isZh = true).contains("只读"))
     }
 }

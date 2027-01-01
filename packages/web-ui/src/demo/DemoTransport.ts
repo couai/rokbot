@@ -641,6 +641,7 @@ export class DemoTransport implements RokBotTransport {
           timeZone: String(auto.timeZone ?? auto.schedule?.timeZone ?? (this.lang === 'en' ? 'America/Los_Angeles' : 'Asia/Shanghai')),
           prompt: String(auto.prompt ?? ''),
           enabled: auto.enabled !== false,
+          unattendedPolicy: auto.unattendedPolicy ?? 'ask',
           schedule: auto.schedule ?? {
             kind: triggerType,
             ...(auto.cron ? { cron: String(auto.cron) } : {}),

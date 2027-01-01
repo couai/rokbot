@@ -471,7 +471,8 @@ public final class BotDetailViewModel {
         cron: String,
         triggerType: String = "cron",
         enabled: Bool = true,
-        timeZone: String? = nil
+        timeZone: String? = nil,
+        unattendedPolicy: String? = nil
     ) async -> JSONValue? {
         let created = await perform(success: L10n.t("例行任务已创建", "Routine created")) {
             try await http.createAgentAutomation(
@@ -481,7 +482,8 @@ public final class BotDetailViewModel {
                 cron: cron,
                 triggerType: triggerType,
                 enabled: enabled,
-                timeZone: timeZone
+                timeZone: timeZone,
+                unattendedPolicy: unattendedPolicy
             )
         }
         automations = (try? await http.getAgentAutomations(id: agentId)) ?? automations
@@ -499,7 +501,8 @@ public final class BotDetailViewModel {
         cron: String,
         enabled: Bool,
         triggerType: String = "cron",
-        timeZone: String? = nil
+        timeZone: String? = nil,
+        unattendedPolicy: String? = nil
     ) async {
         await perform(success: L10n.t("例行任务已保存", "Routine saved")) {
             try await http.updateAgentAutomation(
@@ -510,7 +513,8 @@ public final class BotDetailViewModel {
                 cron: cron,
                 enabled: enabled,
                 triggerType: triggerType,
-                timeZone: timeZone
+                timeZone: timeZone,
+                unattendedPolicy: unattendedPolicy
             )
         }
         automations = (try? await http.getAgentAutomations(id: agentId)) ?? automations

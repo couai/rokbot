@@ -2571,6 +2571,10 @@ private struct RoutinesSheet: View {
     @State private var editingItem: JSONValue?
     @State private var navPath: [String] = []
 
+    private var isAdminRole: Bool {
+        (session.hostProfile?.user?.role ?? "").lowercased() == "admin"
+    }
+
     var body: some View {
         let p = RokBotPalette.forScheme(scheme)
         NavigationStack(path: $navPath) {
@@ -2584,6 +2588,7 @@ private struct RoutinesSheet: View {
                         let cron = item["cron"]?.text ?? ""
                         let triggerType = routineTriggerType(for: item)
                         let enabled = item["enabled"]?.bool ?? true
+                        let policy = RoutineUnattendedPolicy.normalize(item["unattendedPolicy"]?.text)
                         HStack(spacing: 12) {
                             NavigationLink(value: id) {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -2598,6 +2603,15 @@ private struct RoutinesSheet: View {
                                             .padding(.vertical, 2)
                                             .background((enabled ? p.success : p.textMuted).opacity(0.14))
                                             .clipShape(Capsule())
+                                        if policy != .ask {
+                                            Text(policy.shortLabel(isChinese: L10n.isChinese))
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(policy == .allowAll ? p.warning : p.textSecondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background((policy == .allowAll ? p.warning : p.bgSurface2).opacity(policy == .allowAll ? 0.14 : 1))
+                                                .clipShape(Capsule())
+                                        }
                                     }
                                     HStack(spacing: 5) {
                                         Image(systemName: routineTriggerIconName(for: triggerType))
@@ -2664,7 +2678,7 @@ private struct RoutinesSheet: View {
                 }
             }
             .sheet(isPresented: $showEditor) {
-                RoutineEditorSheet(vm: vm, existing: editingItem) { created in
+                RoutineEditorSheet(vm: vm, existing: editingItem, isAdmin: isAdminRole) { created in
                     if let newId = created["id"]?.text, !newId.isEmpty {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                             navPath.append(newId)
@@ -2716,6 +2730,12 @@ private struct RoutineDetailView: View {
     private var triggerDescription: String? { item?["triggerDescription"]?.text }
     private var timeZoneId: String? { item.flatMap(routineTimeZoneId(for:)) }
     private var nextRunAtMs: Int64? { item.flatMap(routineNextRunAtMs(for:)) }
+    private var unattendedPolicy: RoutineUnattendedPolicy {
+        RoutineUnattendedPolicy.normalize(item?["unattendedPolicy"]?.text)
+    }
+    private var isAdminRole: Bool {
+        (session.hostProfile?.user?.role ?? "").lowercased() == "admin"
+    }
 
     private var postURL: String {
         credential?["resolvedUrl"]?.text
@@ -2849,6 +2869,44 @@ private struct RoutineDetailView: View {
                             )
                             .font(.system(size: 11.5))
                             .foregroundStyle(p.textMuted)
+                        }
+                    }
+                    .padding(14)
+                }
+
+                // 无人值守审批策略
+                sectionTitle(L10n.t("无人值守审批策略", "Unattended Approval Policy"), palette: p)
+                RokBotCardGroup {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(systemName: unattendedPolicy == .allowAll ? "exclamationmark.triangle.fill" : "checkmark.shield")
+                                .font(.system(size: 15))
+                                .foregroundStyle(unattendedPolicy == .allowAll ? p.warning : p.blueAccent)
+                            Text(unattendedPolicy.label(isChinese: L10n.isChinese))
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(p.textPrimary)
+                            Spacer()
+                        }
+                        Text(unattendedPolicy.descriptionText(isChinese: L10n.isChinese))
+                            .font(.system(size: 13))
+                            .foregroundStyle(p.textSecondary)
+                        if unattendedPolicy == .allowAll {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(p.warning)
+                                    .padding(.top, 2)
+                                Text(L10n.t(
+                                    "高危选项：运行期间将自动放行全部需审批操作（仅管理员可配置）。",
+                                    "High risk: automatically approves all gated actions during unattended runs (admin-only)."
+                                ))
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.textPrimary)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(p.warning.opacity(scheme == .dark ? 0.16 : 0.10))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                     }
                     .padding(14)
@@ -3158,7 +3216,7 @@ private struct RoutineDetailView: View {
             }
         }
         .sheet(isPresented: $showEditor) {
-            RoutineEditorSheet(vm: vm, existing: item)
+            RoutineEditorSheet(vm: vm, existing: item, isAdmin: isAdminRole)
         }
         .confirmationDialog(
             L10n.t("删除例行任务？", "Delete Routine?"),
@@ -3494,6 +3552,7 @@ private struct RoutineDetailView: View {
 private struct RoutineEditorSheet: View {
     @Bindable var vm: BotDetailViewModel
     let existing: JSONValue?
+    let isAdmin: Bool
     var onCreated: ((JSONValue) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -3504,6 +3563,7 @@ private struct RoutineEditorSheet: View {
     @State private var visual = VisualCronState()
     @State private var advancedExpanded = false
     @State private var selectedTimeZone = TimeZone.current.identifier
+    @State private var unattendedPolicy: RoutineUnattendedPolicy = .ask
     @State private var prompt = ""
     @State private var enabled = true
     @State private var isSaving = false
@@ -3550,6 +3610,55 @@ private struct RoutineEditorSheet: View {
                     )
                 } else {
                     triggerFallbackSection
+                }
+
+                Section(L10n.t("无人值守审批策略", "Unattended Approval Policy")) {
+                    if !isAdmin && unattendedPolicy == .allowAll {
+                        HStack {
+                            Text(L10n.t("当前策略", "Current Policy"))
+                            Spacer()
+                            Text(RoutineUnattendedPolicy.allowAll.label(isChinese: L10n.isChinese))
+                                .foregroundStyle(p.warning)
+                                .font(.callout)
+                        }
+                        Button(L10n.t("切换为安全策略（ask）", "Switch to ask")) {
+                            unattendedPolicy = .ask
+                        }
+                        .font(.callout)
+                    } else {
+                        Picker(
+                            L10n.t("审批策略", "Policy"),
+                            selection: Binding(
+                                get: { unattendedPolicy },
+                                set: { unattendedPolicy = $0 }
+                            )
+                        ) {
+                            ForEach(RoutineUnattendedPolicy.availablePolicies(isAdmin: isAdmin), id: \.self) { option in
+                                Text(option.label(isChinese: L10n.isChinese)).tag(option)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    }
+
+                    Text(unattendedPolicy.descriptionText(isChinese: L10n.isChinese))
+                        .font(.caption)
+                        .foregroundStyle(p.textSecondary)
+
+                    if unattendedPolicy == .allowAll {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(p.warning)
+                                .padding(.top, 2)
+                            Text(RoutineUnattendedPolicy.riskWarning(isAdmin: isAdmin, isChinese: L10n.isChinese))
+                                .font(.caption)
+                                .foregroundStyle(p.textPrimary)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(p.warning.opacity(scheme == .dark ? 0.16 : 0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
                 }
 
                 Section(L10n.t("执行提示词", "Prompt")) {
@@ -3621,9 +3730,11 @@ private struct RoutineEditorSheet: View {
             if let tz = routineTimeZoneId(for: existing), !tz.isEmpty {
                 selectedTimeZone = tz
             }
+            unattendedPolicy = RoutineUnattendedPolicy.normalize(existing["unattendedPolicy"]?.text)
             prompt = existing["prompt"]?.text ?? ""
             enabled = existing["enabled"]?.bool ?? true
         } else {
+            unattendedPolicy = .ask
             let parsedVisual = RoutineScheduleFormatter.parseCronToVisual(cron)
             visual = parsedVisual
             advancedExpanded = parsedVisual.frequency == .custom
@@ -3638,6 +3749,7 @@ private struct RoutineEditorSheet: View {
             ? RoutineScheduleFormatter.normalizeMacro(baseCron)
             : ""
         let effectiveTimeZone = triggerType == "cron" ? selectedTimeZone : nil
+        let policyToSend: String? = (!isAdmin && unattendedPolicy == .allowAll) ? nil : unattendedPolicy.rawValue
         Task {
             defer { isSaving = false }
             if let id = existing?["id"]?.text {
@@ -3648,7 +3760,8 @@ private struct RoutineEditorSheet: View {
                     cron: effectiveCron,
                     enabled: enabled,
                     triggerType: triggerType,
-                    timeZone: effectiveTimeZone
+                    timeZone: effectiveTimeZone,
+                    unattendedPolicy: policyToSend
                 )
                 dismiss()
             } else {
@@ -3658,7 +3771,8 @@ private struct RoutineEditorSheet: View {
                     cron: effectiveCron,
                     triggerType: triggerType,
                     enabled: enabled,
-                    timeZone: effectiveTimeZone
+                    timeZone: effectiveTimeZone,
+                    unattendedPolicy: policyToSend
                 )
                 dismiss()
                 if let created {

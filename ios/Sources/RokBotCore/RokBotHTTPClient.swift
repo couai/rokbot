@@ -1938,7 +1938,8 @@ public actor RokBotHTTPClient {
         cron: String,
         triggerType: String = "cron",
         enabled: Bool = true,
-        timeZone: String? = nil
+        timeZone: String? = nil,
+        unattendedPolicy: String? = nil
     ) async throws -> JSONValue {
         var automation: [String: JSONValue] = [
             "name": .string(name),
@@ -1949,6 +1950,9 @@ public actor RokBotHTTPClient {
         ]
         if let timeZone, !timeZone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             automation["timeZone"] = .string(timeZone)
+        }
+        if let unattendedPolicy, !unattendedPolicy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            automation["unattendedPolicy"] = .string(unattendedPolicy.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return try await rpc("createAgentAutomation", args: .object([
             "id": .string(id),
@@ -1964,7 +1968,8 @@ public actor RokBotHTTPClient {
         cron: String,
         enabled: Bool,
         triggerType: String = "cron",
-        timeZone: String? = nil
+        timeZone: String? = nil,
+        unattendedPolicy: String? = nil
     ) async throws {
         var automation: [String: JSONValue] = [
             "id": .string(automationId),
@@ -1976,6 +1981,9 @@ public actor RokBotHTTPClient {
         ]
         if let timeZone, !timeZone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             automation["timeZone"] = .string(timeZone)
+        }
+        if let unattendedPolicy, !unattendedPolicy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            automation["unattendedPolicy"] = .string(unattendedPolicy.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         _ = try await rpc("updateAgentAutomation", args: .object([
             "id": .string(id),
