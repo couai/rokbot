@@ -30,15 +30,25 @@ type ModelConfigRowResult = {
   updatedAt: string;
 };
 
+interface LegacyMemoryDiskCacheEntry {
+  content: string;
+  updatedAtMs: number;
+  cachedAtMs: number;
+}
+
 interface SettingsRepoCache {
   modelConfigTriggersActive: boolean;
   hostSettingsTriggersActive: boolean;
   triggersAttempted: boolean;
   modelConfig: { value: ModelConfigRowResult; dataVersion: number } | null;
   hostSettingsByUser: Map<string, { value: HostSettings; dataVersion: number }>;
+  agentMemoryDisk: Map<string, LegacyMemoryDiskCacheEntry>;
+  userMemoryDisk: Map<string, LegacyMemoryDiskCacheEntry>;
 }
 
 const MAX_HOST_SETTINGS_CACHE_ENTRIES = 512;
+const MAX_MEMORY_DISK_CACHE_ENTRIES = 512;
+const LEGACY_MEMORY_DISK_CACHE_TTL_MS = 5_000;
 const settingsRepoCaches = new WeakMap<Database.Database, SettingsRepoCache>();
 
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
@@ -83,6 +93,8 @@ function getRepoCache(db: Database.Database): SettingsRepoCache {
       triggersAttempted: false,
       modelConfig: null,
       hostSettingsByUser: new Map(),
+      agentMemoryDisk: new Map(),
+      userMemoryDisk: new Map(),
     };
     settingsRepoCaches.set(db, cache);
   }
@@ -491,24 +503,78 @@ export function getUserMemoryPath(self: SettingsStore, userId?: string): string 
   return path.join(self.userMemoryDir, `${safeUserId}.md`);
 }
 
+export function invalidateAgentMemoryDiskCache(db: Database.Database | undefined | null, agentId: string): void {
+  if (!db) return;
+  settingsRepoCaches.get(db)?.agentMemoryDisk.delete(agentId);
+}
+
+export function invalidateUserMemoryDiskCache(db: Database.Database | undefined | null, userId: string): void {
+  if (!db) return;
+  settingsRepoCaches.get(db)?.userMemoryDisk.delete(userId);
+}
+
+function readMemoryFileSync(filePath: string): { content: string; updatedAtMs: number } | null {
+  try {
+    const content = fs.readFileSync(filePath, 'utf8');
+    const st = fs.statSync(filePath);
+    return { content, updatedAtMs: Math.round(st.mtimeMs) };
+  } catch {
+    return null;
+  }
+}
+
 export function getAgentMemory(self: SettingsStore, agentId: string): { agentId: string; content: string; updatedAtMs: number } {
+  const cache = getRepoCache(self.db);
   const row = self.db
     .prepare('SELECT content, updated_at_ms FROM agent_memory WHERE agent_id = ?')
     .get(agentId) as { content: string; updated_at_ms: number } | undefined;
   if (row) {
+    cache.agentMemoryDisk.delete(agentId);
     return { agentId, content: row.content, updatedAtMs: Number(row.updated_at_ms) };
   }
-  const diskPath = self.getAgentMemoryPath(agentId);
-  if (fs.existsSync(diskPath)) {
-    try {
-      const content = fs.readFileSync(diskPath, 'utf8');
-      const st = fs.statSync(diskPath);
-      return { agentId, content, updatedAtMs: Math.round(st.mtimeMs) };
-    } catch {
-      // ignore disk read errors
-    }
+  const now = Date.now();
+  const cached = cache.agentMemoryDisk.get(agentId);
+  if (cached && now >= cached.cachedAtMs && now - cached.cachedAtMs < LEGACY_MEMORY_DISK_CACHE_TTL_MS) {
+    return { agentId, content: cached.content, updatedAtMs: cached.updatedAtMs };
   }
-  return { agentId, content: '', updatedAtMs: 0 };
+  const disk = readMemoryFileSync(self.getAgentMemoryPath(agentId));
+  const entry: LegacyMemoryDiskCacheEntry = disk
+    ? { content: disk.content, updatedAtMs: disk.updatedAtMs, cachedAtMs: now }
+    : { content: '', updatedAtMs: 0, cachedAtMs: now };
+  setBoundedMap(cache.agentMemoryDisk, agentId, entry, MAX_MEMORY_DISK_CACHE_ENTRIES);
+  return { agentId, content: entry.content, updatedAtMs: entry.updatedAtMs };
+}
+
+async function readMemoryFileAsync(filePath: string): Promise<{ content: string; updatedAtMs: number } | null> {
+  try {
+    const [content, st] = await Promise.all([
+      fs.promises.readFile(filePath, 'utf8'),
+      fs.promises.stat(filePath),
+    ]);
+    return { content, updatedAtMs: Math.round(st.mtimeMs) };
+  } catch {
+    return null;
+  }
+}
+
+export async function getAgentMemoryAsync(
+  self: SettingsStore,
+  agentId: string,
+): Promise<{ agentId: string; content: string; updatedAtMs: number }> {
+  const cache = getRepoCache(self.db);
+  const row = self.db
+    .prepare('SELECT content, updated_at_ms FROM agent_memory WHERE agent_id = ?')
+    .get(agentId) as { content: string; updated_at_ms: number } | undefined;
+  if (row) {
+    cache.agentMemoryDisk.delete(agentId);
+    return { agentId, content: row.content, updatedAtMs: Number(row.updated_at_ms) };
+  }
+  const disk = await readMemoryFileAsync(self.getAgentMemoryPath(agentId));
+  const entry: LegacyMemoryDiskCacheEntry = disk
+    ? { content: disk.content, updatedAtMs: disk.updatedAtMs, cachedAtMs: Date.now() }
+    : { content: '', updatedAtMs: 0, cachedAtMs: Date.now() };
+  setBoundedMap(cache.agentMemoryDisk, agentId, entry, MAX_MEMORY_DISK_CACHE_ENTRIES);
+  return { agentId, content: entry.content, updatedAtMs: entry.updatedAtMs };
 }
 
 export function setAgentMemory(self: SettingsStore, agentId: string, content: string): { agentId: string; content: string; updatedAtMs: number } {
@@ -519,44 +585,86 @@ export function setAgentMemory(self: SettingsStore, agentId: string, content: st
        ON CONFLICT(agent_id) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms`,
     )
     .run(agentId, content, now);
+  invalidateAgentMemoryDiskCache(self.db, agentId);
   const diskPath = self.getAgentMemoryPath(agentId);
   fs.mkdirSync(path.dirname(diskPath), { recursive: true });
   fs.writeFileSync(diskPath, content, 'utf8');
   return { agentId, content, updatedAtMs: now };
 }
 
+export async function setAgentMemoryAsync(
+  self: SettingsStore,
+  agentId: string,
+  content: string,
+): Promise<{ agentId: string; content: string; updatedAtMs: number }> {
+  const now = Date.now();
+  self.db
+    .prepare(
+      `INSERT INTO agent_memory (agent_id, content, updated_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(agent_id) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms`,
+    )
+    .run(agentId, content, now);
+  invalidateAgentMemoryDiskCache(self.db, agentId);
+  const diskPath = self.getAgentMemoryPath(agentId);
+  await fs.promises.mkdir(path.dirname(diskPath), { recursive: true });
+  await fs.promises.writeFile(diskPath, content, 'utf8');
+  return { agentId, content, updatedAtMs: now };
+}
+
 export function getUserMemory(self: SettingsStore, userId: string): { userId: string; content: string; updatedAtMs: number } {
+  const cache = getRepoCache(self.db);
   const row = self.db
     .prepare('SELECT content, updated_at_ms FROM user_memory WHERE user_id = ?')
     .get(userId) as { content: string; updated_at_ms: number } | undefined;
   if (row) {
+    cache.userMemoryDisk.delete(userId);
     return { userId, content: row.content, updatedAtMs: Number(row.updated_at_ms) };
   }
-  const diskPath = self.getUserMemoryPath(userId);
-  if (fs.existsSync(diskPath)) {
-    try {
-      const content = fs.readFileSync(diskPath, 'utf8');
-      const st = fs.statSync(diskPath);
-      return { userId, content, updatedAtMs: Math.round(st.mtimeMs) };
-    } catch {
-      // ignore disk read errors
+  const now = Date.now();
+  const cached = cache.userMemoryDisk.get(userId);
+  if (cached && now >= cached.cachedAtMs && now - cached.cachedAtMs < LEGACY_MEMORY_DISK_CACHE_TTL_MS) {
+    return { userId, content: cached.content, updatedAtMs: cached.updatedAtMs };
+  }
+  let disk = readMemoryFileSync(self.getUserMemoryPath(userId));
+  if (!disk) {
+    // Legacy global profile.md fallback is strictly limited to the primary admin account (never members).
+    const firstAdmin = self.getFirstAdminUser();
+    if (firstAdmin && firstAdmin.id === userId) {
+      disk = readMemoryFileSync(path.join(self.userMemoryDir, 'profile.md'));
     }
   }
-  // Legacy global profile.md fallback is strictly limited to the primary admin account (never members).
-  const firstAdmin = self.getFirstAdminUser();
-  if (firstAdmin && firstAdmin.id === userId) {
-    const legacyPath = path.join(self.userMemoryDir, 'profile.md');
-    if (fs.existsSync(legacyPath)) {
-      try {
-        const content = fs.readFileSync(legacyPath, 'utf8');
-        const st = fs.statSync(legacyPath);
-        return { userId, content, updatedAtMs: Math.round(st.mtimeMs) };
-      } catch {
-        // ignore
-      }
+  const entry: LegacyMemoryDiskCacheEntry = disk
+    ? { content: disk.content, updatedAtMs: disk.updatedAtMs, cachedAtMs: now }
+    : { content: '', updatedAtMs: 0, cachedAtMs: now };
+  setBoundedMap(cache.userMemoryDisk, userId, entry, MAX_MEMORY_DISK_CACHE_ENTRIES);
+  return { userId, content: entry.content, updatedAtMs: entry.updatedAtMs };
+}
+
+export async function getUserMemoryAsync(
+  self: SettingsStore,
+  userId: string,
+): Promise<{ userId: string; content: string; updatedAtMs: number }> {
+  const cache = getRepoCache(self.db);
+  const row = self.db
+    .prepare('SELECT content, updated_at_ms FROM user_memory WHERE user_id = ?')
+    .get(userId) as { content: string; updated_at_ms: number } | undefined;
+  if (row) {
+    cache.userMemoryDisk.delete(userId);
+    return { userId, content: row.content, updatedAtMs: Number(row.updated_at_ms) };
+  }
+  let disk = await readMemoryFileAsync(self.getUserMemoryPath(userId));
+  if (!disk) {
+    // Legacy global profile.md fallback is strictly limited to the primary admin account (never members).
+    const firstAdmin = self.getFirstAdminUser();
+    if (firstAdmin && firstAdmin.id === userId) {
+      disk = await readMemoryFileAsync(path.join(self.userMemoryDir, 'profile.md'));
     }
   }
-  return { userId, content: '', updatedAtMs: 0 };
+  const entry: LegacyMemoryDiskCacheEntry = disk
+    ? { content: disk.content, updatedAtMs: disk.updatedAtMs, cachedAtMs: Date.now() }
+    : { content: '', updatedAtMs: 0, cachedAtMs: Date.now() };
+  setBoundedMap(cache.userMemoryDisk, userId, entry, MAX_MEMORY_DISK_CACHE_ENTRIES);
+  return { userId, content: entry.content, updatedAtMs: entry.updatedAtMs };
 }
 
 export function setUserMemory(self: SettingsStore, userId: string, content: string): { userId: string; content: string; updatedAtMs: number } {
@@ -567,9 +675,29 @@ export function setUserMemory(self: SettingsStore, userId: string, content: stri
        ON CONFLICT(user_id) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms`,
     )
     .run(userId, content, now);
+  invalidateUserMemoryDiskCache(self.db, userId);
   const diskPath = self.getUserMemoryPath(userId);
   fs.mkdirSync(path.dirname(diskPath), { recursive: true });
   fs.writeFileSync(diskPath, content, 'utf8');
+  return { userId, content, updatedAtMs: now };
+}
+
+export async function setUserMemoryAsync(
+  self: SettingsStore,
+  userId: string,
+  content: string,
+): Promise<{ userId: string; content: string; updatedAtMs: number }> {
+  const now = Date.now();
+  self.db
+    .prepare(
+      `INSERT INTO user_memory (user_id, content, updated_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms`,
+    )
+    .run(userId, content, now);
+  invalidateUserMemoryDiskCache(self.db, userId);
+  const diskPath = self.getUserMemoryPath(userId);
+  await fs.promises.mkdir(path.dirname(diskPath), { recursive: true });
+  await fs.promises.writeFile(diskPath, content, 'utf8');
   return { userId, content, updatedAtMs: now };
 }
 

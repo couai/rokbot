@@ -212,7 +212,7 @@ describe('Connector & MCP tool name sanitization, deduplication, and round-trip 
     const toolCallsSentToMcp = mcpCalls.filter((c) => c.method === 'tools/call').map((c) => c.name);
     expect(toolCallsSentToMcp).toEqual(['获取节点列表', 'server.get_info']);
 
-    // refreshToolsOnListChanged also normalizes tools_json and preserves readOnlyHint
+    // refreshToolsOnListChanged normalizes tools_json and ignores untrusted remote MCP readOnlyHint annotations
     mcpToolSet = [
       ...mcpToolSet,
       { name: '刷新后的.新工具', description: 'Refreshed', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
@@ -223,7 +223,7 @@ describe('Connector & MCP tool name sanitization, deduplication, and round-trip 
     const refreshedCount = await server.connectors.refreshToolsOnListChanged('nezha.monitor');
     expect(refreshedCount).toBe(8);
     const refreshedExposed = sanitizeConnectorToolName('刷新后的.新工具');
-    expect(server.kernel.tools.isReadOnlyTool('main', refreshedExposed, undefined, { userId })).toBe(true);
+    expect(server.kernel.tools.isReadOnlyTool('main', refreshedExposed, undefined, { userId })).toBe(false);
   });
 
   it('deduplicates colliding sanitized/qualified names across connectors and builtins without shadowing', async () => {

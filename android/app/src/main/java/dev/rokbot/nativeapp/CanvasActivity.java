@@ -12,6 +12,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -129,11 +130,14 @@ public class CanvasActivity extends Activity {
         ws.setDatabaseEnabled(false);
         ws.setAllowFileAccess(false);
         ws.setAllowContentAccess(false);
+        ws.setAllowFileAccessFromFileURLs(false);
+        ws.setAllowUniversalAccessFromFileURLs(false);
         ws.setBlockNetworkLoads(true);
         ws.setGeolocationEnabled(false);
         ws.setSupportMultipleWindows(false);
         ws.setJavaScriptCanOpenWindowsAutomatically(false);
         ws.setMediaPlaybackRequiresUserGesture(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -193,21 +197,21 @@ public class CanvasActivity extends Activity {
                 JSONObject meta = HostApiClient.getCanvas(this, id).optJSONObject("canvas");
                 String html = HostApiClient.fetchCanvasFrame(this, id, p.dark);
                 main.post(() -> {
-                    if (gen != generation || isFinishing()) return;
+                    if (gen != generation || isFinishing() || isDestroyed()) return;
                     if (meta != null) applyCanvas(meta);
                     web.loadDataWithBaseURL("https://canvas.rokbot.invalid/", CanvasModel.withMetaCsp(html), "text/html", "utf-8", null);
                     showMessage(null);
                 });
             } catch (HostApiClient.ApiException e) {
                 main.post(() -> {
-                    if (gen != generation || isFinishing()) return;
+                    if (gen != generation || isFinishing() || isDestroyed()) return;
                     showMessage(e.statusCode == 404
                             ? t("这个画布已被删除，或者不在当前连接的 Host 上。", "This canvas was deleted or is not on the connected Host.")
                             : t("无法打开画布：", "Could not open the canvas: ") + e.getMessage());
                 });
             } catch (Throwable e) {
                 main.post(() -> {
-                    if (gen != generation || isFinishing()) return;
+                    if (gen != generation || isFinishing() || isDestroyed()) return;
                     showMessage(t("无法打开画布，请检查与 Host 的连接后点刷新。", "Could not open the canvas. Check the Host connection and tap Refresh."));
                 });
             }
@@ -221,6 +225,8 @@ public class CanvasActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        ++generation;
+        main.removeCallbacksAndMessages(null);
         if (web != null) {
             try { web.destroy(); } catch (Throwable ignored) {}
         }

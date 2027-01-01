@@ -449,10 +449,12 @@ export class AutomationScheduler {
             startedAtMs: now,
             settled: false,
           };
+          const ownerMeta = this.resolveRunOwner(agentId);
           const runContext: AutomationRunContext = {
             runId,
             automationId: id,
             automationName: name,
+            trigger: 'cron',
             startedAtMs: now,
             runTimeoutMs: this.runTimeoutMs,
             unattendedPolicy: normalizeUnattendedPolicy(row.unattended_policy),
@@ -466,6 +468,7 @@ export class AutomationScheduler {
                 return [];
               }
             })(),
+            ...ownerMeta,
           };
           this.registerInFlightRun(run);
           let triggerPromise: Promise<string | void>;
@@ -502,6 +505,14 @@ export class AutomationScheduler {
 
   listAll(ownerUserId?: string, opts?: { includePlugin?: boolean }) {
     return listAllAutomations(this.db, ownerUserId, opts).map((r) => this.mapAutomation(r));
+  }
+
+  private resolveRunOwner(agentId: string): { ownerUserId?: string; ownerRole?: 'admin' | 'member' } {
+    const agent = this.db.getAgentRecord?.(agentId);
+    if (!agent?.ownerUserId) return {};
+    const user = this.db.getUserById?.(agent.ownerUserId);
+    const ownerRole: 'admin' | 'member' = user?.role === 'admin' ? 'admin' : 'member';
+    return { ownerUserId: agent.ownerUserId, ownerRole };
   }
 
   private ensureInboundWebhookRow(agentId: string, automationId: string, name: string): { id: string; secret: string } {
@@ -623,7 +634,9 @@ export class AutomationScheduler {
     if (!auto) return null;
     const hook = this.ensureInboundWebhookRow(agentId, automationId, auto.name);
     const current = this.readWebhookMeta(hook.id);
-    return updateWebhookConfig(this.db, automationId, hook, current, patch);
+    const ownerId = this.db.getAgentRecord(agentId)?.ownerUserId;
+    const allowLocalhost = ownerId ? this.db.getUserById(ownerId)?.role === 'admin' : false;
+    return updateWebhookConfig(this.db, automationId, hook, current, patch, { allowLocalhost });
   }
 
   rotateWebhookSecret(agentId: string, automationId: string): AutomationWebhookCredentialResult | null {
@@ -662,16 +675,27 @@ export class AutomationScheduler {
         startedAtMs: now,
         settled: false,
       };
+      const contextTrigger: AutomationRunContext['trigger'] =
+        trig === 'webhook' || trig === 'webhook-test' || Boolean(payloadSummary)
+          ? 'webhook'
+          : trig === 'cron'
+            ? 'cron'
+            : trig === 'event'
+              ? 'event'
+              : 'manual';
+      const ownerMeta = this.resolveRunOwner(agentId);
       const runContext: AutomationRunContext = {
         runId,
         automationId,
         automationName: auto.name,
+        trigger: contextTrigger,
         startedAtMs: now,
         runTimeoutMs: this.runTimeoutMs,
         unattendedPolicy: normalizeUnattendedPolicy(auto.unattendedPolicy),
         ...(Array.isArray(auto.extraAllowedTools) && auto.extraAllowedTools.length > 0
           ? { extraAllowedTools: auto.extraAllowedTools }
           : {}),
+        ...ownerMeta,
       };
       this.registerInFlightRun(run);
       let triggerPromise: Promise<string | void>;

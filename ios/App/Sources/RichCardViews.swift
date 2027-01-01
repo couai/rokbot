@@ -217,7 +217,8 @@ struct CalendarEventCardView: View {
                 }
                 .buttonStyle(.plain)
 
-                if let urlStr = data.url, let url = URL(string: urlStr) {
+                if let urlStr = data.url,
+                   let url = ChatViewModel.safeExternalOpenURL(URL(string: urlStr)) {
                     Button {
                         RokBotHaptics.tick()
                         openURL(url)
@@ -607,7 +608,8 @@ struct TravelPlaceCardView: View {
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(Color.orange)
                             }
-                            if let urlStr = item.url, let url = URL(string: urlStr) {
+                            if let urlStr = item.url,
+                               let url = ChatViewModel.safeExternalOpenURL(URL(string: urlStr)) {
                                 Button {
                                     RokBotHaptics.tick()
                                     openURL(url)
@@ -672,7 +674,8 @@ struct XPostCardView: View {
                     }
                 }
                 Spacer()
-                if let urlStr = data.url, let url = URL(string: urlStr) {
+                if let urlStr = data.url,
+                   let url = ChatViewModel.safeExternalOpenURL(URL(string: urlStr)) {
                     Button {
                         RokBotHaptics.tick()
                         openURL(url)
@@ -808,7 +811,8 @@ struct McpAppCardView: View {
                 }
             }
 
-            if let urlStr = data.url, let url = URL(string: urlStr) {
+            if let urlStr = data.url,
+               let url = ChatViewModel.safeExternalOpenURL(URL(string: urlStr)) {
                 HStack {
                     Spacer()
                     Button {

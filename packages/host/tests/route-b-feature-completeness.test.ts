@@ -526,6 +526,10 @@ describe('Route B feature completeness', () => {
     });
     const { server, client } = await bootServer(mock.url);
     const { agent } = await client.createAgent({ name: 'KickoffTestBot' });
+    server.connectors.setBotToolPermissions(agent.id, {
+      mode: 'custom',
+      tools: { box_browser_navigate: 'allow' },
+    });
     await client.sendPrompt({ agentId: agent.id, clientNonce: 'kick-1', prompt: '打开网页看看' });
     await server.kernel.drainAgent(agent.id);
 

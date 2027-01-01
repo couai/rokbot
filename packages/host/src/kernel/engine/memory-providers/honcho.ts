@@ -2,8 +2,15 @@ import type { ExternalMemoryProviderConfig, ExternalMemoryProviderKind } from '@
 import type { DnsLookupFn } from '../../../util/ssrf.js';
 import { resolveBaseUrl } from './config.js';
 import { scopeAllowedForWrite } from './persistence.js';
-import { effectiveScopeForQuery, extractHitsFromArray, mergeScopedHits } from './recall.js';
-import { safeJsonRequest, type FetchFn } from './transport.js';
+import {
+  effectiveScopeForQuery,
+  extractHitsFromArray,
+  mergeScopedHits,
+  resolveScopedOutcomes,
+  runScopedRecallBranch,
+  type ScopedRecallOutcome,
+} from './recall.js';
+import { errorTagFromException, safeJsonRequest, type FetchFn } from './transport.js';
 import type { ExternalMemoryHit, ExternalMemoryProviderAdapter } from './types.js';
 
 export class HonchoAdapter implements ExternalMemoryProviderAdapter {
@@ -41,6 +48,7 @@ export class HonchoAdapter implements ExternalMemoryProviderAdapter {
         body: { query: 'ping', limit: 1 },
         timeoutMs: this.config.timeoutMs,
         allowLocalhost: this.config.allowLocalhost,
+        allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
         signal,
         fetchImpl: this.fetchImpl,
         lookupFn: this.lookupFn,
@@ -60,12 +68,16 @@ export class HonchoAdapter implements ExternalMemoryProviderAdapter {
     }
   }
 
-  async recall(params: Parameters<ExternalMemoryProviderAdapter['recall']>[0]): Promise<ExternalMemoryHit[]> {
+  private async runRecallRequest(
+    params: Parameters<ExternalMemoryProviderAdapter['recall']>[0],
+    opts?: { isPrefetch?: boolean },
+  ): Promise<ExternalMemoryHit[]> {
     const effScope = effectiveScopeForQuery(params.scope, this.config.scopePolicy);
     if (!effScope) return [];
-    try {
-      const ws = encodeURIComponent(this.config.namespace || 'rokbot');
-      const runRecall = async (peerScope: 'agent' | 'user', rawId: string): Promise<ExternalMemoryHit[]> => {
+    const ws = encodeURIComponent(this.config.namespace || 'rokbot');
+    const branchTimeoutMs = opts?.isPrefetch ? params.timeoutMs : undefined;
+    const runRecall = async (peerScope: 'agent' | 'user', rawId: string): Promise<ScopedRecallOutcome> => {
+      try {
         const peer = encodeURIComponent(this.peerIdFor(peerScope, rawId));
         const res = await safeJsonRequest({
           url: `${this.baseUrl}/v2/workspaces/${ws}/peers/${peer}/search`,
@@ -74,11 +86,13 @@ export class HonchoAdapter implements ExternalMemoryProviderAdapter {
           body: { query: params.query, limit: params.limit },
           timeoutMs: this.config.timeoutMs,
           allowLocalhost: this.config.allowLocalhost,
+          allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
           signal: params.signal,
           fetchImpl: this.fetchImpl,
           lookupFn: this.lookupFn,
         });
-        if (!res.ok) return [];
+        if (res.status === 404) return { status: 'ok', hits: [] };
+        if (!res.ok) return { status: 'error', hits: [] };
         const arr = Array.isArray(res.data)
           ? res.data
           : Array.isArray((res.data as { items?: unknown[]; results?: unknown[] } | null)?.items)
@@ -86,23 +100,36 @@ export class HonchoAdapter implements ExternalMemoryProviderAdapter {
             : Array.isArray((res.data as { results?: unknown[] } | null)?.results)
               ? (res.data as { results: unknown[] }).results
               : [];
-        return extractHitsFromArray(arr, this.kind, params.limit, { scope: peerScope });
-      };
-      if (effScope === 'all') {
-        const [uHits, aHits] = await Promise.all([
-          runRecall('user', params.userId),
-          runRecall('agent', params.agentId),
-        ]);
-        return mergeScopedHits(aHits, uHits, params.limit);
+        return {
+          status: 'ok',
+          hits: extractHitsFromArray(arr, this.kind, params.limit, { scope: peerScope }),
+        };
+      } catch {
+        return { status: 'error', hits: [] };
       }
-      return await runRecall(effScope, effScope === 'agent' ? params.agentId : params.userId);
-    } catch {
-      return [];
+    };
+    if (effScope === 'all') {
+      const [uOutcome, aOutcome] = await Promise.all([
+        runScopedRecallBranch(() => runRecall('user', params.userId), branchTimeoutMs),
+        runScopedRecallBranch(() => runRecall('agent', params.agentId), branchTimeoutMs),
+      ]);
+      resolveScopedOutcomes([uOutcome, aOutcome], { throwOnAllFailed: Boolean(opts?.isPrefetch) });
+      return mergeScopedHits(aOutcome.hits, uOutcome.hits, params.limit);
     }
+    const single = await runScopedRecallBranch(
+      () => runRecall(effScope, effScope === 'agent' ? params.agentId : params.userId),
+      branchTimeoutMs,
+    );
+    resolveScopedOutcomes([single], { throwOnAllFailed: Boolean(opts?.isPrefetch) });
+    return single.hits;
+  }
+
+  async recall(params: Parameters<ExternalMemoryProviderAdapter['recall']>[0]): Promise<ExternalMemoryHit[]> {
+    return this.runRecallRequest(params, { isPrefetch: false });
   }
 
   async prefetch(params: Parameters<NonNullable<ExternalMemoryProviderAdapter['prefetch']>>[0]) {
-    return this.recall(params);
+    return this.runRecallRequest(params, { isPrefetch: true });
   }
 
   async retain(params: Parameters<ExternalMemoryProviderAdapter['retain']>[0]) {
@@ -124,15 +151,49 @@ export class HonchoAdapter implements ExternalMemoryProviderAdapter {
             metadata: { source: 'rokbot', scope: params.scope, category: it.category },
           })),
         },
-        timeoutMs: this.config.timeoutMs,
+        timeoutMs: this.config.retainTimeoutMs ?? 60_000,
         allowLocalhost: this.config.allowLocalhost,
+        allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
         signal: params.signal,
         fetchImpl: this.fetchImpl,
         lookupFn: this.lookupFn,
       });
-      return { ok: res.ok, written: res.ok ? params.items.length : 0 };
-    } catch {
-      return { ok: false, written: 0 };
+      return {
+        ok: res.ok,
+        written: res.ok ? params.items.length : 0,
+        ...(!res.ok ? { statusCode: res.status } : {}),
+      };
+    } catch (err) {
+      return { ok: false, written: 0, error: errorTagFromException(err) };
+    }
+  }
+
+  async forgetOwner(params: Parameters<NonNullable<ExternalMemoryProviderAdapter['forgetOwner']>>[0]) {
+    if (!scopeAllowedForWrite(params.scope, this.config.scopePolicy)) return { ok: true, deleted: 0 };
+    const ownerId = params.ownerId.trim();
+    if (!ownerId) return { ok: true, deleted: 0 };
+    try {
+      const ws = encodeURIComponent(this.config.namespace || 'rokbot');
+      const peer = encodeURIComponent(this.peerIdFor(params.scope, ownerId));
+      const res = await safeJsonRequest({
+        url: `${this.baseUrl}/v2/workspaces/${ws}/peers/${peer}`,
+        method: 'DELETE',
+        headers: this.headers(),
+        timeoutMs: this.config.timeoutMs,
+        allowLocalhost: this.config.allowLocalhost,
+        allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
+        signal: params.signal,
+        fetchImpl: this.fetchImpl,
+        lookupFn: this.lookupFn,
+      });
+      if (res.status === 404) return { ok: true, deleted: 0, statusCode: 404 };
+      return {
+        ok: res.ok,
+        deleted: res.ok ? 1 : 0,
+        ...(!res.ok ? { statusCode: res.status } : {}),
+      };
+    } catch (err) {
+      return { ok: false, deleted: 0, error: err instanceof Error ? err.name : 'unknown_error' };
     }
   }
 

@@ -11,6 +11,7 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
+import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.HostSettings
@@ -146,6 +147,9 @@ interface TranscriptCacheDao {
     @Query("DELETE FROM cached_transcripts WHERE cacheKey = :cacheKey")
     suspend fun deleteTranscript(cacheKey: String)
 
+    @Query("DELETE FROM cached_transcripts WHERE hostId = :hostId")
+    suspend fun deleteForHost(hostId: String)
+
     @Query(
         """
         DELETE FROM cached_transcripts
@@ -170,6 +174,9 @@ interface DraftDao {
 
     @Query("DELETE FROM drafts WHERE draftKey = :draftKey")
     suspend fun deleteDraft(draftKey: String)
+
+    @Query("DELETE FROM drafts WHERE hostId = :hostId")
+    suspend fun deleteForHost(hostId: String)
 }
 
 @Dao
@@ -191,6 +198,9 @@ interface OutboxDao {
 
     @Query("DELETE FROM outbox WHERE hostId = :hostId AND agentId = :agentId")
     suspend fun deleteForAgent(hostId: String, agentId: String)
+
+    @Query("DELETE FROM outbox WHERE hostId = :hostId")
+    suspend fun deleteForHost(hostId: String)
 }
 
 @Dao
@@ -209,6 +219,9 @@ interface SectionCollapseDao {
 
     @Query("DELETE FROM section_collapse WHERE hostId = :hostId AND sectionKey = :sectionKey")
     suspend fun deleteSectionByKey(hostId: String, sectionKey: String)
+
+    @Query("DELETE FROM section_collapse WHERE hostId = :hostId")
+    suspend fun deleteForHost(hostId: String)
 }
 
 @Database(
@@ -230,7 +243,13 @@ abstract class LocalCacheDb : RoomDatabase() {
     abstract fun sectionCollapseDao(): SectionCollapseDao
 
     suspend fun clearHostCache(hostId: String) {
-        homeSnapshotDao().deleteForHost(hostId)
+        withTransaction {
+            homeSnapshotDao().deleteForHost(hostId)
+            transcriptCacheDao().deleteForHost(hostId)
+            draftDao().deleteForHost(hostId)
+            outboxDao().deleteForHost(hostId)
+            sectionCollapseDao().deleteForHost(hostId)
+        }
     }
 
     companion object {
@@ -681,6 +700,16 @@ object ChatReadStateStore {
             val map = readMapLocked(context, hostId)
             if (map.remove(agentId) != null) {
                 writeMapLocked(context, hostId, map)
+            }
+        }
+    }
+
+    fun clearHost(context: Context, hostId: String) {
+        val key = hostId.ifBlank { "default" }
+        synchronized(lock) {
+            memoryByHost.remove(key)
+            runCatching {
+                Storage.setStringPrefAsync(context, prefKey(key), null)
             }
         }
     }

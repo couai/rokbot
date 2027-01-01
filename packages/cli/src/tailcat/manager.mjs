@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import zlib from 'node:zlib';
-import { validateHostDownloadUrl } from '../lib/host-runtime.mjs';
+import { extractTarGzSafe, validateHostDownloadUrl } from '../lib/host-runtime.mjs';
 import { capture, CliError, commandExists, ensurePrivateDir, fail, safeJsonParse, writePrivateFile } from '../lib/util.mjs';
 import { probeTailcatLink } from './probe.mjs';
 import { probeStunNat } from './stun.mjs';
@@ -78,39 +78,6 @@ export function parseSha256Sums(text) {
     }
   }
   return map;
-}
-
-function parseTarOctal(buf) {
-  const str = buf.toString('ascii').replace(/\0.*$/, '').trim();
-  return str ? Number.parseInt(str, 8) || 0 : 0;
-}
-
-function extractTarGzSafe(tarGzBuf, destDir) {
-  const tar = zlib.gunzipSync(tarGzBuf, { maxOutputLength: 128 * 1024 * 1024 });
-  fs.mkdirSync(destDir, { recursive: true });
-  const root = path.resolve(destDir);
-  let offset = 0;
-  while (offset + 512 <= tar.length) {
-    const hdr = tar.subarray(offset, offset + 512);
-    offset += 512;
-    if (hdr.every((b) => b === 0)) break;
-    const name = hdr.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
-    const prefix = hdr.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
-    const size = parseTarOctal(hdr.subarray(124, 136));
-    const typeFlag = hdr[156] === 0 ? '0' : String.fromCharCode(hdr[156]);
-    const body = tar.subarray(offset, offset + size);
-    offset += Math.ceil(size / 512) * 512;
-    const rel = (prefix ? `${prefix}/${name}` : name).replace(/\\/g, '/').replace(/^\.\//, '');
-    if (!rel || rel === '.' || rel.startsWith('/') || rel.split('/').includes('..')) continue;
-    const full = path.resolve(root, rel);
-    if (!full.startsWith(root + path.sep)) continue;
-    if (typeFlag === '5') {
-      fs.mkdirSync(full, { recursive: true });
-    } else if (typeFlag === '0') {
-      fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, body);
-    }
-  }
 }
 
 function validateReleaseTag(releaseTag) {
@@ -305,7 +272,7 @@ export async function downloadTailcatBinary({
   try {
     fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
     if (assetName.endsWith('.tar.gz')) {
-      extractTarGzSafe(archiveBuf, tmpDir);
+      await extractTarGzSafe(archiveBuf, tmpDir);
     } else if (assetName.endsWith('.zip')) {
       const zipFile = path.join(tmpDir, assetName);
       const extractDir = path.join(tmpDir, 'out');
@@ -501,23 +468,53 @@ function renderLaunchdPlist({ nodeBin, dir, binary, target, port, label = DEFAUL
 `;
 }
 
-function renderSystemdUnit({ nodeBin, dir, binary, target, port }) {
+function assertSafeSystemdValue(name, value) {
+  const s = String(value ?? '');
+  if (!s) {
+    fail(`Invalid systemd unit ${name}: value must not be empty`, 2);
+  }
+  if (/[\x00-\x1f\x7f"']/.test(s)) {
+    fail(`Invalid systemd unit ${name}: control characters or quotes are not allowed`, 2);
+  }
+  if (s.includes('%')) {
+    fail(`Invalid systemd unit ${name}: "%" specifiers are not allowed`, 2);
+  }
+  return s;
+}
+
+function escapeSystemdQuoted(value) {
+  return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+export function renderSystemdUnit({ nodeBin, dir, binary, target, port }) {
+  const safeNodeBin = assertSafeSystemdValue('nodeBin', nodeBin);
+  const safeDir = assertSafeSystemdValue('dir', dir);
+  const safeBinary = assertSafeSystemdValue('binary', binary);
+  const safeTarget = assertSafeSystemdValue('target', target);
+  const safePortStr = assertSafeSystemdValue('port', port);
+  const portNum = Number(safePortStr);
+  if (!/^\d+$/.test(safePortStr) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    fail(`Invalid systemd unit port: ${safePortStr}`, 2);
+  }
+  const runnerPath = assertSafeSystemdValue('runnerPath', path.join(safeDir, 'runner.mjs'));
+  const logPath = assertSafeSystemdValue('logPath', path.join(safeDir, 'logs', 'tailcat.log'));
+
   return `[Unit]
 Description=RokBot External Tailcat P2P Node
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${nodeBin} ${path.join(dir, 'runner.mjs')}
-Environment="TAILCAT_DIR=${dir}"
-Environment="TAILCAT_BINARY=${binary}"
-Environment="TAILCAT_TARGET=${target}"
-Environment="TAILCAT_PORT=${port}"
+ExecStart="${escapeSystemdQuoted(safeNodeBin)}" "${escapeSystemdQuoted(runnerPath)}"
+Environment="TAILCAT_DIR=${escapeSystemdQuoted(safeDir)}"
+Environment="TAILCAT_BINARY=${escapeSystemdQuoted(safeBinary)}"
+Environment="TAILCAT_TARGET=${escapeSystemdQuoted(safeTarget)}"
+Environment="TAILCAT_PORT=${escapeSystemdQuoted(safePortStr)}"
 Restart=on-failure
 RestartSec=5
 UMask=0077
-StandardOutput=append:${path.join(dir, 'logs', 'tailcat.log')}
-StandardError=append:${path.join(dir, 'logs', 'tailcat.log')}
+StandardOutput=append:${logPath}
+StandardError=append:${logPath}
 
 [Install]
 WantedBy=default.target
@@ -585,6 +582,10 @@ export function installExternalTailcat({
   installService = false,
   searchSystem = true,
 } = {}) {
+  const validatedTarget = validateTailcatTarget(target);
+  const validatedPort = validateTailcatPort(port);
+  validateTailcatRelayAndDerp(relay, derpMapURL);
+
   const p = tailcatPaths(dir);
   if (binaryPath && !isExecutableFile(binaryPath)) {
     fail(`指定的 rokbot-tailcat 二进制不存在或不可执行：${binaryPath}`, 2);
@@ -616,10 +617,10 @@ export function installExternalTailcat({
   const nextCfg = {
     version: 1,
     enabled: existing.enabled !== undefined ? existing.enabled : true,
-    target,
-    port: Number(port) || DEFAULT_TAILCAT_PORT,
-    relay: relay || existing.relay || '',
-    derpMapURL: derpMapURL || existing.derpMapURL || '',
+    target: validatedTarget,
+    port: validatedPort,
+    relay: derpMapURL ? '' : (relay || existing.relay || ''),
+    derpMapURL: relay ? '' : (derpMapURL || existing.derpMapURL || ''),
     identity: existing.identity ?? null,
   };
   writePrivateFile(p.configFile, `${JSON.stringify(nextCfg, null, 2)}\n`);
@@ -727,19 +728,23 @@ export async function startExternalTailcat({ dir = defaultTailcatDir(), binaryPa
     }
     ensurePrivateDir(p.logsDir);
     const logFd = fs.openSync(p.logFile, 'a', 0o600);
-    const child = spawn(process.execPath, [p.runnerFile], {
-      cwd: p.root,
-      detached: true,
-      stdio: ['ignore', logFd, logFd],
-      env: {
-        ...process.env,
-        TAILCAT_DIR: p.root,
-        TAILCAT_BINARY: resolvedBin,
-        TAILCAT_TARGET: cfg.target || DEFAULT_TAILCAT_TARGET,
-        TAILCAT_PORT: String(cfg.port || DEFAULT_TAILCAT_PORT),
-      },
-    });
-    fs.closeSync(logFd);
+    let child;
+    try {
+      child = spawn(process.execPath, [p.runnerFile], {
+        cwd: p.root,
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        env: {
+          ...process.env,
+          TAILCAT_DIR: p.root,
+          TAILCAT_BINARY: resolvedBin,
+          TAILCAT_TARGET: cfg.target || DEFAULT_TAILCAT_TARGET,
+          TAILCAT_PORT: String(cfg.port || DEFAULT_TAILCAT_PORT),
+        },
+      });
+    } finally {
+      if (typeof logFd === 'number' && logFd >= 0) fs.closeSync(logFd);
+    }
     if (!child.pid) fail('启动外部 Tailcat runner 失败');
     writePrivateFile(p.pidFile, `${child.pid}\n`);
     child.unref();
@@ -814,22 +819,85 @@ export async function stopExternalTailcat({ dir = defaultTailcatDir(), disable =
   return getExternalTailcatStatus(p.root);
 }
 
-export async function updateExternalTailcatConfig({ dir = defaultTailcatDir(), relay, derpMapURL, target, port } = {}) {
-  const p = tailcatPaths(dir);
-  ensurePrivateDir(p.stateDir);
-  const cfg = readJsonOrNull(p.configFile) || { version: 1, enabled: true, target: DEFAULT_TAILCAT_TARGET, port: DEFAULT_TAILCAT_PORT, relay: '', derpMapURL: '', identity: null };
+function validateTailcatPort(rawPort, label = 'tailcat 端口') {
+  if (typeof rawPort === 'string') {
+    const trimmed = rawPort.trim();
+    if (!/^[1-9][0-9]{0,4}$/.test(trimmed)) {
+      fail(`无效的 ${label}：${rawPort}（需为 1..65535 的整数）`, 2);
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      fail(`无效的 ${label}：${rawPort}（需为 1..65535 的整数）`, 2);
+    }
+    return parsed;
+  }
+  if (typeof rawPort !== 'number' || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+    fail(`无效的 ${label}：${rawPort}（需为 1..65535 的整数）`, 2);
+  }
+  return rawPort;
+}
+
+function validateTailcatTarget(rawTarget) {
+  if (typeof rawTarget !== 'string' || !rawTarget) {
+    fail('无效的 target 地址（格式 host:port）', 2);
+  }
+  if (/[\x00-\x1f\x7f"'\s%]/.test(rawTarget)) {
+    fail('无效的 target 地址：不允许控制字符、引号、空白或 "%"', 2);
+  }
+  let host = '';
+  let portStr = '';
+  const v6Match = /^\[([0-9A-Fa-f:]+)\]:([1-9][0-9]{0,4})$/.exec(rawTarget);
+  if (v6Match) {
+    host = v6Match[1];
+    portStr = v6Match[2];
+    if (net.isIP(host) !== 6) {
+      fail(`无效的 target IPv6 地址：${rawTarget}`, 2);
+    }
+  } else {
+    const m = /^([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):([1-9][0-9]{0,4})$/.exec(rawTarget);
+    if (!m) {
+      fail(`无效的 target 地址：${rawTarget}（格式 host:port，端口 1..65535）`, 2);
+    }
+    host = m[1];
+    portStr = m[2];
+    if (host.includes('..')) {
+      fail(`无效的 target 主机名：${rawTarget}`, 2);
+    }
+  }
+  validateTailcatPort(portStr, 'target 端口');
+  return rawTarget;
+}
+
+function validateTailcatRelayAndDerp(relay, derpMapURL) {
   if (relay !== undefined && derpMapURL !== undefined && relay && derpMapURL) {
     fail('relay 与 derpMapURL 只能二选一', 2);
   }
   if (derpMapURL) {
-    const u = new URL(derpMapURL);
+    if (typeof derpMapURL !== 'string' || /[\x00-\x1f\x7f\s]/.test(derpMapURL)) {
+      fail('derpMapURL 必须是无凭证的 HTTPS 地址', 2);
+    }
+    let u;
+    try {
+      u = new URL(derpMapURL);
+    } catch {
+      fail('derpMapURL 必须是无凭证的 HTTPS 地址', 2);
+    }
     if (u.protocol !== 'https:' || u.username || u.password || u.hash) {
       fail('derpMapURL 必须是无凭证的 HTTPS 地址', 2);
     }
   }
-  if (relay && !/^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$/.test(relay)) {
+  if (relay && (typeof relay !== 'string' || !/^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$/.test(relay))) {
     fail('无效的 relay 地址（格式 host[:port]）', 2);
   }
+}
+
+export async function updateExternalTailcatConfig({ dir = defaultTailcatDir(), relay, derpMapURL, target, port } = {}) {
+  const p = tailcatPaths(dir);
+  ensurePrivateDir(p.stateDir);
+  const cfg = readJsonOrNull(p.configFile) || { version: 1, enabled: true, target: DEFAULT_TAILCAT_TARGET, port: DEFAULT_TAILCAT_PORT, relay: '', derpMapURL: '', identity: null };
+  validateTailcatRelayAndDerp(relay, derpMapURL);
+  const validatedTarget = target !== undefined ? validateTailcatTarget(target) : undefined;
+  const validatedPort = port !== undefined ? validateTailcatPort(port) : undefined;
   const prevRelay = typeof cfg.relay === 'string' ? cfg.relay : '';
   const prevDerp = typeof cfg.derpMapURL === 'string' ? cfg.derpMapURL : '';
   if (relay !== undefined) cfg.relay = relay;
@@ -838,8 +906,8 @@ export async function updateExternalTailcatConfig({ dir = defaultTailcatDir(), r
     delete cfg.identity.Public.Region;
     delete cfg.identity.Public.RegionID;
   }
-  if (target !== undefined) cfg.target = target;
-  if (port !== undefined) cfg.port = Number(port) || DEFAULT_TAILCAT_PORT;
+  if (validatedTarget !== undefined) cfg.target = validatedTarget;
+  if (validatedPort !== undefined) cfg.port = validatedPort;
   writePrivateFile(p.configFile, `${JSON.stringify(cfg, null, 2)}\n`);
   return cfg;
 }

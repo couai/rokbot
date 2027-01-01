@@ -107,6 +107,7 @@ describe('Plugin Platform v3 Phase 1B: unified manifest, permissions, and trigge
             name: 'plugin_desktop_lookup',
             description: 'Read-only lookup',
             readOnlyHint: true,
+            handler: { op: 'state.get', key: 'lookup' },
             inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
           },
         ],

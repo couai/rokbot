@@ -221,7 +221,7 @@ export function createHitlModule(deps: BuiltinMcpToolDeps): McpModule {
           });
 
           const updated = deps.db.updateAgentFields(agentId, {
-            awaitingUserResponse: { type: 'user-form', entryId: String(entry.id), summary: clip(questionText, 120) },
+            awaitingUserResponse: { kind: 'user-form', entryId: String(entry.id), summary: clip(questionText, 120) },
             hasUnread: true,
             unreadCount: (agent.unreadCount ?? 0) + 1,
             lastActivityAtMs: Date.now(),

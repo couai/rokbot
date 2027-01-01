@@ -274,6 +274,11 @@ describe('Gitea/Forgejo preset, custom UI httpActions, and resultsPath/fields tr
         bad: { method: 'GET', urlTemplate: 'https://example.com', readOnlyHint: 'yes' },
       }),
     ).toThrow(/readOnlyHint/i);
+    expect(() =>
+      validateDeclarativeHttpActions({
+        bad: { method: 'POST', urlTemplate: 'https://example.com/items', readOnlyHint: true },
+      }),
+    ).toThrow(/readOnlyHint=true is only allowed for GET/i);
 
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-http-actions-736-'));
     tmpDirs.push(dataDir);
@@ -302,8 +307,8 @@ describe('Gitea/Forgejo preset, custom UI httpActions, and resultsPath/fields tr
         url: 'https://tracker.example.com',
         httpActions: {
           search_items: {
-            method: 'POST',
-            urlTemplate: '{{config.baseUrl}}/api/v1/items/search',
+            method: 'GET',
+            urlTemplate: '{{config.baseUrl}}/api/v1/items/search?q={{args.q}}',
             description: 'Search tracker items by query',
             readOnlyHint: true,
             parameters: {
@@ -351,8 +356,8 @@ describe('Gitea/Forgejo preset, custom UI httpActions, and resultsPath/fields tr
       body: JSON.stringify({
         httpActions: {
           search_items: {
-            method: 'POST',
-            urlTemplate: '{{config.baseUrl}}/api/v2/items/search',
+            method: 'GET',
+            urlTemplate: '{{config.baseUrl}}/api/v2/items/search?q={{args.q}}&limit={{args.limit}}',
             description: 'Search tracker items v2',
             readOnlyHint: false,
             parameters: {

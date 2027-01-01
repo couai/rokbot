@@ -9,12 +9,20 @@ struct VNCLaunchPayload: Identifiable {
     let token: String?
     let interactive: Bool
     let agentId: String?
+    let pairedOrigins: [URL]
 
-    init(url: URL?, token: String?, interactive: Bool = false, agentId: String? = nil) {
+    init(
+        url: URL?,
+        token: String?,
+        interactive: Bool = false,
+        agentId: String? = nil,
+        pairedOrigins: [URL] = []
+    ) {
         self.url = url
         self.token = token
         self.interactive = interactive
         self.agentId = agentId
+        self.pairedOrigins = pairedOrigins
     }
 
     init(agentId: String, token: String? = nil, interactive: Bool = false) {
@@ -22,81 +30,34 @@ struct VNCLaunchPayload: Identifiable {
         self.token = token
         self.interactive = interactive
         self.agentId = agentId
+        self.pairedOrigins = []
     }
 }
 
-/// Resolves a relative `/vnc/...` path (or full URL) against `baseURL` without altering `%2F`/`%3F`/`%3D`/`%26` percent encoding,
-/// while enforcing `autoconnect=true`, `reconnect=true`, `resize=scale`, and `view_only=true|false`.
-func resolveVncURL(baseURL: URL?, path: String, viewOnly: Bool = true) -> URL? {
-    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return nil }
-
-    let resolved: URL?
-    if let direct = URL(string: trimmed),
-       let scheme = direct.scheme?.lowercased(),
-       scheme == "http" || scheme == "https" {
-        resolved = direct
-    } else if let baseURL {
-        var normalized = trimmed
-        while normalized.hasPrefix("//") {
-            normalized.removeFirst()
-        }
-        if !normalized.hasPrefix("/") {
-            normalized = "/" + normalized
-        }
-        resolved = URL(string: normalized, relativeTo: baseURL)?.absoluteURL
-    } else {
-        resolved = nil
-    }
-
-    guard let url = resolved else { return nil }
-    let raw = url.absoluteString
-    let isHttp = url.scheme?.lowercased() == "http"
-
-    let fragParts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
-    let beforeFrag = String(fragParts[0])
-    let fragment = fragParts.count > 1 ? "#" + String(fragParts[1]) : ""
-
-    let queryParts = beforeFrag.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
-    let basePart = String(queryParts[0])
-    let rawQuery = queryParts.count > 1 ? String(queryParts[1]) : ""
-
-    var keptParams: [String] = []
-    if !rawQuery.isEmpty {
-        for partSub in rawQuery.split(separator: "&", omittingEmptySubsequences: true) {
-            let part = String(partSub)
-            let eqIdx = part.firstIndex(of: "=")
-            let key = eqIdx.map { String(part[..<$0]) } ?? part
-            if key == "autoconnect" || key == "reconnect" || key == "resize" || key == "view_only" {
-                continue
-            }
-            if isHttp, key == "encrypt", let eqIdx {
-                let val = String(part[part.index(after: eqIdx)...]).lowercased()
-                if val == "1" || val == "true" {
-                    keptParams.append("encrypt=0")
-                    continue
-                }
-            }
-            keptParams.append(part)
-        }
-    }
-
-    keptParams.append("autoconnect=true")
-    keptParams.append("reconnect=true")
-    keptParams.append("resize=scale")
-    keptParams.append("view_only=\(viewOnly ? "true" : "false")")
-
-    let rebuilt = basePart + "?" + keptParams.joined(separator: "&") + fragment
-    return URL(string: rebuilt) ?? url
+/// Resolves a relative `/vnc/...` path (or full URL) against `baseURL`/`pairedOrigins` without altering
+/// `%2F`/`%3F`/`%3D`/`%26` percent encoding, while enforcing origin pinning and VNC query parameters.
+func resolveVncURL(
+    baseURL: URL?,
+    pairedOrigins: [URL]? = nil,
+    path: String,
+    viewOnly: Bool = true
+) -> URL? {
+    RokBotHTTPClient.resolveVncURL(
+        baseURL: baseURL,
+        pairedOrigins: pairedOrigins,
+        path: path,
+        viewOnly: viewOnly
+    )
 }
 
 @MainActor
-private final class VNCLaunchContextCache {
+final class VNCLaunchContextCache {
     struct Entry {
         let agentId: String
         let agent: AgentSummary?
         let globalStyle: BotAvatarStyle
         let http: RokBotHTTPClient
+        let pairedOrigins: [URL]
     }
 
     static let shared = VNCLaunchContextCache()
@@ -119,6 +80,11 @@ private final class VNCLaunchContextCache {
         guard let entry = entriesByKey[key] else { return nil }
         touchOrder(key)
         return entry
+    }
+
+    func clearAll() {
+        entriesByKey.removeAll()
+        accessOrder.removeAll()
     }
 
     private func touchOrder(_ key: String) {
@@ -181,9 +147,12 @@ func ensureRunningVncURL(
         polls += 1
     }
 
+    let pairedOrigins = await http.currentPairedOrigins()
+    let baseURL = await http.currentBaseURL()
     guard current.state.lowercased() == "running",
           let path = current.vncUrl,
-          let url = resolveVncURL(baseURL: await http.currentBaseURL(), path: path, viewOnly: !interactive) else {
+          let url = resolveVncURL(baseURL: baseURL, pairedOrigins: pairedOrigins, path: path, viewOnly: !interactive),
+          await http.isPairedOriginURL(url) else {
         agentTask.cancel()
         settingsTask.cancel()
         return nil
@@ -205,10 +174,17 @@ func ensureRunningVncURL(
             agentId: agentId,
             agent: fetchedAgent ?? storedAgent,
             globalStyle: fetchedSettings?.defaultBotAvatarStyle ?? storedStyle,
-            http: http
+            http: http,
+            pairedOrigins: pairedOrigins
         )
     )
-    return VNCLaunchPayload(url: url, token: token, interactive: interactive, agentId: agentId)
+    return VNCLaunchPayload(
+        url: url,
+        token: token,
+        interactive: interactive,
+        agentId: agentId,
+        pairedOrigins: pairedOrigins
+    )
 }
 
 struct VNCWatchClickHalo: Identifiable, Equatable {
@@ -593,6 +569,7 @@ struct VNCWebViewSheet: View {
     @State private var resolvedAgent: AgentSummary?
     @State private var resolvedGlobalStyle: BotAvatarStyle
     @State private var resolvedHTTP: RokBotHTTPClient?
+    @State private var pairedOrigins: [URL]
     @State private var switcherBots: [AgentSummary] = []
 
     init(
@@ -601,6 +578,7 @@ struct VNCWebViewSheet: View {
         token: String?,
         interactive: Bool = false,
         agentId: String? = nil,
+        pairedOrigins: [URL] = [],
         onHandBack: (() -> Void)? = nil
     ) {
         self.title = title
@@ -616,6 +594,7 @@ struct VNCWebViewSheet: View {
         _resolvedAgent = State(initialValue: cached?.agent)
         _resolvedGlobalStyle = State(initialValue: cached?.globalStyle ?? .orb)
         _resolvedHTTP = State(initialValue: cached?.http)
+        _pairedOrigins = State(initialValue: !pairedOrigins.isEmpty ? pairedOrigins : (cached?.pairedOrigins ?? []))
     }
 
     init(
@@ -638,6 +617,7 @@ struct VNCWebViewSheet: View {
         _resolvedAgent = State(initialValue: cached?.agent ?? availableBots.first(where: { $0.id == payload.agentId }))
         _resolvedGlobalStyle = State(initialValue: cached?.globalStyle ?? .orb)
         _resolvedHTTP = State(initialValue: http)
+        _pairedOrigins = State(initialValue: !payload.pairedOrigins.isEmpty ? payload.pairedOrigins : (cached?.pairedOrigins ?? []))
         _switcherBots = State(initialValue: availableBots.filter { !$0.isGroup && !$0.isHiddenFromSidebar })
     }
 
@@ -664,10 +644,11 @@ struct VNCWebViewSheet: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if let vncURL = activeURL {
+            if let vncURL = activeURL, (!pairedOrigins.isEmpty || resolvedHTTP == nil) {
                 VNCWebRepresentable(
                     url: vncURL,
                     bearerToken: activeToken,
+                    pairedOrigins: pairedOrigins,
                     controller: controller
                 )
                 .ignoresSafeArea()
@@ -1344,9 +1325,12 @@ struct VNCWebViewSheet: View {
         }
 
         guard !Task.isCancelled else { return }
+        let currentOrigins = await http.currentPairedOrigins()
+        let baseURL = await http.currentBaseURL()
         if current.state.lowercased() == "running",
            let path = current.vncUrl,
-           let url = resolveVncURL(baseURL: await http.currentBaseURL(), path: path, viewOnly: !controller.interactive) {
+           let url = resolveVncURL(baseURL: baseURL, pairedOrigins: currentOrigins, path: path, viewOnly: !controller.interactive),
+           await http.isPairedOriginURL(url) {
             let token = await http.currentToken()
             VNCLaunchContextCache.shared.store(
                 url: url,
@@ -1354,9 +1338,11 @@ struct VNCWebViewSheet: View {
                     agentId: aid,
                     agent: resolvedAgent,
                     globalStyle: resolvedGlobalStyle,
-                    http: http
+                    http: http,
+                    pairedOrigins: currentOrigins
                 )
             )
+            pairedOrigins = currentOrigins
             activeToken = token
             activeURL = url
             wakingPhase = .ready
@@ -1415,6 +1401,7 @@ struct VNCWebViewSheet: View {
         }
 
         if let http = resolvedHTTP {
+            pairedOrigins = await http.currentPairedOrigins()
             let targetAgentId = resolvedAgentId
             async let settingsTask = try? http.getHostSettings()
             async let agentsListTask = try? http.listAgents()
@@ -1606,10 +1593,11 @@ private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
 struct VNCWebRepresentable: UIViewRepresentable {
     let url: URL
     let bearerToken: String?
+    var pairedOrigins: [URL] = []
     @ObservedObject var controller: VNCWebController
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(controller: controller)
+        Coordinator(controller: controller, pairedOrigins: pairedOrigins)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -1652,20 +1640,23 @@ struct VNCWebRepresentable: UIViewRepresentable {
         web.uiDelegate = context.coordinator
 
         controller.webView = web
+        context.coordinator.pairedOrigins = pairedOrigins
         context.coordinator.loadedURL = url
         context.coordinator.lastReloadNonce = controller.reloadNonce
-        web.load(makeRequest())
+        loadIfAllowed(webView: web)
         return web
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         controller.webView = uiView
         let coord = context.coordinator
-        if coord.lastReloadNonce != controller.reloadNonce || coord.loadedURL != url {
+        let originsChanged = coord.pairedOrigins != pairedOrigins
+        coord.pairedOrigins = pairedOrigins
+        if coord.lastReloadNonce != controller.reloadNonce || coord.loadedURL != url || originsChanged {
             coord.lastReloadNonce = controller.reloadNonce
             coord.loadedURL = url
             coord.httpErrorRecorded = false
-            uiView.load(makeRequest())
+            loadIfAllowed(webView: uiView)
         }
     }
 
@@ -1676,9 +1667,19 @@ struct VNCWebRepresentable: UIViewRepresentable {
         coordinator.controller?.webView = nil
     }
 
+    private func loadIfAllowed(webView: WKWebView) {
+        guard RokBotHTTPClient.isAllowedWebViewNavigation(url: url, pairedOrigins: pairedOrigins) else {
+            controller.isLoading = false
+            controller.loadError = L10n.t("桌面地址未通过安全校验", "Desktop URL blocked by origin policy")
+            return
+        }
+        webView.load(makeRequest())
+    }
+
     private func makeRequest() -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-        if let bearerToken, !bearerToken.isEmpty {
+        if RokBotHTTPClient.isPairedOriginURL(url, pairedOrigins: pairedOrigins),
+           let bearerToken, !bearerToken.isEmpty {
             req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
         return req
@@ -1687,12 +1688,14 @@ struct VNCWebRepresentable: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         weak var controller: VNCWebController?
+        var pairedOrigins: [URL]
         var loadedURL: URL?
         var lastReloadNonce: Int = 0
         var httpErrorRecorded: Bool = false
 
-        init(controller: VNCWebController) {
+        init(controller: VNCWebController, pairedOrigins: [URL]) {
             self.controller = controller
+            self.pairedOrigins = pairedOrigins
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -1718,9 +1721,9 @@ struct VNCWebRepresentable: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
-            let allowed = WebViewURLPolicy.isAllowedNavigation(
+            let allowed = RokBotHTTPClient.isAllowedWebViewNavigation(
                 url: navigationAction.request.url,
-                pairedOrigin: loadedURL
+                pairedOrigins: pairedOrigins
             )
             decisionHandler(allowed ? .allow : .cancel)
         }

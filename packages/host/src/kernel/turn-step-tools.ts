@@ -39,8 +39,10 @@ const USER_DELIVERY_TOOLS = new Set([
 export function createStepTools(tools: ToolRunner, context: StepToolContext) {
   const { speaker, userId, convId, requestId, author, isHiddenTurn, offeredTools, offeredToolNames, stepSignal } = context;
   const isReadOnly = (tc: ToolCall) => tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId });
+  const isTrustedReadOnly = (tc: ToolCall) => tools.isTrustedReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId });
   const checkAutoReview = (tc: ToolCall) => tools.checkAutoReview(speaker.id, userId, tc.name, tc.arguments, requestId);
-  const prefetcher = new StreamingToolPrefetcher<ToolExecutionResult>({ maxConcurrency: 8, isReadOnly });
+  const getMemberAllowAllExclusion = (tc: ToolCall) => tools.getMemberAllowAllExclusion(userId, tc.name);
+  const prefetcher = new StreamingToolPrefetcher<ToolExecutionResult>({ maxConcurrency: 8, isReadOnly: isTrustedReadOnly });
   let activeModel: { providerId: string; model: string; profileId?: string } | undefined;
 
   function executeApproved(tc: ToolCall, signal: AbortSignal) {
@@ -72,13 +74,15 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
 
   return {
     isReadOnly,
+    isTrustedReadOnly,
     checkAutoReview,
+    getMemberAllowAllExclusion,
     executeApproved,
     setActiveModel(model?: { providerId: string; model: string; profileId?: string }) {
       activeModel = model;
     },
     prefetch(tc: ToolCall) {
-      if (!offeredToolNames.has(tc.name) || !isReadOnly(tc)) return;
+      if (!offeredToolNames.has(tc.name) || !isTrustedReadOnly(tc)) return;
       if (isToolDeniedByRolePolicy(tc.name, context.role, context.automationRun, tc.arguments)) return;
       const review = checkAutoReview(tc);
       const allowed = !review.required && !review.blocked && !stepSignal.aborted &&

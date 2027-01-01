@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { Eye, EyeOff, KeyRound, Loader2, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { SecretMetadata, SecretScope } from '@rokbot/protocol';
@@ -34,6 +34,25 @@ export const VaultSecretsPanel: React.FC = () => {
   const [description, setDescription] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const mountedRef = useRef(true);
+  const loadCurrentValueSeqRef = useRef(0);
+  const activeEditRef = useRef<{ formOpen: boolean; editingSecretId: string | null }>({
+    formOpen: false,
+    editingSecretId: null,
+  });
+  activeEditRef.current = {
+    formOpen,
+    editingSecretId: editingSecret?.id ?? null,
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadCurrentValueSeqRef.current += 1;
+    };
+  }, []);
+
   const [revealedModal, setRevealedModal] = useState<{
     secret: SecretMetadata;
     plaintext: string;
@@ -59,6 +78,11 @@ export const VaultSecretsPanel: React.FC = () => {
   }, [loadSecrets]);
 
   const resetForm = () => {
+    loadCurrentValueSeqRef.current += 1;
+    activeEditRef.current = {
+      ...activeEditRef.current,
+      editingSecretId: null,
+    };
     setEditingSecret(null);
     setName('');
     setEnvVarName('');
@@ -70,17 +94,34 @@ export const VaultSecretsPanel: React.FC = () => {
     setDescription('');
   };
 
+  const closeForm = () => {
+    activeEditRef.current = {
+      formOpen: false,
+      editingSecretId: null,
+    };
+    setFormOpen(false);
+    resetForm();
+  };
+
   const handleToggleCreateForm = () => {
     if (formOpen && !editingSecret) {
-      setFormOpen(false);
-      resetForm();
+      closeForm();
       return;
     }
     resetForm();
+    activeEditRef.current = {
+      formOpen: true,
+      editingSecretId: null,
+    };
     setFormOpen(true);
   };
 
   const startEdit = (secret: SecretMetadata) => {
+    loadCurrentValueSeqRef.current += 1;
+    activeEditRef.current = {
+      formOpen: true,
+      editingSecretId: secret.id,
+    };
     setEditingSecret(secret);
     setName(secret.name);
     setEnvVarName(secret.envVarName ?? '');
@@ -94,16 +135,28 @@ export const VaultSecretsPanel: React.FC = () => {
   };
 
   const handleLoadCurrentValue = async () => {
-    if (!editingSecret || loadingCurrentValue) return;
+    const targetSecretId = editingSecret?.id;
+    if (!formOpen || !targetSecretId || loadingCurrentValue) return;
+    const seq = ++loadCurrentValueSeqRef.current;
+    const isCurrentEditSession = () =>
+      mountedRef.current &&
+      loadCurrentValueSeqRef.current === seq &&
+      activeEditRef.current.formOpen &&
+      activeEditRef.current.editingSecretId === targetSecretId;
+
     setLoadingCurrentValue(true);
     try {
-      const res = await api.revealSecret(editingSecret.id);
+      const res = await api.revealSecret(targetSecretId);
+      if (!isCurrentEditSession()) return;
       setValue(res.value);
       setShowValue(true);
     } catch (err) {
+      if (!isCurrentEditSession()) return;
       pushToast(err instanceof Error ? err.message : 'Reveal failed', 'danger');
     } finally {
-      setLoadingCurrentValue(false);
+      if (isCurrentEditSession()) {
+        setLoadingCurrentValue(false);
+      }
     }
   };
 
@@ -129,8 +182,7 @@ export const VaultSecretsPanel: React.FC = () => {
         if (revealedModal?.secret.id === editingSecret.id) {
           setRevealedModal(null);
         }
-        resetForm();
-        setFormOpen(false);
+        closeForm();
         await loadSecrets();
         pushToast(bi('已更新保险库密钥', 'Updated vault secret', lang), 'success');
       } else {
@@ -142,8 +194,7 @@ export const VaultSecretsPanel: React.FC = () => {
           ...(envVarName.trim() ? { envVarName: envVarName.trim() } : {}),
           ...(description.trim() ? { description: description.trim() } : {}),
         });
-        resetForm();
-        setFormOpen(false);
+        closeForm();
         await loadSecrets();
         pushToast(bi('已保存保险库密钥', 'Saved vault secret', lang), 'success');
       }
@@ -171,8 +222,7 @@ export const VaultSecretsPanel: React.FC = () => {
       await api.deleteSecret(id);
       setSecrets((prev) => prev.filter((s) => s.id !== id));
       if (editingSecret?.id === id) {
-        resetForm();
-        setFormOpen(false);
+        closeForm();
       }
       if (revealedModal?.secret.id === id) {
         setRevealedModal(null);
@@ -343,10 +393,8 @@ export const VaultSecretsPanel: React.FC = () => {
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => {
-                setFormOpen(false);
-                resetForm();
-              }}
+              data-testid="vault-cancel-btn"
+              onClick={closeForm}
               className="h-8 px-3 rounded-full bg-[var(--rok-bg-card)] text-[12px] cursor-pointer"
             >
               {bi('取消', 'Cancel', lang)}

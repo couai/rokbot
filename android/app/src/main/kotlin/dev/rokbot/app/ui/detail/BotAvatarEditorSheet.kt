@@ -217,19 +217,13 @@ fun BotAvatarEditorSheet(
 
     DisposableEffect(Unit) {
         onDispose {
-            (draftImage as? DraftAvatarImage.NewImage)?.previewBitmap?.let { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
-            }
             pendingCameraFile?.delete()
         }
     }
 
     fun replaceDraftImage(next: DraftAvatarImage) {
-        val prev = (draftImage as? DraftAvatarImage.NewImage)?.previewBitmap
+        // Let ART GC reclaim any superseded display bitmap after RenderThread finishes drawing.
         draftImage = next
-        if (prev != null && !prev.isRecycled && prev !== (next as? DraftAvatarImage.NewImage)?.previewBitmap) {
-            prev.recycle()
-        }
     }
 
     val draftSwatch = remember(draftColorId) {

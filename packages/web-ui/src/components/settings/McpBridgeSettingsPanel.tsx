@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -13,9 +13,10 @@ import {
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { isMemberAccount } from '@/lib/permissions';
+import { getSafeHttpUrl } from '@/lib/url-safety';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
-import { api, getDesktopBridge, type DesktopMcpClientInfo } from '@/transport';
+import { api, getDesktopBridge, openHostAdminUrl, type DesktopMcpClientInfo } from '@/transport';
 
 type McpStatusData = Awaited<ReturnType<typeof api.getMcpStatus>>;
 type McpTokenItem = Awaited<ReturnType<typeof api.listMcpTokens>>[number];
@@ -61,6 +62,8 @@ export const McpBridgeSettingsPanel: React.FC = () => {
   const [acpAgents, setAcpAgents] = useState<AcpAgentItem[]>([]);
   const [acpCanConfigure, setAcpCanConfigure] = useState(isAdmin);
   const [busyTool, setBusyTool] = useState<string | null>(null);
+  const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
+  const tokenSyncSeqRef = useRef(0);
   const [selectedSnippetTool, setSelectedSnippetTool] = useState<string>('antigravity');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -83,8 +86,18 @@ export const McpBridgeSettingsPanel: React.FC = () => {
     [lang, pushToast],
   );
 
+  const refreshTokens = useCallback(async () => {
+    const seq = ++tokenSyncSeqRef.current;
+    const latest = await api.listMcpTokens();
+    if (seq === tokenSyncSeqRef.current) {
+      setTokens(latest);
+    }
+    return latest;
+  }, []);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
+    const tokenSeq = ++tokenSyncSeqRef.current;
     try {
       const [st, toks, hos, acpRes] = await Promise.all([
         api.getMcpStatus(),
@@ -95,7 +108,9 @@ export const McpBridgeSettingsPanel: React.FC = () => {
           : Promise.resolve({ ok: true, agents: [], canConfigure: isAdmin }),
       ]);
       setStatus(st);
-      setTokens(toks);
+      if (tokenSeq === tokenSyncSeqRef.current) {
+        setTokens(toks);
+      }
       setHandoffs(hos);
       setAcpAgents(Array.isArray(acpRes?.agents) ? acpRes.agents : []);
       setAcpCanConfigure(Boolean(acpRes?.canConfigure ?? isAdmin));
@@ -116,9 +131,13 @@ export const McpBridgeSettingsPanel: React.FC = () => {
     void loadAll();
   }, [loadAll]);
 
-  const handleInstallTool = async (toolId: string) => {
+  const handleInstallTool = async (toolId: string, options?: { manageBusy?: boolean }) => {
     if (!status) return;
-    setBusyTool(toolId);
+    const manageBusy = options?.manageBusy ?? true;
+    if (manageBusy) {
+      if (busyTool !== null || revokingTokenId !== null) return;
+      setBusyTool(toolId);
+    }
     try {
       if (desktopMcp) {
         const created = await api.createMcpToken({
@@ -126,28 +145,39 @@ export const McpBridgeSettingsPanel: React.FC = () => {
           clientKind: toolId,
           scopes: DEFAULT_SCOPES,
         });
-        const res = await desktopMcp.installClient({
-          toolId,
-          mcpUrl: status.endpointUrl,
-          token: created.token,
-          mode: 'http',
-        });
+        let res;
+        try {
+          res = await desktopMcp.installClient({
+            toolId,
+            mcpUrl: status.endpointUrl,
+            token: created.token,
+            mode: 'http',
+          });
+        } catch (installErr) {
+          const createdId = created?.record?.id;
+          if (createdId) {
+            await api.revokeMcpToken(createdId).catch(() => undefined);
+            await refreshTokens().catch(() => undefined);
+          }
+          throw installErr;
+        }
         setClients(res.clients);
-        setTokens(await api.listMcpTokens());
+        await refreshTokens();
       } else if (isAdmin) {
         const res = await api.installHostMcpClient({ toolId, mcpUrl: status.endpointUrl, mode: 'http' });
         setClients(res.clients);
-        setTokens(await api.listMcpTokens());
+        await refreshTokens();
       }
       pushToast(bi(`已成功接入 ${toolId}`, `Connected ${toolId}`, lang), 'success');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : bi('安装失败', 'Install failed', lang), 'danger');
     } finally {
-      setBusyTool(null);
+      if (manageBusy) setBusyTool(null);
     }
   };
 
   const handleUninstallTool = async (toolId: string) => {
+    if (busyTool !== null || revokingTokenId !== null) return;
     setBusyTool(toolId);
     try {
       if (desktopMcp) {
@@ -166,6 +196,7 @@ export const McpBridgeSettingsPanel: React.FC = () => {
   };
 
   const handleInstallAllDetected = async () => {
+    if (busyTool !== null || revokingTokenId !== null) return;
     const targets = clients.filter((c) => c.detected && !c.installed);
     if (targets.length === 0) {
       pushToast(bi('所有已检测工具都已接入', 'All detected tools are already connected', lang), 'success');
@@ -174,7 +205,7 @@ export const McpBridgeSettingsPanel: React.FC = () => {
     setBusyTool('__all__');
     try {
       for (const t of targets) {
-        await handleInstallTool(t.id);
+        await handleInstallTool(t.id, { manageBusy: false });
       }
     } finally {
       setBusyTool(null);
@@ -182,6 +213,7 @@ export const McpBridgeSettingsPanel: React.FC = () => {
   };
 
   const handleCreateToken = async () => {
+    if (creatingToken) return;
     setCreatingToken(true);
     try {
       const res = await api.createMcpToken({
@@ -191,7 +223,7 @@ export const McpBridgeSettingsPanel: React.FC = () => {
       });
       setRevealedToken(res.token);
       setNewTokenName('');
-      setTokens(await api.listMcpTokens());
+      await refreshTokens();
       pushToast(bi('已生成新的 MCP 访问令牌（仅显示一次）', 'MCP token created (shown once)', lang), 'success');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : bi('创建令牌失败', 'Failed to create token', lang), 'danger');
@@ -201,12 +233,18 @@ export const McpBridgeSettingsPanel: React.FC = () => {
   };
 
   const handleRevokeToken = async (id: string) => {
+    if (revokingTokenId !== null || busyTool !== null) return;
+    setRevokingTokenId(id);
     try {
       await api.revokeMcpToken(id);
-      setTokens(await api.listMcpTokens());
+      tokenSyncSeqRef.current += 1;
+      setTokens((prev) => prev.filter((t) => t.id !== id));
+      await refreshTokens().catch(() => undefined);
       pushToast(bi('令牌已吊销', 'Token revoked', lang), 'success');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : bi('吊销失败', 'Revoke failed', lang), 'danger');
+    } finally {
+      setRevokingTokenId(null);
     }
   };
 
@@ -281,7 +319,7 @@ export const McpBridgeSettingsPanel: React.FC = () => {
             {clients.some((c) => c.detected && !c.installed) && (
               <button
                 type="button"
-                disabled={busyTool !== null}
+                disabled={busyTool !== null || revokingTokenId !== null}
                 onClick={() => void handleInstallAllDetected()}
                 className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
               >
@@ -323,7 +361,7 @@ export const McpBridgeSettingsPanel: React.FC = () => {
                     {c.installed && (
                       <button
                         type="button"
-                        disabled={busyTool !== null}
+                        disabled={busyTool !== null || revokingTokenId !== null}
                         onClick={() => void handleUninstallTool(c.id)}
                         className="h-7 px-2.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] font-medium cursor-pointer disabled:opacity-50"
                       >
@@ -332,7 +370,7 @@ export const McpBridgeSettingsPanel: React.FC = () => {
                     )}
                     <button
                       type="button"
-                      disabled={busyTool !== null}
+                      disabled={busyTool !== null || revokingTokenId !== null}
                       onClick={() => void handleInstallTool(c.id)}
                       className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                     >
@@ -489,9 +527,11 @@ export const McpBridgeSettingsPanel: React.FC = () => {
                   </div>
                   <button
                     type="button"
+                    disabled={revokingTokenId === t.id || busyTool !== null}
                     onClick={() => void handleRevokeToken(t.id)}
-                    className="h-7 px-2.5 rounded-full border border-[var(--rok-border)] hover:bg-red-500/10 hover:text-red-600 text-[11px] font-medium cursor-pointer shrink-0"
+                    className="h-7 px-2.5 rounded-full border border-[var(--rok-border)] hover:bg-red-500/10 hover:text-red-600 text-[11px] font-medium cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1"
                   >
+                    {revokingTokenId === t.id && <Loader2 className="w-3 h-3 animate-spin" />}
                     {bi('吊销', 'Revoke', lang)}
                   </button>
                 </div>
@@ -573,10 +613,18 @@ export const McpBridgeSettingsPanel: React.FC = () => {
           </div>
           {(acpCanConfigure || isAdmin) && (
             <a
-              href="/admin/#/execution"
+              href={
+                (activeAccount?.gatewayUrl
+                  ? getSafeHttpUrl(`${activeAccount.gatewayUrl.replace(/\/+$/, '')}/admin/#/execution`)
+                  : undefined) ?? '/admin/#/execution'
+              }
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               data-testid="acp-open-admin-link"
+              onClick={(e) => {
+                e.preventDefault();
+                void openHostAdminUrl(activeAccount?.gatewayUrl, '#/execution');
+              }}
               className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11px] font-medium inline-flex items-center gap-1 text-[var(--rok-text-primary)] no-underline shrink-0"
             >
               {bi('前往 Admin 配置', 'Configure in Admin', lang)}

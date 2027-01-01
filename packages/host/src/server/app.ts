@@ -400,7 +400,7 @@ export class HostServer {
       const ag = this.db.getAgentRecord(agentId);
       if (!ag) return;
       const beforeSeq = this.db.nextSeq(agentId) - 1;
-      if (prompt.includes('[Inbound Webhook Payload]')) {
+      if (runContext?.trigger === 'webhook') {
         this.kernel.sendPrompt({
           agentId,
           userId: ag.ownerUserId,

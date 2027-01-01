@@ -4,6 +4,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -26,6 +27,7 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
+import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -36,6 +38,10 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+
+import dev.rokbot.app.CoilImageAuthPolicy;
+import dev.rokbot.app.RokBotApp;
+import dev.rokbot.app.ui.plugins.WebViewDownloadHelper;
 
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -50,12 +56,23 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Collection;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 
 /**
  * In-app Coding Workbench viewer backed by a local authenticated loopback HTTP/SSE proxy
@@ -101,6 +118,9 @@ public class PluginWorkbenchActivity extends Activity {
     private ServerSocket mProxySocket;
     private int mProxyPort = -1;
     private volatile boolean mProxyRunning = false;
+    private ExecutorService mProxyAcceptExecutor;
+    private ExecutorService mProxyExecutor;
+    private final Set<Socket> mActiveSockets = ConcurrentHashMap.newKeySet();
     private volatile boolean mDestroyed = false;
     private volatile boolean mMainFrameFailed = false;
 
@@ -388,16 +408,21 @@ public class PluginWorkbenchActivity extends Activity {
         ws.setDomStorageEnabled(true);
         ws.setDatabaseEnabled(false);
         ws.setAllowFileAccess(false);
-        ws.setAllowContentAccess(true);
+        ws.setAllowContentAccess(false);
         ws.setGeolocationEnabled(false);
         ws.setSupportMultipleWindows(false);
         ws.setJavaScriptCanOpenWindowsAutomatically(false);
         ws.setLoadWithOverviewMode(true);
         ws.setUseWideViewPort(true);
+        WebViewDownloadHelper.INSTANCE.syncJsBridge(this, mWebView, Localize.isChinese(this), true);
         mWebView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
             if (url == null || url.isEmpty()) return;
             String safeMime = (mimeType != null && !mimeType.trim().isEmpty()) ? mimeType.trim() : "application/octet-stream";
-            String fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, safeMime);
+            String fileName = resolveDownloadListenerFileName(url, contentDisposition, safeMime);
+            if (url.regionMatches(true, 0, "blob:", 0, "blob:".length())) {
+                WebViewDownloadHelper.INSTANCE.handleBlobDownload(mWebView, url, fileName, safeMime);
+                return;
+            }
             new Thread(() -> saveDownloadToMediaStore(url, fileName, safeMime), "RokBotWbDownload").start();
         });
         mWebView.setWebChromeClient(new WebChromeClient() {
@@ -451,7 +476,8 @@ public class PluginWorkbenchActivity extends Activity {
                         loadWorkbench();
                     } else {
                         try {
-                            startActivity(new Intent(Intent.ACTION_VIEW, uri)
+                            Uri safeUri = sanitizeExternalActionViewUri(uri);
+                            startActivity(new Intent(Intent.ACTION_VIEW, safeUri)
                                     .putExtra(CanvasLinks.EXTRA_ALLOW_EXTERNAL, true));
                         } catch (Throwable ignored) {}
                     }
@@ -465,6 +491,9 @@ public class PluginWorkbenchActivity extends Activity {
                 UiChrome.setIconButtonBusy(mRefreshButton, false);
                 if (!mMainFrameFailed) {
                     showMessage(null);
+                }
+                if (mProxyPort > 0 && url != null && url.startsWith("http://127.0.0.1:" + mProxyPort + "/")) {
+                    WebViewDownloadHelper.INSTANCE.injectBlobInterceptor(view);
                 }
             }
 
@@ -659,16 +688,109 @@ public class PluginWorkbenchActivity extends Activity {
                 .start();
     }
 
+    public static String selectEffectiveHttpGatewayUrl(
+            String liveGatewayUrl,
+            String directFallbackUrl,
+            String storedGatewayUrl
+    ) {
+        String[] candidates = new String[] { liveGatewayUrl, directFallbackUrl, storedGatewayUrl };
+        for (String raw : candidates) {
+            if (raw == null) continue;
+            String trimmed = raw.trim().replaceAll("/+$", "");
+            String lower = trimmed.toLowerCase(Locale.US);
+            if (!trimmed.isEmpty() && (lower.startsWith("http://") || lower.startsWith("https://"))) {
+                return trimmed;
+            }
+        }
+        return null;
+    }
+
+    public static String resolveEffectiveHttpGatewayUrl(Context context) {
+        if (context == null) return null;
+        String activeLocal = TailcatManager.get().getActiveLocalUrl();
+        String directFallback = Storage.getDirectFallbackUrl(context);
+        String stored = Storage.getGatewayUrl(context);
+        boolean wantsTailcat = TailcatManager.shouldUseTailcatRoute(
+                Storage.isTailcatEnabled(context),
+                Storage.isPreferTailcat(context),
+                directFallback);
+        boolean tailcatUnhealthyFallback = TailcatManager.get().isFallbackActive();
+        if ((wantsTailcat && !tailcatUnhealthyFallback)
+                || (Storage.isTailcatEnabled(context)
+                && TailcatManager.get().isDirectFallbackUnhealthy()
+                && !tailcatUnhealthyFallback)) {
+            return selectEffectiveHttpGatewayUrl(activeLocal, directFallback, stored);
+        }
+        return selectEffectiveHttpGatewayUrl(directFallback, activeLocal, stored);
+    }
+
+    public static Uri buildExternalBrowserUri(
+            Context context,
+            String pluginId,
+            String sessionId,
+            String machineId,
+            boolean dark,
+            boolean isZh
+    ) {
+        String base = resolveEffectiveHttpGatewayUrl(context);
+        if (base == null || base.isEmpty()) return null;
+        String path = PluginModel.buildWorkbenchPath(pluginId, sessionId, machineId, dark, isZh, false);
+        return sanitizeExternalActionViewUri(Uri.parse(base + (path.startsWith("/") ? path : "/" + path)));
+    }
+
+    public static String resolveDownloadListenerFileName(String url, String contentDisposition, String mimeType) {
+        return WebViewDownloadHelper.INSTANCE.resolveDownloadFileName(
+                url != null ? url : "",
+                contentDisposition,
+                mimeType
+        );
+    }
+
     private void openInExternalBrowser() {
-        String gateway = Storage.getGatewayUrl(this);
-        if (gateway == null || gateway.trim().isEmpty()) return;
-        String base = gateway.trim().replaceAll("/+$", "");
-        String path = PluginModel.buildWorkbenchPath(mPluginId, mSessionId, mMachineId, p.dark, Localize.isChinese(this), false);
+        final boolean dark = p.dark;
+        final boolean chinese = Localize.isChinese(this);
+        Uri syncUri = buildExternalBrowserUri(this, mPluginId, mSessionId, mMachineId, dark, chinese);
+        if (syncUri != null) {
+            launchExternalBrowserUri(syncUri);
+            return;
+        }
+        final Context appCtx = getApplicationContext();
+        final String pluginId = mPluginId;
+        final String sessionId = mSessionId;
+        final String machineId = mMachineId;
+        new Thread(() -> {
+            String resolved = null;
+            try {
+                resolved = GatewayEndpointRouter.resolveGatewayBaseUrl(appCtx);
+            } catch (Throwable ignored) {}
+            String base = selectEffectiveHttpGatewayUrl(
+                    resolved,
+                    Storage.getDirectFallbackUrl(appCtx),
+                    Storage.getGatewayUrl(appCtx));
+            if (base == null || base.isEmpty()) return;
+            String path = PluginModel.buildWorkbenchPath(pluginId, sessionId, machineId, dark, chinese, false);
+            Uri target = sanitizeExternalActionViewUri(Uri.parse(base + (path.startsWith("/") ? path : "/" + path)));
+            if (target != null) {
+                mMain.post(() -> {
+                    if (!mDestroyed && !isDestroyed()) {
+                        launchExternalBrowserUri(target);
+                    }
+                });
+            }
+        }, "RokBotWbExtUrl").start();
+    }
+
+    private void launchExternalBrowserUri(Uri target) {
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(base + (path.startsWith("/") ? path : "/" + path)));
+            Intent intent = new Intent(Intent.ACTION_VIEW, target);
             intent.putExtra(CanvasLinks.EXTRA_ALLOW_EXTERNAL, true);
             startActivity(intent);
         } catch (Throwable ignored) {}
+    }
+
+    public static Uri sanitizeExternalActionViewUri(Uri uri) {
+        if (uri == null) return null;
+        return Uri.parse(PluginModel.stripTicketQueryParam(uri.toString()));
     }
 
     static String sanitizeDownloadFileName(String raw) {
@@ -726,11 +848,72 @@ public class PluginWorkbenchActivity extends Activity {
         return total;
     }
 
+    private static OkHttpClient defaultDownloadBaseClient() {
+        try {
+            return RokBotApp.Companion.getInstance().getOkHttpClient();
+        } catch (Throwable ignored) {
+            return new OkHttpClient();
+        }
+    }
+
+    public static OkHttpClient buildDownloadClient(
+            android.content.Context context,
+            OkHttpClient baseClient,
+            Collection<String> allowedOrigins
+    ) {
+        final android.content.Context appCtx = context.getApplicationContext();
+        OkHttpClient configuredBase = (baseClient != null ? baseClient : new OkHttpClient()).newBuilder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build();
+        return CoilImageAuthPolicy.INSTANCE.buildOriginScopedClient(
+                configuredBase,
+                allowedOrigins,
+                targetUrl -> CoilImageAuthPolicy.INSTANCE.isKnownTailcatLoopback(appCtx, targetUrl),
+                true
+        );
+    }
+
+    public static Response executeScopedDownload(
+            OkHttpClient client,
+            String url,
+            String cookieHeader
+    ) throws IOException {
+        URI parsed = URI.create(url);
+        String scheme = parsed.getScheme();
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            throw new IOException("Unsupported download scheme: " + scheme);
+        }
+        Request.Builder reqBuilder = new Request.Builder().url(url).get();
+        if (cookieHeader != null && !cookieHeader.trim().isEmpty()) {
+            reqBuilder.header("Cookie", cookieHeader);
+        }
+        Response resp = client.newCall(reqBuilder.build()).execute();
+        if (!resp.isSuccessful()) {
+            int code = resp.code();
+            resp.close();
+            throw new IOException("HTTP " + code);
+        }
+        ResponseBody body = resp.body();
+        if (body == null) {
+            resp.close();
+            throw new IOException("Empty download response body");
+        }
+        long contentLength = body.contentLength();
+        if (contentLength > MAX_DOWNLOAD_BYTES) {
+            resp.close();
+            throw new IOException("Download exceeds size limit");
+        }
+        return resp;
+    }
+
     private void saveDownloadToMediaStore(String url, String fileName, String mimeType) {
         final String safeName = sanitizeDownloadFileName(fileName);
         mMain.post(() -> android.widget.Toast.makeText(
                 this, t("开始下载 ", "Downloading ") + safeName, android.widget.Toast.LENGTH_SHORT).show());
-        java.net.HttpURLConnection conn = null;
+        Response scopedResponse = null;
         InputStream in = null;
         try {
             if (url.startsWith("data:")) {
@@ -755,39 +938,26 @@ public class PluginWorkbenchActivity extends Activity {
                 }
                 in = new java.io.ByteArrayInputStream(bytes);
             } else {
-                String currentUrl = url;
-                int code = 0;
-                for (int hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop++) {
-                    conn = (java.net.HttpURLConnection) new java.net.URL(currentUrl).openConnection();
-                    conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(60000);
-                    conn.setInstanceFollowRedirects(false);
-                    code = conn.getResponseCode();
-                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                        String loc = conn.getHeaderField("Location");
-                        conn.disconnect();
-                        conn = null;
-                        if (loc == null || loc.trim().isEmpty() || hop == MAX_DOWNLOAD_REDIRECTS) {
-                            throw new IOException("Redirect failed: HTTP " + code);
-                        }
-                        java.net.URL nextParsed = new java.net.URL(new java.net.URL(currentUrl), loc.trim());
-                        String proto = nextParsed.getProtocol();
-                        if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) {
-                            throw new IOException("Unsupported redirect scheme: " + proto);
-                        }
-                        currentUrl = nextParsed.toString();
-                        continue;
-                    }
-                    break;
+                String extraOrigin = mProxyPort > 0 ? ("http://127.0.0.1:" + mProxyPort) : null;
+                Collection<String> allowedOrigins = extraOrigin != null
+                        ? CoilImageAuthPolicy.INSTANCE.pairedAllowedOrigins(this, extraOrigin)
+                        : CoilImageAuthPolicy.INSTANCE.pairedAllowedOrigins(this);
+                OkHttpClient client = buildDownloadClient(this, defaultDownloadBaseClient(), allowedOrigins);
+                String cookie = null;
+                if (CoilImageAuthPolicy.INSTANCE.isAllowedAuthUrl(
+                        url,
+                        allowedOrigins,
+                        targetUrl -> CoilImageAuthPolicy.INSTANCE.isKnownTailcatLoopback(this, targetUrl))) {
+                    try {
+                        cookie = CookieManager.getInstance().getCookie(url);
+                    } catch (Throwable ignored) {}
                 }
-                if (conn == null || code < 200 || code >= 300) {
-                    throw new IOException("HTTP " + code);
+                scopedResponse = executeScopedDownload(client, url, cookie);
+                ResponseBody body = scopedResponse.body();
+                if (body == null) {
+                    throw new IOException("Empty download response body");
                 }
-                long contentLength = conn.getContentLengthLong();
-                if (contentLength > MAX_DOWNLOAD_BYTES) {
-                    throw new IOException("Download exceeds size limit");
-                }
-                in = conn.getInputStream();
+                in = body.byteStream();
             }
 
             if (Build.VERSION.SDK_INT >= 29) {
@@ -826,7 +996,7 @@ public class PluginWorkbenchActivity extends Activity {
                     this, t("下载失败", "Download failed"), android.widget.Toast.LENGTH_SHORT).show());
         } finally {
             if (in != null) try { in.close(); } catch (Throwable ignored) {}
-            if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
+            if (scopedResponse != null) try { scopedResponse.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -865,25 +1035,48 @@ public class PluginWorkbenchActivity extends Activity {
             mProxySocket = new ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"));
             mProxyPort = mProxySocket.getLocalPort();
             mProxyRunning = true;
-            new Thread(() -> {
+            mProxyExecutor = ComputerViewerActivity.newBoundedProxyExecutor("RokBotPluginConn");
+            mProxyAcceptExecutor = ComputerViewerActivity.newProxyAcceptExecutor("RokBotPluginProxy");
+            mProxyAcceptExecutor.execute(() -> {
                 while (mProxyRunning) {
                     try {
-                        Socket client = mProxySocket.accept();
-                        new Thread(() -> handleProxyClient(client), "RokBotPluginConn").start();
+                        ServerSocket server = mProxySocket;
+                        if (server == null || server.isClosed()) break;
+                        Socket client = server.accept();
+                        if (!ComputerViewerActivity.trackProxySocket(mActiveSockets, client, mProxyRunning)) {
+                            continue;
+                        }
+                        ExecutorService exec = mProxyExecutor;
+                        if (exec == null || exec.isShutdown()) {
+                            ComputerViewerActivity.untrackAndCloseSocket(mActiveSockets, client);
+                            continue;
+                        }
+                        try {
+                            exec.execute(() -> handleProxyClient(client));
+                        } catch (RejectedExecutionException rejected) {
+                            try { sendSimpleResponse(client.getOutputStream(), 503, "Service Unavailable", null); } catch (Throwable ignored) {}
+                            ComputerViewerActivity.untrackAndCloseSocket(mActiveSockets, client);
+                        }
                     } catch (Throwable ignored) {
                         if (!mProxyRunning) break;
                     }
                 }
-            }, "RokBotPluginProxy").start();
-        } catch (Throwable ignored) {}
+            });
+        } catch (Throwable ignored) {
+            stopLoopbackProxy();
+            mProxyPort = -1;
+        }
     }
 
     private void stopLoopbackProxy() {
         mProxyRunning = false;
-        if (mProxySocket != null) {
-            try { mProxySocket.close(); } catch (Throwable ignored) {}
-            mProxySocket = null;
-        }
+        ServerSocket server = mProxySocket;
+        mProxySocket = null;
+        ExecutorService acceptExec = mProxyAcceptExecutor;
+        mProxyAcceptExecutor = null;
+        ExecutorService workerExec = mProxyExecutor;
+        mProxyExecutor = null;
+        ComputerViewerActivity.shutdownProxyResources(server, acceptExec, workerExec, mActiveSockets);
     }
 
     private static void sendSimpleResponse(OutputStream out, int code, String reason, String extraHeaders) {
@@ -908,7 +1101,7 @@ public class PluginWorkbenchActivity extends Activity {
     }
 
     private void handleProxyClient(Socket client) {
-        try (client) {
+        try {
             client.setSoTimeout(30000);
             InputStream in = client.getInputStream();
             OutputStream out = client.getOutputStream();
@@ -1064,6 +1257,10 @@ public class PluginWorkbenchActivity extends Activity {
                 server = recovered;
                 upstream = openUpstreamSocket(server);
             }
+            if (!ComputerViewerActivity.trackProxySocket(mActiveSockets, upstream, mProxyRunning)) {
+                sendSimpleResponse(out, 503, "Service Unavailable", null);
+                return;
+            }
 
             URI targetUri = URI.create(server);
             boolean tls = "https".equalsIgnoreCase(targetUri.getScheme());
@@ -1087,15 +1284,15 @@ public class PluginWorkbenchActivity extends Activity {
             rebuilt.append("Connection: close\r\n");
             rebuilt.append("\r\n");
 
-            try (Socket activeUpstream = upstream) {
+            try {
                 if (isSse) {
                     client.setSoTimeout(0);
-                    activeUpstream.setSoTimeout(0);
+                    upstream.setSoTimeout(0);
                 } else {
-                    activeUpstream.setSoTimeout(30000);
+                    upstream.setSoTimeout(30000);
                 }
-                OutputStream upOut = activeUpstream.getOutputStream();
-                InputStream upIn = activeUpstream.getInputStream();
+                OutputStream upOut = upstream.getOutputStream();
+                InputStream upIn = upstream.getInputStream();
                 upOut.write(rebuilt.toString().getBytes(StandardCharsets.ISO_8859_1));
                 if (postBody != null && postBody.length > 0) {
                     upOut.write(postBody);
@@ -1111,8 +1308,12 @@ public class PluginWorkbenchActivity extends Activity {
                 }
 
                 pipe(upIn, out);
+            } finally {
+                ComputerViewerActivity.untrackAndCloseSocket(mActiveSockets, upstream);
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {} finally {
+            ComputerViewerActivity.untrackAndCloseSocket(mActiveSockets, client);
+        }
     }
 
     private static Socket openUpstreamSocket(String server) throws IOException {
@@ -1131,22 +1332,7 @@ public class PluginWorkbenchActivity extends Activity {
     }
 
     private static byte[] readHttpHeaderBlock(InputStream in, int maxBytes) throws Exception {
-        ByteArrayOutputStream buf = new ByteArrayOutputStream();
-        int state = 0;
-        while (buf.size() < maxBytes) {
-            int b = in.read();
-            if (b == -1) break;
-            buf.write(b);
-            if ((state == 0 && b == '\r') || (state == 2 && b == '\r')) {
-                state++;
-            } else if ((state == 1 && b == '\n') || (state == 3 && b == '\n')) {
-                state++;
-                if (state == 4) break;
-            } else {
-                state = (b == '\r') ? 1 : 0;
-            }
-        }
-        return buf.toByteArray();
+        return ComputerViewerActivity.readHttpHeaderBlock(in, maxBytes);
     }
 
     private static byte[] readExactBytes(InputStream in, int length) throws Exception {

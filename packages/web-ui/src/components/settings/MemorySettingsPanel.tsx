@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Brain, ExternalLink, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { bi } from '@/lib/i18n';
+import { getSafeHttpUrl } from '@/lib/url-safety';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
+import { getDesktopBridge, openHostAdminUrl } from '@/transport/desktop-bridge';
 import { api, type BotMemoryEntry, type BotMemoryResponse } from '@/transport/api-client';
 import { MarkdownDocumentEditor } from '@/components/common/MarkdownDocumentEditor';
 import { StructuredMemoryList } from '@/components/common/StructuredMemoryList';
@@ -102,7 +104,7 @@ export const MemorySettingsPanel: React.FC = () => {
   };
 
   const adminMemoryUrl = activeAccount?.gatewayUrl
-    ? `${activeAccount.gatewayUrl.replace(/\/+$/, '')}/admin/#memory`
+    ? getSafeHttpUrl(`${activeAccount.gatewayUrl.replace(/\/+$/, '')}/admin/#memory`) ?? undefined
     : undefined;
 
   return (
@@ -169,11 +171,16 @@ export const MemorySettingsPanel: React.FC = () => {
           </div>
         </div>
 
-        {isAdmin && adminMemoryUrl && (
+        {isAdmin && (getDesktopBridge() || adminMemoryUrl) && (
           <a
-            href={adminMemoryUrl}
+            href={adminMemoryUrl || '#'}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
+            data-testid="memory-open-admin-link"
+            onClick={(e) => {
+              e.preventDefault();
+              void openHostAdminUrl(activeAccount?.gatewayUrl, '#memory');
+            }}
             className="inline-flex items-center gap-1 text-[11.5px] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] underline underline-offset-2"
           >
             <ExternalLink className="w-3 h-3" />

@@ -374,26 +374,62 @@ export class TryCuaDriverClient {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
+    signal?: AbortSignal,
+    abortMessage?: string,
   ): Promise<unknown> {
+    if (signal?.aborted) {
+      return Promise.reject(createAbortError(abortMessage ?? `cua-driver call aborted: ${method}`));
+    }
     const child = this.proc;
     if (!child || !child.stdin.writable) {
       return Promise.reject(new Error('cua-driver mcp process is not running'));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
+      let onAbort: (() => void) | null = null;
+      const cleanupAbort = () => {
+        if (onAbort && signal) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = null;
+        }
+      };
       const timer = setTimeout(() => {
         if (!this.pending.has(id)) return;
         this.pending.delete(id);
+        cleanupAbort();
         reject(new Error(`cua-driver mcp timeout after ${timeoutMs}ms on ${method}`));
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, {
+        resolve: (value) => {
+          cleanupAbort();
+          resolve(value);
+        },
+        reject: (err) => {
+          cleanupAbort();
+          reject(err);
+        },
+        timer,
+      });
+      if (signal) {
+        onAbort = () => {
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          const reason = abortMessage ?? `cua-driver call aborted: ${method}`;
+          this.sendNotification('notifications/cancelled', { requestId: id, reason });
+          entry.reject(createAbortError(reason));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       try {
         const line = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
         child.stdin.write(line);
       } catch (err) {
         this.pending.delete(id);
         clearTimeout(timer);
+        cleanupAbort();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -582,26 +618,13 @@ export class TryCuaDriverClient {
     }
 
     const timeoutMs = Math.max(1_000, Math.min(120_000, opts?.timeoutMs ?? this.defaultTimeoutMs));
-    let onAbort: (() => void) | null = null;
-    const rpcPromise = this.sendRequest('tools/call', { name: cleanTool, arguments: args }, timeoutMs);
-
-    let rawResult: Record<string, unknown>;
-    if (opts?.signal) {
-      const abortPromise = new Promise<never>((_, reject) => {
-        onAbort = () => {
-          reject(createAbortError(`cua-driver call aborted: ${cleanTool}`));
-          this.dispose();
-        };
-        opts.signal!.addEventListener('abort', onAbort, { once: true });
-      });
-      try {
-        rawResult = (await Promise.race([rpcPromise, abortPromise])) as Record<string, unknown>;
-      } finally {
-        if (onAbort) opts.signal.removeEventListener('abort', onAbort);
-      }
-    } else {
-      rawResult = (await rpcPromise) as Record<string, unknown>;
-    }
+    const rawResult = (await this.sendRequest(
+      'tools/call',
+      { name: cleanTool, arguments: args },
+      timeoutMs,
+      opts?.signal,
+      `cua-driver call aborted: ${cleanTool}`,
+    )) as Record<string, unknown>;
 
     const content = Array.isArray(rawResult?.content)
       ? (rawResult.content as Array<Record<string, unknown>>)

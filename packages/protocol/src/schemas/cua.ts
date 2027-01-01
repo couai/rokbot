@@ -9,10 +9,10 @@ export const CuaSafetyDecisionSchema = z.enum(['allow', 'require_confirmation'])
 export type CuaSafetyDecision = z.infer<typeof CuaSafetyDecisionSchema>;
 
 export const CuaZoomRegionSchema = z.object({
-  x: z.number(),
-  y: z.number(),
-  width: z.number().positive(),
-  height: z.number().positive(),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().positive(),
+  height: z.number().finite().positive(),
   coordinateSpace: CuaCoordinateSpaceSchema.optional(),
   targetWidth: z.number().int().positive().max(2560).optional(),
 });
@@ -51,10 +51,10 @@ export const CuaDisplayInfoSchema = z
 export type CuaDisplayInfo = z.infer<typeof CuaDisplayInfoSchema>;
 
 export const CuaWindowBoundsSchema = z.object({
-  x: z.number(),
-  y: z.number(),
-  width: z.number().nonnegative(),
-  height: z.number().nonnegative(),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().nonnegative(),
+  height: z.number().finite().nonnegative(),
 });
 export type CuaWindowBounds = z.infer<typeof CuaWindowBoundsSchema>;
 
@@ -95,13 +95,13 @@ export type CuaPermissionStatus = z.infer<typeof CuaPermissionStatusSchema>;
 const CuaActionBase = {
   displayId: z.string().optional(),
   windowId: z.string().optional(),
-  timeoutMs: z.number().int().positive().optional(),
+  timeoutMs: z.number().int().positive().max(120_000).optional(),
   coordinateSpace: CuaCoordinateSpaceSchema.optional(),
   intent: z.string().optional(),
   safetyDecision: CuaSafetyDecisionSchema.optional(),
 };
 
-export const CuaActionRequestSchema = z.discriminatedUnion('action', [
+const CuaSubActionSchemas = [
   z
     .object({
       ...CuaActionBase,
@@ -117,21 +117,11 @@ export const CuaActionRequestSchema = z.discriminatedUnion('action', [
     .object({
       ...CuaActionBase,
       action: z.literal('zoom'),
-      x: z.number(),
-      y: z.number(),
-      width: z.number().positive(),
-      height: z.number().positive(),
+      x: z.number().finite(),
+      y: z.number().finite(),
+      width: z.number().finite().positive(),
+      height: z.number().finite().positive(),
       targetWidth: z.number().int().positive().max(2560).optional(),
-      format: z.enum(['png', 'jpeg']).optional(),
-      quality: z.number().int().min(1).max(100).optional(),
-    })
-    .passthrough(),
-  z
-    .object({
-      ...CuaActionBase,
-      action: z.literal('act'),
-      actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).optional(),
-      captureAfter: z.boolean().optional(),
       format: z.enum(['png', 'jpeg']).optional(),
       quality: z.number().int().min(1).max(100).optional(),
     })
@@ -143,8 +133,8 @@ export const CuaActionRequestSchema = z.discriminatedUnion('action', [
       pid: z.number().int().nonnegative().optional(),
       role: z.string().optional(),
       title: z.string().optional(),
-      x: z.number().optional(),
-      y: z.number().optional(),
+      x: z.number().finite().optional(),
+      y: z.number().finite().optional(),
       fallbackToClick: z.boolean().optional(),
     })
     .passthrough(),
@@ -160,8 +150,8 @@ export const CuaActionRequestSchema = z.discriminatedUnion('action', [
     .object({
       ...CuaActionBase,
       action: z.literal('click'),
-      x: z.number(),
-      y: z.number(),
+      x: z.number().finite(),
+      y: z.number().finite(),
       button: z.enum(['left', 'right', 'middle']).optional(),
       clickCount: z.number().int().positive().max(3).optional(),
     })
@@ -170,53 +160,53 @@ export const CuaActionRequestSchema = z.discriminatedUnion('action', [
     .object({
       ...CuaActionBase,
       action: z.literal('move'),
-      x: z.number(),
-      y: z.number(),
+      x: z.number().finite(),
+      y: z.number().finite(),
     })
     .passthrough(),
   z
     .object({
       ...CuaActionBase,
       action: z.literal('drag'),
-      fromX: z.number(),
-      fromY: z.number(),
-      toX: z.number(),
-      toY: z.number(),
+      fromX: z.number().finite(),
+      fromY: z.number().finite(),
+      toX: z.number().finite(),
+      toY: z.number().finite(),
       button: z.enum(['left', 'right']).optional(),
-      durationMs: z.number().int().nonnegative().optional(),
+      durationMs: z.number().int().nonnegative().max(30_000).optional(),
     })
     .passthrough(),
   z
     .object({
       ...CuaActionBase,
       action: z.literal('scroll'),
-      x: z.number(),
-      y: z.number(),
-      deltaX: z.number().optional(),
-      deltaY: z.number().optional(),
+      x: z.number().finite(),
+      y: z.number().finite(),
+      deltaX: z.number().finite().optional(),
+      deltaY: z.number().finite().optional(),
     })
     .passthrough(),
   z
     .object({
       ...CuaActionBase,
       action: z.literal('type'),
-      text: z.string(),
-      delayMs: z.number().int().nonnegative().optional(),
+      text: z.string().max(10_000),
+      delayMs: z.number().int().nonnegative().max(30_000).optional(),
     })
     .passthrough(),
   z
     .object({
       ...CuaActionBase,
       action: z.literal('key'),
-      key: z.string().min(1),
-      modifiers: z.array(z.enum(['ctrl', 'alt', 'shift', 'meta', 'cmd'])).optional(),
+      key: z.string().min(1).max(64),
+      modifiers: z.array(z.enum(['ctrl', 'alt', 'shift', 'meta', 'cmd'])).max(8).optional(),
     })
     .passthrough(),
   z
     .object({
       ...CuaActionBase,
       action: z.literal('hotkey'),
-      keys: z.array(z.string().min(1)).min(1),
+      keys: z.array(z.string().min(1).max(64)).min(1).max(16),
     })
     .passthrough(),
   z
@@ -230,7 +220,24 @@ export const CuaActionRequestSchema = z.discriminatedUnion('action', [
     .object({
       ...CuaActionBase,
       action: z.literal('wait'),
-      durationMs: z.number().int().nonnegative(),
+      durationMs: z.number().int().nonnegative().max(30_000),
+    })
+    .passthrough(),
+] as const;
+
+export const CuaSubActionSchema = z.discriminatedUnion('action', CuaSubActionSchemas);
+export type CuaSubAction = z.infer<typeof CuaSubActionSchema>;
+
+export const CuaActionRequestSchema = z.discriminatedUnion('action', [
+  ...CuaSubActionSchemas,
+  z
+    .object({
+      ...CuaActionBase,
+      action: z.literal('act'),
+      actions: z.array(CuaSubActionSchema).min(1).max(20).optional(),
+      captureAfter: z.boolean().optional(),
+      format: z.enum(['png', 'jpeg']).optional(),
+      quality: z.number().int().min(1).max(100).optional(),
     })
     .passthrough(),
 ]);

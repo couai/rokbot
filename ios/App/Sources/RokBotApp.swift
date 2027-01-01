@@ -1,4 +1,7 @@
 import RokBotCore
+#if canImport(RokBotLiveActivityKit)
+import RokBotLiveActivityKit
+#endif
 import SwiftUI
 import UIKit
 import UserNotifications
@@ -9,29 +12,114 @@ import BackgroundTasks
 import WidgetKit
 #endif
 
-private enum WidgetDeckBackgroundRefresher {
-    static func performStandaloneRefresh() async -> Bool {
+enum StandaloneHostClientRunner {
+    static func withClient<T: Sendable>(
+        _ operation: @Sendable (RokBotHTTPClient) async throws -> T
+    ) async -> T? {
+        NativeTailcatBootstrap.register()
         guard let store = try? PersistenceStore(databaseURL: PersistenceStore.defaultDatabaseURL()),
               let savedHost = await store.loadHostProfile(),
               let token = try? KeychainStore().loadSecret(forAccount: savedHost.hostId),
-              !token.isEmpty,
-              let baseURL = URL(string: savedHost.gatewayUrl) else {
-            return false
+              !token.isEmpty else {
+            return nil
         }
+
+        let isTcGateway = TailcatTunnelManager.looksLikeTailcatInput(savedHost.gatewayUrl)
+        let directURL: URL? = {
+            guard !isTcGateway,
+                  let url = URL(string: savedHost.gatewayUrl),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  url.host?.isEmpty == false else {
+                return nil
+            }
+            return url
+        }()
+        let savedTcLink = TailcatTunnelManager.normalizeLink(
+            savedHost.tailcatLink ?? (isTcGateway ? savedHost.gatewayUrl : "")
+        )
+
         let client = RokBotHTTPClient()
-        await client.configure(baseURL: baseURL, token: token)
-        let ctx = WidgetDeckContextDetector.currentContext()
-        guard let remoteDeck = try? await client.fetchWidgetDeck(
-            timeZone: TimeZone.current.identifier,
-            context: ctx
-        ) else {
-            return false
+        var tempTailcat: TailcatTunnelManager?
+
+        if let tcLink = savedTcLink, (directURL == nil || savedHost.preferTailcat) {
+            let tc = TailcatTunnelManager()
+            if await tc.isRuntimeAvailable(),
+               let started = try? await tc.startAndProbe(link: tcLink, timeoutSeconds: 8, probe: { url in
+                   await client.probeHealth(baseURL: url)
+               }) {
+                tempTailcat = tc
+                await client.configure(baseURL: started.localURL, token: token)
+                if let result = try? await operation(client) {
+                    await tc.stop()
+                    return result
+                }
+            } else {
+                await tc.stop()
+            }
         }
-        WidgetDeckSharedStore.save(remoteDeck)
-        #if canImport(WidgetKit)
-        WidgetCenter.shared.reloadTimelines(ofKind: WidgetDeckSharedStore.widgetKind)
-        #endif
-        return true
+
+        if let directURL {
+            await client.configure(baseURL: directURL, token: token)
+            if let result = try? await operation(client) {
+                if let tc = tempTailcat { await tc.stop() }
+                return result
+            }
+            if tempTailcat == nil, let tcLink = savedTcLink, !savedHost.preferTailcat {
+                let tc = TailcatTunnelManager()
+                if await tc.isRuntimeAvailable(),
+                   let started = try? await tc.startAndProbe(link: tcLink, timeoutSeconds: 8, probe: { url in
+                       await client.probeHealth(baseURL: url)
+                   }) {
+                    tempTailcat = tc
+                    await client.configure(baseURL: started.localURL, token: token)
+                    if let result = try? await operation(client) {
+                        await tc.stop()
+                        return result
+                    }
+                } else {
+                    await tc.stop()
+                }
+            }
+        }
+
+        if let tc = tempTailcat {
+            await tc.stop()
+        }
+        return nil
+    }
+}
+
+private enum WidgetDeckBackgroundRefresher {
+    static func performStandaloneRefresh(checkIncomingCall: Bool = false) async -> Bool {
+        let outcome: (updated: Bool, call: IncomingVoiceCall?)? = await StandaloneHostClientRunner.withClient { client in
+            let ctx = WidgetDeckContextDetector.currentContext()
+            let remoteDeck = try? await client.fetchWidgetDeck(
+                timeZone: TimeZone.current.identifier,
+                context: ctx
+            )
+            let incomingCall = checkIncomingCall ? (try? await client.getActiveIncomingCall()) : nil
+            if let remoteDeck {
+                WidgetDeckSharedStore.save(remoteDeck)
+                #if canImport(WidgetKit)
+                WidgetCenter.shared.reloadTimelines(ofKind: WidgetDeckSharedStore.widgetKind)
+                #endif
+            }
+            return (remoteDeck != nil, incomingCall)
+        }
+        if let call = outcome?.call {
+            await MainActor.run {
+                LocalNotificationManager.shared.deliverLocal(
+                    id: call.callId,
+                    title: call.agentName ?? "RokBot",
+                    body: call.reason ?? L10n.t("邀请你进行语音通话", "Incoming voice call"),
+                    agentId: call.agentId,
+                    type: "incoming-call",
+                    deepLink: "rokbot-local://agent/\(call.agentId)?voice=1&incomingCallId=\(call.callId)"
+                )
+            }
+        }
+        return outcome?.updated ?? false
     }
 }
 
@@ -113,7 +201,10 @@ final class RokBotAppDelegate: NSObject, UIApplicationDelegate {
                 }
                 updated = await session.refreshWidgetDeckInBackground()
             } else {
-                updated = await WidgetDeckBackgroundRefresher.performStandaloneRefresh()
+                if isIncomingCall {
+                    LocalNotificationManager.shared.markPendingIncomingCallRefresh()
+                }
+                updated = await WidgetDeckBackgroundRefresher.performStandaloneRefresh(checkIncomingCall: isIncomingCall)
             }
             #if canImport(WidgetKit)
             WidgetCenter.shared.reloadTimelines(ofKind: WidgetDeckSharedStore.widgetKind)
@@ -427,6 +518,7 @@ private struct RootContentView: View {
             syncWindowAppearance(scheme: scheme, appearance: session.appearance)
             RokBotAppDelegate.shared?.boundSession = session
             LocalNotificationManager.shared.bindSession(session)
+            LocalNotificationManager.shared.markViewReady()
             #if canImport(ActivityKit)
             LiveActivityController.shared.bind(session: session)
             LiveActivityController.shared.refreshState()
@@ -470,7 +562,7 @@ private struct RootContentView: View {
                 WidgetCenter.shared.reloadTimelines(ofKind: WidgetDeckSharedStore.widgetKind)
                 #endif
             }
-            session.onIncomingNotification = { notif in
+            session.onIncomingNotification = { [weak session] notif in
                 LocalNotificationManager.shared.deliverLocal(
                     id: notif.id,
                     title: notif.title,
@@ -480,11 +572,38 @@ private struct RootContentView: View {
                     deepLink: notif.deepLink
                 )
                 #if canImport(ActivityKit)
-                LiveActivityController.shared.handleIncomingNotification(notif, session: session)
+                if let session {
+                    LiveActivityController.shared.handleIncomingNotification(notif, session: session)
+                }
                 #endif
             }
             session.onCancelIncomingCallNotification = { callId in
                 LocalNotificationManager.shared.cancelIncomingCallNotification(callId: callId)
+            }
+            session.mediaCacheCleanupHandler = {
+                DataURLImageDecoder.clearCache()
+                ChatAttachmentImageCache.shared.clearAll()
+                VideoThumbnailCache.shared.clearAll()
+                AvatarImageCache.shared.clearAll()
+                VoiceMemoTranscriptCache.clearAll()
+                VoiceMemoPlaybackCoordinator.shared.clearSession()
+                InlineLinkFaviconStore.shared.clearAll()
+                LinkPreviewMemoryCache.shared.clearAll()
+                LinkHeroDataURLCache.clearAll()
+                LinkRemoteAssetCache.clearAll()
+                VNCLaunchContextCache.shared.clearAll()
+            }
+            session.sessionBoundaryResetHandler = { [weak session] in
+                VoiceMemoPlaybackCoordinator.shared.clearSession()
+                #if canImport(RokBotLiveActivityKit)
+                RokBotLiveActivityActionStore.clear()
+                #endif
+                #if canImport(ActivityKit)
+                await LiveActivityController.shared.endAllActivities(immediate: true)
+                #endif
+                if let session, session.isPaired {
+                    LocalNotificationManager.shared.bindSession(session)
+                }
             }
             if session.isPaired {
                 Task { await LocalNotificationManager.shared.requestAuthorizationIfNeeded() }
@@ -509,6 +628,11 @@ private struct RootContentView: View {
             if paired {
                 LocalNotificationManager.shared.bindSession(session)
                 Task { await LocalNotificationManager.shared.requestAuthorizationIfNeeded() }
+            }
+        }
+        .onChange(of: session.hostProfile?.hostId) { prevHostId, nextHostId in
+            if session.isPaired, let nextHostId, !nextHostId.isEmpty, nextHostId != prevHostId {
+                LocalNotificationManager.shared.bindSession(session)
             }
         }
         .onChange(of: session.voiceCall.state) { _, _ in

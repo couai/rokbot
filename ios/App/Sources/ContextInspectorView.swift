@@ -13,6 +13,8 @@ struct ContextInspectorView: View {
 
     @State private var snapshot: ContextWindowSnapshot?
     @State private var isLoading = false
+    @State private var loadGeneration: UInt64 = 0
+    @State private var reloadTask: Task<Void, Never>?
     @State private var isCompacting = false
     @State private var isSlimming = false
     @State private var busyWorkerId: String?
@@ -144,6 +146,12 @@ struct ContextInspectorView: View {
             }
             .task {
                 await reload()
+            }
+            .onDisappear {
+                reloadTask?.cancel()
+                reloadTask = nil
+                loadGeneration &+= 1
+                isLoading = false
             }
         }
     }
@@ -699,21 +707,47 @@ struct ContextInspectorView: View {
         }
     }
 
-    private func reload(workerId: String? = nil) async {
-        guard !isLoading else { return }
+    private func startReload(workerId: String? = nil) {
+        reloadTask?.cancel()
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        let targetWorker = workerId ?? selectedWorkerId
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
-        let targetWorker = workerId ?? selectedWorkerId
-        do {
-            let json = try await session.http.getContextInspection(
-                agentId: agentId,
-                includeItems: true,
-                workerId: targetWorker
-            )
-            snapshot = ContextWindowParser.parse(json)
-        } catch {
-            errorMessage = error.localizedDescription
+
+        let task = Task { @MainActor in
+            defer {
+                if loadGeneration == gen {
+                    isLoading = false
+                    reloadTask = nil
+                }
+            }
+            do {
+                let json = try await session.http.getContextInspection(
+                    agentId: agentId,
+                    includeItems: true,
+                    workerId: targetWorker
+                )
+                guard !Task.isCancelled, loadGeneration == gen else { return }
+                snapshot = ContextWindowParser.parse(json)
+            } catch {
+                guard !Task.isCancelled, loadGeneration == gen, !(error is CancellationError) else { return }
+                errorMessage = error.localizedDescription
+            }
+        }
+        reloadTask = task
+    }
+
+    private func reload(workerId: String? = nil) async {
+        startReload(workerId: workerId)
+        if let task = reloadTask {
+            await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                Task { @MainActor in
+                    task.cancel()
+                }
+            }
         }
     }
 
@@ -780,6 +814,10 @@ struct ContextInspectorView: View {
                     let mainActive = selectedWorkerId == nil
                     Button {
                         RokBotHaptics.tick()
+                        reloadTask?.cancel()
+                        reloadTask = nil
+                        loadGeneration &+= 1
+                        isLoading = false
                         selectedWorkerId = nil
                     } label: {
                         Text(L10n.t("主线程 \(mainPct)%", "Main \(mainPct)%"))
@@ -799,7 +837,7 @@ struct ContextInspectorView: View {
                         Button {
                             RokBotHaptics.tick()
                             selectedWorkerId = w.subagentId
-                            Task { await reload(workerId: w.subagentId) }
+                            startReload(workerId: w.subagentId)
                         } label: {
                             HStack(spacing: 4) {
                                 Text(label).lineLimit(1)

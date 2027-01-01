@@ -230,6 +230,7 @@ function buildMediaKindClause(kinds?: Set<string> | null): { empty: boolean; sql
 
 export class SearchIndex {
   private ftsAvailable = false;
+  private hasAgentsTable = false;
   private insertMessageStmt!: Database.Statement;
   private insertMediaStmt!: Database.Statement;
   private deleteMessageStmt!: Database.Statement;
@@ -374,7 +375,14 @@ export class SearchIndex {
     }
 
     this.prepareStatements();
+    this.hasAgentsTable = this.checkAgentsTableExists();
     this.backfillIfNeeded();
+  }
+
+  private checkAgentsTableExists(): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get(),
+    );
   }
 
   private prepareStatements(): void {
@@ -697,9 +705,10 @@ export class SearchIndex {
     const placeholders = allowedIds.map(() => '?').join(',');
     const seqFilter = params.beforeSeq !== undefined ? ' AND m.seq < ?' : '';
     const baseArgs: unknown[] = params.beforeSeq !== undefined ? [...allowedIds, params.beforeSeq] : [...allowedIds];
-    const hasAgentsTable = Boolean(
-      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get(),
-    );
+    if (!this.hasAgentsTable) {
+      this.hasAgentsTable = this.checkAgentsTableExists();
+    }
+    const hasAgentsTable = this.hasAgentsTable;
     const agentJoin = hasAgentsTable ? ' LEFT JOIN agents a ON a.id = m.agent_id' : '';
     const currentEpochExpr = hasAgentsTable ? 'COALESCE(a.current_topic_epoch, 0)' : '0';
     const epochFilter = params.includeArchived === true ? '' : ` AND m.topic_epoch = ${currentEpochExpr}`;

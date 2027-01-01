@@ -38,6 +38,19 @@ import { addUsage, createStepUsage, type StepUsageDeps } from './turn-usage.js';
 import { runMaxStepsWrapUp } from './turn-wrap-up.js';
 import type { WorkerDelegation } from './worker-delegation.js';
 
+const TOOL_SURFACE_MUTATING_TOOLS = new Set([
+  'ToolSearch',
+  'ManagePlan',
+  'ManageGoal',
+  'RunRalphLoop',
+  'DispatchWorkerTask',
+  'Task',
+  'spawn_subagent',
+  'CancelWorker',
+  'stop_subagent',
+  'StopBackgroundJob',
+]);
+
 const NO_HANDOFF_TOOL_NAMES = new Set([
   'DispatchWorkerTask',
   'CheckWorkerStatus',
@@ -976,7 +989,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           stepSignal.throwIfAborted();
           lastCandidateInfo = candidate;
           lastCandidateForHandoff = candidate;
-          if (event.type === 'usage') usage.record(candidate, event.usage, stream.reply.firstTokenMs);
+          if (event.type === 'usage') usage.record(candidate, event.usage, stream.visibleFirstTokenMs);
           else stream.accept(event, candidate);
           if (stream.loopDetected) break;
         }
@@ -1036,7 +1049,10 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           if (overflow) {
             const compacted = await overflow;
             turn.assertLive();
-            if (pivoted) continue;
+            if (pivoted) {
+              turnState.stepIndex--;
+              continue;
+            }
             if (compacted) {
               sentState = null;
               retries.applyCompaction(compacted);
@@ -1190,7 +1206,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         kickoffGuard.cancel();
         currentStepSignal = undefined;
         for (const tc of toolCalls) {
-          if (tc.name === 'ToolSearch' && batch.toolOutcomeOkById.get(tc.id) === true) {
+          if (TOOL_SURFACE_MUTATING_TOOLS.has(tc.name) && batch.toolOutcomeOkById.get(tc.id) === true) {
             stepRequestTurnCache.invalidateTools();
             break;
           }

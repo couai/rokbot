@@ -654,6 +654,103 @@ export class TurnAttachments {
     return typeof cached.mtimeMs === 'number' || typeof stats?.mtimeMs !== 'number';
   }
 
+  private async resolveAttachmentFileCachedAsync(
+    conversationAgentId: string,
+    rawPath: string,
+    expectedSizeBytes?: number,
+  ): Promise<ResolvedAttachmentMeta | null> {
+    const cacheKey = `${conversationAgentId}\0${rawPath}`;
+    const cached = this.resolvedAttachmentCache.get(cacheKey);
+    if (cached && (expectedSizeBytes === undefined || cached.size === expectedSizeBytes)) {
+      try {
+        const st = await fs.promises.stat(cached.absPath);
+        if (
+          st.isFile() &&
+          st.size === cached.size &&
+          st.mtimeMs === cached.mtimeMs &&
+          (cached.ctimeMs === undefined || st.ctimeMs === cached.ctimeMs)
+        ) {
+          this.touchLru(this.resolvedAttachmentCache, cacheKey, cached);
+          return cached;
+        }
+      } catch {
+        // Fall through to full resolution if stat fails (deleted/moved)
+      }
+      this.resolvedAttachmentCache.delete(cacheKey);
+    }
+    return this.resolveAttachmentMetaCachedAsync(conversationAgentId, rawPath);
+  }
+
+  private async readTextCachedAsync(
+    conversationAgentId: string,
+    absPath: string,
+    maxBytes: number,
+    stats: { size: number; mtimeMs?: number; ctimeMs?: number },
+  ): Promise<{ text: string; truncated: boolean }> {
+    const cacheKey = `${conversationAgentId}\0${absPath}`;
+    const cached = this.textExcerptCache.get(cacheKey);
+    if (
+      cached &&
+      cached.size === stats.size &&
+      cached.mtimeMs === stats.mtimeMs &&
+      cached.ctimeMs === stats.ctimeMs &&
+      (!cached.truncated || maxBytes <= cached.capBytes)
+    ) {
+      this.touchLru(this.textExcerptCache, cacheKey, cached);
+      const sliced = sliceUtf8ByByteBudget(cached.text, maxBytes);
+      return {
+        text: sliced.text,
+        truncated: cached.truncated || sliced.truncated,
+      };
+    }
+    const attachments = this.deps.attachments!;
+    const res = attachments.readTextAsync
+      ? await attachments.readTextAsync(conversationAgentId, absPath, maxBytes)
+      : attachments.readText(conversationAgentId, absPath, maxBytes);
+    this.setBoundedLru(
+      this.textExcerptCache,
+      cacheKey,
+      {
+        size: stats.size,
+        mtimeMs: stats.mtimeMs,
+        ctimeMs: stats.ctimeMs,
+        capBytes: maxBytes,
+        text: res.text,
+        truncated: res.truncated,
+      },
+      MAX_TEXT_EXCERPT_CACHE_ENTRIES,
+    );
+    return res;
+  }
+
+  private async readImageDataUrlCachedAsync(
+    absPath: string,
+    stats?: { sizeBytes?: number; mtimeMs?: number; ctimeMs?: number; expectedAgentId?: string },
+  ): Promise<{ mimeType: string; base64: string } | null> {
+    const cached = this.getCachedImageData(absPath, stats);
+    if (cached) {
+      return { mimeType: cached.mimeType, base64: cached.base64 };
+    }
+    const attachments = this.deps.attachments!;
+    const { dataUrl } = attachments.readImageDataUrlAsync
+      ? await attachments.readImageDataUrlAsync(absPath, false, stats?.expectedAgentId)
+      : attachments.readImageDataUrl(absPath, false);
+    const parsed = this.parseDataUrlImage(dataUrl);
+    if (parsed) {
+      this.setCachedImageData(absPath, {
+        agentId: stats?.expectedAgentId,
+        sizeBytes: stats?.sizeBytes,
+        mtimeMs: stats?.mtimeMs,
+        ctimeMs: stats?.ctimeMs,
+        approxBytes: Buffer.byteLength(dataUrl, 'utf8'),
+        mimeType: parsed.mimeType,
+        base64: parsed.base64,
+        dataUrl,
+      });
+    }
+    return parsed;
+  }
+
   private resolveAttachmentFileCachedSync(
     conversationAgentId: string,
     rawPath: string,
@@ -1596,6 +1693,39 @@ export class TurnAttachments {
     }
   }
 
+  async collectVisionFramesAsync(execRes: ToolExecutionResult): Promise<VisionFrame[]> {
+    const out: VisionFrame[] = [];
+    const screenUnchanged = (execRes.output as { screenUnchanged?: boolean } | null)?.screenUnchanged === true;
+    const seenPaths = new Set<string>();
+    const candidates: Array<{
+      path: string;
+      mimeType: string;
+      sizeBytes?: number;
+      observationNote?: string;
+    }> = [];
+    if (Array.isArray(execRes.visionAttachments)) {
+      for (const ref of execRes.visionAttachments) {
+        candidates.push(ref);
+      }
+    }
+    if (execRes.imageAttachment && execRes.skipImageVisionFeedback !== true) {
+      candidates.push(execRes.imageAttachment);
+    }
+    for (const ref of candidates) {
+      if (!ref?.path || seenPaths.has(ref.path)) continue;
+      seenPaths.add(ref.path);
+      const frame = await this.readImageForVisionFeedbackAsync(ref);
+      if (frame) {
+        out.push({
+          ...frame,
+          ...(screenUnchanged ? { screenUnchanged } : {}),
+          ...(ref.observationNote ? { observationNote: ref.observationNote } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
   collectVisionFrames(execRes: ToolExecutionResult): VisionFrame[] {
     const out: VisionFrame[] = [];
     const screenUnchanged = (execRes.output as { screenUnchanged?: boolean } | null)?.screenUnchanged === true;
@@ -1655,6 +1785,31 @@ export class TurnAttachments {
       content,
       images: frames.map(({ mimeType, base64 }) => ({ mimeType, base64 })),
     };
+  }
+
+  private async readImageForVisionFeedbackAsync(imageAttachment: {
+    path: string;
+    mimeType: string;
+    sizeBytes?: number;
+    mtimeMs?: number;
+    ctimeMs?: number;
+  }): Promise<{ mimeType: string; base64: string } | null> {
+    if (!this.deps.attachments) return null;
+    let mime = (imageAttachment.mimeType || '').toLowerCase();
+    if (mime === 'image/jpg') mime = 'image/jpeg';
+    if (!MULTIMODAL_IMAGE_MIMES.has(mime) && !isConvertibleHeicMime(mime)) return null;
+    if (typeof imageAttachment.sizeBytes === 'number' && imageAttachment.sizeBytes > MAX_PROMPT_IMAGE_BYTES) {
+      return null;
+    }
+    try {
+      return await this.readImageDataUrlCachedAsync(imageAttachment.path, {
+        sizeBytes: imageAttachment.sizeBytes,
+        mtimeMs: imageAttachment.mtimeMs,
+        ctimeMs: imageAttachment.ctimeMs,
+      });
+    } catch {
+      return null;
+    }
   }
 
   private readImageForVisionFeedback(imageAttachment: {

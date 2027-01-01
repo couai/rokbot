@@ -11,6 +11,8 @@ import android.os.Build;
 import android.provider.Settings;
 import android.util.Log;
 
+import dev.rokbot.app.PublicUrlValidator;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -1278,7 +1280,7 @@ public final class UpdateManager {
             if (!resolved.isEmpty()) {
                 String directHostUrl = rewriteUrlToBase(targetUrl, resolved);
                 try {
-                    return fetchBytesDirect(directHostUrl, token, maxBytes);
+                    return fetchBytesDirect(ctx, directHostUrl, token, maxBytes);
                 } catch (IOException hostErr) {
                     if (isTerminalHostStatus(hostErr)) throw hostErr;
                     String extUrl = externalFallbackOverride != null
@@ -1286,7 +1288,7 @@ public final class UpdateManager {
                             : resolveExternalFallbackUrlForTarget(ctx, targetUrl, resolved);
                     if (!extUrl.isEmpty()) {
                         try {
-                            return fetchBytesDirect(extUrl, null, maxBytes);
+                            return fetchBytesDirect(ctx, extUrl, null, maxBytes);
                         } catch (IOException ignored) {}
                     }
                     throw hostErr;
@@ -1300,14 +1302,14 @@ public final class UpdateManager {
                     ? externalFallbackOverride
                     : (tailcatBlockedReported ? "" : resolveExternalFallbackUrlForTarget(ctx, targetUrl, ""));
             if (!extUrl.isEmpty()) {
-                return fetchBytesDirect(extUrl, null, maxBytes);
+                return fetchBytesDirect(ctx, extUrl, null, maxBytes);
             }
             throw new IOException("Paired Host unavailable");
         }
         // For external public feeds (e.g. Cloudflare R2), always try direct HTTPS first so an
         // older paired Host without /local/updates/fetch never adds latency or returns 404/HTML.
         try {
-            return fetchBytesDirect(targetUrl, null, maxBytes);
+            return fetchBytesDirect(ctx, targetUrl, null, maxBytes);
         } catch (IOException directErr) {
             if (Storage.isPaired(ctx)) {
                 try {
@@ -1333,7 +1335,7 @@ public final class UpdateManager {
             if (!resolved.isEmpty()) {
                 String directHostUrl = rewriteUrlToBase(targetUrl, resolved);
                 try {
-                    downloadDirect(directHostUrl, token, expectedSize, outFile, listener);
+                    downloadDirect(ctx, directHostUrl, token, expectedSize, outFile, listener);
                     return;
                 } catch (IOException hostErr) {
                     if (isTerminalHostStatus(hostErr)) throw hostErr;
@@ -1342,7 +1344,7 @@ public final class UpdateManager {
                             : resolveExternalFallbackUrlForTarget(ctx, targetUrl, resolved);
                     if (!extUrl.isEmpty()) {
                         try {
-                            downloadDirect(extUrl, null, expectedSize, outFile, listener);
+                            downloadDirect(ctx, extUrl, null, expectedSize, outFile, listener);
                             return;
                         } catch (IOException ignored) {}
                     }
@@ -1357,7 +1359,7 @@ public final class UpdateManager {
                     ? externalFallbackOverride
                     : (tailcatBlockedReported ? "" : resolveExternalFallbackUrlForTarget(ctx, targetUrl, ""));
             if (!extUrl.isEmpty()) {
-                downloadDirect(extUrl, null, expectedSize, outFile, listener);
+                downloadDirect(ctx, extUrl, null, expectedSize, outFile, listener);
                 return;
             }
             throw new IOException("Paired Host unavailable");
@@ -1365,7 +1367,7 @@ public final class UpdateManager {
         // For external public feeds (e.g. Cloudflare R2), always try direct HTTPS first so an
         // older paired Host without /local/updates/fetch never adds latency or returns 404/HTML.
         try {
-            downloadDirect(targetUrl, null, expectedSize, outFile, listener);
+            downloadDirect(ctx, targetUrl, null, expectedSize, outFile, listener);
             return;
         } catch (IOException directErr) {
             if (Storage.isPaired(ctx)) {
@@ -1386,18 +1388,22 @@ public final class UpdateManager {
 
     private static byte[] fetchBytesViaHostProxy(Context ctx, String targetUrl, int maxBytes) throws IOException {
         String proxyUrl = buildHostProxyUrl(ctx, targetUrl);
-        return fetchBytesDirect(proxyUrl, Storage.getToken(ctx), maxBytes);
+        return fetchBytesDirect(ctx, proxyUrl, Storage.getToken(ctx), maxBytes);
     }
 
     private static void downloadViaHostProxy(
             Context ctx, String targetUrl, long expectedSize, File outFile,
             DeltaPatcher.ProgressListener listener) throws IOException {
         String proxyUrl = buildHostProxyUrl(ctx, targetUrl);
-        downloadDirect(proxyUrl, Storage.getToken(ctx), expectedSize, outFile, listener);
+        downloadDirect(ctx, proxyUrl, Storage.getToken(ctx), expectedSize, outFile, listener);
     }
 
-    static byte[] fetchBytesDirect(String urlStr, String bearerToken, int maxBytes) throws IOException {
-        HttpURLConnection conn = openConnectionFollowingRedirects(urlStr, bearerToken, null);
+    public static byte[] fetchBytesDirect(String urlStr, String bearerToken, int maxBytes) throws IOException {
+        return fetchBytesDirect(null, urlStr, bearerToken, maxBytes);
+    }
+
+    public static byte[] fetchBytesDirect(Context ctx, String urlStr, String bearerToken, int maxBytes) throws IOException {
+        HttpURLConnection conn = openConnectionFollowingRedirects(ctx, urlStr, bearerToken, null);
         try {
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
@@ -1411,8 +1417,14 @@ public final class UpdateManager {
         }
     }
 
-    static void downloadDirect(
+    public static void downloadDirect(
             String urlStr, String bearerToken, long expectedSize, File outFile,
+            DeltaPatcher.ProgressListener listener) throws IOException {
+        downloadDirect(null, urlStr, bearerToken, expectedSize, outFile, listener);
+    }
+
+    public static void downloadDirect(
+            Context ctx, String urlStr, String bearerToken, long expectedSize, File outFile,
             DeltaPatcher.ProgressListener listener) throws IOException {
         final int maxAttempts = 3;
         IOException lastErr = null;
@@ -1429,7 +1441,7 @@ public final class UpdateManager {
                 resumeFrom = 0L;
             }
             String rangeHeader = resumeFrom > 0L ? ("bytes=" + resumeFrom + "-") : null;
-            HttpURLConnection conn = openConnectionFollowingRedirects(urlStr, bearerToken, rangeHeader);
+            HttpURLConnection conn = openConnectionFollowingRedirects(ctx, urlStr, bearerToken, rangeHeader);
             try {
                 int code = conn.getResponseCode();
                 if (code == 416) {
@@ -1485,8 +1497,22 @@ public final class UpdateManager {
         throw lastErr != null ? lastErr : new IOException("Download failed");
     }
 
-    private static HttpURLConnection openConnectionFollowingRedirects(
-            String urlStr, String bearerToken, String rangeHeader) throws IOException {
+    private static boolean isHttpLocalhostTestRedirect(Context ctx, String initialUrl, String nextUrl) {
+        if (ctx != null) return false;
+        try {
+            URL init = new URL(initialUrl);
+            URL next = new URL(nextUrl);
+            return "http".equalsIgnoreCase(init.getProtocol())
+                    && "http".equalsIgnoreCase(next.getProtocol())
+                    && "localhost".equalsIgnoreCase(init.getHost())
+                    && "localhost".equalsIgnoreCase(next.getHost());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static HttpURLConnection openConnectionFollowingRedirects(
+            Context ctx, String urlStr, String bearerToken, String rangeHeader) throws IOException {
         String currentUrl = urlStr;
         String currentBearer = bearerToken;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -1519,8 +1545,20 @@ public final class UpdateManager {
                 if (!"http".equalsIgnoreCase(nextProtocol) && !"https".equalsIgnoreCase(nextProtocol)) {
                     throw new IOException("Unsupported redirect scheme: " + nextProtocol);
                 }
+                if (nextParsed.getUserInfo() != null) {
+                    throw new IOException("Blocked redirect with embedded credentials");
+                }
                 String nextUrl = nextParsed.toString();
+                if (PublicUrlValidator.isHttpsDowngradeRedirect(currentUrl, nextUrl)) {
+                    throw new IOException("Blocked HTTPS to HTTP downgrade redirect");
+                }
                 if (!isSameOriginUrl(currentUrl, nextUrl)) {
+                    boolean isPairedRedirect = ctx != null && isPairedHostUrl(ctx, nextUrl);
+                    if (!isPairedRedirect
+                            && !PublicUrlValidator.isSafePublicHttpUrl(nextUrl)
+                            && !isHttpLocalhostTestRedirect(ctx, urlStr, nextUrl)) {
+                        throw new IOException("Blocked unsafe redirect target: " + nextParsed.getHost());
+                    }
                     currentBearer = null;
                 }
                 currentUrl = nextUrl;

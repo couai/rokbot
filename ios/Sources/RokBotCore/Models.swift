@@ -2958,11 +2958,79 @@ public struct KaraokeTranscriptSegment: Sendable, Hashable, Identifiable {
     }
 }
 
+public struct KaraokeTranscriptLayout: Sendable, Hashable {
+    public let joinedText: String
+    public let segmentEndUTF8Offsets: [Int]
+
+    public init(joinedText: String, segmentEndUTF8Offsets: [Int]) {
+        self.joinedText = joinedText
+        self.segmentEndUTF8Offsets = segmentEndUTF8Offsets
+    }
+}
+
 public enum KaraokeTranscriptSegmenter {
+    private final class CachedSegmentsBox: NSObject {
+        let segments: [KaraokeTranscriptSegment]
+        init(_ segments: [KaraokeTranscriptSegment]) {
+            self.segments = segments
+        }
+    }
+
+    private final class SegmentCacheStorage: @unchecked Sendable {
+        let cache: NSCache<NSString, CachedSegmentsBox> = {
+            let c = NSCache<NSString, CachedSegmentsBox>()
+            c.countLimit = 128
+            c.totalCostLimit = 512 * 1024
+            return c
+        }()
+        private let lock = NSLock()
+        private var hits = 0
+        private var misses = 0
+
+        func get(_ key: String) -> [KaraokeTranscriptSegment]? {
+            let hit = cache.object(forKey: key as NSString)?.segments
+            lock.lock()
+            if hit != nil { hits += 1 } else { misses += 1 }
+            lock.unlock()
+            return hit
+        }
+
+        func set(_ key: String, segments: [KaraokeTranscriptSegment]) {
+            cache.setObject(CachedSegmentsBox(segments), forKey: key as NSString, cost: key.utf8.count)
+        }
+
+        func stats() -> (hits: Int, misses: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (hits, misses)
+        }
+
+        func reset() {
+            cache.removeAllObjects()
+            lock.lock()
+            hits = 0
+            misses = 0
+            lock.unlock()
+        }
+    }
+
+    private static let segmentCache = SegmentCacheStorage()
+
+    static func segmentCacheStatsForTesting() -> (hits: Int, misses: Int) {
+        segmentCache.stats()
+    }
+
+    static func resetSegmentCacheForTesting() {
+        segmentCache.reset()
+    }
+
     /// Splits mixed English/CJK transcript text into word/character tokens with proportional `[0, 1]` time ranges.
     public static func segment(_ raw: String) -> [KaraokeTranscriptSegment] {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        if let cached = segmentCache.get(raw) {
+            return cached
+        }
 
         var tokens: [String] = []
         var latinBuffer = ""
@@ -3002,6 +3070,7 @@ public enum KaraokeTranscriptSegmenter {
             segments.append(KaraokeTranscriptSegment(id: idx, text: tok, startRatio: cursor, endRatio: next))
             cursor = next
         }
+        segmentCache.set(raw, segments: segments)
         return segments
     }
 
@@ -3012,6 +3081,72 @@ public enum KaraokeTranscriptSegmenter {
             return hit
         }
         return clamped >= 0.99 ? segments.count - 1 : 0
+    }
+
+    public static func spokenSegmentCount(in segments: [KaraokeTranscriptSegment], progress: Double) -> Int {
+        guard !segments.isEmpty, progress > 0 else { return 0 }
+        guard let active = activeSegmentIndex(in: segments, progress: progress) else { return 0 }
+        return active + 1
+    }
+
+    public static func buildJoinedLayout(for segments: [KaraokeTranscriptSegment]) -> KaraokeTranscriptLayout {
+        guard !segments.isEmpty else {
+            return KaraokeTranscriptLayout(joinedText: "", segmentEndUTF8Offsets: [])
+        }
+        var joined = ""
+        var totalEstimate = max(0, segments.count - 1)
+        for seg in segments {
+            totalEstimate += seg.text.utf8.count
+        }
+        joined.reserveCapacity(totalEstimate)
+        var offsets: [Int] = []
+        offsets.reserveCapacity(segments.count)
+        var utf8Cursor = 0
+        for (idx, seg) in segments.enumerated() {
+            if idx > 0 {
+                joined.append(" ")
+                utf8Cursor += 1
+            }
+            joined.append(seg.text)
+            utf8Cursor += seg.text.utf8.count
+            offsets.append(utf8Cursor)
+        }
+        return KaraokeTranscriptLayout(joinedText: joined, segmentEndUTF8Offsets: offsets)
+    }
+
+    /// Builds a layout over `text` itself so original newlines and CJK spacing remain identical between idle and playing states.
+    public static func buildPreservedLayout(for text: String, segments: [KaraokeTranscriptSegment]) -> KaraokeTranscriptLayout {
+        guard !segments.isEmpty else {
+            return KaraokeTranscriptLayout(joinedText: text, segmentEndUTF8Offsets: [])
+        }
+        var offsets: [Int] = []
+        offsets.reserveCapacity(segments.count)
+        let utf8 = text.utf8
+        var searchStart = text.startIndex
+        for seg in segments {
+            if let range = text.range(of: seg.text, options: .literal, range: searchStart..<text.endIndex) {
+                let endOffset = utf8.distance(from: utf8.startIndex, to: range.upperBound)
+                offsets.append(endOffset)
+                searchStart = range.upperBound
+            } else {
+                offsets.append(offsets.last ?? 0)
+            }
+        }
+        return KaraokeTranscriptLayout(joinedText: text, segmentEndUTF8Offsets: offsets)
+    }
+
+    public static func spokenPrefixEndIndex(
+        in attributed: AttributedString,
+        layout: KaraokeTranscriptLayout,
+        spokenCount: Int
+    ) -> AttributedString.Index? {
+        guard spokenCount > 0, !layout.segmentEndUTF8Offsets.isEmpty else { return nil }
+        let clamped = min(spokenCount, layout.segmentEndUTF8Offsets.count)
+        let targetUTF8Offset = layout.segmentEndUTF8Offsets[clamped - 1]
+        let utf8 = layout.joinedText.utf8
+        guard targetUTF8Offset >= 0, targetUTF8Offset <= utf8.count else { return nil }
+        let charIdx = utf8.index(utf8.startIndex, offsetBy: targetUTF8Offset)
+        return AttributedString.Index(charIdx, within: attributed)
     }
 }
 

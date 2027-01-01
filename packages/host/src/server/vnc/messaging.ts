@@ -1,5 +1,41 @@
 export const CONNECTION_STATE_JS: string = `
+  function getVncErrorMeta() {
+    try {
+      if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
+      var meta = document.querySelector('meta[name="rokbot-vnc-error"]');
+      var raw = meta && typeof meta.getAttribute === 'function' ? meta.getAttribute('content') : '';
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
   function buildState() {
+    var vncErr = getVncErrorMeta();
+    if (vncErr) {
+      currentPhase = 'error';
+      return {
+        rokbotVnc: 1,
+        phase: 'error',
+        connected: false,
+        credentialsRequired: false,
+        width: 0,
+        height: 0,
+        viewOnly: getViewOnly(),
+        resizeMode: getResizeMode(),
+        errorCode: vncErr.code || 'vnc_upstream_unreachable',
+        errorReason: vncErr.reason || '',
+        error: vncErr.messageZh || vncErr.message || vncErr.reason || 'Desktop stream unavailable',
+        messageZh: vncErr.messageZh || vncErr.message || '',
+        messageEn: vncErr.messageEn || '',
+        hintZh: vncErr.hintZh || '',
+        hintEn: vncErr.hintEn || '',
+        httpStatus: vncErr.status || 502,
+        retryable: vncErr.retryable !== false,
+      };
+    }
     var canvas = getCanvas();
     var width = canvas && canvas.width ? canvas.width : 0;
     var height = canvas && canvas.height ? canvas.height : 0;

@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { AgentRecord } from '../../storage/db.js';
 import { uuid } from '../../util/ids.js';
 import {
-  createIsolatedWorktree, summarizeWorktreeDiff,
+  createIsolatedWorktree, removeIsolatedWorktree, summarizeWorktreeDiff,
   type SubagentExecutionContext, type SubagentExecutor, type SubagentRecord, type SubagentStatus,
   type WorktreeDiffSummary, type WorktreeInfo,
 } from '../engine/index.js';
@@ -214,6 +214,7 @@ export class WorkerSession {
         ...(params.targetUserSeq ? { targetUserSeq: params.targetUserSeq } : {}),
         ...(params.targetUserPrompt ? { targetUserPrompt: params.targetUserPrompt } : {}),
         ...(params.originRequestIds?.length ? { originRequestIds: params.originRequestIds } : {}),
+        ...(params.signal ? { signal: params.signal } : {}),
       },
       execute,
     );
@@ -238,7 +239,10 @@ export class WorkerSession {
       this.deps.syncActiveProgress(conv.id, { publish: true });
     }
 
-    const mapped = promise.then((outcome) => {
+    const mapped = promise.then(async (outcome) => {
+      if ((outcome.status === 'aborted' || outcome.status === 'error') && this.activeWorktree && !this.params.existingWorktree) {
+        await this.cleanupActiveWorktree(true);
+      }
       const { activeWorktree, worktreeDiff } = this;
       return {
         ok: outcome.status === 'done',
@@ -263,6 +267,17 @@ export class WorkerSession {
     if (this.record) this.record.model = model;
   }
 
+  private async cleanupActiveWorktree(force: boolean): Promise<void> {
+    const wt = this.activeWorktree;
+    if (!wt) return;
+    const workspaceRoot = this.worktreeMainWorkspaceRoot ?? wt.repoRoot ?? wt.worktreePath;
+    await removeIsolatedWorktree(workspaceRoot, wt.worktreePath, wt.branch, force).catch(() => {});
+    this.activeWorktree = undefined;
+    if (this.record) {
+      this.deps.subagents.setWorktree(this.record.id, undefined);
+    }
+  }
+
   async prepareWorkspace(ctx: SubagentExecutionContext, boxWorkspaceRoot?: string) {
     this.deadlineMs = Date.now() + Math.max(5_000, this.timeoutMs);
     if (this.params.worktree === true && !this.activeWorktree && boxWorkspaceRoot) {
@@ -278,6 +293,11 @@ export class WorkerSession {
         activeWorktree.repoRoot && path.resolve(activeWorktree.repoRoot) !== path.resolve(activeWorktree.worktreePath)
           ? activeWorktree.repoRoot
           : boxWorkspaceRoot;
+      this.deps.subagents.setWorktree(ctx.subagentId, {
+        worktreePath: activeWorktree.worktreePath,
+        branch: activeWorktree.branch,
+        ...(this.worktreeMainWorkspaceRoot ? { repoRoot: this.worktreeMainWorkspaceRoot } : {}),
+      });
     }
   }
 
@@ -285,7 +305,7 @@ export class WorkerSession {
     ctx: SubagentExecutionContext,
     status: SubagentStatus,
     msgs: ChatMessage[],
-    extra?: { result?: string; error?: string },
+    extra?: { result?: string; error?: string; clearWorktree?: boolean },
   ) {
     const { params, conv, activeWorktree, model, stepsCompleted, startedAtMs, tokensUsed } = this;
     if (!this.deps.db.db.open) return;
@@ -310,26 +330,51 @@ export class WorkerSession {
               worktreeBranch: activeWorktree.branch,
               baseCommit: activeWorktree.baseCommit,
             }
-          : {}),
+          : extra?.clearWorktree
+            ? { clearWorktree: true }
+            : {}),
         background: params.background,
         startedAtMs,
         ...(status === 'running' ? {} : { endedAtMs: Date.now() }),
       });
       if (status !== 'running') {
-        this.deps.db.pruneOldSubagentSessions(params.parentAgentId, 50);
+        const { worktrees } = this.deps.db.pruneOldSubagentSessionsWithWorktrees(params.parentAgentId, 50);
+        for (const wt of worktrees) {
+          void removeIsolatedWorktree(wt.worktreePath, wt.worktreePath, wt.worktreeBranch, true).catch(() => {});
+        }
       }
     } catch {
       // best-effort persistence
     }
   }
 
-  abort(ctx: SubagentExecutionContext, messages: ChatMessage[]) {
-    this.persist(ctx, 'aborted', messages);
+  async abort(ctx: SubagentExecutionContext, messages: ChatMessage[]) {
+    if (this.activeWorktree) {
+      if (!this.params.existingWorktree) {
+        await this.cleanupActiveWorktree(true);
+      } else {
+        const diff = await summarizeWorktreeDiff(this.activeWorktree.worktreePath, this.activeWorktree.baseCommit);
+        if (diff.changedFiles.length === 0) {
+          await this.cleanupActiveWorktree(false);
+        }
+      }
+    }
+    this.persist(ctx, 'aborted', messages, { clearWorktree: !this.activeWorktree });
     return { ok: false, result: '', aborted: true };
   }
 
-  fail(ctx: SubagentExecutionContext, messages: ChatMessage[], result: string, error: string) {
-    this.persist(ctx, 'error', messages, { error });
+  async fail(ctx: SubagentExecutionContext, messages: ChatMessage[], result: string, error: string) {
+    if (this.activeWorktree) {
+      if (!this.params.existingWorktree) {
+        await this.cleanupActiveWorktree(true);
+      } else {
+        const diff = await summarizeWorktreeDiff(this.activeWorktree.worktreePath, this.activeWorktree.baseCommit);
+        if (diff.changedFiles.length === 0) {
+          await this.cleanupActiveWorktree(false);
+        }
+      }
+    }
+    this.persist(ctx, 'error', messages, { error, clearWorktree: !this.activeWorktree });
     return { ok: false, result, error, statusHint: 'failed' as const };
   }
 
@@ -342,6 +387,8 @@ export class WorkerSession {
       if (diff.changedFiles.length > 0) {
         this.deps.workerActivity.workerChangedFiles.set(ctx.subagentId, diff.changedFiles.slice(0, 12));
       }
+      // Keep finished worktrees (including clean ones) while the session remains resumable
+      // via subagent_sessions; cleanup happens on abort/fail, retention pruning, or purge.
     }
     const rawResult = finalText || 'Subagent task completed.';
     const parsedStatus = parseWorkerStatusMarker(rawResult);
@@ -354,7 +401,7 @@ export class WorkerSession {
     if (this.deliveredToUser && this.params.background) {
       this.deps.workerActivity.backgroundWakeSkip.add(ctx.subagentId);
     }
-    this.persist(ctx, 'done', messages, { result });
+    this.persist(ctx, 'done', messages, { result, clearWorktree: !this.activeWorktree });
     return { ok: true, result, ...(resolvedHint ? { statusHint: resolvedHint } : {}) };
   }
 }

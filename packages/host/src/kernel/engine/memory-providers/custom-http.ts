@@ -3,7 +3,7 @@ import type { DnsLookupFn } from '../../../util/ssrf.js';
 import { resolveBaseUrl, resolveCustomEndpoints } from './config.js';
 import { scopeAllowedForWrite } from './persistence.js';
 import { effectiveScopeForQuery, extractHitsFromArray } from './recall.js';
-import { safeJsonRequest, type FetchFn } from './transport.js';
+import { errorTagFromException, safeJsonRequest, type FetchFn } from './transport.js';
 import type { ExternalMemoryHit, ExternalMemoryProviderAdapter } from './types.js';
 
 export class CustomHttpMemoryAdapter implements ExternalMemoryProviderAdapter {
@@ -45,6 +45,7 @@ export class CustomHttpMemoryAdapter implements ExternalMemoryProviderAdapter {
         headers: this.headers(),
         timeoutMs: this.config.timeoutMs,
         allowLocalhost: this.config.allowLocalhost,
+        allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
         signal,
         fetchImpl: this.fetchImpl,
         lookupFn: this.lookupFn,
@@ -86,6 +87,7 @@ export class CustomHttpMemoryAdapter implements ExternalMemoryProviderAdapter {
         },
         timeoutMs: this.config.timeoutMs,
         allowLocalhost: this.config.allowLocalhost,
+        allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
         signal: params.signal,
         fetchImpl: this.fetchImpl,
         lookupFn: this.lookupFn,
@@ -132,15 +134,20 @@ export class CustomHttpMemoryAdapter implements ExternalMemoryProviderAdapter {
           namespace: this.config.namespace || undefined,
           items: params.items,
         },
-        timeoutMs: this.config.timeoutMs,
+        timeoutMs: this.config.retainTimeoutMs ?? 60_000,
         allowLocalhost: this.config.allowLocalhost,
+        allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
         signal: params.signal,
         fetchImpl: this.fetchImpl,
         lookupFn: this.lookupFn,
       });
-      return { ok: res.ok, written: res.ok ? params.items.length : 0 };
-    } catch {
-      return { ok: false, written: 0 };
+      return {
+        ok: res.ok,
+        written: res.ok ? params.items.length : 0,
+        ...(!res.ok ? { statusCode: res.status } : {}),
+      };
+    } catch (err) {
+      return { ok: false, written: 0, error: errorTagFromException(err) };
     }
   }
 
@@ -163,14 +170,57 @@ export class CustomHttpMemoryAdapter implements ExternalMemoryProviderAdapter {
         },
         timeoutMs: this.config.timeoutMs,
         allowLocalhost: this.config.allowLocalhost,
+        allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
         signal: params.signal,
         fetchImpl: this.fetchImpl,
         lookupFn: this.lookupFn,
       });
       const deleted = Number((res.data as { deleted?: number } | null)?.deleted ?? (res.ok ? 1 : 0));
-      return { ok: res.ok, deleted: Number.isFinite(deleted) ? deleted : 0 };
-    } catch {
-      return { ok: false, deleted: 0 };
+      return {
+        ok: res.ok,
+        deleted: Number.isFinite(deleted) ? deleted : 0,
+        ...(!res.ok ? { statusCode: res.status } : {}),
+      };
+    } catch (err) {
+      return { ok: false, deleted: 0, error: errorTagFromException(err) };
+    }
+  }
+
+  async forgetOwner(params: Parameters<NonNullable<ExternalMemoryProviderAdapter['forgetOwner']>>[0]) {
+    if (!this.baseUrl || !scopeAllowedForWrite(params.scope, this.config.scopePolicy)) {
+      return { ok: true, deleted: 0 };
+    }
+    const ownerId = params.ownerId.trim();
+    if (!ownerId) return { ok: true, deleted: 0 };
+    try {
+      const res = await safeJsonRequest({
+        url: this.urlFor(this.endpoints.forget),
+        method: 'POST',
+        headers: this.headers(),
+        body: {
+          scope: params.scope,
+          userId: params.scope === 'user' ? ownerId : params.userId,
+          agentId: params.scope === 'agent' ? ownerId : params.agentId,
+          namespace: this.config.namespace || undefined,
+          forgetOwner: true,
+          ownerId,
+        },
+        timeoutMs: this.config.timeoutMs,
+        allowLocalhost: this.config.allowLocalhost,
+        allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
+        signal: params.signal,
+        fetchImpl: this.fetchImpl,
+        lookupFn: this.lookupFn,
+      });
+      if (res.status === 404) return { ok: true, deleted: 0, statusCode: 404 };
+      const deleted = Number((res.data as { deleted?: number } | null)?.deleted ?? (res.ok ? 1 : 0));
+      return {
+        ok: res.ok,
+        deleted: Number.isFinite(deleted) ? deleted : 0,
+        ...(!res.ok ? { statusCode: res.status } : {}),
+      };
+    } catch (err) {
+      return { ok: false, deleted: 0, error: err instanceof Error ? err.name : 'unknown_error' };
     }
   }
 
@@ -191,8 +241,9 @@ export class CustomHttpMemoryAdapter implements ExternalMemoryProviderAdapter {
           userText: params.userText,
           assistantText: params.assistantText,
         },
-        timeoutMs: this.config.timeoutMs,
+        timeoutMs: this.config.retainTimeoutMs ?? 60_000,
         allowLocalhost: this.config.allowLocalhost,
+        allowPrivateNetworks: Boolean(this.config.allowPrivateNetworks),
         signal: params.signal,
         fetchImpl: this.fetchImpl,
         lookupFn: this.lookupFn,

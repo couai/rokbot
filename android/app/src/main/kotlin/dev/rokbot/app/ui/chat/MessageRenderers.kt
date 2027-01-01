@@ -17,11 +17,15 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.util.LruCache
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import dev.rokbot.app.ui.detail.CANVAS_SANDBOX_BASE_URL
+import dev.rokbot.app.ui.detail.injectCanvasSandboxCsp
+import dev.rokbot.app.ui.detail.isAllowedInlineCanvasResourceUrl
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -107,10 +111,14 @@ import androidx.compose.ui.zIndex
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -119,7 +127,9 @@ import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
+import dev.rokbot.app.CoilImageAuthPolicy
 import dev.rokbot.app.NativeActivityLauncher
+import dev.rokbot.app.RokBotApp
 import dev.rokbot.app.data.local.MediaDiskCache
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.AttachmentRef
@@ -166,12 +176,24 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
+import java.io.EOFException
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.InterruptedIOException
+import java.io.OutputStream
+import java.util.Collections
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 data class LinkLiftResult(
@@ -652,7 +674,8 @@ fun MessageBubbleView(
                                     initialDurationMs = textOnlyRef.durationMs,
                                     onOpenTranscript = onOpenVoiceMemoTranscript?.let { cb ->
                                         { cb(textOnlyRef, item.content) }
-                                    }
+                                    },
+                                    attachmentIndex = -1
                                 )
                             }
                             if (hasTextBubble || nonImageAttachments.isNotEmpty()) {
@@ -1264,27 +1287,36 @@ fun CanvasPreviewCard(
                                         settings.javaScriptEnabled = true
                                         settings.allowFileAccess = false
                                         settings.allowContentAccess = false
+                                        @Suppress("DEPRECATION")
+                                        settings.allowFileAccessFromFileURLs = false
+                                        @Suppress("DEPRECATION")
+                                        settings.allowUniversalAccessFromFileURLs = false
                                         settings.domStorageEnabled = false
+                                        settings.databaseEnabled = false
+                                        settings.blockNetworkLoads = true
+                                        settings.setGeolocationEnabled(false)
+                                        settings.setSupportMultipleWindows(false)
+                                        settings.javaScriptCanOpenWindowsAutomatically = false
                                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                         settings.useWideViewPort = true
                                         settings.loadWithOverviewMode = true
+                                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                                         setInitialScale(50)
                                         webViewClient = object : WebViewClient() {
                                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
                                             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                                                val u = request?.url?.toString().orEmpty()
-                                                if (u.startsWith("about:") || u.startsWith("data:")) return null
+                                                if (isAllowedInlineCanvasResourceUrl(request?.url?.toString())) return null
                                                 return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                                             }
                                         }
-                                        loadDataWithBaseURL("about:blank", safeHtml, "text/html", "UTF-8", null)
+                                        loadDataWithBaseURL(CANVAS_SANDBOX_BASE_URL, safeHtml, "text/html", "UTF-8", null)
                                     }
                                 },
                                 update = { wv ->
                                     val tagKey = "${ref.canvasId}:${colors.isDark}"
                                     if (wv.tag != tagKey) {
                                         wv.tag = tagKey
-                                        wv.loadDataWithBaseURL("about:blank", safeHtml, "text/html", "UTF-8", null)
+                                        wv.loadDataWithBaseURL(CANVAS_SANDBOX_BASE_URL, safeHtml, "text/html", "UTF-8", null)
                                     }
                                 },
                                 onRelease = { wv ->
@@ -1387,16 +1419,7 @@ fun CanvasPreviewCard(
     }
 }
 
-private fun wrapCanvasSandboxedHtml(rawHtml: String): String {
-    val csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'"
-    val headTag = "<meta http-equiv=\"Content-Security-Policy\" content=\"$csp\">"
-    val headIdx = rawHtml.indexOf("<head>", ignoreCase = true)
-    return if (headIdx >= 0) {
-        rawHtml.substring(0, headIdx + 6) + headTag + rawHtml.substring(headIdx + 6)
-    } else {
-        "$headTag$rawHtml"
-    }
-}
+internal fun wrapCanvasSandboxedHtml(rawHtml: String): String = injectCanvasSandboxCsp(rawHtml)
 
 /**
  * Persisted reaction pills (`👍`, `❤️ 2`) rendered directly under a bubble:
@@ -1885,6 +1908,7 @@ private fun AttachmentListSection(
         otherRefs.forEachIndexed { idx, ref ->
             when {
                 isAudioAttachment(ref) && isVoiceMemo -> {
+                    val audioAttachmentIdx = otherRefs.take(idx).count { isAudioAttachment(it) }
                     val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
                         ?: transcriptOverride?.takeIf { it.isNotBlank() }
                     VoiceMemoPellet(
@@ -1898,7 +1922,8 @@ private fun AttachmentListSection(
                         peaks = ref.peaks,
                         onOpenTranscript = onOpenVoiceMemoTranscript?.let { cb ->
                             { cb(ref, resolvedTranscript) }
-                        }
+                        },
+                        attachmentIndex = audioAttachmentIdx
                     )
                 }
                 isVideoAttachment(ref) -> {
@@ -3249,6 +3274,236 @@ private fun AttachmentImageCard(
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
+internal class OriginScopedOkHttpDataSource(
+    private val callFactory: OkHttpClient,
+    private val defaultRequestProperties: HttpDataSource.RequestProperties? = null
+) : BaseDataSource(/* isNetwork = */ true), HttpDataSource {
+
+    class Factory(
+        private val callFactory: OkHttpClient
+    ) : HttpDataSource.Factory {
+        private val defaultRequestProperties = HttpDataSource.RequestProperties()
+
+        override fun setDefaultRequestProperties(properties: MutableMap<String, String>): HttpDataSource.Factory {
+            defaultRequestProperties.clearAndSet(properties)
+            return this
+        }
+
+        override fun createDataSource(): HttpDataSource =
+            OriginScopedOkHttpDataSource(callFactory, defaultRequestProperties)
+    }
+
+    private val requestProperties = HttpDataSource.RequestProperties()
+    private var dataSpec: DataSpec? = null
+    private var response: Response? = null
+    private var responseStream: InputStream? = null
+    private var opened = false
+    private var bytesToRead = C.LENGTH_UNSET.toLong()
+    private var bytesRead = 0L
+
+    override fun getUri(): Uri? = response?.request?.url?.toString()?.let(Uri::parse) ?: dataSpec?.uri
+
+    override fun getResponseCode(): Int = response?.code ?: -1
+
+    override fun getResponseHeaders(): Map<String, List<String>> =
+        response?.headers?.toMultimap() ?: Collections.emptyMap()
+
+    override fun setRequestProperty(name: String, value: String) {
+        requestProperties.set(name, value)
+    }
+
+    override fun clearRequestProperty(name: String) {
+        requestProperties.remove(name)
+    }
+
+    override fun clearAllRequestProperties() {
+        requestProperties.clear()
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        this.dataSpec = dataSpec
+        bytesRead = 0L
+        bytesToRead = C.LENGTH_UNSET.toLong()
+        transferInitializing(dataSpec)
+
+        val request = buildRequest(dataSpec)
+        val executed: Response
+        try {
+            executed = callFactory.newCall(request).execute()
+        } catch (e: IOException) {
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                e,
+                dataSpec,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+        }
+        response = executed
+        val body = executed.body
+        if (!executed.isSuccessful) {
+            val headersMap = executed.headers.toMultimap()
+            val errorBytes = runCatching { body?.bytes() }.getOrNull() ?: ByteArray(0)
+            closeConnectionQuietly()
+            throw HttpDataSource.InvalidResponseCodeException(
+                executed.code,
+                executed.message,
+                null,
+                headersMap,
+                dataSpec,
+                errorBytes
+            )
+        }
+
+        val stream = body?.byteStream() ?: run {
+            closeConnectionQuietly()
+            throw HttpDataSource.HttpDataSourceException(
+                "Empty HTTP response body",
+                dataSpec,
+                PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+        }
+        responseStream = stream
+
+        val contentLength = body.contentLength()
+        if (executed.code == 200 && dataSpec.position > 0L) {
+            try {
+                skipFully(stream, dataSpec.position)
+            } catch (e: IOException) {
+                closeConnectionQuietly()
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    e,
+                    dataSpec,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                )
+            }
+        }
+
+        bytesToRead = when {
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+            contentLength != -1L && executed.code == 200 && dataSpec.position > 0L ->
+                (contentLength - dataSpec.position).coerceAtLeast(0L)
+            contentLength != -1L -> contentLength
+            else -> C.LENGTH_UNSET.toLong()
+        }
+
+        opened = true
+        transferStarted(dataSpec)
+        return bytesToRead
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        val stream = responseStream ?: return C.RESULT_END_OF_INPUT
+        if (bytesToRead != C.LENGTH_UNSET.toLong()) {
+            val remaining = bytesToRead - bytesRead
+            if (remaining <= 0L) return C.RESULT_END_OF_INPUT
+            val boundedLen = min(length.toLong(), remaining).toInt()
+            return readInternal(stream, buffer, offset, boundedLen)
+        }
+        return readInternal(stream, buffer, offset, length)
+    }
+
+    private fun readInternal(stream: InputStream, buffer: ByteArray, offset: Int, length: Int): Int {
+        val read = try {
+            stream.read(buffer, offset, length)
+        } catch (e: IOException) {
+            val spec = dataSpec ?: DataSpec(Uri.EMPTY)
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                e,
+                spec,
+                HttpDataSource.HttpDataSourceException.TYPE_READ
+            )
+        }
+        if (read == -1) return C.RESULT_END_OF_INPUT
+        bytesRead += read
+        bytesTransferred(read)
+        return read
+    }
+
+    override fun close() {
+        try {
+            closeConnectionQuietly()
+        } finally {
+            if (opened) {
+                opened = false
+                transferEnded()
+            }
+            dataSpec = null
+        }
+    }
+
+    private fun closeConnectionQuietly() {
+        runCatching { responseStream?.close() }
+        responseStream = null
+        runCatching { response?.close() }
+        response = null
+    }
+
+    private fun buildRequest(dataSpec: DataSpec): Request {
+        val builder = Request.Builder().url(dataSpec.uri.toString())
+        val headers = LinkedHashMap<String, String>()
+        defaultRequestProperties?.snapshot?.let { headers.putAll(it) }
+        headers.putAll(requestProperties.snapshot)
+        headers.putAll(dataSpec.httpRequestHeaders)
+
+        val hasRangeHeader = headers.keys.any { it.equals("Range", ignoreCase = true) }
+        if (!hasRangeHeader && (dataSpec.position > 0L || dataSpec.length != C.LENGTH_UNSET.toLong())) {
+            val rangeValue = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                "bytes=${dataSpec.position}-${dataSpec.position + dataSpec.length - 1L}"
+            } else {
+                "bytes=${dataSpec.position}-"
+            }
+            headers["Range"] = rangeValue
+        }
+        val hasAcceptEncoding = headers.keys.any { it.equals("Accept-Encoding", ignoreCase = true) }
+        if (!hasAcceptEncoding && (dataSpec.flags and DataSpec.FLAG_ALLOW_GZIP) == 0) {
+            headers["Accept-Encoding"] = "identity"
+        }
+        headers.forEach { (k, v) -> builder.header(k, v) }
+
+        when (dataSpec.httpMethod) {
+            DataSpec.HTTP_METHOD_POST -> builder.post((dataSpec.httpBody ?: ByteArray(0)).toRequestBody())
+            DataSpec.HTTP_METHOD_HEAD -> builder.head()
+            else -> builder.get()
+        }
+        return builder.build()
+    }
+
+    private fun skipFully(stream: InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        val skipBuf = ByteArray(4096)
+        while (remaining > 0L) {
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("Interrupted while skipping stream")
+            }
+            val read = stream.read(skipBuf, 0, min(remaining, skipBuf.size.toLong()).toInt())
+            if (read == -1) {
+                throw EOFException("Unexpected EOF while skipping $bytesToSkip bytes")
+            }
+            remaining -= read
+        }
+    }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun buildExoPlayerScopedClient(
+    context: Context,
+    baseClient: OkHttpClient,
+    apiService: HostApiService? = null
+): OkHttpClient {
+    val extraOrigin = apiService?.currentGatewayUrl()?.takeIf { it.isNotBlank() }
+    val allowedOrigins = CoilImageAuthPolicy.pairedAllowedOrigins(context, extraOrigin)
+    return CoilImageAuthPolicy.buildOriginScopedClient(
+        baseClient = baseClient,
+        allowedOrigins = allowedOrigins,
+        isKnownTailcatLoopback = { targetUrl ->
+            CoilImageAuthPolicy.isKnownTailcatLoopback(context, targetUrl)
+        },
+        blockHttpsDowngradeRedirect = true
+    )
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
 internal fun createStreamingExoPlayer(
     context: Context,
     uri: Uri,
@@ -3268,10 +3523,11 @@ internal fun createStreamingExoPlayer(
         .build()
     return when {
         scheme == "http" || scheme == "https" -> {
-            val httpFactory = DefaultHttpDataSource.Factory()
-                .setAllowCrossProtocolRedirects(true)
+            val baseClient = runCatching { RokBotApp.instance.okHttpClient }.getOrElse { OkHttpClient() }
+            val scopedClient = buildExoPlayerScopedClient(context, baseClient, apiService)
+            val httpFactory = OriginScopedOkHttpDataSource.Factory(scopedClient)
                 .apply {
-                    if (headers.isNotEmpty()) setDefaultRequestProperties(headers)
+                    if (headers.isNotEmpty()) setDefaultRequestProperties(headers.toMutableMap())
                 }
             val dataSourceFactory = if (useCache) {
                 runCatching {
@@ -3339,7 +3595,7 @@ internal fun clearVideoPosterMemoryCache() {
     videoPosterMemoryCache.evictAll()
 }
 
-private suspend fun loadVideoPosterThumbnail(
+internal suspend fun loadVideoPosterThumbnail(
     context: Context,
     ref: AttachmentRef,
     agentId: String,
@@ -3348,23 +3604,13 @@ private suspend fun loadVideoPosterThumbnail(
     val path = ref.resolvedPath?.takeIf { it.isNotBlank() } ?: return@withContext null
     val hostKey = repository.api.currentHostStorageKey()
     val stablePosterKey = MediaDiskCache.stableMediaCacheKey(hostKey, agentId, path, "poster")
-    val cacheKey = "$agentId|$path"
+    val cacheKey = "$hostKey|$agentId|$path"
     videoPosterMemoryCache.get(stablePosterKey)?.let { return@withContext it.asImageBitmap() }
 
     MediaDiskCache.peekPosterFile(context, stablePosterKey)?.let { persisted ->
         val decoded = runCatching { decodeSampledBitmapFile(persisted.absolutePath, 720) }.getOrNull()
         if (decoded != null) {
             videoPosterMemoryCache.put(stablePosterKey, decoded)
-            return@withContext decoded.asImageBitmap()
-        }
-    }
-
-    val diskCacheFile = File(context.cacheDir, "video_poster_${cacheKey.hashCode()}.jpg")
-    if (diskCacheFile.exists() && diskCacheFile.length() > 0L) {
-        val decoded = runCatching { decodeSampledBitmapFile(diskCacheFile.absolutePath, 720) }.getOrNull()
-        if (decoded != null) {
-            videoPosterMemoryCache.put(stablePosterKey, decoded)
-            MediaDiskCache.putPosterBitmap(context, stablePosterKey, decoded)
             return@withContext decoded.asImageBitmap()
         }
     }
@@ -3449,7 +3695,9 @@ internal suspend fun resolvePlaybackSpec(
         return Uri.fromFile(localFile) to emptyMap()
     }
     val safeName = ref.resolvedName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "media.mp4" }
-    val cachedFile = File(context.cacheDir, "media_${localPath.hashCode()}_$safeName")
+    val hostKey = repository.api.currentHostStorageKey()
+    val mediaCacheKey = MediaDiskCache.stableMediaCacheKey(hostKey, agentId, localPath, "media")
+    val cachedFile = File(context.cacheDir, "media_${MediaDiskCache.sha256Hex(mediaCacheKey).take(24)}_$safeName")
     if (cachedFile.exists() && cachedFile.length() > 0L) {
         return Uri.fromFile(cachedFile) to emptyMap()
     }
@@ -4194,6 +4442,12 @@ fun FormCardView(
     )
 }
 
+internal fun isAllowedInlineVncUrl(
+    url: String?,
+    allowedOrigins: Collection<String>,
+    isKnownTailcatLoopback: (String) -> Boolean = { false }
+): Boolean = CoilImageAuthPolicy.isAllowedAuthUrl(url, allowedOrigins, isKnownTailcatLoopback)
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun HandoffBannerView(
@@ -4322,9 +4576,14 @@ fun HandoffBannerView(
                             }
                         }
                         !liveVncUrl.isNullOrBlank() -> {
-                            val resolvedPreviewUrl = remember(liveVncUrl, repository) {
+                            val context = LocalContext.current
+                            val baseGw = runCatching { repository?.api?.currentGatewayUrl() }.getOrNull()?.trimEnd('/').orEmpty()
+                            val allowedVncOrigins = remember(context, baseGw) {
+                                CoilImageAuthPolicy.pairedAllowedOrigins(context, baseGw.takeIf { it.isNotBlank() })
+                            }
+                            val latestAllowedVncOrigins by rememberUpdatedState(allowedVncOrigins)
+                            val resolvedPreviewUrl = remember(liveVncUrl, baseGw) {
                                 val raw = liveVncUrl!!.trim()
-                                val baseGw = runCatching { repository?.api?.currentGatewayUrl() }.getOrNull()?.trimEnd('/').orEmpty()
                                 val abs = when {
                                     raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) -> raw
                                     raw.startsWith("/") && baseGw.isNotBlank() -> "$baseGw$raw"
@@ -4349,10 +4608,46 @@ fun HandoffBannerView(
                                             settings.domStorageEnabled = true
                                             settings.allowFileAccess = false
                                             settings.allowContentAccess = false
-                                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                            @Suppress("DEPRECATION")
+                                            settings.allowFileAccessFromFileURLs = false
+                                            @Suppress("DEPRECATION")
+                                            settings.allowUniversalAccessFromFileURLs = false
+                                            settings.setGeolocationEnabled(false)
+                                            settings.setSupportMultipleWindows(false)
+                                            settings.javaScriptCanOpenWindowsAutomatically = false
+                                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                                             isClickable = false
                                             isFocusable = false
                                             webViewClient = object : WebViewClient() {
+                                                override fun shouldOverrideUrlLoading(
+                                                    view: WebView?,
+                                                    request: WebResourceRequest?
+                                                ): Boolean {
+                                                    val targetUrl = request?.url?.toString()
+                                                    return !isAllowedInlineVncUrl(
+                                                        url = targetUrl,
+                                                        allowedOrigins = latestAllowedVncOrigins,
+                                                        isKnownTailcatLoopback = { u ->
+                                                            CoilImageAuthPolicy.isKnownTailcatLoopback(ctx, u)
+                                                        }
+                                                    )
+                                                }
+
+                                                @Suppress("DEPRECATION")
+                                                override fun shouldOverrideUrlLoading(
+                                                    view: WebView?,
+                                                    url: String?
+                                                ): Boolean {
+                                                    return !isAllowedInlineVncUrl(
+                                                        url = url,
+                                                        allowedOrigins = latestAllowedVncOrigins,
+                                                        isKnownTailcatLoopback = { u ->
+                                                            CoilImageAuthPolicy.isKnownTailcatLoopback(ctx, u)
+                                                        }
+                                                    )
+                                                }
+
                                                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                                     super.onPageStarted(view, url, favicon)
                                                     view?.evaluateJavascript("try{delete window.VideoDecoder;}catch(_e){}", null)
@@ -4365,15 +4660,41 @@ fun HandoffBannerView(
                                                     )
                                                 }
                                             }
-                                            loadUrl(viewOnlyUrl)
+                                            if (isAllowedInlineVncUrl(
+                                                    url = viewOnlyUrl,
+                                                    allowedOrigins = latestAllowedVncOrigins,
+                                                    isKnownTailcatLoopback = { u ->
+                                                        CoilImageAuthPolicy.isKnownTailcatLoopback(ctx, u)
+                                                    }
+                                                )
+                                            ) {
+                                                tag = viewOnlyUrl
+                                                loadUrl(viewOnlyUrl)
+                                            } else {
+                                                tag = null
+                                            }
                                         }
                                     },
                                     update = { wv ->
-                                        if (wv.url != viewOnlyUrl) {
-                                            wv.loadUrl(viewOnlyUrl)
+                                        if (wv.tag != viewOnlyUrl) {
+                                            if (isAllowedInlineVncUrl(
+                                                    url = viewOnlyUrl,
+                                                    allowedOrigins = latestAllowedVncOrigins,
+                                                    isKnownTailcatLoopback = { u ->
+                                                        CoilImageAuthPolicy.isKnownTailcatLoopback(wv.context, u)
+                                                    }
+                                                )
+                                            ) {
+                                                wv.tag = viewOnlyUrl
+                                                wv.loadUrl(viewOnlyUrl)
+                                            } else {
+                                                wv.tag = null
+                                                wv.stopLoading()
+                                            }
                                         }
                                     },
                                     onRelease = { wv ->
+                                        wv.tag = null
                                         wv.stopLoading()
                                         wv.destroy()
                                     },
@@ -5066,12 +5387,11 @@ suspend fun copyImageBytesToClipboard(context: Context, bytes: ByteArray, fileNa
         }.getOrDefault(false)
     }
 
-/** Saves image/video/file bytes to Android MediaStore (`Pictures/RokBot` or `Downloads/RokBot`). */
-suspend fun saveMediaBytesToDevice(
+private suspend fun saveMediaToDeviceWithWriter(
     context: Context,
-    bytes: ByteArray,
     fileName: String,
-    mimeType: String
+    mimeType: String,
+    writer: (OutputStream) -> Unit
 ): Boolean = withContext(Dispatchers.IO) {
     runCatching {
         val isImage = mimeType.startsWith("image/", ignoreCase = true)
@@ -5094,10 +5414,52 @@ suspend fun saveMediaBytesToDevice(
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
             }
         }
-        val uri = context.contentResolver.insert(collection, values) ?: return@runCatching false
-        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return@runCatching false
-        true
+        val resolver = context.contentResolver
+        val uri = resolver.insert(collection, values) ?: return@runCatching false
+        try {
+            val out = resolver.openOutputStream(uri) ?: run {
+                runCatching { resolver.delete(uri, null, null) }
+                return@runCatching false
+            }
+            out.use { writer(it) }
+            true
+        } catch (err: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw err
+        }
     }.getOrDefault(false)
+}
+
+/** Saves image/video/file bytes to Android MediaStore (`Pictures/RokBot` or `Downloads/RokBot`). */
+suspend fun saveMediaBytesToDevice(
+    context: Context,
+    bytes: ByteArray,
+    fileName: String,
+    mimeType: String
+): Boolean = saveMediaToDeviceWithWriter(context, fileName, mimeType) { out ->
+    out.write(bytes)
+    out.flush()
+}
+
+/** Streams a local [file] directly into Android MediaStore (`Pictures/RokBot` or `Downloads/RokBot`) without full-file buffering. */
+suspend fun saveMediaFileToDevice(
+    context: Context,
+    file: File,
+    fileName: String,
+    mimeType: String
+): Boolean = withContext(Dispatchers.IO) {
+    if (!file.exists() || !file.isFile || !file.canRead()) return@withContext false
+    saveMediaToDeviceWithWriter(context, fileName, mimeType) { out ->
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) out.write(buf, 0, n)
+            }
+            out.flush()
+        }
+    }
 }
 
 internal const val USER_MESSAGE_COLLAPSE_MAX_LINES = 10

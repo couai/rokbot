@@ -23,6 +23,7 @@ import {
   isAllowedLoopbackOriginHeader,
   isAuthorizedLocalProxyRequest,
   LOCAL_PROXY_TOKEN_HEADER,
+  LocalProxyBootstrapNonceStore,
   sanitizeLocalProxyOutboundHeaders,
   tryConsumeLocalProxyBootstrap,
   type AllowedLoopbackOriginOptions,
@@ -441,9 +442,15 @@ export class DesktopAgyEmbeddedProxy {
   private caffeinateProc: ChildProcess | null = null;
   private caffeinateSince: number | null = null;
   private sseClients = new Set<http.ServerResponse>();
+  private readonly sockets = new Set<Duplex>();
   private readonly staticCache = new Map<string, CachedStaticAsset>();
   private readonly unreachablePorts = new Map<number, number>();
+  private readonly bootstrapNonces = new LocalProxyBootstrapNonceStore();
   private static readonly UNREACHABLE_COOLDOWN_MS = 10_000;
+
+  issueBootstrapNonce(ttlMs?: number): string {
+    return this.bootstrapNonces.issue(ttlMs);
+  }
 
   private markPortUnreachable(port: number): void {
     this.unreachablePorts.set(port, Date.now() + DesktopAgyEmbeddedProxy.UNREACHABLE_COOLDOWN_MS);
@@ -671,6 +678,12 @@ export class DesktopAgyEmbeddedProxy {
       void this.handleHttp(req, res);
     });
     server.requestTimeout = 0;
+    server.on('connection', (socket) => {
+      this.sockets.add(socket);
+      socket.once('close', () => {
+        this.sockets.delete(socket);
+      });
+    });
     server.on('upgrade', (req, socket, head) => {
       this.handleUpgrade(req, socket, head);
     });
@@ -708,8 +721,30 @@ export class DesktopAgyEmbeddedProxy {
     this.actualPort = 0;
     if (!srv) return;
     await new Promise<void>((resolve) => {
-      srv.close(() => resolve());
-      setTimeout(resolve, 1_500).unref?.();
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve();
+      };
+      srv.close(() => done());
+      srv.closeIdleConnections?.();
+      srv.closeAllConnections?.();
+      for (const socket of this.sockets) {
+        try {
+          if (!socket.destroyed) socket.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      this.sockets.clear();
+      timer = setTimeout(done, 1_500);
+      timer.unref?.();
     });
   }
 
@@ -722,7 +757,7 @@ export class DesktopAgyEmbeddedProxy {
       sendJson(res, 403, { ok: false, error: 'Forbidden Origin header' });
       return;
     }
-    if (tryConsumeLocalProxyBootstrap(req, res, this.authToken)) {
+    if (tryConsumeLocalProxyBootstrap(req, res, this.authToken, this.bootstrapNonces)) {
       return;
     }
     if (!isAuthorizedLocalProxyRequest(req, this.authToken)) {

@@ -74,6 +74,7 @@ export const transcriptMethods = {
     staticDigest: string;
     pinnedSystemPrompt: string;
     initialRuntimeDigest: string;
+    initialRuntimeSectionsJson: string | null;
     lastRuntimeSectionsJson: string;
     lastRuntimeDigest: string;
     updatedAtMs: number;
@@ -87,6 +88,7 @@ export const transcriptMethods = {
     staticDigest: string;
     pinnedSystemPrompt: string;
     initialRuntimeDigest: string;
+    initialRuntimeSectionsJson?: string | null;
     lastRuntimeSectionsJson: string;
     lastRuntimeDigest: string;
     updatedAtMs?: number;

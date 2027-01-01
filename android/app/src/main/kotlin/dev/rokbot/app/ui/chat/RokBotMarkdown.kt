@@ -122,7 +122,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
+import dev.rokbot.app.PublicUrlValidator
+import dev.rokbot.app.RokBotApp
 import dev.rokbot.app.data.model.AgentSummary
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import dev.rokbot.app.data.model.PluginRuntimeResponse
 import dev.rokbot.app.data.repo.TranscriptNormalizer
 import dev.rokbot.app.ui.components.AgentAvatar
@@ -1912,6 +1915,40 @@ internal fun prewarmRichInlineParagraphs(
 internal fun Char.isAsciiAlnum(): Boolean =
     (this in 'a'..'z') || (this in 'A'..'Z') || (this in '0'..'9')
 
+internal val ALLOWED_EXTERNAL_LINK_SCHEMES = setOf("http", "https", "mailto")
+
+internal fun parseAllowedExternalUri(rawUrl: String?): Uri? {
+    val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+    val scheme = parsed.scheme?.lowercase(java.util.Locale.US) ?: return null
+    if (scheme !in ALLOWED_EXTERNAL_LINK_SCHEMES) return null
+    if ((scheme == "http" || scheme == "https") && parsed.host.isNullOrBlank()) return null
+    if (scheme == "mailto" && parsed.schemeSpecificPart.isNullOrBlank()) return null
+    return parsed
+}
+
+internal fun launchExternalLink(
+    context: Context,
+    url: String,
+    inAppHandler: ((String) -> Boolean)? = null
+): Boolean {
+    if (inAppHandler?.invoke(url) == true) return true
+    val parsedUri = parseAllowedExternalUri(url)
+    val opened = parsedUri != null && runCatching {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, parsedUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }.isSuccess
+    if (!opened) {
+        Toast.makeText(
+            context,
+            if (java.util.Locale.getDefault().language.startsWith("zh")) "无法打开链接" else "Unable to open link",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+    return opened
+}
+
 /**
  * Renders inline Markdown + lightweight 15.dp avatar + \u2060 + medium-weight Bot mentions
  * (stripping leading `@` on resolved mentions, no heavy bordered pill box) + inline skill chips
@@ -1961,22 +1998,7 @@ fun SandRichInlineText(
     }
 
     val openExternalOrInApp: (String) -> Unit = { url ->
-        val handledInApp = currentInAppLinkHandler?.invoke(url) == true
-        if (!handledInApp) {
-            val parsedUri = runCatching { Uri.parse(url) }.getOrNull()
-            val opened = parsedUri != null && runCatching {
-                context.startActivity(
-                    Intent(Intent.ACTION_VIEW, parsedUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            }.isSuccess
-            if (!opened) {
-                Toast.makeText(
-                    context,
-                    if (java.util.Locale.getDefault().language.startsWith("zh")) "无法打开链接" else "Unable to open link",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
+        launchExternalLink(context, url, currentInAppLinkHandler)
     }
 
     val isZh = LocalIsChinese.current
@@ -2559,12 +2581,35 @@ internal object InlineFaviconCache {
     private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     private val hostFallbackSemaphore = Semaphore(3)
     private val httpClient: okhttp3.OkHttpClient by lazy {
-        okhttp3.OkHttpClient.Builder()
+        val baseBuilder = runCatching { RokBotApp.instance.okHttpClient.newBuilder() }
+            .getOrElse { okhttp3.OkHttpClient.Builder() }
+        baseBuilder
             .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .dns(
+                object : okhttp3.Dns {
+                    override fun lookup(hostname: String): List<java.net.InetAddress> {
+                        return PublicUrlValidator.resolveAndValidatePublicHost(hostname)
+                            ?: throw java.net.UnknownHostException("Blocked non-public favicon host: $hostname")
+                    }
+                }
+            )
+            .addNetworkInterceptor { chain ->
+                val resolvedAddr = chain.connection()?.socket()?.inetAddress
+                if (resolvedAddr != null && !PublicUrlValidator.isAllowedResolvedAddress(resolvedAddr)) {
+                    throw java.io.IOException(
+                        "Blocked favicon connection to resolved non-public IP: ${resolvedAddr.hostAddress}"
+                    )
+                }
+                chain.proceed(chain.request())
+            }
             .build()
     }
+
+    internal val client: okhttp3.OkHttpClient
+        get() = httpClient
 
     private fun originKey(rawUrl: String): String {
         val uri = runCatching { java.net.URI.create(rawUrl.trim()) }.getOrNull() ?: return ""
@@ -2598,6 +2643,14 @@ internal object InlineFaviconCache {
     fun peek(origin: String): ImageBitmap? = readFresh(origin).second
 
     fun hasFreshEntry(origin: String): Boolean = readFresh(origin).first
+
+    fun clear() {
+        synchronized(lock) {
+            cache.clear()
+        }
+        inflight.values.forEach { it.cancel() }
+        inflight.clear()
+    }
 
     fun seedFromDataUrl(url: String, faviconDataUrl: String?) {
         if (faviconDataUrl.isNullOrBlank()) return
@@ -2669,25 +2722,43 @@ internal object InlineFaviconCache {
         }
     }
 
-    private fun isSafePublicHttpUrl(rawUrl: String): Boolean {
-        val uri = runCatching { java.net.URI.create(rawUrl) }.getOrNull() ?: return false
-        val scheme = uri.scheme?.lowercase().orEmpty()
-        if (scheme != "http" && scheme != "https") return false
-        if (!uri.userInfo.isNullOrEmpty()) return false
-        val host = uri.host?.trim('[', ']')?.lowercase().orEmpty()
-        if (host.isBlank() || host == "localhost" || host == "127.0.0.1" || host == "::1") return false
-        if (host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.")) return false
-        return true
+    internal fun isSafePublicHttpUrl(
+        rawUrl: String,
+        resolveDns: Boolean = true,
+        dnsLookup: (String) -> Array<java.net.InetAddress> = { java.net.InetAddress.getAllByName(it) }
+    ): Boolean = PublicUrlValidator.isSafePublicHttpUrl(
+        rawUrl = rawUrl,
+        resolveDns = resolveDns,
+        dnsLookup = dnsLookup
+    )
+
+    internal fun resolveSafeRedirectTarget(
+        currentUrl: String,
+        locationHeader: String,
+        urlValidator: (String) -> Boolean = { isSafePublicHttpUrl(it) }
+    ): String? {
+        val next = runCatching {
+            currentUrl.toHttpUrlOrNull()?.resolve(locationHeader)?.toString()
+        }.getOrNull() ?: return null
+        if (PublicUrlValidator.isHttpsDowngradeRedirect(currentUrl, next)) {
+            return null
+        }
+        if (!urlValidator(next)) {
+            return null
+        }
+        return next
     }
 
-    private fun fetchBytesWithRedirects(
+    internal fun fetchBytesWithRedirects(
         startUrl: String,
         accept: String,
-        maxBytes: Int
+        maxBytes: Int,
+        client: okhttp3.OkHttpClient = httpClient,
+        urlValidator: (String) -> Boolean = { isSafePublicHttpUrl(it) }
     ): Triple<String, String, ByteArray>? {
         var current = startUrl
         for (hop in 0..MAX_REDIRECTS) {
-            if (!isSafePublicHttpUrl(current)) return null
+            if (!urlValidator(current)) return null
             val req = okhttp3.Request.Builder()
                 .url(current)
                 .header("User-Agent", CHROME_MOBILE_UA)
@@ -2696,10 +2767,10 @@ internal object InlineFaviconCache {
                 .get()
                 .build()
             val result = runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     if (resp.code in setOf(301, 302, 303, 307, 308)) {
                         val loc = resp.header("Location") ?: return@use null to null
-                        val next = runCatching { java.net.URL(java.net.URL(current), loc).toString() }.getOrNull()
+                        val next = resolveSafeRedirectTarget(current, loc, urlValidator)
                         return@use next to null
                     }
                     if (!resp.isSuccessful) return@use null to null

@@ -1,5 +1,7 @@
 package dev.rokbot.nativeapp;
 
+import dev.rokbot.app.ui.chat.FilePreviewSheetKt;
+
 import java.net.URI;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -22,6 +24,8 @@ final class CanvasModel {
     private static final Pattern ID = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$");
     private static final Pattern APP_PATH = Pattern.compile("^/canvas/app/([A-Za-z0-9][A-Za-z0-9_-]{5,63})/?$");
     private static final Pattern PUBLIC_PATH = Pattern.compile("^/canvas/[A-Za-z0-9_-]{43}/?$");
+    private static final Pattern SCRIPT_NONCE = Pattern.compile("<script\\s+nonce=\"([A-Za-z0-9+/=]{8,64})\">");
+    private static final Pattern HEAD_OPEN = Pattern.compile("<head(?:\\s[^>]*)?>", Pattern.CASE_INSENSITIVE);
 
     static boolean isCanvasId(String value) {
         return value != null && !value.contains("..") && ID.matcher(value).matches();
@@ -98,12 +102,17 @@ final class CanvasModel {
      */
     static String withMetaCsp(String html) {
         if (html == null) return "";
-        Matcher nonce = Pattern.compile("<script nonce=\"([A-Za-z0-9+/=]{8,64})\">").matcher(html);
+        String sanitized = FilePreviewSheetKt.stripUnsafeHtmlHeadTags(html);
+        Matcher nonce = SCRIPT_NONCE.matcher(sanitized);
         String scripts = nonce.find() ? "'nonce-" + nonce.group(1) + "'" : "'none'";
         String csp = "default-src 'none'; script-src " + scripts + "; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; "
                 + "font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'";
         String meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">";
-        int head = html.indexOf("<head>");
-        return head >= 0 ? html.substring(0, head + 6) + meta + html.substring(head + 6) : meta + html;
+        Matcher head = HEAD_OPEN.matcher(sanitized);
+        if (head.find()) {
+            int insertAt = head.end();
+            return sanitized.substring(0, insertAt) + meta + sanitized.substring(insertAt);
+        }
+        return meta + sanitized;
     }
 }

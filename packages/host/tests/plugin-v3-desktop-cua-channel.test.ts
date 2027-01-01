@@ -103,12 +103,12 @@ describe('Plugin Platform v3: Host <-> Desktop CuaRelay plugin channel', () => {
     const adminTools = server.kernel.tools.getToolsForAgent('main', { userId: adminUser.id }).map((t) => t.name);
     expect(adminTools).not.toContain('plg_local_clip_read_clip');
 
-    // Approval defaults: readOnly -> allow, mutating -> ask
-    expect(server.kernel.tools.isReadOnlyTool('alice-bot', 'plg_local_clip_read_clip', {}, { userId: alice.id })).toBe(true);
+    // Fail-closed desktop plugin defaults: untrusted readOnlyHint is stripped and approval is required unless granted
+    expect(server.kernel.tools.isReadOnlyTool('alice-bot', 'plg_local_clip_read_clip', {}, { userId: alice.id })).toBe(false);
     expect(server.kernel.tools.isReadOnlyTool('alice-bot', 'plg_local_clip_write_clip', {}, { userId: alice.id })).toBe(false);
     expect(
       server.kernel.tools.checkAutoReview('alice-bot', alice.id, 'plg_local_clip_read_clip', {}).required,
-    ).toBe(false);
+    ).toBe(true);
     expect(
       server.kernel.tools.checkAutoReview('alice-bot', alice.id, 'plg_local_clip_write_clip', { text: 'hi' }).required,
     ).toBe(true);

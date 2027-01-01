@@ -563,6 +563,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const speakerAnalyserRef = useRef<AnalyserNode | null>(null);
   const micWorkletRef = useRef<AudioWorkletNode | null>(null);
@@ -882,6 +883,12 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
 
   const ensureAudioContext = useCallback((): AudioContext | null => {
     if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+      if (
+        audioCtxRef.current.state === 'suspended' &&
+        typeof audioCtxRef.current.resume === 'function'
+      ) {
+        void audioCtxRef.current.resume().catch(() => undefined);
+      }
       return audioCtxRef.current;
     }
     if (typeof window === 'undefined') return null;
@@ -892,6 +899,9 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
     try {
       const ctx = new AudioCtx();
       audioCtxRef.current = ctx;
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        void ctx.resume().catch(() => undefined);
+      }
       return ctx;
     } catch {
       return null;
@@ -1360,7 +1370,22 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
         }
         micSilentGainRef.current = null;
       }
-      micAnalyserRef.current = null;
+      if (micSourceRef.current) {
+        try {
+          micSourceRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        micSourceRef.current = null;
+      }
+      if (micAnalyserRef.current) {
+        try {
+          micAnalyserRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        micAnalyserRef.current = null;
+      }
       vadRef.current?.reset();
       vadRef.current = null;
       micAgcRef.current = null;
@@ -1413,6 +1438,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
         }
 
         const source = ctx.createMediaStreamSource(stream);
+        micSourceRef.current = source;
         const micAnalyser = ctx.createAnalyser();
         micAnalyser.fftSize = 256;
         source.connect(micAnalyser);
@@ -1610,6 +1636,11 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       }
       stopActiveAudio();
       cleanupMicNodes();
+      try {
+        speakerAnalyserRef.current?.disconnect();
+      } catch {
+        // ignore
+      }
       speakerAnalyserRef.current = null;
       const existingWs = wsRef.current;
       wsRef.current = null;
@@ -2080,6 +2111,11 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       }
       stopActiveAudio();
       cleanupMicNodes();
+      try {
+        speakerAnalyserRef.current?.disconnect();
+      } catch {
+        // ignore
+      }
       speakerAnalyserRef.current = null;
       try {
         void audioCtxRef.current?.close();

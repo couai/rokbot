@@ -157,7 +157,7 @@ export interface AcpApprovalBridge {
     requestId?: string;
     toolName: string;
     command: string;
-    decision: 'allow' | 'deny';
+    decision: 'allow' | 'ask' | 'deny';
     reason: string;
   }): void;
 }
@@ -601,9 +601,12 @@ export class AcpKernelRunner {
     // Never auto-allow session/request_permission or fs/write_text_file based on the external agent's
     // self-reported toolCall.kind, even when sandboxApplied is true or unattendedPolicy is allow-read-only.
     // RokBot-handled fs/read_text_file requests are already path-guarded directly in SharedAcpConnection.
+    const ownerRole: 'admin' | 'member' = automationRun
+      ? (automationRun.ownerRole ?? this.callerRole(userId))
+      : this.callerRole(userId);
     if (automationRun) {
       const policy = automationRun.unattendedPolicy ?? 'ask';
-      if (policy === 'allow-all' && this.callerRole(userId) === 'admin') {
+      if (policy === 'allow-all' && ownerRole === 'admin') {
         this.approvalBridge?.recordAudit?.({
           agentId: entry.agentId,
           requestId,
@@ -613,6 +616,16 @@ export class AcpKernelRunner {
           reason: `Allowed by admin routine unattendedPolicy (allow-all: ${automationRun.automationName})`,
         });
         return { outcome: 'selected', optionId: allowOnce.optionId };
+      }
+      if (policy === 'allow-all' && ownerRole !== 'admin') {
+        this.approvalBridge?.recordAudit?.({
+          agentId: entry.agentId,
+          requestId,
+          toolName: `acp:${profile.id}`,
+          command: effectiveCommand,
+          decision: 'ask',
+          reason: `Not auto-allowed by owner routine unattendedPolicy (allow-all, personal/standard tools only; external ACP action: ${automationRun.automationName})`,
+        });
       }
       if (policy === 'skip' || approvalExpiredFallback) {
         this.approvalBridge?.recordAudit?.({
@@ -633,6 +646,10 @@ export class AcpKernelRunner {
       return rejectOnce ? { outcome: 'selected', optionId: rejectOnce.optionId } : { outcome: 'cancelled' };
     }
 
+    const ownerAllowAllNote =
+      automationRun?.unattendedPolicy === 'allow-all' && ownerRole !== 'admin'
+        ? ' Routine uses owner allow-all (personal & standard tools only); external ACP actions still require manual confirmation.'
+        : '';
     const decision = await this.approvalBridge.requestApproval({
       agentId: entry.agentId,
       conversationAgentId: entry.conversationAgentId,
@@ -642,7 +659,7 @@ export class AcpKernelRunner {
       title: `ACP (${profile.name}): ${req.title}`,
       subtitle: effectiveSubtitle,
       command: effectiveCommand,
-      reason: `External ACP agent "${profile.name}" requested ${req.method} (self-reported kind: ${kind})`,
+      reason: `External ACP agent "${profile.name}" requested ${req.method} (self-reported kind: ${kind}).${ownerAllowAllNote}`,
       automationRun,
       signal: entry.abort.signal,
       subagentId: entry.runId,
@@ -831,6 +848,8 @@ export class AcpKernelRunner {
       userId: entry.ownerUserId,
       agentId: entry.agentId,
       hostDataDir: this.db.dataDir,
+      agentsDir: this.db.agentsDir,
+      currentAgentId: entry.agentId,
       mcpConfig,
     });
     this.attachCallbacks(conn, entry, profile, rec);

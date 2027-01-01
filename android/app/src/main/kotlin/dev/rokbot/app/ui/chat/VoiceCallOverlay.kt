@@ -2,10 +2,13 @@ package dev.rokbot.app.ui.chat
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -22,6 +25,8 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
@@ -116,6 +121,7 @@ import dev.rokbot.design.tokens.glassSurface
 import dev.rokbot.nativeapp.GatewayEndpointRouter
 import dev.rokbot.nativeapp.Storage
 import dev.rokbot.nativeapp.VoiceCallService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -824,6 +830,11 @@ class VoiceCallSessionController {
         }
     }
 
+    fun updateGatewayUrl(gateway: String?) {
+        val clean = gateway?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        gatewayUrl = clean
+    }
+
     fun startOrExpandCall(
         agent: AgentSummary,
         agents: List<AgentSummary>,
@@ -832,7 +843,10 @@ class VoiceCallSessionController {
         incomingCallId: String? = null
     ) {
         allAgents = agents
-        gatewayUrl = gateway
+        val cleanGateway = gateway?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanGateway != null || gatewayUrl.isNullOrBlank()) {
+            gatewayUrl = cleanGateway
+        }
         if (!incomingCallId.isNullOrBlank()) {
             pendingIncomingCallId = incomingCallId
         }
@@ -1403,6 +1417,7 @@ private fun VoiceCallSessionContent(
     var audioFocusState by remember { mutableStateOf(VoiceAudioFocusState()) }
     var audioRoute by remember { mutableStateOf(VoiceAudioRoute.SPEAKER) }
     var bluetoothAvailable by remember { mutableStateOf(false) }
+    var wiredAvailable by remember { mutableStateOf(false) }
     var elapsedSec by remember { mutableIntStateOf(0) }
     var micRmsLevel by remember { mutableFloatStateOf(0f) }
     var speakerRmsLevel by remember { mutableFloatStateOf(0f) }
@@ -1938,7 +1953,7 @@ private fun VoiceCallSessionContent(
     }
 
     val latestBotCaption = liveTurns.lastOrNull { it.role != "user" && it.text.isNotBlank() }?.text
-    LaunchedEffect(isMuted, phase, hasPermission, latestBotCaption) {
+    LaunchedEffect(isMuted, phase, hasPermission, latestBotCaption, currentAgent.id, currentAgent.name) {
         if (hasPermission && (phase == VoiceCallPhase.LIVE || phase == VoiceCallPhase.RECONNECTING)) {
             val status = when {
                 phase == VoiceCallPhase.RECONNECTING -> if (isZh) "语音重连中…" else "Reconnecting…"
@@ -1947,8 +1962,8 @@ private fun VoiceCallSessionContent(
             }
             VoiceCallService.updateStatus(
                 context,
-                agent.id,
-                agent.name.ifBlank { agent.id },
+                currentAgent.id,
+                currentAgent.name.ifBlank { currentAgent.id },
                 status,
                 isMuted,
                 latestBotCaption,
@@ -2058,6 +2073,7 @@ private fun VoiceCallSessionContent(
             val btConnected = hasBluetoothCommunicationDevice(audioMgr)
             val wiredConnected = hasWiredCommunicationDevice(audioMgr)
             bluetoothAvailable = btConnected
+            wiredAvailable = wiredConnected
             val initialRoute = when {
                 btConnected -> VoiceAudioRoute.BLUETOOTH
                 wiredConnected -> VoiceAudioRoute.EARPIECE
@@ -2065,6 +2081,122 @@ private fun VoiceCallSessionContent(
             }
             audioRoute = initialRoute
             applyAudioRoutingCompat(audioMgr, initialRoute)
+        }
+
+        val audioRoutingHandler = Handler(Looper.getMainLooper())
+        fun applyDynamicAudioState(btConnected: Boolean, wiredConnected: Boolean) {
+            val current = VoiceAudioRoutingState(
+                route = audioRoute,
+                bluetoothAvailable = bluetoothAvailable,
+                wiredAvailable = wiredAvailable
+            )
+            val next = resolveAudioRouteOnDeviceChange(
+                current = current,
+                btConnected = btConnected,
+                wiredConnected = wiredConnected
+            )
+            bluetoothAvailable = next.bluetoothAvailable
+            wiredAvailable = next.wiredAvailable
+            if (current.route == VoiceAudioRoute.BLUETOOTH && next.route != VoiceAudioRoute.BLUETOOTH) {
+                clearAudioRoutingCompat(audioMgr)
+            }
+            if (next.route != current.route) {
+                audioRoute = next.route
+                applyAudioRoutingCompat(audioMgr, next.route)
+            }
+        }
+
+        val audioDeviceCallback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                if (addedDevices.any {
+                        isBluetoothCommunicationDeviceType(it.type) ||
+                            isWiredCommunicationDeviceType(it.type)
+                    }
+                ) {
+                    applyDynamicAudioState(
+                        btConnected = hasBluetoothCommunicationDevice(audioMgr),
+                        wiredConnected = hasWiredCommunicationDevice(audioMgr)
+                    )
+                }
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                if (removedDevices.any {
+                        isBluetoothCommunicationDeviceType(it.type) ||
+                            isWiredCommunicationDeviceType(it.type)
+                    }
+                ) {
+                    applyDynamicAudioState(
+                        btConnected = hasBluetoothCommunicationDevice(audioMgr),
+                        wiredConnected = hasWiredCommunicationDevice(audioMgr)
+                    )
+                }
+            }
+        }
+        var audioDeviceCallbackRegistered = false
+        if (audioMgr != null) {
+            runCatching {
+                audioMgr.registerAudioDeviceCallback(audioDeviceCallback, audioRoutingHandler)
+                audioDeviceCallbackRegistered = true
+            }
+        }
+
+        var legacyAudioRoutingReceiver: BroadcastReceiver? = null
+        var scoEverConnected = false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && audioMgr != null) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    when (intent?.action) {
+                        AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED -> {
+                            val state = intent.getIntExtra(
+                                AudioManager.EXTRA_SCO_AUDIO_STATE,
+                                AudioManager.ERROR
+                            )
+                            if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
+                                scoEverConnected = true
+                                applyDynamicAudioState(
+                                    btConnected = true,
+                                    wiredConnected = hasWiredCommunicationDevice(audioMgr)
+                                )
+                            } else if ((state == AudioManager.SCO_AUDIO_STATE_DISCONNECTED ||
+                                    state == AudioManager.SCO_AUDIO_STATE_ERROR) &&
+                                !isInitialStickyBroadcast
+                            ) {
+                                val btStillPresent = state != AudioManager.SCO_AUDIO_STATE_ERROR &&
+                                    hasBluetoothCommunicationDevice(audioMgr)
+                                if (!btStillPresent || (scoEverConnected && audioRoute == VoiceAudioRoute.BLUETOOTH)) {
+                                    scoEverConnected = false
+                                    clearAudioRoutingCompat(audioMgr)
+                                    applyDynamicAudioState(
+                                        btConnected = false,
+                                        wiredConnected = hasWiredCommunicationDevice(audioMgr)
+                                    )
+                                }
+                            }
+                        }
+                        AudioManager.ACTION_HEADSET_PLUG -> {
+                            val plugged = intent.getIntExtra("state", -1) == 1
+                            applyDynamicAudioState(
+                                btConnected = hasBluetoothCommunicationDevice(audioMgr),
+                                wiredConnected = plugged
+                            )
+                        }
+                    }
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
+                addAction(AudioManager.ACTION_HEADSET_PLUG)
+            }
+            runCatching {
+                ContextCompat.registerReceiver(
+                    context,
+                    receiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                legacyAudioRoutingReceiver = receiver
+            }
         }
 
         val track = runCatching {
@@ -2158,91 +2290,102 @@ private fun VoiceCallSessionContent(
                 val chunkGen = chunk.generation
                 if (!audioQueueGate.shouldPlay(chunkGen) || chunk.bytes.isEmpty()) continue
                 val chunkJob = launch {
-                    runCatching {
-                        val file = withContext(Dispatchers.IO) {
-                            File(context.cacheDir, "voice_live_${System.currentTimeMillis()}.${chunk.ext}").also { f ->
-                                FileOutputStream(f).use { it.write(chunk.bytes) }
+                    var localMp: MediaPlayer? = null
+                    try {
+                        withVoiceLiveTempFile(context.cacheDir, chunk.ext, chunk.bytes) { file ->
+                            if (!audioQueueGate.shouldPlay(chunkGen) || phase == VoiceCallPhase.ENDING || userEndedCall) {
+                                return@withVoiceLiveTempFile
                             }
-                        }
-                        if (!audioQueueGate.shouldPlay(chunkGen) || phase == VoiceCallPhase.ENDING || userEndedCall) {
-                            runCatching { file.delete() }
-                            return@launch
-                        }
 
-                        val decodedOk = withContext(Dispatchers.IO) {
-                            playFileAsPcmWithRealRms(
-                                file = file,
-                                sharedTrack = audioTrackRef.value,
-                                onSharedTrackFramesWritten = { frames ->
-                                    audioTrackWrittenFramesRef.longValue += frames
-                                },
-                                shouldContinue = {
-                                    isActive &&
-                                        audioQueueGate.shouldPlay(chunkGen) &&
-                                        phase != VoiceCallPhase.ENDING &&
-                                        !userEndedCall
-                                },
-                                onPlaybackStarted = {
-                                    scope.launch(Dispatchers.Main) { activity = VoiceCallActivity.AGENT_SPEAKING }
-                                },
-                                onPcmPlayed = { eq24kBytes, rms ->
-                                    playedAudioBytesRef.longValue += eq24kBytes
-                                    scope.launch(Dispatchers.Main) {
-                                        speakerRmsLevel = rms
-                                        pushWaveformSample(rms)
+                            val decodedOk = withContext(Dispatchers.IO) {
+                                playFileAsPcmWithRealRms(
+                                    file = file,
+                                    sharedTrack = audioTrackRef.value,
+                                    onSharedTrackFramesWritten = { frames ->
+                                        audioTrackWrittenFramesRef.longValue += frames
+                                    },
+                                    shouldContinue = {
+                                        isActive &&
+                                            audioQueueGate.shouldPlay(chunkGen) &&
+                                            phase != VoiceCallPhase.ENDING &&
+                                            !userEndedCall
+                                    },
+                                    onPlaybackStarted = {
+                                        scope.launch(Dispatchers.Main) { activity = VoiceCallActivity.AGENT_SPEAKING }
+                                    },
+                                    onPcmPlayed = { eq24kBytes, rms ->
+                                        playedAudioBytesRef.longValue += eq24kBytes
+                                        scope.launch(Dispatchers.Main) {
+                                            speakerRmsLevel = rms
+                                            pushWaveformSample(rms)
+                                        }
                                     }
+                                )
+                            }
+
+                            if (decodedOk) {
+                                return@withVoiceLiveTempFile
+                            }
+
+                            if (!audioQueueGate.shouldPlay(chunkGen) || phase == VoiceCallPhase.ENDING || userEndedCall) {
+                                return@withVoiceLiveTempFile
+                            }
+
+                            // Suspending MediaPlayer fallback so sequential sentence chunks NEVER overlap
+                            runCatching { mediaPlayerRef.value?.stop() }
+                            runCatching { mediaPlayerRef.value?.release() }
+                            mediaPlayerRef.value = null
+                            val attrs = AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                            val mp = withContext(Dispatchers.IO) {
+                                MediaPlayer().apply {
+                                    setAudioAttributes(attrs)
+                                    setDataSource(file.absolutePath)
+                                    prepare()
+                                }.also { prepared ->
+                                    localMp = prepared
                                 }
-                            )
-                        }
-
-                        if (decodedOk) {
-                            runCatching { file.delete() }
-                            return@launch
-                        }
-
-                        if (!audioQueueGate.shouldPlay(chunkGen) || phase == VoiceCallPhase.ENDING || userEndedCall) {
-                            runCatching { file.delete() }
-                            return@launch
-                        }
-
-                        // Suspending MediaPlayer fallback so sequential sentence chunks NEVER overlap
-                        runCatching { mediaPlayerRef.value?.stop() }
-                        runCatching { mediaPlayerRef.value?.release() }
-                        mediaPlayerRef.value = null
-                        val attrs = AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                        val mp = withContext(Dispatchers.IO) {
-                            MediaPlayer().apply {
-                                setAudioAttributes(attrs)
-                                setDataSource(file.absolutePath)
-                                prepare()
+                            }
+                            mediaPlayerRef.value = mp
+                            activity = VoiceCallActivity.AGENT_SPEAKING
+                            suspendCancellableCoroutine<Unit> { cont ->
+                                mp.setOnCompletionListener { finished ->
+                                    runCatching { finished.release() }
+                                    runCatching { file.delete() }
+                                    if (mediaPlayerRef.value === finished) mediaPlayerRef.value = null
+                                    if (localMp === finished) localMp = null
+                                    if (cont.isActive) cont.resume(Unit)
+                                }
+                                mp.setOnErrorListener { failed, _, _ ->
+                                    runCatching { failed.release() }
+                                    runCatching { file.delete() }
+                                    if (mediaPlayerRef.value === failed) mediaPlayerRef.value = null
+                                    if (localMp === failed) localMp = null
+                                    if (cont.isActive) cont.resume(Unit)
+                                    true
+                                }
+                                cont.invokeOnCancellation {
+                                    runCatching { mp.stop() }
+                                    runCatching { mp.release() }
+                                    runCatching { file.delete() }
+                                    if (mediaPlayerRef.value === mp) mediaPlayerRef.value = null
+                                    if (localMp === mp) localMp = null
+                                }
+                                mp.start()
                             }
                         }
-                        mediaPlayerRef.value = mp
-                        activity = VoiceCallActivity.AGENT_SPEAKING
-                        suspendCancellableCoroutine<Unit> { cont ->
-                            mp.setOnCompletionListener { finished ->
-                                runCatching { finished.release() }
-                                runCatching { file.delete() }
-                                if (mediaPlayerRef.value === finished) mediaPlayerRef.value = null
-                                if (cont.isActive) cont.resume(Unit)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Best-effort voice chunk playback
+                    } finally {
+                        localMp?.let { mp ->
+                            if (mediaPlayerRef.value === mp) {
+                                mediaPlayerRef.value = null
                             }
-                            mp.setOnErrorListener { failed, _, _ ->
-                                runCatching { failed.release() }
-                                runCatching { file.delete() }
-                                if (mediaPlayerRef.value === failed) mediaPlayerRef.value = null
-                                if (cont.isActive) cont.resume(Unit)
-                                true
-                            }
-                            cont.invokeOnCancellation {
-                                runCatching { mp.stop() }
-                                runCatching { mp.release() }
-                                runCatching { file.delete() }
-                                if (mediaPlayerRef.value === mp) mediaPlayerRef.value = null
-                            }
-                            mp.start()
+                            runCatching { mp.release() }
                         }
                     }
                 }
@@ -2292,6 +2435,12 @@ private fun VoiceCallSessionContent(
         }
 
         onDispose {
+            if (audioDeviceCallbackRegistered) {
+                runCatching { audioMgr?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+            }
+            legacyAudioRoutingReceiver?.let { receiver ->
+                runCatching { context.unregisterReceiver(receiver) }
+            }
             remoteHangupJobRef.value?.cancel()
             remoteHangupJobRef.value = null
             remoteHangupEndingRef.value = null
@@ -4451,6 +4600,38 @@ internal suspend fun joinWritersAndReleaseAudioTrack(
     }
 }
 
+internal data class VoiceAudioRoutingState(
+    val route: VoiceAudioRoute = VoiceAudioRoute.SPEAKER,
+    val bluetoothAvailable: Boolean = false,
+    val wiredAvailable: Boolean = false
+)
+
+internal fun resolveAudioRouteOnDeviceChange(
+    current: VoiceAudioRoutingState,
+    btConnected: Boolean,
+    wiredConnected: Boolean
+): VoiceAudioRoutingState {
+    val nextRoute = when {
+        // Newly connected Bluetooth headset takes precedence mid-call.
+        !current.bluetoothAvailable && btConnected -> VoiceAudioRoute.BLUETOOTH
+        // Bluetooth disconnected while active -> cleanly fall back to wired earpiece or speaker.
+        current.route == VoiceAudioRoute.BLUETOOTH && !btConnected ->
+            if (wiredConnected) VoiceAudioRoute.EARPIECE else VoiceAudioRoute.SPEAKER
+        // Wired headset connected while on speaker (and no Bluetooth) -> route to wired earpiece.
+        !current.wiredAvailable && wiredConnected && current.route == VoiceAudioRoute.SPEAKER && !btConnected ->
+            VoiceAudioRoute.EARPIECE
+        // Wired headset unplugged while auto-routed to wired earpiece -> fall back to speaker.
+        current.wiredAvailable && !wiredConnected && current.route == VoiceAudioRoute.EARPIECE && !btConnected ->
+            VoiceAudioRoute.SPEAKER
+        else -> current.route
+    }
+    return VoiceAudioRoutingState(
+        route = nextRoute,
+        bluetoothAvailable = btConnected,
+        wiredAvailable = wiredConnected
+    )
+}
+
 internal fun isBluetoothCommunicationDeviceType(type: Int): Boolean =
     type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
         type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
@@ -4498,8 +4679,11 @@ private fun hasBluetoothCommunicationDevice(audioMgr: AudioManager?): Boolean {
             audioMgr.availableCommunicationDevices.any { isBluetoothCommunicationDeviceType(it.type) }
         }.getOrDefault(false)
     } else {
-        @Suppress("DEPRECATION")
-        runCatching { audioMgr.isBluetoothScoAvailableOffCall }.getOrDefault(false)
+        runCatching {
+            val outputs = audioMgr.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            outputs.any { isBluetoothCommunicationDeviceType(it.type) } ||
+                @Suppress("DEPRECATION") audioMgr.isBluetoothScoOn
+        }.getOrDefault(false)
     }
 }
 
@@ -4510,8 +4694,11 @@ private fun hasWiredCommunicationDevice(audioMgr: AudioManager?): Boolean {
             audioMgr.availableCommunicationDevices.any { isWiredCommunicationDeviceType(it.type) }
         }.getOrDefault(false)
     } else {
-        @Suppress("DEPRECATION")
-        runCatching { audioMgr.isWiredHeadsetOn }.getOrDefault(false)
+        runCatching {
+            val outputs = audioMgr.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            outputs.any { isWiredCommunicationDeviceType(it.type) } ||
+                @Suppress("DEPRECATION") audioMgr.isWiredHeadsetOn
+        }.getOrDefault(false)
     }
 }
 
@@ -4538,17 +4725,13 @@ private fun applyAudioRoutingCompat(audioMgr: AudioManager?, route: VoiceAudioRo
                     audioMgr.isBluetoothScoOn = true
                 }
                 VoiceAudioRoute.SPEAKER -> {
-                    if (audioMgr.isBluetoothScoOn) {
-                        audioMgr.isBluetoothScoOn = false
-                        audioMgr.stopBluetoothSco()
-                    }
+                    audioMgr.isBluetoothScoOn = false
+                    audioMgr.stopBluetoothSco()
                     audioMgr.isSpeakerphoneOn = true
                 }
                 VoiceAudioRoute.EARPIECE -> {
-                    if (audioMgr.isBluetoothScoOn) {
-                        audioMgr.isBluetoothScoOn = false
-                        audioMgr.stopBluetoothSco()
-                    }
+                    audioMgr.isBluetoothScoOn = false
+                    audioMgr.stopBluetoothSco()
                     audioMgr.isSpeakerphoneOn = false
                 }
             }
@@ -4563,10 +4746,8 @@ private fun clearAudioRoutingCompat(audioMgr: AudioManager?) {
     } else {
         @Suppress("DEPRECATION")
         runCatching {
-            if (audioMgr.isBluetoothScoOn) {
-                audioMgr.isBluetoothScoOn = false
-                audioMgr.stopBluetoothSco()
-            }
+            audioMgr.isBluetoothScoOn = false
+            audioMgr.stopBluetoothSco()
             audioMgr.isSpeakerphoneOn = false
         }
     }
@@ -4703,6 +4884,33 @@ private fun awaitAudioTrackDrain(
             Thread.sleep(20L)
         } catch (_: InterruptedException) {
             break
+        }
+    }
+}
+
+/**
+ * Writes a synthesized `voice_live_*` audio chunk into [cacheDir] and guarantees deletion
+ * when [block] finishes, throws, or is cancelled via coroutine teardown.
+ */
+internal suspend fun <T> withVoiceLiveTempFile(
+    cacheDir: File,
+    ext: String,
+    bytes: ByteArray,
+    block: suspend (File) -> T
+): T {
+    val safeExt = ext.trim().trimStart('.').replace(Regex("[^A-Za-z0-9]"), "").ifEmpty { "mp3" }
+    var tempFile: File? = null
+    return try {
+        val file = withContext(Dispatchers.IO) {
+            File(cacheDir, "voice_live_${System.currentTimeMillis()}.$safeExt").also { f ->
+                tempFile = f
+                FileOutputStream(f).use { it.write(bytes) }
+            }
+        }
+        block(file)
+    } finally {
+        tempFile?.let { f ->
+            runCatching { f.delete() }
         }
     }
 }

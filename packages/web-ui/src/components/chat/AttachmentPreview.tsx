@@ -177,31 +177,272 @@ export function detectDocumentPreviewKind(filename: string, mimeType?: string): 
 export const STRICT_HTML_SANDBOX_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'";
 
-const WEBRTC_WIPE_SCRIPT = `<script>(function(){try{Object.defineProperty(window,'RTCPeerConnection',{value:undefined,configurable:false});Object.defineProperty(window,'webkitRTCPeerConnection',{value:undefined,configurable:false});Object.defineProperty(window,'mozRTCPeerConnection',{value:undefined,configurable:false});if(navigator.mediaDevices){navigator.mediaDevices.getUserMedia=undefined;}}catch(e){}})();</script>`;
+const WEBRTC_WIPE_CODE =
+  "(function(){try{Object.defineProperty(window,'RTCPeerConnection',{value:undefined,configurable:false});Object.defineProperty(window,'webkitRTCPeerConnection',{value:undefined,configurable:false});Object.defineProperty(window,'mozRTCPeerConnection',{value:undefined,configurable:false});if(navigator.mediaDevices){navigator.mediaDevices.getUserMedia=undefined;}}catch(e){}})();";
 
-/** Wraps raw HTML with a strict CSP prelude, WebRTC API wipe, and optional theme sync for safe sandbox="allow-scripts" iframes. */
-export function buildSandboxedHtmlSrcDoc(rawHtml: string, theme?: 'light' | 'dark'): string {
-  const prelude = `<meta http-equiv="Content-Security-Policy" content="${STRICT_HTML_SANDBOX_CSP}">${WEBRTC_WIPE_SCRIPT}`;
+const WEBRTC_WIPE_SCRIPT = `<script>${WEBRTC_WIPE_CODE}</script>`;
+
+const RAW_TEXT_HTML_TAG_RE = /<\/?(script|style|textarea|title|xmp)\b[^>]*>/gi;
+const UNSAFE_HTML_URL_ATTR_NAMES = new Set(['href', 'xlink:href', 'src', 'action', 'formaction']);
+const NAV_HTML_URL_ATTR_NAMES = new Set(['href', 'xlink:href', 'action', 'formaction']);
+
+function isUnsafeUriScheme(val: string, attrName?: string): boolean {
+  const normalized = val.replace(/[\u0000-\u0020\u007f]+/g, '');
+  if (/^(?:javascript|vbscript):/i.test(normalized)) {
+    return true;
+  }
+  if (
+    attrName &&
+    NAV_HTML_URL_ATTR_NAMES.has(attrName) &&
+    /^data:(?:text\/html|application\/xhtml\+xml|image\/svg\+xml)/i.test(normalized)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function stripUntrustedMetaAndCommentsFallback(html: string): string {
+  // Remove comments and dangerous meta/base tags outside raw-text elements (<script>, <style>, etc.)
+  const rawBlockRe = /<(script|style|textarea|title|xmp)\b[\s\S]*?<\/\1\s*>/gi;
+  let out = '';
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  const cleanChunk = (chunk: string) =>
+    chunk
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<base\b[^>]*>/gi, '')
+      .replace(
+        /<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"\s*(?:content-security-policy(?:-report-only)?|refresh)\s*"|'\s*(?:content-security-policy(?:-report-only)?|refresh)\s*'|(?:content-security-policy(?:-report-only)?|refresh)(?=[\s/>]))[^>]*>/gi,
+        '',
+      );
+  while ((m = rawBlockRe.exec(html)) !== null) {
+    out += cleanChunk(html.slice(lastIdx, m.index)) + m[0];
+    lastIdx = m.index + m[0].length;
+  }
+  out += cleanChunk(html.slice(lastIdx));
+  return out;
+}
+
+function findRealTagMatch(
+  html: string,
+  tagName: 'head' | '/head' | 'html' | 'body',
+): { index: number; fullMatch: string; attrs: string } | null {
+  const ranges: Array<[number, number]> = [];
+  RAW_TEXT_HTML_TAG_RE.lastIndex = 0;
+  let openTag: string | null = null;
+  let openEnd = -1;
+  let m: RegExpExecArray | null;
+  while ((m = RAW_TEXT_HTML_TAG_RE.exec(html)) !== null) {
+    const isClose = m[0].startsWith('</');
+    const name = m[1]!.toLowerCase();
+    if (!openTag && !isClose) {
+      openTag = name;
+      openEnd = m.index + m[0].length;
+    } else if (openTag === name && isClose) {
+      ranges.push([openEnd, m.index]);
+      openTag = null;
+      openEnd = -1;
+    }
+  }
+  if (openTag) {
+    ranges.push([openEnd, html.length]);
+  }
+  const escaped = tagName.replace('/', '\\/');
+  const tagRe = new RegExp(`<${escaped}(\\s[^>]*)?>`, 'gi');
+  while ((m = tagRe.exec(html)) !== null) {
+    const idx = m.index;
+    const insideRaw = ranges.some(([start, end]) => idx >= start && idx < end);
+    if (!insideRaw) {
+      return { index: idx, fullMatch: m[0], attrs: m[1] ?? '' };
+    }
+  }
+  return null;
+}
+
+export interface SandboxedHtmlBuildOptions {
+  csp: string;
+  wipeWebRtc?: boolean;
+  stripScriptsAndHandlers?: boolean;
+  theme?: 'light' | 'dark';
+  themeMode?: 'script' | 'style';
+  htmlDataTheme?: 'light' | 'dark';
+  defaultBodyStyle?: string;
+}
+
+/**
+ * Parses and wraps untrusted HTML with a strict CSP prelude at the real document root
+ * (never inside HTML comments or <script>/<style> blocks), stripping untrusted <base>
+ * and conflicting <meta http-equiv="Content-Security-Policy"> tags.
+ */
+export function buildSandboxedHtmlDocument(
+  rawHtml: string,
+  options: SandboxedHtmlBuildOptions,
+): string {
+  const {
+    csp,
+    wipeWebRtc = false,
+    stripScriptsAndHandlers = false,
+    theme,
+    themeMode = 'script',
+    htmlDataTheme,
+    defaultBodyStyle,
+  } = options;
+
+  if (typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+
+    // Strip untrusted <base> and conflicting CSP meta tags anywhere in the parsed document
+    doc.querySelectorAll('base').forEach((el) => el.remove());
+    doc.querySelectorAll('meta[http-equiv]').forEach((el) => {
+      const equiv = el.getAttribute('http-equiv')?.trim().toLowerCase();
+      if (
+        equiv === 'content-security-policy' ||
+        equiv === 'content-security-policy-report-only' ||
+        equiv === 'refresh'
+      ) {
+        el.remove();
+      }
+    });
+
+    if (stripScriptsAndHandlers) {
+      doc
+        .querySelectorAll('script, iframe, object, embed, foreignObject')
+        .forEach((el) => el.remove());
+      doc.querySelectorAll('*').forEach((el) => {
+        for (const attr of Array.from(el.attributes)) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith('on')) {
+            el.removeAttribute(attr.name);
+          } else if (UNSAFE_HTML_URL_ATTR_NAMES.has(name) && isUnsafeUriScheme(attr.value, name)) {
+            el.setAttribute(attr.name, '#');
+          }
+        }
+      });
+    }
+
+    let head = doc.head;
+    if (!head) {
+      head = doc.createElement('head');
+      doc.documentElement.prepend(head);
+    }
+
+    if (htmlDataTheme) {
+      doc.documentElement.setAttribute('data-theme', htmlDataTheme);
+    }
+
+    if (defaultBodyStyle && doc.body && !doc.body.getAttribute('style')) {
+      const cleaned = stripUntrustedMetaAndCommentsFallback(rawHtml);
+      if (!findRealTagMatch(cleaned, 'body')) {
+        doc.body.setAttribute('style', defaultBodyStyle);
+      }
+    }
+
+    const headPrependNodes: Node[] = [];
+    const cspMeta = doc.createElement('meta');
+    cspMeta.setAttribute('http-equiv', 'Content-Security-Policy');
+    cspMeta.setAttribute('content', csp);
+    headPrependNodes.push(cspMeta);
+
+    if (!head.querySelector('meta[charset]')) {
+      const charsetMeta = doc.createElement('meta');
+      charsetMeta.setAttribute('charset', 'utf-8');
+      headPrependNodes.push(charsetMeta);
+    }
+
+    if (wipeWebRtc) {
+      const wipeEl = doc.createElement('script');
+      wipeEl.textContent = WEBRTC_WIPE_CODE;
+      headPrependNodes.push(wipeEl);
+    }
+
+    if (theme && themeMode === 'style') {
+      const styleEl = doc.createElement('style');
+      styleEl.textContent =
+        theme === 'dark'
+          ? ':root{color-scheme:dark;}html,body{background:#141414;color:#f5f5f7;}'
+          : ':root{color-scheme:light;}';
+      headPrependNodes.push(styleEl);
+    }
+
+    head.prepend(...headPrependNodes);
+
+    if ((theme === 'light' || theme === 'dark') && themeMode === 'script') {
+      const themeEl = doc.createElement('script');
+      themeEl.textContent = `(function(){try{document.documentElement.dataset.theme='${theme}';document.documentElement.style.colorScheme='${theme}';}catch(e){}})();`;
+      head.append(themeEl);
+    }
+
+    return `<!DOCTYPE html>${doc.documentElement.outerHTML}`;
+  }
+
+  // Comment- and raw-text-aware fallback when DOMParser is unavailable (e.g. SSR)
+  let out = stripUntrustedMetaAndCommentsFallback(rawHtml);
+  const cspMetaTag = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+  const wipeTag = wipeWebRtc ? WEBRTC_WIPE_SCRIPT : '';
+  const themeStyleTag =
+    theme && themeMode === 'style'
+      ? theme === 'dark'
+        ? '<style>:root{color-scheme:dark;}html,body{background:#141414;color:#f5f5f7;}</style>'
+        : '<style>:root{color-scheme:light;}</style>'
+      : '';
+  const prelude = `${cspMetaTag}${wipeTag}${themeStyleTag}`;
   const themeScript =
-    theme === 'light' || theme === 'dark'
+    (theme === 'light' || theme === 'dark') && themeMode === 'script'
       ? `<script>(function(){try{document.documentElement.dataset.theme='${theme}';document.documentElement.style.colorScheme='${theme}';}catch(e){}})();</script>`
       : '';
-  let out = rawHtml;
-  if (/<head[^>]*>/i.test(out)) {
-    out = out.replace(/<head([^>]*)>/i, (_m, attrs: string) => `<head${attrs}>${prelude}`);
+
+  if (htmlDataTheme) {
+    const htmlMatch = findRealTagMatch(out, 'html');
+    if (htmlMatch) {
+      out =
+        out.slice(0, htmlMatch.index) +
+        `<html${htmlMatch.attrs} data-theme="${htmlDataTheme}">` +
+        out.slice(htmlMatch.index + htmlMatch.fullMatch.length);
+    }
+  }
+
+  const headMatch = findRealTagMatch(out, 'head');
+  if (headMatch) {
+    out =
+      out.slice(0, headMatch.index) +
+      `<head${headMatch.attrs}>${prelude}` +
+      out.slice(headMatch.index + headMatch.fullMatch.length);
     if (themeScript) {
-      if (/<\/head>/i.test(out)) {
-        out = out.replace(/<\/head>/i, () => `${themeScript}</head>`);
+      const closeHead = findRealTagMatch(out, '/head');
+      if (closeHead) {
+        out =
+          out.slice(0, closeHead.index) +
+          themeScript +
+          out.slice(closeHead.index);
       } else {
         out = `${out}${themeScript}`;
       }
     }
     return out;
   }
-  if (/<html[^>]*>/i.test(out)) {
-    return out.replace(/<html([^>]*)>/i, (_m, attrs: string) => `<html${attrs}><head>${prelude}${themeScript}</head>`);
+
+  const htmlMatch = findRealTagMatch(out, 'html');
+  if (htmlMatch) {
+    return (
+      out.slice(0, htmlMatch.index) +
+      `<html${htmlMatch.attrs}><head><meta charset="utf-8">${prelude}${themeScript}</head>` +
+      out.slice(htmlMatch.index + htmlMatch.fullMatch.length)
+    );
   }
-  return `<!DOCTYPE html><html><head><meta charset="utf-8">${prelude}${themeScript}</head><body>${out}</body></html>`;
+
+  const htmlAttr = htmlDataTheme ? ` data-theme="${htmlDataTheme}"` : '';
+  const bodyAttr = defaultBodyStyle ? ` style="${defaultBodyStyle}"` : '';
+  return `<!DOCTYPE html><html${htmlAttr}><head>${cspMetaTag}<meta charset="utf-8">${wipeTag}${themeStyleTag}${themeScript}</head><body${bodyAttr}>${out}</body></html>`;
+}
+
+/** Wraps raw HTML with a strict CSP prelude, WebRTC API wipe, and optional theme sync for safe sandbox="allow-scripts" iframes. */
+export function buildSandboxedHtmlSrcDoc(rawHtml: string, theme?: 'light' | 'dark'): string {
+  return buildSandboxedHtmlDocument(rawHtml, {
+    csp: STRICT_HTML_SANDBOX_CSP,
+    wipeWebRtc: true,
+    theme,
+    themeMode: 'script',
+  });
 }
 
 /** Folded-page file icon badge for staged composer tiles and cards. */
@@ -791,10 +1032,18 @@ export const DocumentPreviewModal: React.FC<{
     setHighlightedCode(null);
     setCopied(false);
 
-    const makePdfBlobUrl = (bytes: Uint8Array<ArrayBuffer>): string => {
-      const url = createPdfBlobUrlFromBytes(bytes);
-      if (url) createdBlobUrl = url;
-      return url;
+    const commitPdfBlobUrl = (url: string | null | undefined): boolean => {
+      if (!url) return false;
+      if (cancelled) {
+        if (typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+        return true;
+      }
+      createdBlobUrl = url;
+      setPdfBlobUrl(url);
+      setLoading(false);
+      return true;
     };
 
     const load = async () => {
@@ -802,11 +1051,10 @@ export const DocumentPreviewModal: React.FC<{
         if (loadBase64) {
           try {
             const b64 = await loadBase64();
-            const url = makePdfBlobUrl(base64ToUint8Array(b64));
-            if (!cancelled) {
-              setPdfBlobUrl(url);
-              setLoading(false);
-            }
+            if (cancelled) return;
+            const url = createPdfBlobUrlFromBytes(base64ToUint8Array(b64));
+            if (commitPdfBlobUrl(url)) return;
+            setLoading(false);
             return;
           } catch {
             // fall through
@@ -819,13 +1067,7 @@ export const DocumentPreviewModal: React.FC<{
               signal: controller?.signal,
               invalidPdfMessage: bi('响应内容不是有效的 PDF 文档', 'Response is not a valid PDF document', lang),
             });
-            if (cancelled) {
-              if (url && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
-              return;
-            }
-            createdBlobUrl = url;
-            setPdfBlobUrl(url);
-            setLoading(false);
+            commitPdfBlobUrl(url);
             return;
           } catch (err) {
             fetchErr = err;
@@ -833,11 +1075,7 @@ export const DocumentPreviewModal: React.FC<{
           if (path) {
             try {
               const chunkUrl = await loadAttachmentBlobUrlViaChunks(agentId, path, 'application/pdf');
-              if (chunkUrl && !cancelled) {
-                setPdfBlobUrl(chunkUrl);
-                setLoading(false);
-                return;
-              }
+              if (commitPdfBlobUrl(chunkUrl)) return;
             } catch {
               // fall through to error state (never render raw streamUrl directly)
             }
@@ -855,17 +1093,13 @@ export const DocumentPreviewModal: React.FC<{
         if (path) {
           try {
             const chunkUrl = await loadAttachmentBlobUrlViaChunks(agentId, path, 'application/pdf');
-            if (chunkUrl && !cancelled) {
-              setPdfBlobUrl(chunkUrl);
-              setLoading(false);
-              return;
-            }
+            if (commitPdfBlobUrl(chunkUrl)) return;
           } catch {
             try {
               const chunk = await api.readAttachmentChunk(agentId, path, 0, 4 * 1024 * 1024);
-              const url = makePdfBlobUrl(base64ToUint8Array(chunk.bytesBase64));
-              if (!cancelled) {
-                setPdfBlobUrl(url);
+              if (cancelled) return;
+              const url = createPdfBlobUrlFromBytes(base64ToUint8Array(chunk.bytesBase64));
+              if (!commitPdfBlobUrl(url)) {
                 setLoading(false);
               }
               return;
@@ -893,7 +1127,10 @@ export const DocumentPreviewModal: React.FC<{
       }
       if (streamUrl) {
         try {
-          const resp = await fetch(streamUrl, { credentials: 'include' });
+          const resp = await fetch(streamUrl, {
+            credentials: 'include',
+            signal: controller?.signal,
+          });
           if (resp.ok) {
             const txt = await resp.text();
             if (!cancelled) {
@@ -906,6 +1143,7 @@ export const DocumentPreviewModal: React.FC<{
           // fallback to chunked read
         }
       }
+      if (cancelled) return;
       if (path) {
         try {
           const chunk = await api.readAttachmentChunk(agentId, path, 0, 512 * 1024);

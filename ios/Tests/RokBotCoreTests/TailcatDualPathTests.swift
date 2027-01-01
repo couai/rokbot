@@ -145,7 +145,7 @@ struct TailcatDualPathTests {
         let secrets = InMemorySecretStore()
         let mgr = TailcatTunnelManager(runtime: rt, secrets: secrets)
 
-        let started = await mgr.startAndProbe(link: validLink, timeoutSeconds: 2) { url in
+        let started = try await mgr.startAndProbe(link: validLink, timeoutSeconds: 2) { url in
             url.absoluteString == "http://127.0.0.1:41234"
         }
         #expect(started?.localURL.absoluteString == "http://127.0.0.1:41234")

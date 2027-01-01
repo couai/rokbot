@@ -331,7 +331,9 @@ export function createStepUsage(deps: StepUsageDeps, params: {
       const estOutput = Math.max(8, Math.ceil((textAccum.length + reasoningAccum.length) / 4));
       agg.input += estInput;
       agg.output += estOutput;
-      persist(candidate, { input: estInput, output: estOutput }, stream.reply.firstTokenMs);
+      const firstVisibleMs =
+        stream.visibleFirstTokenMs !== undefined ? stream.visibleFirstTokenMs : stream.reply.firstTokenMs;
+      persist(candidate, { input: estInput, output: estOutput }, firstVisibleMs);
     }
     return sentState;
   }

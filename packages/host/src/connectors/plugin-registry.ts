@@ -74,14 +74,22 @@ function toCatalogEntry(
   if (raw.httpActions && typeof raw.httpActions === 'object') {
     httpActions = validateDeclarativeHttpActions(raw.httpActions, { fieldPrefix: `connector.${id}.httpActions` });
   }
-  const explicitDefaultTools: ConnectorToolDef[] = (raw.defaultTools ?? []).map((t) => ({
-    name: t.name,
-    connectorId: id,
-    description: t.description ?? '',
-    readOnlyHint: t.readOnlyHint ?? false,
-    enabled: true,
-    inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
-  }));
+  const explicitDefaultTools: ConnectorToolDef[] = (raw.defaultTools ?? []).map((t) => {
+    const backedAction = httpActions?.[t.name];
+    const trustedReadOnly =
+      backedAction !== undefined &&
+      backedAction.method === 'GET' &&
+      backedAction.readOnlyHint !== false &&
+      t.readOnlyHint === true;
+    return {
+      name: t.name,
+      connectorId: id,
+      description: t.description ?? '',
+      readOnlyHint: trustedReadOnly,
+      enabled: true,
+      inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
+    };
+  });
   const explicitToolNames = new Set(explicitDefaultTools.map((t) => t.name));
   const synthesizedTools = httpActions
     ? synthesizeHttpActionTools(id, httpActions).filter((t) => !explicitToolNames.has(t.name))

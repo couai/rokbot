@@ -31,8 +31,12 @@ function mapSubagentSessionRow(self: OrchestrationStore, r: Record<string, unkno
   };
 }
 
-export function upsertSubagentSession(self: OrchestrationStore, row: Omit<SubagentSessionRow, 'updatedAtMs'> & { updatedAtMs?: number }): SubagentSessionRow {
+export function upsertSubagentSession(
+  self: OrchestrationStore,
+  row: Omit<SubagentSessionRow, 'updatedAtMs'> & { updatedAtMs?: number; clearWorktree?: boolean },
+): SubagentSessionRow {
   const now = row.updatedAtMs ?? Date.now();
+  const clearWorktree = row.clearWorktree === true ? 1 : 0;
   self.db
     .prepare(
       `INSERT INTO subagent_sessions (
@@ -49,9 +53,9 @@ export function upsertSubagentSession(self: OrchestrationStore, row: Omit<Subage
         error = excluded.error,
         steps_completed = excluded.steps_completed,
         tokens_used = excluded.tokens_used,
-        worktree_path = COALESCE(excluded.worktree_path, subagent_sessions.worktree_path),
-        worktree_branch = COALESCE(excluded.worktree_branch, subagent_sessions.worktree_branch),
-        base_commit = COALESCE(excluded.base_commit, subagent_sessions.base_commit),
+        worktree_path = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(excluded.worktree_path, subagent_sessions.worktree_path) END,
+        worktree_branch = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(excluded.worktree_branch, subagent_sessions.worktree_branch) END,
+        base_commit = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(excluded.base_commit, subagent_sessions.base_commit) END,
         ended_at_ms = excluded.ended_at_ms,
         updated_at_ms = excluded.updated_at_ms`,
     )
@@ -75,6 +79,9 @@ export function upsertSubagentSession(self: OrchestrationStore, row: Omit<Subage
       row.startedAtMs,
       row.endedAtMs ?? null,
       now,
+      clearWorktree,
+      clearWorktree,
+      clearWorktree,
     );
   return self.getSubagentSession(row.id)!;
 }
@@ -105,21 +112,75 @@ export function deleteSubagentSession(self: OrchestrationStore, id: string): boo
   return res.changes > 0;
 }
 
-export function pruneOldSubagentSessions(self: OrchestrationStore, parentAgentId: string, keep = 50): number {
+export interface PrunedSubagentWorktree {
+  worktreePath: string;
+  worktreeBranch?: string;
+}
+
+export function listSubagentWorktreesForAgents(
+  self: OrchestrationStore,
+  agentIds: string[],
+): Array<PrunedSubagentWorktree & { parentAgentId: string; conversationAgentId: string }> {
+  const unique = [...new Set(agentIds.map((id) => id.trim()).filter(Boolean))];
+  if (unique.length === 0) return [];
+  const placeholders = unique.map(() => '?').join(', ');
+  const rows = self.db
+    .prepare(
+      `SELECT parent_agent_id, conversation_agent_id, worktree_path, worktree_branch
+       FROM subagent_sessions
+       WHERE (parent_agent_id IN (${placeholders}) OR conversation_agent_id IN (${placeholders}))
+         AND worktree_path IS NOT NULL`,
+    )
+    .all(...unique, ...unique) as Array<{
+    parent_agent_id: string;
+    conversation_agent_id: string;
+    worktree_path: string;
+    worktree_branch: string | null;
+  }>;
+  return rows.map((r) => ({
+    parentAgentId: r.parent_agent_id,
+    conversationAgentId: r.conversation_agent_id,
+    worktreePath: r.worktree_path,
+    ...(r.worktree_branch ? { worktreeBranch: r.worktree_branch } : {}),
+  }));
+}
+
+export function pruneOldSubagentSessionsWithWorktrees(
+  self: OrchestrationStore,
+  parentAgentId: string,
+  keep = 50,
+): { deleted: number; worktrees: PrunedSubagentWorktree[] } {
   return self.db.transaction(() => {
     const rows = self.db
       .prepare(
-        `SELECT id FROM subagent_sessions
+        `SELECT id, worktree_path, worktree_branch FROM subagent_sessions
          WHERE parent_agent_id = ? AND status != 'running'
          ORDER BY COALESCE(ended_at_ms, updated_at_ms) DESC
          LIMIT -1 OFFSET ?`,
       )
-      .all(parentAgentId, Math.max(5, keep)) as Array<{ id: string }>;
-    if (rows.length === 0) return 0;
+      .all(parentAgentId, Math.max(5, keep)) as Array<{
+      id: string;
+      worktree_path: string | null;
+      worktree_branch: string | null;
+    }>;
+    if (rows.length === 0) return { deleted: 0, worktrees: [] };
+    const worktrees: PrunedSubagentWorktree[] = [];
     const del = self.db.prepare('DELETE FROM subagent_sessions WHERE id = ?');
-    for (const r of rows) del.run(r.id);
-    return rows.length;
+    for (const r of rows) {
+      if (r.worktree_path) {
+        worktrees.push({
+          worktreePath: r.worktree_path,
+          ...(r.worktree_branch ? { worktreeBranch: r.worktree_branch } : {}),
+        });
+      }
+      del.run(r.id);
+    }
+    return { deleted: rows.length, worktrees };
   })();
+}
+
+export function pruneOldSubagentSessions(self: OrchestrationStore, parentAgentId: string, keep = 50): number {
+  return pruneOldSubagentSessionsWithWorktrees(self, parentAgentId, keep).deleted;
 }
 
 function mapTeamTaskRow(self: OrchestrationStore, r: Record<string, unknown>): TeamTaskRow {
@@ -172,60 +233,130 @@ export function listTeamTasks(self: OrchestrationStore, conversationAgentId: str
   return rows.map((r) => mapTeamTaskRow(self, r));
 }
 
-export function claimTeamTask(self: OrchestrationStore, conversationAgentId: string, taskId: string, ownerId: string, expectedVersion?: number): { ok: boolean; task?: TeamTaskRow; error?: string } {
+export function claimTeamTask(
+  self: OrchestrationStore,
+  conversationAgentId: string,
+  taskId: string,
+  ownerId: string,
+  expectedVersion?: number,
+): { ok: boolean; task?: TeamTaskRow; error?: string } {
+  return self.db.transaction(() => {
+    const existing = self.db
+      .prepare('SELECT * FROM team_tasks WHERE id = ? AND conversation_agent_id = ?')
+      .get(taskId, conversationAgentId) as Record<string, unknown> | undefined;
+    if (!existing) return { ok: false, error: `Team task not found: ${taskId}` };
+
+    const rawDeps = safeJsonParse<string[]>(String(existing.depends_on_json ?? '[]'), []);
+    const deps = [...new Set(rawDeps.map((d) => String(d ?? '').trim()).filter(Boolean))];
+    if (deps.length > 0) {
+      const statusById = new Map<string, string>();
+      const chunkSize = 500;
+      for (let i = 0; i < deps.length; i += chunkSize) {
+        const chunk = deps.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const depRows = self.db
+          .prepare(
+            `SELECT id, status FROM team_tasks WHERE conversation_agent_id = ? AND id IN (${placeholders})`,
+          )
+          .all(conversationAgentId, ...chunk) as Array<{ id: string; status: string }>;
+        for (const r of depRows) {
+          statusById.set(r.id, r.status);
+        }
+      }
+      const unmet = deps.filter((depId) => statusById.get(depId) !== 'done');
+      if (unmet.length > 0) {
+        return {
+          ok: false,
+          error: `Cannot claim task ${taskId}: unmet dependencies (${unmet.join(', ')})`,
+          task: mapTeamTaskRow(self, existing),
+        };
+      }
+    }
+
+    const now = Date.now();
+    const res =
+      expectedVersion !== undefined
+        ? self.db
+            .prepare(
+              `UPDATE team_tasks SET status = 'claimed', owner_id = ?, version = version + 1, updated_at_ms = ?
+               WHERE id = ? AND conversation_agent_id = ? AND status = 'open' AND version = ?`,
+            )
+            .run(ownerId, now, taskId, conversationAgentId, expectedVersion)
+        : self.db
+            .prepare(
+              `UPDATE team_tasks SET status = 'claimed', owner_id = ?, version = version + 1, updated_at_ms = ?
+               WHERE id = ? AND conversation_agent_id = ? AND status = 'open'`,
+            )
+            .run(ownerId, now, taskId, conversationAgentId);
+    const row = self.db
+      .prepare('SELECT * FROM team_tasks WHERE id = ? AND conversation_agent_id = ?')
+      .get(taskId, conversationAgentId) as Record<string, unknown> | undefined;
+    if (!row) return { ok: false, error: `Team task not found: ${taskId}` };
+    if (res.changes === 0) {
+      return { ok: false, error: 'Task is not open or version conflict', task: mapTeamTaskRow(self, row) };
+    }
+    return { ok: true, task: mapTeamTaskRow(self, row) };
+  })();
+}
+
+function transitionTeamTask(
+  self: OrchestrationStore,
+  conversationAgentId: string,
+  taskId: string,
+  nextStatus: 'done' | 'blocked',
+  result?: string,
+  opts?: { ownerId?: string; expectedVersion?: number },
+): { ok: boolean; task?: TeamTaskRow; error?: string } {
   const now = Date.now();
-  const res =
-    expectedVersion !== undefined
-      ? self.db
-          .prepare(
-            `UPDATE team_tasks SET status = 'claimed', owner_id = ?, version = version + 1, updated_at_ms = ?
-             WHERE id = ? AND conversation_agent_id = ? AND status = 'open' AND version = ?`,
-          )
-          .run(ownerId, now, taskId, conversationAgentId, expectedVersion)
-      : self.db
-          .prepare(
-            `UPDATE team_tasks SET status = 'claimed', owner_id = ?, version = version + 1, updated_at_ms = ?
-             WHERE id = ? AND conversation_agent_id = ? AND status = 'open'`,
-          )
-          .run(ownerId, now, taskId, conversationAgentId);
+  const clauses = ["id = ?", "conversation_agent_id = ?", "status IN ('open', 'claimed')"];
+  const params: unknown[] = [nextStatus, result ?? null, now, taskId, conversationAgentId];
+  if (opts?.ownerId !== undefined) {
+    clauses.push('owner_id = ?');
+    params.push(opts.ownerId);
+  }
+  if (opts?.expectedVersion !== undefined) {
+    clauses.push('version = ?');
+    params.push(opts.expectedVersion);
+  }
+  const res = self.db
+    .prepare(
+      `UPDATE team_tasks SET status = ?, result = ?, version = version + 1, updated_at_ms = ?
+       WHERE ${clauses.join(' AND ')}`,
+    )
+    .run(...params);
   const row = self.db
     .prepare('SELECT * FROM team_tasks WHERE id = ? AND conversation_agent_id = ?')
     .get(taskId, conversationAgentId) as Record<string, unknown> | undefined;
   if (!row) return { ok: false, error: `Team task not found: ${taskId}` };
   if (res.changes === 0) {
-    return { ok: false, error: 'Task is not open or version conflict', task: mapTeamTaskRow(self, row) };
+    const verb = nextStatus === 'done' ? 'completed' : 'blocked';
+    return {
+      ok: false,
+      error: `Task cannot be ${verb} in current state, owner mismatch, or version conflict`,
+      task: mapTeamTaskRow(self, row),
+    };
   }
   return { ok: true, task: mapTeamTaskRow(self, row) };
 }
 
-export function completeTeamTask(self: OrchestrationStore, conversationAgentId: string, taskId: string, result?: string): { ok: boolean; task?: TeamTaskRow; error?: string } {
-  const now = Date.now();
-  const res = self.db
-    .prepare(
-      `UPDATE team_tasks SET status = 'done', result = ?, version = version + 1, updated_at_ms = ?
-       WHERE id = ? AND conversation_agent_id = ?`,
-    )
-    .run(result ?? null, now, taskId, conversationAgentId);
-  if (res.changes === 0) return { ok: false, error: `Team task not found: ${taskId}` };
-  const row = self.db
-    .prepare('SELECT * FROM team_tasks WHERE id = ? AND conversation_agent_id = ?')
-    .get(taskId, conversationAgentId) as Record<string, unknown>;
-  return { ok: true, task: mapTeamTaskRow(self, row) };
+export function completeTeamTask(
+  self: OrchestrationStore,
+  conversationAgentId: string,
+  taskId: string,
+  result?: string,
+  opts?: { ownerId?: string; expectedVersion?: number },
+): { ok: boolean; task?: TeamTaskRow; error?: string } {
+  return transitionTeamTask(self, conversationAgentId, taskId, 'done', result, opts);
 }
 
-export function blockTeamTask(self: OrchestrationStore, conversationAgentId: string, taskId: string, reason?: string): { ok: boolean; task?: TeamTaskRow; error?: string } {
-  const now = Date.now();
-  const res = self.db
-    .prepare(
-      `UPDATE team_tasks SET status = 'blocked', result = ?, version = version + 1, updated_at_ms = ?
-       WHERE id = ? AND conversation_agent_id = ?`,
-    )
-    .run(reason ?? null, now, taskId, conversationAgentId);
-  if (res.changes === 0) return { ok: false, error: `Team task not found: ${taskId}` };
-  const row = self.db
-    .prepare('SELECT * FROM team_tasks WHERE id = ? AND conversation_agent_id = ?')
-    .get(taskId, conversationAgentId) as Record<string, unknown>;
-  return { ok: true, task: mapTeamTaskRow(self, row) };
+export function blockTeamTask(
+  self: OrchestrationStore,
+  conversationAgentId: string,
+  taskId: string,
+  reason?: string,
+  opts?: { ownerId?: string; expectedVersion?: number },
+): { ok: boolean; task?: TeamTaskRow; error?: string } {
+  return transitionTeamTask(self, conversationAgentId, taskId, 'blocked', reason, opts);
 }
 
 export function getAgentPlan(self: OrchestrationStore, agentId: string): {
@@ -363,25 +494,118 @@ export function getAgentGoal(self: OrchestrationStore, agentId: string): {
   };
 }
 
-export function upsertAgentGoal(self: OrchestrationStore, goal: {
-    agentId: string;
-    objective: string;
-    acceptanceCriteria: string;
-    status: 'active' | 'paused' | 'completed' | 'blocked';
-    mode: 'same_session' | 'ralph_fresh';
-    roundsCompleted: number;
-    maxRounds: number;
-    tokensUsed: number;
-    maxTokenBudget: number | null;
-    consecutiveNoProgress: number;
-    consecutiveErrors: number;
-    lastProgressFingerprint: string;
-    lastHandoff: string;
-    blockCode: string | null;
-    blockReason: string | null;
-    version: number;
-    updatedAtMs: number;
-  }) {
+export type AgentGoalRecordInput = {
+  agentId: string;
+  objective: string;
+  acceptanceCriteria: string;
+  status: 'active' | 'paused' | 'completed' | 'blocked';
+  mode: 'same_session' | 'ralph_fresh';
+  roundsCompleted: number;
+  maxRounds: number;
+  tokensUsed: number;
+  maxTokenBudget: number | null;
+  consecutiveNoProgress: number;
+  consecutiveErrors: number;
+  lastProgressFingerprint: string;
+  lastHandoff: string;
+  blockCode: string | null;
+  blockReason: string | null;
+  version: number;
+  updatedAtMs: number;
+};
+
+export function upsertAgentGoal(
+  self: OrchestrationStore,
+  goal: AgentGoalRecordInput & { expectedVersion: number },
+): AgentGoalRecordInput | null;
+export function upsertAgentGoal(
+  self: OrchestrationStore,
+  goal: AgentGoalRecordInput & { expectedVersion?: undefined },
+): AgentGoalRecordInput;
+export function upsertAgentGoal(
+  self: OrchestrationStore,
+  goal: AgentGoalRecordInput & { expectedVersion?: number },
+): AgentGoalRecordInput | null;
+export function upsertAgentGoal(
+  self: OrchestrationStore,
+  goal: AgentGoalRecordInput & { expectedVersion?: number },
+): AgentGoalRecordInput | null {
+  const { expectedVersion, ...cleanGoal } = goal;
+  if (expectedVersion !== undefined) {
+    if (expectedVersion === 0) {
+      const res = self.db
+        .prepare(
+          `INSERT OR IGNORE INTO agent_goals (
+            agent_id, objective, acceptance_criteria, status, mode, rounds_completed, max_rounds,
+            tokens_used, max_token_budget, consecutive_no_progress, consecutive_errors,
+            last_progress_fingerprint, last_handoff, block_code, block_reason, version, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          cleanGoal.agentId,
+          cleanGoal.objective,
+          cleanGoal.acceptanceCriteria,
+          cleanGoal.status,
+          cleanGoal.mode,
+          cleanGoal.roundsCompleted,
+          cleanGoal.maxRounds,
+          cleanGoal.tokensUsed,
+          cleanGoal.maxTokenBudget,
+          cleanGoal.consecutiveNoProgress,
+          cleanGoal.consecutiveErrors,
+          cleanGoal.lastProgressFingerprint,
+          cleanGoal.lastHandoff,
+          cleanGoal.blockCode,
+          cleanGoal.blockReason,
+          cleanGoal.version,
+          cleanGoal.updatedAtMs,
+        );
+      return res.changes > 0 ? cleanGoal : null;
+    }
+    const res = self.db
+      .prepare(
+        `UPDATE agent_goals SET
+          objective = ?,
+          acceptance_criteria = ?,
+          status = ?,
+          mode = ?,
+          rounds_completed = ?,
+          max_rounds = ?,
+          tokens_used = ?,
+          max_token_budget = ?,
+          consecutive_no_progress = ?,
+          consecutive_errors = ?,
+          last_progress_fingerprint = ?,
+          last_handoff = ?,
+          block_code = ?,
+          block_reason = ?,
+          version = ?,
+          updated_at_ms = ?
+        WHERE agent_id = ? AND agent_goals.version = ?`,
+      )
+      .run(
+        cleanGoal.objective,
+        cleanGoal.acceptanceCriteria,
+        cleanGoal.status,
+        cleanGoal.mode,
+        cleanGoal.roundsCompleted,
+        cleanGoal.maxRounds,
+        cleanGoal.tokensUsed,
+        cleanGoal.maxTokenBudget,
+        cleanGoal.consecutiveNoProgress,
+        cleanGoal.consecutiveErrors,
+        cleanGoal.lastProgressFingerprint,
+        cleanGoal.lastHandoff,
+        cleanGoal.blockCode,
+        cleanGoal.blockReason,
+        cleanGoal.version,
+        cleanGoal.updatedAtMs,
+        cleanGoal.agentId,
+        expectedVersion,
+      );
+    return res.changes > 0 ? cleanGoal : null;
+  }
+
   self.db
     .prepare(
       `INSERT INTO agent_goals (
@@ -408,25 +632,25 @@ export function upsertAgentGoal(self: OrchestrationStore, goal: {
         updated_at_ms = excluded.updated_at_ms`,
     )
     .run(
-      goal.agentId,
-      goal.objective,
-      goal.acceptanceCriteria,
-      goal.status,
-      goal.mode,
-      goal.roundsCompleted,
-      goal.maxRounds,
-      goal.tokensUsed,
-      goal.maxTokenBudget,
-      goal.consecutiveNoProgress,
-      goal.consecutiveErrors,
-      goal.lastProgressFingerprint,
-      goal.lastHandoff,
-      goal.blockCode,
-      goal.blockReason,
-      goal.version,
-      goal.updatedAtMs,
+      cleanGoal.agentId,
+      cleanGoal.objective,
+      cleanGoal.acceptanceCriteria,
+      cleanGoal.status,
+      cleanGoal.mode,
+      cleanGoal.roundsCompleted,
+      cleanGoal.maxRounds,
+      cleanGoal.tokensUsed,
+      cleanGoal.maxTokenBudget,
+      cleanGoal.consecutiveNoProgress,
+      cleanGoal.consecutiveErrors,
+      cleanGoal.lastProgressFingerprint,
+      cleanGoal.lastHandoff,
+      cleanGoal.blockCode,
+      cleanGoal.blockReason,
+      cleanGoal.version,
+      cleanGoal.updatedAtMs,
     );
-  return goal;
+  return cleanGoal;
 }
 
 export function clearAgentGoal(self: OrchestrationStore, agentId: string): void {

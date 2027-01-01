@@ -322,7 +322,7 @@ export async function handleInboundWebhook(ctx: RequestContext, webhookId: strin
       ...(jsonParsed !== undefined ? { parsed: jsonParsed } : {}),
       contentType: typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
       sourceIp: req.socket.remoteAddress ?? null,
-    });
+    }, 'webhook');
   } else {
     const targetAgentId = row.agent_id ? String(row.agent_id).trim() : '';
     if (!targetAgentId) {

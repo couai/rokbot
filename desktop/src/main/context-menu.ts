@@ -210,7 +210,10 @@ export function attachWebContentsContextMenu(
         const word = d.id.slice('spell:'.length);
         return {
           label: d.label,
-          click: () => contents.replaceMisspelling(word),
+          click: () => {
+            if (contents.isDestroyed?.()) return;
+            contents.replaceMisspelling(word);
+          },
         };
       }
       if (d.id === 'copy-link' && validatedLink) {
@@ -240,13 +243,20 @@ export function attachWebContentsContextMenu(
       if (d.id === 'reload') {
         return {
           label: d.label,
-          click: () => (callbacks.onReload ? callbacks.onReload(contents) : contents.reload()),
+          click: () => {
+            if (contents.isDestroyed?.()) return;
+            if (callbacks.onReload) callbacks.onReload(contents);
+            else contents.reload();
+          },
         };
       }
       if (d.id === 'inspect') {
         return {
           label: d.label,
-          click: () => contents.inspectElement(params.x, params.y),
+          click: () => {
+            if (contents.isDestroyed?.()) return;
+            contents.inspectElement(params.x, params.y);
+          },
         };
       }
       return {
@@ -335,6 +345,10 @@ export function showProgrammaticContextMenu(
           template.push({
             label: d.label,
             click: () => {
+              if (contents.isDestroyed?.()) {
+                finish(null);
+                return;
+              }
               if (callbacks.onReload) callbacks.onReload(contents);
               else contents.reload();
               finish('reload');
@@ -344,6 +358,10 @@ export function showProgrammaticContextMenu(
           template.push({
             label: d.label,
             click: () => {
+              if (contents.isDestroyed?.()) {
+                finish(null);
+                return;
+              }
               if (typeof req?.x === 'number' && typeof req?.y === 'number') {
                 contents.inspectElement(req.x, req.y);
               }
@@ -355,6 +373,10 @@ export function showProgrammaticContextMenu(
             label: d.label,
             enabled: d.enabled,
             click: () => {
+              if (contents.isDestroyed?.()) {
+                finish(null);
+                return;
+              }
               if (d.role === 'copy') contents.copy();
               else if (d.role === 'cut') contents.cut();
               else if (d.role === 'paste') contents.paste();

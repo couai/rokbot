@@ -7,13 +7,14 @@ import { stripThinkTagBlocks } from '../../kernel/providers/think-tag-filter.js'
 import { hasVisibleText, stripInvisibleChars } from '../../util/silent-reply.js';
 import { uuid } from '../../util/ids.js';
 import { harmonyRunScope, recordHarmonyRunState, type HarmonyRunOutcome } from '../harmony-runs.js';
-import type { UserRole, AgentRecord, UserRow } from '../db-types.js';
+import type { UserRole, AgentDirectoryEntry, AgentRecord, UserRow } from '../db-types.js';
 import { normalizeAvatarStyle, formatTaskShortTitle, isChatEntry, extensionToKind, safeJsonParse, LEGACY_TASK_COUNTER_RE, pickLeadOpenTask } from '../db-helpers.js';
 import type { BoundOperation, SqliteStore, JsonScopes, ProgressHooks } from './context.js';
 import type { SearchIndex } from '../search.js';
 import type { deleteMemoryItemsForOwner } from './memory-v3.js';
 import type { listAgentTasks } from './tasks-habits-library.js';
 import type { getTranscriptTail } from './transcript.js';
+import { invalidateAgentMemoryDiskCache } from './settings-locale.js';
 import type { getUserById } from './users-devices-quotas.js';
 
 interface AgentStore extends SqliteStore, JsonScopes, Pick<ProgressHooks, 'getLiveWorkersForAgent' | 'getLiveBackgroundJobsForAgent'> {
@@ -236,26 +237,14 @@ function getCachedOwnerUser(self: AgentStore, userId: string): UserRow | null {
   return user;
 }
 
-function readCachedAvatarState(
-  avatarPath: string | null,
+type AvatarState = { hasAvatarFile: boolean; avatarDataUrl: string | null };
+
+function tryReadAvatarCacheFromStat(
+  avatarPath: string,
   avatarVersion: number,
   slimAvatar: boolean,
-): { hasAvatarFile: boolean; avatarDataUrl: string | null } {
-  if (!avatarPath) {
-    return { hasAvatarFile: false, avatarDataUrl: null };
-  }
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(avatarPath);
-  } catch {
-    setBoundedMap(
-      avatarFileCache,
-      avatarPath,
-      { avatarVersion, exists: false, mtimeMs: 0, size: 0, dataUrl: null },
-      MAX_AVATAR_CACHE_ENTRIES,
-    );
-    return { hasAvatarFile: false, avatarDataUrl: null };
-  }
+  stat: fs.Stats,
+): AvatarState | null {
   const existing = avatarFileCache.get(avatarPath);
   const metadataMatches =
     existing !== undefined &&
@@ -264,37 +253,100 @@ function readCachedAvatarState(
     existing.mtimeMs === stat.mtimeMs &&
     existing.size === stat.size;
   if (slimAvatar) {
-    if (!metadataMatches) {
-      setBoundedMap(
-        avatarFileCache,
-        avatarPath,
-        { avatarVersion, exists: true, mtimeMs: stat.mtimeMs, size: stat.size, dataUrl: null },
-        MAX_AVATAR_CACHE_ENTRIES,
-      );
-    }
+    setBoundedMap(
+      avatarFileCache,
+      avatarPath,
+      {
+        avatarVersion,
+        exists: true,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        dataUrl: metadataMatches ? existing.dataUrl : null,
+      },
+      MAX_AVATAR_CACHE_ENTRIES,
+    );
     return { hasAvatarFile: true, avatarDataUrl: null };
   }
   if (metadataMatches && existing.dataUrl !== null) {
+    setBoundedMap(avatarFileCache, avatarPath, existing, MAX_AVATAR_CACHE_ENTRIES);
     return { hasAvatarFile: true, avatarDataUrl: existing.dataUrl };
   }
-  try {
-    const b64 = fs.readFileSync(avatarPath).toString('base64');
-    const dataUrl = `data:image/png;base64,${b64}`;
-    setBoundedMap(
-      avatarFileCache,
-      avatarPath,
-      { avatarVersion, exists: true, mtimeMs: stat.mtimeMs, size: stat.size, dataUrl },
-      MAX_AVATAR_CACHE_ENTRIES,
-    );
-    return { hasAvatarFile: true, avatarDataUrl: dataUrl };
-  } catch {
-    setBoundedMap(
-      avatarFileCache,
-      avatarPath,
-      { avatarVersion, exists: false, mtimeMs: 0, size: 0, dataUrl: null },
-      MAX_AVATAR_CACHE_ENTRIES,
-    );
+  return null;
+}
+
+function storeAvatarBytesInCache(
+  avatarPath: string,
+  avatarVersion: number,
+  stat: fs.Stats,
+  bytes: Buffer,
+): AvatarState {
+  const dataUrl = `data:image/png;base64,${bytes.toString('base64')}`;
+  setBoundedMap(
+    avatarFileCache,
+    avatarPath,
+    { avatarVersion, exists: true, mtimeMs: stat.mtimeMs, size: stat.size, dataUrl },
+    MAX_AVATAR_CACHE_ENTRIES,
+  );
+  return { hasAvatarFile: true, avatarDataUrl: dataUrl };
+}
+
+function storeMissingAvatarInCache(avatarPath: string, avatarVersion: number): AvatarState {
+  setBoundedMap(
+    avatarFileCache,
+    avatarPath,
+    { avatarVersion, exists: false, mtimeMs: 0, size: 0, dataUrl: null },
+    MAX_AVATAR_CACHE_ENTRIES,
+  );
+  return { hasAvatarFile: false, avatarDataUrl: null };
+}
+
+function readCachedAvatarState(
+  avatarPath: string | null,
+  avatarVersion: number,
+  slimAvatar: boolean,
+): AvatarState {
+  if (!avatarPath) {
     return { hasAvatarFile: false, avatarDataUrl: null };
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(avatarPath);
+  } catch {
+    avatarFileCache.delete(avatarPath);
+    return { hasAvatarFile: false, avatarDataUrl: null };
+  }
+  const cached = tryReadAvatarCacheFromStat(avatarPath, avatarVersion, slimAvatar, stat);
+  if (cached) return cached;
+  try {
+    const bytes = fs.readFileSync(avatarPath);
+    return storeAvatarBytesInCache(avatarPath, avatarVersion, stat, bytes);
+  } catch {
+    return storeMissingAvatarInCache(avatarPath, avatarVersion);
+  }
+}
+
+async function readCachedAvatarStateAsync(
+  avatarPath: string | null,
+  avatarVersion: number,
+  slimAvatar: boolean,
+): Promise<AvatarState> {
+  if (!avatarPath) {
+    return { hasAvatarFile: false, avatarDataUrl: null };
+  }
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(avatarPath);
+  } catch {
+    avatarFileCache.delete(avatarPath);
+    return { hasAvatarFile: false, avatarDataUrl: null };
+  }
+  const cached = tryReadAvatarCacheFromStat(avatarPath, avatarVersion, slimAvatar, stat);
+  if (cached) return cached;
+  try {
+    const bytes = await fs.promises.readFile(avatarPath);
+    return storeAvatarBytesInCache(avatarPath, avatarVersion, stat, bytes);
+  } catch {
+    return storeMissingAvatarInCache(avatarPath, avatarVersion);
   }
 }
 
@@ -353,6 +405,31 @@ export function listAllAgentRecords(self: AgentStore, filter?: { ownerUserId?: s
         .all(filter.ownerUserId) as Record<string, unknown>[])
     : (self.db.prepare('SELECT * FROM agents ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[]);
   return rows.map((r) => mapAgentRecord(self, r));
+}
+
+export function listAgentDirectoryEntries(self: AgentStore, ownerUserId: string): AgentDirectoryEntry[] {
+  if (!ownerUserId) return [];
+  const rows = self.db
+    .prepare(
+      `SELECT id, name, title, is_group, created_at_ms
+       FROM agents
+       WHERE owner_user_id = ?
+       ORDER BY created_at_ms DESC, id ASC`,
+    )
+    .all(ownerUserId) as Array<{
+    id: unknown;
+    name: unknown;
+    title: unknown;
+    is_group: unknown;
+    created_at_ms: unknown;
+  }>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    title: String(r.title ?? ''),
+    isGroup: Boolean(r.is_group),
+    createdAtMs: Number(r.created_at_ms ?? 0),
+  }));
 }
 
 export function listAgentRecordsForUser(self: AgentStore, userId: string, _role: UserRole): AgentRecord[] {
@@ -483,6 +560,10 @@ export function updateAgentFields(
       id,
     );
   if (res.changes === 0) return null;
+  if (patch.avatarPath !== undefined || patch.avatarVersion !== undefined) {
+    if (cur.avatarPath) avatarFileCache.delete(cur.avatarPath);
+    if (typeof next.avatarPath === 'string') avatarFileCache.delete(next.avatarPath);
+  }
   if (cur.isRunning !== Boolean(next.isRunning)) {
     recordHarmonyRunState(self, cur.ownerUserId, id, Boolean(next.isRunning), runOutcome);
   }
@@ -532,17 +613,50 @@ export function setActiveAgent(self: AgentStore, id: string): void {
   tx();
 }
 
+export type AgentPurgeStore = Pick<AgentStore, 'db' | 'search' | 'deleteMemoryItemsForOwner'>;
+
+function runOptionalSql(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // tolerate partial or legacy schemas
+  }
+}
+
+/**
+ * Purges all non-FK-cascaded rows and search/memory entries associated with a deleted agent.
+ * Must be called inside the caller's DB transaction.
+ */
+export function purgeAgentAssociatedRows(self: AgentPurgeStore, id: string): void {
+  getRepoCache(self.db).transcriptSummaryByAgent.delete(id);
+  // Dynamically cleared via WeakMap lookup when settings-locale cache exists for this DB.
+  invalidateAgentMemoryDiskCache(self.db, id);
+  self.db.prepare('DELETE FROM host_settings WHERE scope = ?').run(harmonyRunScope(id));
+  runOptionalSql(() => self.search.removeAgent(id));
+  runOptionalSql(() => self.deleteMemoryItemsForOwner('agent', id));
+  runOptionalSql(() => self.db.prepare('DELETE FROM prompt_baselines WHERE agent_id = ?').run(id));
+  runOptionalSql(() =>
+    self.db.prepare('DELETE FROM subagent_sessions WHERE parent_agent_id = ? OR conversation_agent_id = ?').run(id, id),
+  );
+  runOptionalSql(() =>
+    self.db.prepare('DELETE FROM acp_runs WHERE agent_id = ? OR conversation_agent_id = ?').run(id, id),
+  );
+  runOptionalSql(() => self.db.prepare('DELETE FROM team_tasks WHERE conversation_agent_id = ?').run(id));
+  runOptionalSql(() => self.db.prepare('DELETE FROM tool_execution_journal WHERE conversation_id = ?').run(id));
+  runOptionalSql(() => self.db.prepare('DELETE FROM notifications WHERE agent_id = ?').run(id));
+  runOptionalSql(() => self.db.prepare('DELETE FROM trays WHERE agent_id = ?').run(id));
+  runOptionalSql(() => self.db.prepare('DELETE FROM suggestion_habits WHERE agent_id = ?').run(id));
+  runOptionalSql(() => self.db.prepare('DELETE FROM plugin_state WHERE agent_id = ?').run(id));
+}
+
 export function deleteAgents(self: AgentStore, ids: string[]): string[] {
   const deleted: string[] = [];
   const tx = self.db.transaction(() => {
     const del = self.db.prepare('DELETE FROM agents WHERE id = ?');
-    const delSettings = self.db.prepare('DELETE FROM host_settings WHERE scope = ?');
     for (const id of ids) {
       const res = del.run(id);
       if (res.changes > 0) {
-        delSettings.run(harmonyRunScope(id));
-        self.search.removeAgent(id);
-        self.deleteMemoryItemsForOwner('agent', id);
+        purgeAgentAssociatedRows(self, id);
         deleted.push(id);
       }
     }
@@ -790,8 +904,34 @@ function getCachedTranscriptSummarySlice(self: AgentStore, agentId: string): Tra
 }
 
 export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = false): AgentSummary {
+  const avatarState = readCachedAvatarState(rec.avatarPath, rec.avatarVersion, slimAvatar);
+  return buildAgentSummaryFromAvatarState(self, rec, avatarState);
+}
+
+export async function toAgentSummaryAsync(
+  self: AgentStore,
+  rec: AgentRecord,
+  slimAvatar = false,
+): Promise<AgentSummary> {
+  const avatarState = await readCachedAvatarStateAsync(rec.avatarPath, rec.avatarVersion, slimAvatar);
+  return buildAgentSummaryFromAvatarState(self, rec, avatarState);
+}
+
+export async function toAgentSummariesAsync(
+  self: AgentStore,
+  recs: AgentRecord[],
+  slimAvatar = false,
+): Promise<AgentSummary[]> {
+  return Promise.all(recs.map((rec) => toAgentSummaryAsync(self, rec, slimAvatar)));
+}
+
+function buildAgentSummaryFromAvatarState(
+  self: AgentStore,
+  rec: AgentRecord,
+  avatarState: AvatarState,
+): AgentSummary {
   const transcriptSlice = getCachedTranscriptSummarySlice(self, rec.id);
-  const { hasAvatarFile, avatarDataUrl } = readCachedAvatarState(rec.avatarPath, rec.avatarVersion, slimAvatar);
+  const { hasAvatarFile, avatarDataUrl } = avatarState;
   const memberIds = rec.isGroup ? self.getGroupMemberIds(rec.id) : [];
 
   let activeProgress = rec.activeProgress;
@@ -999,7 +1139,7 @@ export function setMainAgentId(self: AgentStore, userId: string, agentId: string
 
 export function listTrays(self: AgentStore, userId: string) {
   const rows = self.db
-    .prepare('SELECT * FROM trays WHERE user_id = ? AND COALESCE(dismissed, 0) = 0 ORDER BY created_at_ms DESC')
+    .prepare('SELECT * FROM trays WHERE user_id = ? AND dismissed = 0 ORDER BY created_at_ms DESC')
     .all(userId) as Record<string, unknown>[];
   return rows.map((r) => ({
     id: String(r.id),
@@ -1037,7 +1177,7 @@ export function addTray(self: AgentStore, params: {
     const existing = self.db
       .prepare(
         `SELECT id FROM trays
-         WHERE user_id = ? AND category = ? AND resource_id = ? AND COALESCE(dismissed, 0) = 0
+         WHERE user_id = ? AND category = ? AND resource_id = ? AND dismissed = 0
          ORDER BY created_at_ms DESC, rowid DESC`,
       )
       .all(params.userId, params.category, resourceId) as Array<{ id: string }>;
@@ -1066,7 +1206,7 @@ export function addTray(self: AgentStore, params: {
           .prepare(
             `UPDATE trays
              SET dismissed = 1
-             WHERE user_id = ? AND category = ? AND resource_id = ? AND COALESCE(dismissed, 0) = 0 AND id <> ?`,
+             WHERE user_id = ? AND category = ? AND resource_id = ? AND dismissed = 0 AND id <> ?`,
           )
           .run(params.userId, params.category, resourceId, keepId);
       }

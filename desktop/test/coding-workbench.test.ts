@@ -19,6 +19,7 @@ import {
   removeGitWorktree,
   revertToGitCheckpoint,
 } from '../src/main/coding-workbench/workspace.js';
+import { LocalPermissionStore } from '../src/main/local-permissions.js';
 import { connectRawWebSocket } from '../src/main/raw-ws.js';
 
 const execFileAsync = promisify(execFile);
@@ -212,8 +213,8 @@ describe('Coding Workbench', () => {
       const approvalEv = await waitFor(() =>
         events.find((e) => e.type === 'approval_requested' && e.threadId === thread.id),
       );
-      expect(approvalEv.approval?.id).toBe('srv-req-1');
-      expect(service.resolveApproval('srv-req-1', 'accept')).toBe(true);
+      expect(approvalEv.approval?.id).toBe(`${thread.id}:srv-req-1`);
+      expect(service.resolveApproval(`${thread.id}:srv-req-1`, 'accept')).toBe(true);
       await waitFor(() =>
         events.find((e) => e.type === 'turn_completed' && e.threadId === thread.id && e.status === 'completed'),
       );
@@ -242,8 +243,10 @@ describe('Coding Workbench', () => {
       // 5. permissions approval round-trip
       events.length = 0;
       await service.sendTurn({ threadId: thread.id, prompt: 'PERM_TEST' });
-      await waitFor(() => events.find((e) => e.type === 'approval_requested' && e.approval?.id === 'srv-perm-1'));
-      expect(service.resolveApproval('srv-perm-1', 'acceptForSession')).toBe(true);
+      await waitFor(() =>
+        events.find((e) => e.type === 'approval_requested' && e.approval?.id === `${thread.id}:srv-perm-1`),
+      );
+      expect(service.resolveApproval(`${thread.id}:srv-perm-1`, 'acceptForSession')).toBe(true);
       await waitFor(() => events.find((e) => e.type === 'turn_completed' && e.threadId === thread.id && e.status === 'completed'));
       snap = await service.getSnapshot();
       expect(snap.threads[0]?.items.some((i) => i.kind === 'assistant' && i.text === 'permScope=session')).toBe(true);
@@ -251,8 +254,10 @@ describe('Coding Workbench', () => {
       // 6. requestUserInput round-trip
       events.length = 0;
       await service.sendTurn({ threadId: thread.id, prompt: 'INPUT_TEST' });
-      await waitFor(() => events.find((e) => e.type === 'approval_requested' && e.approval?.id === 'srv-ui-1'));
-      expect(service.resolveApproval('srv-ui-1', 'accept', { framework: 'React' })).toBe(true);
+      await waitFor(() =>
+        events.find((e) => e.type === 'approval_requested' && e.approval?.id === `${thread.id}:srv-ui-1`),
+      );
+      expect(service.resolveApproval(`${thread.id}:srv-ui-1`, 'accept', { framework: 'React' })).toBe(true);
       await waitFor(() => events.find((e) => e.type === 'turn_completed' && e.threadId === thread.id && e.status === 'completed'));
       snap = await service.getSnapshot();
       expect(snap.threads[0]?.items.some((i) => i.kind === 'assistant' && i.text === 'answer=React')).toBe(true);
@@ -324,7 +329,11 @@ describe('Coding Workbench', () => {
     expect(found).toHaveLength(1);
     expect(found[0]?.title).toBe('Refactor Router');
 
-    const service = new CodingWorkbenchService(dataDir, () => {});
+    const permStore = new LocalPermissionStore({
+      baseDir: path.join(dataDir, 'local-exec'),
+      defaultPermission: 'always',
+    });
+    const service = new CodingWorkbenchService(dataDir, () => {}, { permissionStore: permStore });
     const srv = new EmbeddedWorkbenchHttpServer({ service, port: 0 });
     try {
       const url = await srv.start();

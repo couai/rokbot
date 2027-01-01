@@ -195,11 +195,24 @@ export async function handleCanvasProtocolRequest(
     const rel = path.relative(baseDir, fullPath);
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
       try {
-        const buf = await fs.readFile(fullPath);
+        const [realBaseDir, realFullPath] = await Promise.all([
+          fs.realpath(baseDir),
+          fs.realpath(fullPath),
+        ]);
+        const realRel = path.relative(realBaseDir, realFullPath);
+        if (
+          !realRel ||
+          realRel === '..' ||
+          realRel.startsWith(`..${path.sep}`) ||
+          path.isAbsolute(realRel)
+        ) {
+          return new Response('Forbidden canvas path', { status: 403 });
+        }
+        const buf = await fs.readFile(realFullPath);
         return new Response(buf, {
           status: 200,
           headers: {
-            'Content-Type': mimeTypeForPath(fullPath),
+            'Content-Type': mimeTypeForPath(realFullPath),
             'Content-Security-Policy': CANVAS_CSP,
             'X-Content-Type-Options': 'nosniff',
           },

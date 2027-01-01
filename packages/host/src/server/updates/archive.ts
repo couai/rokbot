@@ -11,15 +11,18 @@ function parseOctal(buf: Buffer): number {
   return Number.parseInt(str, 8) || 0;
 }
 
-function parsePaxPath(buf: Buffer): string | null {
-  const text = buf.toString('utf8');
+export function parsePaxPath(buf: Buffer): string | null {
   let pos = 0;
-  while (pos < text.length) {
-    const sp = text.indexOf(' ', pos);
+  while (pos < buf.length) {
+    const sp = buf.indexOf(0x20, pos);
     if (sp < 0) break;
-    const len = Number.parseInt(text.slice(pos, sp), 10);
-    if (!Number.isFinite(len) || len <= 0) break;
-    const rec = text.slice(sp + 1, pos + len).replace(/\n$/, '');
+    const len = Number.parseInt(buf.subarray(pos, sp).toString('ascii'), 10);
+    if (!Number.isFinite(len) || len <= sp - pos + 1 || pos + len > buf.length) break;
+    let recEnd = pos + len;
+    if (buf[recEnd - 1] === 0x0a) {
+      recEnd -= 1;
+    }
+    const rec = buf.subarray(sp + 1, recEnd).toString('utf8');
     if (rec.startsWith('path=')) {
       return rec.slice(5);
     }
@@ -139,14 +142,21 @@ export function findExtractedWebRoot(stagingDir: string): string | null {
   return null;
 }
 
+function isValidHostRoot(dir: string): boolean {
+  return (
+    fs.existsSync(path.join(dir, 'dist', 'cli.standalone.mjs')) &&
+    fs.existsSync(path.join(dir, 'dist', 'doc-extract-worker.mjs'))
+  );
+}
+
 export function findExtractedHostRoot(stagingDir: string): string | null {
-  if (fs.existsSync(path.join(stagingDir, 'dist', 'cli.standalone.mjs'))) {
+  if (isValidHostRoot(stagingDir)) {
     return stagingDir;
   }
   const entries = fs.readdirSync(stagingDir, { withFileTypes: true });
   for (const d of entries.filter((e) => e.isDirectory() && !e.name.startsWith('.'))) {
     const candidate = path.join(stagingDir, d.name);
-    if (fs.existsSync(path.join(candidate, 'dist', 'cli.standalone.mjs'))) {
+    if (isValidHostRoot(candidate)) {
       return candidate;
     }
   }

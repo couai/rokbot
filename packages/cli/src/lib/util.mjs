@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -56,15 +57,26 @@ export function ensurePrivateDir(dirPath) {
 
 export function writePrivateFile(filePath, content) {
   ensurePrivateDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, content, { mode: 0o600 });
+  const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
   try {
-    fs.chmodSync(tmp, 0o600);
-  } catch {
-    // ignore
+    fs.writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
+    try {
+      fs.chmodSync(tmp, 0o600);
+    } catch {
+      // ignore
+    }
+    fs.renameSync(tmp, filePath);
+    return filePath;
+  } catch (err) {
+    if (err?.code !== 'EEXIST') {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // best-effort cleanup
+      }
+    }
+    throw err;
   }
-  fs.renameSync(tmp, filePath);
-  return filePath;
 }
 
 function isUnixPathToken(match, offset, full) {

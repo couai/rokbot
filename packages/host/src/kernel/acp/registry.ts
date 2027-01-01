@@ -374,6 +374,8 @@ export class AcpAgentRegistry {
       userId: opts?.userId,
       agentId: opts?.agentId,
       hostDataDir: this.db.dataDir,
+      agentsDir: this.db.agentsDir,
+      currentAgentId: opts?.agentId,
     });
     const probeTimeout = normalizeProbeTimeoutMs(opts?.timeoutMs);
     let probeTimer: ReturnType<typeof setTimeout> | undefined;

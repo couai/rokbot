@@ -158,21 +158,69 @@ public struct RokBotLiveActivityPendingAction: Codable, Sendable, Equatable {
 }
 
 public enum RokBotLiveActivityActionStore {
-    public static func enqueue(_ action: RokBotLiveActivityPendingAction) {
-        let defaults = UserDefaults.standard
-        if let data = try? JSONEncoder().encode(action) {
-            defaults.set(data, forKey: RokBotLiveActivityConstants.pendingActionDefaultsKey)
+    public static let maxPendingActions = 16
+    private static let lock = NSLock()
+
+    private static func resolveDefaults(suiteName: String?) -> UserDefaults {
+        if let suiteName, let shared = UserDefaults(suiteName: suiteName) {
+            return shared
+        }
+        return .standard
+    }
+
+    private static func decodeQueue(from data: Data?) -> [RokBotLiveActivityPendingAction] {
+        guard let data else { return [] }
+        if let list = try? JSONDecoder().decode([RokBotLiveActivityPendingAction].self, from: data) {
+            return list
+        }
+        if let single = try? JSONDecoder().decode(RokBotLiveActivityPendingAction.self, from: data) {
+            return [single]
+        }
+        return []
+    }
+
+    public static func enqueue(
+        _ action: RokBotLiveActivityPendingAction,
+        suiteName: String? = RokBotLiveActivityConstants.appGroupId
+    ) {
+        lock.withLock {
+            let defaults = resolveDefaults(suiteName: suiteName)
+            var queue = decodeQueue(from: defaults.data(forKey: RokBotLiveActivityConstants.pendingActionDefaultsKey))
+            queue.append(action)
+            if queue.count > maxPendingActions {
+                queue.removeFirst(queue.count - maxPendingActions)
+            }
+            if let data = try? JSONEncoder().encode(queue) {
+                defaults.set(data, forKey: RokBotLiveActivityConstants.pendingActionDefaultsKey)
+            }
         }
         postDarwinNotification()
     }
 
-    public static func consume() -> RokBotLiveActivityPendingAction? {
-        let defaults = UserDefaults.standard
-        guard let data = defaults.data(forKey: RokBotLiveActivityConstants.pendingActionDefaultsKey) else {
-            return nil
+    public static func consume(
+        suiteName: String? = RokBotLiveActivityConstants.appGroupId
+    ) -> RokBotLiveActivityPendingAction? {
+        lock.withLock {
+            let defaults = resolveDefaults(suiteName: suiteName)
+            var queue = decodeQueue(from: defaults.data(forKey: RokBotLiveActivityConstants.pendingActionDefaultsKey))
+            guard !queue.isEmpty else {
+                return nil
+            }
+            let next = queue.removeFirst()
+            if queue.isEmpty {
+                defaults.removeObject(forKey: RokBotLiveActivityConstants.pendingActionDefaultsKey)
+            } else if let data = try? JSONEncoder().encode(queue) {
+                defaults.set(data, forKey: RokBotLiveActivityConstants.pendingActionDefaultsKey)
+            }
+            return next
         }
-        defaults.removeObject(forKey: RokBotLiveActivityConstants.pendingActionDefaultsKey)
-        return try? JSONDecoder().decode(RokBotLiveActivityPendingAction.self, from: data)
+    }
+
+    public static func clear(suiteName: String? = RokBotLiveActivityConstants.appGroupId) {
+        lock.withLock {
+            resolveDefaults(suiteName: suiteName)
+                .removeObject(forKey: RokBotLiveActivityConstants.pendingActionDefaultsKey)
+        }
     }
 
     private static func postDarwinNotification() {

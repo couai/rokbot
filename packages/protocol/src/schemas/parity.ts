@@ -243,11 +243,11 @@ export type AgentProgressSnapshotResponse = z.infer<typeof AgentProgressSnapshot
 
 export const TaskMutateRequestSchema = z.object({
   op: z.enum(['create', 'update', 'delete', 'mark_done', 'mark_read', 'clear_done']),
-  id: z.string().optional(),
-  key: z.string().optional(),
-  title: z.string().optional(),
+  id: z.string().max(256).optional(),
+  key: z.string().max(256).optional(),
+  title: z.string().max(1000).optional(),
   status: TaskStatusSchema.optional(),
-  notes: z.string().optional(),
+  notes: z.string().max(16 * 1024).optional(),
   done: z.boolean().optional(),
   read: z.boolean().optional(),
   pinned: z.boolean().optional(),

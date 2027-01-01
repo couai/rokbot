@@ -2479,7 +2479,7 @@ function generateAndVerifyDelta({ basePath, targetBuf, targetSha, targetSize, ou
   };
 }
 
-function packageStandaloneHostTar({ hostDir, hostVersion, hostWebDist, stageDir, outTarPath }) {
+export function packageStandaloneHostTar({ hostDir, hostVersion, hostWebDist, stageDir, outTarPath }) {
   const hostDirAbs = path.resolve(hostDir);
   const pkgPath = path.join(hostDirAbs, 'package.json');
   const hostPkg = fs.existsSync(pkgPath) ? JSON.parse(fs.readFileSync(pkgPath, 'utf8')) : {};
@@ -2488,12 +2488,17 @@ function packageStandaloneHostTar({ hostDir, hostVersion, hostWebDist, stageDir,
   if (!fs.existsSync(cliBundleSrc)) {
     throw new Error(`Host standalone bundle missing: ${cliBundleSrc} (run pnpm --filter @rokbot/host build first)`);
   }
+  const docWorkerBundleSrc = path.join(hostDirAbs, 'dist/doc-extract-worker.mjs');
+  if (!fs.existsSync(docWorkerBundleSrc)) {
+    throw new Error(`Host doc-extract worker bundle missing: ${docWorkerBundleSrc} (run pnpm --filter @rokbot/host build first)`);
+  }
 
   const bundleName = `rokbot-host-v${resolvedVersion}`;
   const bundleRoot = path.join(stageDir, bundleName);
   fs.rmSync(bundleRoot, { recursive: true, force: true });
   fs.mkdirSync(path.join(bundleRoot, 'dist'), { recursive: true });
   fs.copyFileSync(cliBundleSrc, path.join(bundleRoot, 'dist/cli.standalone.mjs'));
+  fs.copyFileSync(docWorkerBundleSrc, path.join(bundleRoot, 'dist/doc-extract-worker.mjs'));
 
   const runtimeDeps = {};
   for (const [dep, ver] of Object.entries(hostPkg.dependencies || {})) {

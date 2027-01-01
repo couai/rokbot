@@ -99,15 +99,19 @@ describe('Round 33: Desktop updater update channel, CF fallback & RBDELTA1', () 
     expect(info.latestVersion).toBe('0.2.0');
     expect(calledUrls[0]).toBe(`${DEFAULT_CF_UPDATES_BASE}/mac.json`);
 
-    // Host explicitly disabled updates on stable track -> must NOT fall back to CF
+    // Trusted Host explicitly disabled updates on stable track -> must NOT fall back to CF
     calledUrls.length = 0;
     const hostDisabled = {
+      store: {
+        getActiveAccountSync: () => ({ gatewayUrl: 'https://trusted-host.example.com' }),
+      },
       request: async () => ({ status: 200, headers: {}, body: { ok: false, disabled: true } }),
     } as unknown as HostBridge;
     const disabledInfo = await checkUpdateManifest({
       currentVersion: '0.1.2',
       platform: 'darwin',
       track: 'stable',
+      trustedHostOrigins: ['https://trusted-host.example.com'],
       hostBridge: hostDisabled,
       fetchImpl: fetchMock,
     });

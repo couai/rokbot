@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HostLocalBoxClient, isSubPathOrSame } from '../../box/host-local-box.js';
 import { compileCanvasTsx } from '../../server/canvas-compiler.js';
-import { extractDocumentText, isBoxVisionImageExtension, isRichDocumentExtension } from '../../util/doc-extract.js';
+import { createDocExtractAbortError, extractDocumentTextAsync, isBoxVisionImageExtension, isRichDocumentExtension } from '../../util/doc-extract.js';
 import { uuid } from '../../util/ids.js';
 import { makeDemoPng } from '../../util/png.js';
 import { buildRokBotAppUiDirective, formatLocalTimestamp, isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID, type PromptLocale, type PromptRole } from '../prompt-assembler.js';
@@ -198,7 +198,7 @@ export async function execContentSubagentsTool(
       ? Math.max(1, Math.min(50, Math.round(args.limit)))
       : 20;
     const kindFilter = typeof args.kind === 'string' && args.kind.trim() ? args.kind.trim().toLowerCase() : 'all';
-    const fetchLimit = kindFilter === 'all' ? limit : 200;
+    const fetchLimit = Math.max(limit, 200);
     const rows = runner.db.db
       .prepare(
         'SELECT id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms FROM attachments WHERE agent_id = ? ORDER BY created_at_ms DESC LIMIT ?',
@@ -245,13 +245,34 @@ export async function execContentSubagentsTool(
     const MAX_HASH_BYTES = 1024 * 1024;
     const MAX_HASH_ATTEMPTS = 6;
     let hashAttempts = 0;
-    const filtered = rows
+    const allFiltered = rows
       .map((r) => ({
         row: r,
         kind: classifyKind(r.file_name, r.mime_type),
       }))
-      .filter((it) => kindFilter === 'all' || it.kind === kindFilter)
-      .slice(0, limit);
+      .filter((it) => kindFilter === 'all' || it.kind === kindFilter);
+    const chronoExpectedByRowId = new Map<string, Map<string, string>>();
+    if (localBoxClient) {
+      const chronoUsed = new Set<string>();
+      for (let i = allFiltered.length - 1; i >= 0; i--) {
+        const r = allFiltered[i]!.row;
+        const storageBase = path.basename(r.file_path);
+        const primaryName = r.file_name || storageBase;
+        const expectedByVariant = new Map<string, string>();
+        expectedByVariant.set(
+          primaryName,
+          computeBoxAttachmentPath({
+            ownerUserId,
+            conversationAgentId: convId,
+            fileName: primaryName,
+            hostAbsPath: r.file_path,
+            usedBoxPaths: chronoUsed,
+          }),
+        );
+        chronoExpectedByRowId.set(r.id, expectedByVariant);
+      }
+    }
+    const filtered = allFiltered.slice(0, limit);
     const rawAgentsDir = path.resolve(runner.db.agentsDir);
     const agentsRootReal = await fs.promises.realpath(rawAgentsDir).catch(() => rawAgentsDir);
     const confinedPathByRow = new Map<string, string>();
@@ -307,7 +328,7 @@ export async function execContentSubagentsTool(
         const verifyCandidate = async (cand: string): Promise<boolean> => {
           if (hashAttempts >= MAX_HASH_ATTEMPTS || opts?.signal?.aborted) return false;
           try {
-            const diskPath = localBoxClient.resolvePath(cand);
+            const diskPath = await localBoxClient.resolvePathAsync(cand);
             if (checkedDiskPaths.has(diskPath)) return false;
             const st = await fs.promises.stat(diskPath);
             if (!st.isFile() || st.size !== srcStat.size) return false;
@@ -325,30 +346,41 @@ export async function execContentSubagentsTool(
         if (knownBoxPath && await verifyCandidate(knownBoxPath)) {
           workspacePath = knownBoxPath;
           workspaceSynced = true;
+          usedBoxPaths.add(knownBoxPath);
         }
         if (!workspaceSynced && hashAttempts < MAX_HASH_ATTEMPTS) {
           const storageBase = path.basename(r.file_path);
           const nameVariants = r.file_name && r.file_name !== storageBase ? [r.file_name, storageBase] : [r.file_name || storageBase];
           const candidates: string[] = [];
+          const seenCand = new Set<string>();
+          const pushCandidate = (cand: string) => {
+            if (!usedBoxPaths.has(cand) && !seenCand.has(cand)) {
+              seenCand.add(cand);
+              candidates.push(cand);
+            }
+          };
+          const chronoMap = chronoExpectedByRowId.get(r.id);
           for (const variant of nameVariants) {
+            const chronoCand = chronoMap?.get(variant);
+            if (chronoCand) pushCandidate(chronoCand);
             const primary = computeBoxAttachmentPath({
               ownerUserId,
               conversationAgentId: convId,
               fileName: variant,
               hostAbsPath: r.file_path,
-              usedBoxPaths,
+              usedBoxPaths: new Set(usedBoxPaths),
             });
-            candidates.push(primary);
+            pushCandidate(primary);
             const rawBase = path.basename(variant);
             const sanitized = rawBase.replace(/[^A-Za-z0-9._-]/g, '_') || 'attachment.bin';
             if (sanitized === rawBase) {
-              candidates.push(
+              pushCandidate(
                 computeBoxAttachmentPath({
                   ownerUserId,
                   conversationAgentId: convId,
                   fileName: variant,
                   hostAbsPath: r.file_path,
-                  usedBoxPaths: new Set([primary]),
+                  usedBoxPaths: new Set([...usedBoxPaths, primary]),
                 }),
               );
             }
@@ -357,6 +389,7 @@ export async function execContentSubagentsTool(
             if (await verifyCandidate(cand)) {
               workspacePath = cand;
               workspaceSynced = true;
+              usedBoxPaths.add(cand);
               break;
             }
           }
@@ -843,10 +876,16 @@ export async function execContentSubagentsTool(
         const chunks: Buffer[] = [Buffer.from(probe)];
         let offset = headLen;
         while (offset <= MAX_DOC_EXTRACT_BYTES) {
+          if (opts?.signal?.aborted) {
+            throw createDocExtractAbortError(opts.signal);
+          }
           const toRead = Math.min(256 * 1024, MAX_DOC_EXTRACT_BYTES + 1 - offset);
           if (toRead <= 0) break;
           const chunk = Buffer.allocUnsafe(toRead);
           const { bytesRead } = await probeHandle.read(chunk, 0, toRead, offset);
+          if (opts?.signal?.aborted) {
+            throw createDocExtractAbortError(opts.signal);
+          }
           if (bytesRead <= 0) break;
           chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
           offset += bytesRead;
@@ -881,8 +920,12 @@ export async function execContentSubagentsTool(
         isError: true,
       };
     }
-    const extracted = extractDocumentText(buf, isPdfMagic ? 'magic-header.pdf' : realPath);
     const maxChars = typeof args.maxChars === 'number' ? Math.max(200, Math.min(200_000, args.maxChars)) : 32_768;
+    const extracted = await extractDocumentTextAsync(
+      buf,
+      isPdfMagic ? 'magic-header.pdf' : realPath,
+      { maxChars, signal: opts?.signal },
+    );
     if (extracted) {
       return {
         output: {

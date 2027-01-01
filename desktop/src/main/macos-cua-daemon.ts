@@ -3,6 +3,49 @@ import type { Readable, Writable } from 'node:stream';
 
 type DaemonChild = ChildProcessByStdio<Writable, Readable, null>;
 
+const DEFAULT_KILL_GRACE_MS = 1_500;
+const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
+
+function terminateDaemonChild(child: DaemonChild, graceMs = DEFAULT_KILL_GRACE_MS): void {
+  try {
+    if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+  } catch {
+    // ignore
+  }
+  let exited = child.exitCode != null || child.signalCode != null;
+  if (exited) return;
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  const onExit = () => {
+    exited = true;
+    if (killTimer) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+  };
+  child.once('exit', onExit);
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  if (!exited && child.exitCode == null && child.signalCode == null) {
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      child.removeListener?.('exit', onExit);
+      if (!exited && child.exitCode == null && child.signalCode == null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, graceMs);
+    killTimer.unref?.();
+  } else {
+    child.removeListener?.('exit', onExit);
+  }
+}
+
 interface PendingCall {
   resolve: (value: Record<string, unknown>) => void;
   reject: (err: Error) => void;
@@ -16,6 +59,7 @@ interface PendingCall {
 export class MacOsCuaDaemonClient {
   private child: DaemonChild | null = null;
   private stdoutBuf = '';
+  private stdoutBufBytes = 0;
   private nextId = 1;
   private readonly pending = new Map<number, PendingCall>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -37,19 +81,57 @@ export class MacOsCuaDaemonClient {
   }
 
   private ensureStarted(): DaemonChild {
-    if (this.child && !this.child.killed && this.child.exitCode === null) {
+    if (
+      this.child &&
+      !this.child.killed &&
+      this.child.exitCode === null &&
+      this.child.stdin &&
+      this.child.stdin.writable &&
+      !this.child.stdin.destroyed
+    ) {
       return this.child;
     }
     const child = spawn(this.helperPath, ['daemon'], {
       stdio: ['pipe', 'pipe', 'ignore'],
     });
+    const teardown = (reason: string) => {
+      if (this.child !== child) {
+        return;
+      }
+      this.child = null;
+      this.stdoutBuf = '';
+      this.stdoutBufBytes = 0;
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+      }
+      for (const [id, entry] of this.pending.entries()) {
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(new Error(reason));
+      }
+    };
+    child.stdin?.on('error', (err) => {
+      if (this.child !== child) return;
+      teardown(`macOS CUA daemon stdin error: ${err.message}`);
+    });
     child.unref?.();
     this.stdoutBuf = '';
+    this.stdoutBufBytes = 0;
+    this.child = child;
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
+      if (this.child !== child) return;
+      this.stdoutBufBytes += Buffer.byteLength(chunk, 'utf8');
+      if (this.stdoutBufBytes > MAX_STDOUT_BUFFER_BYTES) {
+        teardown('macOS CUA daemon stdout buffer exceeded 16MB limit');
+        terminateDaemonChild(child);
+        return;
+      }
       this.stdoutBuf += chunk;
       let nl = this.stdoutBuf.indexOf('\n');
+      const hadNewline = nl !== -1;
       while (nl !== -1) {
         const line = this.stdoutBuf.slice(0, nl).trim();
         this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
@@ -68,24 +150,15 @@ export class MacOsCuaDaemonClient {
           // ignore non-JSON noise
         }
       }
+      if (hadNewline) {
+        this.stdoutBufBytes = this.stdoutBuf.length === 0 ? 0 : Buffer.byteLength(this.stdoutBuf, 'utf8');
+      }
       if (this.pending.size === 0) this.resetIdleTimer();
     });
-
-    const teardown = (reason: string) => {
-      if (this.child === child) {
-        this.child = null;
-      }
-      for (const [id, entry] of this.pending.entries()) {
-        clearTimeout(entry.timer);
-        this.pending.delete(id);
-        entry.reject(new Error(reason));
-      }
-    };
 
     child.once('error', (err) => teardown(`macOS CUA daemon error: ${err.message}`));
     child.once('close', (code) => teardown(`macOS CUA daemon exited (${code ?? 'null'})`));
 
-    this.child = child;
     this.resetIdleTimer();
     return child;
   }
@@ -116,11 +189,19 @@ export class MacOsCuaDaemonClient {
       timer.unref?.();
 
       this.pending.set(id, { resolve, reject, timer });
+      if (!child.stdin || !child.stdin.writable || child.stdin.destroyed) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        if (this.pending.size === 0) this.resetIdleTimer();
+        reject(new Error('macOS CUA daemon stdin is not writable'));
+        return;
+      }
       try {
         child.stdin.write(payload, 'utf8');
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
+        if (this.pending.size === 0) this.resetIdleTimer();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -133,17 +214,10 @@ export class MacOsCuaDaemonClient {
     }
     const child = this.child;
     this.child = null;
+    this.stdoutBuf = '';
+    this.stdoutBufBytes = 0;
     if (child) {
-      try {
-        child.stdin.end();
-      } catch {
-        // ignore
-      }
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      terminateDaemonChild(child);
     }
     for (const [id, entry] of this.pending.entries()) {
       clearTimeout(entry.timer);

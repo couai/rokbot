@@ -498,6 +498,7 @@ export const IPC_ARG_SCHEMAS = {
   [IPC.WINDOW_SET_THEME_SOURCE]: z.enum(['light', 'dark', 'system']),
   [IPC.WINDOW_SET_TITLEBAR_OVERLAY_TONE]: z.enum(['light', 'dark']),
   [IPC.WINDOW_SET_VIEWING_AGENT]: z.string().max(256).nullable(),
+  [IPC.WINDOW_SET_ALWAYS_ON_TOP]: z.boolean(),
   [IPC.WINDOW_SET_FULLSCREEN]: z.boolean(),
   [IPC.WINDOW_OPEN_POPOUT]: agentIdSchema,
   [IPC.WINDOW_OPEN_WORKBENCH_POPOUT]: z.object({
@@ -526,6 +527,9 @@ export const IPC_ARG_SCHEMAS = {
     offset: z.number().finite().int().min(0).max(2 * 1024 * 1024 * 1024),
     length: z.number().finite().int().min(0).max(16 * 1024 * 1024),
   }),
+  [IPC.ATTACHMENT_STAGE_RELEASE]: z
+    .string()
+    .regex(/^stg_[a-f0-9-]{8,64}$/i, 'Invalid stageId format'),
   [IPC.DESKTOP_MOUNT_SHOW]: z.string().max(256).optional(),
   [IPC.DESKTOP_MOUNT_SET_IGNORE_MOUSE]: z.boolean(),
   [IPC.DESKTOP_MOUNT_MOVE]: z.object({
@@ -552,6 +556,7 @@ export const IPC_ARG_SCHEMAS = {
     .optional(),
   [IPC.CALL_BAR_SEND_TEXT]: z.string().max(32_000),
   [IPC.CALL_BAR_ACTION]: z.enum(['hangup', 'toggle-mute', 'focus-chat', 'toggle-vision']),
+  [IPC.VOICE_RESET_VISION_SESSION]: z.string().max(256).nullable().optional(),
 
   [IPC.TEACH_CAPTURE_STEP_FRAME]: z
     .object({
@@ -665,6 +670,7 @@ export const IPC_ARG_SCHEMAS = {
     tool: z.string().max(256).optional(),
   }),
   [IPC.FLOATING_APPROVAL_SET_IGNORE_MOUSE]: z.boolean(),
+  [IPC.CUA_INDICATOR_SET_IGNORE_MOUSE]: z.boolean(),
   [IPC.SHARED_BROWSER_OPEN_LOGIN]: z
     .string()
     .trim()
@@ -783,6 +789,20 @@ export const IPC_ARG_SCHEMAS = {
     .optional(),
   [IPC.CUA_EMERGENCY_STOP]: z.string().max(512).optional(),
   [IPC.CUA_SET_EMERGENCY_STOP_SHORTCUT]: z.string().max(128),
+  [IPC.SPOTLIGHT_RESIZE]: z
+    .object({
+      width: z.number().finite().positive().max(4000).optional(),
+      height: z.number().finite().positive().max(4000).optional(),
+    })
+    .optional(),
+  [IPC.SPOTLIGHT_SET_IGNORE_MOUSE]: z.boolean(),
+  [IPC.SPOTLIGHT_OPEN_WITH_BOT]: z
+    .object({
+      agentId: z.string().max(256).optional(),
+      startPick: z.boolean().optional(),
+      trigger: z.enum(['shortcut', 'floating-button']).optional(),
+    })
+    .optional(),
   [IPC.SPOTLIGHT_SET_PREFS]: z
     .object({
       shortcut: z.string().max(128).optional(),
@@ -831,6 +851,7 @@ export const IPC_ARG_SCHEMAS = {
   [IPC.WORKBENCH_RUN_COMMAND]: z.object({
     threadId: z.string().min(1).max(128),
     command: z.string().min(1).max(8000),
+    approvalId: z.string().max(256).optional(),
   }),
   [IPC.TAILCAT_SET_ENABLED]: z.boolean(),
   [IPC.MCP_BRIDGE_INSTALL]: z.object({

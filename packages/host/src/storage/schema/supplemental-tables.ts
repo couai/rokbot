@@ -36,6 +36,7 @@ export function createSupplementalTables(db: Database.Database): void {
       static_digest TEXT NOT NULL,
       pinned_system_prompt TEXT NOT NULL,
       initial_runtime_digest TEXT NOT NULL,
+      initial_runtime_sections_json TEXT,
       last_runtime_sections_json TEXT NOT NULL,
       last_runtime_digest TEXT NOT NULL,
       updated_at_ms INTEGER NOT NULL
@@ -179,6 +180,24 @@ export function createSupplementalTables(db: Database.Database): void {
       last_error TEXT,
       updated_at_ms INTEGER NOT NULL DEFAULT 0
     );
+
+    CREATE TABLE IF NOT EXISTS memory_pending_forgets (
+      dedup_key TEXT PRIMARY KEY,
+      provider_key TEXT NOT NULL,
+      scope TEXT NOT NULL CHECK (scope IN ('agent', 'user')),
+      agent_id TEXT NOT NULL DEFAULT '',
+      user_id TEXT NOT NULL DEFAULT '',
+      item_id TEXT,
+      content TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 8,
+      next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_memory_pending_forgets_due
+      ON memory_pending_forgets(provider_key, next_attempt_at_ms ASC, created_at_ms ASC);
 
     CREATE TABLE IF NOT EXISTS turn_file_snapshots (
       id TEXT PRIMARY KEY,

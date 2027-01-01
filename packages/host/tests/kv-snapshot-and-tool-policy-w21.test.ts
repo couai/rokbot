@@ -395,7 +395,7 @@ describe('Wave 21A: snapshotReminder baseline diffing & placement', () => {
 });
 
 describe('Wave 21A: Unified observeToolPolicyRevision & runtime-scope filtering', () => {
-  it('installs only one 42-trigger tool_policy_* set on SQLite (no duplicate step_tool_policy_* triggers)', async () => {
+  it('installs only one 48-trigger tool_policy_* set on SQLite (no duplicate step_tool_policy_* triggers)', async () => {
     const { server, admin } = await makeServer();
     const db = server.db.db;
 
@@ -414,7 +414,9 @@ describe('Wave 21A: Unified observeToolPolicyRevision & runtime-scope filtering'
       .all() as Array<{ name: string }>;
 
     expect(triggers.some((t) => t.name.startsWith('step_tool_policy_'))).toBe(false);
-    expect(triggers.filter((t) => t.name.startsWith('tool_policy_'))).toHaveLength(42);
+    expect(triggers.filter((t) => t.name.startsWith('tool_policy_'))).toHaveLength(48);
+    expect(triggers.some((t) => t.name === 'tool_policy_agent_goals_INSERT')).toBe(true);
+    expect(triggers.some((t) => t.name === 'tool_policy_agent_plans_INSERT')).toBe(true);
     expect(tables.map((t) => t.name)).toContain('tool_policy_revision');
     expect(tables.map((t) => t.name)).not.toContain('step_tool_policy_revision');
   });

@@ -26,6 +26,7 @@ final class LiveActivityController {
     private var runStartMsByAgent: [String: Int64] = [:]
     private var lastUserTaskHints: [String: String] = [:]
     private var pendingStartTasks: [String: Task<Void, Never>] = [:]
+    private let operationCoordinator = LiveActivityOperationCoordinator()
     private var darwinObserverRegistered = false
     private weak var boundSession: AppSessionViewModel?
     private var lastCallSignature: String = ""
@@ -91,34 +92,35 @@ final class LiveActivityController {
     }
 
     func handlePendingIntentActionIfAny() {
-        guard let action = RokBotLiveActivityActionStore.consume(),
-              let session = boundSession else { return }
-        switch action.kind {
-        case .toggleMute:
-            if session.voiceCall.isCallActive {
-                session.voiceCall.toggleMute()
-                syncVoiceCall(session: session)
-            }
-        case .endCall:
-            if session.voiceCall.isCallActive || session.isVoiceCallPresented {
-                session.endVoiceCall(ending: "hung-up", showFeedbackIfTurns: false)
-                syncVoiceCall(session: session)
-            }
-        case .rejectApproval:
-            if let entryId = action.entryId, !entryId.isEmpty {
-                Task {
-                    try? await session.http.resolveApproval(
-                        agentId: action.agentId,
-                        entryId: entryId,
-                        approvalType: "command",
-                        decision: "deny"
-                    )
+        guard let session = boundSession else { return }
+        while let action = RokBotLiveActivityActionStore.consume() {
+            switch action.kind {
+            case .toggleMute:
+                if session.voiceCall.isCallActive {
+                    session.voiceCall.toggleMute()
+                    syncVoiceCall(session: session)
                 }
-            }
-            Task { await endActivity(id: "approval:\(action.agentId)", immediate: true) }
-        case .skipActiveStep:
-            Task {
-                try? await session.http.cancelActiveTool(agentId: action.agentId)
+            case .endCall:
+                if session.voiceCall.isCallActive || session.isVoiceCallPresented {
+                    session.endVoiceCall(ending: "hung-up", showFeedbackIfTurns: false)
+                    syncVoiceCall(session: session)
+                }
+            case .rejectApproval:
+                if let entryId = action.entryId, !entryId.isEmpty {
+                    Task {
+                        try? await session.http.resolveApproval(
+                            agentId: action.agentId,
+                            entryId: entryId,
+                            approvalType: "command",
+                            decision: "deny"
+                        )
+                    }
+                }
+                enqueueEnd(id: "approval:\(action.agentId)", immediate: true)
+            case .skipActiveStep:
+                Task {
+                    try? await session.http.cancelActiveTool(agentId: action.agentId)
+                }
             }
         }
     }
@@ -126,7 +128,7 @@ final class LiveActivityController {
     func syncVoiceCall(session: AppSessionViewModel) {
         guard isEnabled, systemActivitiesEnabled else {
             if let id = activeCallActivityId {
-                Task { await endActivity(id: id, immediate: true) }
+                enqueueEnd(id: id, immediate: true)
                 activeCallActivityId = nil
                 lastCallSignature = ""
             }
@@ -139,7 +141,7 @@ final class LiveActivityController {
                 #if DEBUG
                 if debugPreviewIds.contains(id) { return }
                 #endif
-                Task { await endActivity(id: id, immediate: true) }
+                enqueueEnd(id: id, immediate: true)
                 activeCallActivityId = nil
                 lastCallSignature = ""
             }
@@ -187,7 +189,7 @@ final class LiveActivityController {
             updatedAtMs: nowMs,
             deepLink: RokBotLiveActivityFormatter.deepLink(for: agentId)
         )
-        Task { await upsertActivity(id: activityId, attributes: attrs, state: state, staleDate: nil) }
+        enqueueUpsert(id: activityId, attributes: attrs, state: state, staleDate: nil)
     }
 
     func clearApprovalIfViewing(agentId: String?) {
@@ -197,8 +199,94 @@ final class LiveActivityController {
         if debugPreviewIds.contains(approvalId) { return }
         #endif
         if knownActivityIds.contains(approvalId) {
-            Task { await endActivity(id: approvalId, immediate: true) }
+            enqueueEnd(id: approvalId, immediate: true)
         }
+    }
+
+    private func buildAgentRunActivityPayload(
+        for agent: AgentSummary,
+        session: AppSessionViewModel,
+        nowMs: Int64
+    ) -> (activityId: String, attributes: RokBotActivityAttributes, state: RokBotLiveActivityContentState, showNow: Bool)? {
+        let prog = agent.activeProgress
+        let workers = max(0, (prog?.runningWorkers ?? 0) + (prog?.runningJobs ?? 0))
+        let goalActive = prog?.goalStatus == "active"
+        let mainRunning = agent.isRunning || agent.isComposingMessage
+        guard mainRunning || workers > 0 || goalActive else { return nil }
+
+        let startedMs = runStartMsByAgent[agent.id] ?? nowMs
+        runStartMsByAgent[agent.id] = startedMs
+
+        let total = prog?.total ?? 0
+        let done = prog?.done ?? 0
+        let hasGenuineRatio = TaskDescriptionFormatter.hasGenuineOpenTaskRatio(
+            done: prog?.done,
+            total: prog?.total,
+            open: TaskDescriptionFormatter.effectiveOpenCount(for: prog)
+        )
+        let rawPhase = (prog?.phase ?? "").lowercased()
+        let phase: RokBotLiveActivityPhase = workers > 0
+            ? .subagents
+            : (rawPhase.contains("tool") || rawPhase.contains("exec") || prog?.kind == "live_step" ? .tool : .thinking)
+        let fallbackHint = lastUserTaskHints[agent.id] ?? session.lastUserTaskHints[agent.id]
+        let formatted = TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
+            progress: prog,
+            fallbackUserTask: fallbackHint,
+            isRunning: mainRunning,
+            isChinese: L10n.isChinese
+        )
+        let headline = formatted.headline
+        let captionText = formatted.detail
+        let liveActionHint = prog?.workersPreview.first?.activity ?? prog?.currentStep
+        let shortText = TaskDescriptionFormatter.extractCapsuleShortText(
+            headline: headline,
+            liveAction: liveActionHint,
+            isDone: phase == .done,
+            isError: phase == .error,
+            isApproval: phase == .waitingApproval,
+            isSubagents: phase == .subagents,
+            isChinese: L10n.isChinese
+        )
+        let resolvedLane = prog?.lane ?? (mainRunning && workers > 0 ? "hybrid" : (workers > 0 ? "worker" : "main"))
+        let badgeLabel: String = {
+            if workers > 0 && !mainRunning {
+                return L10n.t("后台执行 · 主聊可用", "Background · Chat ready")
+            }
+            if workers > 0 && mainRunning {
+                return L10n.t("多路并行处理", "Main + Background")
+            }
+            if let maxR = prog?.goalMaxRounds, maxR > 0, goalActive {
+                return L10n.t("推进目标", "Working on goal")
+            }
+            return L10n.t("处理中", "Working")
+        }()
+
+        let activityId = "run:\(agent.id)"
+        let attrs = RokBotActivityAttributes(
+            activityId: activityId,
+            agentId: agent.id,
+            agentName: agent.name,
+            avatarShape: agent.avatarShape ?? "hexagon",
+            avatarColorHex: normalizedHex(agent.avatarColor, fallback: "#059669")
+        )
+        let state = RokBotLiveActivityContentState(
+            kind: .agentRun,
+            phase: phase,
+            shortText: shortText,
+            headline: headline,
+            caption: captionText,
+            progress: hasGenuineRatio ? RokBotLiveActivityProgress(done: done, total: total) : nil,
+            runningWorkers: workers > 0 ? workers : nil,
+            lane: resolvedLane,
+            badgeLabel: badgeLabel,
+            workerModel: prog?.workerModel,
+            canSkipStep: mainRunning && prog?.liveStepIndex != nil,
+            startedAtMs: startedMs,
+            updatedAtMs: nowMs,
+            deepLink: RokBotLiveActivityFormatter.deepLink(for: agent.id)
+        )
+        let showNow = hasGenuineRatio || workers > 0 || goalActive || knownActivityIds.contains(activityId)
+        return (activityId, attrs, state, showNow)
     }
 
     func syncAgents(session: AppSessionViewModel, isBackgroundTransition: Bool = false) {
@@ -209,94 +297,34 @@ final class LiveActivityController {
 
         for agent in session.home.agents {
             let prog = agent.activeProgress
-            let workers = max(0, (prog?.runningWorkers ?? 0) + (prog?.runningJobs ?? 0))
-            let goalActive = prog?.goalStatus == "active"
-            let mainRunning = agent.isRunning || agent.isComposingMessage
-            let isRunning = mainRunning || workers > 0 || goalActive
-            if isRunning {
+            if let payload = buildAgentRunActivityPayload(for: agent, session: session, nowMs: nowMs) {
                 runningIds.insert(agent.id)
-                let startedMs = runStartMsByAgent[agent.id] ?? nowMs
-                runStartMsByAgent[agent.id] = startedMs
-
-                let total = prog?.total ?? 0
-                let done = prog?.done ?? 0
-                let hasGenuineRatio = TaskDescriptionFormatter.hasGenuineOpenTaskRatio(
-                    done: prog?.done,
-                    total: prog?.total,
-                    open: TaskDescriptionFormatter.effectiveOpenCount(for: prog)
-                )
-                let rawPhase = (prog?.phase ?? "").lowercased()
-                let phase: RokBotLiveActivityPhase = workers > 0
-                    ? .subagents
-                    : (rawPhase.contains("tool") || rawPhase.contains("exec") || prog?.kind == "live_step" ? .tool : .thinking)
-                let fallbackHint = lastUserTaskHints[agent.id] ?? session.lastUserTaskHints[agent.id]
-                let formatted = TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
-                    progress: prog,
-                    fallbackUserTask: fallbackHint,
-                    isRunning: mainRunning,
-                    isChinese: L10n.isChinese
-                )
-                let headline = formatted.headline
-                let captionText = formatted.detail
-                let liveActionHint = prog?.workersPreview.first?.activity ?? prog?.currentStep
-                let shortText = TaskDescriptionFormatter.extractCapsuleShortText(
-                    headline: headline,
-                    liveAction: liveActionHint,
-                    isDone: phase == .done,
-                    isError: phase == .error,
-                    isApproval: phase == .waitingApproval,
-                    isSubagents: phase == .subagents,
-                    isChinese: L10n.isChinese
-                )
-                let resolvedLane = prog?.lane ?? (mainRunning && workers > 0 ? "hybrid" : (workers > 0 ? "worker" : "main"))
-                let badgeLabel: String = {
-                    if workers > 0 && !mainRunning {
-                        return L10n.t("后台执行 · 主聊可用", "Background · Chat ready")
-                    }
-                    if workers > 0 && mainRunning {
-                        return L10n.t("多路并行处理", "Main + Background")
-                    }
-                    if let maxR = prog?.goalMaxRounds, maxR > 0, goalActive {
-                        return L10n.t("推进目标", "Working on goal")
-                    }
-                    return L10n.t("处理中", "Working")
-                }()
-
-                let attrs = RokBotActivityAttributes(
-                    activityId: "run:\(agent.id)",
-                    agentId: agent.id,
-                    agentName: agent.name,
-                    avatarShape: agent.avatarShape ?? "hexagon",
-                    avatarColorHex: normalizedHex(agent.avatarColor, fallback: "#059669")
-                )
-                let state = RokBotLiveActivityContentState(
-                    kind: .agentRun,
-                    phase: phase,
-                    shortText: shortText,
-                    headline: headline,
-                    caption: captionText,
-                    progress: hasGenuineRatio ? RokBotLiveActivityProgress(done: done, total: total) : nil,
-                    runningWorkers: workers > 0 ? workers : nil,
-                    lane: resolvedLane,
-                    badgeLabel: badgeLabel,
-                    workerModel: prog?.workerModel,
-                    canSkipStep: mainRunning && prog?.liveStepIndex != nil,
-                    startedAtMs: startedMs,
-                    updatedAtMs: nowMs,
-                    deepLink: RokBotLiveActivityFormatter.deepLink(for: agent.id)
-                )
-
                 let staleDate = isBackgroundTransition ? Date().addingTimeInterval(180) : nil
-                let showNow = isBackgroundTransition || hasGenuineRatio || workers > 0 || goalActive || knownActivityIds.contains("run:\(agent.id)")
-                if showNow {
+                if isBackgroundTransition || payload.showNow {
                     pendingStartTasks.removeValue(forKey: agent.id)?.cancel()
-                    Task { await upsertActivity(id: "run:\(agent.id)", attributes: attrs, state: state, staleDate: staleDate) }
+                    enqueueUpsert(id: payload.activityId, attributes: payload.attributes, state: payload.state, staleDate: staleDate)
                 } else if pendingStartTasks[agent.id] == nil {
-                    pendingStartTasks[agent.id] = Task { [weak self] in
+                    let agentId = agent.id
+                    pendingStartTasks[agentId] = Task { [weak self, weak session] in
                         try? await Task.sleep(nanoseconds: 2_500_000_000)
-                        guard !Task.isCancelled else { return }
-                        self?.pendingStartTasks.removeValue(forKey: agent.id)
-                        await self?.upsertActivity(id: "run:\(agent.id)", attributes: attrs, state: state, staleDate: nil)
+                        guard !Task.isCancelled, let self else { return }
+                        self.pendingStartTasks.removeValue(forKey: agentId)
+                        guard self.isEnabled, self.systemActivitiesEnabled,
+                              let activeSession = session ?? self.boundSession,
+                              let latestAgent = activeSession.home.agent(for: agentId),
+                              let latestPayload = self.buildAgentRunActivityPayload(
+                                  for: latestAgent,
+                                  session: activeSession,
+                                  nowMs: Int64(Date().timeIntervalSince1970 * 1000)
+                              ) else {
+                            return
+                        }
+                        self.enqueueUpsert(
+                            id: latestPayload.activityId,
+                            attributes: latestPayload.attributes,
+                            state: latestPayload.state,
+                            staleDate: nil
+                        )
                     }
                 }
             }
@@ -357,7 +385,7 @@ final class LiveActivityController {
                     updatedAtMs: nowMs,
                     deepLink: RokBotLiveActivityFormatter.deepLink(for: agent.id)
                 )
-                Task { await upsertActivity(id: aid, attributes: attrs, state: state, staleDate: nil) }
+                enqueueUpsert(id: aid, attributes: attrs, state: state, staleDate: nil)
             }
         }
 
@@ -384,7 +412,7 @@ final class LiveActivityController {
                     updatedAtMs: nowMs,
                     deepLink: RokBotLiveActivityFormatter.deepLink(for: aid)
                 )
-                Task { await endActivity(id: key, finalState: finalState, immediate: false) }
+                enqueueEnd(id: key, finalState: finalState, immediate: false)
             }
         }
 
@@ -394,7 +422,7 @@ final class LiveActivityController {
             if debugPreviewIds.contains(key) { continue }
             #endif
             if !approvalIds.contains(key) {
-                Task { await endActivity(id: key, immediate: true) }
+                enqueueEnd(id: key, immediate: true)
             }
         }
     }
@@ -426,15 +454,50 @@ final class LiveActivityController {
             updatedAtMs: nowMs,
             deepLink: notif.deepLink ?? RokBotLiveActivityFormatter.deepLink(for: agentId)
         )
-        Task { await upsertActivity(id: activityId, attributes: attrs, state: state, staleDate: nil) }
+        enqueueUpsert(id: activityId, attributes: attrs, state: state, staleDate: nil)
+    }
+
+    private func enqueueUpsert(
+        id: String,
+        attributes: RokBotActivityAttributes,
+        state: RokBotLiveActivityContentState,
+        staleDate: Date?
+    ) {
+        operationCoordinator.enqueue(activityId: id) { [weak self] gen in
+            await self?.upsertActivity(
+                id: id,
+                attributes: attributes,
+                state: state,
+                staleDate: staleDate,
+                generation: gen
+            )
+        }
+    }
+
+    private func enqueueEnd(
+        id: String,
+        finalState: RokBotLiveActivityContentState? = nil,
+        immediate: Bool
+    ) {
+        knownActivityIds.remove(id)
+        operationCoordinator.enqueue(activityId: id) { [weak self] gen in
+            await self?.endActivity(
+                id: id,
+                finalState: finalState,
+                immediate: immediate,
+                generation: gen
+            )
+        }
     }
 
     private func upsertActivity(
         id: String,
         attributes: RokBotActivityAttributes,
         state: RokBotLiveActivityContentState,
-        staleDate: Date?
+        staleDate: Date?,
+        generation: UInt64
     ) async {
+        guard operationCoordinator.isCurrent(generation: generation, for: id) else { return }
         let content = ActivityContent(state: state, staleDate: staleDate)
         let isBg = UIApplication.shared.applicationState == .background
         let outcome = await Self.upsertActivityDetached(
@@ -443,6 +506,10 @@ final class LiveActivityController {
             content: content,
             allowCreate: !isBg
         )
+        guard operationCoordinator.isCurrent(generation: generation, for: id) else {
+            refreshState()
+            return
+        }
         refreshState()
         switch outcome {
         case .created(let uuid):
@@ -529,8 +596,10 @@ final class LiveActivityController {
     private func endActivity(
         id: String,
         finalState: RokBotLiveActivityContentState? = nil,
-        immediate: Bool
+        immediate: Bool,
+        generation: UInt64
     ) async {
+        _ = generation
         knownActivityIds.remove(id)
         let policy: ActivityUIDismissalPolicy = immediate ? .immediate : .after(Date().addingTimeInterval(30))
         let content = finalState.map { ActivityContent(state: $0, staleDate: nil) }
@@ -559,15 +628,19 @@ final class LiveActivityController {
         return true
     }
 
-    private func endAllActivities(immediate: Bool) async {
+    func endAllActivities(immediate: Bool) async {
         for task in pendingStartTasks.values { task.cancel() }
         pendingStartTasks.removeAll()
-        let policy: ActivityUIDismissalPolicy = immediate ? .immediate : .default
-        await Self.endAllActivitiesDetached(policy: policy)
+        let knownSnapshot = Array(knownActivityIds)
+        operationCoordinator.bumpAllGenerations(extraIds: knownSnapshot)
         knownActivityIds.removeAll()
         runStartMsByAgent.removeAll()
+        lastUserTaskHints.removeAll()
         activeCallActivityId = nil
         lastCallSignature = ""
+        await operationCoordinator.drainAll()
+        let policy: ActivityUIDismissalPolicy = immediate ? .immediate : .default
+        await Self.endAllActivitiesDetached(policy: policy)
         refreshState()
     }
 
@@ -659,7 +732,7 @@ final class LiveActivityController {
                 updatedAtMs: nowMs,
                 deepLink: RokBotLiveActivityFormatter.deepLink(for: "nova")
             )
-            Task { await upsertActivity(id: attrs.activityId, attributes: attrs, state: state, staleDate: nil) }
+            enqueueUpsert(id: attrs.activityId, attributes: attrs, state: state, staleDate: nil)
         case "task":
             let attrs = RokBotActivityAttributes(
                 activityId: "run:atlas",
@@ -680,7 +753,7 @@ final class LiveActivityController {
                 updatedAtMs: nowMs,
                 deepLink: RokBotLiveActivityFormatter.deepLink(for: "atlas")
             )
-            Task { await upsertActivity(id: attrs.activityId, attributes: attrs, state: state, staleDate: nil) }
+            enqueueUpsert(id: attrs.activityId, attributes: attrs, state: state, staleDate: nil)
         case "approval":
             let attrs = RokBotActivityAttributes(
                 activityId: "approval:scout",
@@ -705,7 +778,7 @@ final class LiveActivityController {
                 updatedAtMs: nowMs,
                 deepLink: RokBotLiveActivityFormatter.deepLink(for: "scout")
             )
-            Task { await upsertActivity(id: attrs.activityId, attributes: attrs, state: state, staleDate: nil) }
+            enqueueUpsert(id: attrs.activityId, attributes: attrs, state: state, staleDate: nil)
         default:
             triggerDebugPreview(mode: "call")
             triggerDebugPreview(mode: "task")

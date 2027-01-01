@@ -245,6 +245,16 @@ private final class AudioPipelineBox: @unchecked Sendable {
         self.speakerMixer = speakerMixer
     }
 
+    func startIfNeeded(onStartOverride: (@Sendable () -> Void)? = nil) throws {
+        if !engine.isRunning {
+            if let onStartOverride {
+                onStartOverride()
+            } else {
+                try engine.start()
+            }
+        }
+    }
+
     func stop(deactivateSession: Bool = false) {
         engine.inputNode.removeTap(onBus: 0)
         speakerMixer?.removeTap(onBus: 0)
@@ -336,7 +346,12 @@ public final class VoiceCallEngine {
     static let speakerphoneEchoTailMs: Double = 250
     nonisolated static let maxMP3QueueBytes: Int = 16 * 1024 * 1024
 
-    public private(set) var state: VoiceCallState = .idle
+    public private(set) var state: VoiceCallState = .idle {
+        didSet {
+            let active = isCallActive
+            callActiveLock.withLock { $0 = active }
+        }
+    }
     public private(set) var isMuted: Bool = false
     public private(set) var isSpeakerOn: Bool = true
     public private(set) var outputRoute: VoiceOutputRoute = .speaker
@@ -372,6 +387,12 @@ public final class VoiceCallEngine {
         state != .idle && state != .ended && state != .error
     }
 
+    public nonisolated var isCallActiveOffMain: Bool {
+        callActiveLock.withLock { $0 }
+    }
+
+    private nonisolated let callActiveLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+
     public var isReadyForTurns: Bool {
         state == .listening || state == .userSpeaking || state == .botSpeaking
     }
@@ -389,8 +410,15 @@ public final class VoiceCallEngine {
     private var pendingRemoteEndReason: String?
     private var pendingRemoteEndTask: Task<Void, Never>?
     static let maxWSReconnectAttempts = 3
-    private nonisolated static let audioSessionQueue = DispatchQueue(label: "dev.rokbot.voice.audioSession")
+    nonisolated static let audioSessionQueueSpecificKey = DispatchSpecificKey<Void>()
+    public nonisolated static let audioSessionQueue: DispatchQueue = {
+        let q = DispatchQueue(label: "dev.rokbot.voice.audioSession")
+        q.setSpecific(key: audioSessionQueueSpecificKey, value: ())
+        return q
+    }()
+    nonisolated(unsafe) static var onAudioSessionQueueEventForTesting: (@Sendable (String, Bool) -> Void)? = nil
     private var callGeneration: Int = 0
+    private var audioRouteRefreshGeneration: UInt64 = 0
     private var activeVoiceId: String?
     private var activeSpeed: Double?
     private var activeIncomingCallId: String?
@@ -424,6 +452,7 @@ public final class VoiceCallEngine {
     private var playedSampleFramesBase: AVAudioFramePosition = 0
     private var playbackStartedAt: Date?
     private var pendingPCMBufferCount: Int = 0
+    private var playbackEpoch: UInt64 = 0
     private var responseDoneReceivedForItem: Bool = false
     private static let maxSuppressedBargeInPreRollBytes = 28_800 // ~600ms @ 24kHz mono PCM16
     private static let maxCancelledIds = 32
@@ -457,7 +486,23 @@ public final class VoiceCallEngine {
     }
     var onAudioSessionConfiguredForTesting: (@Sendable () -> Void)?
     var onAudioEngineResumedForTesting: (@MainActor () -> Void)?
+    var onAudioEngineStartForTesting: (@Sendable () -> Void)?
+    nonisolated(unsafe) static var onSpeakerMeterTaskSpawnedForTesting: (@Sendable () -> Void)? = nil
     var skipAudioPipelineForTesting: Bool = false
+    var playbackEpochForTesting: UInt64 { playbackEpoch }
+    var callGenerationForTesting: Int { callGeneration }
+    var pendingPCMBufferCountForTesting: Int { pendingPCMBufferCount }
+    var playedSampleFramesBaseForTesting: AVAudioFramePosition { playedSampleFramesBase }
+    var lastScheduledPCMCompletionForTesting: (@Sendable () -> Void)?
+
+    func setPlayedSampleFramesBaseForTesting(_ value: AVAudioFramePosition) {
+        playedSampleFramesBase = value
+    }
+
+    func setAudioEngineForTesting(_ engine: AVAudioEngine?, player: AVAudioPlayerNode? = nil) {
+        self.audioEngine = engine
+        self.playerNode = player
+    }
 
     public init(http: RokBotHTTPClient, store: PersistenceStore? = nil, userDefaults: UserDefaults = .standard) {
         self.http = http
@@ -653,6 +698,8 @@ public final class VoiceCallEngine {
         activeSpeed = effectiveSpeed
         activeIncomingCallId = incomingCallId
 
+        guard generation == callGeneration else { return }
+
         do {
             let sessionInfo = try await http.createVoiceSession(
                 agentId: agentId,
@@ -692,6 +739,7 @@ public final class VoiceCallEngine {
                 await self?.receiveLoop(generation: generation)
             }
         } catch {
+            guard generation == callGeneration else { return }
             failCall(error.localizedDescription)
         }
     }
@@ -860,15 +908,31 @@ public final class VoiceCallEngine {
         }
     }
 
-    public func refreshAvailableAudioRoutes() {
+    private nonisolated static func queryHasBluetoothInputOffMain() -> Bool {
+        Self.onAudioSessionQueueEventForTesting?("route.queryAvailableInputs", Thread.isMainThread)
 #if os(iOS) && !targetEnvironment(simulator)
         let inputs = AVAudioSession.sharedInstance().availableInputs ?? []
-        hasBluetoothAudio = inputs.contains { port in
+        return inputs.contains { port in
             port.portType == .bluetoothHFP || port.portType == .bluetoothLE || port.portType == .bluetoothA2DP
         }
 #else
-        hasBluetoothAudio = false
+        return false
 #endif
+    }
+
+    public func refreshAvailableAudioRoutes() {
+        audioRouteRefreshGeneration &+= 1
+        let refreshGen = audioRouteRefreshGeneration
+        let generation = callGeneration
+        Self.audioSessionQueue.async { [weak self] in
+            let hasBluetooth = Self.queryHasBluetoothInputOffMain()
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.audioRouteRefreshGeneration == refreshGen,
+                      self.callGeneration == generation else { return }
+                self.hasBluetoothAudio = hasBluetooth
+            }
+        }
     }
 
     public func cycleAudioRoute() {
@@ -888,7 +952,8 @@ public final class VoiceCallEngine {
     public func applyAudioRoute(_ route: VoiceOutputRoute) {
         outputRoute = route
         isSpeakerOn = (route == .speaker)
-        Task.detached(priority: .userInitiated) {
+        Self.audioSessionQueue.async {
+            Self.onAudioSessionQueueEventForTesting?("applyAudioRoute:\(route.rawValue)", Thread.isMainThread)
             try? Self.configureAudioSessionOffMain(route: route)
         }
     }
@@ -899,6 +964,81 @@ public final class VoiceCallEngine {
 
     public func applyOutputRoute(speaker: Bool) {
         applyAudioRoute(speaker ? .speaker : .earpiece)
+    }
+
+    /// Configures `AVAudioSession` on `audioSessionQueue` for fallback TTS playback using the current call route.
+    public func prepareAudioSessionForFallbackTTS() async {
+        let route = outputRoute
+        await Self.configureAudioSessionForFallbackTTS(route: route)
+    }
+
+    /// Runs `work` on `audioSessionQueue` only if no voice call is active on `@MainActor`
+    /// or on `audioSessionQueue` when the block executes. Always invokes `onComplete` on `@MainActor` if provided.
+    /// Returns `true` when `work` was enqueued (call was inactive at enqueue time).
+    @discardableResult
+    public func enqueueAudioSessionPreviewIfCallInactive(
+        eventName: String,
+        work: @escaping @Sendable () -> Void,
+        onComplete: (@MainActor @Sendable () -> Void)? = nil
+    ) -> Bool {
+        guard !isCallActive else {
+            onComplete?()
+            return false
+        }
+        Self.audioSessionQueue.async { [weak self] in
+            guard let self, !self.isCallActiveOffMain else {
+                if let onComplete {
+                    Task { @MainActor in
+                        onComplete()
+                    }
+                }
+                return
+            }
+            Self.onAudioSessionQueueEventForTesting?(eventName, Thread.isMainThread)
+            work()
+            if let onComplete {
+                Task { @MainActor in
+                    onComplete()
+                }
+            }
+        }
+        return true
+    }
+
+    public nonisolated static func configureAudioSessionForFallbackTTS(route: VoiceOutputRoute) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            Self.audioSessionQueue.async {
+                Self.onAudioSessionQueueEventForTesting?("fallbackTTS:\(route.rawValue)", Thread.isMainThread)
+                try? Self.configureAudioSessionOffMain(route: route)
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Configures `AVAudioSession` on `audioSessionQueue` for transcript voice replay playback.
+    public nonisolated static func configureReplayAudioSession() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            Self.audioSessionQueue.async {
+                Self.onAudioSessionQueueEventForTesting?("replay.activate", Thread.isMainThread)
+#if os(iOS) && !targetEnvironment(simulator)
+                let avSession = AVAudioSession.sharedInstance()
+                try? avSession.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+                try? avSession.setActive(true)
+#endif
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Deactivates the transcript replay `AVAudioSession` on `audioSessionQueue`
+    /// with `.notifyOthersOnDeactivation`.
+    public nonisolated static func deactivateReplayAudioSession() {
+        Self.audioSessionQueue.async {
+            Self.onAudioSessionQueueEventForTesting?("replay.deactivate", Thread.isMainThread)
+#if os(iOS) && !targetEnvironment(simulator)
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+#endif
+        }
     }
 
     /// Converts scheduled/played 24kHz PCM16 byte count into milliseconds.
@@ -917,6 +1057,7 @@ public final class VoiceCallEngine {
         }
         if let player = playerNode,
            let nodeTime = player.lastRenderTime,
+           (nodeTime.isSampleTimeValid || nodeTime.isHostTimeValid),
            let playerTime = player.playerTime(forNodeTime: nodeTime),
            playerTime.sampleRate > 0 {
             let playedFrames = max(0, playerTime.sampleTime - playedSampleFramesBase)
@@ -960,16 +1101,12 @@ public final class VoiceCallEngine {
 
     private func stopPlaybackForBargeIn() {
         stopMP3Playback()
+        playbackEpoch &+= 1
         if let player = playerNode {
-            if let nodeTime = player.lastRenderTime,
-               let playerTime = player.playerTime(forNodeTime: nodeTime) {
-                playedSampleFramesBase = playerTime.sampleTime
-            } else {
-                playedSampleFramesBase = 0
-            }
             player.stop()
             player.play()
         }
+        playedSampleFramesBase = 0
         lastBotPlaybackEndedAtMs = 0
         resetAudioTurnTracking()
         outputLevel = 0
@@ -1045,6 +1182,7 @@ public final class VoiceCallEngine {
     }
 
     private func resetAudioTurnTracking() {
+        playbackEpoch &+= 1
         currentResponseAudioItemId = nil
         currentContentIndex = 0
         scheduledAudioBytesForItem = 0
@@ -1259,17 +1397,21 @@ public final class VoiceCallEngine {
         guard isCallActive, !isAudioInterrupted, callGeneration == targetGen else { return }
         let route = outputRoute
         let onSessionConfigured = onAudioSessionConfiguredForTesting
-        await Task.detached(priority: .userInitiated) {
-            Self.audioSessionQueue.sync {
+        let onEngineStart = onAudioEngineStartForTesting
+        let box = audioEngine.map { AudioPipelineBox(engine: $0, player: playerNode, speakerMixer: speakerMixerNode) }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            Self.audioSessionQueue.async {
                 try? Self.configureAudioSessionOffMain(route: route)
                 onSessionConfigured?()
+                if let box, !box.engine.isRunning {
+                    Self.onAudioSessionQueueEventForTesting?("interruption.engineStart", Thread.isMainThread)
+                    try? box.startIfNeeded(onStartOverride: onEngineStart)
+                }
+                continuation.resume()
             }
-        }.value
+        }
         guard !Task.isCancelled, callGeneration == targetGen, isCallActive, !isAudioInterrupted else {
             return
-        }
-        if let engine = audioEngine, !engine.isRunning {
-            try? engine.start()
         }
         playerNode?.play()
         onAudioEngineResumedForTesting?()
@@ -1278,6 +1420,7 @@ public final class VoiceCallEngine {
     /// Testable entry point for audio route change events.
     func handleAudioRouteChange(outputsContainSpeaker: Bool, outputsContainBluetooth: Bool = false) {
         if outputsContainBluetooth {
+            audioRouteRefreshGeneration &+= 1
             hasBluetoothAudio = true
             outputRoute = .bluetooth
             isSpeakerOn = false
@@ -1286,9 +1429,26 @@ public final class VoiceCallEngine {
             isSpeakerOn = outputsContainSpeaker
             outputRoute = outputsContainSpeaker ? .speaker : .earpiece
         }
-        if isCallActive, let engine = audioEngine, !engine.isRunning {
-            try? engine.start()
-            playerNode?.play()
+        guard isCallActive, !isAudioInterrupted, let engine = audioEngine, !engine.isRunning else {
+            return
+        }
+        let targetGen = callGeneration
+        let onEngineStart = onAudioEngineStartForTesting
+        let box = AudioPipelineBox(engine: engine, player: playerNode, speakerMixer: speakerMixerNode)
+        Self.audioSessionQueue.async { [weak self] in
+            Self.onAudioSessionQueueEventForTesting?("routeChange.engineStart", Thread.isMainThread)
+            try? box.startIfNeeded(onStartOverride: onEngineStart)
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.callGeneration == targetGen,
+                      self.isCallActive,
+                      !self.isAudioInterrupted,
+                      self.audioEngine === box.engine else {
+                    return
+                }
+                self.playerNode?.play()
+                self.onAudioEngineResumedForTesting?()
+            }
         }
     }
 
@@ -1441,16 +1601,19 @@ public final class VoiceCallEngine {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-            let hasSpeaker = outputs.contains { $0.portType == .builtInSpeaker }
-            let hasBluetooth = outputs.contains {
-                $0.portType == .bluetoothHFP || $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE
-            }
-            Task { @MainActor [weak self] in
-                self?.handleAudioRouteChange(
-                    outputsContainSpeaker: hasSpeaker,
-                    outputsContainBluetooth: hasBluetooth
-                )
+            Self.audioSessionQueue.async { [weak self] in
+                Self.onAudioSessionQueueEventForTesting?("route.queryCurrentRoute", Thread.isMainThread)
+                let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+                let hasSpeaker = outputs.contains { $0.portType == .builtInSpeaker }
+                let hasBluetooth = outputs.contains {
+                    $0.portType == .bluetoothHFP || $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE
+                }
+                Task { @MainActor [weak self] in
+                    self?.handleAudioRouteChange(
+                        outputsContainSpeaker: hasSpeaker,
+                        outputsContainBluetooth: hasBluetooth
+                    )
+                }
             }
         }
         observerBag.add(routeToken)
@@ -1517,6 +1680,47 @@ public final class VoiceCallEngine {
 #endif
     }
 
+    nonisolated static func makeSpeakerMeterGate() -> OSAllocatedUnfairLock<Bool> {
+        OSAllocatedUnfairLock<Bool>(initialState: false)
+    }
+
+    nonisolated static func shouldDispatchSpeakerMeterUpdate(
+        rms: Float,
+        gate: OSAllocatedUnfairLock<Bool>
+    ) -> Bool {
+        gate.withLock { wasActive in
+            if rms > 0.01 {
+                wasActive = true
+                return true
+            }
+            if wasActive {
+                wasActive = false
+                return true
+            }
+            return false
+        }
+    }
+
+    nonisolated static func makeSpeakerRMSHandler(
+        engine: VoiceCallEngine,
+        generation: Int
+    ) -> @Sendable (Float, [Float]) -> Void {
+        let gate = makeSpeakerMeterGate()
+        return { [weak engine] rms, bins in
+            guard let engine else { return }
+            guard Self.shouldDispatchSpeakerMeterUpdate(rms: rms, gate: gate) else { return }
+            Self.onSpeakerMeterTaskSpawnedForTesting?()
+            Task { @MainActor in
+                guard engine.callGeneration == generation else { return }
+                if rms > 0.01 {
+                    engine.setOutputLevelThrottled(rms, bins: bins)
+                } else if engine.outputLevel > 0 || engine.state == .botSpeaking {
+                    engine.setOutputLevelThrottled(0, bins: Array(repeating: 0, count: bins.count), force: true)
+                }
+            }
+        }
+    }
+
     private func startAudioPipeline(generation: Int, enableMicCapture: Bool = true) async {
         if skipAudioPipelineForTesting { return }
 #if targetEnvironment(simulator)
@@ -1546,34 +1750,28 @@ public final class VoiceCallEngine {
                 engine.handleCapturedMicAudio(rms: rms, pcmData: pcmData)
             }
         }
-        let onSpeakerRMS: @Sendable (Float, [Float]) -> Void = { [weak self] rms, bins in
-            guard let engine = self else { return }
-            Task { @MainActor in
-                guard engine.callGeneration == generation else { return }
-                if engine.state == .botSpeaking || rms > 0.01 {
-                    engine.setOutputLevelThrottled(rms, bins: bins)
-                }
-            }
-        }
-        let pipeline = await Task.detached(priority: .userInitiated) { () -> AudioPipelineBox? in
-            Self.audioSessionQueue.sync {
+        let onSpeakerRMS = Self.makeSpeakerRMSHandler(engine: self, generation: generation)
+        let pipeline = await withCheckedContinuation { (continuation: CheckedContinuation<AudioPipelineBox?, Never>) in
+            Self.audioSessionQueue.async {
+                let box: AudioPipelineBox?
                 do {
                     try Self.configureAudioSessionOffMain(route: route)
-                    return try Self.buildAndStartAudioPipeline(
+                    box = try Self.buildAndStartAudioPipeline(
                         enableMicCapture: enableMicCapture,
                         onInputBuffer: onInputBuffer,
                         onSpeakerRMS: onSpeakerRMS
                     )
                 } catch {
                     // Retry playback-only graph if voice-chat mic input setup fails on device.
-                    return try? Self.buildAndStartAudioPipeline(
+                    box = try? Self.buildAndStartAudioPipeline(
                         enableMicCapture: false,
                         onInputBuffer: onInputBuffer,
                         onSpeakerRMS: onSpeakerRMS
                     )
                 }
+                continuation.resume(returning: box)
             }
-        }.value
+        }
 
         guard let pipeline else { return }
         guard generation == callGeneration else {
@@ -1605,8 +1803,10 @@ public final class VoiceCallEngine {
         // Pass nil so CoreAudio automatically adapts 24kHz float mixer output to hardware rate (e.g. 48kHz).
         engine.connect(speakerMixer, to: engine.mainMixerNode, format: nil)
 
+        let speakerTapGate = OSAllocatedUnfairLock<Bool>(initialState: false)
         speakerMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             let (rms, bins) = Self.floatBufferWaveform(buffer: buffer, binCount: 12)
+            guard Self.shouldDispatchSpeakerMeterUpdate(rms: rms, gate: speakerTapGate) else { return }
             onSpeakerRMS(rms, bins)
         }
 
@@ -1699,6 +1899,15 @@ public final class VoiceCallEngine {
                 req.setValue("xai-client-secret.\(secret)", forHTTPHeaderField: "Sec-WebSocket-Protocol")
                 let newWS = currentOrCreateWebSocketSession(expectedOrigin: baseURL).webSocketTask(with: req)
                 self.webSocket = newWS
+                commitPendingBotTranscriptIfNeeded()
+                currentResponseId = nil
+                awaitingNewResponseAfterBargeIn = false
+                recordedAssistantTurnForResponse = false
+                receivedAudioForResponse = false
+                resetAudioTurnTracking()
+                if state == .botSpeaking {
+                    state = .listening
+                }
                 newWS.resume()
                 sendSessionUpdate(
                     voiceId: activeVoiceId,
@@ -2056,12 +2265,20 @@ public final class VoiceCallEngine {
         isDecodingMP3 = true
         let gen = callGeneration
         let mp3Gen = mp3PlaybackGeneration
+        let epoch = playbackEpoch
         let targetSampleRate = playbackFloatFormat.sampleRate
         Task { @MainActor [weak self] in
             let decodedBox = await Task.detached(priority: .userInitiated) {
                 Self.decodeMP3DataToPCMBuffer(nextData, targetSampleRate: targetSampleRate)
             }.value
             guard let self, self.callGeneration == gen, self.mp3PlaybackGeneration == mp3Gen else { return }
+            guard self.playbackEpoch == epoch else {
+                self.isDecodingMP3 = false
+                if !self.mp3Queue.isEmpty {
+                    self.playNextMP3FromQueue()
+                }
+                return
+            }
             if let decodedBox, decodedBox.buffer.frameLength > 0 {
                 let (rms, bins) = Self.floatBufferWaveform(buffer: decodedBox.buffer, binCount: 12)
                 self.schedulePCMFloatBufferPlayback(decodedBox.buffer, fallbackRMS: rms, fallbackBins: bins)
@@ -2139,12 +2356,13 @@ public final class VoiceCallEngine {
         fallbackBins: [Float]
     ) {
         guard buffer.frameLength > 0 else { return }
+        let isFirstBufferOfItem = (scheduledAudioBytesForItem == 0)
         if playbackStartedAt == nil {
             playbackStartedAt = Date()
         }
-        scheduledAudioBytesForItem += Int(buffer.frameLength) * MemoryLayout<Int16>.size
 
         guard let player = playerNode else {
+            scheduledAudioBytesForItem += Int(buffer.frameLength) * MemoryLayout<Int16>.size
             setOutputLevelThrottled(fallbackRMS, bins: fallbackBins)
             return
         }
@@ -2154,20 +2372,34 @@ public final class VoiceCallEngine {
         if !player.isPlaying {
             player.play()
         }
+        if isFirstBufferOfItem,
+           let nodeTime = player.lastRenderTime,
+           (nodeTime.isSampleTimeValid || nodeTime.isHostTimeValid),
+           let playerTime = player.playerTime(forNodeTime: nodeTime),
+           playerTime.sampleRate > 0,
+           playerTime.sampleTime >= 0 {
+            playedSampleFramesBase = playerTime.sampleTime
+        }
+        scheduledAudioBytesForItem += Int(buffer.frameLength) * MemoryLayout<Int16>.size
         if speakerMixerNode == nil {
             setOutputLevelThrottled(fallbackRMS, bins: fallbackBins)
         }
         pendingPCMBufferCount += 1
         let gen = callGeneration
-        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+        let epoch = playbackEpoch
+        let completionWork: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.callGeneration == gen else { return }
+                guard let self, self.callGeneration == gen, self.playbackEpoch == epoch else { return }
                 self.pendingPCMBufferCount = max(0, self.pendingPCMBufferCount - 1)
                 let noPendingMP3 = self.mp3Queue.isEmpty && !self.isDecodingMP3 && self.activeMP3DataForTesting == nil
                 if self.pendingPCMBufferCount == 0 && noPendingMP3 && self.responseDoneReceivedForItem {
                     self.completeBotPlaybackIfIdle()
                 }
             }
+        }
+        lastScheduledPCMCompletionForTesting = completionWork
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+            completionWork()
         }
     }
 
@@ -2449,20 +2681,63 @@ public final class AudioHelper {
     public private(set) var isTTSPaused: Bool = false
     public private(set) var ttsLabel: String? = nil
 
-    private var recorder: AVAudioRecorder?
-    private var player: AVAudioPlayer?
-    private var playerDelegate: TTSPlayerDelegateBridge?
-    private var streamPlayer: AVPlayer?
-    private var streamEndObserver: NSObjectProtocol?
-    private var streamFailObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var recorder: AVAudioRecorder?
+    @ObservationIgnored nonisolated(unsafe) private var player: AVAudioPlayer?
+    @ObservationIgnored nonisolated(unsafe) private var playerDelegate: TTSPlayerDelegateBridge?
+    @ObservationIgnored nonisolated(unsafe) private var streamPlayer: AVPlayer?
+    @ObservationIgnored nonisolated(unsafe) private var streamEndObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var streamFailObserver: NSObjectProtocol?
     private var onStreamFinished: (@MainActor () -> Void)?
     private var onAudioDataFinished: (@MainActor @Sendable () -> Void)?
-    private var tempFileURL: URL?
-    private var meterTask: Task<Void, Never>?
+    private var playbackGeneration: UInt64 = 0
+    private var dictationGeneration: UInt64 = 0
+    @ObservationIgnored nonisolated(unsafe) private var tempFileURL: URL?
+    @ObservationIgnored nonisolated(unsafe) private var meterTask: Task<Void, Never>?
     private var recordingStartedAt: Date?
     private var accumulatedRecordingSec: TimeInterval = 0
 
+    package nonisolated(unsafe) static var onDictationIOEventForTesting: (@Sendable (_ event: String, _ isMainThread: Bool) -> Void)?
+
+    private nonisolated static func emitDictationIOEvent(_ event: String) {
+        onDictationIOEventForTesting?(event, Thread.isMainThread)
+    }
+
     public init() {}
+
+    package func setDictationTempFileForTesting(_ url: URL, isRecording: Bool = true) {
+        self.tempFileURL = url
+        self.isRecording = isRecording
+        self.isDictationPaused = false
+    }
+
+    deinit {
+        let wasActive = (recorder != nil || player != nil || streamPlayer != nil)
+        meterTask?.cancel()
+        meterTask = nil
+        recorder?.stop()
+        recorder = nil
+        if let url = tempFileURL {
+            try? FileManager.default.removeItem(at: url)
+            tempFileURL = nil
+        }
+        if let obs = streamEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+            streamEndObserver = nil
+        }
+        if let obs = streamFailObserver {
+            NotificationCenter.default.removeObserver(obs)
+            streamFailObserver = nil
+        }
+        streamPlayer?.pause()
+        streamPlayer = nil
+        player?.delegate = nil
+        player?.stop()
+        player = nil
+        playerDelegate = nil
+        if wasActive {
+            Self.deactivateAudioSessionOffMain(reason: "audioHelper.deinit.deactivate")
+        }
+    }
 
     public func ensureMicrophonePermission() async -> Bool {
 #if os(iOS)
@@ -2496,20 +2771,79 @@ public final class AudioHelper {
 #endif
     }
 
-    public func requestAndStartDictationRecording() async throws {
-        let granted = await ensureMicrophonePermission()
-        guard granted else {
-            throw DictationError.permissionDenied
-        }
-        try startDictationRecording()
-    }
-
-    public func startDictationRecording() throws {
+    private nonisolated static func configureDictationAudioSessionOffMain() throws {
+        VoiceCallEngine.onAudioSessionQueueEventForTesting?("dictation.activate", Thread.isMainThread)
 #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
         try session.setActive(true)
 #endif
+    }
+
+    private nonisolated static func configurePlaybackAudioSessionOffMain() {
+        VoiceCallEngine.onAudioSessionQueueEventForTesting?("playback.activate", Thread.isMainThread)
+#if os(iOS) && !targetEnvironment(simulator)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? session.setActive(true)
+#endif
+    }
+
+    private nonisolated static func deactivateAudioSessionOffMain(reason: String) {
+        VoiceCallEngine.audioSessionQueue.async {
+            VoiceCallEngine.onAudioSessionQueueEventForTesting?(reason, Thread.isMainThread)
+#if os(iOS)
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+#endif
+        }
+    }
+
+    private nonisolated static func runOnAudioSessionQueueSync(_ work: @escaping @Sendable () -> Void) {
+        if DispatchQueue.getSpecific(key: VoiceCallEngine.audioSessionQueueSpecificKey) != nil {
+            work()
+            return
+        }
+        let sem = DispatchSemaphore(value: 0)
+        VoiceCallEngine.audioSessionQueue.async {
+            work()
+            sem.signal()
+        }
+        sem.wait()
+    }
+
+    public func requestAndStartDictationRecording() async throws {
+        dictationGeneration &+= 1
+        let gen = dictationGeneration
+        let granted = await ensureMicrophonePermission()
+        guard granted else {
+            throw DictationError.permissionDenied
+        }
+        guard gen == dictationGeneration, !Task.isCancelled else {
+            return
+        }
+        try await startDictationRecording(expectedGeneration: gen)
+    }
+
+    public func startDictationRecording() async throws {
+        dictationGeneration &+= 1
+        try await startDictationRecording(expectedGeneration: dictationGeneration)
+    }
+
+    private func startDictationRecording(expectedGeneration gen: UInt64) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+            VoiceCallEngine.audioSessionQueue.async {
+                do {
+                    try Self.configureDictationAudioSessionOffMain()
+                    cont.resume(returning: ())
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+        guard gen == dictationGeneration, !Task.isCancelled else {
+            Self.deactivateAudioSessionOffMain(reason: "dictation.cancelledBeforeStart.deactivate")
+            return
+        }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("rokbot-dict-\(UUID().uuidString).wav")
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -2519,12 +2853,18 @@ public final class AudioHelper {
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
         ]
-        let rec = try AVAudioRecorder(url: url, settings: settings)
-        rec.isMeteringEnabled = true
-        guard rec.record() else {
-            throw DictationError.recorderUnavailable
+        do {
+            let rec = try AVAudioRecorder(url: url, settings: settings)
+            rec.isMeteringEnabled = true
+            guard rec.record() else {
+                throw DictationError.recorderUnavailable
+            }
+            recorder = rec
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            Self.deactivateAudioSessionOffMain(reason: "dictation.startFailed.deactivate")
+            throw error
         }
-        recorder = rec
         tempFileURL = url
         recordingStartedAt = Date()
         accumulatedRecordingSec = 0
@@ -2575,9 +2915,9 @@ public final class AudioHelper {
         }
     }
 
-    public func snapshotDictationWavData() -> Data? {
-        guard isRecording, let url = tempFileURL else { return nil }
-        guard let raw = try? Data(contentsOf: url), raw.count > 44 else { return nil }
+    private nonisolated static func buildDictationWavSnapshot(from raw: Data) -> Data? {
+        emitDictationIOEvent("dictation.snapshot.wavHeader")
+        guard raw.count > 44 else { return nil }
         // Locate "data" chunk marker (0x64 0x61 0x74 0x61) or fall back to byte 44.
         let dataMarker: [UInt8] = [0x64, 0x61, 0x74, 0x61]
         var pcmOffset = 44
@@ -2623,7 +2963,32 @@ public final class AudioHelper {
         return header
     }
 
-    public func stopDictationRecording() -> Data? {
+    public func snapshotDictationWavData() async -> Data? {
+        guard isRecording, let url = tempFileURL else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            Self.emitDictationIOEvent("dictation.snapshot.read")
+            guard let raw = try? Data(contentsOf: url) else { return nil }
+            return Self.buildDictationWavSnapshot(from: raw)
+        }.value
+    }
+
+    public func snapshotDictationWavBase64(minByteCount: Int = 0) async -> (byteCount: Int, base64: String)? {
+        guard isRecording, let url = tempFileURL else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            Self.emitDictationIOEvent("dictation.snapshot.read")
+            guard let raw = try? Data(contentsOf: url),
+                  let wav = Self.buildDictationWavSnapshot(from: raw),
+                  wav.count >= minByteCount else {
+                return nil
+            }
+            Self.emitDictationIOEvent("dictation.snapshot.base64")
+            return (wav.count, wav.base64EncodedString())
+        }.value
+    }
+
+    private func finalizeStoppedDictationOnMain() -> URL? {
+        dictationGeneration &+= 1
+        let wasActive = (recorder != nil || isRecording)
         meterTask?.cancel()
         meterTask = nil
         recorder?.stop()
@@ -2634,13 +2999,46 @@ public final class AudioHelper {
         recordingDurationSec = 0
         accumulatedRecordingSec = 0
         recordingStartedAt = nil
+        if wasActive {
+            Self.deactivateAudioSessionOffMain(reason: "dictation.stop.deactivate")
+        }
         guard let url = tempFileURL else { return nil }
-        defer { try? FileManager.default.removeItem(at: url) }
         tempFileURL = nil
+        return url
+    }
+
+    public func stopDictationRecording() -> Data? {
+        guard let url = finalizeStoppedDictationOnMain() else { return nil }
+        defer { try? FileManager.default.removeItem(at: url) }
         return try? Data(contentsOf: url)
     }
 
+    public func stopDictationRecordingAsync() async -> Data? {
+        guard let url = finalizeStoppedDictationOnMain() else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            defer { try? FileManager.default.removeItem(at: url) }
+            Self.emitDictationIOEvent("dictation.stop.read")
+            return try? Data(contentsOf: url)
+        }.value
+    }
+
+    public func stopDictationWavBase64(skipBase64IfByteCountEquals cachedByteCount: Int? = nil) async -> (byteCount: Int, base64: String?)? {
+        guard let url = finalizeStoppedDictationOnMain() else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            defer { try? FileManager.default.removeItem(at: url) }
+            Self.emitDictationIOEvent("dictation.stop.read")
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            if let cachedByteCount, data.count == cachedByteCount {
+                return (data.count, nil)
+            }
+            Self.emitDictationIOEvent("dictation.stop.base64")
+            return (data.count, data.base64EncodedString())
+        }.value
+    }
+
     public func cancelDictationRecording() {
+        dictationGeneration &+= 1
+        let wasActive = (recorder != nil || isRecording)
         meterTask?.cancel()
         meterTask = nil
         recorder?.stop()
@@ -2651,18 +3049,43 @@ public final class AudioHelper {
         recordingDurationSec = 0
         accumulatedRecordingSec = 0
         recordingStartedAt = nil
+        if wasActive {
+            Self.deactivateAudioSessionOffMain(reason: "dictation.cancel.deactivate")
+        }
         if let url = tempFileURL {
             try? FileManager.default.removeItem(at: url)
         }
         tempFileURL = nil
     }
 
-    private func configurePlaybackAudioSession() {
-#if os(iOS) && !targetEnvironment(simulator)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-        try? session.setActive(true)
-#endif
+    private func configurePlaybackAudioSessionAndWait() {
+        Self.runOnAudioSessionQueueSync {
+            Self.configurePlaybackAudioSessionOffMain()
+        }
+    }
+
+    private func configurePlaybackAudioSessionAsync() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            VoiceCallEngine.audioSessionQueue.async {
+                Self.configurePlaybackAudioSessionOffMain()
+                cont.resume()
+            }
+        }
+    }
+
+    public func playAudioDataAsync(
+        _ data: Data,
+        label: String? = nil,
+        onFinished: (@MainActor @Sendable () -> Void)? = nil
+    ) async throws {
+        stopPlayback(deactivateSession: false)
+        let gen = playbackGeneration
+        await configurePlaybackAudioSessionAsync()
+        guard gen == playbackGeneration else {
+            onFinished?()
+            return
+        }
+        try playAudioData(data, label: label, onFinished: onFinished, configureAudioSession: false)
     }
 
     public func playAudioData(
@@ -2670,9 +3093,26 @@ public final class AudioHelper {
         label: String? = nil,
         onFinished: (@MainActor @Sendable () -> Void)? = nil
     ) throws {
-        stopPlayback()
-        configurePlaybackAudioSession()
-        let p = try AVAudioPlayer(data: data)
+        try playAudioData(data, label: label, onFinished: onFinished, configureAudioSession: true)
+    }
+
+    private func playAudioData(
+        _ data: Data,
+        label: String? = nil,
+        onFinished: (@MainActor @Sendable () -> Void)? = nil,
+        configureAudioSession: Bool
+    ) throws {
+        stopPlayback(deactivateSession: false)
+        if configureAudioSession {
+            configurePlaybackAudioSessionAndWait()
+        }
+        let p: AVAudioPlayer
+        do {
+            p = try AVAudioPlayer(data: data)
+        } catch {
+            Self.deactivateAudioSessionOffMain(reason: "playback.error.deactivate")
+            throw error
+        }
         let bridge = TTSPlayerDelegateBridge()
         bridge.onFinished = { [weak self, weak bridge] in
             Task { @MainActor in
@@ -2685,6 +3125,7 @@ public final class AudioHelper {
                 self.isPlayingTTS = false
                 self.isTTSPaused = false
                 self.ttsLabel = nil
+                Self.deactivateAudioSessionOffMain(reason: "playback.finished.deactivate")
                 cb?()
             }
         }
@@ -2692,6 +3133,7 @@ public final class AudioHelper {
         p.prepareToPlay()
         guard p.play() else {
             p.delegate = nil
+            Self.deactivateAudioSessionOffMain(reason: "playback.playFailed.deactivate")
             onFinished?()
             return
         }
@@ -2703,14 +3145,42 @@ public final class AudioHelper {
         isPlayingTTS = true
     }
 
+    public func playStreamURLAsync(
+        _ url: URL,
+        headers: [String: String] = [:],
+        label: String? = nil,
+        onFinished: (@MainActor () -> Void)? = nil
+    ) async {
+        stopPlayback(deactivateSession: false)
+        let gen = playbackGeneration
+        await configurePlaybackAudioSessionAsync()
+        guard gen == playbackGeneration else {
+            onFinished?()
+            return
+        }
+        playStreamURL(url, headers: headers, label: label, onFinished: onFinished, configureAudioSession: false)
+    }
+
     public func playStreamURL(
         _ url: URL,
         headers: [String: String] = [:],
         label: String? = nil,
         onFinished: (@MainActor () -> Void)? = nil
     ) {
-        stopPlayback()
-        configurePlaybackAudioSession()
+        playStreamURL(url, headers: headers, label: label, onFinished: onFinished, configureAudioSession: true)
+    }
+
+    private func playStreamURL(
+        _ url: URL,
+        headers: [String: String] = [:],
+        label: String? = nil,
+        onFinished: (@MainActor () -> Void)? = nil,
+        configureAudioSession: Bool
+    ) {
+        stopPlayback(deactivateSession: false)
+        if configureAudioSession {
+            configurePlaybackAudioSessionAndWait()
+        }
         let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
@@ -2772,6 +3242,12 @@ public final class AudioHelper {
     }
 
     public func stopPlayback() {
+        stopPlayback(deactivateSession: true)
+    }
+
+    private func stopPlayback(deactivateSession: Bool) {
+        playbackGeneration &+= 1
+        let wasActive = (streamPlayer != nil || player != nil || isPlayingTTS || isTTSPaused)
         if let obs = streamEndObserver {
             NotificationCenter.default.removeObserver(obs)
             streamEndObserver = nil
@@ -2793,7 +3269,56 @@ public final class AudioHelper {
         isPlayingTTS = false
         isTTSPaused = false
         ttsLabel = nil
+        if deactivateSession && wasActive {
+            Self.deactivateAudioSessionOffMain(reason: "playback.stop.deactivate")
+        }
         streamCallback?()
         audioDataCallback?()
+    }
+}
+
+/// Coordinates `AVAudioSession` activation/deactivation off `@MainActor` for `VoiceReplayController`.
+@MainActor
+public final class VoiceReplayAudioSessionCoordinator {
+    private var isSessionActive = false
+    private var activationGeneration: UInt64 = 0
+    private let activeLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    public init() {}
+
+    deinit {
+        let wasActive = activeLock.withLock { active -> Bool in
+            let prev = active
+            active = false
+            return prev
+        }
+        if wasActive {
+            VoiceCallEngine.deactivateReplayAudioSession()
+        }
+    }
+
+    public var isAudioSessionActive: Bool {
+        isSessionActive
+    }
+
+    /// Activates the replay playback audio session on `VoiceCallEngine.audioSessionQueue`.
+    /// Returns `true` if this activation remained current and was not deactivated/superseded while awaiting.
+    public func activateForReplay() async -> Bool {
+        activationGeneration &+= 1
+        let gen = activationGeneration
+        isSessionActive = true
+        activeLock.withLock { $0 = true }
+        await VoiceCallEngine.configureReplayAudioSession()
+        return isSessionActive && activationGeneration == gen && !Task.isCancelled
+    }
+
+    /// Deactivates the replay audio session on `VoiceCallEngine.audioSessionQueue`
+    /// with `.notifyOthersOnDeactivation` if currently active.
+    public func deactivateIfActive() {
+        activationGeneration &+= 1
+        guard isSessionActive else { return }
+        isSessionActive = false
+        activeLock.withLock { $0 = false }
+        VoiceCallEngine.deactivateReplayAudioSession()
     }
 }

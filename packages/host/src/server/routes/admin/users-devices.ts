@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { hashPassword } from '../../../auth/passwords.js';
+import { hashPasswordAsync } from '../../../auth/passwords.js';
 import { ADMIN_COOKIE_NAME } from '../../../auth/service.js';
 import { getMcpServerForBus, getMcpServerForDb } from '../../../mcp/server.js';
+import { removeIsolatedWorktree } from '../../../kernel/engine/worktree-isolation.js';
 import { UserRole } from '../../../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../../../storage/usage.js';
 import { badRequest, cookie, forbidden, HttpError, notFound, parseCookies, readJson, sendJson } from '../../../util/http.js';
@@ -97,14 +98,22 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
 
   if (sub === '/users' && method === 'POST') {
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    const user = deps.auth.createUser({
+    const role: 'admin' | 'member' = body.role === 'admin' ? 'admin' : 'member';
+    const boxBody =
+      body.box && typeof body.box === 'object' && !Array.isArray(body.box)
+        ? (body.box as Record<string, unknown>)
+        : null;
+    if (boxBody?.executionBoxId === 'host' && role !== 'admin') {
+      throw forbidden('host execution mode is restricted to administrators');
+    }
+    const user = await deps.auth.createUserAsync({
       username: String(body.username ?? ''),
       displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
       password: String(body.password ?? ''),
-      role: body.role === 'admin' ? 'admin' : 'member',
+      role,
     });
-    if (body.box && typeof body.box === 'object' && !Array.isArray(body.box)) {
-      deps.boxManager.updateUserBoxConfig(user.id, body.box as Record<string, unknown>);
+    if (boxBody) {
+      deps.boxManager.updateUserBoxConfig(user.id, boxBody);
     }
     sendJson(res, 201, {
       ok: true,
@@ -183,7 +192,7 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
     if (password.length < 8 || password.length > 128) {
       throw badRequest('password must be 8..128 characters');
     }
-    deps.db.updateUserPassword(targetId, hashPassword(password));
+    deps.db.updateUserPassword(targetId, await hashPasswordAsync(password));
     const revokeSessions = body.revokeSessions !== false;
     const revokeDevices =
       body.revokeDevices !== undefined ? body.revokeDevices === true : revokeSessions;
@@ -277,7 +286,7 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
         if (body.password.length < 8 || body.password.length > 128) {
           throw badRequest('password must be 8..128 characters');
         }
-        deps.db.updateUserPassword(targetId, hashPassword(body.password));
+        deps.db.updateUserPassword(targetId, await hashPasswordAsync(body.password));
         passwordUpdated = true;
         const revokeSessions = body.revokeSessions !== false;
         const revokeDevices =
@@ -341,68 +350,30 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
       resolveVoiceGateway(deps)?.disconnectUser(targetId);
       revokeUserMcpTokensAndDisconnect(deps, targetId, true);
       deps.boxManager.revokeTicketsForUser(targetId);
-      // 3. Delete owned connectors, vault secrets, memory, quotas, settings, box overrides, and user atomically
-      const runOptional = (fn: () => void) => {
-        try {
-          fn();
-        } catch {
-          // tolerate older schemas
-        }
-      };
-      deps.db.db.transaction(() => {
-        runOptional(() => {
-          deps.db.db.prepare('DELETE FROM mcp_tokens WHERE user_id = ?').run(targetId);
-        });
-        runOptional(() => {
-          deps.db.db.prepare('DELETE FROM mcp_handoffs WHERE user_id = ?').run(targetId);
-        });
-        runOptional(() => {
-          deps.db.db.prepare('DELETE FROM mcp_user_questions WHERE user_id = ?').run(targetId);
-        });
-        runOptional(() => {
-          deps.db.db.prepare('DELETE FROM connector_accounts WHERE owner_user_id = ?').run(targetId);
-        });
-        runOptional(() => {
-          deps.db.db.prepare('DELETE FROM connectors WHERE owner_user_id = ?').run(targetId);
-        });
-        runOptional(() => {
-          deps.db.db.prepare('DELETE FROM auto_approve_rules WHERE owner_user_id = ?').run(targetId);
-        });
-        runOptional(() => {
-          deps.db.db.prepare('DELETE FROM user_memory WHERE user_id = ?').run(targetId);
-        });
-        runOptional(() => {
-          deps.db.deleteMemoryItemsForOwner('user', targetId);
-        });
-        for (const ag of ownedAgents) {
-          runOptional(() => {
-            deps.db.deleteMemoryItemsForOwner('agent', ag.id);
-          });
-        }
-        runOptional(() => {
-          deps.db.db.prepare('DELETE FROM user_quotas WHERE user_id = ?').run(targetId);
-        });
-        runOptional(() => {
-          deps.db.db.prepare('DELETE FROM vault_secrets WHERE user_id = ?').run(targetId);
-        });
-        runOptional(() => {
-          deps.db.db
-            .prepare('DELETE FROM host_settings WHERE scope IN (?, ?, ?) OR scope LIKE ?')
-            .run(`user:${targetId}`, `migrate_tokens:${targetId}`, `migrate_packages:${targetId}`, `draft:${targetId}:%`);
-        });
-        runOptional(() => {
-          deps.boxManager.clearUserBoxConfig(targetId);
-        });
-        deps.db.deleteUser(targetId);
-      })();
+      // 3. Delete user and all user-scoped DB rows atomically, then clear box config
+      const ownedAgentWorktrees = deps.db.listSubagentWorktreesForAgents(ownedAgents.map((a) => a.id));
+      deps.db.deleteUser(targetId);
+      for (const wt of ownedAgentWorktrees) {
+        void removeIsolatedWorktree(wt.worktreePath, wt.worktreePath, wt.worktreeBranch, true).catch(() => {});
+      }
+      try {
+        deps.boxManager.clearUserBoxConfig(targetId);
+      } catch {
+        // ignore
+      }
       // The foreign-key cascade bypasses the normal deleteAgents RPC.
       const rmTasks: Promise<void>[] = [];
       for (const ag of ownedAgents) {
-        if (deps.kernel) deps.kernel.resetAgentRuntime(ag.id, { deleted: true });
-        else deps.boxManager.releaseHostClient(ag.id);
+        if (deps.kernel) {
+          deps.kernel.resetAgentRuntime(ag.id, { deleted: true });
+          void deps.kernel.memoryManager?.forgetOwner?.({ scope: 'agent', ownerId: ag.id, userId: targetId });
+        } else {
+          deps.boxManager.releaseHostClient(ag.id);
+        }
         const agDir = path.join(deps.db.agentsDir, ag.id);
         rmTasks.push(fs.promises.rm(agDir, { recursive: true, force: true }).catch(() => {}));
       }
+      void deps.kernel?.memoryManager?.forgetOwner?.({ scope: 'user', ownerId: targetId, userId: targetId });
       const memPath = deps.db.getUserMemoryPath(targetId);
       rmTasks.push(fs.promises.rm(memPath, { force: true }).catch(() => {}));
       await Promise.all(rmTasks);
@@ -681,7 +652,7 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
 
   if (sub === '/overview' && method === 'GET') {
     const tz = url.searchParams.get('timeZone') || 'UTC';
-    const agents = deps.db.listOwnedAgentRecords(auth.user.id).map((r) => deps.db.toAgentSummary(r, true));
+    const agents = await deps.db.toAgentSummariesAsync(deps.db.listOwnedAgentRecords(auth.user.id), true);
     const usage = buildUsageOverview(
       deps.db,
       auth.user.id,
@@ -694,7 +665,7 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
     const todayPeriod = usage.periods.find((p) => p.id === 'today');
     const d7Period = usage.periods.find((p) => p.id === '7d');
     const d30Period = usage.periods.find((p) => p.id === '30d');
-    const computers = deps.cuaRelay.listComputers();
+    const computers = deps.cuaRelay.listComputers(auth.user.id, 'admin');
     const installedConns = deps.connectors.listInstalled();
     const boxCfg = deps.boxManager.getPublicConfig();
     const defaultBox = deps.boxManager.getDefaultRegisteredBox();
@@ -811,7 +782,7 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
     const cookies = parseCookies(req.headers.cookie);
     const currentSessionId = cookies[ADMIN_COOKIE_NAME];
     const changingPassword = typeof body.newPassword === 'string' && body.newPassword.length > 0;
-    const updated = deps.auth.updateAdminProfile(
+    const updated = await deps.auth.updateAdminProfileAsync(
       auth.user.id,
       {
         displayName: typeof body.displayName === 'string' ? body.displayName : undefined,

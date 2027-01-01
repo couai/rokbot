@@ -569,10 +569,12 @@ class TailcatRoutingAndUploadSpeedTest {
         closedServer.shutdown()
 
         try {
+            val primaryOrigin = closedUrl.substringBefore("/local/")
+            val fallbackOrigin = fallbackServer.url("/").toString().trimEnd('/')
             val api = HostApiService(
                 context = context,
                 okHttpClient = OkHttpClient(),
-                gatewayUrlProvider = { closedUrl.substringBefore("/local/") },
+                transferGatewayUrlsProvider = { primaryOrigin to fallbackOrigin },
                 tokenProvider = { "tok-123456789012345678" }
             )
             val dest = File.createTempFile("rokbot-stream-fb-", ".txt", context.cacheDir)

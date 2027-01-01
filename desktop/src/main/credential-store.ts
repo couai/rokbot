@@ -77,6 +77,8 @@ export class CredentialStore {
   private records: StoredSecretRecord[] = [];
   private activeId: string | null = null;
   private loaded = false;
+  private loadPromise: Promise<void> | null = null;
+  private persistChain: Promise<void> = Promise.resolve();
 
   constructor(options: CredentialStoreOptions) {
     this.filePath = options.filePath;
@@ -86,29 +88,37 @@ export class CredentialStore {
 
   async load(): Promise<void> {
     if (this.loaded) return;
-    try {
-      const raw = await fs.readFile(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<StoreFileShape>;
-      if (parsed && parsed.version === 1 && Array.isArray(parsed.accounts)) {
-        this.records = parsed.accounts.filter(
-          (a): a is StoredSecretRecord =>
-            Boolean(a && typeof a.id === 'string' && typeof a.gatewayUrl === 'string' && typeof a.tokenEncB64 === 'string'),
-        );
-        this.activeId = typeof parsed.activeId === 'string' ? parsed.activeId : null;
-        if (this.activeId && !this.records.some((r) => r.id === this.activeId)) {
-          this.activeId = this.records[0]?.id ?? null;
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async () => {
+      try {
+        const raw = await fs.readFile(this.filePath, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<StoreFileShape>;
+        if (parsed && parsed.version === 1 && Array.isArray(parsed.accounts)) {
+          this.records = parsed.accounts.filter(
+            (a): a is StoredSecretRecord =>
+              Boolean(a && typeof a.id === 'string' && typeof a.gatewayUrl === 'string' && typeof a.tokenEncB64 === 'string'),
+          );
+          this.activeId = typeof parsed.activeId === 'string' ? parsed.activeId : null;
+          if (this.activeId && !this.records.some((r) => r.id === this.activeId)) {
+            this.activeId = this.records[0]?.id ?? null;
+          }
+          this.syncActiveFlags();
         }
-        this.syncActiveFlags();
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT' && !(err instanceof SyntaxError)) {
+          throw err;
+        }
+        this.records = [];
+        this.activeId = null;
       }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'ENOENT' && !(err instanceof SyntaxError)) {
-        throw err;
-      }
-      this.records = [];
-      this.activeId = null;
+      this.loaded = true;
+    })();
+    try {
+      await this.loadPromise;
+    } finally {
+      this.loadPromise = null;
     }
-    this.loaded = true;
   }
 
   private syncActiveFlags(): void {
@@ -117,17 +127,21 @@ export class CredentialStore {
     }
   }
 
-  private async persist(): Promise<void> {
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const data: StoreFileShape = {
-      version: 1,
-      activeId: this.activeId,
-      accounts: this.records,
-    };
-    const rand = Math.random().toString(36).slice(2, 8);
-    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${rand}`;
-    await fs.writeFile(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-    await fs.rename(tmp, this.filePath);
+  private persist(): Promise<void> {
+    const run = this.persistChain.then(async () => {
+      await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+      const data: StoreFileShape = {
+        version: 1,
+        activeId: this.activeId,
+        accounts: this.records.map((r) => ({ ...r })),
+      };
+      const rand = Math.random().toString(36).slice(2, 8);
+      const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${rand}`;
+      await fs.writeFile(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+      await fs.rename(tmp, this.filePath);
+    });
+    this.persistChain = run.catch(() => undefined);
+    return run;
   }
 
   private encryptToken(token: string): { tokenEncB64: string; encrypted: boolean } {

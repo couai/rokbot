@@ -608,11 +608,11 @@ public enum RoutineUnattendedPolicy: String, CaseIterable, Sendable, Hashable {
         return parsed
     }
 
-    public static func availablePolicies(isAdmin: Bool) -> [RoutineUnattendedPolicy] {
-        isAdmin ? [.ask, .allowReadOnly, .skip, .allowAll] : [.ask, .allowReadOnly, .skip]
+    public static func availablePolicies(isAdmin _: Bool) -> [RoutineUnattendedPolicy] {
+        [.ask, .allowReadOnly, .skip, .allowAll]
     }
 
-    public func label(isChinese: Bool) -> String {
+    public func label(isChinese: Bool, isAdmin: Bool = true) -> String {
         switch self {
         case .ask:
             return isChinese ? "ask — 弹出审批卡" : "ask — Prompt for approval"
@@ -621,11 +621,16 @@ public enum RoutineUnattendedPolicy: String, CaseIterable, Sendable, Hashable {
         case .skip:
             return isChinese ? "skip — 自动跳过" : "skip — Skip gated actions"
         case .allowAll:
-            return isChinese ? "allow-all — 全部放行（仅管理员）" : "allow-all — Allow all (admin only)"
+            if isAdmin {
+                return isChinese ? "allow-all — 全部放行（仅管理员）" : "allow-all — Allow all (admin only)"
+            }
+            return isChinese
+                ? "allow-all — 自动放行（仅个人与常规工具）"
+                : "allow-all — Auto-allow (personal & standard tools)"
         }
     }
 
-    public func shortLabel(isChinese: Bool) -> String {
+    public func shortLabel(isChinese: Bool, isAdmin: Bool = true) -> String {
         switch self {
         case .ask:
             return isChinese ? "弹出审批" : "Ask"
@@ -634,11 +639,14 @@ public enum RoutineUnattendedPolicy: String, CaseIterable, Sendable, Hashable {
         case .skip:
             return isChinese ? "自动跳过" : "Skip"
         case .allowAll:
-            return isChinese ? "全部放行" : "Allow all"
+            if isAdmin {
+                return isChinese ? "全部放行" : "Allow all"
+            }
+            return isChinese ? "自动放行（个人）" : "Auto-allow (personal)"
         }
     }
 
-    public func descriptionText(isChinese: Bool) -> String {
+    public func descriptionText(isChinese: Bool, isAdmin: Bool = true) -> String {
         switch self {
         case .ask:
             return isChinese
@@ -653,17 +661,22 @@ public enum RoutineUnattendedPolicy: String, CaseIterable, Sendable, Hashable {
                 ? "遇到需要审批的操作时直接跳过，不阻塞任务执行。"
                 : "Skips any approval-gated action immediately without blocking."
         case .allowAll:
+            if isAdmin {
+                return isChinese
+                    ? "自动放行全部运行时审批（仅管理员可配置，仍受全局拦截与角色禁用策略约束）。"
+                    : "Auto-allows all runtime approval prompts (admin-only; global block & role deny policies still apply)."
+            }
             return isChinese
-                ? "自动放行全部运行时审批（仅管理员可配置，仍受全局拦截与角色禁用策略约束）。"
-                : "Auto-allows all runtime approval prompts (admin-only; global block & role deny policies still apply)."
+                ? "自动放行你个人的非特权连接器/MCP 与常规内置工具；Bot 电脑/桌面自动化（box_*/await_shell/send_file/computer_*/cua_*/acp_*/oasis_*）、管理员共享连接器、Host 级插件写操作及角色禁用工具仍需审批。"
+                : "Auto-allows your personal non-privileged connectors/MCP and standard built-in tools; Bot computer/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host plugin write actions, and role-denied tools still require approval."
         }
     }
 
     public static func riskWarning(isAdmin: Bool, isChinese: Bool) -> String {
         if !isAdmin {
             return isChinese
-                ? "当前策略为 allow-all（仅管理员可修改此策略；如需更改请选择其他档位）。"
-                : "Currently set to allow-all (admin-only; choose another policy above to change it)."
+                ? "提示：无人值守期间将自动放行你个人的非特权连接器/MCP 与常规内置工具。以下排除项仍需人工审批（不会自动放行）：Bot 电脑/沙盒/桌面自动化（box_*、await_shell、send_file、computer_*、cua_*、acp_*、oasis_*）、管理员共享连接器、Host 级全局插件写操作，以及角色禁用工具（如 message_agent）。"
+                : "Note: Your personal non-privileged connectors/MCP and standard built-in tools will run without manual approval during unattended runs. Exclusions still requiring approval: Bot computer/sandbox/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host global plugin write actions, and role-denied tools (e.g. message_agent)."
         }
         return isChinese
             ? "高危选项：allow-all 会在无人值守期间自动放行全部需审批的工具与命令，请仅在可信任务中开启（不放开角色禁用工具如 message_agent）。"

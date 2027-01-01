@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -341,6 +341,56 @@ export interface CodexAppServerOptions {
   callbacks: CodexAppServerCallbacks;
 }
 
+export const MAX_CODEX_STDOUT_BUFFER_CHARS = 16 * 1024 * 1024;
+export const DEFAULT_SUBPROCESS_KILL_GRACE_MS = 1_500;
+
+/**
+ * Gracefully terminates a child process with SIGTERM, escalating to an unref'd
+ * SIGKILL timer if it does not exit within `graceMs` (cleared cleanly on `'exit'`).
+ */
+export function terminateChildWithGrace(
+  child: ChildProcess,
+  graceMs = DEFAULT_SUBPROCESS_KILL_GRACE_MS,
+): void {
+  try {
+    if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+  } catch {
+    // ignore
+  }
+  let exited = child.exitCode != null || child.signalCode != null;
+  if (exited) return;
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  const onExit = () => {
+    exited = true;
+    if (killTimer) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+  };
+  child.once('exit', onExit);
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  if (!exited && child.exitCode == null && child.signalCode == null) {
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      child.removeListener?.('exit', onExit);
+      if (!exited && child.exitCode == null && child.signalCode == null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, graceMs);
+    killTimer.unref?.();
+  } else {
+    child.removeListener?.('exit', onExit);
+  }
+}
+
 function normalizeApprovalResponse(
   res: WorkbenchApprovalDecision | WorkbenchApprovalResponse | undefined,
 ): WorkbenchApprovalResponse {
@@ -355,6 +405,7 @@ function normalizeApprovalResponse(
 export class CodexAppServerClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private buffer = '';
+  private discardingOversizedLine = false;
   private stderrTail = '';
   private nextId = 1;
   private closed = false;
@@ -379,7 +430,21 @@ export class CodexAppServerClient {
       ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     this.proc = child;
+    this.buffer = '';
+    this.discardingOversizedLine = false;
     this.stderrTail = '';
+    child.stdin?.on('error', (err) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EPIPE' && code !== 'ERR_STREAM_DESTROYED') {
+        this.stderrTail = (this.stderrTail + `[stdin error] ${err.message}\n`).slice(-4096);
+      }
+      if (this.proc !== child || this.closed) return;
+      for (const [id, waiter] of this.pending) {
+        clearTimeout(waiter.timer);
+        waiter.reject(err instanceof Error ? err : new Error(String(err)));
+        this.pending.delete(id);
+      }
+    });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => this.handleChunk(chunk));
     child.stderr.setEncoding('utf8');
@@ -401,6 +466,8 @@ export class CodexAppServerClient {
 
   private handleClose(err?: Error): void {
     this.proc = null;
+    this.buffer = '';
+    this.discardingOversizedLine = false;
     for (const [id, waiter] of this.pending) {
       clearTimeout(waiter.timer);
       waiter.reject(err ?? new Error('codex app-server closed'));
@@ -412,14 +479,29 @@ export class CodexAppServerClient {
   }
 
   private handleChunk(chunk: string): void {
-    this.buffer += chunk;
-    if (this.buffer.length > 16 * 1024 * 1024) {
-      this.buffer = '';
-      return;
+    if (this.discardingOversizedLine) {
+      const nlIdx = chunk.indexOf('\n');
+      if (nlIdx < 0) return;
+      this.buffer = chunk.slice(nlIdx + 1);
+      this.discardingOversizedLine = false;
+    } else if (this.buffer.length + chunk.length > MAX_CODEX_STDOUT_BUFFER_CHARS) {
+      const nlIdx = chunk.indexOf('\n');
+      if (nlIdx < 0 || this.buffer.length + nlIdx > MAX_CODEX_STDOUT_BUFFER_CHARS) {
+        this.buffer = '';
+        if (nlIdx < 0) {
+          this.discardingOversizedLine = true;
+          return;
+        }
+        this.buffer = chunk.slice(nlIdx + 1);
+      } else {
+        this.buffer += chunk;
+      }
+    } else {
+      this.buffer += chunk;
     }
     let idx: number;
     while ((idx = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, idx).trim();
+      const line = idx > MAX_CODEX_STDOUT_BUFFER_CHARS ? '' : this.buffer.slice(0, idx).trim();
       this.buffer = this.buffer.slice(idx + 1);
       if (!line) continue;
       let msg: Record<string, unknown>;
@@ -450,6 +532,10 @@ export class CodexAppServerClient {
           params: (msg.params ?? {}) as Record<string, unknown>,
         });
       }
+    }
+    if (this.buffer.length > MAX_CODEX_STDOUT_BUFFER_CHARS) {
+      this.buffer = '';
+      this.discardingOversizedLine = true;
     }
   }
 
@@ -575,12 +661,18 @@ export class CodexAppServerClient {
   }
 
   private send(payload: Record<string, unknown>): void {
-    if (!this.proc || this.proc.stdin.destroyed) return;
-    this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    const stdin = this.proc?.stdin;
+    if (!this.proc || !stdin || !stdin.writable || stdin.destroyed) return;
+    try {
+      stdin.write(`${JSON.stringify(payload)}\n`);
+    } catch {
+      // ignore synchronous write error on closing pipe
+    }
   }
 
   request(method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<unknown> {
-    if (!this.proc || this.proc.stdin.destroyed) {
+    const stdin = this.proc?.stdin;
+    if (!this.proc || !stdin || !stdin.writable || stdin.destroyed) {
       return Promise.reject(new Error('codex app-server is not running'));
     }
     const id = this.nextId++;
@@ -590,7 +682,13 @@ export class CodexAppServerClient {
         reject(new Error(`codex app-server request timed out: ${method}`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.send({ id, method, params });
+      try {
+        stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -663,6 +761,8 @@ export class CodexAppServerClient {
 
   close(): void {
     this.closed = true;
+    this.buffer = '';
+    this.discardingOversizedLine = false;
     const p = this.proc;
     this.proc = null;
     for (const [id, waiter] of this.pending) {
@@ -670,12 +770,8 @@ export class CodexAppServerClient {
       waiter.reject(new Error('codex app-server closed'));
       this.pending.delete(id);
     }
-    if (p && !p.killed) {
-      try {
-        p.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+    if (p) {
+      terminateChildWithGrace(p);
     }
   }
 }

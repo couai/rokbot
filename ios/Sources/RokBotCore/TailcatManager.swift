@@ -96,6 +96,7 @@ public actor TailcatTunnelManager {
     private var fallbackActive: Bool = false
     private var nextRecoveryAllowedAt: Date = .distantPast
     private var activationInFlight: Bool = false
+    private var stopGeneration: UInt64 = 0
 
     public init(runtime: (any TailcatNativeRuntime)? = nil, secrets: any SecretStore = KeychainStore()) {
         self.runtimeOverride = runtime
@@ -242,7 +243,10 @@ public actor TailcatTunnelManager {
         link: String,
         timeoutSeconds: TimeInterval = 8,
         probe: @Sendable (URL) async -> Bool
-    ) async -> (localURL: URL, status: TailcatTunnelStatus?)? {
+    ) async throws -> (localURL: URL, status: TailcatTunnelStatus?)? {
+        let entryStopGeneration = stopGeneration
+        try Task.checkCancellation()
+
         let runtime = resolvedRuntime()
         guard runtime.isAvailable,
               let normalized = Self.normalizeLink(link) else {
@@ -259,10 +263,16 @@ public actor TailcatTunnelManager {
            let existingHandle = activeHandle,
            activeLink == normalized {
             let status = runtime.tunnelStatus(handle: existingHandle)
-            if status?.listening == true, await probe(existingURL) {
-                fallbackActive = false
-                nextRecoveryAllowedAt = .distantPast
-                return (existingURL, status)
+            if status?.listening == true {
+                let probeHealthy = await probe(existingURL)
+                if stopGeneration != entryStopGeneration || Task.isCancelled {
+                    throw CancellationError()
+                }
+                if probeHealthy {
+                    fallbackActive = false
+                    nextRecoveryAllowedAt = .distantPast
+                    return (existingURL, status)
+                }
             }
         }
 
@@ -272,6 +282,10 @@ public actor TailcatTunnelManager {
             return nil
         }
 
+        if stopGeneration != entryStopGeneration || Task.isCancelled {
+            throw CancellationError()
+        }
+
         let started = runtime.startTunnel(configJSON: configJSON)
         guard started.handle > 0,
               started.status?.listening == true,
@@ -279,15 +293,32 @@ public actor TailcatTunnelManager {
             if started.handle > 0 {
                 runtime.stopTunnel(handle: started.handle)
             }
+            if stopGeneration != entryStopGeneration || Task.isCancelled {
+                throw CancellationError()
+            }
             markFallbackActive(cooldownSeconds: 20)
             return nil
+        }
+
+        if stopGeneration != entryStopGeneration || Task.isCancelled {
+            runtime.stopTunnel(handle: started.handle)
+            throw CancellationError()
         }
 
         let deadline = Date().addingTimeInterval(max(1.5, timeoutSeconds))
         var healthy = false
         var latestStatus = started.status
         while Date() < deadline {
-            if await probe(localURL) {
+            if stopGeneration != entryStopGeneration || Task.isCancelled {
+                runtime.stopTunnel(handle: started.handle)
+                throw CancellationError()
+            }
+            let probeHealthy = await probe(localURL)
+            if stopGeneration != entryStopGeneration || Task.isCancelled {
+                runtime.stopTunnel(handle: started.handle)
+                throw CancellationError()
+            }
+            if probeHealthy {
                 healthy = true
                 latestStatus = runtime.tunnelStatus(handle: started.handle) ?? latestStatus
                 break
@@ -302,7 +333,21 @@ public actor TailcatTunnelManager {
             }
             let remaining = deadline.timeIntervalSinceNow
             if remaining <= 0.1 { break }
-            try? await Task.sleep(nanoseconds: UInt64(min(0.4, remaining) * 1_000_000_000))
+            do {
+                try await Task.sleep(nanoseconds: UInt64(min(0.4, remaining) * 1_000_000_000))
+            } catch {
+                runtime.stopTunnel(handle: started.handle)
+                throw CancellationError()
+            }
+            if stopGeneration != entryStopGeneration || Task.isCancelled {
+                runtime.stopTunnel(handle: started.handle)
+                throw CancellationError()
+            }
+        }
+
+        if stopGeneration != entryStopGeneration || Task.isCancelled {
+            runtime.stopTunnel(handle: started.handle)
+            throw CancellationError()
         }
 
         guard healthy else {
@@ -325,6 +370,7 @@ public actor TailcatTunnelManager {
     }
 
     public func stop() {
+        stopGeneration &+= 1
         let runtime = resolvedRuntime()
         let old = activeHandle
         activeHandle = nil

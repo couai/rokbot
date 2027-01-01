@@ -1,4 +1,4 @@
-import PDFKit
+@preconcurrency import PDFKit
 import QuickLook
 import RokBotCore
 import SwiftUI
@@ -385,25 +385,19 @@ private struct PDFKitViewRepresentable: UIViewRepresentable {
         pdfView.displayDirection = .vertical
         pdfView.usePageViewController(false)
         pdfView.backgroundColor = .clear
-        if let doc = PDFDocument(url: url) {
-            pdfView.document = doc
-            DispatchQueue.main.async {
-                totalPages = doc.pageCount
-                currentPage = doc.pageCount > 0 ? 1 : 0
-            }
-        }
         context.coordinator.observe(pdfView)
+        context.coordinator.loadDocument(from: url, into: pdfView)
         return pdfView
     }
 
     func updateUIView(_ pdfView: PDFView, context: Context) {
-        if pdfView.document?.documentURL != url, let doc = PDFDocument(url: url) {
-            pdfView.document = doc
-            DispatchQueue.main.async {
-                totalPages = doc.pageCount
-                currentPage = doc.pageCount > 0 ? 1 : 0
-            }
-        }
+        context.coordinator.loadDocument(from: url, into: pdfView)
+    }
+
+    static func dismantleUIView(_ pdfView: PDFView, coordinator: Coordinator) {
+        coordinator.cancelLoad()
+        coordinator.stopObserving()
+        pdfView.document = nil
     }
 
     @MainActor
@@ -411,13 +405,68 @@ private struct PDFKitViewRepresentable: UIViewRepresentable {
         @Binding var currentPage: Int
         @Binding var totalPages: Int
         nonisolated(unsafe) private var token: NSObjectProtocol?
+        private var loadTask: Task<Void, Never>?
+        private var requestedURL: URL?
+        private var loadGeneration: UInt64 = 0
 
         init(currentPage: Binding<Int>, totalPages: Binding<Int>) {
             _currentPage = currentPage
             _totalPages = totalPages
         }
 
+        func loadDocument(from url: URL, into pdfView: PDFView) {
+            if requestedURL == url, (pdfView.document?.documentURL == url || loadTask != nil) {
+                return
+            }
+            cancelLoad()
+            requestedURL = url
+            loadGeneration &+= 1
+            let expectedGeneration = loadGeneration
+            if pdfView.document != nil {
+                pdfView.document = nil
+            }
+            loadTask = Task.detached(priority: .userInitiated) { [weak self, weak pdfView] in
+                guard !Task.isCancelled else { return }
+                let parsedDocument = PDFDocument(url: url)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          let pdfView,
+                          !Task.isCancelled,
+                          self.requestedURL == url,
+                          self.loadGeneration == expectedGeneration else {
+                        return
+                    }
+                    self.loadTask = nil
+                    if let parsedDocument {
+                        pdfView.document = parsedDocument
+                        self.totalPages = parsedDocument.pageCount
+                        self.currentPage = parsedDocument.pageCount > 0 ? 1 : 0
+                    } else {
+                        pdfView.document = nil
+                        self.totalPages = 0
+                        self.currentPage = 0
+                    }
+                }
+            }
+        }
+
+        func cancelLoad() {
+            loadGeneration &+= 1
+            loadTask?.cancel()
+            loadTask = nil
+            requestedURL = nil
+        }
+
+        func stopObserving() {
+            if let token {
+                NotificationCenter.default.removeObserver(token)
+                self.token = nil
+            }
+        }
+
         func observe(_ pdfView: PDFView) {
+            stopObserving()
             token = NotificationCenter.default.addObserver(
                 forName: .PDFViewPageChanged,
                 object: pdfView,
@@ -437,6 +486,7 @@ private struct PDFKitViewRepresentable: UIViewRepresentable {
         }
 
         deinit {
+            loadTask?.cancel()
             if let token {
                 NotificationCenter.default.removeObserver(token)
             }
@@ -526,12 +576,15 @@ struct DoubleSandboxedHTMLWebView: UIViewRepresentable {
     }
 
     private func loadSandboxed(into webView: WKWebView, coordinator: Coordinator) {
+        let bgColor = isDark
+            ? UIColor(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x14 / 255.0, alpha: 1.0)
+            : UIColor(red: 0xFC / 255.0, green: 0xFC / 255.0, blue: 0xFC / 255.0, alpha: 1.0)
         webView.isOpaque = true
-        webView.backgroundColor = .white
-        webView.scrollView.backgroundColor = .white
+        webView.backgroundColor = bgColor
+        webView.scrollView.backgroundColor = bgColor
         let wrapped = DoubleSandboxedHTMLBuilder.buildOuterDocument(
             innerHTML: rawHTML,
-            isDark: false,
+            isDark: isDark,
             previewScale: scaleToFitPreview
         )
         if coordinator.lastLoadedHTML != wrapped {
@@ -550,14 +603,13 @@ struct DoubleSandboxedHTMLWebView: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
-            let urlStr = navigationAction.request.url?.absoluteString ?? ""
-            let isPreviewOrigin = urlStr.hasPrefix("https://rokbot-preview.local")
-            if navigationAction.targetFrame?.isMainFrame == false &&
-                (urlStr == "about:srcdoc" || urlStr == "about:blank" || urlStr.isEmpty || isPreviewOrigin) {
-                decisionHandler(.allow)
-                return
-            }
-            if allowInitialLoad && (urlStr == "about:blank" || urlStr == "about:srcdoc" || urlStr.isEmpty || isPreviewOrigin) {
+            let url = navigationAction.request.url
+            let allowed = DoubleSandboxedPreviewPolicy.shouldAllowNavigation(
+                url: url,
+                isMainFrame: navigationAction.targetFrame?.isMainFrame,
+                allowInitialLoad: allowInitialLoad
+            )
+            if allowed {
                 if navigationAction.targetFrame?.isMainFrame == true {
                     allowInitialLoad = false
                 }
@@ -566,92 +618,6 @@ struct DoubleSandboxedHTMLWebView: UIViewRepresentable {
             }
             decisionHandler(.cancel)
         }
-    }
-}
-
-enum DoubleSandboxedHTMLBuilder {
-    static let strictCSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'"
-
-    static let webRTCWipeScript = """
-    <script>
-    (function(){
-      try {
-        var noop = function(){ throw new Error('Disabled in sandbox'); };
-        ['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCSessionDescription','RTCIceCandidate'].forEach(function(k){
-          try { Object.defineProperty(window, k, { value: undefined, configurable: false, writable: false }); } catch(e) { window[k] = undefined; }
-        });
-        if (navigator) {
-          try { Object.defineProperty(navigator, 'mediaDevices', { value: undefined, configurable: false }); } catch(e) {}
-          try { navigator.getUserMedia = noop; navigator.webkitGetUserMedia = noop; } catch(e) {}
-        }
-      } catch(e) {}
-    })();
-    </script>
-    """
-
-    static func buildOuterDocument(innerHTML: String, isDark: Bool, previewScale: Bool = false) -> String {
-        let bg = isDark ? "#141414" : "#FCFCFC"
-        let fg = isDark ? "#F5F5F7" : "#141414"
-        let hasShell = innerHTML.range(of: #"(?i)<!doctype|<html\b"#, options: .regularExpression) != nil
-        let innerBody: String
-        if hasShell {
-            let cspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(strictCSP)\">"
-            if let headRange = innerHTML.range(of: #"(?i)<head[^>]*>"#, options: .regularExpression) {
-                var patched = innerHTML
-                patched.insert(contentsOf: cspMeta + webRTCWipeScript, at: headRange.upperBound)
-                innerBody = patched
-            } else {
-                innerBody = cspMeta + webRTCWipeScript + innerHTML
-            }
-        } else {
-            innerBody = """
-            <!doctype html>
-            <html data-theme="\(isDark ? "dark" : "light")">
-            <head>
-            <meta charset="utf-8">
-            <meta name="viewport" content="width=device-width,initial-scale=1">
-            <meta http-equiv="Content-Security-Policy" content="\(strictCSP)">
-            <style>html,body{margin:0;padding:12px;background:\(bg);color:\(fg);font-family:-apple-system,system-ui,sans-serif;}</style>
-            \(webRTCWipeScript)
-            </head>
-            <body>\(innerHTML)</body>
-            </html>
-            """
-        }
-        let escapedSrcDoc = escapeHTMLAttribute(innerBody)
-        let previewStyle = previewScale
-            ? "transform:scale(0.65);transform-origin:top left;width:153.85%;height:153.85%;"
-            : "width:100%;height:100%;"
-
-        return """
-        <!doctype html>
-        <html>
-        <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; child-src 'self' about: data: blob:; frame-src 'self' about: data: blob:;">
-        <style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:\(bg);}iframe{border:0;\(previewStyle)}</style>
-        </head>
-        <body>
-        <iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="\(escapedSrcDoc)"></iframe>
-        </body>
-        </html>
-        """
-    }
-
-    static func escapeHTMLAttribute(_ raw: String) -> String {
-        var out = ""
-        out.reserveCapacity(raw.count + raw.count / 10)
-        for ch in raw {
-            switch ch {
-            case "&": out += "&amp;"
-            case "\"": out += "&quot;"
-            case "<": out += "&lt;"
-            case ">": out += "&gt;"
-            default: out.append(ch)
-            }
-        }
-        return out
     }
 }
 
@@ -1620,12 +1586,19 @@ struct CanvasInteractiveSheet: View {
             return nil
         }()
         guard let rawPath else { return nil }
-        if let direct = URL(string: rawPath), direct.scheme != nil {
-            return direct
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let direct = URL(string: trimmed), direct.scheme != nil {
+            return WebViewURLPolicy.safeExternalBrowserURL(direct)
         }
         guard let base else { return nil }
-        let normalized = rawPath.hasPrefix("/") ? rawPath : "/\(rawPath)"
-        return URL(string: normalized, relativeTo: base)?.absoluteURL
+        let normalized = trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)"
+        // Reject protocol-relative "//host/..." paths so relative resolution cannot pivot hosts.
+        guard !normalized.hasPrefix("//"),
+              let resolved = URL(string: normalized, relativeTo: base)?.absoluteURL else {
+            return nil
+        }
+        return WebViewURLPolicy.safeExternalBrowserURL(resolved)
     }
 
     private func copyPublicLink() async {
@@ -1636,7 +1609,8 @@ struct CanvasInteractiveSheet: View {
     }
 
     private func openCanvasInSafari() async {
-        guard let url = await resolveCanvasExternalURL() else { return }
+        guard let candidate = await resolveCanvasExternalURL(),
+              let url = WebViewURLPolicy.safeExternalBrowserURL(candidate) else { return }
         RokBotHaptics.tick()
         openURL(url)
     }

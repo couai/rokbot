@@ -29,7 +29,9 @@ import dev.rokbot.app.ui.theme.TimeFormatter
 import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ManageDevicesScreen(
@@ -206,7 +208,10 @@ fun ManageDevicesScreen(
                             .onSuccess {
                                 haptics.confirm()
                                 if (dev.isCurrent) {
-                                    onCurrentDeviceRevoked()
+                                    withContext(NonCancellable) {
+                                        repository.unpairCurrentHost()
+                                        onCurrentDeviceRevoked()
+                                    }
                                 } else {
                                     Toast.makeText(context, if (isZh) "已撤销设备" else "Device revoked", Toast.LENGTH_SHORT).show()
                                     reload()

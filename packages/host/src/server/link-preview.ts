@@ -4,10 +4,15 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import type { LinkPreview } from '@rokbot/protocol';
 import { badRequest } from '../util/http.js';
 import { sha256Hex } from '../util/ids.js';
+
+const gunzipAsync = promisify(zlib.gunzip);
+const inflateAsync = promisify(zlib.inflate);
+const brotliDecompressAsync = promisify(zlib.brotliDecompress);
 
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 64;
@@ -349,19 +354,19 @@ export class LinkPreviewService {
     return path.join(this.cacheDir, `${sha256Hex(normalizedUrl)}.json`);
   }
 
-  private readCache(normalizedUrl: string): LinkPreview | null {
+  private async readCache(normalizedUrl: string): Promise<LinkPreview | null> {
     const fp = this.cachePathFor(normalizedUrl);
-    if (!fs.existsSync(fp)) return null;
     try {
-      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as { expiresAt: number; preview: LinkPreview };
+      const raw = await fs.promises.readFile(fp, 'utf8');
+      const parsed = JSON.parse(raw) as { expiresAt: number; preview: LinkPreview };
       if (!parsed || typeof parsed.expiresAt !== 'number' || Date.now() >= parsed.expiresAt) {
-        fs.unlinkSync(fp);
+        await fs.promises.unlink(fp).catch(() => {});
         return null;
       }
       // Touch mtime for LRU
       try {
         const nowSec = Date.now() / 1000;
-        fs.utimesSync(fp, nowSec, nowSec);
+        await fs.promises.utimes(fp, nowSec, nowSec);
       } catch {
         // ignore mtime touch failures
       }
@@ -523,6 +528,7 @@ export class LinkPreviewService {
           port: targetUrl.port || (isHttps ? 443 : 80),
           path: `${targetUrl.pathname}${targetUrl.search}`,
           method: 'GET',
+          agent: false,
           headers,
           timeout: opts.timeoutMs,
           lookup: (_hostname, options, cb) => {
@@ -597,7 +603,7 @@ export class LinkPreviewService {
       referer,
     });
     if (!res || res.statusCode < 200 || res.statusCode >= 300 || res.body.length === 0) return null;
-    const body = this.decompressBody(res.body, res.contentEncoding, maxBytes);
+    const body = await this.decompressBody(res.body, res.contentEncoding, maxBytes);
     if (!body || body.length === 0) return null;
     const mime = res.contentType.split(';')[0]!.trim().toLowerCase();
     if (mime === 'image/svg+xml' || !ALLOWED_IMAGE_MIME_RE.test(mime)) return null;
@@ -619,13 +625,15 @@ export class LinkPreviewService {
     return `data:${normalizedMime};base64,${body.toString('base64')}`;
   }
 
-  private decompressBody(raw: Buffer, contentEncoding: string, maxBytes: number): Buffer | null {
+  private async decompressBody(raw: Buffer, contentEncoding: string, maxBytes: number): Promise<Buffer | null> {
     try {
       let out = raw;
       if (contentEncoding.includes('gzip')) {
-        out = zlib.gunzipSync(raw, { maxOutputLength: maxBytes * 2 });
+        out = await gunzipAsync(raw, { maxOutputLength: maxBytes * 2 });
       } else if (contentEncoding.includes('deflate')) {
-        out = zlib.inflateSync(raw, { maxOutputLength: maxBytes * 2 });
+        out = await inflateAsync(raw, { maxOutputLength: maxBytes * 2 });
+      } else if (contentEncoding.includes('br')) {
+        out = await brotliDecompressAsync(raw, { maxOutputLength: maxBytes * 2 });
       }
       return out.length > maxBytes * 2 ? null : out;
     } catch {
@@ -660,7 +668,7 @@ export class LinkPreviewService {
     const parsed = validatePreviewUrl(params.url);
     const normalizedUrl = parsed.toString();
 
-    const cached = this.readCache(normalizedUrl);
+    const cached = await this.readCache(normalizedUrl);
     if (cached) {
       return { ok: true, cached: true, preview: cached };
     }
@@ -693,7 +701,7 @@ export class LinkPreviewService {
         if (!mime.includes('text/html') && !mime.includes('application/xhtml+xml')) {
           return null;
         }
-        const decompressed = this.decompressBody(htmlRes.body, htmlRes.contentEncoding, MAX_HTML_BYTES);
+        const decompressed = await this.decompressBody(htmlRes.body, htmlRes.contentEncoding, MAX_HTML_BYTES);
         if (!decompressed) return null;
         const html = this.decodeHtmlBody(decompressed, htmlRes.contentType);
         const meta = parseHtmlMetadata(html, htmlRes.finalUrl);

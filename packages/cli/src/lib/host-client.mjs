@@ -175,11 +175,11 @@ export class HostAdminClient {
   }
 
   async getMediaConfig() {
-    return (await this._fetchJson('/admin/api/voice/config')).data;
+    return (await this._fetchJson('/admin/api/media-config')).data;
   }
 
   async saveMediaConfig(patch) {
-    return (await this._fetchJson('/admin/api/voice/config', { method: 'PUT', body: patch })).data;
+    return (await this._fetchJson('/admin/api/media-config', { method: 'PUT', body: patch })).data;
   }
 
   async getNetwork() {

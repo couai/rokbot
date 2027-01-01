@@ -133,6 +133,7 @@ export class LocalPermissionStore {
   private retiredIds = new Set<string>();
   private grants: LocalToolStandingGrant[] = [];
   private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
   constructor(options: LocalPermissionStoreOptions) {
     this.baseDir = options.baseDir;
@@ -155,33 +156,41 @@ export class LocalPermissionStore {
 
   async load(): Promise<void> {
     if (this.loaded) return;
-    const settings = await readJsonSafe<Partial<SettingsFile>>(this.settingsPath);
-    if (settings && isValidMode(settings.permission)) {
-      this.permission = settings.permission;
-    }
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async () => {
+      const settings = await readJsonSafe<Partial<SettingsFile>>(this.settingsPath);
+      if (settings && isValidMode(settings.permission)) {
+        this.permission = settings.permission;
+      }
 
-    const approvals = await readJsonSafe<Partial<ApprovalsFile>>(this.approvalsPath);
-    if (approvals && Array.isArray(approvals.approvals)) {
-      this.approvals = approvals.approvals.filter(
-        (a): a is LocalToolApprovalRecord =>
-          Boolean(a && typeof a.id === 'string' && typeof a.tool === 'string'),
-      );
-    }
+      const approvals = await readJsonSafe<Partial<ApprovalsFile>>(this.approvalsPath);
+      if (approvals && Array.isArray(approvals.approvals)) {
+        this.approvals = approvals.approvals.filter(
+          (a): a is LocalToolApprovalRecord =>
+            Boolean(a && typeof a.id === 'string' && typeof a.tool === 'string'),
+        );
+      }
 
-    const retirements = await readJsonSafe<Partial<RetirementsFile>>(this.retirementsPath);
-    if (retirements && Array.isArray(retirements.retiredIds)) {
-      this.retiredIds = new Set(retirements.retiredIds.filter((x): x is string => typeof x === 'string'));
-    }
+      const retirements = await readJsonSafe<Partial<RetirementsFile>>(this.retirementsPath);
+      if (retirements && Array.isArray(retirements.retiredIds)) {
+        this.retiredIds = new Set(retirements.retiredIds.filter((x): x is string => typeof x === 'string'));
+      }
 
-    const standing = await readJsonSafe<Partial<StandingGrantsFile>>(this.standingGrantsPath);
-    if (standing && Array.isArray(standing.grants)) {
-      this.grants = standing.grants.filter(
-        (g): g is LocalToolStandingGrant =>
-          Boolean(g && typeof g.id === 'string' && typeof g.tool === 'string'),
-      );
-    }
+      const standing = await readJsonSafe<Partial<StandingGrantsFile>>(this.standingGrantsPath);
+      if (standing && Array.isArray(standing.grants)) {
+        this.grants = standing.grants.filter(
+          (g): g is LocalToolStandingGrant =>
+            Boolean(g && typeof g.id === 'string' && typeof g.tool === 'string'),
+        );
+      }
 
-    this.loaded = true;
+      this.loaded = true;
+    })();
+    try {
+      await this.loadPromise;
+    } finally {
+      this.loadPromise = null;
+    }
   }
 
   private async persistSettings(): Promise<void> {
@@ -331,6 +340,21 @@ export class LocalPermissionStore {
   }
 
   /**
+   * Persistently consumes a one-shot Host approval token (`rokbot-host-approval:*`)
+   * in `retirements.json` so restarting Desktop cannot replay an in-window token.
+   */
+  async consumeHostApprovalToken(id: string): Promise<boolean> {
+    if (!isHostApprovalToken(id)) return false;
+    await this.load();
+    if (this.retiredIds.has(id)) {
+      return false;
+    }
+    this.retiredIds.add(id);
+    await this.persistRetirements();
+    return true;
+  }
+
+  /**
    * Checks permission policy (`ask | always | never`) and consumes a matching one-shot approval if needed.
    */
   async checkAndConsume(req: {
@@ -393,6 +417,7 @@ export class LocalPermissionStore {
       if (a.target && req.target && a.target !== req.target) return false;
       if (a.target && !req.target) return false;
       if (a.appName && req.appName && a.appName.toLowerCase() !== req.appName.toLowerCase()) return false;
+      if (a.appName && !req.appName) return false;
       return true;
     });
     if (matchedApproval) {

@@ -3185,10 +3185,12 @@ export const UsageSettingsPanel: React.FC = () => {
   const reportSeries = report?.series ?? [];
   const optionsMap = report?.options ?? {};
   const byModel = report?.dimensions?.model ?? [];
+  const metricValue = (row: unknown, key: string): number => {
+    const raw = (row as Record<string, unknown>)[key];
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : -1;
+  };
   const activeDimRows = [...(report?.dimensions?.[breakdownDim] ?? [])].sort((a, b) => {
-    const va = Number((a as Record<string, unknown>)[sortBy] ?? -1);
-    const vb = Number((b as Record<string, unknown>)[sortBy] ?? -1);
-    return vb - va;
+    return metricValue(b, sortBy) - metricValue(a, sortBy);
   });
   const totalTok = totals.total ?? 0;
   const maxActiveRow = Math.max(1, ...activeDimRows.map((r) => r.total));

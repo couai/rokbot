@@ -12,6 +12,7 @@ import {
   runOasisAction,
 } from '../oasis-browser.js';
 import { compileVmprintPdf, type VmprintMargins, type VmprintPageSize, type VmprintPreset } from '../vmprint-doc.js';
+import { hasForbiddenHiddenSegment } from './exec-box-cua.js';
 import { BOX_UNCONFIGURED_MSG, BOX_DISABLED_MSG } from './policy.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
 
@@ -406,7 +407,7 @@ export async function execPdfBrowserPluginsTool(
         owner.connector.id,
         owner.tool.name,
         args,
-        { userId, role: callerRole },
+        { userId, role: callerRole, agentId },
         opts?.signal,
       );
       if (execOut.authRequired) {
@@ -437,6 +438,10 @@ export async function execPdfBrowserPluginsTool(
       signal: opts?.signal,
       timeoutMs: opts?.timeoutMs,
       readBoxFile: async (boxPath: string, maxBytes: number) => {
+        const normalizedBoxPath = path.posix.normalize(boxPath.replace(/\\/g, '/'));
+        if (hasForbiddenHiddenSegment(boxPath) || hasForbiddenHiddenSegment(normalizedBoxPath)) {
+          return { ok: false, error: 'access to credential or forbidden path is blocked' };
+        }
         const resolvedBox = runner.boxManager.resolveBoxForAgent(convId, userId);
         if (resolvedBox.kind === 'none') {
           return { ok: false, error: BOX_DISABLED_MSG };
@@ -455,7 +460,11 @@ export async function execPdfBrowserPluginsTool(
             let totalRead = 0;
             const maxPages = Math.ceil((maxBytes + 1) / 1048576) + 2;
             for (let page = 0; page < maxPages; page++) {
+              opts?.signal?.throwIfAborted();
               const res = await client.readFileChunk(boxPath, offset, 1048576);
+              if (res.path && hasForbiddenHiddenSegment(res.path)) {
+                return { forbidden: true as const };
+              }
               const chunk = Buffer.from(res.data ?? '', 'base64');
               if (chunk.length > 0) {
                 totalRead += chunk.length;
@@ -474,6 +483,9 @@ export async function execPdfBrowserPluginsTool(
           if (readRes.missing) {
             return { ok: false, error: BOX_UNCONFIGURED_MSG };
           }
+          if ('forbidden' in readRes.value && readRes.value.forbidden) {
+            return { ok: false, error: 'access to credential or forbidden path is blocked' };
+          }
           if (readRes.value.tooLarge) {
             return {
               ok: false,
@@ -486,6 +498,9 @@ export async function execPdfBrowserPluginsTool(
             fileName: path.posix.basename(boxPath.replace(/\\/g, '/')) || 'image',
           };
         } catch (err) {
+          if (opts?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            throw err;
+          }
           return {
             ok: false,
             error: err instanceof Error ? err.message : String(err),

@@ -57,9 +57,14 @@ import {
 import { usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
 import { useViewportMediaVisible } from '@/lib/viewport-lazy';
 import { useRosterStore } from '@/stores/roster-store';
-import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
+import {
+  registerWorkspaceCacheCleaner,
+  selectEffectiveTheme,
+  useSessionStore,
+} from '@/stores/session-store';
 import { useUiStore, type RightPanelTab, type SettingsAnchor } from '@/stores/ui-store';
 import { api } from '@/transport/api-client';
+import { openHostAdminUrl } from '@/transport/desktop-bridge';
 import { Modal } from '@/components/common/Modal';
 import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
 import { renderTextWithBotChips } from './InlineBotChip';
@@ -111,38 +116,53 @@ export function normalizeCodeLanguage(raw: string): string {
   return LANG_ALIASES[cleaned] ?? cleaned;
 }
 
+interface MarkdownFenceState {
+  char: string;
+  len: number;
+}
+
+function stepMarkdownFenceState(trimmed: string, fence: MarkdownFenceState): boolean {
+  if (!fence.char) {
+    const openFence = /^(```+|~~~+)/.exec(trimmed);
+    if (openFence) {
+      const marker = openFence[1]![0]!;
+      const info = trimmed.slice(openFence[1]!.length);
+      if (marker !== '`' || !info.includes('`')) {
+        fence.char = marker;
+        fence.len = openFence[1]!.length;
+        return true;
+      }
+    }
+    return false;
+  }
+  const closeRe = fence.char === '`' ? /^(`+)\s*$/ : /^(~+)\s*$/;
+  const closeFence = closeRe.exec(trimmed);
+  if (closeFence && closeFence[1]!.length >= fence.len) {
+    fence.char = '';
+    fence.len = 0;
+  }
+  return true;
+}
+
 /** Closes any unclosed fenced code block during live streaming so syntax highlighting stays clean. */
 export function normalizeStreamingMarkdown(content: string, streaming: boolean): string {
   if (!streaming || !content) return content;
-  const lines = content.split('\n');
-  let inFence = false;
-  let fenceMarker = '';
-  let fenceLen = 0;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!inFence) {
-      const openFence = /^(```+|~~~+)/.exec(trimmed);
-      if (openFence) {
-        const marker = openFence[1]![0]!;
-        const info = trimmed.slice(openFence[1]!.length);
-        if (marker !== '`' || !info.includes('`')) {
-          inFence = true;
-          fenceMarker = marker;
-          fenceLen = openFence[1]!.length;
-        }
-      }
-    } else {
-      const closeRe = fenceMarker === '`' ? /^(`+)\s*$/ : /^(~+)\s*$/;
-      const closeFence = closeRe.exec(trimmed);
-      if (closeFence && closeFence[1]!.length >= fenceLen) {
-        inFence = false;
-        fenceMarker = '';
-        fenceLen = 0;
-      }
+  const fence: MarkdownFenceState = { char: '', len: 0 };
+  const n = content.length;
+  let lineStart = 0;
+  while (lineStart <= n) {
+    const nlIdx = content.indexOf('\n', lineStart);
+    const lineEnd = nlIdx < 0 ? n : nlIdx;
+    // Fast-path: fences start with up to 3 spaces/tabs followed by ``` or ~~~ (unless closing an open fence)
+    if (fence.char || content.includes('```', lineStart) || content.includes('~~~', lineStart)) {
+      const trimmed = content.slice(lineStart, lineEnd).trim();
+      stepMarkdownFenceState(trimmed, fence);
     }
+    if (nlIdx < 0) break;
+    lineStart = nlIdx + 1;
   }
-  if (inFence && fenceMarker && fenceLen >= 3) {
-    return `${content}\n${fenceMarker.repeat(fenceLen)}`;
+  if (fence.char && fence.len >= 3) {
+    return `${content}\n${fence.char.repeat(fence.len)}`;
   }
   return content;
 }
@@ -203,10 +223,10 @@ function matchThinkOpenTag(raw: string, start: number): { end: number; closeTag:
   return null;
 }
 
-function matchThinkCloseTag(raw: string, start: number): number | null {
+function matchThinkCloseTag(raw: string, start: number): { end: number; closeTag: string } | null {
   const lower = raw.slice(start, start + MAX_THINK_OPEN_TAG_LEN).toLowerCase();
   for (const [, close] of THINK_SPECIAL_DELIMITERS) {
-    if (lower.startsWith(close)) return start + close.length;
+    if (lower.startsWith(close)) return { end: start + close.length, closeTag: close };
   }
   if (!lower.startsWith('</')) return null;
   for (const tag of THINK_XML_TAGS) {
@@ -214,25 +234,33 @@ function matchThinkCloseTag(raw: string, start: number): number | null {
     if (!lower.startsWith(stem)) continue;
     let p = stem.length;
     while (p < lower.length && isThinkAttrWs(lower[p]!)) p += 1;
-    if (lower[p] === '>') return start + p + 1;
+    if (lower[p] === '>') return { end: start + p + 1, closeTag: `</${tag}>` };
   }
   return null;
 }
 
-function findThinkCloseTag(raw: string, fromIndex: number, closeTag: string): { start: number; end: number } | null {
-  const lower = raw.toLowerCase();
+const THINK_ANY_TAG_RE =
+  /<\/?(?:think|thinking|thought|reasoning|antthinking|inner_monologue|reflection|scratchpad)(?:[\s>]|$)|<\|(?:\/?thought|\/?think|begin_of_thought|end_of_thought)\|>/i;
+const THINK_CLOSE_TAG_RE =
+  /<\/(?:think|thinking|thought|reasoning|antthinking|inner_monologue|reflection|scratchpad)(?:[\s>]|$)|<\|(?:\/thought|\/think|end_of_thought)\|>/i;
+
+function findThinkCloseTag(
+  rawLower: string,
+  fromIndex: number,
+  closeTag: string,
+): { start: number; end: number } | null {
   if (closeTag.startsWith('<|')) {
-    const idx = lower.indexOf(closeTag, fromIndex);
+    const idx = rawLower.indexOf(closeTag, fromIndex);
     return idx >= 0 ? { start: idx, end: idx + closeTag.length } : null;
   }
   const stem = closeTag.slice(0, -1);
   let searchFrom = fromIndex;
-  while (searchFrom < lower.length) {
-    const idx = lower.indexOf(stem, searchFrom);
+  while (searchFrom < rawLower.length) {
+    const idx = rawLower.indexOf(stem, searchFrom);
     if (idx < 0) return null;
     let p = idx + stem.length;
-    while (p < lower.length && isThinkAttrWs(lower[p]!)) p += 1;
-    if (lower[p] === '>') return { start: idx, end: p + 1 };
+    while (p < rawLower.length && isThinkAttrWs(rawLower[p]!)) p += 1;
+    if (rawLower[p] === '>') return { start: idx, end: p + 1 };
     searchFrom = idx + 1;
   }
   return null;
@@ -246,15 +274,24 @@ function findThinkCloseTag(raw: string, fromIndex: number, closeTag: string): { 
  * code fences and inline code spans.
  */
 export function stripThinkingTags(raw: string): string {
-  if (!raw || !raw.includes('<')) return raw;
-  let out = '';
+  if (!raw || !raw.includes('<') || !THINK_ANY_TAG_RE.test(raw)) return raw;
+  const outParts: string[] = [];
+  let lastCopied = 0;
   let i = 0;
   const n = raw.length;
-  let inFenceChar = '';
-  let inFenceLen = 0;
+  let rawLower: string | null = null;
+  const fence: MarkdownFenceState = { char: '', len: 0 };
   let inlineBackticks = 0;
   let atLineStart = true;
   let seenClosedBlock = false;
+  let outEndsWithNewline = true;
+
+  const appendSlice = (start: number, end: number) => {
+    if (end <= start) return;
+    outParts.push(raw.slice(start, end));
+    const lastCh = raw[end - 1];
+    outEndsWithNewline = lastCh === '\n' || lastCh === '\r';
+  };
 
   while (i < n) {
     if (atLineStart) {
@@ -268,27 +305,29 @@ export function stripThinkingTags(raw: string): string {
         if (flen >= 3) {
           const nlIdx = raw.indexOf('\n', fe);
           const lineEnd = nlIdx < 0 ? n : nlIdx + 1;
-          if (!inFenceChar) {
-            inFenceChar = fc;
-            inFenceLen = flen;
+          if (!fence.char) {
+            fence.char = fc;
+            fence.len = flen;
             inlineBackticks = 0;
-          } else if (inFenceChar === fc && flen >= inFenceLen && !raw.slice(fe, lineEnd).trim()) {
-            inFenceChar = '';
-            inFenceLen = 0;
+          } else if (fence.char === fc && flen >= fence.len && !raw.slice(fe, lineEnd).trim()) {
+            fence.char = '';
+            fence.len = 0;
           }
-          out += raw.slice(i, lineEnd);
           i = lineEnd;
           atLineStart = true;
+          outEndsWithNewline = true;
           continue;
         }
       }
     }
 
     const ch = raw[i]!;
-    if (inFenceChar) {
-      out += ch;
-      atLineStart = ch === '\n' || ch === '\r';
-      i += 1;
+    if (fence.char) {
+      const nlIdx = raw.indexOf('\n', i);
+      const lineEnd = nlIdx < 0 ? n : nlIdx + 1;
+      i = lineEnd;
+      atLineStart = true;
+      outEndsWithNewline = true;
       continue;
     }
 
@@ -298,8 +337,8 @@ export function stripThinkingTags(raw: string): string {
       const count = end - i;
       if (inlineBackticks === 0) inlineBackticks = count;
       else if (inlineBackticks === count) inlineBackticks = 0;
-      out += raw.slice(i, end);
       atLineStart = false;
+      outEndsWithNewline = false;
       i = end;
       continue;
     }
@@ -307,45 +346,55 @@ export function stripThinkingTags(raw: string): string {
     if (inlineBackticks === 0 && ch === '<') {
       const openMatch = matchThinkOpenTag(raw, i);
       if (openMatch) {
-        const closeMatch = findThinkCloseTag(raw, openMatch.end, openMatch.closeTag);
+        appendSlice(lastCopied, i);
+        if (rawLower === null) rawLower = raw.toLowerCase();
+        const closeMatch = findThinkCloseTag(rawLower, openMatch.end, openMatch.closeTag);
         if (closeMatch) {
           seenClosedBlock = true;
           let nextIdx = closeMatch.end;
+          const isOutEmpty = outParts.length === 0;
           while (nextIdx < n && isThinkAttrWs(raw[nextIdx]!)) {
-            if (out.length > 0 && out[out.length - 1] !== '\n') break;
+            if (!isOutEmpty && !outEndsWithNewline) break;
             nextIdx += 1;
           }
+          lastCopied = nextIdx;
           i = nextIdx;
-          atLineStart = out.length === 0 || out[out.length - 1] === '\n';
+          atLineStart = isOutEmpty || outEndsWithNewline;
         } else {
+          lastCopied = n;
           i = n;
         }
         continue;
       }
-      const closeEnd = matchThinkCloseTag(raw, i);
-      if (closeEnd !== null) {
-        let nextIdx = closeEnd;
+      const closeMatch = matchThinkCloseTag(raw, i);
+      if (closeMatch !== null) {
+        appendSlice(lastCopied, i);
+        let nextIdx = closeMatch.end;
         if (!seenClosedBlock) {
-          out = '';
+          outParts.length = 0;
+          outEndsWithNewline = true;
           seenClosedBlock = true;
-          inFenceChar = '';
-          inFenceLen = 0;
+          fence.char = '';
+          fence.len = 0;
           inlineBackticks = 0;
           while (nextIdx < n && isThinkAttrWs(raw[nextIdx]!)) {
             nextIdx += 1;
           }
           atLineStart = true;
         }
+        lastCopied = nextIdx;
         i = nextIdx;
         continue;
       }
     }
 
-    out += ch;
     atLineStart = ch === '\n' || ch === '\r';
+    outEndsWithNewline = atLineStart;
     i += 1;
   }
 
+  appendSlice(lastCopied, n);
+  const out = outParts.join('');
   return out.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd();
 }
 
@@ -853,22 +902,102 @@ function mdUrlTransform(url: string): string {
   return defaultUrlTransform(url);
 }
 
-/** Splits long streaming markdown into finalized prefix (outside open fences/math) + live tail. */
-function splitStreamingMarkdownBlocks(markdown: string): [string, string] | null {
-  if (markdown.length <= 1200) return null;
-  const searchFrom = Math.max(0, markdown.length - 400);
-  let splitAt = markdown.lastIndexOf('\n\n', searchFrom);
-  if (splitAt < 400) {
-    splitAt = markdown.lastIndexOf('\n\n');
+const URL_LIKE_DEST_RE = /^(?:<[^>]+>|[a-z][a-z0-9+.-]*:\/\/|mailto:|tel:|\/|\.\.?\/|#)/i;
+const REF_DEF_LINE_RE = /^( {0,3})\[([^\]\n]+)\]:([ \t]+)(\S.*)$/;
+
+/**
+ * Finds the first safe `\n\n` boundary in `text` between `minOffset` and `maxOffset`
+ * outside fenced code blocks, `$$` display math blocks, unclosed thinking tags, and
+ * unescaped candidate link reference definitions. Returns `-1` if none is safe.
+ */
+export function findSafeStreamingSplitEnd(text: string, minOffset: number, maxOffset: number): number {
+  if (maxOffset < minOffset) return -1;
+  const n = text.length;
+  const fence: MarkdownFenceState = { char: '', len: 0 };
+  let inMath = false;
+  let inThinkCloseTag: string | null = null;
+  let inlineBackticks = 0;
+  let hasCandidateRefDef = false;
+  let lineStart = 0;
+
+  while (lineStart <= n && lineStart <= maxOffset) {
+    const nlIdx = text.indexOf('\n', lineStart);
+    const lineEnd = nlIdx < 0 ? n : nlIdx;
+    const line = text.slice(lineStart, lineEnd);
+
+    let isFenceLine = false;
+    if (fence.char || line.includes('```') || line.includes('~~~')) {
+      isFenceLine = stepMarkdownFenceState(line.trim(), fence);
+    }
+
+    if (!isFenceLine) {
+      if (line.includes(']:')) {
+        const m = REF_DEF_LINE_RE.exec(line);
+        if (m) {
+          const dest = m[4]!.trimStart();
+          const firstToken = dest.split(/\s+/)[0] ?? '';
+          if (!URL_LIKE_DEST_RE.test(firstToken)) {
+            hasCandidateRefDef = true;
+          }
+        }
+      }
+      if (line.includes('$$')) {
+        for (let i = 0; i < line.length - 1; i += 1) {
+          if (line[i] === '$' && line[i + 1] === '$' && (i === 0 || line[i - 1] !== '\\')) {
+            inMath = !inMath;
+            i += 1;
+          }
+        }
+      }
+      if (line.includes('<') || line.includes('`')) {
+        for (let i = 0; i < line.length; i += 1) {
+          const ch = line[i]!;
+          if (ch === '`') {
+            let end = i;
+            while (end < line.length && line[end] === '`') end += 1;
+            const count = end - i;
+            if (inlineBackticks === 0) inlineBackticks = count;
+            else if (inlineBackticks === count) inlineBackticks = 0;
+            i = end - 1;
+            continue;
+          }
+          if (inlineBackticks === 0 && ch === '<') {
+            if (!inThinkCloseTag) {
+              const openMatch = matchThinkOpenTag(line, i);
+              if (openMatch) {
+                inThinkCloseTag = openMatch.closeTag;
+                i = openMatch.end - 1;
+              }
+            } else {
+              const closeMatch = matchThinkCloseTag(line, i);
+              if (closeMatch && closeMatch.closeTag === inThinkCloseTag) {
+                inThinkCloseTag = null;
+                i = closeMatch.end - 1;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      nlIdx >= minOffset &&
+      nlIdx <= maxOffset &&
+      nlIdx + 1 < n &&
+      text[nlIdx + 1] === '\n' &&
+      !fence.char &&
+      !inMath &&
+      !inThinkCloseTag &&
+      !hasCandidateRefDef
+    ) {
+      return nlIdx;
+    }
+
+    if (nlIdx < 0) break;
+    lineStart = nlIdx + 1;
   }
-  if (splitAt < 400 || splitAt >= markdown.length - 2) return null;
-  const prefix = markdown.slice(0, splitAt);
-  // Ensure we never split inside an open fenced code block (```) or display math block ($$).
-  const fenceMatches = prefix.match(/^(?:`{3,}|~{3,})/gm);
-  if (fenceMatches && fenceMatches.length % 2 === 1) return null;
-  const mathMatches = prefix.match(/\$\$/g);
-  if (mathMatches && mathMatches.length % 2 === 1) return null;
-  return [prefix, markdown.slice(splitAt + 2)];
+
+  return -1;
 }
 
 /** Segments text into word/grapheme tokens using cached Intl.Segmenter for smooth streaming reveal. */
@@ -1640,6 +1769,74 @@ const MarkdownLinkContextMenu: React.FC<{
   return typeof document !== 'undefined' ? createPortal(node, document.body) : node;
 };
 
+function addSafeOrigin(origins: Set<string>, rawUrl: string | null | undefined): void {
+  if (!rawUrl) return;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      origins.add(u.origin);
+    }
+  } catch {
+    // ignore invalid URLs
+  }
+}
+
+function collectTrustedCanvasOrigins(): Set<string> {
+  const origins = new Set<string>();
+  if (typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol)) {
+    addSafeOrigin(origins, window.location.origin);
+  }
+  const activeAccount = useSessionStore.getState().activeAccount;
+  if (activeAccount) {
+    addSafeOrigin(origins, activeAccount.gatewayUrl);
+    addSafeOrigin(origins, activeAccount.publicServer);
+    addSafeOrigin(origins, activeAccount.tailcatLink);
+  } else {
+    addSafeOrigin(origins, api.transport.getActiveBaseUrl?.());
+    addSafeOrigin(origins, 'http://127.0.0.1:18990');
+  }
+  return origins;
+}
+
+const CANVAS_APP_PATH_RE = /^\/canvas\/app\/([A-Za-z0-9][A-Za-z0-9_-]{2,63})(?:\/|$)/i;
+
+export function extractLocalCanvasId(rawHref: string): string | null {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+
+  const schemeMatch =
+    /^(?:canvas:\/\/|(?:rokbot|rokbot-local|sand):\/\/(?:app\/v\d+\/)?canvas\/)([A-Za-z0-9][A-Za-z0-9_-]{2,63})/i.exec(
+      trimmed,
+    ) || /^#?(cnv-[A-Za-z0-9_-]{2,64})$/i.exec(trimmed);
+  if (schemeMatch?.[1]) {
+    return schemeMatch[1];
+  }
+
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('\\')) {
+    try {
+      const parsed = new URL(trimmed, 'http://local.rokbot.invalid');
+      const m = CANVAS_APP_PATH_RE.exec(parsed.pathname);
+      return m?.[1] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (!collectTrustedCanvasOrigins().has(parsed.origin)) return null;
+      const m = CANVAS_APP_PATH_RE.exec(parsed.pathname);
+      return m?.[1] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 export function routeInAppDeepLink(
   rawHref: string,
   label?: string,
@@ -1667,16 +1864,11 @@ export function routeInAppDeepLink(
     useUiStore.getState().setPendingJumpEntryId(msgEntryId);
     return true;
   }
-  const canvasMatch =
-    /^(?:canvas:\/\/|(?:rokbot|rokbot-local|sand):\/\/(?:app\/v\d+\/)?canvas\/)([A-Za-z0-9][A-Za-z0-9_-]{2,63})/i.exec(
-      trimmed,
-    ) ||
-    /\/canvas\/app\/([A-Za-z0-9][A-Za-z0-9_-]{2,63})/i.exec(trimmed) ||
-    /^#?(cnv-[A-Za-z0-9_-]{2,64})$/i.exec(trimmed);
-  if (canvasMatch?.[1] && typeof window !== 'undefined') {
+  const localCanvasId = extractLocalCanvasId(trimmed);
+  if (localCanvasId && typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent('rokbot:open-canvas', {
-        detail: { canvasId: canvasMatch[1], ...(label ? { title: label } : {}) },
+        detail: { canvasId: localCanvasId, ...(label ? { title: label } : {}) },
       }),
     );
     return true;
@@ -1779,17 +1971,10 @@ export function routeInAppDeepLink(
     return true;
   }
   if (parsed.kind === 'admin') {
-    const base = (
-      useSessionStore.getState().activeAccount?.gatewayUrl ||
-      (typeof window !== 'undefined' ? window.location.origin : '')
-    ).replace(/\/+$/, '');
     const hash = parsed.page
       ? `#/${encodeURIComponent(parsed.page)}${parsed.tab ? `/${encodeURIComponent(parsed.tab)}` : ''}`
-      : '';
-    const targetUrl = `${base}/admin/${hash}`;
-    if (typeof window !== 'undefined') {
-      window.open(targetUrl, '_blank', 'noopener,noreferrer');
-    }
+      : undefined;
+    void openHostAdminUrl(useSessionStore.getState().activeAccount?.gatewayUrl, hash);
     return true;
   }
   if (parsed.kind === 'connectors') {
@@ -1964,6 +2149,7 @@ const HOVER_LINK_PREVIEW_CACHE_MAX = 256;
 const hoverLinkPreviewCache = new Map<string, LinkPreviewData | null>();
 const hoverLinkPreviewInflight = new Map<string, Promise<LinkPreviewData | null>>();
 const originAutoPreviewAttempted = new Map<string, number>();
+let hoverLinkPreviewEpoch = 0;
 const ORIGIN_AUTO_PREVIEW_TTL_MS = 10 * 60_000;
 let hoverActiveFetches = 0;
 const hoverFetchQueue: Array<() => void> = [];
@@ -2005,10 +2191,21 @@ function markOriginAutoPreviewAttempted(origin: string): void {
   originAutoPreviewAttempted.set(origin, Date.now() + ORIGIN_AUTO_PREVIEW_TTL_MS);
 }
 
-export function clearHoverLinkPreviewCacheForTesting(): void {
+export function clearHoverLinkPreviewCache(): void {
+  hoverLinkPreviewEpoch += 1;
   hoverLinkPreviewCache.clear();
   hoverLinkPreviewInflight.clear();
   originAutoPreviewAttempted.clear();
+  while (hoverFetchQueue.length > 0) {
+    const queued = hoverFetchQueue.shift();
+    queued?.();
+  }
+}
+
+registerWorkspaceCacheCleaner(clearHoverLinkPreviewCache);
+
+export function clearHoverLinkPreviewCacheForTesting(): void {
+  clearHoverLinkPreviewCache();
   clearLinkFaviconCacheForTesting();
 }
 
@@ -2042,16 +2239,26 @@ function isDirectVideoUrl(rawUrl: string): boolean {
   }
 }
 
-function runWithHoverLimit<T>(fn: () => Promise<T>): Promise<T> {
+function drainHoverFetchQueue(): void {
+  while (hoverFetchQueue.length > 0 && hoverActiveFetches < MAX_HOVER_CONCURRENCY) {
+    const next = hoverFetchQueue.shift();
+    next?.();
+  }
+}
+
+function runWithHoverLimit<T>(fn: () => Promise<T>, epoch: number, fallback: T): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const start = () => {
+      if (epoch !== hoverLinkPreviewEpoch) {
+        resolve(fallback);
+        return;
+      }
       hoverActiveFetches += 1;
       fn()
         .then(resolve, reject)
         .finally(() => {
           hoverActiveFetches -= 1;
-          const next = hoverFetchQueue.shift();
-          if (next) next();
+          drainHoverFetchQueue();
         });
     };
     if (hoverActiveFetches < MAX_HOVER_CONCURRENCY) {
@@ -2118,26 +2325,40 @@ function fetchHoverLinkPreview(url: string): Promise<LinkPreviewData | null> {
   }
   const existing = hoverLinkPreviewInflight.get(url);
   if (existing) return existing;
-  const p = runWithHoverLimit(() =>
-    api
-      .getLinkPreview(url)
-      .then((res) => {
-        const useful = unwrapLinkPreviewPayload(res);
-        setHoverLinkPreviewCached(url, useful);
-        if (useful?.faviconDataUrl) {
-          const origin = getSafeOrigin(url);
-          if (origin) seedOriginFavicon(origin, useful.faviconDataUrl);
-        }
-        return useful;
-      })
-      .catch(() => {
-        setHoverLinkPreviewCached(url, null);
-        return null;
-      })
-      .finally(() => {
-        hoverLinkPreviewInflight.delete(url);
-      }),
-  );
+  const epoch = hoverLinkPreviewEpoch;
+  const p = runWithHoverLimit(
+    () => {
+      if (epoch !== hoverLinkPreviewEpoch) {
+        return Promise.resolve(null);
+      }
+      return api
+        .getLinkPreview(url)
+        .then((res) => {
+          if (epoch !== hoverLinkPreviewEpoch) {
+            return null;
+          }
+          const useful = unwrapLinkPreviewPayload(res);
+          setHoverLinkPreviewCached(url, useful);
+          if (useful?.faviconDataUrl) {
+            const origin = getSafeOrigin(url);
+            if (origin) seedOriginFavicon(origin, useful.faviconDataUrl);
+          }
+          return useful;
+        })
+        .catch(() => {
+          if (epoch === hoverLinkPreviewEpoch) {
+            setHoverLinkPreviewCached(url, null);
+          }
+          return null;
+        });
+    },
+    epoch,
+    null,
+  ).finally(() => {
+    if (hoverLinkPreviewInflight.get(url) === p) {
+      hoverLinkPreviewInflight.delete(url);
+    }
+  });
   hoverLinkPreviewInflight.set(url, p);
   return p;
 }
@@ -2858,8 +3079,7 @@ const MdA: React.FC<React.AnchorHTMLAttributes<HTMLAnchorElement>> = ({ href, ch
   const isInApp =
     /^(?:rokbot|rokbot-local|grokbot|sand|canvas):\/\//i.test(trimmed) ||
     /^(?:mailto|tel):/i.test(trimmed) ||
-    /\/canvas\/app\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}/i.test(trimmed) ||
-    /^#?cnv-[A-Za-z0-9_-]{2,64}$/i.exec(trimmed) !== null ||
+    extractLocalCanvasId(trimmed) !== null ||
     /^\/(?!\/)/.test(trimmed);
   if (isInApp) {
     const parsedLink = parseRokBotInAppUri(trimmed);
@@ -2992,45 +3212,19 @@ MarkdownBlockRenderer.displayName = 'MarkdownBlockRenderer';
 export function escapeNonUrlLinkReferenceDefinitions(markdown: string): string {
   if (!markdown || !markdown.includes(']:')) return markdown;
   const lines = markdown.split('\n');
-  const urlLikeDestRe = /^(?:<[^>]+>|[a-z][a-z0-9+.-]*:\/\/|mailto:|tel:|\/|\.\.?\/|#)/i;
-  const refDefRe = /^( {0,3})\[([^\]\n]+)\]:([ \t]+)(\S.*)$/;
-
   const candidateLabels = new Set<string>();
-  let inFence = false;
-  let fenceMarker = '';
-  let fenceLen = 0;
-  const updateFence = (trimmed: string): boolean => {
-    if (!inFence) {
-      const openFence = /^(```+|~~~+)/.exec(trimmed);
-      if (openFence) {
-        const marker = openFence[1]![0]!;
-        const info = trimmed.slice(openFence[1]!.length);
-        if (marker !== '`' || !info.includes('`')) {
-          inFence = true;
-          fenceMarker = marker;
-          fenceLen = openFence[1]!.length;
-          return true;
-        }
-      }
-      return false;
-    }
-    const closeRe = fenceMarker === '`' ? /^(`+)\s*$/ : /^(~+)\s*$/;
-    const closeMatch = closeRe.exec(trimmed);
-    if (closeMatch && closeMatch[1]!.length >= fenceLen) {
-      inFence = false;
-      fenceMarker = '';
-      fenceLen = 0;
-    }
-    return true;
-  };
+  const fence: MarkdownFenceState = { char: '', len: 0 };
 
   for (const line of lines) {
-    if (updateFence(line.trim())) continue;
-    const m = refDefRe.exec(line);
+    if (fence.char || line.includes('```') || line.includes('~~~')) {
+      if (stepMarkdownFenceState(line.trim(), fence)) continue;
+    }
+    if (!line.includes(']:')) continue;
+    const m = REF_DEF_LINE_RE.exec(line);
     if (!m) continue;
     const dest = m[4]!.trimStart();
     const firstToken = dest.split(/\s+/)[0] ?? '';
-    if (!urlLikeDestRe.test(firstToken)) {
+    if (!URL_LIKE_DEST_RE.test(firstToken)) {
       candidateLabels.add(m[2]!.trim().toLowerCase());
     }
   }
@@ -3040,21 +3234,50 @@ export function escapeNonUrlLinkReferenceDefinitions(markdown: string): string {
   const isLabelReferenced = (labelLower: string): boolean =>
     lowerFull.includes(`][${labelLower}]`) || lowerFull.includes(`[${labelLower}][]`);
 
-  inFence = false;
-  fenceMarker = '';
-  fenceLen = 0;
+  fence.char = '';
+  fence.len = 0;
   return lines
     .map((line) => {
-      if (updateFence(line.trim())) return line;
-      const m = refDefRe.exec(line);
+      if (fence.char || line.includes('```') || line.includes('~~~')) {
+        if (stepMarkdownFenceState(line.trim(), fence)) return line;
+      }
+      if (!line.includes(']:')) return line;
+      const m = REF_DEF_LINE_RE.exec(line);
       if (!m) return line;
       const dest = m[4]!.trimStart();
       const firstToken = dest.split(/\s+/)[0] ?? '';
-      if (urlLikeDestRe.test(firstToken)) return line;
+      if (URL_LIKE_DEST_RE.test(firstToken)) return line;
       if (isLabelReferenced(m[2]!.trim().toLowerCase())) return line;
       return `${m[1]}\\[${m[2]}\\]:${m[3]}${m[4]}`;
     })
     .join('\n');
+}
+
+interface StreamingRenderCache {
+  prevRaw: string;
+  finalizedRawOffset: number;
+  finalizedBlocks: string[];
+  rulesKey: string;
+  lastTail: string;
+}
+
+function formatNormalizedBlock(
+  rawBlock: string,
+  streamingBlock: boolean,
+  activePluginRules: ActivePluginDeepLinkRule[],
+  lang: string,
+): string {
+  const { body } = extractThinkingBlocks(rawBlock, streamingBlock);
+  const base = escapeNonUrlLinkReferenceDefinitions(
+    normalizeStreamingMarkdown(body, streamingBlock),
+  );
+  if (
+    activePluginRules.length > 0 &&
+    (base.includes('/plugins/') || base.includes('/plugin-ui/') || base.includes('/local/plugins/'))
+  ) {
+    return linkifyBarePluginPaths(base, activePluginRules, lang);
+  }
+  return base;
 }
 
 const MarkdownContentInner: React.FC<{
@@ -3083,7 +3306,10 @@ const MarkdownContentInner: React.FC<{
   const agents = useRosterStore((s) =>
     needsAgents ? selectStableMarkdownAgents(s) : EMPTY_AGENTS_MD,
   );
-  const { runtime: pluginRuntime } = usePluginRuntime(undefined, { enabled: hasPluginScopedLink });
+  const { runtime: pluginRuntime } = usePluginRuntime(undefined, {
+    enabled: hasPluginScopedLink,
+    trackLoading: false,
+  });
   const activePluginRules = useMemo(
     () =>
       hasPluginScopedLink
@@ -3091,21 +3317,98 @@ const MarkdownContentInner: React.FC<{
         : EMPTY_PLUGIN_DEEP_LINK_RULES,
     [hasPluginScopedLink, pluginRuntime],
   );
-  const { thinkingBlocks, body } = useMemo(
-    () => extractThinkingBlocks(content, streaming),
-    [content, streaming],
-  );
   const lang = useSessionStore((s) => s.lang);
-  const normalized = useMemo(() => {
-    const base = escapeNonUrlLinkReferenceDefinitions(normalizeStreamingMarkdown(body, streaming));
-    return hasPluginScopedLink && activePluginRules.length > 0
-      ? linkifyBarePluginPaths(base, activePluginRules, lang)
-      : base;
-  }, [body, streaming, hasPluginScopedLink, activePluginRules, lang]);
-  const splitBlocks = useMemo(
-    () => (streaming && normalized ? splitStreamingMarkdownBlocks(normalized) : null),
-    [streaming, normalized],
-  );
+  const streamCacheRef = useRef<StreamingRenderCache | null>(null);
+
+  const renderedModel = useMemo(() => {
+    if (!streaming) {
+      streamCacheRef.current = null;
+      const { thinkingBlocks, body } = extractThinkingBlocks(content, false);
+      const base = escapeNonUrlLinkReferenceDefinitions(body);
+      const normalized =
+        hasPluginScopedLink && activePluginRules.length > 0
+          ? linkifyBarePluginPaths(base, activePluginRules, lang)
+          : base;
+      return {
+        thinkingBlocks,
+        finalizedBlocks: null as string[] | null,
+        tail: normalized,
+      };
+    }
+
+    const rulesKey = `${lang}:${activePluginRules.length}:${
+      activePluginRules.length > 0 ? activePluginRules.map((r) => r.pluginId).join(',') : ''
+    }`;
+    const prev = streamCacheRef.current;
+
+    if (prev && prev.prevRaw === content && prev.rulesKey === rulesKey) {
+      return {
+        thinkingBlocks: [] as ExtractedThinking['thinkingBlocks'],
+        finalizedBlocks: prev.finalizedBlocks.length > 0 ? prev.finalizedBlocks : null,
+        tail: prev.lastTail,
+      };
+    }
+
+    let finalizedRawOffset = 0;
+    let finalizedBlocks: string[] = [];
+
+    const canReusePrefix =
+      prev !== null &&
+      prev.rulesKey === rulesKey &&
+      content.length >= prev.prevRaw.length &&
+      content.startsWith(prev.prevRaw);
+
+    if (canReusePrefix) {
+      // If a newly appended chunk introduces a closing thinking tag outside finalized range,
+      // re-evaluate from the beginning in case it was a prefill-opened orphan </think>.
+      const overlapStart = Math.max(prev.finalizedRawOffset, prev.prevRaw.lastIndexOf('<'));
+      const appendedSlice = content.slice(overlapStart);
+      if (appendedSlice.includes('<') && THINK_CLOSE_TAG_RE.test(appendedSlice)) {
+        finalizedRawOffset = 0;
+        finalizedBlocks = [];
+      } else {
+        finalizedRawOffset = prev.finalizedRawOffset;
+        finalizedBlocks = prev.finalizedBlocks;
+      }
+    }
+
+    let tailRaw = finalizedRawOffset > 0 ? content.slice(finalizedRawOffset) : content;
+    let blocksCopied = false;
+    while (tailRaw.length > 1200) {
+      const splitAt = findSafeStreamingSplitEnd(tailRaw, 600, tailRaw.length - 400);
+      if (splitAt < 0) break;
+      const chunkRaw = tailRaw.slice(0, splitAt);
+      const formattedChunk = formatNormalizedBlock(chunkRaw, false, activePluginRules, lang);
+      if (formattedChunk) {
+        if (!blocksCopied) {
+          finalizedBlocks = finalizedBlocks.slice();
+          blocksCopied = true;
+        }
+        finalizedBlocks.push(formattedChunk);
+      }
+      finalizedRawOffset += splitAt + 2;
+      tailRaw = content.slice(finalizedRawOffset);
+    }
+
+    const tail = tailRaw
+      ? formatNormalizedBlock(tailRaw, true, activePluginRules, lang)
+      : '';
+
+    streamCacheRef.current = {
+      prevRaw: content,
+      finalizedRawOffset,
+      finalizedBlocks,
+      rulesKey,
+      lastTail: tail,
+    };
+
+    return {
+      thinkingBlocks: [] as ExtractedThinking['thinkingBlocks'],
+      finalizedBlocks: finalizedBlocks.length > 0 ? finalizedBlocks : null,
+      tail,
+    };
+  }, [content, streaming, hasPluginScopedLink, activePluginRules, lang]);
+  const { thinkingBlocks, finalizedBlocks, tail } = renderedModel;
   const hq = highlightQuery.trim();
 
   const [linkMenu, setLinkMenu] = useState<LinkContextMenuState | null>(null);
@@ -3177,31 +3480,37 @@ const MarkdownContentInner: React.FC<{
       {thinkingBlocks.map((tb, idx) => (
         <ThinkingAccordion key={idx} text={tb.text} isStreamingOpen={tb.isStreamingOpen} />
       ))}
-      {splitBlocks ? (
+      {finalizedBlocks ? (
         <>
-          <MarkdownBlockRenderer
-            markdown={splitBlocks[0]}
-            agents={agents}
-            activePluginRules={activePluginRules}
-            hq={hq}
-            streaming={false}
-            onReplyCode={onReplyCode}
-            buildLinkMenuHandlers={buildLinkMenuHandlers}
-          />
-          <MarkdownBlockRenderer
-            markdown={splitBlocks[1]}
-            agents={agents}
-            activePluginRules={activePluginRules}
-            hq={hq}
-            streaming={true}
-            onReplyCode={onReplyCode}
-            buildLinkMenuHandlers={buildLinkMenuHandlers}
-          />
+          {finalizedBlocks.map((block, idx) => (
+            <MarkdownBlockRenderer
+              key={idx}
+              markdown={block}
+              agents={agents}
+              activePluginRules={activePluginRules}
+              hq={hq}
+              streaming={false}
+              onReplyCode={onReplyCode}
+              buildLinkMenuHandlers={buildLinkMenuHandlers}
+            />
+          ))}
+          {tail && (
+            <MarkdownBlockRenderer
+              key="streaming-tail"
+              markdown={tail}
+              agents={agents}
+              activePluginRules={activePluginRules}
+              hq={hq}
+              streaming={true}
+              onReplyCode={onReplyCode}
+              buildLinkMenuHandlers={buildLinkMenuHandlers}
+            />
+          )}
         </>
       ) : (
-        normalized && (
+        tail && (
           <MarkdownBlockRenderer
-            markdown={normalized}
+            markdown={tail}
             agents={agents}
             activePluginRules={activePluginRules}
             hq={hq}

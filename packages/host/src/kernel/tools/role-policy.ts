@@ -29,6 +29,30 @@ export const AUTOMATION_TOOL_DENY: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Subset of `AUTOMATION_TOOL_DENY` that a Bot owner (`member`) may explicitly
+ * allow on their own routines via `extraAllowedTools`. Sensitive self-mutation,
+ * bot lifecycle, vault metadata, and host plugin tools remain admin-only.
+ */
+export const OWNER_ALLOWABLE_EXTRA_TOOLS: ReadonlySet<string> = new Set([
+  'CreateTrackedTasks',
+  'CreateRoutine',
+  'UpdateRoutine',
+  'DeleteRoutine',
+  'SetRoutineEnabled',
+  'ManageGroupMembers',
+  'message_agent',
+  'UpdateAvatar',
+]);
+
+export function findDisallowedExtraAllowedToolsForRole(
+  tools: readonly string[],
+  role: 'admin' | 'member',
+): string[] {
+  if (role === 'admin') return [];
+  return tools.filter((name) => !OWNER_ALLOWABLE_EXTRA_TOOLS.has(name));
+}
+
+/**
  * Routine mutation tools permitted in an active automation run only when
  * scoped to the running routine itself (`args.id === automationRun.automationId`).
  */

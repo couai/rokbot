@@ -5,6 +5,7 @@ import { HOST_LOCAL_COMPUTER_ID } from '../../../box/host-cua-driver.js';
 import { detectHostGuiCapabilities } from '../../../box/host-os-drivers.js';
 import { CUA_DRIVER_TOOLS } from '../../../connectors/catalog.js';
 import { CuaRelay } from '../../../kernel/cua-relay.js';
+import { getMcpServerForBus, getMcpServerForDb } from '../../../mcp/server.js';
 import { resolveLocalToolPermission } from '../../../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../../../storage/usage.js';
 import { badRequest, forbidden, HttpError, notFound, parseCookies, readJson, sendJson } from '../../../util/http.js';
@@ -166,6 +167,10 @@ export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteCont
         }
       }
       deps.bus.disconnectOtherUserDevices(auth.user.id, keepDeviceId);
+      const otherTokenHashes = otherDevices.map((d) => d.tokenHash).filter(Boolean);
+      if (otherTokenHashes.length > 0) {
+        (getMcpServerForDb(deps.db) ?? getMcpServerForBus(deps.bus))?.disconnectTokenHashes(otherTokenHashes);
+      }
     }
     sendJson(res, 200, { ok: true, revokedDevicesCount });
     return true;
@@ -197,6 +202,9 @@ export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteCont
     deps.boxManager.revokeTicketsForDevice(targetId);
     deps.bus.disconnectDevice(targetId);
     deps.voice?.disconnectDevice(targetId);
+    if (dev.tokenHash) {
+      (getMcpServerForDb(deps.db) ?? getMcpServerForBus(deps.bus))?.disconnectTokenHashes([dev.tokenHash]);
+    }
     sendJson(res, 200, { ok: true, deviceId: targetId });
     return true;
   }
@@ -479,14 +487,15 @@ export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteCont
   }
 
   if (pathname === '/local/computers' && method === 'GET') {
-    const endpoint = deps.boxManager.getDefaultEndpoint();
-    const isHostMode = deps.boxManager.getMode() === 'host';
+    const resolved = deps.boxManager.resolveBoxForUser(auth.user.id);
+    const isAdmin = auth.user.role === 'admin';
+    const isHostMode = resolved.kind === 'host' || (isAdmin && deps.boxManager.getMode() === 'host');
     const settings = deps.db.getHostSettings(auth.user.id);
     const registered = deps.cuaRelay.listComputers(auth.user.id, auth.user.role);
 
     const extraComputers: Record<string, unknown>[] = [];
     if (isHostMode) {
-      if (auth.user.role === 'admin') {
+      if (isAdmin) {
         const hostComp = deps.cuaRelay.getHostComputer();
         if (hostComp) {
           extraComputers.push({
@@ -514,36 +523,46 @@ export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteCont
           });
         }
       }
-    } else {
-      let boxConnected = !endpoint;
+    } else if (resolved.kind === 'box' && resolved.endpoint) {
+      const endpoint = resolved.endpoint;
+      let boxConnected = false;
       let boxCuaReady = false;
       let boxPlatform: string = process.platform;
-      if (endpoint) {
-        try {
-          const boxClient = deps.boxManager.getClientForAgent('main');
-          const h = boxClient ? await boxClient.health(Boolean(endpoint.token), 1500) : null;
-          boxConnected = Boolean(h?.ready);
-          const services = h?.services as { window?: { available?: boolean } } | undefined;
-          boxCuaReady = Boolean(services?.window?.available ?? h?.ready);
-          if (typeof h?.os === 'string') {
-            boxPlatform = typeof h.arch === 'string' ? `${h.os}/${h.arch}` : h.os;
-          }
-        } catch {
-          boxConnected = false;
-          boxCuaReady = false;
+      try {
+        const boxClient = deps.boxManager.getClientForResolvedBox(resolved);
+        const h = boxClient ? await boxClient.health(Boolean(endpoint.token), 1500) : null;
+        boxConnected = Boolean(h?.ready);
+        const services = h?.services as { window?: { available?: boolean } } | undefined;
+        boxCuaReady = Boolean(services?.window?.available ?? h?.ready);
+        if (typeof h?.os === 'string') {
+          boxPlatform = typeof h.arch === 'string' ? `${h.os}/${h.arch}` : h.os;
         }
+      } catch {
+        boxConnected = false;
+        boxCuaReady = false;
       }
-      const boxComputerId = endpoint ? 'boxd-primary' : 'local-virtual';
       extraComputers.push({
-        id: boxComputerId,
-        label: endpoint ? 'BoxD Execution Computer' : 'Local Host Computer',
+        id: 'boxd-primary',
+        label: 'BoxD Execution Computer',
         connected: boxConnected,
         platform: boxPlatform,
-        cuaEnabled: Boolean(endpoint),
+        cuaEnabled: true,
         cuaReady: boxCuaReady,
         updatedAtMs: Date.now(),
-        capabilities: endpoint ? ['gui', 'exec', 'files', 'vnc'] : ['gui', 'exec'],
-        localToolPermission: resolveLocalToolPermission(settings, boxComputerId),
+        capabilities: ['gui', 'exec', 'files', 'vnc'],
+        localToolPermission: resolveLocalToolPermission(settings, 'boxd-primary'),
+      });
+    } else if (isAdmin) {
+      extraComputers.push({
+        id: 'local-virtual',
+        label: 'Local Host Computer',
+        connected: true,
+        platform: process.platform,
+        cuaEnabled: false,
+        cuaReady: false,
+        updatedAtMs: Date.now(),
+        capabilities: ['gui', 'exec'],
+        localToolPermission: resolveLocalToolPermission(settings, 'local-virtual'),
       });
     }
 

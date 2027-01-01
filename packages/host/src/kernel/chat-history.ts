@@ -276,14 +276,14 @@ export function reorderUnsteeredMidTurnEntries(
   for (const m of markers) {
     if (!m.requestId) continue;
     let span = turnByReq.get(m.requestId);
-    const fencedStart =
-      typeof m.targetUserSeq === 'number' && m.targetUserSeq > 0
-        ? m.kind === 'turn-started'
-          ? Math.min(m.seq, m.targetUserSeq)
-          : m.targetUserSeq
-        : m.kind === 'turn-started'
-          ? m.seq
-          : -Infinity;
+    const hasTargetUserSeq = typeof m.targetUserSeq === 'number' && m.targetUserSeq > 0;
+    const fencedStart = hasTargetUserSeq
+      ? m.kind === 'turn-started'
+        ? Math.min(m.seq, m.targetUserSeq!)
+        : m.targetUserSeq!
+      : m.kind === 'turn-started'
+        ? m.seq
+        : Infinity;
     if (!span) {
       span = {
         requestId: m.requestId,
@@ -297,8 +297,8 @@ export function reorderUnsteeredMidTurnEntries(
     } else if (m.kind === 'turn-started') {
       span.startSeq = Math.min(span.startSeq, fencedStart);
     } else {
-      if (typeof m.targetUserSeq === 'number' && m.targetUserSeq > 0) {
-        span.startSeq = Math.min(span.startSeq, m.targetUserSeq);
+      if (hasTargetUserSeq) {
+        span.startSeq = Math.min(span.startSeq, m.targetUserSeq!);
       }
       span.endSeq = Math.max(span.endSeq, m.seq);
       span.closed = true;
@@ -320,7 +320,7 @@ export function reorderUnsteeredMidTurnEntries(
   }
 
   const trackedTurns = [...turnByReq.values()].filter(
-    (t) => t.tracked && Number.isFinite(t.endSeq) && t.endSeq > t.startSeq,
+    (t) => t.tracked && Number.isFinite(t.startSeq) && Number.isFinite(t.endSeq) && t.endSeq > t.startSeq,
   );
   if (trackedTurns.length === 0) return entries as TolerantTranscriptEntry[];
 
@@ -504,11 +504,18 @@ const VOLATILE_TAIL_SECTION_ORDER = [
 
 function reconstructVolatileTailFromBaseline(
   volatileSections: ReadonlyArray<{ key: string; content: string }>,
-  lastRuntimeSectionsJson: string,
+  initialRuntimeSectionsJson: string | null | undefined,
+  lastRuntimeSectionsJson?: string,
+  opts?: { boxMode?: string },
 ): string | null {
+  const sectionsJson =
+    initialRuntimeSectionsJson && initialRuntimeSectionsJson.trim().length > 0
+      ? initialRuntimeSectionsJson
+      : lastRuntimeSectionsJson;
+  if (!sectionsJson) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(lastRuntimeSectionsJson);
+    parsed = JSON.parse(sectionsJson);
   } catch {
     return null;
   }
@@ -535,6 +542,7 @@ function reconstructVolatileTailFromBaseline(
     }
   }
   for (const key of VOLATILE_TAIL_SECTION_ORDER) {
+    if (key === 'remote_box' && opts?.boxMode === 'none') continue;
     if (RUNTIME_CONTEXT_SECTION_KEYS.has(key)) {
       const saved = baselineRuntimeByKey.get(key);
       if (saved) partsByKey.set(key, saved);
@@ -778,6 +786,7 @@ export class ChatHistory {
       content: string;
       allowAnchor: boolean;
       turnContinuation?: boolean;
+      readOnly?: boolean;
     },
   ): { anchorEntryId?: string; coalesced: boolean } {
     let anchorEntryId: string | undefined;
@@ -822,7 +831,7 @@ export class ChatHistory {
         ...(params.turnContinuation ? { turnContinuation: true } : {}),
         timestampMs: Date.now(),
       } as unknown as TolerantTranscriptEntry;
-      if (dbOpen && typeof this.deps.db.updateTranscriptEntry === 'function') {
+      if (!params.readOnly && dbOpen && typeof this.deps.db.updateTranscriptEntry === 'function') {
         try {
           this.deps.db.updateTranscriptEntry(conversationAgentId, coalescedEntry);
         } catch {
@@ -832,7 +841,7 @@ export class ChatHistory {
       slice[existingDeltaIdx] = coalescedEntry;
       return { anchorEntryId, coalesced: true };
     }
-    if (dbOpen && typeof this.deps.db.appendTranscriptEntry === 'function') {
+    if (!params.readOnly && dbOpen && typeof this.deps.db.appendTranscriptEntry === 'function') {
       try {
         this.deps.db.appendTranscriptEntry(conversationAgentId, {
           kind: 'runtime-context',
@@ -853,8 +862,9 @@ export class ChatHistory {
 
   buildWarmCompactionPrefix(
     agentId: string,
-    opts?: { keepRecentEntries?: number },
+    opts?: { keepRecentEntries?: number; assertLive?: () => void },
   ): { messages: ChatMessage[]; tools?: ToolSpec[]; baseToolCount?: number } | undefined {
+    opts?.assertLive?.();
     const chatCandidate = this.deps.router.resolveCandidates(agentId)[0];
     const compactionCandidate = this.deps.router.resolveCandidates(agentId, 'compaction')[0];
     if (compactionCandidate && chatCandidate && compactionCandidate.profileId !== chatCandidate.profileId) {
@@ -873,8 +883,10 @@ export class ChatHistory {
           userId: agent.ownerUserId,
           includeUserTimestamps: true,
           pinSystemBaseline: true,
+          readOnlyBaseline: true,
           deferImageReads: true,
           preserveBaselineExternalMemory: true,
+          ...(opts?.assertLive ? { assertLive: opts.assertLive } : {}),
         }));
     if (
       typeof this.deps.db.getLatestActiveCompaction === 'function' &&
@@ -937,8 +949,10 @@ export class ChatHistory {
     }
     const modelCfg = this.deps.db.getModelConfigRow().config;
     const validProfiles = new Map(modelCfg.profiles.map((p) => [p.id, p]));
-    const baseProfileId = modelCfg.botRoutes?.[speaker.id]?.profileId ?? modelCfg.defaultRoute?.profileId;
-    const autoScenarioProfileId = modelCfg.scenarioRoutes?.automation?.profileId;
+    const baseRoute = modelCfg.botRoutes?.[speaker.id] ?? modelCfg.defaultRoute;
+    const autoRoute = modelCfg.scenarioRoutes?.automation;
+    const baseProfileId = baseRoute?.profileId;
+    const autoScenarioProfileId = autoRoute?.profileId;
     if (autoScenarioProfileId && validProfiles.has(autoScenarioProfileId) && autoScenarioProfileId !== baseProfileId) {
       const baseProf = baseProfileId ? validProfiles.get(baseProfileId) : undefined;
       const autoProf = validProfiles.get(autoScenarioProfileId)!;
@@ -946,9 +960,15 @@ export class ChatHistory {
         return false;
       }
     }
-    const baseVision = this.deps.router.resolveCandidates(speaker.id)[0]?.visionCapability;
-    const autoVision = this.deps.router.resolveCandidates(speaker.id, 'automation')[0]?.visionCapability;
-    if (baseVision !== autoVision) {
+    const baseCandidate = this.deps.router.resolveCandidates(speaker.id)[0];
+    const autoCandidate = this.deps.router.resolveCandidates(speaker.id, 'automation')[0];
+    if (baseCandidate?.visionCapability !== autoCandidate?.visionCapability) {
+      return false;
+    }
+    if ((autoCandidate?.effort ?? 'default') !== (baseCandidate?.effort ?? 'default')) {
+      return false;
+    }
+    if (autoRoute && (autoRoute.effort ?? 'default') !== (baseRoute?.effort ?? 'default')) {
       return false;
     }
     return true;
@@ -968,6 +988,7 @@ export class ChatHistory {
       injectedUserPrompt?: string;
       includeUserTimestamps?: boolean;
       pinSystemBaseline?: boolean;
+      readOnlyBaseline?: boolean;
       deferImageReads?: boolean;
       isOnboarding?: boolean;
       proactiveTurn?: boolean;
@@ -996,7 +1017,12 @@ export class ChatHistory {
     const isProactiveTurn = Boolean(
       opts?.proactiveTurn || opts?.role === 'automation' || opts?.isOnboarding,
     );
-    const toolListingProactiveTurn = isProactiveTurn && !shareParentPrefixForAutomation;
+    const shareParentPrefixForProactiveOrOnboarding =
+      !opts?.voiceCallMode &&
+      (opts?.role === undefined || opts?.role === 'parent') &&
+      !opts?.readOnlyBaseline;
+    const shareParentPrefix = shareParentPrefixForAutomation || shareParentPrefixForProactiveOrOnboarding;
+    const toolListingProactiveTurn = isProactiveTurn && !shareParentPrefix;
     const effectiveProactiveCallEnabled =
       !conversation.isGroup &&
       resolveEffectiveProactiveCallEnabled(this.deps.db, speaker.id, effectiveUserId);
@@ -1007,6 +1033,8 @@ export class ChatHistory {
     const effectiveRole: PromptRole = shareParentPrefixForAutomation ? 'parent' : (opts?.role ?? 'parent');
     const effectiveScenario: ScenarioKey | undefined = shareParentPrefixForAutomation ? undefined : opts?.scenario;
     const autoBase = this.deps.prompts.settingsStore.getActiveBasePrompt('automation');
+    const disableProactiveCallInTail =
+      isProactiveTurn && !effectiveProactiveCallEnabled && !conversation.isGroup && shareParentPrefix;
     const automationTailReminder = shareParentPrefixForAutomation
       ? buildAutomationTailReminder(autoBase, {
           disableCallUser: !effectiveProactiveCallEnabled,
@@ -1014,7 +1042,11 @@ export class ChatHistory {
         })
       : (opts?.role === 'automation' || Boolean(opts?.automationRun))
         ? formatAutomationRunIdentityHint(autoBase.locale, opts?.automationRun)
-        : null;
+        : disableProactiveCallInTail
+          ? (autoBase.locale === 'zh'
+              ? '- 本轮为主动/引导触发回合，主动来电已关闭，请勿调用 `CallUser`。'
+              : '- Proactive voice calls are disabled for this turn; do NOT call `CallUser`.')
+          : null;
     const activeVisionCandidate = this.deps.router.resolveCandidates(speaker.id, effectiveScenario)[0];
     const preloaded = opts?.preloadedTranscriptWindow;
     const canReusePreloaded =
@@ -1123,7 +1155,7 @@ export class ChatHistory {
       }
       if (e.kind === 'tool-call' || e.kind === 'tool-result') return e.groupSpeakerId === speaker.id;
       return true;
-    }) : entries;
+    }) : (opts?.readOnlyBaseline ? [...entries] : entries);
     const splitVolatileTail = Boolean(opts?.pinSystemBaseline && !opts.voiceCallMode);
     const promptSplit = splitVolatileTail
       ? splitCrossTaskPrompt(assembled, {
@@ -1143,24 +1175,27 @@ export class ChatHistory {
       if (!activeBaseline || activeBaseline.staticDigest !== assembled.staticDigest ||
           (coldVoice && activeBaseline.initialRuntimeDigest !== assembled.runtimeContext.digest)) {
         opts.assertLive?.();
-        if (session) {
-          session.chat = undefined;
-          session.initialSections = assembled.runtimeContext.sections;
+        if (!opts.readOnlyBaseline) {
+          if (session) {
+            session.chat = undefined;
+            session.initialSections = assembled.runtimeContext.sections;
+          }
+          const serializedRuntime = JSON.stringify(assembled.runtimeContext.sections);
+          this.deps.db.upsertPromptBaseline({
+            cacheKey: baselineKey,
+            agentId: conversationAgentId,
+            staticDigest: assembled.staticDigest,
+            pinnedSystemPrompt: promptSplit ? promptSplit.staticPrompt : assembled.prompt,
+            initialRuntimeDigest: assembled.runtimeContext.digest,
+            initialRuntimeSectionsJson: serializedRuntime,
+            lastRuntimeSectionsJson: serializedRuntime,
+            lastRuntimeDigest: assembled.runtimeContext.digest,
+          });
+          if (splitVolatileTail) {
+            this.pinnedRuntimeTails.set(baselineKey, promptSplit!.volatileReminder);
+          }
+          activeBaseline = this.deps.db.getPromptBaseline(baselineKey);
         }
-        const serializedRuntime = JSON.stringify(assembled.runtimeContext.sections);
-        this.deps.db.upsertPromptBaseline({
-          cacheKey: baselineKey,
-          agentId: conversationAgentId,
-          staticDigest: assembled.staticDigest,
-          pinnedSystemPrompt: promptSplit ? promptSplit.staticPrompt : assembled.prompt,
-          initialRuntimeDigest: assembled.runtimeContext.digest,
-          lastRuntimeSectionsJson: serializedRuntime,
-          lastRuntimeDigest: assembled.runtimeContext.digest,
-        });
-        if (splitVolatileTail) {
-          this.pinnedRuntimeTails.set(baselineKey, promptSplit!.volatileReminder);
-        }
-        activeBaseline = this.deps.db.getPromptBaseline(baselineKey);
       } else {
         effectiveSystemPrompt = activeBaseline.pinnedSystemPrompt;
         if (splitVolatileTail && promptSplit) {
@@ -1175,15 +1210,22 @@ export class ChatHistory {
             })
           ) {
             pinnedVolatileReminder = null;
-            this.pinnedRuntimeTails.set(baselineKey, null);
+            if (!opts.readOnlyBaseline) {
+              this.pinnedRuntimeTails.set(baselineKey, null);
+            }
           } else {
-            // Reconstruct deterministically from the persisted baseline runtime sections +
-            // static volatile sections so DB reloads never silently pin un-emitted changes.
+            // Reconstruct deterministically from the persisted immutable initial baseline runtime
+            // sections (falling back to lastRuntimeSectionsJson only for legacy rows) +
+            // static volatile sections so DB reloads never shift msgs[1] and bust KV cache.
             pinnedVolatileReminder = reconstructVolatileTailFromBaseline(
               promptSplit.volatileSections,
+              activeBaseline.initialRuntimeSectionsJson,
               activeBaseline.lastRuntimeSectionsJson,
+              { boxMode: promptBoxEnv.boxMode },
             );
-            this.pinnedRuntimeTails.set(baselineKey, pinnedVolatileReminder);
+            if (!opts.readOnlyBaseline) {
+              this.pinnedRuntimeTails.set(baselineKey, pinnedVolatileReminder);
+            }
           }
         }
         if (session && coldVoice) session.initialSections = assembled.runtimeContext.sections;
@@ -1221,22 +1263,30 @@ export class ChatHistory {
                 digest: assembled.runtimeContext.digest,
                 content: deltaText,
                 allowAnchor: true,
+                readOnly: opts.readOnlyBaseline,
               });
               if (!coalesced) {
                 pendingAnchoredRuntimeDelta = { anchorEntryId, content: deltaText };
               }
             }
-            opts.assertLive?.();
-            this.deps.db.upsertPromptBaseline({
-              cacheKey: baselineKey,
-              agentId: conversationAgentId,
-              staticDigest: activeBaseline.staticDigest,
-              pinnedSystemPrompt: activeBaseline.pinnedSystemPrompt,
-              initialRuntimeDigest: activeBaseline.initialRuntimeDigest,
-              lastRuntimeSectionsJson: JSON.stringify(assembled.runtimeContext.sections),
-              lastRuntimeDigest: assembled.runtimeContext.digest,
-            });
-            activeBaseline = this.deps.db.getPromptBaseline(baselineKey);
+            if (!opts.readOnlyBaseline) {
+              opts.assertLive?.();
+              this.deps.db.upsertPromptBaseline({
+                cacheKey: baselineKey,
+                agentId: conversationAgentId,
+                staticDigest: activeBaseline.staticDigest,
+                pinnedSystemPrompt: activeBaseline.pinnedSystemPrompt,
+                initialRuntimeDigest: activeBaseline.initialRuntimeDigest,
+                initialRuntimeSectionsJson:
+                  activeBaseline.initialRuntimeSectionsJson ??
+                  (activeBaseline.lastRuntimeDigest === activeBaseline.initialRuntimeDigest
+                    ? activeBaseline.lastRuntimeSectionsJson
+                    : undefined),
+                lastRuntimeSectionsJson: JSON.stringify(assembled.runtimeContext.sections),
+                lastRuntimeDigest: assembled.runtimeContext.digest,
+              });
+              activeBaseline = this.deps.db.getPromptBaseline(baselineKey);
+            }
           }
         }
       }
@@ -2049,15 +2099,17 @@ export class ChatHistory {
         if (snapshotReminder) {
           opts?.assertLive?.();
           appendTrailingReminder(turnReminder({ role: 'user', content: snapshotReminder }));
-          this.persistRuntimeContextEntry(conversationAgentId, slice, {
-            baselineKey,
-            staticDigest: assembled.staticDigest,
-            isGroup: conversation.isGroup,
-            digest: assembled.runtimeContext.digest,
-            content: snapshotReminder,
-            allowAnchor: !(conversation.isGroup && opts?.injectedUserPrompt),
-            turnContinuation: true,
-          });
+          if (!opts?.readOnlyBaseline) {
+            this.persistRuntimeContextEntry(conversationAgentId, slice, {
+              baselineKey,
+              staticDigest: assembled.staticDigest,
+              isGroup: conversation.isGroup,
+              digest: assembled.runtimeContext.digest,
+              content: snapshotReminder,
+              allowAnchor: !(conversation.isGroup && opts?.injectedUserPrompt),
+              turnContinuation: true,
+            });
+          }
         }
       }
     }

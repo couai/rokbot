@@ -86,7 +86,7 @@ export const MCP_HELP = `用法：rokbot mcp <子命令> [选项]
 
 子命令：
   status [--json]                                  查看 Host MCP 状态与本机 8 大编程工具接入情况
-  install [tool|all] [--url U] [--token T] [--stdio]
+  install [tool|all] [--url U] [--token T] [--stdio] [--allow-raw-token]
                                                    自动写入 MCP 配置（不指定 tool 默认检测并列出）
   uninstall [tool|all]                             卸载 RokBot MCP 配置（不影响其他已装 MCP）
   print-config [tool] [--url U] [--token T] [--stdio]
@@ -158,21 +158,58 @@ function isClientDirDetected(toolId, homeDir, env) {
   }
 }
 
-function atomicWriteFile(filePath, content, mode = 0o600) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  if (fs.existsSync(filePath)) {
-    try {
-      fs.copyFileSync(filePath, `${filePath}.bak`);
-    } catch {}
+function writeTempAndRename(filePath, data, mode = 0o600) {
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data, { encoding: typeof data === 'string' ? 'utf8' : undefined, mode, flag: 'wx' });
+    try { fs.chmodSync(tmp, mode); } catch {}
+    fs.renameSync(tmp, filePath);
+    try { fs.chmodSync(filePath, mode); } catch {}
+  } catch (err) {
+    if (err?.code !== 'EEXIST') {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+    throw err;
   }
-  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, content, { encoding: 'utf8', mode });
-  try { fs.chmodSync(tmp, mode); } catch {}
-  fs.renameSync(tmp, filePath);
-  try { fs.chmodSync(filePath, mode); } catch {}
 }
 
-function stripJsonc(raw) {
+function atomicWriteFile(filePath, content, mode = 0o600, { backup = true } = {}) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  if (backup && fs.existsSync(filePath)) {
+    const bakPath = `${filePath}.bak`;
+    try {
+      const existingBytes = fs.readFileSync(filePath);
+      writeTempAndRename(bakPath, existingBytes, mode);
+    } catch {}
+  }
+  writeTempAndRename(filePath, content, mode);
+}
+
+function nextNonTriviaJsoncChar(raw, startIdx) {
+  let j = startIdx;
+  while (j < raw.length) {
+    const c = raw[j];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+      j++;
+      continue;
+    }
+    if (c === '/' && raw[j + 1] === '/') {
+      j += 2;
+      while (j < raw.length && raw[j] !== '\n') j++;
+      continue;
+    }
+    if (c === '/' && raw[j + 1] === '*') {
+      j += 2;
+      while (j < raw.length && !(raw[j] === '*' && raw[j + 1] === '/')) j++;
+      j = Math.min(j + 2, raw.length);
+      continue;
+    }
+    return c;
+  }
+  return '';
+}
+
+export function stripJsonc(raw) {
   let out = '';
   let inStr = false;
   let escape = false;
@@ -202,9 +239,15 @@ function stripJsonc(raw) {
       i++;
       continue;
     }
+    if (ch === ',') {
+      const lookahead = nextNonTriviaJsoncChar(raw, i + 1);
+      if (lookahead === '}' || lookahead === ']') {
+        continue;
+      }
+    }
     out += ch;
   }
-  return out.replace(/,\s*([}\]])/g, '$1');
+  return out;
 }
 
 function readJsonObject(filePath, opts) {
@@ -232,10 +275,10 @@ function jsonRootKeyForTool(toolId) {
   return 'mcpServers';
 }
 
-function tomlEscape(value) {
+export function tomlEscape(value) {
   const s = String(value);
-  if (/[\r\n\0]/.test(s)) {
-    throw new Error('Invalid newline or NUL character in TOML configuration value');
+  if (/[\u0000-\u001f\u007f]/.test(s)) {
+    throw new Error('Invalid control character in TOML configuration value');
   }
   return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
@@ -293,9 +336,275 @@ function buildCodexTomlBlock(mcpUrl, token, mode = 'http', cliCommand = 'rokbot'
   ].join('\n');
 }
 
+function parseTomlTableHeader(line) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('[')) return null;
+  const isArray = trimmed.startsWith('[[');
+  const openLen = isArray ? 2 : 1;
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let closeIdx = -1;
+  for (let i = openLen; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (isArray) {
+      if (ch === ']' && trimmed[i + 1] === ']') {
+        closeIdx = i;
+        break;
+      }
+    } else if (ch === ']') {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx < 0) return null;
+  const after = trimmed.slice(closeIdx + openLen).trim();
+  if (after && !after.startsWith('#')) return null;
+  const inner = trimmed.slice(openLen, closeIdx).trim();
+  return inner || null;
+}
+
+function parseTomlKeySegments(headerInner) {
+  const segments = [];
+  let i = 0;
+  const s = headerInner.trim();
+  while (i < s.length) {
+    while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++;
+    if (i >= s.length) break;
+    let seg = '';
+    if (s[i] === '"') {
+      i++;
+      let esc = false;
+      while (i < s.length) {
+        const ch = s[i++];
+        if (esc) {
+          seg += ch;
+          esc = false;
+        } else if (ch === '\\') {
+          esc = true;
+        } else if (ch === '"') {
+          break;
+        } else {
+          seg += ch;
+        }
+      }
+    } else if (s[i] === "'") {
+      i++;
+      while (i < s.length && s[i] !== "'") seg += s[i++];
+      if (s[i] === "'") i++;
+    } else {
+      while (i < s.length && s[i] !== '.' && s[i] !== ' ' && s[i] !== '\t') seg += s[i++];
+    }
+    segments.push(seg);
+    while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++;
+    if (i < s.length) {
+      if (s[i] !== '.') return null;
+      i++;
+    }
+  }
+  return segments;
+}
+
+function isRokbotCodexTable(headerInner) {
+  const segs = parseTomlKeySegments(headerInner);
+  return Boolean(segs && segs.length >= 2 && segs[0] === 'mcp_servers' && segs[1] === 'rokbot');
+}
+
+function scanTomlLine(line, multilineState) {
+  const startsInMultiline = multilineState !== null;
+  let state = multilineState;
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let commentIdx = -1;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (state === '"""') {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (line.startsWith('"""', i)) {
+        let q = 3;
+        while (q < 5 && line[i + q] === '"') q++;
+        i += q - 1;
+        state = null;
+      }
+      continue;
+    }
+    if (state === "'''") {
+      if (line.startsWith("'''", i)) {
+        let q = 3;
+        while (q < 5 && line[i + q] === "'") q++;
+        i += q - 1;
+        state = null;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '#') {
+      commentIdx = i;
+      break;
+    }
+    if (line.startsWith('"""', i)) {
+      state = '"""';
+      i += 2;
+      continue;
+    }
+    if (line.startsWith("'''", i)) {
+      state = "'''";
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    }
+  }
+
+  const code = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+  return { startsInMultiline, nextMultilineState: state, code };
+}
+
+function unescapeTomlDoubleString(raw) {
+  return raw.replace(/\\(.)/g, (_, ch) => {
+    switch (ch) {
+      case 'n': return '\n';
+      case 'r': return '\r';
+      case 't': return '\t';
+      case '\\': return '\\';
+      case '"': return '"';
+      default: return ch;
+    }
+  });
+}
+
 function stripCodexManagedBlock(raw) {
-  const re = new RegExp(`\\n?${ROKBOT_TOML_BEGIN}[\\s\\S]*?${ROKBOT_TOML_END}\\n?`, 'g');
-  return raw.replace(re, '\n').replace(/\n{3,}/g, '\n\n').trimEnd();
+  const re = new RegExp(`\\r?\\n?${ROKBOT_TOML_BEGIN}[\\s\\S]*?${ROKBOT_TOML_END}\\r?\\n?`, 'g');
+  let changed = false;
+  const afterMarkers = raw.replace(re, () => {
+    changed = true;
+    return '\n';
+  });
+
+  const lines = afterMarkers.split(/\r?\n/);
+  const kept = [];
+  let skippingRokbotSection = false;
+  let multilineState = null;
+  for (const line of lines) {
+    const { startsInMultiline, nextMultilineState } = scanTomlLine(line, multilineState);
+    multilineState = nextMultilineState;
+
+    const tableHeader = startsInMultiline ? null : parseTomlTableHeader(line);
+    if (tableHeader !== null) {
+      if (isRokbotCodexTable(tableHeader)) {
+        skippingRokbotSection = true;
+        changed = true;
+        continue;
+      }
+      skippingRokbotSection = false;
+    }
+    if (skippingRokbotSection) {
+      changed = true;
+      continue;
+    }
+    kept.push(line);
+  }
+
+  if (!changed) {
+    return raw.trimEnd();
+  }
+  return kept.join('\n').replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n').trimEnd();
+}
+
+function detectCodexTomlConfig(raw) {
+  const lines = raw.split(/\r?\n/);
+  let multilineState = null;
+  let installed = false;
+  let inRokbotRoot = false;
+  const rokbotRootCodeLines = [];
+
+  for (const line of lines) {
+    const { startsInMultiline, nextMultilineState, code } = scanTomlLine(line, multilineState);
+    multilineState = nextMultilineState;
+
+    if (!startsInMultiline) {
+      const tableHeader = parseTomlTableHeader(line);
+      if (tableHeader !== null) {
+        const segs = parseTomlKeySegments(tableHeader);
+        if (isRokbotCodexTable(tableHeader)) {
+          installed = true;
+          inRokbotRoot = Boolean(segs && segs.length === 2);
+        } else {
+          inRokbotRoot = false;
+        }
+        continue;
+      }
+      if (inRokbotRoot) {
+        rokbotRootCodeLines.push(code);
+      }
+    }
+  }
+
+  if (!installed) {
+    return { installed: false, mode: null, endpointUrl: null };
+  }
+
+  const sectionCode = rokbotRootCodeLines.join('\n');
+  const urlMatch = /^\s*url\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*$/m.exec(sectionCode);
+  if (urlMatch) {
+    const endpointUrl = urlMatch[1] !== undefined ? unescapeTomlDoubleString(urlMatch[1]) : urlMatch[2];
+    return { installed: true, mode: 'http', endpointUrl: endpointUrl || null };
+  }
+
+  const argsMatch = /^\s*args\s*=\s*\[([\s\S]*?)\]/m.exec(sectionCode);
+  if (argsMatch) {
+    const argItems = [];
+    const itemRe = /"((?:[^"\\]|\\.)*)"|'([^']*)'/g;
+    let m;
+    while ((m = itemRe.exec(argsMatch[1])) !== null) {
+      argItems.push(m[1] !== undefined ? unescapeTomlDoubleString(m[1]) : m[2]);
+    }
+    const idx = argItems.indexOf('--url');
+    if (idx >= 0 && argItems[idx + 1]) {
+      return { installed: true, mode: 'stdio', endpointUrl: argItems[idx + 1] };
+    }
+  }
+
+  if (/^\s*command\s*=/m.test(sectionCode)) {
+    return { installed: true, mode: 'stdio', endpointUrl: null };
+  }
+
+  return { installed: true, mode: null, endpointUrl: null };
 }
 
 export function buildToolSnippet(toolId, mcpUrl, token = '<YOUR_MCP_TOKEN>', mode = 'http') {
@@ -331,14 +640,10 @@ export function detectLocalMcpClients(homeDir = os.homedir(), env = process.env)
       if (def.format === 'toml') {
         try {
           const raw = fs.readFileSync(configPath, 'utf8');
-          if (raw.includes('[mcp_servers.rokbot]')) {
-            installed = true;
-            const slice = raw.slice(raw.indexOf('[mcp_servers.rokbot]'));
-            const urlMatch = /url\s*=\s*"([^"]+)"/.exec(slice);
-            const argUrlMatch = /"--url",\s*"([^"]+)"/.exec(slice);
-            if (urlMatch?.[1]) { mode = 'http'; endpointUrl = urlMatch[1]; }
-            else if (argUrlMatch?.[1]) { mode = 'stdio'; endpointUrl = argUrlMatch[1]; }
-          }
+          const parsed = detectCodexTomlConfig(raw);
+          installed = parsed.installed;
+          mode = parsed.mode;
+          endpointUrl = parsed.endpointUrl;
         } catch {}
       } else {
         const obj = readJsonObject(configPath);
@@ -434,7 +739,8 @@ export function uninstallLocalMcpClient(toolId, homeDir = os.homedir(), env = pr
     const existing = fs.readFileSync(configPath, 'utf8');
     const cleaned = stripCodexManagedBlock(existing);
     if (cleaned === existing.trimEnd()) return { ok: true, toolId, removed: false, configPath };
-    atomicWriteFile(configPath, cleaned ? `${cleaned}\n` : '', 0o600);
+    atomicWriteFile(configPath, cleaned ? `${cleaned}\n` : '', 0o600, { backup: false });
+    fs.rmSync(`${configPath}.bak`, { force: true });
     return { ok: true, toolId, removed: true, configPath };
   }
   const existing = readJsonObject(configPath, { strict: true });
@@ -445,7 +751,8 @@ export function uninstallLocalMcpClient(toolId, homeDir = os.homedir(), env = pr
   }
   const nextMap = { ...map };
   delete nextMap.rokbot;
-  atomicWriteFile(configPath, JSON.stringify({ ...existing, [rootKey]: nextMap }, null, 2) + '\n', 0o600);
+  atomicWriteFile(configPath, JSON.stringify({ ...existing, [rootKey]: nextMap }, null, 2) + '\n', 0o600, { backup: false });
+  fs.rmSync(`${configPath}.bak`, { force: true });
   return { ok: true, toolId, removed: true, configPath };
 }
 
@@ -456,6 +763,7 @@ function normalizeMcpUrl(rawUrl) {
 }
 
 const DEFAULT_STDIO_BRIDGE_TIMEOUT_MS = 60_000;
+const DEFAULT_STDIO_BRIDGE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 function raceWithAbortSignal(promise, signal, timeoutMs) {
   if (!signal) return promise;
@@ -477,6 +785,121 @@ function raceWithAbortSignal(promise, signal, timeoutMs) {
   });
 }
 
+function assertContentLengthWithinCap(res, maxBytes) {
+  const rawLen = res.headers?.get?.('content-length');
+  if (rawLen === null || rawLen === undefined || rawLen === '') return;
+  const contentLength = Number(rawLen);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    res.body?.cancel?.().catch?.(() => {});
+    throw new Error(`MCP response exceeded maximum size of ${maxBytes} bytes`);
+  }
+}
+
+async function readBoundedResponseText(res, signal, timeoutMs, maxBytes) {
+  assertContentLengthWithinCap(res, maxBytes);
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await raceWithAbortSignal(res.text(), signal, timeoutMs);
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`MCP response exceeded maximum size of ${maxBytes} bytes`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let out = '';
+  let finished = false;
+  try {
+    while (true) {
+      const { value, done } = await raceWithAbortSignal(reader.read(), signal, timeoutMs);
+      if (done) {
+        finished = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        throw new Error(`MCP response exceeded maximum size of ${maxBytes} bytes`);
+      }
+      out += decoder.decode(value, { stream: true });
+    }
+    out += decoder.decode();
+    return out;
+  } finally {
+    if (!finished) {
+      await reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function streamBoundedSseLines(res, signal, timeoutMs, maxBytes, onDataLine) {
+  assertContentLengthWithinCap(res, maxBytes);
+  const emitSseLine = (line) => {
+    const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (normalized.startsWith('data:')) {
+      const payload = normalized.slice(5).trim();
+      if (payload) onDataLine(payload);
+    }
+  };
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await raceWithAbortSignal(res.text(), signal, timeoutMs);
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`MCP response exceeded maximum size of ${maxBytes} bytes`);
+    }
+    if (!text.trim()) return;
+    for (const line of text.split(/\r?\n/)) {
+      emitSseLine(line);
+    }
+    return;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let buffer = '';
+  let finished = false;
+  try {
+    while (true) {
+      const { value, done } = await raceWithAbortSignal(reader.read(), signal, timeoutMs);
+      if (done) {
+        finished = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        throw new Error(`MCP response exceeded maximum size of ${maxBytes} bytes`);
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let nlIdx;
+      while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nlIdx);
+        buffer = buffer.slice(nlIdx + 1);
+        emitSseLine(line);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer) {
+      for (const line of buffer.split(/\r?\n/)) {
+        emitSseLine(line);
+      }
+    }
+  } finally {
+    if (!finished) {
+      await reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * Zero-dependency Stdio <-> Streamable HTTP MCP bridge.
  * Reads newline-delimited JSON-RPC 2.0 messages from input stream, forwards each
@@ -490,19 +913,29 @@ export async function runStdioBridge({
   output = process.stdout,
   fetchImpl = globalThis.fetch,
   requestTimeoutMs = Number(process.env.ROKBOT_MCP_TIMEOUT_MS) || DEFAULT_STDIO_BRIDGE_TIMEOUT_MS,
+  maxResponseBytes = DEFAULT_STDIO_BRIDGE_MAX_RESPONSE_BYTES,
 }) {
   const targetUrl = normalizeMcpUrl(mcpUrl);
   const authToken = String(token || '').trim();
   const timeoutMs = Math.max(1, Number(requestTimeoutMs) || DEFAULT_STDIO_BRIDGE_TIMEOUT_MS);
+  const maxBytes = Math.max(1, Number(maxResponseBytes) || DEFAULT_STDIO_BRIDGE_MAX_RESPONSE_BYTES);
   let sessionId = null;
 
   const writeLine = (objOrStr) => {
-    const s = typeof objOrStr === 'string' ? objOrStr : JSON.stringify(objOrStr);
-    output.write(`${s}\n`);
+    try {
+      if (!output || output.destroyed || output.writableEnded || output.writable === false) {
+        return false;
+      }
+      const s = typeof objOrStr === 'string' ? objOrStr : JSON.stringify(objOrStr);
+      output.write(`${s}\n`);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const forwardLine = async (rawLine) => {
-    const trimmed = rawLine.trim();
+    const trimmed = String(rawLine ?? '').trim();
     if (!trimmed) return;
     let parsedId = null;
     try {
@@ -520,8 +953,8 @@ export async function runStdioBridge({
       ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
     };
 
-    const signal = AbortSignal.timeout(timeoutMs);
     try {
+      const signal = AbortSignal.timeout(timeoutMs);
       const res = await raceWithAbortSignal(
         fetchImpl(targetUrl, { method: 'POST', headers, body: trimmed, signal }),
         signal,
@@ -529,10 +962,13 @@ export async function runStdioBridge({
       );
       const returnedSession = res.headers?.get?.('mcp-session-id');
       if (returnedSession) sessionId = returnedSession;
-      if (res.status === 202 || res.status === 204) return;
+      if (res.status === 202 || res.status === 204) {
+        await res.body?.cancel?.().catch?.(() => {});
+        return;
+      }
       const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
-      const text = await raceWithAbortSignal(res.text(), signal, timeoutMs);
       if (!res.ok) {
+        const text = await readBoundedResponseText(res, signal, timeoutMs, maxBytes);
         let msg = `HTTP ${res.status}`;
         try {
           const errJson = JSON.parse(text);
@@ -546,23 +982,27 @@ export async function runStdioBridge({
         }
         return;
       }
-      if (!text.trim()) return;
       if (contentType.includes('text/event-stream')) {
-        for (const line of text.split(/\r?\n/)) {
-          if (line.startsWith('data:')) {
-            const payload = line.slice(5).trim();
-            if (payload) writeLine(payload);
-          }
-        }
+        await streamBoundedSseLines(res, signal, timeoutMs, maxBytes, (payload) => {
+          writeLine(payload);
+        });
       } else {
+        const text = await readBoundedResponseText(res, signal, timeoutMs, maxBytes);
+        if (!text.trim()) return;
         writeLine(text.trim());
       }
     } catch (err) {
       if (parsedId !== null) {
+        let msg = 'Unknown error';
+        try {
+          msg = err instanceof Error ? err.message : String(err);
+        } catch {
+          // ignore error stringification failures
+        }
         writeLine({
           jsonrpc: '2.0',
           id: parsedId,
-          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+          error: { code: -32000, message: msg },
         });
       }
     }
@@ -570,20 +1010,35 @@ export async function runStdioBridge({
 
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   let chain = Promise.resolve();
-  await new Promise((resolve) => {
-    rl.on('line', (line) => {
-      chain = chain.then(() => forwardLine(line));
+  const onOutputError = () => {
+    // Absorb async stream write / EPIPE errors so the bridge stays resilient.
+  };
+  output?.on?.('error', onOutputError);
+  try {
+    await new Promise((resolve) => {
+      rl.on('line', (line) => {
+        const runNext = () =>
+          Promise.resolve()
+            .then(() => forwardLine(line))
+            .catch(() => {
+              // Keep subsequent lines flowing even if an unexpected error escapes forwardLine.
+            });
+        chain = chain.then(runNext, runNext);
+      });
+      rl.on('close', () => {
+        chain.then(resolve, resolve);
+      });
     });
-    rl.on('close', () => {
-      chain.then(resolve, resolve);
-    });
-  });
+  } finally {
+    output?.removeListener?.('error', onOutputError);
+    rl.close();
+  }
 }
 
-async function mintTokenViaHost(origin, bearerOrClient, toolId) {
+async function mintTokenViaHost(origin, bearerOrClient, toolId, fetchImpl = globalThis.fetch) {
   const url = `${origin.replace(/\/+$/, '')}/local/mcp/tokens`;
   if (typeof bearerOrClient === 'string' && bearerOrClient.trim()) {
-    const res = await fetch(url, {
+    const res = await fetchImpl(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -594,18 +1049,31 @@ async function mintTokenViaHost(origin, bearerOrClient, toolId) {
     });
     if (!res.ok) return null;
     const data = await res.json();
-    return typeof data?.token === 'string' ? data.token : null;
+    return typeof data?.token === 'string' && data.token.trim() ? data.token.trim() : null;
   }
   return null;
 }
 
-export async function cmdMcp(argv, { parseFlags, out, err, fail, resolveOrigin }) {
+export async function cmdMcp(
+  argv,
+  {
+    parseFlags,
+    out,
+    err,
+    fail,
+    resolveOrigin,
+    fetchImpl = globalThis.fetch,
+    homeDir = os.homedir(),
+    env = process.env,
+  },
+) {
   const sub = argv[0] && !argv[0].startsWith('-') ? argv[0] : 'status';
   const rest = argv[0] && !argv[0].startsWith('-') ? argv.slice(1) : argv;
   const { values, positionals } = parseFlags(rest, {
     url: { type: 'string' },
     token: { type: 'string' },
     stdio: { type: 'boolean' },
+    'allow-raw-token': { type: 'boolean' },
     json: { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   });
@@ -617,7 +1085,7 @@ export async function cmdMcp(argv, { parseFlags, out, err, fail, resolveOrigin }
 
   const origin = await resolveOrigin(values);
   const mcpUrl = normalizeMcpUrl(values.url || origin);
-  const rawToken = String(values.token || process.env.ROKBOT_MCP_TOKEN || '').trim();
+  const rawToken = String(values.token || env.ROKBOT_MCP_TOKEN || '').trim();
   const mode = values.stdio ? 'stdio' : 'http';
 
   if (sub === 'serve') {
@@ -626,10 +1094,10 @@ export async function cmdMcp(argv, { parseFlags, out, err, fail, resolveOrigin }
   }
 
   if (sub === 'status') {
-    const clients = detectLocalMcpClients();
+    const clients = detectLocalMcpClients(homeDir, env);
     let hostReachable = false;
     try {
-      const r = await fetch(`${origin.replace(/\/+$/, '')}/health`, { signal: AbortSignal.timeout(2000) });
+      const r = await fetchImpl(`${origin.replace(/\/+$/, '')}/health`, { signal: AbortSignal.timeout(2000) });
       hostReachable = r.ok;
     } catch {}
     if (values.json) {
@@ -662,7 +1130,7 @@ export async function cmdMcp(argv, { parseFlags, out, err, fail, resolveOrigin }
   if (sub === 'install') {
     const target = positionals[0] || '';
     if (!target) fail(`请指定要安装的 tool 或 all（支持：${[...VALID_TOOL_IDS].join(', ')}, all）`, 2);
-    const clients = detectLocalMcpClients();
+    const clients = detectLocalMcpClients(homeDir, env);
     const targets = target === 'all' ? clients.filter((c) => c.detected).map((c) => c.id) : [target];
     if (targets.length === 0) {
       fail(`未检测到已安装的编程工具。你也可以手动指定 tool，如：rokbot mcp install antigravity`, 1);
@@ -671,13 +1139,20 @@ export async function cmdMcp(argv, { parseFlags, out, err, fail, resolveOrigin }
       if (!VALID_TOOL_IDS.has(tid)) fail(`不支持的 tool：${tid}（支持：${[...VALID_TOOL_IDS].join(', ')}）`, 2);
       let tok = rawToken;
       if (tok && !tok.startsWith('rbk_mcp_')) {
-        const minted = await mintTokenViaHost(origin, tok, tid).catch(() => null);
-        if (minted) tok = minted;
+        const minted = await mintTokenViaHost(origin, tok, tid, fetchImpl).catch(() => null);
+        if (minted) {
+          tok = minted;
+        } else if (!values['allow-raw-token']) {
+          fail(
+            `无法使用提供的令牌从 Host (${origin}) 换取专用 MCP Token（rbk_mcp_*）；已拒绝将原始令牌明文写入本地客户端配置。请传入 rbk_mcp_* 令牌、确保 Host 在线可签发，或显式传入 --allow-raw-token。`,
+            1,
+          );
+        }
       }
       if (!tok) {
         fail(`缺少 MCP Token。请在 RokBot 设置 → MCP 与编程工具 中生成令牌，或传入 --token <TOKEN> / 设置 ROKBOT_MCP_TOKEN。`, 2);
       }
-      const res = installLocalMcpClient({ toolId: tid, mcpUrl, token: tok, mode });
+      const res = installLocalMcpClient({ toolId: tid, mcpUrl, token: tok, mode, homeDir, env });
       out(`[installed] ${tid} -> ${res.configPath} (${res.mode})`);
     }
     return 0;
@@ -689,7 +1164,7 @@ export async function cmdMcp(argv, { parseFlags, out, err, fail, resolveOrigin }
     const targets = target === 'all' ? [...VALID_TOOL_IDS] : [target];
     for (const tid of targets) {
       if (!VALID_TOOL_IDS.has(tid)) fail(`不支持的 tool：${tid}`, 2);
-      const res = uninstallLocalMcpClient(tid);
+      const res = uninstallLocalMcpClient(tid, homeDir, env);
       out(res.removed ? `[removed] ${tid} (${res.configPath})` : `[skip] ${tid} 未安装`);
     }
     return 0;

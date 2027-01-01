@@ -238,28 +238,28 @@ describe('Plugin Platform v3 Phase 1C: plugin_state, declarative state.* primiti
     }
 
     // Verify approval defaults: notes_list is readOnly (allow), notes_add is mutating (ask for third-party)
-    const listTool = engine.findEnabledTool('notes_list')!;
-    const addTool = engine.findEnabledTool('notes_add')!;
+    const listTool = engine.findEnabledTool('agent_notes_list')!;
+    const addTool = engine.findEnabledTool('agent_notes_add')!;
     expect(listTool.tool.readOnlyHint).toBe(true);
     expect(addTool.tool.readOnlyHint).toBe(false);
-    const addReview = server.kernel.tools.checkAutoReview('main', adminUser.id, 'notes_add', { text: 'Ship Phase 1C' });
+    const addReview = server.kernel.tools.checkAutoReview('main', adminUser.id, 'agent_notes_add', { text: 'Ship Phase 1C' });
     expect(addReview.required).toBe(true);
     expect(addReview.blocked).toBeFalsy();
-    const listReview = server.kernel.tools.checkAutoReview('main', adminUser.id, 'notes_list', {});
+    const listReview = server.kernel.tools.checkAutoReview('main', adminUser.id, 'agent_notes_list', {});
     expect(listReview.required).toBe(false);
     expect(listReview.blocked).toBeFalsy();
 
     // Full declarative tool round-trip: add -> list -> remove -> list
-    const addRes = await engine.executeTool('main', adminUser.id, 'notes_add', { text: 'Ship Phase 1C', tag: 'v3' });
+    const addRes = await engine.executeTool('main', adminUser.id, 'agent_notes_add', { text: 'Ship Phase 1C', tag: 'v3' });
     expect(addRes.isError).toBeFalsy();
     const addedItem = (addRes.output as { item: { id: string; text: string } }).item;
     expect(addedItem.text).toBe('Ship Phase 1C');
 
-    const listRes = await engine.executeTool('main', adminUser.id, 'notes_list', {});
+    const listRes = await engine.executeTool('main', adminUser.id, 'agent_notes_list', {});
     expect(listRes.isError).toBeFalsy();
     expect((listRes.output as { value: Array<{ id: string }> }).value).toHaveLength(1);
 
-    const remRes = await engine.executeTool('main', adminUser.id, 'notes_remove', { id: addedItem.id });
+    const remRes = await engine.executeTool('main', adminUser.id, 'agent_notes_remove', { id: addedItem.id });
     expect(remRes.isError).toBeFalsy();
     expect((remRes.output as { removed: boolean; count: number }).removed).toBe(true);
     expect((remRes.output as { removed: boolean; count: number }).count).toBe(0);

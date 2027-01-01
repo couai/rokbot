@@ -1,6 +1,7 @@
 import { formatCronSchedule, type AgentSummary } from '@rokbot/protocol';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   Bot,
@@ -78,7 +79,11 @@ import {
 import { useTtsStore } from '@/lib/tts-player';
 import { generateNonce, useChatStore } from '@/stores/chat-store';
 import { useRosterStore } from '@/stores/roster-store';
-import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
+import {
+  registerWorkspaceCacheCleaner,
+  selectEffectiveTheme,
+  useSessionStore,
+} from '@/stores/session-store';
 import { useUiStore, type LightboxImageItem, type RightPanelTab } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
@@ -154,6 +159,7 @@ export function extractToolScreenshotUrl(result?: ToolResultTranscriptEntry): st
 
 const LINK_PREVIEW_CACHE_MAX = 256;
 const linkPreviewCache = new Map<string, LinkPreview | null>();
+let linkPreviewCacheEpoch = 0;
 
 function getLinkPreviewCached(
   url: string,
@@ -245,8 +251,15 @@ export function isLoneLinksMessage(text: string, urls: readonly string[]): boole
   return leftover.length === 0;
 }
 
-export function clearLinkPreviewCacheForTesting(): void {
+export function clearLinkPreviewCache(): void {
+  linkPreviewCacheEpoch += 1;
   linkPreviewCache.clear();
+}
+
+registerWorkspaceCacheCleaner(clearLinkPreviewCache);
+
+export function clearLinkPreviewCacheForTesting(): void {
+  clearLinkPreviewCache();
   clearLinkFaviconCacheForTesting();
 }
 
@@ -406,6 +419,10 @@ export function extractCanvasTargets(
 const CANVAS_PREVIEW_CACHE_MAX = 64;
 const canvasPreviewCache = new Map<string, { title?: string; html: string; version?: number }>();
 
+registerWorkspaceCacheCleaner(() => {
+  canvasPreviewCache.clear();
+});
+
 function setCanvasPreviewCache(
   id: string,
   entry: { title?: string; html: string; version?: number },
@@ -421,15 +438,23 @@ function setCanvasPreviewCache(
 
 const CanvasPreviewCard: React.FC<{ target: CanvasPreviewTarget }> = ({ target }) => {
   const lang = useSessionStore((s) => s.lang);
+  const accountScope = useSessionStore((s) => s.hostId || s.activeAccount?.id || 'default');
+  const canvasCacheKey = `${accountScope}::${target.id}`;
   const effectiveTheme = useSessionStore(selectEffectiveTheme);
   const cardRef = useRef<HTMLButtonElement | null>(null);
-  const cachedInit = canvasPreviewCache.get(target.id);
+  const cachedInit = canvasPreviewCache.get(canvasCacheKey);
   const [fetchedTitle, setFetchedTitle] = useState<string | null>(() => cachedInit?.title ?? null);
   const [fetchedHtml, setFetchedHtml] = useState<string | null>(() => cachedInit?.html ?? null);
   const inViewport = useViewportMediaVisible(cardRef, Boolean(target.html || fetchedHtml), {
     rootMargin: '250px 0px',
     settleMs: 120,
   });
+
+  useEffect(() => {
+    const scopedCached = canvasPreviewCache.get(canvasCacheKey);
+    setFetchedTitle(scopedCached?.title ?? null);
+    setFetchedHtml(scopedCached?.html ?? null);
+  }, [canvasCacheKey]);
 
   useEffect(() => {
     if (target.html || !inViewport) return;
@@ -453,7 +478,7 @@ const CanvasPreviewCard: React.FC<{ target: CanvasPreviewTarget }> = ({ target }
 
         let html = typeof row.html === 'string' && row.html ? row.html : '';
         if (!html) {
-          const cached = canvasPreviewCache.get(target.id);
+          const cached = canvasPreviewCache.get(canvasCacheKey);
           if (cached && cached.html && rowVersion !== undefined && cached.version === rowVersion) {
             html = cached.html;
           } else if (typeof api.getCanvasFrameHtml === 'function') {
@@ -463,14 +488,14 @@ const CanvasPreviewCard: React.FC<{ target: CanvasPreviewTarget }> = ({ target }
         if (cancelled) return;
         if (html) {
           setFetchedHtml(html);
-          setCanvasPreviewCache(target.id, { title: rowTitle, html, version: rowVersion });
+          setCanvasPreviewCache(canvasCacheKey, { title: rowTitle, html, version: rowVersion });
         }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [target.id, target.html, inViewport]);
+  }, [target.id, target.html, inViewport, canvasCacheKey]);
 
   const effectiveTitle = fetchedTitle || target.title;
   const effectiveHtml = target.html || fetchedHtml || undefined;
@@ -597,11 +622,13 @@ export const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallb
     }
     if (!inViewport) return;
     let cancelled = false;
+    const epoch = linkPreviewCacheEpoch;
     setLoading(true);
     setFailed(false);
     void api
       .getLinkPreview(safePropUrl)
       .then((res) => {
+        if (epoch !== linkPreviewCacheEpoch) return;
         const p = res?.ok && res.preview ? res.preview : null;
         setLinkPreviewCached(safePropUrl, p);
         if (origin && p?.faviconDataUrl) {
@@ -890,7 +917,12 @@ const RESOLVED_IMAGE_DIMS_CACHE_MAX = 1500;
 const resolvedImageCache = new Map<string, string>();
 const resolvedImageDimsCache = new Map<string, { w: number; h: number }>();
 
-function setCachedImage(key: string, dataUrl: string): void {
+registerWorkspaceCacheCleaner(() => {
+  resolvedImageCache.clear();
+  resolvedImageDimsCache.clear();
+});
+
+function setCachedImage(key: string, dataUrl: string, persistKey = key): void {
   if (!key || !dataUrl) return;
   if (resolvedImageCache.has(key)) {
     resolvedImageCache.delete(key);
@@ -900,11 +932,11 @@ function setCachedImage(key: string, dataUrl: string): void {
   }
   resolvedImageCache.set(key, dataUrl);
   if (dataUrl.startsWith('data:')) {
-    void writeCachedMediaDataUrl(`img:${key}`, dataUrl);
+    void writeCachedMediaDataUrl(`img:${persistKey}`, dataUrl);
   }
 }
 
-function setCachedImageDims(key: string, w: number, h: number): void {
+function setCachedImageDims(key: string, w: number, h: number, persistKey = key): void {
   if (!key || !(w > 0) || !(h > 0)) return;
   const existing = resolvedImageDimsCache.get(key);
   if (existing && existing.w === w && existing.h === h) {
@@ -917,7 +949,7 @@ function setCachedImageDims(key: string, w: number, h: number): void {
     if (oldestKey !== undefined) resolvedImageDimsCache.delete(oldestKey);
   }
   resolvedImageDimsCache.set(key, { w, h });
-  setCachedMediaDims(key, w, h);
+  setCachedMediaDims(persistKey, w, h);
 }
 
 const SizedStreamImage: React.FC<{
@@ -930,9 +962,11 @@ const SizedStreamImage: React.FC<{
   className?: string;
 }> = React.memo(
   ({ src, alt, maxW = 380, maxH = 380, compactMaxW = 260, compactMaxH = 300, className = '' }) => {
+    const accountScope = useSessionStore((s) => s.hostId || s.activeAccount?.id || 'default');
+    const scopedSrcKey = src ? `${accountScope}::${src}` : '';
     const displaySrc = appendThumbnailWidthParam(src, 720);
     const [knownDims, setKnownDims] = useState<{ w: number; h: number } | null>(() =>
-      src ? resolvedImageDimsCache.get(src) ?? getCachedMediaDims(src) ?? null : null,
+      src ? resolvedImageDimsCache.get(scopedSrcKey) ?? getCachedMediaDims(src) ?? null : null,
     );
     const [loaded, setLoaded] = useState<boolean>(() => isImageSrcLoaded(displaySrc));
     const isCompactViewport = typeof window !== 'undefined' && window.innerWidth < 640;
@@ -945,12 +979,14 @@ const SizedStreamImage: React.FC<{
 
     useEffect(() => {
       setLoaded(isImageSrcLoaded(displaySrc));
-      setKnownDims(src ? resolvedImageDimsCache.get(src) ?? getCachedMediaDims(src) ?? null : null);
-    }, [displaySrc, src]);
+      setKnownDims(
+        src ? resolvedImageDimsCache.get(scopedSrcKey) ?? getCachedMediaDims(src) ?? null : null,
+      );
+    }, [displaySrc, src, scopedSrcKey]);
 
     const handleReady = (el: HTMLImageElement) => {
       if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-        if (src) setCachedImageDims(src, el.naturalWidth, el.naturalHeight);
+        if (src) setCachedImageDims(scopedSrcKey, el.naturalWidth, el.naturalHeight, src);
         setKnownDims((prev) =>
           prev && prev.w === el.naturalWidth && prev.h === el.naturalHeight
             ? prev
@@ -1032,6 +1068,7 @@ const AttachmentImageInner: React.FC<{
   onContextMenu?: (pos: { clientX: number; clientY: number }, resolvedSrc: string) => void;
 }> = ({ agentId, path, src, name, width, height, isMenuActive = false, onClick, onContextMenu }) => {
   const lang = useSessionStore((s) => s.lang);
+  const accountScope = useSessionStore((s) => s.hostId || s.activeAccount?.id || 'default');
   const containerRef = useRef<HTMLDivElement | HTMLButtonElement | null>(null);
   const onClickRef = useRef(onClick);
   onClickRef.current = onClick;
@@ -1041,8 +1078,12 @@ const AttachmentImageInner: React.FC<{
   const touchLongPress = useMediaTouchLongPress((x, y) => {
     onContextMenuRef.current?.({ clientX: x, clientY: y }, latestOpenSrcRef.current);
   });
-  const cacheKey = path ? `${agentId}:${path}` : '';
-  const dimKey = cacheKey || src || '';
+  const rawCacheKey = path ? `${agentId}:${path}` : '';
+  const cacheKey = rawCacheKey ? `${accountScope}::${rawCacheKey}` : '';
+  const rawDimKey = rawCacheKey || src || '';
+  const dimKey = rawDimKey ? `${accountScope}::${rawDimKey}` : '';
+  const latestCacheKeyRef = useRef(cacheKey);
+  latestCacheKeyRef.current = cacheKey;
   const directDataOrBlob = src && /^(?:data:|blob:)/i.test(src) ? src : '';
   const fullStreamUrl = path
     ? api.transport.assetUrl(
@@ -1076,7 +1117,7 @@ const AttachmentImageInner: React.FC<{
     width && height && width > 0 && height > 0
       ? { w: width, h: height }
       : dimKey
-        ? resolvedImageDimsCache.get(dimKey) ?? getCachedMediaDims(dimKey) ?? null
+        ? resolvedImageDimsCache.get(dimKey) ?? getCachedMediaDims(rawDimKey) ?? null
         : null;
   const [dataUrl, setDataUrl] = useState<string>(() => initialDataUrl);
   const [knownDims, setKnownDims] = useState<{ w: number; h: number } | null>(() => initialDims);
@@ -1137,10 +1178,10 @@ const AttachmentImageInner: React.FC<{
     triedChunkRef.current = false;
     setLoadFailed(false);
     void (async () => {
-      if (retryTick === 0 && cacheKey) {
-        const persistedUrl = await readCachedMediaBlobUrl(`img:${cacheKey}`);
+      if (retryTick === 0 && cacheKey && rawCacheKey) {
+        const persistedUrl = await readCachedMediaBlobUrl(`img:${rawCacheKey}`);
         if (!cancelled && persistedUrl) {
-          setCachedImage(cacheKey, persistedUrl);
+          setCachedImage(cacheKey, persistedUrl, rawCacheKey);
           applyNextUrl(persistedUrl);
           return;
         }
@@ -1158,7 +1199,7 @@ const AttachmentImageInner: React.FC<{
           const res = await api.readAttachmentImage(candidate, agentId);
           if (cancelled) return;
           if (res?.dataUrl) {
-            setCachedImage(cacheKey, res.dataUrl);
+            setCachedImage(cacheKey, res.dataUrl, rawCacheKey);
             applyNextUrl(res.dataUrl);
             return;
           }
@@ -1179,7 +1220,7 @@ const AttachmentImageInner: React.FC<{
           if (cancelled) return;
           const connectDataUrl = connectRes?.data?.dataUrl;
           if (connectDataUrl) {
-            setCachedImage(cacheKey, connectDataUrl);
+            setCachedImage(cacheKey, connectDataUrl, rawCacheKey);
             applyNextUrl(connectDataUrl);
             return;
           }
@@ -1207,6 +1248,7 @@ const AttachmentImageInner: React.FC<{
   }, [
     agentId,
     cacheKey,
+    rawCacheKey,
     directDataOrBlob,
     hasImmediateSrc,
     inViewport,
@@ -1222,13 +1264,16 @@ const AttachmentImageInner: React.FC<{
       setLoadFailed(true);
       return;
     }
+    const capturedCacheKey = cacheKey;
+    const capturedRawKey = rawCacheKey;
     if (!triedRpcRef.current) {
       triedRpcRef.current = true;
       void api
         .readAttachmentImage(path, agentId)
         .then((res) => {
+          if (latestCacheKeyRef.current !== capturedCacheKey) return;
           if (res?.dataUrl) {
-            setCachedImage(cacheKey, res.dataUrl);
+            setCachedImage(capturedCacheKey, res.dataUrl, capturedRawKey);
             setLoaded(false);
             setDataUrl(res.dataUrl);
             setLoadFailed(false);
@@ -1236,7 +1281,9 @@ const AttachmentImageInner: React.FC<{
           }
           setLoadFailed(true);
         })
-        .catch(() => setLoadFailed(true));
+        .catch(() => {
+          if (latestCacheKeyRef.current === capturedCacheKey) setLoadFailed(true);
+        });
       return;
     }
     if (!triedStreamRef.current) {
@@ -1257,10 +1304,11 @@ const AttachmentImageInner: React.FC<{
       void api
         .readAttachmentChunk(agentId, path, 0, 8 * 1024 * 1024)
         .then((chunk) => {
+          if (latestCacheKeyRef.current !== capturedCacheKey) return;
           if (chunk?.bytesBase64 && chunk.totalSize <= 8 * 1024 * 1024) {
             const mime = chunk.mime || 'image/png';
             const assembled = `data:${mime};base64,${chunk.bytesBase64}`;
-            setCachedImage(cacheKey, assembled);
+            setCachedImage(capturedCacheKey, assembled, capturedRawKey);
             setLoaded(false);
             setDataUrl(assembled);
             setLoadFailed(false);
@@ -1268,7 +1316,9 @@ const AttachmentImageInner: React.FC<{
           }
           setLoadFailed(true);
         })
-        .catch(() => setLoadFailed(true));
+        .catch(() => {
+          if (latestCacheKeyRef.current === capturedCacheKey) setLoadFailed(true);
+        });
       return;
     }
     setLoadFailed(true);
@@ -1340,7 +1390,7 @@ const AttachmentImageInner: React.FC<{
 
   const handleImageReady = (el: HTMLImageElement) => {
     if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-      if (dimKey) setCachedImageDims(dimKey, el.naturalWidth, el.naturalHeight);
+      if (dimKey) setCachedImageDims(dimKey, el.naturalWidth, el.naturalHeight, rawDimKey);
       setKnownDims((prev) =>
         prev && prev.w === el.naturalWidth && prev.h === el.naturalHeight
           ? prev
@@ -1530,7 +1580,7 @@ const RoutineSuggestionCard: React.FC<{
 }> = ({ agentId, suggestion }) => {
   const lang = useSessionStore((s) => s.lang);
   const pushToast = useUiStore((s) => s.pushToast);
-  const { runtime: pluginRuntime } = usePluginRuntime(agentId);
+  const { runtime: pluginRuntime } = usePluginRuntime(agentId, { trackLoading: false });
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState(false);
 
@@ -2573,7 +2623,14 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
   const lang = useSessionStore((s) => s.lang);
   const localePackVersion = useSessionStore((s) => s.localePackVersion);
   void localePackVersion;
-  const hostSettings = useSessionStore((s) => s.hostSettings);
+  const timeZone = useSessionStore((s) =>
+    s.hostSettings?.userTimeZoneOverride ? s.hostSettings.userTimeZone : undefined,
+  );
+  const hostBotColorFlag = useSessionStore(
+    (s) =>
+      (s.hostSettings as { botColorInChatEnabled?: boolean } | null | undefined)
+        ?.botColorInChatEnabled,
+  );
   const multiSelectMode = useChatStore((s) => s.multiSelectMode);
   const selected = useChatStore((s) =>
     Boolean(entry.id && s.selectedEntryIds.includes(entry.id)),
@@ -2587,6 +2644,7 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
   const branchConversation = useChatStore((s) => s.branchConversation);
   const markAsUnreadFromEntry = useChatStore((s) => s.markAsUnreadFromEntry);
   const activeUserId = useSessionStore((s) => s.activeAccount?.user?.id ?? null);
+  const accountScope = useSessionStore((s) => s.hostId || s.activeAccount?.id || 'default');
   const toggleReaction = useChatStore((s) => s.toggleReaction);
   const retryMessage = useChatStore((s) => s.retryMessage);
   const openLightbox = useUiStore((s) => s.openLightbox);
@@ -2596,7 +2654,7 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
   );
   const setActiveContextEntryId = useUiStore((s) => s.setActiveContextEntryId);
   const pushToast = useUiStore((s) => s.pushToast);
-  const { runtime: pluginRuntime } = usePluginRuntime(agentId);
+  const { runtime: pluginRuntime } = usePluginRuntime(agentId, { trackLoading: false });
 
   const rawEntryAuthor = entry as {
     author?: { id?: string; name?: string };
@@ -2609,16 +2667,31 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     rawEntryAuthor.author?.id || rawEntryAuthor.authorId || rawEntryAuthor.senderId;
   const authorNameForLookup =
     rawEntryAuthor.author?.name || rawEntryAuthor.senderName || rawEntryAuthor.authorName;
-  const matchedAuthor = useRosterStore((s) => {
-    if (!isGroup || (!authorIdForLookup && !authorNameForLookup)) return undefined;
-    if (authorIdForLookup) {
-      const byId = s.agents.find((a) => a.id === authorIdForLookup);
-      if (byId) return byId;
-    }
-    return authorNameForLookup
-      ? s.agents.find((a) => a.name === authorNameForLookup)
-      : undefined;
-  });
+  const matchedAuthor = useRosterStore(
+    useShallow((s) => {
+      if (!isGroup || (!authorIdForLookup && !authorNameForLookup)) return undefined;
+      const found =
+        (authorIdForLookup ? s.agents.find((a) => a.id === authorIdForLookup) : undefined) ??
+        (authorNameForLookup ? s.agents.find((a) => a.name === authorNameForLookup) : undefined);
+      if (!found) return undefined;
+      const raw = found as {
+        avatarStyle?: string;
+        avatarShape?: string;
+        avatarColor?: string;
+        avatarVersion?: string | number | null;
+      };
+      return {
+        id: found.id,
+        name: found.name,
+        avatarStyle: raw.avatarStyle,
+        avatarShape: raw.avatarShape,
+        avatarColor: raw.avatarColor,
+        avatarUrl: found.avatarUrl,
+        avatarDataUrl: found.avatarDataUrl,
+        avatarVersion: raw.avatarVersion,
+      };
+    }),
+  );
   const rawInterBotTop = entry as { fromAgent?: unknown; toAgent?: unknown };
   const fromRefTop = resolvePeerRef(rawInterBotTop.fromAgent);
   const toRefTop = resolvePeerRef(rawInterBotTop.toAgent);
@@ -2627,14 +2700,16 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     : toRefTop
       ? { direction: 'to' as const, peer: toRefTop }
       : null;
-  const interBotPeerAgent = useRosterStore((s) =>
-    interBotAttrTop
-      ? s.agents.find(
-          (a) =>
-            (interBotAttrTop.peer.id && a.id === interBotAttrTop.peer.id) ||
-            (interBotAttrTop.peer.name && a.name === interBotAttrTop.peer.name),
-        )
-      : undefined,
+  const interBotPeerAgent = useRosterStore(
+    useShallow((s) => {
+      if (!interBotAttrTop) return undefined;
+      const found = s.agents.find(
+        (a) =>
+          (interBotAttrTop.peer.id && a.id === interBotAttrTop.peer.id) ||
+          (interBotAttrTop.peer.name && a.name === interBotAttrTop.peer.name),
+      );
+      return found ? { id: found.id, name: found.name } : undefined;
+    }),
   );
   const currentAgentColorHex = useRosterStore((s) => {
     const a = s.agents.find((x) => x.id === agentId);
@@ -2664,15 +2739,12 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     quotedRawAuthorTop?.author?.name ||
     quotedRawAuthorTop?.senderName ||
     quotedRawAuthorTop?.authorName;
-  const matchedQuotedAuthor = useRosterStore((s) => {
+  const matchedQuotedAuthorName = useRosterStore((s) => {
     if (!isGroup || !quotedTargetTop || quotedRawAuthorTop?.role === 'user') return undefined;
-    if (quotedAuthorIdForLookup) {
-      const byId = s.agents.find((a) => a.id === quotedAuthorIdForLookup);
-      if (byId) return byId;
-    }
-    return quotedAuthorNameForLookup
-      ? s.agents.find((a) => a.name === quotedAuthorNameForLookup)
-      : undefined;
+    const found =
+      (quotedAuthorIdForLookup ? s.agents.find((a) => a.id === quotedAuthorIdForLookup) : undefined) ??
+      (quotedAuthorNameForLookup ? s.agents.find((a) => a.name === quotedAuthorNameForLookup) : undefined);
+    return found?.name;
   });
   const quotedAttachments = useMemo(
     () => (quotedTargetTop ? extractEntryAttachments(quotedTargetTop) : []),
@@ -2839,9 +2911,6 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     };
   }, [onPeekSwipeChange]);
 
-  const timeZone = hostSettings.userTimeZoneOverride ? hostSettings.userTimeZone : undefined;
-  const hostBotColorFlag = (hostSettings as { botColorInChatEnabled?: boolean })
-    .botColorInChatEnabled;
   const effectiveBotColorInChat =
     hostBotColorFlag !== undefined ? hostBotColorFlag : botColorInChatEnabled;
 
@@ -2944,7 +3013,7 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
       return quotedFirstAtt.url;
     }
     if (quotedFirstAtt.path) {
-      const cached = resolvedImageCache.get(`${agentId}:${quotedFirstAtt.path}`);
+      const cached = resolvedImageCache.get(`${accountScope}::${agentId}:${quotedFirstAtt.path}`);
       if (cached) return cached;
       const desktopUrl = api.transport.assetUrl(
         `/local/attachments/stream?agentId=${encodeURIComponent(agentId)}&path=${encodeURIComponent(quotedFirstAtt.path)}`,
@@ -2967,7 +3036,7 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     : isGroup
       ? quotedRole === 'user'
         ? bi('你', 'You', lang)
-        : matchedQuotedAuthor?.name || quotedAuthorNameForLookup || undefined
+        : matchedQuotedAuthorName || quotedAuthorNameForLookup || undefined
       : !isUser && quotedRole === 'user' && Boolean(cleanedQuotedText)
         ? bi('你', 'You', lang)
         : undefined;

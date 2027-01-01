@@ -68,43 +68,57 @@ async function pathExistsAsync(targetPath: string): Promise<boolean> {
   }
 }
 
+function assertInsideRealRoot(realRoot: string, target: string, trimmed: string, label = 'Path escapes jailed rootDir'): void {
+  if (target !== realRoot && !target.startsWith(realRoot + path.sep)) {
+    throw new Error(`${label}: ${trimmed}`);
+  }
+}
+
 export function resolveJailedPath(rootDir: string, userPath: string, forWrite = false): string {
   const trimmed = validateJailedRelativePath(userPath);
 
   fs.mkdirSync(rootDir, { recursive: true });
   const realRoot = fs.realpathSync(rootDir);
   const candidate = path.resolve(realRoot, trimmed);
-  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
-    throw new Error(`Path escapes jailed rootDir: ${trimmed}`);
+  assertInsideRealRoot(realRoot, candidate, trimmed);
+
+  const rel = path.relative(realRoot, candidate);
+  if (!rel) {
+    return realRoot;
   }
 
-  if (fs.existsSync(candidate)) {
-    const realTarget = fs.realpathSync(candidate);
-    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
-      throw new Error(`Symlink escape rejected: ${trimmed}`);
-    }
-    return realTarget;
-  }
-
-  // Walk upward to verify nearest existing ancestor is inside realRoot (catches symlinked parent dirs)
-  let cur = path.dirname(candidate);
-  while (cur && cur.length >= realRoot.length) {
-    if (fs.existsSync(cur)) {
-      const realAnc = fs.realpathSync(cur);
-      if (realAnc !== realRoot && !realAnc.startsWith(realRoot + path.sep)) {
-        throw new Error(`Symlink parent escape rejected: ${trimmed}`);
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = realRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    cur = path.join(cur, parts[i]!);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        if (!forWrite) {
+          throw new Error(`Path not found: ${trimmed}`);
+        }
+        cur = path.join(cur, ...parts.slice(i + 1));
+        break;
       }
-      break;
+      throw err;
     }
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
+    if (st.isSymbolicLink()) {
+      const parentLabel = i < parts.length - 1 ? 'Symlink parent escape' : 'Symlink escape rejected';
+      let realCur: string;
+      try {
+        realCur = fs.realpathSync(cur);
+      } catch {
+        throw new Error(`Symlink escape rejected: ${trimmed}`);
+      }
+      assertInsideRealRoot(realRoot, realCur, trimmed, parentLabel);
+      cur = realCur;
+    }
   }
 
-  if (!forWrite && !fs.existsSync(candidate)) {
-    throw new Error(`Path not found: ${trimmed}`);
-  }
-  return candidate;
+  assertInsideRealRoot(realRoot, cur, trimmed);
+  return cur;
 }
 
 /** Resolve and validate a user path inside `rootDir` using non-blocking fs.promises APIs. */
@@ -114,37 +128,45 @@ export async function resolveJailedPathAsync(rootDir: string, userPath: string, 
   await fs.promises.mkdir(rootDir, { recursive: true });
   const realRoot = await fs.promises.realpath(rootDir);
   const candidate = path.resolve(realRoot, trimmed);
-  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
-    throw new Error(`Path escapes jailed rootDir: ${trimmed}`);
+  assertInsideRealRoot(realRoot, candidate, trimmed);
+
+  const rel = path.relative(realRoot, candidate);
+  if (!rel) {
+    return realRoot;
   }
 
-  if (await pathExistsAsync(candidate)) {
-    const realTarget = await fs.promises.realpath(candidate);
-    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
-      throw new Error(`Symlink escape rejected: ${trimmed}`);
-    }
-    return realTarget;
-  }
-
-  // Walk upward to verify nearest existing ancestor is inside realRoot (catches symlinked parent dirs)
-  let cur = path.dirname(candidate);
-  while (cur && cur.length >= realRoot.length) {
-    if (await pathExistsAsync(cur)) {
-      const realAnc = await fs.promises.realpath(cur);
-      if (realAnc !== realRoot && !realAnc.startsWith(realRoot + path.sep)) {
-        throw new Error(`Symlink parent escape rejected: ${trimmed}`);
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = realRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    cur = path.join(cur, parts[i]!);
+    let st: fs.Stats;
+    try {
+      st = await fs.promises.lstat(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        if (!forWrite) {
+          throw new Error(`Path not found: ${trimmed}`);
+        }
+        cur = path.join(cur, ...parts.slice(i + 1));
+        break;
       }
-      break;
+      throw err;
     }
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
+    if (st.isSymbolicLink()) {
+      const parentLabel = i < parts.length - 1 ? 'Symlink parent escape' : 'Symlink escape rejected';
+      let realCur: string;
+      try {
+        realCur = await fs.promises.realpath(cur);
+      } catch {
+        throw new Error(`Symlink escape rejected: ${trimmed}`);
+      }
+      assertInsideRealRoot(realRoot, realCur, trimmed, parentLabel);
+      cur = realCur;
+    }
   }
 
-  if (!forWrite) {
-    throw new Error(`Path not found: ${trimmed}`);
-  }
-  return candidate;
+  assertInsideRealRoot(realRoot, cur, trimmed);
+  return cur;
 }
 
 /* ------------------------ SQLite Read-Only Guard ------------------------ */
@@ -276,37 +298,38 @@ export async function executeLocalMcpTool(params: {
     if (toolName === 'fs_read_file') {
       const target = await resolveJailedPathAsync(rootDir, String(args.path ?? ''));
       signal?.throwIfAborted();
-      const stat = await fs.promises.stat(target);
-      if (stat.isDirectory()) throw new Error('Target is a directory');
       const maxBytes =
         typeof args.maxBytes === 'number' && Number.isFinite(args.maxBytes)
           ? Math.max(1, Math.min(2 * 1024 * 1024, Math.floor(args.maxBytes)))
           : 512 * 1024;
-      const toRead = Math.min(stat.size, maxBytes);
-      const buf = Buffer.allocUnsafe(toRead);
-      let bytesRead = 0;
-      if (toRead > 0) {
-        const fh = await fs.promises.open(target, 'r');
-        try {
-          while (bytesRead < toRead) {
-            signal?.throwIfAborted();
-            const { bytesRead: n } = await fh.read(buf, bytesRead, toRead - bytesRead, bytesRead);
-            if (n <= 0) break;
-            bytesRead += n;
-          }
-        } finally {
-          await fh.close();
+      const fh = await fs.promises.open(
+        target,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+      );
+      try {
+        const stat = await fh.stat();
+        if (stat.isDirectory()) throw new Error('Target is a directory');
+        const toRead = Math.min(stat.size, maxBytes);
+        const buf = Buffer.allocUnsafe(toRead);
+        let bytesRead = 0;
+        while (bytesRead < toRead) {
+          signal?.throwIfAborted();
+          const { bytesRead: n } = await fh.read(buf, bytesRead, toRead - bytesRead, bytesRead);
+          if (n <= 0) break;
+          bytesRead += n;
         }
+        const slice = bytesRead < toRead ? buf.subarray(0, bytesRead) : buf;
+        return {
+          output: {
+            path: String(args.path),
+            content: slice.toString('utf8'),
+            sizeBytes: stat.size,
+            truncated: stat.size > maxBytes,
+          },
+        };
+      } finally {
+        await fh.close();
       }
-      const slice = bytesRead < toRead ? buf.subarray(0, bytesRead) : buf;
-      return {
-        output: {
-          path: String(args.path),
-          content: slice.toString('utf8'),
-          sizeBytes: stat.size,
-          truncated: stat.size > maxBytes,
-        },
-      };
     }
 
     if (toolName === 'fs_write_file') {
@@ -315,16 +338,30 @@ export async function executeLocalMcpTool(params: {
       await fs.promises.mkdir(path.dirname(target), { recursive: true });
       signal?.throwIfAborted();
       const content = String(args.content ?? '');
-      if (args.append === true) {
-        await fs.promises.appendFile(target, content, 'utf8');
-      } else {
-        await fs.promises.writeFile(target, content, 'utf8');
+      const append = args.append === true;
+      const flags =
+        fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        (append ? fs.constants.O_APPEND : fs.constants.O_TRUNC) |
+        fs.constants.O_NOFOLLOW;
+      const fh = await fs.promises.open(target, flags, 0o666);
+      let bytesWritten = 0;
+      try {
+        const buf = Buffer.from(content, 'utf8');
+        while (bytesWritten < buf.length) {
+          signal?.throwIfAborted();
+          const { bytesWritten: n } = await fh.write(buf, bytesWritten, buf.length - bytesWritten);
+          if (n <= 0) break;
+          bytesWritten += n;
+        }
+      } finally {
+        await fh.close();
       }
       return {
         output: {
           ok: true,
           path: String(args.path),
-          bytesWritten: Buffer.byteLength(content, 'utf8'),
+          bytesWritten,
         },
       };
     }

@@ -299,6 +299,10 @@ public final class ChatViewModel {
         suggestionMemoryOrder.removeAll()
     }
 
+    static var suggestionMemoryCacheCountForTesting: Int {
+        suggestionMemoryCache.count
+    }
+
     private static func readSuggestionCache(_ key: String) -> CachedSuggestionsEntry? {
         guard let entry = suggestionMemoryCache[key] else { return nil }
         if Date().timeIntervalSince(entry.at) > suggestionMemoryTTL {
@@ -335,6 +339,7 @@ public final class ChatViewModel {
     // Outbox & link preview & voice replay state
     public private(set) var failedOutboxItems: [OutboxItem] = []
     @ObservationIgnored public private(set) var linkPreviewsByUrl: [String: LinkPreviewData] = [:]
+    public static let maxCachedLinkPreviews = 128
     public private(set) var replayingTurnId: String?
 
     // Tool outputs keyed by toolCallId
@@ -391,6 +396,122 @@ public final class ChatViewModel {
     private var lastStreamFlushNs: UInt64 = 0
     private var uploadTasks: [String: Task<Void, Never>] = [:]
     private var sendTasks: [String: Task<Void, Never>] = [:]
+    private var inFlightLinkPreviewTasks: [String: Task<LinkPreviewData?, Never>] = [:]
+    private var linkPreviewOrder: [String] = []
+    private let attachmentResourceBox = AttachmentResourceCleanupBox()
+
+    package final class AttachmentResourceCleanupBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tasks: [String: Task<Void, Never>] = [:]
+        private var tempURLs: [String: URL] = [:]
+        private var securityScopedURLs: [String: URL] = [:]
+        private var cleanedIds: Set<String> = []
+        private var cleanedAll = false
+
+        package init() {}
+
+        package func isCleanedUp(id: String) -> Bool {
+            lock.withLock { cleanedAll || cleanedIds.contains(id) }
+        }
+
+        package func trackTask(_ task: Task<Void, Never>, for id: String) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if cleanedAll || cleanedIds.contains(id) {
+                    return true
+                }
+                tasks[id] = task
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        package func removeTask(for id: String) {
+            _ = lock.withLock { tasks.removeValue(forKey: id) }
+        }
+
+        package func trackTempURL(_ url: URL, for id: String) {
+            let shouldDelete = lock.withLock { () -> Bool in
+                if cleanedAll || cleanedIds.contains(id) {
+                    return true
+                }
+                tempURLs[id] = url
+                return false
+            }
+            if shouldDelete {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
+        package func trackSecurityScopedURL(_ url: URL, for id: String) {
+            let shouldStop = lock.withLock { () -> Bool in
+                if cleanedAll || cleanedIds.contains(id) {
+                    return true
+                }
+                securityScopedURLs[id] = url
+                return false
+            }
+            if shouldStop {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        package func releaseSecurityScope(for id: String) {
+            let scoped = lock.withLock { securityScopedURLs.removeValue(forKey: id) }
+            scoped?.stopAccessingSecurityScopedResource()
+        }
+
+        package func cleanup(id: String) {
+            let (task, temp, scoped) = lock.withLock {
+                cleanedIds.insert(id)
+                return (
+                    tasks.removeValue(forKey: id),
+                    tempURLs.removeValue(forKey: id),
+                    securityScopedURLs.removeValue(forKey: id)
+                )
+            }
+            task?.cancel()
+            if let temp {
+                try? FileManager.default.removeItem(at: temp)
+            }
+            scoped?.stopAccessingSecurityScopedResource()
+        }
+
+        package func cleanupAll() {
+            let (allTasks, allTemps, allScoped) = lock.withLock {
+                cleanedAll = true
+                let ts = Array(tasks.values)
+                let temps = Array(tempURLs.values)
+                let scoped = Array(securityScopedURLs.values)
+                tasks.removeAll()
+                tempURLs.removeAll()
+                securityScopedURLs.removeAll()
+                return (ts, temps, scoped)
+            }
+            for task in allTasks {
+                task.cancel()
+            }
+            for url in allTemps {
+                try? FileManager.default.removeItem(at: url)
+            }
+            for url in allScoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+    }
+
+    deinit {
+        attachmentResourceBox.cleanupAll()
+    }
+
+    package var activeUploadTaskCountForTesting: Int {
+        uploadTasks.count
+    }
+
+    package var linkPreviewCacheOrderCountForTesting: Int {
+        linkPreviewOrder.count
+    }
     private var outboxEntries: [OutboxItem] = [] {
         didSet { failedOutboxItems = outboxEntries }
     }
@@ -681,6 +802,10 @@ public final class ChatViewModel {
             optimisticVoiceReceipt: { [weak self] targetAgentId, receipt in
                 guard let self, targetAgentId == self.agentId else { return }
                 self.appendOptimisticVoiceCallReceipt(receipt)
+            },
+            outboxFlushed: { [weak self] targetAgentId, outboxId, clientNonce in
+                guard let self, targetAgentId == self.agentId else { return }
+                self.reconcileFlushedOutboxItem(id: outboxId, clientNonce: clientNonce)
             }
         )
 
@@ -790,6 +915,9 @@ public final class ChatViewModel {
         pendingReasoningOrder.removeAll()
         pendingStreamingEntries.removeAll()
         streamFlushPacer.reset()
+        if audioHelper.isRecording || dictationStreamTask != nil {
+            cancelDictation()
+        }
         audioHelper.stopPlayback()
         Task { await session.home.refreshDraftIndicator(for: agentId) }
     }
@@ -1081,9 +1209,13 @@ public final class ChatViewModel {
 
         // Reset composer immediately (keep keyboard open per UX_SPEC §4.4)
         let prevQuote = quote
+        let sentAttachmentIds = attachments.map(\.id)
         composerText = ""
         quote = nil
         attachments = []
+        for id in sentAttachmentIds {
+            cleanupAttachmentResources(id: id)
+        }
         dismissGhostCompletion(rememberDraft: false)
         suggestionBusyRetryTask?.cancel()
         suggestionDebounceTask?.cancel()
@@ -1219,8 +1351,9 @@ public final class ChatViewModel {
     public func clearDraft() async {
         composerText = ""
         quote = nil
-        for att in attachments {
-            uploadTasks[att.id]?.cancel()
+        let ids = Set(attachments.map(\.id)).union(uploadTasks.keys)
+        for id in ids {
+            cleanupAttachmentResources(id: id)
         }
         uploadTasks.removeAll()
         attachments = []
@@ -1280,6 +1413,7 @@ public final class ChatViewModel {
 
         let id = UUID().uuidString
         let uploadId = UUID().uuidString
+        attachmentResourceBox.trackTempURL(tempURL, for: id)
         let item = ComposerAttachment(
             id: id,
             localPath: tempURL.path,
@@ -1294,10 +1428,20 @@ public final class ChatViewModel {
         attachments.append(item)
         scheduleDraftSave()
 
-        uploadTasks[id] = Task { [weak self] in
+        let ownerRef = WeakChatRef(self)
+        let agentId = self.agentId
+        let http = self.http
+        let task = Task { [weak self, box = attachmentResourceBox] in
+            defer {
+                box.removeTask(for: id)
+                Task { @MainActor [weak self] in
+                    self?.uploadTasks.removeValue(forKey: id)
+                }
+            }
             do {
                 try await writeTask.value
             } catch {
+                box.cleanup(id: id)
                 await MainActor.run {
                     if let idx = self?.attachments.firstIndex(where: { $0.id == id }) {
                         self?.attachments[idx].error = L10n.t("本地文件不可用", "Local file unavailable")
@@ -1305,53 +1449,127 @@ public final class ChatViewModel {
                 }
                 return
             }
-            guard let self else { return }
-            await self.performUpload(id: id, uploadId: uploadId, safeName: safeName, fileURL: tempURL)
+            guard !Task.isCancelled, self != nil else {
+                box.cleanup(id: id)
+                return
+            }
+            await Self.performUpload(
+                ownerRef: ownerRef,
+                agentId: agentId,
+                http: http,
+                box: box,
+                id: id,
+                uploadId: uploadId,
+                safeName: safeName,
+                fileURL: tempURL
+            )
         }
+        attachmentResourceBox.trackTask(task, for: id)
+        uploadTasks[id] = task
+    }
+
+    package nonisolated static func isInsideTemporaryDirectory(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let tempRoot = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let resolvedPath = url
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let prefix = tempRoot.hasSuffix("/") ? tempRoot : tempRoot + "/"
+        return resolvedPath.hasPrefix(prefix)
     }
 
     /// Streams an attachment directly from a disk file URL without loading the full file into RAM.
-    public func addAttachment(fileURL: URL, filename: String, mimeType: String, copyToTemp: Bool = true) {
+    public func addAttachment(
+        fileURL: URL,
+        filename: String,
+        mimeType: String,
+        copyToTemp: Bool = true,
+        securityScoped: Bool = false
+    ) {
         if attachments.count >= Self.maxAttachments {
+            if !copyToTemp && Self.isInsideTemporaryDirectory(fileURL) {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
             session.showToast(L10n.t("最多可添加 \(Self.maxAttachments) 个附件", "Maximum \(Self.maxAttachments) attachments"))
             return
         }
         let safeName = RokBotHTTPClient.sanitizeFilename(filename)
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-              let sizeNum = attrs[.size] as? NSNumber else {
-            session.showToast(L10n.t("本地文件不可用", "Local file unavailable"))
-            return
-        }
-        let sizeInt64 = sizeNum.int64Value
-        do {
-            try RokBotHTTPClient.validateUploadSize(filename: safeName, byteCount: sizeInt64)
-        } catch {
-            session.showToast(error.localizedDescription)
-            return
-        }
-
-        let targetURL: URL
-        if copyToTemp {
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
-            do {
-                try FileManager.default.copyItem(at: fileURL, to: dest)
-                targetURL = dest
-            } catch {
-                session.showToast(L10n.t("本地文件不可用", "Local file unavailable"))
-                return
-            }
-        } else {
-            targetURL = fileURL
-        }
+        let targetURL = copyToTemp
+            ? FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
+            : fileURL
+        let accessedSecurityScope = securityScoped ? fileURL.startAccessingSecurityScopedResource() : false
+        let shouldTrackTemp = copyToTemp || Self.isInsideTemporaryDirectory(targetURL)
 
         let id = UUID().uuidString
         let uploadId = UUID().uuidString
+        if shouldTrackTemp {
+            attachmentResourceBox.trackTempURL(targetURL, for: id)
+        }
+        if !copyToTemp && accessedSecurityScope {
+            attachmentResourceBox.trackSecurityScopedURL(fileURL, for: id)
+        }
+
+        let box = attachmentResourceBox
+        let prepTask = Task.detached(priority: .userInitiated) { () throws -> Int64 in
+            defer {
+                if accessedSecurityScope && copyToTemp {
+                    fileURL.stopAccessingSecurityScopedResource()
+                }
+            }
+            if Task.isCancelled || box.isCleanedUp(id: id) {
+                throw CancellationError()
+            }
+            var coordinatedSize: Int64?
+            var coordinationError: NSError?
+            var innerError: Error?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: fileURL, options: [], error: &coordinationError) { readURL in
+                do {
+                    if Task.isCancelled || box.isCleanedUp(id: id) {
+                        throw CancellationError()
+                    }
+                    guard let attrs = try? FileManager.default.attributesOfItem(atPath: readURL.path),
+                          let sizeNum = attrs[.size] as? NSNumber else {
+                        throw CocoaError(.fileNoSuchFile)
+                    }
+                    let sizeInt64 = sizeNum.int64Value
+                    try RokBotHTTPClient.validateUploadSize(filename: safeName, byteCount: sizeInt64)
+                    if copyToTemp {
+                        try FileManager.default.copyItem(at: readURL, to: targetURL)
+                        if Task.isCancelled || box.isCleanedUp(id: id) {
+                            try? FileManager.default.removeItem(at: targetURL)
+                            throw CancellationError()
+                        }
+                    }
+                    coordinatedSize = sizeInt64
+                } catch {
+                    innerError = error
+                }
+            }
+            if let innerError { throw innerError }
+            if let coordinationError { throw coordinationError }
+            if Task.isCancelled || box.isCleanedUp(id: id) {
+                if shouldTrackTemp {
+                    try? FileManager.default.removeItem(at: targetURL)
+                }
+                throw CancellationError()
+            }
+            guard let sizeInt64 = coordinatedSize else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            return sizeInt64
+        }
+
         let item = ComposerAttachment(
             id: id,
             localPath: targetURL.path,
             name: safeName,
             mimeType: mimeType,
-            sizeBytes: Int(clamping: sizeInt64),
+            sizeBytes: 0,
             uploadId: uploadId,
             progress: 0.0,
             committedPath: nil,
@@ -1360,10 +1578,83 @@ public final class ChatViewModel {
         attachments.append(item)
         scheduleDraftSave()
 
-        uploadTasks[id] = Task { [weak self] in
-            guard let self else { return }
-            await self.performUpload(id: id, uploadId: uploadId, safeName: safeName, fileURL: targetURL)
+        let task = Task { [weak self, box] in
+            defer {
+                box.removeTask(for: id)
+                Task { @MainActor [weak self] in
+                    self?.uploadTasks.removeValue(forKey: id)
+                }
+            }
+            let sizeInt64: Int64
+            do {
+                sizeInt64 = try await withTaskCancellationHandler {
+                    try await prepTask.value
+                } onCancel: {
+                    prepTask.cancel()
+                }
+            } catch is CancellationError {
+                box.cleanup(id: id)
+                if shouldTrackTemp {
+                    try? FileManager.default.removeItem(at: targetURL)
+                }
+                return
+            } catch let error as RokBotError {
+                box.cleanup(id: id)
+                if shouldTrackTemp {
+                    try? FileManager.default.removeItem(at: targetURL)
+                }
+                await MainActor.run {
+                    self?.attachments.removeAll { $0.id == id }
+                    self?.scheduleDraftSave()
+                    self?.session.showToast(error.localizedDescription)
+                }
+                return
+            } catch {
+                box.cleanup(id: id)
+                if shouldTrackTemp {
+                    try? FileManager.default.removeItem(at: targetURL)
+                }
+                await MainActor.run {
+                    if let idx = self?.attachments.firstIndex(where: { $0.id == id }) {
+                        self?.attachments[idx].error = L10n.t("本地文件不可用", "Local file unavailable")
+                    }
+                    self?.session.showToast(L10n.t("本地文件不可用", "Local file unavailable"))
+                }
+                return
+            }
+            let uploadParams: (ownerRef: WeakChatRef, agentId: String, http: RokBotHTTPClient)? = {
+                guard !Task.isCancelled, !box.isCleanedUp(id: id), let strongSelf = self else {
+                    box.cleanup(id: id)
+                    if shouldTrackTemp {
+                        try? FileManager.default.removeItem(at: targetURL)
+                    }
+                    return nil
+                }
+                guard let idx = strongSelf.attachments.firstIndex(where: { $0.id == id }) else {
+                    strongSelf.cleanupAttachmentResources(id: id)
+                    if shouldTrackTemp {
+                        try? FileManager.default.removeItem(at: targetURL)
+                    }
+                    return nil
+                }
+                strongSelf.attachments[idx].sizeBytes = Int(clamping: sizeInt64)
+                strongSelf.scheduleDraftSave()
+                return (WeakChatRef(strongSelf), strongSelf.agentId, strongSelf.http)
+            }()
+            guard let uploadParams else { return }
+            await Self.performUpload(
+                ownerRef: uploadParams.ownerRef,
+                agentId: uploadParams.agentId,
+                http: uploadParams.http,
+                box: box,
+                id: id,
+                uploadId: uploadId,
+                safeName: safeName,
+                fileURL: targetURL
+            )
         }
+        attachmentResourceBox.trackTask(task, for: id)
+        uploadTasks[id] = task
     }
 
     public func retryAttachment(id: String) {
@@ -1381,13 +1672,52 @@ public final class ChatViewModel {
         attachments[idx].error = nil
         attachments[idx].progress = 0.0
         let safeName = att.name
-        uploadTasks[id] = Task { [weak self] in
-            guard let self else { return }
-            await self.performUpload(id: id, uploadId: newUploadId, safeName: safeName, fileURL: fileURL)
+        let ownerRef = WeakChatRef(self)
+        let agentId = self.agentId
+        let http = self.http
+        let task = Task { [weak self, box = attachmentResourceBox] in
+            defer {
+                box.removeTask(for: id)
+                Task { @MainActor [weak self] in
+                    self?.uploadTasks.removeValue(forKey: id)
+                }
+            }
+            guard self != nil else { return }
+            await Self.performUpload(
+                ownerRef: ownerRef,
+                agentId: agentId,
+                http: http,
+                box: box,
+                id: id,
+                uploadId: newUploadId,
+                safeName: safeName,
+                fileURL: fileURL
+            )
         }
+        attachmentResourceBox.trackTask(task, for: id)
+        uploadTasks[id] = task
     }
 
-    private func performUpload(id: String, uploadId: String, safeName: String, fileURL: URL) async {
+    @MainActor
+    private final class WeakChatRef {
+        weak var value: ChatViewModel?
+        init(_ value: ChatViewModel) { self.value = value }
+    }
+
+    private static func performUpload(
+        ownerRef: WeakChatRef,
+        agentId: String,
+        http: RokBotHTTPClient,
+        box: AttachmentResourceCleanupBox,
+        id: String,
+        uploadId: String,
+        safeName: String,
+        fileURL: URL
+    ) async {
+        defer {
+            box.removeTask(for: id)
+            ownerRef.value?.uploadTasks.removeValue(forKey: id)
+        }
         do {
             let committed = try await http.uploadAttachmentChunked(
                 agentId: agentId,
@@ -1396,30 +1726,51 @@ public final class ChatViewModel {
                 fileURL: fileURL
             ) { progress in
                 await MainActor.run {
-                    if let idx = self.attachments.firstIndex(where: { $0.id == id }) {
-                        self.attachments[idx].progress = progress
+                    guard let vm = ownerRef.value else { return }
+                    if let idx = vm.attachments.firstIndex(where: { $0.id == id }) {
+                        vm.attachments[idx].progress = progress
                     }
                 }
             }
-            if let idx = attachments.firstIndex(where: { $0.id == id }) {
-                attachments[idx].committedPath = committed
-                attachments[idx].progress = 1.0
-                attachments[idx].error = nil
+            guard let vm = ownerRef.value else {
+                box.cleanup(id: id)
+                return
             }
-            scheduleDraftSave()
+            if let idx = vm.attachments.firstIndex(where: { $0.id == id }) {
+                vm.attachments[idx].committedPath = committed
+                vm.attachments[idx].progress = 1.0
+                vm.attachments[idx].error = nil
+            }
+            box.releaseSecurityScope(for: id)
+            vm.scheduleDraftSave()
         } catch is CancellationError {
             return
         } catch {
-            if let idx = attachments.firstIndex(where: { $0.id == id }) {
-                attachments[idx].error = error.localizedDescription
+            guard let vm = ownerRef.value else {
+                box.cleanup(id: id)
+                return
             }
-            session.showToast(error.localizedDescription)
+            if let idx = vm.attachments.firstIndex(where: { $0.id == id }) {
+                vm.attachments[idx].error = error.localizedDescription
+            }
+            vm.session.showToast(error.localizedDescription)
         }
     }
 
-    public func removeAttachment(id: String) {
+    private func cleanupAttachmentResources(id: String) {
         uploadTasks[id]?.cancel()
         uploadTasks.removeValue(forKey: id)
+        attachmentResourceBox.cleanup(id: id)
+    }
+
+    public func removeAttachment(id: String) {
+        if let existing = attachments.first(where: { $0.id == id }) {
+            let localURL = URL(fileURLWithPath: existing.localPath)
+            if Self.isInsideTemporaryDirectory(localURL) {
+                try? FileManager.default.removeItem(at: localURL)
+            }
+        }
+        cleanupAttachmentResources(id: id)
         attachments.removeAll { $0.id == id }
         scheduleDraftSave()
     }
@@ -1764,10 +2115,10 @@ public final class ChatViewModel {
         let label = TranscriptNormaliser.stripMarkdownForPreview(trimmed)
         do {
             if let streamURL = try await http.createSpeechStreamURL(text: trimmed, agentId: agentId) {
-                audioHelper.playStreamURL(streamURL, headers: [:], label: label)
+                await audioHelper.playStreamURLAsync(streamURL, headers: [:], label: label)
             } else {
                 let (data, _) = try await http.synthesizeSpeech(text: trimmed, agentId: agentId)
-                try audioHelper.playAudioData(data, label: label)
+                try await audioHelper.playAudioDataAsync(data, label: label)
             }
         } catch {
             session.showToast(error.localizedDescription)
@@ -1803,13 +2154,14 @@ public final class ChatViewModel {
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
                 guard !Task.isCancelled, let self, self.audioHelper.isRecording else { break }
                 if self.audioHelper.isDictationPaused { continue }
-                guard let wav = self.audioHelper.snapshotDictationWavData() else { continue }
-                if wav.count - self.lastPartialWavBytes < 16_000 { continue }
-                if let text = try? await self.http.transcribeAudio(wavBase64: wav.base64EncodedString()) {
+                let minBytes = self.lastPartialWavBytes + 16_000
+                guard let snapshot = await self.audioHelper.snapshotDictationWavBase64(minByteCount: minBytes) else { continue }
+                guard !Task.isCancelled, self.audioHelper.isRecording else { break }
+                if let text = try? await self.http.transcribeAudio(wavBase64: snapshot.base64) {
                     guard !Task.isCancelled, self.audioHelper.isRecording else { break }
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
-                        self.lastPartialWavBytes = wav.count
+                        self.lastPartialWavBytes = snapshot.byteCount
                         self.lastPartialTranscript = trimmed
                         self.composerText = self.mergeDictationText(base: self.dictationBaseText, spoken: trimmed)
                     }
@@ -1827,18 +2179,20 @@ public final class ChatViewModel {
         let cachedText = lastPartialTranscript
         lastPartialWavBytes = 0
         lastPartialTranscript = ""
-        guard let wav = audioHelper.stopDictationRecording() else { return nil }
-        if wav.count == cachedBytes && !cachedText.isEmpty {
+        let skipByteCount = cachedText.isEmpty ? nil : cachedBytes
+        guard let stopped = await audioHelper.stopDictationWavBase64(skipBase64IfByteCountEquals: skipByteCount) else { return nil }
+        if stopped.byteCount == cachedBytes && !cachedText.isEmpty {
             composerText = mergeDictationText(base: base, spoken: cachedText)
             if autoSend {
                 await sendMessage()
             }
             return cachedText
         }
+        guard let wavBase64 = stopped.base64 else { return nil }
         isTranscribingDictation = true
         defer { isTranscribingDictation = false }
         do {
-            let text = try await http.transcribeAudio(wavBase64: wav.base64EncodedString())
+            let text = try await http.transcribeAudio(wavBase64: wavBase64)
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 composerText = mergeDictationText(base: base, spoken: trimmed)
@@ -1953,22 +2307,45 @@ public final class ChatViewModel {
         }
     }
 
+    private func cacheLinkPreview(_ preview: LinkPreviewData, for url: String) {
+        linkPreviewsByUrl[url] = preview
+        linkPreviewOrder.removeAll { $0 == url }
+        linkPreviewOrder.append(url)
+        while linkPreviewOrder.count > Self.maxCachedLinkPreviews {
+            let evicted = linkPreviewOrder.removeFirst()
+            linkPreviewsByUrl.removeValue(forKey: evicted)
+        }
+    }
+
     @discardableResult
     public func fetchLinkPreview(url: String, cacheOnly: Bool = false) async -> LinkPreviewData? {
         if let cached = linkPreviewsByUrl[url] {
+            linkPreviewOrder.removeAll { $0 == url }
+            linkPreviewOrder.append(url)
             return cached
         }
-        if let res = try? await http.getLinkPreview(url: url, cacheOnly: cacheOnly),
-           let preview = res.preview,
-           !preview.title.isEmpty || !preview.description.isEmpty || !(preview.imageDataUrl?.isEmpty ?? true) {
-            linkPreviewsByUrl[url] = preview
-            return preview
+        let taskKey = "\(cacheOnly ? "cache" : "full")|\(url)"
+        if let inFlight = inFlightLinkPreviewTasks[taskKey] {
+            return await inFlight.value
         }
-        guard !cacheOnly, let direct = await Self.fetchLinkPreviewDirect(rawUrl: url) else {
-            return nil
+        let task = Task<LinkPreviewData?, Never> { [weak self] in
+            guard let self else { return nil }
+            if let res = try? await self.http.getLinkPreview(url: url, cacheOnly: cacheOnly),
+               let preview = res.preview,
+               !preview.title.isEmpty || !preview.description.isEmpty || !(preview.imageDataUrl?.isEmpty ?? true) {
+                self.cacheLinkPreview(preview, for: url)
+                return preview
+            }
+            guard !cacheOnly, let direct = await Self.fetchLinkPreviewDirect(rawUrl: url) else {
+                return nil
+            }
+            self.cacheLinkPreview(direct, for: url)
+            return direct
         }
-        linkPreviewsByUrl[url] = direct
-        return direct
+        inFlightLinkPreviewTasks[taskKey] = task
+        let result = await task.value
+        inFlightLinkPreviewTasks.removeValue(forKey: taskKey)
+        return result
     }
 
     nonisolated private static let linkPreviewTitleRegex = try? NSRegularExpression(pattern: #"<title[^>]*>([\s\S]*?)</title>"#, options: [.caseInsensitive])
@@ -2056,26 +2433,540 @@ public final class ChatViewModel {
         )
     }
 
-    nonisolated static func fetchLinkPreviewDirect(rawUrl: String) async -> LinkPreviewData? {
-        guard let targetUrl = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = targetUrl.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = targetUrl.host?.lowercased(), !host.isEmpty else { return nil }
-        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasPrefix("10.") || host.hasPrefix("192.168.") || host.hasPrefix("169.254.") || host.hasSuffix(".local") {
+    public nonisolated static let linkPreviewMaxBytes = 512 * 1024
+    public nonisolated static let linkPreviewIconMaxBytes = 512 * 1024
+    public nonisolated static let linkPreviewImageMaxBytes = 4 * 1024 * 1024
+
+    nonisolated static func isRestrictedIPv4Bytes(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Bool {
+        if b0 == 0 || b0 == 10 || b0 == 127 { return true }
+        if b0 == 100 && b1 >= 64 && b1 <= 127 { return true }
+        if b0 == 169 && b1 == 254 { return true }
+        if b0 == 172 && b1 >= 16 && b1 <= 31 { return true }
+        if b0 == 192 && b1 == 168 { return true }
+        if b0 >= 224 { return true }
+        return false
+    }
+
+    nonisolated static func isRestrictedIPv6Bytes(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return true }
+        // Unspecified :: and loopback ::1
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && (bytes[15] == 0 || bytes[15] == 1) {
+            return true
+        }
+        // Link-local fe80::/10
+        if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 {
+            return true
+        }
+        // Unique local fc00::/7
+        if (bytes[0] & 0xfe) == 0xfc {
+            return true
+        }
+        // Multicast ff00::/8
+        if bytes[0] == 0xff {
+            return true
+        }
+        // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
+        let isIPv4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff
+        let isIPv4Compatible = bytes[0..<12].allSatisfy({ $0 == 0 })
+        if isIPv4Mapped || isIPv4Compatible {
+            return isRestrictedIPv4Bytes(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        return false
+    }
+
+    nonisolated static func isRestrictedSockaddr(_ addr: UnsafePointer<sockaddr>) -> Bool {
+        switch Int32(addr.pointee.sa_family) {
+        case AF_INET:
+            let sin = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee
+            let octets = withUnsafeBytes(of: sin.sin_addr.s_addr) { Array($0) }
+            guard octets.count == 4 else { return true }
+            return isRestrictedIPv4Bytes(octets[0], octets[1], octets[2], octets[3])
+        case AF_INET6:
+            let sin6 = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in6.self).pointee
+            let bytes = withUnsafeBytes(of: sin6.sin6_addr) { Array($0) }
+            return isRestrictedIPv6Bytes(bytes)
+        default:
+            return true
+        }
+    }
+
+    private nonisolated static func normalizedHost(for url: URL?) -> String? {
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              var host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let zoneIdx = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIdx])
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host.isEmpty ? nil : host
+    }
+
+    public nonisolated static func isAllowedLinkPreviewURL(_ url: URL?) -> Bool {
+        guard let host = normalizedHost(for: url) else {
+            return false
+        }
+
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || host.hasSuffix(".lan")
+            || host.hasSuffix(".home.arpa") {
+            return false
+        }
+
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 || inet_aton(host, &addr4) != 0 {
+            let octets = withUnsafeBytes(of: addr4.s_addr) { Array($0) }
+            guard octets.count == 4 else { return false }
+            return !isRestrictedIPv4Bytes(octets[0], octets[1], octets[2], octets[3])
+        }
+
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            let bytes = withUnsafeBytes(of: addr6) { Array($0) }
+            return !isRestrictedIPv6Bytes(bytes)
+        }
+
+        // Reject single-label non-FQDN hostnames (e.g. intranet service names).
+        return host.contains(".")
+    }
+
+    nonisolated static func resolvesHostToAllowedPublicAddress(
+        _ host: String,
+        resolver: ((String) -> [sockaddr_storage]?)? = nil
+    ) -> Bool {
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 || inet_aton(host, &addr4) != 0 {
+            let octets = withUnsafeBytes(of: addr4.s_addr) { Array($0) }
+            guard octets.count == 4 else { return false }
+            return !isRestrictedIPv4Bytes(octets[0], octets[1], octets[2], octets[3])
+        }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            let bytes = withUnsafeBytes(of: addr6) { Array($0) }
+            return !isRestrictedIPv6Bytes(bytes)
+        }
+
+        if let resolver {
+            guard let addrs = resolver(host), !addrs.isEmpty else { return false }
+            for var storage in addrs {
+                let restricted = withUnsafePointer(to: &storage) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        isRestrictedSockaddr(saPtr)
+                    }
+                }
+                if restricted { return false }
+            }
+            return true
+        }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let status = host.withCString { cHost in
+            getaddrinfo(cHost, nil, &hints, &result)
+        }
+        guard status == 0, let head = result else {
+            return false
+        }
+        defer { freeaddrinfo(head) }
+
+        var sawAddress = false
+        var current: UnsafeMutablePointer<addrinfo>? = head
+        while let info = current {
+            if let sa = info.pointee.ai_addr {
+                sawAddress = true
+                if isRestrictedSockaddr(sa) {
+                    return false
+                }
+            }
+            current = info.pointee.ai_next
+        }
+        return sawAddress
+    }
+
+    public nonisolated static func resolvesToAllowedPublicAddress(_ url: URL?) -> Bool {
+        guard isAllowedLinkPreviewURL(url),
+              let host = normalizedHost(for: url) else {
+            return false
+        }
+        return resolvesHostToAllowedPublicAddress(host)
+    }
+
+    public final class LinkPreviewSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        public static let shared = LinkPreviewSessionDelegate()
+
+        public static func sanitizedRedirectRequest(
+            for response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            checkDNS: Bool = true
+        ) -> URLRequest? {
+            guard ChatViewModel.isAllowedLinkPreviewURL(request.url) else {
+                return nil
+            }
+            if checkDNS && !ChatViewModel.resolvesToAllowedPublicAddress(request.url) {
+                return nil
+            }
+            var sanitized = request
+            RokBotHTTPClient.stripSensitiveAuthHeaders(from: &sanitized)
+            if let fields = sanitized.allHTTPHeaderFields {
+                for key in fields.keys {
+                    let lower = key.lowercased()
+                    if lower == "cookie" || lower == "cookie2" {
+                        sanitized.setValue(nil, forHTTPHeaderField: key)
+                    }
+                }
+            }
+            return sanitized
+        }
+
+        public func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(Self.sanitizedRedirectRequest(for: response, newRequest: request, checkDNS: true))
+        }
+    }
+
+    public nonisolated static let linkPreviewSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 12
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg, delegate: LinkPreviewSessionDelegate.shared, delegateQueue: nil)
+    }()
+
+    /// Ephemeral, cookie-less fallback policy shared with App-layer `ProgressiveImageLoader`.
+    public enum ProgressiveImageFetchPolicy {
+        public static func makeFallbackSessionConfiguration() -> URLSessionConfiguration {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 25
+            cfg.timeoutIntervalForResource = 60
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.waitsForConnectivity = false
+            return cfg
+        }
+
+        public static let fallbackSession: URLSession = {
+            URLSession(
+                configuration: makeFallbackSessionConfiguration(),
+                delegate: LinkPreviewSessionDelegate.shared,
+                delegateQueue: nil
+            )
+        }()
+
+        public static func isAllowedFallbackURL(_ url: URL, skipDNSCheck: Bool = false) -> Bool {
+            guard ChatViewModel.isAllowedLinkPreviewURL(url) else {
+                return false
+            }
+            return skipDNSCheck || ChatViewModel.resolvesToAllowedPublicAddress(url)
+        }
+
+        public static func fetchFallbackData(
+            url: URL,
+            headers: [String: String] = [:],
+            session: URLSession? = nil,
+            skipDNSCheck: Bool? = nil
+        ) async -> Data? {
+            let shouldSkipDNS = skipDNSCheck ?? (session != nil)
+            guard isAllowedFallbackURL(url, skipDNSCheck: shouldSkipDNS) else {
+                return nil
+            }
+            var req = URLRequest(url: url, timeoutInterval: 25)
+            headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+            RokBotHTTPClient.stripSensitiveAuthHeaders(from: &req)
+            let activeSession = session ?? fallbackSession
+            guard let (data, response) = try? await activeSession.data(for: req),
+                  let httpResp = response as? HTTPURLResponse,
+                  (200...299).contains(httpResp.statusCode),
+                  !data.isEmpty else {
+                return nil
+            }
+            return data
+        }
+    }
+
+    private enum LinkPreviewAssetKind {
+        case htmlPrefix
+        case image
+    }
+
+    private final class LinkPreviewStreamDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+        private let targetUrl: URL
+        private let maxBytes: Int
+        private let kind: LinkPreviewAssetKind
+        private let skipDNSCheck: Bool
+        private let lock = NSLock()
+        private var buffer = Data()
+        private var finalUrl: URL
+        private var finalResponse: HTTPURLResponse?
+        private var reachedCap = false
+        private var rejectedResponse = false
+        private var cancelledByCaller = false
+        private var completed = false
+        private var continuation: CheckedContinuation<(Data, HTTPURLResponse, URL)?, Never>?
+
+        init(targetUrl: URL, maxBytes: Int, kind: LinkPreviewAssetKind, skipDNSCheck: Bool) {
+            self.targetUrl = targetUrl
+            self.maxBytes = maxBytes
+            self.kind = kind
+            self.skipDNSCheck = skipDNSCheck
+            self.finalUrl = targetUrl
+        }
+
+        func attachContinuation(_ continuation: CheckedContinuation<(Data, HTTPURLResponse, URL)?, Never>) {
+            let immediateResult: (Bool, (Data, HTTPURLResponse, URL)?) = lock.withLock {
+                if cancelledByCaller {
+                    return (true, nil)
+                }
+                if completed {
+                    return (true, resolvedResultLocked())
+                }
+                self.continuation = continuation
+                return (false, nil)
+            }
+            if immediateResult.0 {
+                continuation.resume(returning: immediateResult.1)
+            }
+        }
+
+        func cancelByCaller() {
+            let cont: CheckedContinuation<(Data, HTTPURLResponse, URL)?, Never>? = lock.withLock {
+                cancelledByCaller = true
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(returning: nil)
+        }
+
+        private func resolvedResultLocked() -> (Data, HTTPURLResponse, URL)? {
+            if rejectedResponse || cancelledByCaller || buffer.isEmpty {
+                return nil
+            }
+            guard let resp = finalResponse else { return nil }
+            return (buffer, resp, finalUrl)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(LinkPreviewSessionDelegate.sanitizedRedirectRequest(for: response, newRequest: request, checkDNS: !skipDNSCheck))
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let httpResp = response as? HTTPURLResponse,
+                  (200..<300).contains(httpResp.statusCode) else {
+                lock.withLock { rejectedResponse = true }
+                completionHandler(.cancel)
+                return
+            }
+            let resolvedURL = httpResp.url ?? targetUrl
+            guard ChatViewModel.isAllowedLinkPreviewURL(resolvedURL),
+                  (skipDNSCheck || ChatViewModel.resolvesToAllowedPublicAddress(resolvedURL)) else {
+                lock.withLock { rejectedResponse = true }
+                completionHandler(.cancel)
+                return
+            }
+            let ct = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            switch kind {
+            case .htmlPrefix:
+                if !ct.isEmpty && !ct.contains("html") && !ct.contains("xhtml") {
+                    lock.withLock { rejectedResponse = true }
+                    completionHandler(.cancel)
+                    return
+                }
+            case .image:
+                if ct.contains("svg") || ct.contains("html") || ct.contains("xhtml") || ct.contains("xml") || ct.hasPrefix("text/") {
+                    lock.withLock { rejectedResponse = true }
+                    completionHandler(.cancel)
+                    return
+                }
+                if httpResp.expectedContentLength > Int64(maxBytes) {
+                    lock.withLock { rejectedResponse = true }
+                    completionHandler(.cancel)
+                    return
+                }
+            }
+            lock.withLock {
+                finalUrl = resolvedURL
+                finalResponse = httpResp
+                if httpResp.expectedContentLength > 0 {
+                    buffer.reserveCapacity(min(Int(httpResp.expectedContentLength), maxBytes))
+                }
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let shouldCancel: Bool = lock.withLock {
+                if rejectedResponse || cancelledByCaller || reachedCap {
+                    return false
+                }
+                switch kind {
+                case .htmlPrefix:
+                    let remaining = maxBytes - buffer.count
+                    if remaining <= 0 {
+                        reachedCap = true
+                        return true
+                    }
+                    if data.count <= remaining {
+                        buffer.append(data)
+                        return false
+                    } else {
+                        buffer.append(data.prefix(remaining))
+                        reachedCap = true
+                        return true
+                    }
+                case .image:
+                    if buffer.count + data.count > maxBytes {
+                        rejectedResponse = true
+                        return true
+                    }
+                    buffer.append(data)
+                    return false
+                }
+            }
+            if shouldCancel {
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let (cont, result): (CheckedContinuation<(Data, HTTPURLResponse, URL)?, Never>?, (Data, HTTPURLResponse, URL)?) = lock.withLock {
+                completed = true
+                let c = continuation
+                continuation = nil
+                if rejectedResponse || cancelledByCaller || buffer.isEmpty {
+                    return (c, nil)
+                }
+                guard let resp = finalResponse else { return (c, nil) }
+                if error == nil || (kind == .htmlPrefix && reachedCap) {
+                    return (c, (buffer, resp, finalUrl))
+                }
+                return (c, nil)
+            }
+            cont?.resume(returning: result)
+        }
+    }
+
+    private nonisolated static func fetchLinkPreviewAsset(
+        url targetUrl: URL,
+        maxBytes: Int,
+        kind: LinkPreviewAssetKind,
+        extraHeaders: [String: String] = [:],
+        session: URLSession? = nil
+    ) async -> (Data, HTTPURLResponse, URL)? {
+        let skipDNSCheck = (session != nil)
+        guard isAllowedLinkPreviewURL(targetUrl),
+              (skipDNSCheck || resolvesToAllowedPublicAddress(targetUrl)) else {
             return nil
         }
         var req = URLRequest(url: targetUrl, timeoutInterval: 8)
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 RokBot-LinkPreview/1.0", forHTTPHeaderField: "User-Agent")
-        req.setValue("text/html,application/xhtml+xml;q=0.9,*/*;q=0.1", forHTTPHeaderField: "Accept")
-        req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let httpResp = resp as? HTTPURLResponse,
-              (200..<300).contains(httpResp.statusCode),
-              data.count <= 512 * 1024 else { return nil }
-        let ct = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        if !ct.isEmpty && !ct.contains("html") && !ct.contains("xhtml") { return nil }
+        for (k, v) in extraHeaders {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let activeSession = session ?? Self.linkPreviewSession
+        let streamDelegate = LinkPreviewStreamDelegate(
+            targetUrl: targetUrl,
+            maxBytes: maxBytes,
+            kind: kind,
+            skipDNSCheck: skipDNSCheck
+        )
+        let dataTask = activeSession.dataTask(with: req)
+        dataTask.delegate = streamDelegate
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                streamDelegate.attachContinuation(continuation)
+                dataTask.resume()
+            }
+        } onCancel: {
+            streamDelegate.cancelByCaller()
+            dataTask.cancel()
+        }
+    }
+
+    public nonisolated static func fetchLinkPreviewHTML(
+        url targetUrl: URL,
+        maxBytes: Int = linkPreviewMaxBytes,
+        extraHeaders: [String: String] = [:],
+        session: URLSession? = nil
+    ) async -> (Data, URL)? {
+        guard let (data, _, finalUrl) = await fetchLinkPreviewAsset(
+            url: targetUrl,
+            maxBytes: maxBytes,
+            kind: .htmlPrefix,
+            extraHeaders: extraHeaders,
+            session: session
+        ) else {
+            return nil
+        }
+        return (data, finalUrl)
+    }
+
+    public nonisolated static func fetchLinkPreviewImageData(
+        url targetUrl: URL,
+        maxBytes: Int = linkPreviewImageMaxBytes,
+        extraHeaders: [String: String] = [:],
+        session: URLSession? = nil
+    ) async -> (Data, HTTPURLResponse, URL)? {
+        await fetchLinkPreviewAsset(
+            url: targetUrl,
+            maxBytes: maxBytes,
+            kind: .image,
+            extraHeaders: extraHeaders,
+            session: session
+        )
+    }
+
+    nonisolated static func fetchLinkPreviewDirect(rawUrl: String, session: URLSession? = nil) async -> LinkPreviewData? {
+        guard let targetUrl = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = targetUrl.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        let headers = [
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 RokBot-LinkPreview/1.0",
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        ]
+        guard let (data, finalUrl) = await fetchLinkPreviewHTML(
+            url: targetUrl,
+            maxBytes: Self.linkPreviewMaxBytes,
+            extraHeaders: headers,
+            session: session
+        ) else {
+            return nil
+        }
         let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-        let finalUrl = httpResp.url ?? targetUrl
-        return Self.parseLinkPreviewHTML(html: html, rawUrl: rawUrl, finalUrl: finalUrl, host: host)
+        return Self.parseLinkPreviewHTML(html: html, rawUrl: rawUrl, finalUrl: finalUrl, host: finalUrl.host ?? host)
     }
 
     public func replayVoiceTurn(
@@ -2103,7 +2994,7 @@ public final class ChatViewModel {
                 speed: speed ?? voiceCall.selectedSpeed,
                 callId: callId
             ) {
-                audioHelper.playStreamURL(stream.url, headers: [:], onFinished: { [weak self] in
+                await audioHelper.playStreamURLAsync(stream.url, headers: [:], onFinished: { [weak self] in
                     if self?.replayingTurnId == turnId {
                         self?.replayingTurnId = nil
                     }
@@ -2125,7 +3016,7 @@ public final class ChatViewModel {
                 session.showToast(L10n.t("无法回放此语音片段", "Unable to replay voice turn"))
                 return
             }
-            try audioHelper.playAudioData(data, onFinished: { [weak self] in
+            try await audioHelper.playAudioDataAsync(data, onFinished: { [weak self] in
                 if self?.replayingTurnId == turnId {
                     self?.replayingTurnId = nil
                 }
@@ -2594,7 +3485,10 @@ public final class ChatViewModel {
             let localVoiceCalls = entries.filter { $0.id.hasPrefix("local-call-") && $0.voiceCallReceipt != nil }
             entries = filteredList
             reconcileToolResults()
-            let serverEntries = filteredList.filter { !$0.id.hasPrefix("local-") }
+            let serverEntries = filteredList.filter { !$0.id.hasPrefix("local-") && !$0.id.hasPrefix("outbox-") }
+            outboxEntries.removeAll { item in
+                serverEntries.contains { Self.shouldReconcileOutboxItem(item, incoming: $0) }
+            }
             for item in localFailed {
                 if serverEntries.contains(where: { Self.shouldReconcileOptimisticEntry(local: item, incoming: $0) }) {
                     continue
@@ -2718,13 +3612,14 @@ public final class ChatViewModel {
             dismissedSuggestionKey = nil
         }
 
-        // Reconcile optimistic bubble by exact clientNonce/kind match
-        if entry.clientNonce != nil {
+        // Reconcile optimistic bubble and cached outbox state by exact clientNonce/kind match
+        if let nonce = entry.clientNonce, !nonce.isEmpty {
             entries.removeAll { local in
                 !local.id.hasPrefix("local-call-")
                     && (local.localSendStatus != nil || local.id.hasPrefix("local-") || local.id.hasPrefix("outbox-"))
                     && Self.shouldReconcileOptimisticEntry(local: local, incoming: entry)
             }
+            outboxEntries.removeAll { Self.shouldReconcileOutboxItem($0, incoming: entry) }
         }
 
         // Reconcile optimistic voice call receipt by callId
@@ -2891,7 +3786,46 @@ public final class ChatViewModel {
         applyTranscriptList(list, replace: true)
     }
 
+    private static func shouldReconcileOutboxItem(
+        _ item: OutboxItem,
+        incoming: TranscriptEntry
+    ) -> Bool {
+        guard !item.clientNonce.isEmpty, incoming.clientNonce == item.clientNonce else {
+            return false
+        }
+        let itemHasText = !item.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if itemHasText {
+            return incoming.kind == "message" && incoming.role == "user"
+        }
+        return incoming.kind == "user-attachment"
+            || (incoming.kind == "message" && incoming.role == "user")
+    }
+
+    func reconcileFlushedOutboxItem(id: String, clientNonce: String) {
+        outboxEntries.removeAll {
+            $0.id == id || (!clientNonce.isEmpty && $0.clientNonce == clientNonce)
+        }
+        entries.removeAll { $0.id == "outbox-\(id)" }
+    }
+
+    func applyTranscriptEventForTesting(_ event: HostSSEEvent) {
+        handleSSE(event)
+    }
+
+    func setOutboxEntriesForTesting(_ items: [OutboxItem]) {
+        outboxEntries = items
+        mergeOutboxIntoEntries()
+    }
+
+    func triggerMergeOutboxIntoEntriesForTesting() {
+        mergeOutboxIntoEntries()
+    }
+
     private func mergeOutboxIntoEntries() {
+        let serverEntries = entries.filter { !$0.id.hasPrefix("local-") && !$0.id.hasPrefix("outbox-") }
+        outboxEntries.removeAll { item in
+            serverEntries.contains { Self.shouldReconcileOutboxItem(item, incoming: $0) }
+        }
         for item in outboxEntries {
             if !entries.contains(where: { $0.clientNonce == item.clientNonce }) {
                 entries.append(TranscriptEntry(
@@ -2959,5 +3893,106 @@ public final class ChatViewModel {
         guard totalCount > 1 else { return nil }
         let clamped = min(max(0, currentIndex), totalCount - 1)
         return "\(clamped + 1) / \(totalCount)"
+    }
+
+    public nonisolated static let allowedExternalOpenURLSchemes: Set<String> = ["http", "https", "mailto"]
+
+    /// Validates and sanitizes an external URL before handing off to the system `openURL` handler:
+    /// - `http` / `https`: delegates to `WebViewURLPolicy.safeExternalBrowserURL` (rejects userinfo, strips `ticket=`).
+    /// - `mailto`: requires a non-empty recipient/query payload without control characters or host userinfo.
+    public nonisolated static func safeExternalOpenURL(_ url: URL?) -> URL? {
+        guard let url, let scheme = url.scheme?.lowercased(), allowedExternalOpenURLSchemes.contains(scheme) else {
+            return nil
+        }
+        if scheme == "http" || scheme == "https" {
+            return WebViewURLPolicy.safeExternalBrowserURL(url)
+        }
+        let raw = url.absoluteString
+        if raw.rangeOfCharacter(from: .controlCharacters) != nil {
+            return nil
+        }
+        guard url.user == nil, url.password == nil, url.host == nil else {
+            return nil
+        }
+        let remainder = raw.dropFirst("mailto:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainder.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    /// Validates that a URL is safe to hand off to the system `openURL` handler (`http`, `https`, or `mailto`).
+    public nonisolated static func isAllowedExternalOpenURL(_ url: URL?) -> Bool {
+        safeExternalOpenURL(url) != nil
+    }
+}
+
+/// Serializes Live Activity upsert/end operations per `activityId` with a monotonic generation counter
+/// so superseded `upsertActivity` calls cannot duplicate `Activity.request` or resurrect ended activities.
+@MainActor
+public final class LiveActivityOperationCoordinator {
+    private var generationById: [String: UInt64] = [:]
+    private var tailTaskById: [String: Task<Void, Never>] = [:]
+    private var tailSequenceById: [String: UInt64] = [:]
+
+    public init() {}
+
+    @discardableResult
+    public func bumpGeneration(for activityId: String) -> UInt64 {
+        let next = (generationById[activityId] ?? 0) &+ 1
+        generationById[activityId] = next
+        return next
+    }
+
+    public func isCurrent(generation: UInt64, for activityId: String) -> Bool {
+        generationById[activityId] == generation
+    }
+
+    @discardableResult
+    public func enqueue(
+        activityId: String,
+        operation: @escaping @MainActor (UInt64) async -> Void
+    ) -> Task<Void, Never> {
+        let gen = bumpGeneration(for: activityId)
+        let seq = (tailSequenceById[activityId] ?? 0) &+ 1
+        tailSequenceById[activityId] = seq
+        let prev = tailTaskById[activityId]
+        let next = Task { @MainActor [weak self] in
+            if let prev {
+                await prev.value
+            }
+            if let self, self.isCurrent(generation: gen, for: activityId) {
+                await operation(gen)
+            }
+            guard let self else { return }
+            if self.isCurrent(generation: gen, for: activityId) || self.tailSequenceById[activityId] == seq {
+                self.tailTaskById.removeValue(forKey: activityId)
+                self.tailSequenceById.removeValue(forKey: activityId)
+            }
+        }
+        tailTaskById[activityId] = next
+        return next
+    }
+
+    public func bumpAllGenerations(extraIds: [String] = []) {
+        let allIds = Set(generationById.keys).union(tailTaskById.keys).union(extraIds)
+        for id in allIds {
+            bumpGeneration(for: id)
+        }
+    }
+
+    public func drainAll() async {
+        let tasks = Array(tailTaskById.values)
+        for task in tasks {
+            await task.value
+        }
+    }
+
+    public var pendingTailTaskCountForTesting: Int {
+        tailTaskById.count
+    }
+
+    public func hasPendingTailTaskForTesting(activityId: String) -> Bool {
+        tailTaskById[activityId] != nil
     }
 }

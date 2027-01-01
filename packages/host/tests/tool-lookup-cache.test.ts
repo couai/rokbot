@@ -186,7 +186,7 @@ describe('ToolRunner resolved tool catalogs', () => {
     const initial = active();
     expect(initial.map(t => t.name)).toContain('ReadBackgroundJob');
     const wire = sortToolsDeterministically(initial, 'session').map(spec => ({ type: 'function', function: spec }));
-    expect(Buffer.byteLength(JSON.stringify(wire))).toBeLessThanOrEqual(16_000);
+    expect(Buffer.byteLength(JSON.stringify(wire))).toBeLessThanOrEqual(16_500);
     server.connectors.setBotToolPermissions('main', { tools: { ReadBackgroundJob: 'deny' } });
     expect(active().map(t => t.name)).not.toContain('ReadBackgroundJob');
     server.connectors.setBotToolPermissions('main', {

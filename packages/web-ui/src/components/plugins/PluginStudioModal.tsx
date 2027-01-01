@@ -38,14 +38,14 @@ const AGENT_NOTES_TEMPLATE_JSON = JSON.stringify(
     ],
     tools: [
       {
-        name: 'notes_list',
+        name: 'agent_notes_list',
         description: 'List saved notes for the current Bot.',
         readOnlyHint: true,
         parameters: { type: 'object', properties: {} },
         handler: { op: 'state.get', key: 'notes', scope: 'agent' },
       },
       {
-        name: 'notes_add',
+        name: 'agent_notes_add',
         description: "Append a note to the current Bot's persistent notes list.",
         readOnlyHint: false,
         parameters: {

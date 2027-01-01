@@ -151,14 +151,14 @@ export class HybridMemoryEngine {
     return total;
   }
 
-  getScopeBudgetStatus(scope: 'agent' | 'user', ownerId: string): MemoryBudgetStatus {
+  getScopeBudgetStatus(scope: 'agent' | 'user', ownerId: string, manualMarkdown?: string): MemoryBudgetStatus {
     const budgetChars = this.getBudgetChars(scope);
     const activeItems = this.db.listMemoryItems({
       owners: [{ scope, ownerId }],
       status: 'active',
       limit: 300,
     });
-    const manual = this.getMarkdownContent(scope, ownerId);
+    const manual = manualMarkdown !== undefined ? manualMarkdown : this.getMarkdownContent(scope, ownerId);
     const usedChars = this.measureActiveChars(activeItems, manual);
     const usagePct = budgetChars > 0 ? Math.min(999, Math.round((usedChars / budgetChars) * 100)) : 0;
     return {
@@ -202,10 +202,11 @@ export class HybridMemoryEngine {
     });
   }
 
-  syncMarkdown(scope: 'agent' | 'user', ownerId: string, markdown: string, source = 'markdown'): void {
+  syncMarkdown(scope: 'agent' | 'user', ownerId: string, markdown: string, source = 'markdown'): MemoryItemRow[] {
     const bullets = extractMarkdownMemoryBullets(markdown);
+    const savedById = new Map<string, MemoryItemRow>();
     for (const b of bullets.slice(0, 150)) {
-      this.upsertItem({
+      const saved = this.upsertItem({
         scope,
         ownerId,
         category: /不要|偏好|规则|规范|纠偏/i.test(b.content) ? 'feedback' : 'fact',
@@ -215,7 +216,9 @@ export class HybridMemoryEngine {
         confidence: 1.0,
         source,
       });
+      if (saved) savedById.set(saved.id, saved);
     }
+    return [...savedById.values()];
   }
 
   /**
@@ -228,9 +231,16 @@ export class HybridMemoryEngine {
     ownerId: string,
     markdown: string,
     source = 'manual',
-  ): { upserted: number; archived: number } {
+  ): { upserted: number; archived: number; retainedItems: MemoryItemRow[]; archivedItems: MemoryItemRow[] } {
+    const prevActiveItems = this.db.listMemoryItems({
+      owners: [{ scope, ownerId }],
+      status: 'active',
+      limit: 300,
+    });
+    const prevActiveByHash = new Map(prevActiveItems.map((i) => [i.contentHash, i]));
     const bullets = extractMarkdownMemoryBullets(markdown).slice(0, 150);
     const keepHashes = new Set<string>();
+    const retainedItems: MemoryItemRow[] = [];
     let upserted = 0;
 
     for (const b of bullets) {
@@ -246,7 +256,12 @@ export class HybridMemoryEngine {
         confidence: 1.0,
         source,
       });
-      if (saved) upserted += 1;
+      if (saved) {
+        upserted += 1;
+        if (!prevActiveByHash.has(hash)) {
+          retainedItems.push(saved);
+        }
+      }
     }
 
     const activeItems = this.db.listMemoryItems({
@@ -255,14 +270,18 @@ export class HybridMemoryEngine {
       limit: 300,
     });
     const now = Date.now();
+    const archivedItems: MemoryItemRow[] = [];
     let archived = 0;
     for (const item of activeItems) {
       if (keepHashes.has(item.contentHash)) continue;
       // If manual Markdown was explicitly edited/replaced, archive orphaned items so UI === Prompt 100%.
       const updated = this.db.updateMemoryItem(item.id, { status: 'archived', invalidAtMs: now });
-      if (updated) archived += 1;
+      if (updated) {
+        archived += 1;
+        archivedItems.push(item);
+      }
     }
-    return { upserted, archived };
+    return { upserted, archived, retainedItems, archivedItems };
   }
 
   /**

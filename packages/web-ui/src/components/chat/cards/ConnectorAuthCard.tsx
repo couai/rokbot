@@ -37,12 +37,18 @@ export const ConnectorAuthCard: React.FC<{
   const [catalogItem, setCatalogItem] = useState<ConnectorCatalogItem | null>(null);
 
   useEffect(() => {
+    setConnected(data.status === 'connected');
+    setCatalogItem(null);
+    setAuthTarget(null);
     if (!connectorId) return;
+    let cancelled = false;
     const checkStatus = () => {
       void api
         .listConnectorAccounts(connectorId)
         .then((accts) => {
-          if (accts.some((a) => a.status === 'active')) setConnected(true);
+          if (!cancelled && accts.some((a) => a.status === 'active')) {
+            setConnected(true);
+          }
         })
         .catch(() => {
           // connector not installed yet
@@ -56,8 +62,11 @@ export const ConnectorAuthCard: React.FC<{
       }
     };
     window.addEventListener('rokbot:connectors-updated', onUpdated);
-    return () => window.removeEventListener('rokbot:connectors-updated', onUpdated);
-  }, [connectorId]);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('rokbot:connectors-updated', onUpdated);
+    };
+  }, [connectorId, data.status]);
 
   const handleAuthorize = async () => {
     if (!connectorId) return;

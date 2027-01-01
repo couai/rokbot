@@ -275,9 +275,10 @@ describe('Wave 39C Desktop Security Fixes', () => {
     expect(await rawWsUpgradeStatus({ port: stableProxy.port, path: '/plugins/agy-remote/ws' })).toBe(401);
 
     // 2. Bootstrap token sets HttpOnly SameSite=Lax cookie & allows subsequent HTTP + WS while stripping local tokens upstream
+    const agyNonce = agyRemote.proxy.issueBootstrapNonce();
     const bootRes = await rawHttpRequest({
       port: agyPort,
-      path: `/?${LOCAL_PROXY_BOOTSTRAP_PARAM}=${encodeURIComponent(agyRemote.proxy.authToken)}`,
+      path: `/?${LOCAL_PROXY_BOOTSTRAP_PARAM}=${encodeURIComponent(agyNonce)}`,
     });
     expect(bootRes.status).toBe(302);
     expect(bootRes.headers.location).toBe('/');

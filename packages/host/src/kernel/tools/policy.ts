@@ -397,19 +397,25 @@ export const BOX_READ_ONLY_TOOLS = new Set([
   'send_file',
   'box_send_file',
 ]);
-export const BOX_POLICY_EXTRA_TOOLS = new Set([
+export const BOX_READ_ONLY_EXTRA_TOOLS = new Set([
+  'box_browser_snapshot',
+  'oasis_browse',
+]);
+export const BOX_MUTATING_EXTRA_TOOLS = new Set([
   'CopyToBox',
   'CopyFromBox',
   'box_browser_navigate',
-  'box_browser_snapshot',
   'box_browser_act',
   'box_browser_eval',
   'box_browser_tabs',
   'box_browser_console',
-  'oasis_browse',
   'oasis_act',
   'oasis_print_pdf',
   'oasis_render_png',
+]);
+export const BOX_POLICY_EXTRA_TOOLS = new Set([
+  ...BOX_READ_ONLY_EXTRA_TOOLS,
+  ...BOX_MUTATING_EXTRA_TOOLS,
 ]);
 
 /**

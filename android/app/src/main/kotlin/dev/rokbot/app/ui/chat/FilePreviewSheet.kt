@@ -71,6 +71,8 @@ import dev.rokbot.app.RokBotApp
 import dev.rokbot.app.data.local.MediaDiskCache
 import dev.rokbot.app.data.model.AttachmentRef
 import dev.rokbot.app.data.repo.ChatRepository
+import dev.rokbot.app.data.repo.isSafeExternalAttachmentUri
+import dev.rokbot.app.data.repo.validateExternalAttachmentUri
 import dev.rokbot.app.ui.components.LocalBotTint
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
 import dev.rokbot.app.ui.theme.LocalIsChinese
@@ -80,8 +82,10 @@ import dev.rokbot.app.ui.theme.SandChatType
 import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -98,6 +102,7 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
@@ -331,15 +336,8 @@ fun FilePreviewSheet(
         savingFile = true
         scope.launch {
             try {
-                val bytes = withContext(Dispatchers.IO) {
-                    runCatching { f.readBytes() }.getOrNull()
-                }
-                val ok = if (bytes != null) {
-                    val mime = ref.resolvedMime?.takeIf { it.isNotBlank() } ?: inferMimeFromExtension(ref.resolvedName)
-                    saveMediaBytesToDevice(context, bytes, ref.resolvedName, mime)
-                } else {
-                    false
-                }
+                val mime = ref.resolvedMime?.takeIf { it.isNotBlank() } ?: inferMimeFromExtension(ref.resolvedName)
+                val ok = saveMediaFileToDevice(context, f, ref.resolvedName, mime)
                 Toast.makeText(
                     context,
                     if (ok) {
@@ -1153,40 +1151,145 @@ private fun AudioNowPlayingView(
     }
 }
 
+internal interface PdfPageHandle : AutoCloseable {
+    val width: Int
+    val height: Int
+    fun render(bitmap: Bitmap)
+}
+
+internal interface PdfRendererHandle : AutoCloseable {
+    val pageCount: Int
+    fun openPage(index: Int): PdfPageHandle
+}
+
+internal class SafePdfRendererSession(
+    private val pfd: ParcelFileDescriptor?,
+    private val renderer: PdfRendererHandle
+) : AutoCloseable {
+    private val lock = Any()
+    @Volatile
+    private var isClosed = false
+
+    val pageCount: Int
+        get() = synchronized(lock) {
+            if (isClosed) 0 else renderer.pageCount
+        }
+
+    fun isSessionClosed(): Boolean = synchronized(lock) { isClosed }
+
+    fun renderPage(
+        pageIndex: Int,
+        targetWidth: Int = 1080,
+        maxHeight: Int = 2400
+    ): Bitmap? = synchronized(lock) {
+        if (isClosed) return null
+        renderer.openPage(pageIndex).use { page ->
+            val scale = targetWidth.toFloat() / page.width.coerceAtLeast(1)
+            val targetH = (page.height * scale).toInt().coerceIn(1, maxHeight)
+            val bmp = Bitmap.createBitmap(targetWidth, targetH, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(android.graphics.Color.WHITE)
+            page.render(bmp)
+            bmp
+        }
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            if (isClosed) return
+            isClosed = true
+            runCatching { renderer.close() }
+            runCatching { pfd?.close() }
+        }
+    }
+}
+
+private fun openSafePdfRendererSession(file: File): SafePdfRendererSession {
+    val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    val renderer = try {
+        PdfRenderer(pfd)
+    } catch (t: Throwable) {
+        runCatching { pfd.close() }
+        throw t
+    }
+    val handle = object : PdfRendererHandle {
+        override val pageCount: Int get() = renderer.pageCount
+        override fun openPage(index: Int): PdfPageHandle {
+            val page = renderer.openPage(index)
+            return object : PdfPageHandle {
+                override val width: Int get() = page.width
+                override val height: Int get() = page.height
+                override fun render(bitmap: Bitmap) {
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                }
+                override fun close() = page.close()
+            }
+        }
+        override fun close() = renderer.close()
+    }
+    return SafePdfRendererSession(pfd, handle)
+}
+
 @Composable
 private fun PdfDocumentPreviewer(file: File) {
     val colors = RokBotPalette
     var pageCount by remember(file.absolutePath) { mutableIntStateOf(0) }
-    var rendererState by remember(file.absolutePath) { mutableStateOf<Pair<ParcelFileDescriptor, PdfRenderer>?>(null) }
+    var pdfSession by remember(file.absolutePath) { mutableStateOf<SafePdfRendererSession?>(null) }
     var pdfError by remember(file.absolutePath) { mutableStateOf<String?>(null) }
     var pdfZoom by remember(file.absolutePath) { mutableFloatStateOf(1f) }
     var pdfPanX by remember(file.absolutePath) { mutableFloatStateOf(0f) }
 
-    // LRU cache keeps memory bounded to max 8 rendered pages
-    val bitmapCache = remember(file.absolutePath) {
-        object : LruCache<Int, Bitmap>(8) {
-            override fun entryRemoved(evicted: Boolean, key: Int, oldValue: Bitmap, newValue: Bitmap?) {
-                if (evicted && oldValue !== newValue && !oldValue.isRecycled) {
-                    oldValue.recycle()
+    // LRU cache keeps memory bounded to max 8 rendered pages; let ART GC reclaim unreferenced bitmaps
+    // after Skia RenderThread finishes drawing instead of eagerly calling recycle() on eviction.
+    val bitmapCache = remember(file.absolutePath) { LruCache<Int, Bitmap>(8) }
+
+    val disposedFlag = remember(file.absolutePath) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val sessionRef = remember(file.absolutePath) { java.util.concurrent.atomic.AtomicReference<SafePdfRendererSession?>(null) }
+
+    LaunchedEffect(file.absolutePath) {
+        pdfSession = null
+        pageCount = 0
+        pdfError = null
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val opened = openSafePdfRendererSession(file)
+                if (disposedFlag.get() || !coroutineContext.isActive) {
+                    opened.close()
+                    throw CancellationException("Disposed while opening PDF")
                 }
+                if (!sessionRef.compareAndSet(null, opened)) {
+                    opened.close()
+                    throw CancellationException("Duplicate PDF session")
+                }
+                if (disposedFlag.get() || !coroutineContext.isActive) {
+                    sessionRef.getAndSet(null)?.close()
+                    throw CancellationException("Disposed while opening PDF")
+                }
+                opened
+            }
+        }
+        result.onSuccess { session ->
+            if (disposedFlag.get() || !coroutineContext.isActive) {
+                if (sessionRef.compareAndSet(session, null)) {
+                    session.close()
+                }
+            } else {
+                pageCount = session.pageCount
+                pdfSession = session
+            }
+        }.onFailure { err ->
+            if (err !is CancellationException && !disposedFlag.get()) {
+                pdfError = err.message ?: "Unable to open PDF"
             }
         }
     }
 
     DisposableEffect(file.absolutePath) {
-        val pair = runCatching {
-            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-            val renderer = PdfRenderer(pfd)
-            pageCount = renderer.pageCount
-            pfd to renderer
-        }.onFailure {
-            pdfError = it.message ?: "Unable to open PDF"
-        }.getOrNull()
-        rendererState = pair
         onDispose {
+            disposedFlag.set(true)
             bitmapCache.evictAll()
-            runCatching { pair?.second?.close() }
-            runCatching { pair?.first?.close() }
+            sessionRef.getAndSet(null)?.close()
+            pdfSession?.close()
+            pdfSession = null
         }
     }
 
@@ -1197,7 +1300,13 @@ private fun PdfDocumentPreviewer(file: File) {
         return
     }
 
-    val activeRenderer = rendererState?.second ?: return
+    val activeSession = pdfSession
+    if (activeSession == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+        }
+        return
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1242,30 +1351,18 @@ private fun PdfDocumentPreviewer(file: File) {
         ) {
             itemsIndexed(List(pageCount) { it }, key = { _, idx -> idx }) { pageIndex, _ ->
                 var pageBitmap by remember(file.absolutePath, pageIndex) {
-                    mutableStateOf(bitmapCache.get(pageIndex)?.takeUnless { it.isRecycled })
+                    mutableStateOf(bitmapCache.get(pageIndex))
                 }
-                LaunchedEffect(activeRenderer, pageIndex) {
-                    val cached = bitmapCache.get(pageIndex)?.takeUnless { it.isRecycled }
+                LaunchedEffect(activeSession, pageIndex) {
+                    val cached = bitmapCache.get(pageIndex)
                     if (cached != null) {
                         pageBitmap = cached
                         return@LaunchedEffect
                     }
                     val rendered = withContext(Dispatchers.IO) {
-                        runCatching {
-                            synchronized(activeRenderer) {
-                                activeRenderer.openPage(pageIndex).use { page ->
-                                    val targetW = 1080
-                                    val scale = targetW.toFloat() / page.width.coerceAtLeast(1)
-                                    val targetH = (page.height * scale).toInt().coerceIn(1, 2400)
-                                    val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                                    bmp.eraseColor(android.graphics.Color.WHITE)
-                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                    bmp
-                                }
-                            }
-                        }.getOrNull()
+                        runCatching { activeSession.renderPage(pageIndex) }.getOrNull()
                     }
-                    if (rendered != null) {
+                    if (rendered != null && !activeSession.isSessionClosed()) {
                         bitmapCache.put(pageIndex, rendered)
                         pageBitmap = rendered
                     }
@@ -1277,7 +1374,7 @@ private fun PdfDocumentPreviewer(file: File) {
                         shadowElevation = 2.dp,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        val bmp = pageBitmap?.takeUnless { it.isRecycled }
+                        val bmp = pageBitmap
                         if (bmp != null) {
                             Image(
                                 bitmap = bmp.asImageBitmap(),
@@ -1334,20 +1431,403 @@ private fun PdfDocumentPreviewer(file: File) {
 internal const val HTML_PREVIEW_MAX_BYTES = 2 * 1024 * 1024
 internal const val HTML_PREVIEW_MAX_NODES = 12_000
 internal const val HTML_PREVIEW_STRICT_CSP =
-    "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'"
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'"
+
+private const val HTML_PREVIEW_ORIGIN_HOST = "rokbot-preview.local"
+private val HTML_RAW_TEXT_TAGS = setOf(
+    "script", "style", "textarea", "title", "xmp", "noembed", "noframes", "noscript"
+)
+
+internal data class HtmlAttr(
+    val name: String,
+    val value: String
+)
+
+private sealed interface HtmlToken {
+    val start: Int
+    val end: Int
+
+    data class Text(override val start: Int, override val end: Int) : HtmlToken
+    data class Comment(override val start: Int, override val end: Int) : HtmlToken
+    data class Cdata(override val start: Int, override val end: Int) : HtmlToken
+    data class OtherDecl(override val start: Int, override val end: Int) : HtmlToken
+    data class RawTextElement(val tagName: String, override val start: Int, override val end: Int) : HtmlToken
+    data class EndTag(val tagName: String, override val start: Int, override val end: Int) : HtmlToken
+    data class StartTag(
+        val tagName: String,
+        override val start: Int,
+        override val end: Int,
+        val attrs: List<HtmlAttr>
+    ) : HtmlToken
+}
+
+private fun Char.isHtmlSpace(): Boolean =
+    this == ' ' || this == '\t' || this == '\n' || this == '\r' || this == '\u000C'
+
+private fun Char.isAsciiLetter(): Boolean =
+    (this in 'a'..'z') || (this in 'A'..'Z')
+
+private val NAMED_HTML_ENTITIES = mapOf(
+    "amp" to "&",
+    "lt" to "<",
+    "gt" to ">",
+    "quot" to "\"",
+    "apos" to "'",
+    "hyphen" to "-",
+    "dash" to "-",
+    "minus" to "-",
+    "nbsp" to " ",
+    "tab" to "\t",
+    "newline" to "\n",
+    "colon" to ":",
+    "semi" to ";",
+    "lpar" to "(",
+    "rpar" to ")",
+    "sol" to "/",
+    "bsol" to "\\",
+    "period" to ".",
+    "comma" to ","
+)
+
+/**
+ * Decodes numeric (`&#67;`, `&#x2d;`, including HTML5 semicolon-optional forms) and common named
+ * HTML entities in linear time so obfuscated attribute values such as `http-equiv` are normalized
+ * before CSP/viewport checks.
+ */
+internal fun decodeHtmlEntities(raw: String): String {
+    if ('&' !in raw) return raw
+    val n = raw.length
+    val out = StringBuilder(n)
+    var i = 0
+    while (i < n) {
+        val ch = raw[i]
+        if (ch != '&' || i + 1 >= n) {
+            out.append(ch)
+            i++
+            continue
+        }
+        if (raw[i + 1] == '#') {
+            var pos = i + 2
+            val isHex = pos < n && (raw[pos] == 'x' || raw[pos] == 'X')
+            if (isHex) pos++
+            val digitStart = pos
+            var code = 0L
+            var overflow = false
+            while (pos < n) {
+                val c = raw[pos]
+                val digit = when {
+                    c in '0'..'9' -> c - '0'
+                    isHex && c in 'a'..'f' -> c - 'a' + 10
+                    isHex && c in 'A'..'F' -> c - 'A' + 10
+                    else -> -1
+                }
+                if (digit < 0) break
+                if (!overflow) {
+                    code = code * (if (isHex) 16L else 10L) + digit
+                    if (code > 0x10FFFFL) overflow = true
+                }
+                pos++
+            }
+            if (pos > digitStart) {
+                if (pos < n && raw[pos] == ';') pos++
+                val cp = if (overflow || code == 0L || code > 0x10FFFFL || code in 0xD800L..0xDFFFL) {
+                    0xFFFD
+                } else {
+                    code.toInt()
+                }
+                out.appendCodePoint(cp)
+                i = pos
+                continue
+            }
+        } else if (raw[i + 1].isAsciiLetter()) {
+            var pos = i + 1
+            while (pos < n && (raw[pos].isAsciiLetter() || raw[pos] in '0'..'9') && pos - (i + 1) < 16) {
+                pos++
+            }
+            if (pos < n && raw[pos] == ';') {
+                val name = raw.substring(i + 1, pos)
+                val decoded = NAMED_HTML_ENTITIES[name] ?: NAMED_HTML_ENTITIES[name.lowercase(Locale.US)]
+                if (decoded != null) {
+                    out.append(decoded)
+                    i = pos + 1
+                    continue
+                }
+            }
+        }
+        out.append(ch)
+        i++
+    }
+    return out.toString()
+}
+
+/**
+ * Linear-time $O(N)$ HTML5-aware state-machine tokenizer. Handles abrupt-closing comments
+ * (`<!-->`, `<!--->`), `--!>` comment endings, CDATA, rawtext/RCDATA elements, and HTML5
+ * attribute quoting without regex backtracking.
+ */
+private fun tokenizeHtml(html: String): List<HtmlToken> {
+    val n = html.length
+    if (n == 0) return emptyList()
+    val tokens = ArrayList<HtmlToken>()
+    var i = 0
+    while (i < n) {
+        val lt = html.indexOf('<', i)
+        if (lt < 0) {
+            tokens.add(HtmlToken.Text(i, n))
+            break
+        }
+        if (lt > i) {
+            tokens.add(HtmlToken.Text(i, lt))
+            i = lt
+        }
+        // html[i] == '<'
+        if (html.startsWith("<!--", i)) {
+            if (html.startsWith("<!-->", i)) {
+                tokens.add(HtmlToken.Comment(i, i + 5))
+                i += 5
+                continue
+            }
+            if (html.startsWith("<!--->", i)) {
+                tokens.add(HtmlToken.Comment(i, i + 6))
+                i += 6
+                continue
+            }
+            var j = i + 4
+            var commentEnd = n
+            while (j < n) {
+                if (html[j] == '-') {
+                    if (html.startsWith("-->", j)) {
+                        commentEnd = j + 3
+                        break
+                    }
+                    if (html.startsWith("--!>", j)) {
+                        commentEnd = j + 4
+                        break
+                    }
+                }
+                j++
+            }
+            tokens.add(HtmlToken.Comment(i, commentEnd))
+            i = commentEnd
+            continue
+        }
+        if (html.regionMatches(i, "<![CDATA[", 0, 9, ignoreCase = true)) {
+            val closeIdx = html.indexOf("]]>", i + 9)
+            val end = if (closeIdx >= 0) closeIdx + 3 else n
+            tokens.add(HtmlToken.Cdata(i, end))
+            i = end
+            continue
+        }
+        if (i + 1 < n && (html[i + 1] == '!' || html[i + 1] == '?')) {
+            val gt = html.indexOf('>', i + 2)
+            val end = if (gt >= 0) gt + 1 else n
+            tokens.add(HtmlToken.OtherDecl(i, end))
+            i = end
+            continue
+        }
+        if (i + 1 < n && html[i + 1] == '/') {
+            if (i + 2 < n && html[i + 2].isAsciiLetter()) {
+                var nameEnd = i + 3
+                while (nameEnd < n && !html[nameEnd].isHtmlSpace() && html[nameEnd] != '>' && html[nameEnd] != '/') {
+                    nameEnd++
+                }
+                val gt = html.indexOf('>', nameEnd)
+                if (gt < 0) {
+                    tokens.add(HtmlToken.Text(i, n))
+                    i = n
+                } else {
+                    val tagName = html.substring(i + 2, nameEnd).lowercase(Locale.US)
+                    tokens.add(HtmlToken.EndTag(tagName, i, gt + 1))
+                    i = gt + 1
+                }
+            } else {
+                tokens.add(HtmlToken.Text(i, i + 1))
+                i++
+            }
+            continue
+        }
+        if (i + 1 < n && html[i + 1].isAsciiLetter()) {
+            var nameEnd = i + 2
+            while (nameEnd < n && !html[nameEnd].isHtmlSpace() && html[nameEnd] != '>' && html[nameEnd] != '/') {
+                nameEnd++
+            }
+            val tagName = html.substring(i + 1, nameEnd).lowercase(Locale.US)
+            var pos = nameEnd
+            var tagEnd = -1
+            val attrs = ArrayList<HtmlAttr>(4)
+            while (pos < n) {
+                while (pos < n && html[pos].isHtmlSpace()) pos++
+                if (pos >= n) break
+                val ch = html[pos]
+                if (ch == '>') {
+                    tagEnd = pos + 1
+                    break
+                }
+                if (ch == '/') {
+                    pos++
+                    continue
+                }
+                val attrStart = pos
+                while (pos < n && !html[pos].isHtmlSpace() && html[pos] != '=' && html[pos] != '>' && html[pos] != '/') {
+                    pos++
+                }
+                val attrName = html.substring(attrStart, pos).lowercase(Locale.US)
+                while (pos < n && html[pos].isHtmlSpace()) pos++
+                var attrVal = ""
+                if (pos < n && html[pos] == '=') {
+                    pos++
+                    while (pos < n && html[pos].isHtmlSpace()) pos++
+                    if (pos < n) {
+                        val vCh = html[pos]
+                        if (vCh == '"' || vCh == '\'') {
+                            pos++
+                            val closeQ = html.indexOf(vCh, pos)
+                            if (closeQ < 0) {
+                                pos = n
+                                break
+                            }
+                            attrVal = html.substring(pos, closeQ)
+                            pos = closeQ + 1
+                        } else if (vCh == '>') {
+                            tagEnd = pos + 1
+                            if (attrName.isNotEmpty()) attrs.add(HtmlAttr(attrName, ""))
+                            break
+                        } else {
+                            val valStart = pos
+                            while (pos < n && !html[pos].isHtmlSpace() && html[pos] != '>') pos++
+                            attrVal = html.substring(valStart, pos)
+                        }
+                    }
+                }
+                if (attrName.isNotEmpty()) {
+                    attrs.add(HtmlAttr(attrName, attrVal))
+                }
+            }
+            if (tagEnd < 0) {
+                tokens.add(HtmlToken.Text(i, n))
+                i = n
+            } else if (tagName in HTML_RAW_TEXT_TAGS) {
+                var scan = tagEnd
+                var rawEnd = n
+                while (scan < n) {
+                    val closeLt = html.indexOf('<', scan)
+                    if (closeLt < 0) break
+                    val afterTag = closeLt + 2 + tagName.length
+                    if (closeLt + 1 < n && html[closeLt + 1] == '/' &&
+                        afterTag <= n &&
+                        html.regionMatches(closeLt + 2, tagName, 0, tagName.length, ignoreCase = true) &&
+                        (afterTag == n || html[afterTag].isHtmlSpace() || html[afterTag] == '/' || html[afterTag] == '>')
+                    ) {
+                        val closeGt = html.indexOf('>', afterTag)
+                        rawEnd = if (closeGt >= 0) closeGt + 1 else n
+                        break
+                    }
+                    scan = closeLt + 1
+                }
+                tokens.add(HtmlToken.RawTextElement(tagName, i, rawEnd))
+                i = rawEnd
+            } else {
+                tokens.add(HtmlToken.StartTag(tagName, i, tagEnd, attrs))
+                i = tagEnd
+            }
+            continue
+        }
+        tokens.add(HtmlToken.Text(i, i + 1))
+        i++
+    }
+    return tokens
+}
+
+private fun isUnsafeHeadTag(token: HtmlToken.StartTag): Boolean {
+    if (token.tagName == "base") return true
+    if (token.tagName == "meta") {
+        return token.attrs.any { attr ->
+            if (attr.name != "http-equiv") return@any false
+            val equiv = decodeHtmlEntities(attr.value).trim().lowercase(Locale.US)
+            equiv == "content-security-policy" || equiv == "content-security-policy-report-only"
+        }
+    }
+    return false
+}
+
+/**
+ * Strips `<base>` and attacker-supplied `<meta http-equiv="Content-Security-Policy">` tags in a
+ * single linear-time $O(N)$ HTML5-aware scan so comments (`<!-- ... -->`, `<!-->`), CDATA, and
+ * rawtext/RCDATA blocks (`<script>`, `<style>`, `<textarea>`, `<title>`, etc.) are preserved verbatim.
+ */
+fun stripUnsafeHtmlHeadTags(html: String): String {
+    val tokens = tokenizeHtml(html)
+    if (tokens.isEmpty()) return html
+    val out = StringBuilder(html.length)
+    for (token in tokens) {
+        if (token is HtmlToken.StartTag && isUnsafeHeadTag(token)) {
+            continue
+        }
+        out.append(html, token.start, token.end)
+    }
+    return out.toString()
+}
+
+internal fun isAllowedHtmlPreviewNavigation(
+    url: String?,
+    initialLoadFinished: Boolean = false,
+    isForMainFrame: Boolean = true,
+    isRedirect: Boolean = false,
+    hasGesture: Boolean = false
+): Boolean {
+    val target = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val baseTarget = target.substringBefore('#')
+    if (baseTarget.equals("about:blank", ignoreCase = true) ||
+        baseTarget.equals("about:srcdoc", ignoreCase = true)
+    ) {
+        return true
+    }
+    if (initialLoadFinished || !isForMainFrame || isRedirect || hasGesture) return false
+    val uri = runCatching { Uri.parse(target) }.getOrNull() ?: return false
+    if (!uri.scheme.equals("https", ignoreCase = true)) return false
+    if (uri.userInfo != null) return false
+    val authority = uri.authority.orEmpty()
+    if (authority.contains('\\')) return false
+    val host = uri.host.orEmpty()
+    if (!host.equals(HTML_PREVIEW_ORIGIN_HOST, ignoreCase = true)) return false
+    val port = uri.port
+    return port == -1 || port == 443
+}
+
+private class HtmlPreviewWebViewTag(
+    var signature: String,
+    var initialLoadStarted: Boolean = false,
+    var initialLoadFinished: Boolean = false
+)
+
+internal fun htmlPreviewDocumentSignature(doc: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(doc.toByteArray(Charsets.UTF_8))
+    val hex = StringBuilder(digest.size * 2)
+    for (b in digest) {
+        val v = b.toInt() and 0xFF
+        hex.append("0123456789abcdef"[v ushr 4])
+        hex.append("0123456789abcdef"[v and 0x0F])
+    }
+    return "${doc.length}:$hex"
+}
 
 /**
  * Wraps arbitrary [rawHtml] in a double-sandboxed outer frame (`<iframe sandbox="allow-scripts"
  * referrerpolicy="no-referrer" srcdoc="...">`) whose inner document enforces [HTML_PREVIEW_STRICT_CSP],
- * strips WebRTC/network APIs, and bounds DOM size to [HTML_PREVIEW_MAX_BYTES] / [HTML_PREVIEW_MAX_NODES].
+ * strips `<base>` / conflicting CSP meta tags and WebRTC/network APIs, and bounds DOM size to
+ * [HTML_PREVIEW_MAX_BYTES] / [HTML_PREVIEW_MAX_NODES].
  */
 internal fun buildDoubleSandboxedHtml(rawHtml: String): String {
-    val capped = if (rawHtml.toByteArray(Charsets.UTF_8).size > HTML_PREVIEW_MAX_BYTES) {
-        val bytes = rawHtml.toByteArray(Charsets.UTF_8)
-        String(bytes, 0, HTML_PREVIEW_MAX_BYTES, Charsets.UTF_8)
+    val bomStripped = rawHtml.trimStart('\uFEFF')
+    val rawBytes = bomStripped.toByteArray(Charsets.UTF_8)
+    val capped = if (rawBytes.size > HTML_PREVIEW_MAX_BYTES) {
+        val validLen = trimTrailingIncompleteUtf8(rawBytes, HTML_PREVIEW_MAX_BYTES)
+        String(rawBytes, 0, validLen, Charsets.UTF_8)
     } else {
-        rawHtml
+        bomStripped
     }
+    val sanitized = stripUnsafeHtmlHeadTags(capped)
+    val tokens = tokenizeHtml(sanitized)
     val innerGuardScript = """
         <script>
         (function(){
@@ -1386,25 +1866,83 @@ internal fun buildDoubleSandboxedHtml(rawHtml: String): String {
         </script>
     """.trimIndent()
     val cspMeta = """<meta http-equiv="Content-Security-Policy" content="$HTML_PREVIEW_STRICT_CSP">"""
-    val hasViewport = Regex("""<meta[^>]+name\s*=\s*["']viewport["']""", RegexOption.IGNORE_CASE).containsMatchIn(capped)
+    val hasViewport = tokens.any { token ->
+        token is HtmlToken.StartTag &&
+            token.tagName == "meta" &&
+            token.attrs.any { attr ->
+                attr.name == "name" &&
+                    decodeHtmlEntities(attr.value).trim().equals("viewport", ignoreCase = true)
+            }
+    }
     val viewportMeta = if (hasViewport) "" else """<meta name="viewport" content="width=device-width, initial-scale=1.0">"""
     val injectedHead = listOf(viewportMeta, cspMeta, innerGuardScript).filter { it.isNotEmpty() }.joinToString("\n")
-    val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(capped)
-    val htmlMatch = if (headMatch == null) Regex("<html[^>]*>", RegexOption.IGNORE_CASE).find(capped) else null
+    var headToken: HtmlToken.StartTag? = null
+    var htmlToken: HtmlToken.StartTag? = null
+    var doctypeToken: HtmlToken.OtherDecl? = null
+    var safeInsertPosAfterDoctype = -1
+    for (token in tokens) {
+        when (token) {
+            is HtmlToken.Comment -> {
+                if (doctypeToken != null) {
+                    safeInsertPosAfterDoctype = token.end
+                }
+            }
+            is HtmlToken.OtherDecl -> {
+                if (doctypeToken == null &&
+                    sanitized.regionMatches(token.start, "<!doctype", 0, 9, ignoreCase = true)
+                ) {
+                    doctypeToken = token
+                    safeInsertPosAfterDoctype = token.end
+                } else {
+                    break
+                }
+            }
+            is HtmlToken.Text -> {
+                val isWhitespaceOnly = (token.start until token.end).all { sanitized[it].isHtmlSpace() }
+                if (!isWhitespaceOnly) break
+                if (doctypeToken != null) {
+                    safeInsertPosAfterDoctype = token.end
+                }
+            }
+            is HtmlToken.StartTag -> {
+                if (token.tagName == "html") {
+                    if (htmlToken == null) htmlToken = token
+                } else if (token.tagName == "head") {
+                    headToken = token
+                    break
+                } else {
+                    // Reject late or inert <head> (e.g. inside <template> or after body-opening tags).
+                    break
+                }
+            }
+            is HtmlToken.RawTextElement,
+            is HtmlToken.EndTag,
+            is HtmlToken.Cdata -> break
+        }
+    }
     val innerDoc = when {
-        headMatch != null -> capped.replaceRange(
-            headMatch.range,
-            "${headMatch.value}\n$injectedHead"
+        headToken != null -> sanitized.replaceRange(
+            headToken.start until headToken.end,
+            "${sanitized.substring(headToken.start, headToken.end)}\n$injectedHead"
         )
-        htmlMatch != null -> capped.replaceRange(
-            htmlMatch.range,
-            "${htmlMatch.value}\n<head>$injectedHead</head>"
+        htmlToken != null -> sanitized.replaceRange(
+            htmlToken.start until htmlToken.end,
+            "${sanitized.substring(htmlToken.start, htmlToken.end)}\n<head>$injectedHead</head>"
         )
-        else -> "<!doctype html><html><head><meta charset=\"utf-8\">\n$injectedHead</head><body>$capped</body></html>"
+        doctypeToken != null && safeInsertPosAfterDoctype >= doctypeToken.end -> StringBuilder(sanitized.length + injectedHead.length + 16)
+            .append(sanitized, 0, safeInsertPosAfterDoctype)
+            .append("<head>")
+            .append(injectedHead)
+            .append("</head>")
+            .append(sanitized, safeInsertPosAfterDoctype, sanitized.length)
+            .toString()
+        else -> "<!doctype html><html><head><meta charset=\"utf-8\">\n$injectedHead</head><body>$sanitized</body></html>"
     }
     val outerCsp = "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self' about: data: blob:; child-src 'self' about: data: blob:; connect-src 'none'; form-action 'none'"
     val escapedSrcdoc = innerDoc
         .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
         .replace("\"", "&quot;")
     return """<!doctype html>
 <html>
@@ -1431,7 +1969,19 @@ private fun HtmlDocumentPreviewer(
     val sand = RokBotSandTokens
     val haptics = rememberRokBotHaptics()
     var showSource by remember { mutableStateOf(false) }
-    val sandboxedDoc = remember(htmlText) { buildDoubleSandboxedHtml(htmlText) }
+    val sandboxedDoc by produceState<String?>(initialValue = null, htmlText) {
+        if (htmlText.isBlank()) {
+            value = ""
+        } else {
+            value = null
+            value = withContext(Dispatchers.Default) {
+                buildDoubleSandboxedHtml(htmlText)
+            }
+        }
+    }
+    val docSignature = remember(sandboxedDoc) {
+        sandboxedDoc?.takeIf { it.isNotEmpty() }?.let { htmlPreviewDocumentSignature(it) }.orEmpty()
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -1501,7 +2051,17 @@ private fun HtmlDocumentPreviewer(
                     fontSize = 14.sp
                 )
             }
+        } else if (sandboxedDoc == null) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(strokeWidth = 2.5.dp, modifier = Modifier.size(26.dp))
+            }
         } else {
+            val doc = sandboxedDoc.orEmpty()
             AndroidView(
                 factory = { ctx ->
                     WebView(ctx).apply {
@@ -1520,17 +2080,38 @@ private fun HtmlDocumentPreviewer(
                         settings.defaultTextEncodingName = "UTF-8"
                         settings.builtInZoomControls = true
                         settings.displayZoomControls = false
+                        val tagState = HtmlPreviewWebViewTag(
+                            signature = docSignature,
+                            initialLoadStarted = false,
+                            initialLoadFinished = false
+                        )
+                        tag = tagState
                         webChromeClient = WebChromeClient()
                         webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                super.onPageStarted(view, url, favicon)
+                                (view?.tag as? HtmlPreviewWebViewTag)?.initialLoadStarted = true
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                (view?.tag as? HtmlPreviewWebViewTag)?.initialLoadFinished = true
+                            }
+
                             override fun shouldOverrideUrlLoading(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
+                                val currentTag = view?.tag as? HtmlPreviewWebViewTag
                                 val target = request?.url?.toString().orEmpty()
-                                if (
-                                    target == "about:blank" ||
-                                    target == "about:srcdoc" ||
-                                    target.startsWith("https://rokbot-preview.local/")
+                                if (isAllowedHtmlPreviewNavigation(
+                                        url = target,
+                                        initialLoadFinished = (currentTag?.initialLoadFinished == true) ||
+                                            (currentTag?.initialLoadStarted == true),
+                                        isForMainFrame = request?.isForMainFrame ?: false,
+                                        isRedirect = request?.isRedirect ?: false,
+                                        hasGesture = request?.hasGesture() ?: false
+                                    )
                                 ) {
                                     return false
                                 }
@@ -1553,15 +2134,20 @@ private fun HtmlDocumentPreviewer(
                                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
                         }
-                        tag = sandboxedDoc.hashCode()
-                        loadDataWithBaseURL("https://rokbot-preview.local/", sandboxedDoc, "text/html", "UTF-8", null)
+                        loadDataWithBaseURL("https://rokbot-preview.local/", doc, "text/html", "UTF-8", null)
                     }
                 },
                 update = { wv ->
-                    val sig = sandboxedDoc.hashCode()
-                    if (wv.tag != sig) {
-                        wv.tag = sig
-                        wv.loadDataWithBaseURL("https://rokbot-preview.local/", sandboxedDoc, "text/html", "UTF-8", null)
+                    val existing = wv.tag as? HtmlPreviewWebViewTag
+                    if (existing == null || existing.signature != docSignature) {
+                        if (existing != null) {
+                            existing.signature = docSignature
+                            existing.initialLoadStarted = false
+                            existing.initialLoadFinished = false
+                        } else {
+                            wv.tag = HtmlPreviewWebViewTag(signature = docSignature)
+                        }
+                        wv.loadDataWithBaseURL("https://rokbot-preview.local/", doc, "text/html", "UTF-8", null)
                     }
                 },
                 onRelease = { it.destroy() },
@@ -1986,9 +2572,10 @@ internal fun readPreviewTextBounded(
     return BoundedTextRead(text = decoded, truncated = truncated, totalBytes = totalBytes)
 }
 
-private fun trimTrailingIncompleteUtf8(bytes: ByteArray): Int {
-    if (bytes.isEmpty()) return 0
-    var end = bytes.size
+internal fun trimTrailingIncompleteUtf8(bytes: ByteArray, limit: Int = bytes.size): Int {
+    val cappedLimit = limit.coerceIn(0, bytes.size)
+    if (cappedLimit == 0) return 0
+    var end = cappedLimit
     var continuationCount = 0
     while (end > 0 && continuationCount < 4) {
         val b = bytes[end - 1].toInt() and 0xFF
@@ -2003,12 +2590,12 @@ private fun trimTrailingIncompleteUtf8(bytes: ByteArray): Int {
                 else -> 1
             }
             val actualSeqLen = 1 + continuationCount
-            return if (actualSeqLen < expectedSeqLen) end - 1 else bytes.size
+            return if (actualSeqLen < expectedSeqLen) end - 1 else cappedLimit
         } else {
-            return bytes.size
+            return cappedLimit
         }
     }
-    return bytes.size
+    return cappedLimit
 }
 
 /**
@@ -2317,8 +2904,9 @@ internal fun buildPreviewCacheFileName(
 }
 
 /**
- * Enforces bounded TTL and LRU eviction on `preview_*` and `viewer_*` (`viewer_http_*`,
- * `viewer_chunk_*`, `viewer_*`) files in [cacheDir] so cached downloads cannot grow unbounded.
+ * Enforces bounded TTL and LRU eviction on `preview_*`, `viewer_*` (`viewer_http_*`,
+ * `viewer_chunk_*`, `viewer_*`), and `voice_live_*` files in [cacheDir] so cached downloads
+ * and voice playback chunks cannot grow unbounded.
  */
 internal fun prunePreviewAndViewerCache(
     cacheDir: File,
@@ -2333,7 +2921,8 @@ internal fun prunePreviewAndViewerCache(
             f.name.startsWith("preview_") ||
                 f.name.startsWith("viewer_http_") ||
                 f.name.startsWith("viewer_chunk_") ||
-                f.name.startsWith("viewer_")
+                f.name.startsWith("viewer_") ||
+                f.name.startsWith("voice_live_")
             )
     }.orEmpty()
     if (candidates.isEmpty()) return 0
@@ -2372,6 +2961,32 @@ internal fun prunePreviewAndViewerCache(
         }
     }
     return deletedCount
+}
+
+/**
+ * Deletes all cached `preview_*`, `viewer_*`, and temporary media files in [cacheDir] on
+ * account switch, unpair, or sign-out so no host-cached previews survive across sessions.
+ */
+internal fun clearPreviewAndViewerCacheFiles(cacheDir: File): Int {
+    if (!cacheDir.exists() || !cacheDir.isDirectory) return 0
+    val candidates = cacheDir.listFiles()?.filter { f ->
+        f.isFile && (
+            f.name.startsWith("preview_") ||
+                f.name.startsWith("viewer_") ||
+                f.name.startsWith("voice_live_") ||
+                f.name.startsWith("video_poster_") ||
+                f.name.startsWith("video_src_") ||
+                f.name.startsWith("media_") ||
+                f.name.startsWith("tts_")
+            )
+    }.orEmpty()
+    var deleted = 0
+    for (f in candidates) {
+        if (runCatching { f.delete() }.getOrDefault(false)) {
+            deleted++
+        }
+    }
+    return deleted
 }
 
 @Composable
@@ -2646,32 +3261,119 @@ internal fun resolveLocalDeviceFile(path: String): File? {
     }.getOrNull()
 }
 
-private suspend fun downloadAttachmentToCacheWithProgress(
+internal fun isExplicitLocalDraftOrPreviewCacheFile(context: android.content.Context, file: File): Boolean {
+    val cacheCanon = runCatching { context.cacheDir.canonicalFile }.getOrNull() ?: return false
+    val fileCanon = runCatching { file.canonicalFile }.getOrNull() ?: return false
+    val parent = fileCanon.parentFile ?: return false
+    if (parent == cacheCanon) {
+        val name = fileCanon.name
+        return name.startsWith("preview_") ||
+            name.startsWith("rokbot_markup_") ||
+            name.startsWith("viewer_") ||
+            name.startsWith("media_") ||
+            name.startsWith("video_src_") ||
+            name.startsWith("tts_") ||
+            name.startsWith("voice_")
+    }
+    val allowedSubdirs = setOf("shared_media", "shared_images", "att_img_cache", "camera_avatars")
+    return parent.parentFile == cacheCanon && parent.name in allowedSubdirs
+}
+
+internal fun buildPreviewAttachmentDownloadClient(
+    context: android.content.Context,
+    candidateUrl: String,
+    hasAuthHeaders: Boolean,
+    baseClient: okhttp3.OkHttpClient = previewHttpClient
+): okhttp3.OkHttpClient = dev.rokbot.app.CoilImageAuthPolicy.buildOriginScopedClient(
+    baseClient = baseClient,
+    allowedOrigins = dev.rokbot.app.CoilImageAuthPolicy.pairedAllowedOrigins(
+        context,
+        candidateUrl.takeIf { hasAuthHeaders }
+    ),
+    isKnownTailcatLoopback = { dev.rokbot.app.CoilImageAuthPolicy.isKnownTailcatLoopback(context, it) },
+    blockHttpsDowngradeRedirect = true
+)
+
+internal const val MAX_PREVIEW_DOWNLOAD_BYTES = dev.rokbot.app.ui.plugins.WebViewDownloadHelper.MAX_DOWNLOAD_BYTES
+
+internal suspend fun downloadAttachmentToCacheWithProgress(
     context: android.content.Context,
     ref: AttachmentRef,
     agentId: String,
     repository: ChatRepository,
-    onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    maxBytes: Long = MAX_PREVIEW_DOWNLOAD_BYTES
 ): File? {
     val hostKey = runCatching { repository.api.currentHostStorageKey() }.getOrDefault("default")
     val p = ref.resolvedPath?.takeIf { it.isNotBlank() } ?: return null
     if (p.startsWith("content://", ignoreCase = true)) {
-        val uri = Uri.parse(p)
+        val uri = runCatching { validateExternalAttachmentUri(context, Uri.parse(p)) }.getOrNull() ?: return null
         val cacheName = buildPreviewCacheFileName(hostKey, p, ref.resolvedSizeBytes, null, ref.resolvedName)
         val dest = File(context.cacheDir, cacheName)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(dest).use { out -> input.copyTo(out) }
+        val tmp = File(context.cacheDir, "${cacheName}_.tmp")
+        val copied = runCatching {
+            var total = 0L
+            val buf = ByteArray(64 * 1024)
+            val opened = context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tmp).use { out ->
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r < 0) break
+                        if (r == 0) continue
+                        total += r
+                        if (total > maxBytes) {
+                            throw IllegalStateException("Attachment exceeds download size limit")
+                        }
+                        out.write(buf, 0, r)
+                        onProgress(total, ref.resolvedSizeBytes ?: -1L)
+                    }
+                    out.flush()
+                }
+                true
+            } ?: false
+            if (!opened || tmp.length() <= 0L) {
+                tmp.delete()
+                false
+            } else if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+                true
+            } else {
+                true
+            }
+        }.getOrElse {
+            runCatching { tmp.delete() }
+            runCatching { dest.delete() }
+            false
         }
-        if (dest.exists() && dest.length() > 0L) {
+        if (copied && dest.exists() && dest.length() > 0L) {
             runCatching { dest.setLastModified(System.currentTimeMillis()) }
             prunePreviewAndViewerCache(context.cacheDir)
             return dest
         }
         return null
     }
-    resolveLocalDeviceFile(p)?.let { return it }
+    val localCandidate = resolveLocalDeviceFile(p)
+    if (localCandidate != null) {
+        val fileUri = Uri.fromFile(localCandidate)
+        if (isSafeExternalAttachmentUri(context, fileUri) ||
+            isExplicitLocalDraftOrPreviewCacheFile(context, localCandidate)
+        ) {
+            return localCandidate
+        }
+        return null
+    }
+    if (p.startsWith("file:", ignoreCase = true)) {
+        val parsedUri = runCatching { Uri.parse(p) }.getOrNull() ?: return null
+        if (!isSafeExternalAttachmentUri(context, parsedUri)) {
+            return null
+        }
+    }
 
     val remotePath = stripFileSchemePath(p)
+    if (remotePath.isNotBlank() && !isSafeExternalAttachmentUri(context, Uri.fromFile(File(remotePath)))) {
+        return null
+    }
     val cacheName = buildPreviewCacheFileName(hostKey, remotePath, ref.resolvedSizeBytes, null, ref.resolvedName)
     val cached = File(context.cacheDir, cacheName)
     if (cached.exists() && cached.length() > 0L) {
@@ -2688,29 +3390,31 @@ private suspend fun downloadAttachmentToCacheWithProgress(
         for ((idx, candidateUrl) in candidateUrls.withIndex()) {
             val reqBuilder = Request.Builder().url(candidateUrl).get()
             spec.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-            val callClient = if (spec.headers.keys.any { it.equals("Authorization", ignoreCase = true) }) {
-                dev.rokbot.app.CoilImageAuthPolicy.buildOriginScopedClient(
-                    baseClient = previewHttpClient,
-                    allowedOrigins = listOf(candidateUrl)
-                )
-            } else {
-                previewHttpClient
-            }
+            val callClient = buildPreviewAttachmentDownloadClient(
+                context = context,
+                candidateUrl = candidateUrl,
+                hasAuthHeaders = spec.headers.isNotEmpty()
+            )
             val tmp = File(context.cacheDir, "${cacheName}_.tmp")
             val ok = runCatching {
                 callClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) return@use false
                     val body = resp.body ?: return@use false
                     val tot = body.contentLength()
+                    if (tot > maxBytes) return@use false
                     var dl = 0L
                     val buf = ByteArray(64 * 1024)
                     body.byteStream().use { input ->
                         FileOutputStream(tmp).use { out ->
                             while (true) {
                                 val r = input.read(buf)
-                                if (r <= 0) break
-                                out.write(buf, 0, r)
+                                if (r < 0) break
+                                if (r == 0) continue
                                 dl += r
+                                if (dl > maxBytes) {
+                                    throw IllegalStateException("Attachment exceeds download size limit")
+                                }
+                                out.write(buf, 0, r)
                                 onProgress(dl, tot)
                             }
                         }

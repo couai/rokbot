@@ -153,68 +153,74 @@ struct LocalPerfIOSFixesTests {
 
     @MainActor
     @Test("VoiceCallEngine preserves .bluetooth outputRoute across route changes")
-    func voiceCallPreservesBluetoothRoute() {
-        let engine = VoiceCallEngine(http: RokBotHTTPClient())
-        engine.setCallIdentityForTesting(agentId: "bot-1", callId: "call-bt", state: .listening)
+    func voiceCallPreservesBluetoothRoute() async {
+        await withExclusiveAudioSessionQueue {
+            let engine = VoiceCallEngine(http: RokBotHTTPClient())
+            engine.setCallIdentityForTesting(agentId: "bot-1", callId: "call-bt", state: .listening)
 
-        engine.applyAudioRoute(.bluetooth)
-        #expect(engine.outputRoute == .bluetooth)
-        #expect(engine.isSpeakerOn == false)
+            engine.applyAudioRoute(.bluetooth)
+            #expect(engine.outputRoute == .bluetooth)
+            #expect(engine.isSpeakerOn == false)
 
-        // Route change still reporting Bluetooth output must keep .bluetooth (not overwrite to .earpiece)
-        engine.handleAudioRouteChange(outputsContainSpeaker: false, outputsContainBluetooth: true)
-        #expect(engine.outputRoute == .bluetooth)
-        #expect(engine.isSpeakerOn == false)
-        #expect(engine.hasBluetoothAudio == true)
+            // Route change still reporting Bluetooth output must keep .bluetooth (not overwrite to .earpiece)
+            engine.handleAudioRouteChange(outputsContainSpeaker: false, outputsContainBluetooth: true)
+            #expect(engine.outputRoute == .bluetooth)
+            #expect(engine.isSpeakerOn == false)
+            #expect(engine.hasBluetoothAudio == true)
 
-        // Switching to built-in speaker updates route cleanly
-        engine.handleAudioRouteChange(outputsContainSpeaker: true, outputsContainBluetooth: false)
-        #expect(engine.outputRoute == .speaker)
-        #expect(engine.isSpeakerOn == true)
+            // Switching to built-in speaker updates route cleanly
+            engine.handleAudioRouteChange(outputsContainSpeaker: true, outputsContainBluetooth: false)
+            #expect(engine.outputRoute == .speaker)
+            #expect(engine.isSpeakerOn == true)
+        }
     }
 
     @MainActor
     @Test("VoiceCallEngine awaits audio session reactivation before resuming engine on interruption end")
     func interruptionReactivatesSessionBeforeEngineResume() async {
-        let engine = VoiceCallEngine(http: RokBotHTTPClient())
-        engine.setCallIdentityForTesting(agentId: "bot-1", callId: "call-int", state: .listening)
-        engine.applyAudioRoute(.bluetooth)
+        await withExclusiveAudioSessionQueue {
+            let engine = VoiceCallEngine(http: RokBotHTTPClient())
+            engine.setCallIdentityForTesting(agentId: "bot-1", callId: "call-int", state: .listening)
+            engine.applyAudioRoute(.bluetooth)
 
-        let events = LockedBox<[String]>([])
-        engine.onAudioSessionConfiguredForTesting = {
-            events.withValue { $0.append("session-configured") }
+            let events = LockedBox<[String]>([])
+            engine.onAudioSessionConfiguredForTesting = {
+                events.withValue { $0.append("session-configured") }
+            }
+            engine.onAudioEngineResumedForTesting = {
+                events.withValue { $0.append("engine-resumed") }
+            }
+
+            engine.handleAudioInterruption(began: true, shouldResume: false)
+            #expect(engine.isAudioInterrupted == true)
+            // Clear interruption state and await resume directly
+            engine.handleAudioInterruption(began: false, shouldResume: true)
+            #expect(engine.isAudioInterrupted == false)
+
+            // Wait briefly for the detached session reactivation + MainActor resume task
+            for _ in 0..<40 {
+                if events.withValue({ $0.count }) >= 2 { break }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+
+            let recorded = events.withValue { $0 }
+            #expect(recorded == ["session-configured", "engine-resumed"])
         }
-        engine.onAudioEngineResumedForTesting = {
-            events.withValue { $0.append("engine-resumed") }
-        }
-
-        engine.handleAudioInterruption(began: true, shouldResume: false)
-        #expect(engine.isAudioInterrupted == true)
-        // Clear interruption state and await resume directly
-        engine.handleAudioInterruption(began: false, shouldResume: true)
-        #expect(engine.isAudioInterrupted == false)
-
-        // Wait briefly for the detached session reactivation + MainActor resume task
-        for _ in 0..<40 {
-            if events.withValue({ $0.count }) >= 2 { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-
-        let recorded = events.withValue { $0 }
-        #expect(recorded == ["session-configured", "engine-resumed"])
     }
 
     @MainActor
     @Test("AudioHelper.playAudioData starts playback cleanly and stopPlayback resets state")
-    func audioHelperPlayAudioData() throws {
-        let helper = AudioHelper()
-        let wav = VoiceCallToneSynthesizer.synthesizeWAV(kind: .connect)
-        try helper.playAudioData(wav, label: "Voice memo")
-        #expect(helper.isPlayingTTS == true)
-        #expect(helper.ttsLabel == "Voice memo")
-        helper.stopPlayback()
-        #expect(helper.isPlayingTTS == false)
-        #expect(helper.ttsLabel == nil)
+    func audioHelperPlayAudioData() async throws {
+        try await withExclusiveAudioSessionQueue {
+            let helper = AudioHelper()
+            let wav = VoiceCallToneSynthesizer.synthesizeWAV(kind: .connect)
+            try helper.playAudioData(wav, label: "Voice memo")
+            #expect(helper.isPlayingTTS == true)
+            #expect(helper.ttsLabel == "Voice memo")
+            helper.stopPlayback()
+            #expect(helper.isPlayingTTS == false)
+            #expect(helper.ttsLabel == nil)
+        }
     }
 
     @Test("validateUploadSize enforces 25 MiB standard limit and 200 MiB video limit")

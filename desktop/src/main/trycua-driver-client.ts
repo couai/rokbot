@@ -210,9 +210,54 @@ function asFiniteNumber(v: unknown): number | undefined {
 }
 
 const MAX_STDERR_CHARS = 4096;
+export const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_INIT_TIMEOUT_MS = 12_000;
 const DEFAULT_CALL_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_IMAGE_DIM = 1440;
+const DEFAULT_KILL_GRACE_MS = 1_500;
+
+function terminateTryCuaChild(
+  child: ChildProcessByStdio<Writable, Readable, Readable>,
+  graceMs = DEFAULT_KILL_GRACE_MS,
+): void {
+  try {
+    if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+  } catch {
+    // ignore
+  }
+  let exited = child.exitCode != null || child.signalCode != null;
+  if (exited) return;
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  const onExit = () => {
+    exited = true;
+    if (killTimer) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+  };
+  child.once('exit', onExit);
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  if (!exited && child.exitCode == null && child.signalCode == null) {
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      child.removeListener?.('exit', onExit);
+      if (!exited && child.exitCode == null && child.signalCode == null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, graceMs);
+    killTimer.unref?.();
+  } else {
+    child.removeListener?.('exit', onExit);
+  }
+}
 
 export class TryCuaDriverClient {
   private readonly binPath: string;
@@ -270,9 +315,37 @@ export class TryCuaDriverClient {
       ...(this.env ? { env: this.env } : {}),
     }) as ChildProcessByStdio<Writable, Readable, Readable>;
 
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+
+    child.stdin?.on('error', (err) => {
+      if (this.proc !== child) return;
+      this.proc = null;
+      this.initPromise = null;
+      this.cachedTools = [];
+      this.rejectAllPending(err instanceof Error ? err : new Error(String(err)));
+    });
+
     child.stdout.on('data', (chunk: Buffer | string) => {
       if (this.proc !== child) return;
-      this.stdoutBuf += String(chunk);
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (!text) return;
+      this.stdoutBuf += text;
+      if (
+        this.stdoutBuf.length > MAX_STDOUT_BUFFER_BYTES ||
+        (this.stdoutBuf.length * 3 > MAX_STDOUT_BUFFER_BYTES &&
+          Buffer.byteLength(this.stdoutBuf, 'utf8') > MAX_STDOUT_BUFFER_BYTES)
+      ) {
+        this.stdoutBuf = '';
+        this.proc = null;
+        this.initPromise = null;
+        this.cachedTools = [];
+        this.rejectAllPending(
+          new Error(`cua-driver mcp stdout buffer exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes`),
+        );
+        terminateTryCuaChild(child);
+        return;
+      }
       let nl = this.stdoutBuf.indexOf('\n');
       while (nl !== -1) {
         const line = this.stdoutBuf.slice(0, nl).trim();
@@ -332,11 +405,12 @@ export class TryCuaDriverClient {
   }
 
   private sendNotification(method: string, params?: Record<string, unknown>): void {
-    if (!this.proc || !this.proc.stdin.writable) return;
+    const stdin = this.proc?.stdin;
+    if (!this.proc || !stdin || !stdin.writable || stdin.destroyed) return;
     const payload: Record<string, unknown> = { jsonrpc: '2.0', method };
     if (params) payload.params = params;
     try {
-      this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+      stdin.write(`${JSON.stringify(payload)}\n`);
     } catch {
       // ignore broken pipe; pending request / exit handler surfaces failure
     }
@@ -348,7 +422,8 @@ export class TryCuaDriverClient {
     timeoutMs: number,
   ): Promise<unknown> {
     const child = this.proc;
-    if (!child || !child.stdin.writable) {
+    const stdin = child?.stdin;
+    if (!child || !stdin || !stdin.writable || stdin.destroyed) {
       return Promise.reject(new Error('cua-driver mcp process is not running'));
     }
     const id = this.nextId++;
@@ -361,7 +436,7 @@ export class TryCuaDriverClient {
       this.pending.set(id, { resolve, reject, timer });
       try {
         const line = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
-        child.stdin.write(line);
+        stdin.write(line);
       } catch (err) {
         this.pending.delete(id);
         clearTimeout(timer);
@@ -406,16 +481,7 @@ export class TryCuaDriverClient {
     const child = this.proc;
     this.proc = null;
     if (child) {
-      try {
-        child.stdin.end();
-      } catch {
-        // ignore
-      }
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      terminateTryCuaChild(child);
     }
     this.rejectAllPending(new Error('cua-driver mcp restarted'));
   }
@@ -629,16 +695,7 @@ export class TryCuaDriverClient {
     this.cachedTools = [];
     this.stdoutBuf = '';
     if (child) {
-      try {
-        child.stdin.end();
-      } catch {
-        // ignore
-      }
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      terminateTryCuaChild(child);
     }
     this.rejectAllPending(new Error('cua-driver client disposed'));
   }

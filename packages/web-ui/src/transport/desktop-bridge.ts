@@ -125,6 +125,7 @@ export type DesktopDeepLink =
       id?: string;
       url?: string;
       token?: string;
+      data?: string;
     }
   | {
       kind: 'connect';
@@ -767,7 +768,7 @@ export interface RokBotDesktopBridge {
     /** Rebase a voice realtime WebSocket URL onto the effective Host / Tailcat loopback URL. */
     resolveVoiceWsUrl?(rawUrl: string): Promise<string>;
     /** Fires when main confirms the active session token is invalid (401 on /connect/status). */
-    onAuthInvalid?(cb: (info: { status: number; stream?: string; message?: string }) => void): Unsub;
+    onAuthInvalid?(cb: (info: { accountId?: string; status: number; stream?: string; message?: string }) => void): Unsub;
   };
 
   notify: {
@@ -1172,7 +1173,10 @@ export interface DesktopDownloadEvent {
 }
 
 /** Open Host Admin via desktop bridge (authenticated ticket) or fallback to web `/admin/`. */
-export async function openHostAdminUrl(gatewayBaseUrl?: string | null): Promise<boolean> {
+export async function openHostAdminUrl(
+  gatewayBaseUrl?: string | null,
+  hash?: string,
+): Promise<boolean> {
   const bridge = getDesktopBridge();
   if (bridge?.openHostAdmin) {
     return bridge.openHostAdmin();
@@ -1180,7 +1184,9 @@ export async function openHostAdminUrl(gatewayBaseUrl?: string | null): Promise<
   if (bridge?.app?.openHostAdmin) {
     return bridge.app.openHostAdmin();
   }
-  const target = gatewayBaseUrl ? `${gatewayBaseUrl.replace(/\/+$/, '')}/admin/` : '/admin/';
+  const normalizedHash = hash ? (hash.startsWith('#') ? hash : `#${hash}`) : '';
+  const base = gatewayBaseUrl ? `${gatewayBaseUrl.replace(/\/+$/, '')}/admin/` : '/admin/';
+  const target = `${base}${normalizedHash}`;
   if (bridge?.app?.openExternal) {
     await bridge.app.openExternal(target);
     return true;

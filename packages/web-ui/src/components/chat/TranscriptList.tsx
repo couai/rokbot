@@ -60,7 +60,7 @@ interface TranscriptVirtuosoContext {
 }
 
 type ActivityRowBridgeProps = Omit<React.ComponentProps<typeof BotActivityRow>, ''>;
-const ActivityRowContext = React.createContext<ActivityRowBridgeProps | null>(null);
+export const ActivityRowContext = React.createContext<ActivityRowBridgeProps | null>(null);
 const ActivityRowBridge: React.FC = () => {
   const props = React.useContext(ActivityRowContext);
   if (!props) return null;
@@ -981,17 +981,57 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     return extra.length === 0 ? historicalImages : [...historicalImages, ...extra];
   }, [agentId, historicalImages, tailRenderable, streamingTailEntry]);
 
-  const voiceMemoPlaylist = useMemo(
-    () => extractVoiceMemoPlaylistItems(agentId, transcriptRows),
-    [agentId, transcriptRows],
+  const historicalVoiceMemoPlaylist = useMemo(
+    () => extractVoiceMemoPlaylistItems(agentId, historicalRows),
+    [agentId, historicalRows],
   );
 
-  useEffect(() => {
-    audioPlaybackCoordinator.updatePlaylist(agentId, voiceMemoPlaylist);
-  }, [agentId, voiceMemoPlaylist]);
+  const voiceMemoPlaylist = useMemo(() => {
+    if (!streamingTailRow) return historicalVoiceMemoPlaylist;
+    const tailItems = extractVoiceMemoPlaylistItems(agentId, [streamingTailRow]);
+    if (tailItems.length === 0) return historicalVoiceMemoPlaylist;
+    return [...historicalVoiceMemoPlaylist, ...tailItems];
+  }, [agentId, historicalVoiceMemoPlaylist, streamingTailRow]);
+
+  const consumerTokenRef = useRef<symbol | null>(null);
+  if (!consumerTokenRef.current) {
+    consumerTokenRef.current = Symbol('TranscriptList');
+  }
+  const registeredConsumerRef = useRef<{ agentId: string; isActive: boolean } | null>(null);
+  if (
+    !registeredConsumerRef.current ||
+    registeredConsumerRef.current.agentId !== agentId ||
+    registeredConsumerRef.current.isActive !== isActive
+  ) {
+    if (registeredConsumerRef.current && registeredConsumerRef.current.agentId !== agentId) {
+      audioPlaybackCoordinator.unregisterAgentConsumer(
+        registeredConsumerRef.current.agentId,
+        consumerTokenRef.current,
+      );
+    }
+    audioPlaybackCoordinator.setAgentActive(agentId, isActive, consumerTokenRef.current);
+    registeredConsumerRef.current = { agentId, isActive };
+  }
 
   useEffect(() => {
+    if (!isActive) return;
+    audioPlaybackCoordinator.updatePlaylist(agentId, voiceMemoPlaylist);
+  }, [agentId, isActive, voiceMemoPlaylist]);
+
+  useLayoutEffect(() => {
+    audioPlaybackCoordinator.setAgentActive(agentId, isActive, consumerTokenRef.current!);
+    registeredConsumerRef.current = { agentId, isActive };
+    if (!isActive) {
+      audioPlaybackCoordinator.stopAgent(agentId);
+    }
+  }, [agentId, isActive]);
+
+  useLayoutEffect(() => {
+    const token = consumerTokenRef.current!;
     return () => {
+      registeredConsumerRef.current = null;
+      audioPlaybackCoordinator.unregisterAgentConsumer(agentId, token);
+      audioPlaybackCoordinator.stopAgent(agentId);
       audioPlaybackCoordinator.clearPlaylist(agentId);
     };
   }, [agentId]);
@@ -1918,8 +1958,8 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
 
     const touchStartYRef = { current: 0 };
     const onWheel = (e: WheelEvent) => {
-      lastUserWheelAtRef.current = Date.now();
       if (e.deltaY < 0) {
+        lastUserWheelAtRef.current = Date.now();
         cancelBottomSettle();
         cancelJumpSettle();
         lastUserUpIntentAtRef.current = Date.now();
@@ -1932,6 +1972,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
         const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
         if (distFromBottom <= 32) {
           lastUserUpIntentAtRef.current = 0;
+          lastUserWheelAtRef.current = 0;
         }
       }
     };
@@ -2344,6 +2385,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
 
   const listTestId = isActive ? 'transcript-list' : `transcript-list-cached-${agentId}`;
 
+  const activityEntries = showActivityRow ? entries : EMPTY_ENTRIES;
   const activityRowProps = useMemo<ActivityRowBridgeProps>(
     () => ({
       agentId,
@@ -2354,7 +2396,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       avatarUrl,
       avatarDataUrl,
       avatarVersion,
-      entries: showActivityRow ? entries : EMPTY_ENTRIES,
+      entries: activityEntries,
       isRunning: effectiveIsRunning,
       isComposingMessage,
       needsUser,
@@ -2374,8 +2416,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       avatarUrl,
       avatarDataUrl,
       avatarVersion,
-      showActivityRow,
-      entries,
+      activityEntries,
       effectiveIsRunning,
       isComposingMessage,
       needsUser,

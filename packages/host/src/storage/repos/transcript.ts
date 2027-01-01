@@ -443,6 +443,7 @@ export function getPromptBaseline(self: TranscriptStore, cacheKey: string): {
     staticDigest: string;
     pinnedSystemPrompt: string;
     initialRuntimeDigest: string;
+    initialRuntimeSectionsJson: string | null;
     lastRuntimeSectionsJson: string;
     lastRuntimeDigest: string;
     updatedAtMs: number;
@@ -457,6 +458,10 @@ export function getPromptBaseline(self: TranscriptStore, cacheKey: string): {
     staticDigest: String(r.static_digest),
     pinnedSystemPrompt: String(r.pinned_system_prompt),
     initialRuntimeDigest: String(r.initial_runtime_digest),
+    initialRuntimeSectionsJson:
+      r.initial_runtime_sections_json !== null && r.initial_runtime_sections_json !== undefined
+        ? String(r.initial_runtime_sections_json)
+        : null,
     lastRuntimeSectionsJson: String(r.last_runtime_sections_json),
     lastRuntimeDigest: String(r.last_runtime_digest),
     updatedAtMs: Number(r.updated_at_ms ?? 0),
@@ -469,6 +474,7 @@ export function upsertPromptBaseline(self: TranscriptStore, row: {
     staticDigest: string;
     pinnedSystemPrompt: string;
     initialRuntimeDigest: string;
+    initialRuntimeSectionsJson?: string | null;
     lastRuntimeSectionsJson: string;
     lastRuntimeDigest: string;
     updatedAtMs?: number;
@@ -477,13 +483,20 @@ export function upsertPromptBaseline(self: TranscriptStore, row: {
     .prepare(
       `INSERT INTO prompt_baselines (
          cache_key, agent_id, static_digest, pinned_system_prompt,
-         initial_runtime_digest, last_runtime_sections_json, last_runtime_digest, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         initial_runtime_digest, initial_runtime_sections_json, last_runtime_sections_json, last_runtime_digest, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(cache_key) DO UPDATE SET
          agent_id = excluded.agent_id,
          static_digest = excluded.static_digest,
          pinned_system_prompt = excluded.pinned_system_prompt,
          initial_runtime_digest = excluded.initial_runtime_digest,
+         initial_runtime_sections_json = CASE
+           WHEN prompt_baselines.static_digest = excluded.static_digest
+             AND prompt_baselines.initial_runtime_digest = excluded.initial_runtime_digest
+             AND prompt_baselines.initial_runtime_sections_json IS NOT NULL
+           THEN prompt_baselines.initial_runtime_sections_json
+           ELSE COALESCE(excluded.initial_runtime_sections_json, prompt_baselines.initial_runtime_sections_json)
+         END,
          last_runtime_sections_json = excluded.last_runtime_sections_json,
          last_runtime_digest = excluded.last_runtime_digest,
          updated_at_ms = excluded.updated_at_ms`,
@@ -494,6 +507,7 @@ export function upsertPromptBaseline(self: TranscriptStore, row: {
       row.staticDigest,
       row.pinnedSystemPrompt,
       row.initialRuntimeDigest,
+      row.initialRuntimeSectionsJson ?? null,
       row.lastRuntimeSectionsJson,
       row.lastRuntimeDigest,
       row.updatedAtMs ?? Date.now(),

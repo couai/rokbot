@@ -133,6 +133,11 @@ describe('Desktop Hardening & Parity Fixes', () => {
           headers: { 'Content-Type': 'text/event-stream' },
         });
       }
+      if (url.endsWith('/connect/status')) {
+        return attempt === 1
+          ? new Response('Unauthorized', { status: 401 })
+          : new Response('{}', { status: 200 });
+      }
       return new Response('{}', { status: 200 });
     };
 

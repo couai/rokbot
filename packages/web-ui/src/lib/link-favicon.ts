@@ -12,6 +12,7 @@ const failedFaviconUrls = new Map<string, number>();
 const inflightProbes = new Map<string, Promise<boolean>>();
 const originListeners = new Map<string, Set<() => void>>();
 const activeProbeTimers = new Set<ReturnType<typeof setTimeout>>();
+let faviconCacheEpoch = 0;
 
 function evictOldestMapEntry<K, V>(map: Map<K, V>): void {
   if (map.size < MAX_CACHE_ENTRIES) return;
@@ -133,6 +134,7 @@ export function probeFaviconUrl(src: string, origin?: string): Promise<boolean> 
   const existing = inflightProbes.get(src);
   if (existing) return existing;
 
+  const probeEpoch = faviconCacheEpoch;
   const promise = new Promise<boolean>((resolve) => {
     let settled = false;
     const img = new Image();
@@ -149,7 +151,13 @@ export function probeFaviconUrl(src: string, origin?: string): Promise<boolean> 
       }
       img.onload = null;
       img.onerror = null;
-      inflightProbes.delete(src);
+      if (inflightProbes.get(src) === promise) {
+        inflightProbes.delete(src);
+      }
+      if (probeEpoch !== faviconCacheEpoch) {
+        resolve(false);
+        return;
+      }
       if (ok) {
         failedFaviconUrls.delete(src);
         addVerifiedFaviconUrl(src);
@@ -249,7 +257,8 @@ export function useVerifiedFavicon(
   return { src, reportError };
 }
 
-export function clearLinkFaviconCacheForTesting(): void {
+export function clearLinkFaviconCache(): void {
+  faviconCacheEpoch += 1;
   for (const timer of activeProbeTimers) {
     clearTimeout(timer);
   }
@@ -258,5 +267,23 @@ export function clearLinkFaviconCacheForTesting(): void {
   verifiedFaviconUrls.clear();
   failedFaviconUrls.clear();
   inflightProbes.clear();
+}
+
+export function clearLinkFaviconCacheForTesting(): void {
+  clearLinkFaviconCache();
   originListeners.clear();
+}
+
+export function getLinkFaviconCacheStatsForTesting(): {
+  originCount: number;
+  verifiedCount: number;
+  failedCount: number;
+  inflightCount: number;
+} {
+  return {
+    originCount: originFaviconCache.size,
+    verifiedCount: verifiedFaviconUrls.size,
+    failedCount: failedFaviconUrls.size,
+    inflightCount: inflightProbes.size,
+  };
 }

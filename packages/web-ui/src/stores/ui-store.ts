@@ -149,6 +149,13 @@ export interface WorkbenchTabParams {
   promptNonce?: number;
 }
 
+export interface PendingTemplateImport {
+  id?: string;
+  token?: string;
+  url?: string;
+  data?: string;
+}
+
 interface UiState {
   route: AppRoute;
   mobileView: MobileView;
@@ -191,6 +198,7 @@ interface UiState {
     tab?: string;
     theme?: 'light' | 'dark';
   } | null;
+  pendingTemplateImport: PendingTemplateImport | null;
   newBotOpen: boolean;
   newGroupOpen: boolean;
   searchOpen: boolean;
@@ -264,6 +272,7 @@ interface UiState {
   setSpotlightShortcut: (shortcut: string) => void;
   setCuaEmergencyStopShortcut: (shortcut: string) => void;
   setPendingConnectLink: (link: UiState['pendingConnectLink']) => void;
+  setPendingTemplateImport: (pending: PendingTemplateImport | null) => void;
   setNewBotOpen: (open: boolean) => void;
   setNewGroupOpen: (open: boolean) => void;
   setSearchOpen: (open: boolean) => void;
@@ -441,6 +450,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   spotlightShortcut: readInitialSpotlightShortcut(),
   cuaEmergencyStopShortcut: readInitialCuaEmergencyStopShortcut(),
   pendingConnectLink: null,
+  pendingTemplateImport: null,
   newBotOpen: false,
   newGroupOpen: false,
   searchOpen: false,
@@ -571,7 +581,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setTraysOpen: (traysOpen) => set({ traysOpen }),
   setTasksHubOpen: (tasksHubOpen) => set({ tasksHubOpen }),
-  setTemplatesOpen: (templatesOpen) => set({ templatesOpen }),
+  setTemplatesOpen: (templatesOpen) =>
+    set(templatesOpen ? { templatesOpen } : { templatesOpen: false, pendingTemplateImport: null }),
   setHiddenDrawerOpen: (hiddenDrawerOpen) => set({ hiddenDrawerOpen }),
   bumpSkillsReviewRevision: () =>
     set((s) => ({ skillsReviewRevision: s.skillsReviewRevision + 1 })),
@@ -622,6 +633,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   setSpotlightShortcut: (spotlightShortcut) => set({ spotlightShortcut }),
   setCuaEmergencyStopShortcut: (cuaEmergencyStopShortcut) => set({ cuaEmergencyStopShortcut }),
   setPendingConnectLink: (pendingConnectLink) => set({ pendingConnectLink }),
+  setPendingTemplateImport: (pendingTemplateImport) => set({ pendingTemplateImport }),
   setNewBotOpen: (newBotOpen) => set({ newBotOpen }),
   setNewGroupOpen: (newGroupOpen) => set({ newGroupOpen }),
   setSearchOpen: (searchOpen) => set({ searchOpen }),
@@ -769,6 +781,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       accountSwitcherOpen: false,
       tasksHubOpen: false,
       templatesOpen: false,
+      pendingTemplateImport: null,
       traysOpen: false,
       changelogOpen: false,
       shortcutsOpen: false,

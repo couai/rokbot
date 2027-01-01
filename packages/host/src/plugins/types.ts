@@ -888,31 +888,129 @@ const RESERVED_KERNEL_TOOL_NAMES = new Set([
   'request_approval',
 ]);
 
+const DANGEROUS_PANEL_TAGS =
+  'script|style|iframe|object|embed|applet|base|meta|link|frame|frameset|template|noscript|noembed|noframes|xmp|plaintext|svg|math|foreignobject|animate|animatemotion|animatetransform|set|mpath|handler|listener|use';
+const PAIRED_DANGEROUS_TAG_RE = new RegExp(
+  `<(${DANGEROUS_PANEL_TAGS})\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>`,
+  'gi',
+);
+const STRAY_DANGEROUS_TAG_RE = new RegExp(`<\\/?(${DANGEROUS_PANEL_TAGS})\\b[^>]*\\/?>`, 'gi');
+const UNCLOSED_SCRIPT_OR_STYLE_RE = /<(script|style)\b[^>]*>[\s\S]*$/gi;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)[;,]/i;
+
+function decodeBasicHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&#(\d+);?/g, (_m, dec: string) => {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&colon;/gi, ':')
+    .replace(/&tab;/gi, '\t')
+    .replace(/&newline;/gi, '\n');
+}
+
+function isDangerousUri(rawVal: string): boolean {
+  const decoded = decodeBasicHtmlEntities(rawVal);
+  const compact = decoded.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+  if (!compact) return false;
+  if (compact.startsWith('javascript:') || compact.startsWith('vbscript:')) return true;
+  if (compact.startsWith('data:')) {
+    return !SAFE_DATA_IMAGE_RE.test(compact);
+  }
+  return false;
+}
+
+function isDangerousStyleValue(rawVal: string): boolean {
+  const decoded = decodeBasicHtmlEntities(rawVal)
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\\([0-9a-f]{1,6})\s?/gi, (_m, hex: string) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/\\/g, '');
+  const compact = decoded.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+  return (
+    compact.includes('expression(') ||
+    compact.includes('url(') ||
+    compact.includes('@import') ||
+    compact.includes('-moz-binding') ||
+    compact.includes('behavior:') ||
+    compact.includes('javascript:') ||
+    compact.includes('vbscript:') ||
+    compact.includes('data:')
+  );
+}
+
 /**
  * Strip active script execution vectors and dangerous tags/attributes from plugin HTML panels.
  */
 export function sanitizePanelHtml(rawHtml: string): string {
-  let out = rawHtml;
-  // Remove <script>...</script> blocks and stray/unclosed <script ...> tags
-  out = out.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '');
-  out = out.replace(/<\/?script\b[^>]*>/gi, '');
-  // Remove active embedding / metadata tags
-  out = out.replace(/<(iframe|object|embed|applet|base|meta)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-  out = out.replace(/<\/?(iframe|object|embed|applet|base|meta)\b[^>]*\/?>/gi, '');
-  // Remove inline event handlers (on*=...)
-  out = out.replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  // Neutralize javascript:/vbscript:/data:text/html URIs in attributes
+  let out = rawHtml.replace(/\u0000/g, '');
+  // Fixed-point loop prevents nested tags like <scr<script>ipt> or comments from re-forming dangerous tags
+  for (let i = 0; i < 8; i++) {
+    const prev = out;
+    out = out.replace(/<!--[\s\S]*?-->/g, '');
+    out = out.replace(PAIRED_DANGEROUS_TAG_RE, '');
+    out = out.replace(STRAY_DANGEROUS_TAG_RE, '');
+    out = out.replace(UNCLOSED_SCRIPT_OR_STYLE_RE, '');
+    if (out === prev) break;
+  }
+
+  // Sanitize attributes only inside HTML tags so plain body text is left untouched
   out = out.replace(
-    /(\b(?:href|src|xlink:href|action|formaction|poster|data)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
-    (_m, prefix: string, dq?: string, sq?: string, bare?: string) => {
-      const val = (dq ?? sq ?? bare ?? '').trim();
-      const lower = val.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
-      if (lower.startsWith('javascript:') || lower.startsWith('vbscript:') || lower.startsWith('data:text/html')) {
-        return `${prefix}"#"`;
-      }
-      return `${prefix}"${val.replace(/"/g, '&quot;')}"`;
+    /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[\s/](?:[^>"'`]|"[^"]*"|'[^']*'|`[^`]*`)*)?)>/g,
+    (_tag, tagName: string, rawAttrs: string) => {
+      if (!rawAttrs) return `<${tagName}>`;
+      let attrs = rawAttrs;
+      // Strip inline event handlers (on*=...) including slash-separated ones like <img/onerror=...>
+      attrs = attrs.replace(
+        /(^|[\s/"'`])on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s/>]+)/gi,
+        (_m, lead: string) => (lead === '"' || lead === "'" || lead === '`' ? `${lead} ` : ' '),
+      );
+      // Strip srcdoc attribute
+      attrs = attrs.replace(
+        /(^|[\s/"'`])srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s/>]+)/gi,
+        (_m, lead: string) => (lead === '"' || lead === "'" || lead === '`' ? `${lead} ` : ' '),
+      );
+      // Sanitize style attributes
+      attrs = attrs.replace(
+        /(^|[\s/])style\s*=\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s/>]+))/gi,
+        (_m, sep: string, dq?: string, sq?: string, bq?: string, bare?: string) => {
+          const val = (dq ?? sq ?? bq ?? bare ?? '').trim();
+          if (isDangerousStyleValue(val)) return sep.startsWith('/') ? ' ' : sep;
+          return `${sep}style="${val.replace(/"/g, '&quot;')}"`;
+        },
+      );
+      // Neutralize javascript:/vbscript:/dangerous data: URIs in URL attributes
+      attrs = attrs.replace(
+        /(\b(?:href|src|xlink:href|action|formaction|poster|data|background)\s*=\s*)(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s/>]+))/gi,
+        (_m, prefix: string, dq?: string, sq?: string, bq?: string, bare?: string) => {
+          const val = (dq ?? sq ?? bq ?? bare ?? '').trim();
+          if (isDangerousUri(val)) {
+            return `${prefix}"#"`;
+          }
+          return `${prefix}"${val.replace(/"/g, '&quot;')}"`;
+        },
+      );
+      // Sanitize srcset candidates
+      attrs = attrs.replace(
+        /(\bsrcset\s*=\s*)(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s/>]+))/gi,
+        (_m, prefix: string, dq?: string, sq?: string, bq?: string, bare?: string) => {
+          const val = (dq ?? sq ?? bq ?? bare ?? '').trim();
+          const hasBadCandidate = val.split(',').some((part) => isDangerousUri(part.trim().split(/\s+/)[0] ?? ''));
+          if (hasBadCandidate) return `${prefix}"#"`;
+          return `${prefix}"${val.replace(/"/g, '&quot;')}"`;
+        },
+      );
+      const cleanedAttrs = attrs.replace(/\s+/g, ' ').trimEnd();
+      return cleanedAttrs ? `<${tagName}${cleanedAttrs.startsWith(' ') || cleanedAttrs.startsWith('/') ? cleanedAttrs : ` ${cleanedAttrs}`}>` : `<${tagName}>`;
     },
   );
+
   return out.trim();
 }
 
@@ -1212,8 +1310,8 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
           : READ_DECLARATIVE_OPS.has(handler.op)
             ? (typeof tObj.readOnlyHint === 'boolean' ? tObj.readOnlyHint : true)
             : false
-        : typeof tObj.readOnlyHint === 'boolean'
-          ? tObj.readOnlyHint
+        : tObj.readOnlyHint === false
+          ? false
           : undefined;
       return {
         name: toolName,
@@ -1486,10 +1584,21 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
       const defaultTools = Array.isArray(cObj.defaultTools)
         ? cObj.defaultTools.map((rawT, ti) => {
             const tObj = asObject(rawT, `manifest.connectors[${idx}].defaultTools[${ti}]`);
+            const toolName = requireNonEmptyString(tObj.name, `manifest.connectors[${idx}].defaultTools[${ti}].name`, 80);
+            const backedAction = httpActions?.[toolName];
+            const readOnlyHint =
+              backedAction !== undefined &&
+              backedAction.method === 'GET' &&
+              backedAction.readOnlyHint !== false &&
+              tObj.readOnlyHint === true
+                ? true
+                : tObj.readOnlyHint === false
+                  ? false
+                  : undefined;
             return {
-              name: requireNonEmptyString(tObj.name, `manifest.connectors[${idx}].defaultTools[${ti}].name`, 80),
+              name: toolName,
               description: typeof tObj.description === 'string' ? tObj.description.slice(0, 400) : '',
-              ...(typeof tObj.readOnlyHint === 'boolean' ? { readOnlyHint: tObj.readOnlyHint } : {}),
+              ...(readOnlyHint !== undefined ? { readOnlyHint } : {}),
               inputSchema:
                 tObj.inputSchema && typeof tObj.inputSchema === 'object' && !Array.isArray(tObj.inputSchema)
                   ? (tObj.inputSchema as Record<string, unknown>)

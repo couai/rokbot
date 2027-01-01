@@ -44,6 +44,8 @@ export interface AcpConnectionOptions {
   userId?: string;
   agentId?: string;
   hostDataDir?: string;
+  agentsDir?: string;
+  currentAgentId?: string;
   mcpConfig?: AcpMcpInjectionConfig | null;
   clientName?: string;
   clientVersion?: string;
@@ -66,7 +68,10 @@ export class AcpAgentConnection {
 
   constructor(private readonly opts: AcpConnectionOptions) {
     this._allowedRoots = [opts.cwd, ...(opts.allowedCwds ?? [])].filter(Boolean);
-    this._blockedPaths = resolveAcpBlockedPaths(opts.hostDataDir ?? opts.db?.dataDir);
+    this._blockedPaths = resolveAcpBlockedPaths(opts.hostDataDir ?? opts.db?.dataDir, {
+      agentsDir: opts.agentsDir ?? opts.db?.agentsDir,
+      currentAgentId: opts.currentAgentId ?? opts.agentId,
+    });
     this.callbacks = opts.callbacks ?? {};
   }
 

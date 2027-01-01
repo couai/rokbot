@@ -164,7 +164,84 @@ export function wrapCommandWithOsSandbox(
       throw new Error('Workspace access denied: invalid or redirected sandbox root');
     }
   }
-  const blocked = opts.blockedPaths ?? [];
+  return finalizeSandboxCommand(cmd, args, mode, backend, roots, extraReadPaths, opts.blockedPaths ?? [], (p) =>
+    fs.existsSync(p),
+  );
+}
+
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function wrapCommandWithOsSandboxAsync(
+  cmd: string,
+  args: string[],
+  opts: {
+    mode?: HostSandboxMode;
+    workspaceRoot?: string;
+    allowedRoots?: readonly string[];
+    extraReadPaths?: readonly string[];
+    blockedPaths?: readonly string[];
+    fullFs?: boolean;
+    backendOverride?: OsSandboxBackend;
+  } = {},
+): Promise<{ cmd: string; args: string[]; backend: OsSandboxBackend; applied: boolean; mode: HostSandboxMode }> {
+  const roots = [...new Set([opts.workspaceRoot, ...(opts.allowedRoots ?? [])]
+    .filter((r): r is string => !!r?.trim()).map((r) => path.resolve(r)))];
+  const extraReadPaths = [...new Set((opts.extraReadPaths ?? [])
+    .filter((r): r is string => !!r?.trim()).map((r) => path.resolve(r)))];
+  const mode = resolveHostSandboxMode(opts.mode, opts.fullFs !== true && roots.length > 0);
+  if (mode === 'off') return { cmd, args, backend: 'none', applied: false, mode };
+  const backend = opts.backendOverride ?? detectOsSandboxBackend();
+  if (backend === 'none') throw new Error('Workspace access denied: no OS sandbox available');
+
+  await Promise.all(
+    roots.map(async (root) => {
+      if (root === path.parse(root).root) {
+        throw new Error('Workspace access denied: invalid or redirected sandbox root');
+      }
+      try {
+        const real = await fs.promises.realpath(root);
+        if (real !== root) {
+          throw new Error('Workspace access denied: invalid or redirected sandbox root');
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+          throw err;
+        }
+      }
+    }),
+  );
+
+  const existingSet = new Set<string>();
+  if (backend !== 'seatbelt') {
+    await Promise.all(
+      [...roots, ...extraReadPaths].map(async (p) => {
+        if (await pathExistsAsync(p)) existingSet.add(p);
+      }),
+    );
+  }
+  return finalizeSandboxCommand(cmd, args, mode, backend, roots, extraReadPaths, opts.blockedPaths ?? [], (p) =>
+    existingSet.has(p),
+  );
+}
+
+function finalizeSandboxCommand(
+  cmd: string,
+  args: string[],
+  mode: 'read-only' | 'workspace-write',
+  backend: Exclude<OsSandboxBackend, 'none'>,
+  roots: readonly string[],
+  extraReadPaths: readonly string[],
+  blocked: readonly string[],
+  existsCheck: (p: string) => boolean,
+): { cmd: string; args: string[]; backend: OsSandboxBackend; applied: boolean; mode: HostSandboxMode } {
   if (backend === 'seatbelt') {
     const profile = buildSeatbeltProfile(mode, roots, blocked, extraReadPaths);
     return { cmd: seatbelt, args: ['-p', profile, '--', cmd, ...args], backend, applied: true, mode };
@@ -190,10 +267,10 @@ export function wrapCommandWithOsSandbox(
   }
   for (const dir of runtime) bwrapArgs.push('--ro-bind-try', dir, dir);
   for (const root of roots) {
-    if (fs.existsSync(root)) bwrapArgs.push(mode === 'workspace-write' ? '--bind' : '--ro-bind', root, root);
+    if (existsCheck(root)) bwrapArgs.push(mode === 'workspace-write' ? '--bind' : '--ro-bind', root, root);
   }
   for (const extraRead of extraReadPaths) {
-    if (fs.existsSync(extraRead)) bwrapArgs.push('--ro-bind-try', extraRead, extraRead);
+    if (existsCheck(extraRead)) bwrapArgs.push('--ro-bind-try', extraRead, extraRead);
   }
   // Keep synthetic parents created for the bind mounts read-only. A non-recursive
   // remount leaves the explicitly granted workspace mounts usable.
@@ -338,45 +415,606 @@ export function detectHostSecretScanCommand(command: string): { blocked: boolean
 }
 
 const MACOS_TCC_USER_PATH_RE =
-  /(?:^|[\s"'=:;(|&])(?:~|\$HOME|\$\{HOME\}|(?:\.\/)?(?:\/System\/Volumes\/Data)?\/Users\/[^/\s"'`]+)\/Library\/(?:Containers|Group\\?\s+Containers|Daemon\\?\s+Containers|Mail|Messages|Safari|Calendars|Contacts|Reminders|HomeKit|Cookies|Accounts|PersonalizationPortrait|Suggestions|Metadata\/CoreSpotlight|Application\\?\s+Support\/(?:com\.apple\.TCC|AddressBook|CallHistoryDB|MobileSync|CloudDocs))(?=$|[/\s"'`;|&)])/i;
+  /(?:^|[\s"'=:;(|&])(?:~[^/\s"'`]*|\$HOME|\$\{HOME\}|(?:\.\/)?(?:\/System\/Volumes\/Data)?\/Users\/[^/\s"'`]+)\/Library\/(?:Containers|Group\\?\s+Containers|Daemon\\?\s+Containers|Mail|Messages|Safari|Calendars|Contacts|Reminders|HomeKit|Cookies|Accounts|PersonalizationPortrait|Suggestions|Metadata\/CoreSpotlight|Application\\?\s+Support\/(?:com\.apple\.TCC|AddressBook|CallHistoryDB|MobileSync|CloudDocs))(?=$|[/\s"'`;|&)])/i;
 
 const MACOS_TCC_SYSTEM_PATH_RE =
   /(?:^|[\s"'=:;(|&])(?:\/System\/Volumes\/Data)?\/Library\/Application\\?\s+Support\/com\.apple\.TCC(?=$|[/\s"'`;|&)])/i;
 
-function leadingExecutableName(segment: string): string {
-  const tokens = segment.trim().split(/\s+/);
-  for (const tok of tokens) {
-    if (!tok) continue;
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
-    return path.basename(tok.replace(/^["']|["']$/g, '')).toLowerCase();
-  }
-  return '';
+const SHELL_REDIR_OP_PREFIX_RE = /^(?:\d+|&)?(?:<<<|<<|>>|<>|>&|<&|[<>])+/;
+const SHELL_INTERPRETER_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh']);
+const SSH_VALUE_FLAGS = new Set([
+  'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'S', 'W', 'w',
+]);
+const SSH_PATH_FLAGS = new Set(['F', 'i', 'S', 'E', 'I']);
+
+interface ShellToken {
+  value: string;
+  isRedirection: boolean;
 }
 
-/**
- * Blocks local shell commands referencing macOS TCC-protected app/privacy containers
- * so Host-spawned shells cannot trigger blocking `kTCCServiceSystemPolicyAppData` dialogs
- * attributed to the Host's Node binary. Remote `ssh` segments are skipped.
- */
-export function detectMacosTccShellAccess(
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let parenDepth = 0;
+
+  const flush = () => {
+    const trimmed = cur.trim();
+    if (trimmed) segments.push(trimmed);
+    cur = '';
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < command.length) {
+        cur += ch + command[i + 1]!;
+        i += 1;
+        continue;
+      }
+      cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      cur += ch + command[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth -= 1;
+      cur += ch;
+      continue;
+    }
+    if (parenDepth === 0) {
+      if (ch === '\n' || ch === ';') {
+        flush();
+        continue;
+      }
+      if (ch === '|') {
+        if (command[i + 1] === '|') i += 1;
+        flush();
+        continue;
+      }
+      if (ch === '&') {
+        const prev = i > 0 ? command[i - 1] : '';
+        const next = command[i + 1];
+        if (prev === '>' || prev === '<' || next === '>') {
+          cur += ch;
+          continue;
+        }
+        if (next === '&') i += 1;
+        flush();
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  flush();
+  return segments;
+}
+
+function readBalancedParens(text: string, openParenIdx: number): { content: string; endIdx: number } | null {
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  for (let i = openParenIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === '\\' && i + 1 < text.length) i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < text.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return { content: text.slice(openParenIdx + 1, i), endIdx: i };
+      }
+    }
+  }
+  return null;
+}
+
+function extractShellSubstitutions(segment: string): string[] {
+  const out: string[] = [];
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === '$' && segment[i + 1] === '(') {
+        const res = readBalancedParens(segment, i + 1);
+        if (res) {
+          out.push(res.content);
+          i = res.endIdx;
+        }
+        continue;
+      }
+      if (ch === '`') {
+        let j = i + 1;
+        while (j < segment.length) {
+          if (segment[j] === '\\' && j + 1 < segment.length) {
+            j += 2;
+            continue;
+          }
+          if (segment[j] === '`') break;
+          j += 1;
+        }
+        if (j < segment.length) {
+          out.push(segment.slice(i + 1, j));
+          i = j;
+        }
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if ((ch === '$' || ch === '<' || ch === '>') && segment[i + 1] === '(') {
+      const res = readBalancedParens(segment, i + 1);
+      if (res) {
+        out.push(res.content);
+        i = res.endIdx;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      let j = i + 1;
+      while (j < segment.length) {
+        if (segment[j] === '\\' && j + 1 < segment.length) {
+          j += 2;
+          continue;
+        }
+        if (segment[j] === '`') break;
+        j += 1;
+      }
+      if (j < segment.length) {
+        out.push(segment.slice(i + 1, j));
+        i = j;
+      }
+    }
+  }
+  return out;
+}
+
+function tokenizeShellSegmentWithMeta(segment: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let cur = '';
+  let inToken = false;
+  let tokenIsRedir = false;
+  let nextIsRedir = false;
+  let quote: '"' | "'" | null = null;
+
+  const pushCurrent = () => {
+    if (!inToken) return;
+    const isRedir = tokenIsRedir || nextIsRedir;
+    const onlyRedirOp = isRedir && SHELL_REDIR_OP_PREFIX_RE.test(cur) && cur.replace(SHELL_REDIR_OP_PREFIX_RE, '') === '';
+    tokens.push({ value: cur, isRedirection: isRedir });
+    cur = '';
+    inToken = false;
+    tokenIsRedir = false;
+    nextIsRedir = onlyRedirOp;
+  };
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < segment.length) {
+        const next = segment[i + 1]!;
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          cur += next;
+          i += 1;
+        } else {
+          cur += ch;
+        }
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      cur += segment[i + 1]!;
+      i += 1;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushCurrent();
+      continue;
+    }
+    if ((ch === '<' || ch === '>') && !tokenIsRedir) {
+      if (inToken && !/^(?:\d+|&)$/.test(cur)) {
+        pushCurrent();
+      }
+      tokenIsRedir = true;
+      cur += ch;
+      inToken = true;
+      while (i + 1 < segment.length && (segment[i + 1] === '<' || segment[i + 1] === '>' || segment[i + 1] === '&')) {
+        i += 1;
+        cur += segment[i]!;
+      }
+      continue;
+    }
+    if ((ch === '(' || ch === '{') && !inToken) {
+      continue;
+    }
+    if ((ch === ')' || ch === '}') && i === segment.length - 1) {
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  pushCurrent();
+  return tokens;
+}
+
+function resolveVirtualShellPath(base: string | null, rawTarget: string): string | null {
+  const trimmed = rawTarget.trim().replace(/[)}]+$/, '');
+  if (!trimmed) return null;
+  if (
+    trimmed.startsWith('~') ||
+    trimmed.startsWith('$HOME') ||
+    trimmed.startsWith('${HOME}') ||
+    trimmed.startsWith('/')
+  ) {
+    const norm = path.posix.normalize(trimmed);
+    return norm.length > 1 && norm.endsWith('/') ? norm.slice(0, -1) : norm;
+  }
+  if (!base) return null;
+  const rel = trimmed.replace(/^\.\//, '');
+  const joined = `${base.replace(/\/+$/, '')}/${rel}`;
+  const norm = path.posix.normalize(joined);
+  return norm.length > 1 && norm.endsWith('/') ? norm.slice(0, -1) : norm;
+}
+
+const TCC_BLOCK_REASON =
+  'Blocked command targeting macOS TCC-protected app/privacy data directory: accessing this path from a Host-spawned shell can trigger a blocking macOS permission dialog for Node and freeze the Host. Set ROKBOT_ALLOW_MACOS_APP_DATA=1 only if Full Disk Access is granted.';
+
+function isTccProtectedShellTarget(candidate: string): boolean {
+  return MACOS_TCC_USER_PATH_RE.test(candidate) || MACOS_TCC_SYSTEM_PATH_RE.test(candidate);
+}
+
+function isCandidateTccProtected(virtualCwd: string | null, rawCand: string): boolean {
+  const stripped = rawCand.replace(SHELL_REDIR_OP_PREFIX_RE, '');
+  if (!stripped) return false;
+  const eqIdx = stripped.indexOf('=');
+  const candidates = eqIdx >= 0 ? [stripped, stripped.slice(eqIdx + 1)] : [stripped];
+  if (/^-[A-Za-z](?:~|\/|\$HOME|\$\{HOME\})/.test(stripped)) {
+    candidates.push(stripped.slice(2));
+  }
+  for (const cand of candidates) {
+    if (!cand) continue;
+    if (isTccProtectedShellTarget(cand)) return true;
+    const resolved = resolveVirtualShellPath(virtualCwd ?? '', cand);
+    if (resolved && isTccProtectedShellTarget(resolved)) return true;
+  }
+  return false;
+}
+
+function unwrapCommandIndex(tokens: readonly ShellToken[]): number {
+  let idx = 0;
+  const skipAssignmentsAndRedirs = () => {
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (tok.isRedirection || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok.value)) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+  };
+  skipAssignmentsAndRedirs();
+
+  while (idx < tokens.length) {
+    const val = tokens[idx]!.value;
+    const base = path.basename(val).toLowerCase();
+    if (base === 'builtin') {
+      idx += 1;
+      if (tokens[idx]?.value === '--') idx += 1;
+      skipAssignmentsAndRedirs();
+      continue;
+    }
+    if (base === 'command') {
+      let j = idx + 1;
+      let queryOnly = false;
+      while (j < tokens.length) {
+        const arg = tokens[j]!.value;
+        if (arg === '--') {
+          j += 1;
+          break;
+        }
+        if (!arg.startsWith('-') || arg === '-') break;
+        if (arg.includes('v') || arg.includes('V')) queryOnly = true;
+        j += 1;
+      }
+      if (queryOnly) break;
+      idx = j;
+      skipAssignmentsAndRedirs();
+      continue;
+    }
+    if (base === 'exec') {
+      let j = idx + 1;
+      while (j < tokens.length) {
+        const arg = tokens[j]!.value;
+        if (arg === '--') {
+          j += 1;
+          break;
+        }
+        if (arg === '-a') {
+          j += 2;
+          continue;
+        }
+        if (!arg.startsWith('-') || arg === '-') break;
+        j += 1;
+      }
+      idx = j;
+      skipAssignmentsAndRedirs();
+      continue;
+    }
+    if (base === 'env') {
+      let j = idx + 1;
+      while (j < tokens.length) {
+        const arg = tokens[j]!.value;
+        if (arg === '--') {
+          j += 1;
+          break;
+        }
+        if (arg === '-u' || arg === '-C' || arg === '-S') {
+          j += 2;
+          continue;
+        }
+        if (arg.startsWith('-') && arg !== '-') {
+          j += 1;
+          continue;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+          j += 1;
+          continue;
+        }
+        break;
+      }
+      idx = j;
+      skipAssignmentsAndRedirs();
+      continue;
+    }
+    break;
+  }
+  return idx;
+}
+
+function isSshInvocationTccBlocked(
+  tokens: readonly ShellToken[],
+  cmdIdx: number,
+  virtualCwd: string | null,
+  opts: { platform?: NodeJS.Platform; allowMacosAppData?: boolean } | undefined,
+  depth: number,
+): boolean {
+  let i = cmdIdx + 1;
+  let reachedDestination = false;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok.isRedirection) {
+      if (isCandidateTccProtected(virtualCwd, tok.value)) return true;
+      i += 1;
+      continue;
+    }
+    if (reachedDestination) {
+      i += 1;
+      continue;
+    }
+    const arg = tok.value;
+    if (arg === '--') {
+      reachedDestination = true;
+      i += 2; // destination token after '--'
+      continue;
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      if (arg === '-o' || arg.startsWith('-o')) {
+        const optVal = arg === '-o' ? (tokens[i + 1]?.value ?? '') : arg.slice(2);
+        const step = arg === '-o' ? 2 : 1;
+        if (optVal) {
+          if (isCandidateTccProtected(virtualCwd, optVal)) return true;
+          const eqIdx = optVal.indexOf('=');
+          if (eqIdx >= 0) {
+            const key = optVal.slice(0, eqIdx).trim().toLowerCase();
+            const val = optVal.slice(eqIdx + 1);
+            if (isCandidateTccProtected(virtualCwd, val)) return true;
+            if (key === 'proxycommand' || key === 'localcommand') {
+              if (detectMacosTccShellAccessInternal(val, opts, depth + 1).blocked) return true;
+            }
+          }
+        }
+        i += step;
+        continue;
+      }
+      const flags = arg.slice(1);
+      const firstFlag = flags[0]!;
+      const lastFlag = flags[flags.length - 1]!;
+      if (SSH_PATH_FLAGS.has(firstFlag) && flags.length > 1) {
+        if (isCandidateTccProtected(virtualCwd, flags.slice(1))) return true;
+        i += 1;
+        continue;
+      }
+      if (SSH_VALUE_FLAGS.has(lastFlag)) {
+        const val = tokens[i + 1]?.value ?? '';
+        if (val && (SSH_PATH_FLAGS.has(lastFlag) || isCandidateTccProtected(virtualCwd, val))) {
+          if (isCandidateTccProtected(virtualCwd, val)) return true;
+        }
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    reachedDestination = true;
+    i += 1;
+  }
+  return false;
+}
+
+function extractShellDashCScript(tokens: readonly ShellToken[], cmdIdx: number): string | null {
+  for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.isRedirection) continue;
+    const val = tok.value;
+    if (val === '--') break;
+    if (!val.startsWith('-') || val === '-') break;
+    if (/^-[A-Za-z]*c$/.test(val)) {
+      let nextIdx = i + 1;
+      if (tokens[nextIdx]?.value === '--') nextIdx += 1;
+      const scriptTok = tokens[nextIdx];
+      return scriptTok && !scriptTok.isRedirection ? scriptTok.value : null;
+    }
+  }
+  return null;
+}
+
+function detectMacosTccShellAccessInternal(
   command: string,
-  opts?: { platform?: NodeJS.Platform; allowMacosAppData?: boolean },
+  opts: { platform?: NodeJS.Platform; allowMacosAppData?: boolean } | undefined,
+  depth: number,
 ): { blocked: boolean; reason?: string } {
+  if (depth > 5) return { blocked: false };
   if ((opts?.platform ?? process.platform) !== 'darwin') return { blocked: false };
   if (opts?.allowMacosAppData ?? process.env.ROKBOT_ALLOW_MACOS_APP_DATA === '1') return { blocked: false };
   const s = String(command ?? '').trim();
   if (!s) return { blocked: false };
 
-  const segments = s.split(/(?:\|\||&&|[|;\n])/).map((p) => p.trim()).filter(Boolean);
+  const segments = splitShellSegments(s);
+  let virtualCwd: string | null = null;
+
   for (const seg of segments) {
-    if (leadingExecutableName(seg) === 'ssh') continue;
-    if (MACOS_TCC_USER_PATH_RE.test(seg) || MACOS_TCC_SYSTEM_PATH_RE.test(seg)) {
-      return {
-        blocked: true,
-        reason:
-          'Blocked command targeting macOS TCC-protected app/privacy data directory: accessing this path from a Host-spawned shell can trigger a blocking macOS permission dialog for Node and freeze the Host. Set ROKBOT_ALLOW_MACOS_APP_DATA=1 only if Full Disk Access is granted.',
-      };
+    for (const sub of extractShellSubstitutions(seg)) {
+      if (detectMacosTccShellAccessInternal(sub, opts, depth + 1).blocked) {
+        return { blocked: true, reason: TCC_BLOCK_REASON };
+      }
+    }
+
+    const tokens = tokenizeShellSegmentWithMeta(seg);
+    const cmdIdx = unwrapCommandIndex(tokens);
+    const cmdToken = cmdIdx < tokens.length ? tokens[cmdIdx]!.value : '';
+    const cmdName = cmdToken ? path.basename(cmdToken).toLowerCase() : '';
+
+    if (segments.length === 1 && cmdName === 'ssh') {
+      if (isSshInvocationTccBlocked(tokens, cmdIdx, virtualCwd, opts, depth)) {
+        return { blocked: true, reason: TCC_BLOCK_REASON };
+      }
+      continue;
+    }
+
+    if (isTccProtectedShellTarget(seg)) {
+      return { blocked: true, reason: TCC_BLOCK_REASON };
+    }
+
+    for (const tok of tokens) {
+      if (isCandidateTccProtected(virtualCwd, tok.value)) {
+        return { blocked: true, reason: TCC_BLOCK_REASON };
+      }
+    }
+
+    if (cmdIdx >= tokens.length) continue;
+
+    if (SHELL_INTERPRETER_NAMES.has(cmdName)) {
+      const script = extractShellDashCScript(tokens, cmdIdx);
+      if (script && detectMacosTccShellAccessInternal(script, opts, depth + 1).blocked) {
+        return { blocked: true, reason: TCC_BLOCK_REASON };
+      }
+    } else if (cmdName === 'eval') {
+      const evalArgs = tokens
+        .slice(cmdIdx + 1)
+        .filter((t) => !t.isRedirection && t.value !== '--')
+        .map((t) => t.value)
+        .join(' ');
+      if (evalArgs && detectMacosTccShellAccessInternal(evalArgs, opts, depth + 1).blocked) {
+        return { blocked: true, reason: TCC_BLOCK_REASON };
+      }
+    }
+
+    if (cmdName === 'cd' || cmdName === 'pushd') {
+      const targetArg = tokens
+        .slice(cmdIdx + 1)
+        .find((t) => !t.isRedirection && t.value !== '--' && !/^-[LPeq@]+$/.test(t.value))?.value;
+      if (!targetArg) {
+        virtualCwd = '~';
+      } else if (targetArg === '-') {
+        virtualCwd = null;
+      } else {
+        virtualCwd = resolveVirtualShellPath(virtualCwd, targetArg);
+      }
+      if (virtualCwd && isTccProtectedShellTarget(virtualCwd)) {
+        return { blocked: true, reason: TCC_BLOCK_REASON };
+      }
+      continue;
     }
   }
   return { blocked: false };
+}
+
+/**
+ * Blocks local shell commands referencing macOS TCC-protected app/privacy containers
+ * so Host-spawned shells cannot trigger blocking `kTCCServiceSystemPolicyAppData` dialogs
+ * attributed to the Host's Node binary.
+ */
+export function detectMacosTccShellAccess(
+  command: string,
+  opts?: { platform?: NodeJS.Platform; allowMacosAppData?: boolean },
+): { blocked: boolean; reason?: string } {
+  return detectMacosTccShellAccessInternal(command, opts, 0);
 }

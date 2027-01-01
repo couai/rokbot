@@ -27,6 +27,7 @@ export class DesktopTransport implements RokBotTransport {
   private adminPassword: string | undefined;
   private _lastEventId: string | undefined;
   private _routeType: 'direct' | 'relay' | null = null;
+  private _activeAccountId: string | null = null;
 
   constructor(private readonly bridge: RokBotDesktopBridge) {}
 
@@ -44,6 +45,7 @@ export class DesktopTransport implements RokBotTransport {
 
   async init(): Promise<TransportAccount | null> {
     const active = await this.bridge.accounts.active();
+    this._activeAccountId = active?.id ?? null;
     return active ? fromDesktopAccount(active) : null;
   }
 
@@ -54,6 +56,7 @@ export class DesktopTransport implements RokBotTransport {
 
   async getActiveAccount(): Promise<TransportAccount | null> {
     const active = await this.bridge.accounts.active();
+    this._activeAccountId = active?.id ?? null;
     return active ? fromDesktopAccount(active) : null;
   }
 
@@ -70,6 +73,7 @@ export class DesktopTransport implements RokBotTransport {
         ...(params.publicServer ? { publicServer: params.publicServer } : {}),
         ...(params.preferTailcat !== undefined ? { preferTailcat: params.preferTailcat } : {}),
       });
+      this._activeAccountId = account.id;
       return fromDesktopAccount(account);
     } catch (err) {
       const rpcErr = err as HostRpcError;
@@ -83,11 +87,15 @@ export class DesktopTransport implements RokBotTransport {
 
   async switchAccount(id: string): Promise<TransportAccount> {
     const account = await this.bridge.accounts.switchTo(id);
+    this._activeAccountId = account.id;
     return fromDesktopAccount(account);
   }
 
   async removeAccount(id: string): Promise<void> {
     await this.bridge.accounts.remove(id);
+    if (this._activeAccountId === id) {
+      this._activeAccountId = null;
+    }
   }
 
   async request<T = unknown>(opts: TransportRequestOptions): Promise<TransportResponse<T>> {
@@ -207,9 +215,30 @@ export class DesktopTransport implements RokBotTransport {
 
     const unsubAuth =
       typeof this.bridge.host.onAuthInvalid === 'function'
-        ? this.bridge.host.onAuthInvalid((info) => {
-            handlers.onAuthError?.(info.status || 401);
-          })
+        ? this.bridge.host.onAuthInvalid(
+            (
+              info:
+                | { accountId?: string; status?: number; stream?: string; message?: string }
+                | string
+                | null
+                | undefined,
+            ) => {
+              const eventAccountId =
+                typeof info === 'string'
+                  ? info.trim()
+                  : typeof info === 'object' && info !== null && typeof info.accountId === 'string'
+                    ? info.accountId.trim()
+                    : '';
+              if (this._activeAccountId && eventAccountId && eventAccountId !== this._activeAccountId) {
+                return;
+              }
+              const status =
+                typeof info === 'object' && info !== null && typeof info.status === 'number'
+                  ? info.status || 401
+                  : 401;
+              handlers.onAuthError?.(status);
+            },
+          )
         : () => {};
 
     return () => {

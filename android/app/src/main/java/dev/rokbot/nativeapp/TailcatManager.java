@@ -97,14 +97,34 @@ public final class TailcatManager {
         void onNetworkChanged(boolean hasInternet);
     }
 
+    public interface Bridge {
+        boolean isAvailable();
+        String safeIdentity();
+        String safeStart(String configJson);
+        String safeStatus(int handle);
+        void safeStop(int handle);
+    }
+
+    private static final Bridge DEFAULT_BRIDGE = new Bridge() {
+        @Override public boolean isAvailable() { return TailcatBridge.isAvailable(); }
+        @Override public String safeIdentity() { return TailcatBridge.safeIdentity(); }
+        @Override public String safeStart(String configJson) { return TailcatBridge.safeStart(configJson); }
+        @Override public String safeStatus(int handle) { return TailcatBridge.safeStatus(handle); }
+        @Override public void safeStop(int handle) { TailcatBridge.safeStop(handle); }
+    };
+
     private static final TailcatManager INSTANCE = new TailcatManager();
     public static TailcatManager get() {
         return INSTANCE;
     }
 
+    private volatile Bridge bridge = DEFAULT_BRIDGE;
+
     private final Object lock = new Object();
     private final Object probeLock = new Object();
+    private final Object startLock = new Object();
     private TunnelSession active;
+    private long tunnelGeneration = 0L;
     private int preferredPort = 0;
     private final LinkedHashSet<Integer> knownLoopbackPorts = new LinkedHashSet<>();
     private long activeStartedAtMs = 0L;
@@ -134,6 +154,32 @@ public final class TailcatManager {
     });
 
     private TailcatManager() {}
+
+    public void setBridgeForTest(Bridge testBridge) {
+        this.bridge = testBridge != null ? testBridge : DEFAULT_BRIDGE;
+    }
+
+    public void resetBridgeForTest() {
+        this.bridge = DEFAULT_BRIDGE;
+    }
+
+    public long getTunnelGenerationForTest() {
+        synchronized (lock) {
+            return tunnelGeneration;
+        }
+    }
+
+    public int getFailuresForTest() {
+        synchronized (lock) {
+            return failures;
+        }
+    }
+
+    public long getLastAttemptMsForTest() {
+        synchronized (lock) {
+            return lastAttemptMs;
+        }
+    }
 
     public void setResetListener(ResetListener listener) {
         this.resetListener = listener;
@@ -332,6 +378,12 @@ public final class TailcatManager {
         }
     }
 
+    public String getActiveLocalUrl() {
+        synchronized (lock) {
+            return active != null ? active.localUrl : null;
+        }
+    }
+
     public boolean isKnownTailcatPort(int port) {
         if (port < 1 || port > 65535) return false;
         synchronized (lock) {
@@ -358,7 +410,8 @@ public final class TailcatManager {
     }
 
     private TunnelSession startTunnelInternal(Context context, String input, String reuseIdentity, int desiredPort) {
-        if (!TailcatBridge.isAvailable()) {
+        Bridge b = this.bridge;
+        if (!b.isAvailable()) {
             throw new IllegalStateException(Localize.t(context,
                     "当前设备不支持 Tailcat 原生库。",
                     "Tailcat native library is unavailable on this device ABI."));
@@ -366,22 +419,22 @@ public final class TailcatManager {
         String link = normalizeLink(context, input);
         String identityJson = reuseIdentity != null && !reuseIdentity.trim().isEmpty()
                 ? reuseIdentity.trim()
-                : TailcatBridge.safeIdentity();
+                : b.safeIdentity();
         JSONObject identityObj;
         try {
             identityObj = new JSONObject(identityJson);
         } catch (Exception e) {
             try {
-                identityObj = new JSONObject(TailcatBridge.safeIdentity());
+                identityObj = new JSONObject(b.safeIdentity());
             } catch (Exception e2) {
                 throw new IllegalStateException("Tailcat identity invalid", e2);
             }
         }
 
-        TunnelSession started = tryStartOnce(link, identityObj, desiredPort);
+        TunnelSession started = tryStartOnce(b, link, identityObj, desiredPort);
         if (started == null && desiredPort > 0) {
             Log.i(TAG, "Tailcat localPort " + desiredPort + " unavailable; falling back to ephemeral port");
-            started = tryStartOnce(link, identityObj, 0);
+            started = tryStartOnce(b, link, identityObj, 0);
         }
         if (started == null) {
             throw new IllegalStateException(Localize.t(context,
@@ -391,7 +444,7 @@ public final class TailcatManager {
         return started;
     }
 
-    private TunnelSession tryStartOnce(String link, JSONObject identityObj, int localPort) {
+    private TunnelSession tryStartOnce(Bridge b, String link, JSONObject identityObj, int localPort) {
         JSONObject config = new JSONObject();
         try {
             config.put("mode", "forward");
@@ -406,7 +459,7 @@ public final class TailcatManager {
 
         JSONObject reply;
         try {
-            reply = new JSONObject(TailcatBridge.safeStart(config.toString()));
+            reply = new JSONObject(b.safeStart(config.toString()));
         } catch (Exception e) {
             return null;
         }
@@ -415,7 +468,7 @@ public final class TailcatManager {
         String localUrl = status != null ? status.optString("localURL", "") : "";
         boolean listening = status != null && status.optBoolean("listening", false);
         if (handle <= 0 || !listening || !localUrl.startsWith("http://127.0.0.1:")) {
-            if (handle > 0) TailcatBridge.safeStop(handle);
+            if (handle > 0) b.safeStop(handle);
             return null;
         }
         String path = status != null ? status.optString("path", "unknown") : "unknown";
@@ -423,36 +476,54 @@ public final class TailcatManager {
     }
 
     public void commitPending(TunnelSession pending) {
-        if (pending == null) return;
-        TunnelSession old;
+        commitPendingInternal(pending, false, 0L);
+    }
+
+    public boolean commitPendingIfGeneration(TunnelSession pending, long expectedGeneration) {
+        return commitPendingInternal(pending, true, expectedGeneration);
+    }
+
+    private boolean commitPendingInternal(TunnelSession pending, boolean checkGeneration, long expectedGeneration) {
+        if (pending == null) return false;
+        TunnelSession old = null;
+        boolean stale = false;
         synchronized (lock) {
-            old = active;
-            active = pending;
-            if (old != null) {
-                recordLoopbackPortLocked(extractLoopbackPort(old.localUrl));
+            if (checkGeneration && expectedGeneration != tunnelGeneration) {
+                stale = true;
+            } else {
+                old = active;
+                active = pending;
+                if (old != null) {
+                    recordLoopbackPortLocked(extractLoopbackPort(old.localUrl));
+                }
+                int nextPort = extractLoopbackPort(pending.localUrl);
+                if (nextPort > 0) {
+                    recordLoopbackPortLocked(nextPort);
+                    preferredPort = nextPort;
+                }
+                unhealthySinceMs = 0L;
+                activeStartedAtMs = SystemClock.elapsedRealtime();
+                lastHealthyProbeAtMs = 0L;
+                lastHealthyProbeResult = null;
+                wasReady = false;
+                lastAttemptMs = 0L;
+                failures = 0;
             }
-            int nextPort = extractLoopbackPort(pending.localUrl);
-            if (nextPort > 0) {
-                recordLoopbackPortLocked(nextPort);
-                preferredPort = nextPort;
-            }
-            unhealthySinceMs = 0L;
-            activeStartedAtMs = SystemClock.elapsedRealtime();
-            lastHealthyProbeAtMs = 0L;
-            lastHealthyProbeResult = null;
-            wasReady = false;
-            lastAttemptMs = 0L;
-            failures = 0;
+        }
+        if (stale) {
+            dropPending(pending);
+            return false;
         }
         TailcatReconnectStateMachine engine = reconnectEngine;
         if (engine != null) {
             engine.onTunnelCommitted();
         }
         if (old != null && old.handle != pending.handle) {
-            TailcatBridge.safeStop(old.handle);
+            bridge.safeStop(old.handle);
             ResetListener l = resetListener;
             if (l != null) l.onTunnelReset();
         }
+        return true;
     }
 
     public void dropPending(TunnelSession pending) {
@@ -462,7 +533,7 @@ public final class TailcatManager {
             isActive = active != null && active.handle == pending.handle;
         }
         if (!isActive) {
-            TailcatBridge.safeStop(pending.handle);
+            bridge.safeStop(pending.handle);
         }
     }
 
@@ -472,6 +543,37 @@ public final class TailcatManager {
      */
     public String resolveServerUrl(Context context) {
         return resolveServerUrl(context, true);
+    }
+
+    private String reuseHealthyOrInGraceLocked(TunnelSession current, String tailcatLink, long now) {
+        if (current == null || !tailcatLink.equals(current.link)) {
+            return null;
+        }
+        int curPort = extractLoopbackPort(current.localUrl);
+        if (curPort > 0) {
+            recordLoopbackPortLocked(curPort);
+            if (preferredPort <= 0) preferredPort = curPort;
+        }
+        JSONObject status = parseJson(bridge.safeStatus(current.handle));
+        boolean listening = status != null && status.optBoolean("listening", false);
+        if (!listening) {
+            return null;
+        }
+        String path = status.optString("path", "");
+        if (!path.isEmpty()) current.path = path;
+        String state = status.optString("state", "");
+        String error = status.optString("error", "");
+        if ("ready".equals(state) && error.isEmpty()) {
+            unhealthySinceMs = 0L;
+            wasReady = true;
+            failures = 0;
+            return current.localUrl;
+        }
+        if (unhealthySinceMs == 0L || now < unhealthySinceMs) unhealthySinceMs = now;
+        if (shouldReuseInGrace(state, error, wasReady, unhealthySinceMs, now)) {
+            return current.localUrl;
+        }
+        return null;
     }
 
     public String resolveServerUrl(Context context, boolean notifyOnReset) {
@@ -489,80 +591,117 @@ public final class TailcatManager {
         if (tailcatLink.isEmpty()) return "";
         String storedIdentity = Storage.getTailcatIdentity(context);
 
+        synchronized (lock) {
+            long nowFast = SystemClock.elapsedRealtime();
+            TunnelSession currentFast = active;
+            if (currentFast != null && tailcatLink.equals(currentFast.link)) {
+                String reusable = reuseHealthyOrInGraceLocked(currentFast, tailcatLink, nowFast);
+                if (reusable != null) {
+                    return reusable;
+                }
+            }
+        }
+
         boolean restartedTunnel = false;
         String resolved;
-        synchronized (lock) {
-            long now = SystemClock.elapsedRealtime();
-            TunnelSession current = active;
-            if (current != null && !tailcatLink.equals(current.link)) {
-                failures = 0;
-                lastAttemptMs = 0L;
-            }
-            if (current != null && tailcatLink.equals(current.link)) {
-                int curPort = extractLoopbackPort(current.localUrl);
-                if (curPort > 0) {
-                    recordLoopbackPortLocked(curPort);
-                    if (preferredPort <= 0) preferredPort = curPort;
+        synchronized (startLock) {
+            long now;
+            long capturedGeneration;
+            int desiredPort;
+            TunnelSession toStop = null;
+            synchronized (lock) {
+                if (!Storage.isTailcatEnabled(context)) {
+                    return Storage.getHostUrl(context);
                 }
-                JSONObject status = parseJson(TailcatBridge.safeStatus(current.handle));
-                boolean listening = status != null && status.optBoolean("listening", false);
-                if (listening) {
-                    String path = status.optString("path", "");
-                    if (!path.isEmpty()) current.path = path;
-                    String state = status.optString("state", "");
-                    String error = status.optString("error", "");
-                    if ("ready".equals(state) && error.isEmpty()) {
-                        unhealthySinceMs = 0L;
-                        wasReady = true;
-                        failures = 0;
+                now = SystemClock.elapsedRealtime();
+                TunnelSession current = active;
+                if (current != null && !tailcatLink.equals(current.link)) {
+                    failures = 0;
+                    lastAttemptMs = 0L;
+                }
+                String reusable = reuseHealthyOrInGraceLocked(current, tailcatLink, now);
+                if (reusable != null) {
+                    return reusable;
+                }
+
+                long backoffMs = computeResolverBackoffMs(failures);
+                if (failures > 0 && lastAttemptMs > 0L && now >= lastAttemptMs && now - lastAttemptMs < backoffMs) {
+                    if (current != null && tailcatLink.equals(current.link)) {
                         return current.localUrl;
                     }
-                    if (unhealthySinceMs == 0L || now < unhealthySinceMs) unhealthySinceMs = now;
-                    if (shouldReuseInGrace(state, error, wasReady, unhealthySinceMs, now)) {
-                        return current.localUrl;
+                    throw new IllegalStateException(Localize.t(context,
+                            "Tailcat 正在重连退避中，请稍后重试。",
+                            "Tailcat reconnect backoff active; retrying shortly."));
+                }
+                lastAttemptMs = now;
+                capturedGeneration = tunnelGeneration;
+                desiredPort = preferredPort;
+                if (current != null) {
+                    int curPort = extractLoopbackPort(current.localUrl);
+                    if (curPort > 0) {
+                        recordLoopbackPortLocked(curPort);
+                        desiredPort = curPort;
                     }
+                    active = null;
+                    toStop = current;
+                    restartedTunnel = true;
+                } else {
+                    active = null;
                 }
             }
 
-            long backoffMs = computeResolverBackoffMs(failures);
-            if (failures > 0 && now >= lastAttemptMs && now - lastAttemptMs < backoffMs) {
-                if (current != null && tailcatLink.equals(current.link)) return current.localUrl;
+            if (toStop != null) {
+                bridge.safeStop(toStop.handle);
             }
-            lastAttemptMs = now;
-            int desiredPort = preferredPort;
-            if (current != null) {
-                int curPort = extractLoopbackPort(current.localUrl);
-                if (curPort > 0) {
-                    recordLoopbackPortLocked(curPort);
-                    desiredPort = curPort;
-                }
-                active = null;
-                TailcatBridge.safeStop(current.handle);
-                restartedTunnel = true;
-            } else {
-                active = null;
-            }
+
+            TunnelSession restarted;
             try {
-                TunnelSession restarted = startTunnelInternal(context, tailcatLink, storedIdentity, desiredPort);
-                active = restarted;
-                int newPort = extractLoopbackPort(restarted.localUrl);
-                if (newPort > 0) {
-                    recordLoopbackPortLocked(newPort);
-                    preferredPort = newPort;
-                }
-                if (storedIdentity.isEmpty() && !restarted.identityJson.isEmpty()) {
-                    Storage.saveTailcatIdentity(context, restarted.identityJson);
-                }
-                unhealthySinceMs = now;
-                activeStartedAtMs = now;
-                lastHealthyProbeAtMs = 0L;
-                lastHealthyProbeResult = null;
-                wasReady = false;
-                resolved = restarted.localUrl;
+                restarted = startTunnelInternal(context, tailcatLink, storedIdentity, desiredPort);
             } catch (RuntimeException e) {
-                failures = Math.min(failures + 1, 8);
+                synchronized (lock) {
+                    if (capturedGeneration == tunnelGeneration) {
+                        failures = Math.min(failures + 1, 8);
+                    }
+                }
                 Log.w(TAG, "Tailcat start failed: " + e.getMessage());
                 throw e;
+            }
+
+            TunnelSession staleToStop = null;
+            TunnelSession superseded = null;
+            synchronized (lock) {
+                if (capturedGeneration != tunnelGeneration || !Storage.isTailcatEnabled(context)) {
+                    staleToStop = restarted;
+                    resolved = null;
+                } else {
+                    superseded = active;
+                    active = restarted;
+                    int newPort = extractLoopbackPort(restarted.localUrl);
+                    if (newPort > 0) {
+                        recordLoopbackPortLocked(newPort);
+                        preferredPort = newPort;
+                    }
+                    unhealthySinceMs = now;
+                    activeStartedAtMs = now;
+                    lastHealthyProbeAtMs = 0L;
+                    lastHealthyProbeResult = null;
+                    wasReady = false;
+                    resolved = restarted.localUrl;
+                }
+            }
+
+            if (superseded != null && superseded.handle != restarted.handle) {
+                bridge.safeStop(superseded.handle);
+            }
+            if (staleToStop != null) {
+                bridge.safeStop(staleToStop.handle);
+                if (!Storage.isTailcatEnabled(context)) {
+                    return Storage.getHostUrl(context);
+                }
+                throw new IllegalStateException("Tailcat cleared during tunnel start");
+            }
+            if (storedIdentity.isEmpty() && !restarted.identityJson.isEmpty()) {
+                Storage.saveTailcatIdentity(context, restarted.identityJson);
             }
         }
         if (restartedTunnel && notifyOnReset) {
@@ -693,8 +832,10 @@ public final class TailcatManager {
         synchronized (probeLock) {
             int existingHandle;
             long startedAt;
+            long probeGen;
             long nowBefore = SystemClock.elapsedRealtime();
             synchronized (lock) {
+                probeGen = tunnelGeneration;
                 existingHandle = active != null ? active.handle : 0;
                 startedAt = activeStartedAtMs;
                 if (canReuseHealthyProbe(
@@ -728,6 +869,9 @@ public final class TailcatManager {
                 if (ready) {
                     ProbeResult ok = new ProbeResult(true, true, base, false);
                     synchronized (lock) {
+                        if (probeGen != tunnelGeneration || !Storage.isTailcatEnabled(context)) {
+                            return new ProbeResult(false, false, "", false);
+                        }
                         unhealthySinceMs = 0L;
                         wasReady = true;
                         failures = 0;
@@ -738,8 +882,10 @@ public final class TailcatManager {
                     return ok;
                 }
                 synchronized (lock) {
-                    failures = Math.min(failures + 1, 8);
-                    lastAttemptMs = SystemClock.elapsedRealtime();
+                    if (probeGen == tunnelGeneration && Storage.isTailcatEnabled(context)) {
+                        failures = Math.min(failures + 1, 8);
+                        lastAttemptMs = SystemClock.elapsedRealtime();
+                    }
                 }
                 return new ProbeResult(false, true, base, false);
             }
@@ -755,6 +901,9 @@ public final class TailcatManager {
             if (initialHealthy) {
                 ProbeResult ok = new ProbeResult(true, false, base, false);
                 synchronized (lock) {
+                    if (probeGen != tunnelGeneration) {
+                        return new ProbeResult(false, false, "", false);
+                    }
                     unhealthySinceMs = 0L;
                     wasReady = true;
                     failures = 0;
@@ -774,10 +923,13 @@ public final class TailcatManager {
             long nowAfterFail = SystemClock.elapsedRealtime();
             boolean shouldRestart = true;
             synchronized (lock) {
+                if (probeGen != tunnelGeneration) {
+                    return new ProbeResult(false, false, "", false);
+                }
                 if (active != null && active.handle != resolvedHandle) {
                     return new ProbeResult(false, true, active.localUrl, false);
                 }
-                JSONObject status = resolvedHandle > 0 ? parseJson(TailcatBridge.safeStatus(resolvedHandle)) : null;
+                JSONObject status = resolvedHandle > 0 ? parseJson(bridge.safeStatus(resolvedHandle)) : null;
                 boolean listening = status != null && status.optBoolean("listening", false);
                 String error = status != null ? status.optString("error", "") : "";
                 if (!shouldBypassFreshTunnelGrace(longBackground, startedAt, nowAfterFail, listening, error)) {
@@ -788,6 +940,9 @@ public final class TailcatManager {
                 if (waitForHealthReady(base, 4_500, WAIT_FOR_HEALTH_STEP_TIMEOUT_MS)) {
                     ProbeResult ok = new ProbeResult(true, false, base, false);
                     synchronized (lock) {
+                        if (probeGen != tunnelGeneration || !Storage.isTailcatEnabled(context)) {
+                            return new ProbeResult(false, false, "", false);
+                        }
                         unhealthySinceMs = 0L;
                         wasReady = true;
                         failures = 0;
@@ -797,7 +952,7 @@ public final class TailcatManager {
                     clearFallback();
                     return ok;
                 }
-                JSONObject statusAfterWait = resolvedHandle > 0 ? parseJson(TailcatBridge.safeStatus(resolvedHandle)) : null;
+                JSONObject statusAfterWait = resolvedHandle > 0 ? parseJson(bridge.safeStatus(resolvedHandle)) : null;
                 boolean stillListening = statusAfterWait != null && statusAfterWait.optBoolean("listening", false);
                 String errAfterWait = statusAfterWait != null ? statusAfterWait.optString("error", "") : "";
                 if (stillListening && (errAfterWait.isEmpty() || isTransientPerStreamError(errAfterWait))) {
@@ -810,6 +965,9 @@ public final class TailcatManager {
             int oldPort = extractLoopbackPort(base);
             TunnelSession old;
             synchronized (lock) {
+                if (probeGen != tunnelGeneration || !Storage.isTailcatEnabled(context)) {
+                    return new ProbeResult(false, false, "", false);
+                }
                 old = active;
                 if (old != null) {
                     int p = extractLoopbackPort(old.localUrl);
@@ -829,8 +987,9 @@ public final class TailcatManager {
                 unhealthySinceMs = 0L;
                 wasReady = false;
                 lastAttemptMs = 0L;
+                failures = 0;
             }
-            if (old != null) TailcatBridge.safeStop(old.handle);
+            if (old != null) bridge.safeStop(old.handle);
 
             String next = "";
             try {
@@ -844,6 +1003,9 @@ public final class TailcatManager {
             boolean healthy = !next.isEmpty() && waitForHealthReady(next, FRESH_TUNNEL_WAIT_BUDGET_MS, WAIT_FOR_HEALTH_STEP_TIMEOUT_MS);
             ProbeResult result = new ProbeResult(healthy, true, next, portChanged);
             synchronized (lock) {
+                if (probeGen != tunnelGeneration || !Storage.isTailcatEnabled(context)) {
+                    return new ProbeResult(false, false, "", false);
+                }
                 if (healthy) {
                     unhealthySinceMs = 0L;
                     wasReady = true;
@@ -978,7 +1140,7 @@ public final class TailcatManager {
                 Storage.getDirectFallbackUrl(context))) {
             return false;
         }
-        if (!TailcatBridge.isAvailable()) return false;
+        if (!bridge.isAvailable()) return false;
         String link = Storage.getTailcatLink(context);
         if (link == null || link.trim().isEmpty()) return false;
         if (recoveryInFlight.get()) return false;
@@ -1019,7 +1181,7 @@ public final class TailcatManager {
             lastHealthyProbeAtMs = 0L;
             lastHealthyProbeResult = null;
         }
-        TailcatBridge.safeStop(old.handle);
+        bridge.safeStop(old.handle);
         return true;
     }
 
@@ -1064,7 +1226,7 @@ public final class TailcatManager {
     }
 
     public void warmUpAndVerify(Context context, String rawLink, String token, Runnable onReady) {
-        if (context == null || rawLink == null || rawLink.trim().isEmpty() || !TailcatBridge.isAvailable()) {
+        if (context == null || rawLink == null || rawLink.trim().isEmpty() || !bridge.isAvailable()) {
             return;
         }
         if (!recoveryInFlight.compareAndSet(false, true)) {
@@ -1072,56 +1234,79 @@ public final class TailcatManager {
         }
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         reconnectExecutor.execute(() -> {
-            TunnelSession pending = null;
-            boolean committed = false;
+            boolean notifyReady = false;
             try {
-                String normalized = normalizeLink(app, rawLink);
-                TunnelSession existing;
-                synchronized (lock) {
-                    existing = active;
-                }
-                if (existing != null && normalized.equals(existing.link)) {
-                    boolean healthy = probeHealth(existing.localUrl, 2_500);
-                    if (healthy) {
-                        clearFallback();
-                        if (onReady != null) onReady.run();
-                        return;
-                    }
-                }
-                String storedIdentity = Storage.getTailcatIdentity(app);
-                pending = startPending(app, normalized, storedIdentity);
-                boolean ready = false;
-                if (token != null && !token.isEmpty()) {
+                synchronized (probeLock) {
+                    TunnelSession pending = null;
+                    boolean committed = false;
                     try {
-                        HostApiClient.checkStatus(pending.localUrl, token, 4_000, 6_000);
-                        ready = true;
-                    } catch (Throwable ignored) {
-                        ready = waitForHealthReady(pending.localUrl, 3_500, 1_000);
+                        String normalized = normalizeLink(app, rawLink);
+                        TunnelSession existing;
+                        long warmGen;
+                        synchronized (lock) {
+                            existing = active;
+                            warmGen = tunnelGeneration;
+                        }
+                        if (existing != null && normalized.equals(existing.link) && probeHealth(existing.localUrl, 2_500)) {
+                            clearFallback();
+                            notifyReady = true;
+                        } else {
+                            String storedIdentity = Storage.getTailcatIdentity(app);
+                            pending = startPending(app, normalized, storedIdentity);
+                            boolean ready = false;
+                            if (token != null && !token.isEmpty()) {
+                                try {
+                                    HostApiClient.checkStatus(pending.localUrl, token, 4_000, 6_000);
+                                    ready = true;
+                                } catch (Throwable ignored) {
+                                    ready = waitForHealthReady(pending.localUrl, 3_500, 1_000);
+                                }
+                            } else {
+                                ready = waitForHealthReady(pending.localUrl, 5_000, 1_000);
+                            }
+                            boolean stillValid;
+                            synchronized (lock) {
+                                stillValid = warmGen == tunnelGeneration && Storage.isTailcatEnabled(app);
+                            }
+                            if (ready && stillValid) {
+                                if (commitPendingIfGeneration(pending, warmGen)) {
+                                    if (storedIdentity.isEmpty() && !pending.identityJson.isEmpty()) {
+                                        Storage.saveTailcatIdentity(app, pending.identityJson);
+                                    }
+                                    committed = true;
+                                    clearFallback();
+                                    notifyReady = true;
+                                } else {
+                                    // Stale generation: commitPendingIfGeneration already stopped pending.
+                                    pending = null;
+                                }
+                            } else if (stillValid) {
+                                markFallbackActive(20_000L);
+                            }
+                        }
+                    } finally {
+                        if (pending != null && !committed) {
+                            dropPending(pending);
+                        }
                     }
-                } else {
-                    ready = waitForHealthReady(pending.localUrl, 5_000, 1_000);
-                }
-                if (ready) {
-                    if (storedIdentity.isEmpty() && !pending.identityJson.isEmpty()) {
-                        Storage.saveTailcatIdentity(app, pending.identityJson);
-                    }
-                    commitPending(pending);
-                    committed = true;
-                    clearFallback();
-                    if (onReady != null) onReady.run();
-                } else {
-                    markFallbackActive(20_000L);
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "Tailcat warmUpAndVerify failed: " + t.getMessage());
                 markFallbackActive(20_000L);
             } finally {
-                if (pending != null && !committed) {
-                    dropPending(pending);
-                }
                 recoveryInFlight.set(false);
             }
+            if (notifyReady && onReady != null) {
+                onReady.run();
+            }
         });
+    }
+
+    public void onHealthyTraffic() {
+        TailcatReconnectStateMachine engine = reconnectEngine;
+        if (engine != null) {
+            engine.onTrafficHealthy();
+        }
     }
 
     public void onRequestFailure(Context context) {
@@ -1234,7 +1419,7 @@ public final class TailcatManager {
             current = active;
         }
         if (current == null) return "unknown";
-        JSONObject status = parseJson(TailcatBridge.safeStatus(current.handle));
+        JSONObject status = parseJson(bridge.safeStatus(current.handle));
         if (status == null) return current.path;
         String path = status.optString("path", "");
         if (!path.isEmpty()) current.path = path;
@@ -1248,12 +1433,13 @@ public final class TailcatManager {
             current = active;
         }
         if (current == null) return null;
-        return parseJson(TailcatBridge.safeStatus(current.handle));
+        return parseJson(bridge.safeStatus(current.handle));
     }
 
     public void clear() {
         TunnelSession old;
         synchronized (lock) {
+            tunnelGeneration++;
             old = active;
             active = null;
             preferredPort = 0;
@@ -1272,7 +1458,7 @@ public final class TailcatManager {
             engine.onClear();
         }
         if (old != null) {
-            TailcatBridge.safeStop(old.handle);
+            bridge.safeStop(old.handle);
             ResetListener l = resetListener;
             if (l != null) l.onTunnelReset();
         }

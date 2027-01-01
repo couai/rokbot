@@ -11,8 +11,11 @@ import android.view.View;
 import java.lang.ref.WeakReference;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -352,7 +355,7 @@ public final class AppContextHolder {
                             id = extractQueryParam(parsed.getRawQuery(), "agentId");
                         }
                         if (id != null && id.matches("^[A-Za-z0-9_.:-]{1,128}$") && !id.contains("..")) {
-                            return "rokbot-local://agent/" + id;
+                            return "rokbot-local://agent/" + id + buildSafeAgentQuerySuffix(parsed.getRawQuery());
                         }
                     }
                 }
@@ -368,11 +371,49 @@ public final class AppContextHolder {
                     }
                 }
                 if (clean != null && clean.matches("^[A-Za-z0-9_.:-]{1,128}$") && !clean.contains("..")) {
-                    return "rokbot-local://agent/" + clean;
+                    return "rokbot-local://agent/" + clean + buildSafeAgentQuerySuffix(parsed.getRawQuery());
                 }
             }
         }
         return rawUrl;
+    }
+
+    private static final Set<String> SAFE_AGENT_DEEP_LINK_QUERY_KEYS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "voice", "incomingCallId", "callAction", "from", "reason", "threadId", "entryId"
+            ))
+    );
+
+    private static String buildSafeAgentQuerySuffix(String rawQuery) {
+        if (rawQuery == null || rawQuery.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String pair : rawQuery.split("&")) {
+            if (pair == null || pair.isEmpty()) continue;
+            int eq = pair.indexOf('=');
+            String rawKey = eq >= 0 ? pair.substring(0, eq) : pair;
+            String key;
+            try {
+                key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name());
+            } catch (Throwable ignored) {
+                key = rawKey;
+            }
+            if (!SAFE_AGENT_DEEP_LINK_QUERY_KEYS.contains(key)) continue;
+            String rawVal = eq >= 0 ? pair.substring(eq + 1) : "";
+            String val;
+            try {
+                val = URLDecoder.decode(rawVal, StandardCharsets.UTF_8.name());
+            } catch (Throwable ignored) {
+                val = rawVal;
+            }
+            if (val == null || val.isEmpty() || val.length() > 256) continue;
+            if (val.indexOf('\r') >= 0 || val.indexOf('\n') >= 0 || val.indexOf('\0') >= 0) continue;
+            try {
+                String encodedKey = URLEncoder.encode(key, StandardCharsets.UTF_8.name()).replace("+", "%20");
+                String encodedVal = URLEncoder.encode(val, StandardCharsets.UTF_8.name()).replace("+", "%20");
+                sb.append(sb.length() == 0 ? '?' : '&').append(encodedKey).append('=').append(encodedVal);
+            } catch (Throwable ignored) {}
+        }
+        return sb.toString();
     }
 
     public static Uri normalizeDeepLink(Uri uri) {
@@ -466,12 +507,12 @@ public final class AppContextHolder {
                 String path = normalized.getPath();
                 if (path != null && path.startsWith("/")) {
                     String candidate = path.substring(1);
-                    if (candidate.matches("^[A-Za-z0-9_-]{1,128}$")) return candidate;
+                    if (candidate.matches("^[A-Za-z0-9_.:-]{1,128}$") && !candidate.contains("..")) return candidate;
                 }
             }
         }
         String id = normalized.getQueryParameter("id");
-        if (id != null && id.matches("^[A-Za-z0-9_-]{1,128}$")) return id;
+        if (id != null && id.matches("^[A-Za-z0-9_.:-]{1,128}$") && !id.contains("..")) return id;
         return null;
     }
 

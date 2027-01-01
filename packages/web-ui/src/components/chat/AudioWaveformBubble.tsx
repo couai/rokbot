@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AlertCircle, AlertTriangle, Check, Copy, Download, ListVideo, Loader2, Pause, Play, RefreshCw } from 'lucide-react';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { useUiStore } from '@/stores/ui-store';
+import { registerWorkspaceCacheCleaner } from '@/stores/session-store';
 import { Modal } from '@/components/common/Modal';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -419,11 +420,25 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
 
   const canScrub = Boolean(onSeekRatio || onScrubChange || onScrubEnd);
 
+  const releaseCaptureSafely = (target: HTMLDivElement, pointerId: number) => {
+    try {
+      if (typeof target.hasPointerCapture !== 'function' || target.hasPointerCapture(pointerId)) {
+        target.releasePointerCapture?.(pointerId);
+      }
+    } catch {
+      // ignore synthetic or already-released pointer capture
+    }
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const initialRatio = ratioFromClientX(e.clientX);
     pointerStartRef.current = { x: e.clientX, y: e.clientY, dragged: false, lastRatio: initialRatio };
     suppressNextClickRef.current = false;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore unsupported or synthetic pointer capture
+    }
     if (!onTap && canScrub) {
       draggingRef.current = true;
       onScrubStart?.();
@@ -470,7 +485,14 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
       }
     }
     draggingRef.current = false;
-    e.currentTarget.releasePointerCapture?.(e.pointerId);
+    releaseCaptureSafely(e.currentTarget, e.pointerId);
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointerStartRef.current = null;
+    draggingRef.current = false;
+    suppressNextClickRef.current = false;
+    releaseCaptureSafely(e.currentTarget, e.pointerId);
   };
 
   const clamped = Math.min(1, Math.max(0, progress));
@@ -488,7 +510,7 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
       onClick={(e) => {
         if (!onTap) return;
         e.stopPropagation();
@@ -628,6 +650,7 @@ interface AudioPlaybackSession {
   preload: 'none' | 'metadata';
   isAudioPending: boolean;
   isSynthesisFailed: boolean;
+  audioStatus?: 'synthesizing' | 'ready' | 'failed';
   hasLiveStream: boolean;
   hasExplicitDuration: boolean;
   voiceMemo: boolean;
@@ -681,6 +704,9 @@ export class AudioPlaybackCoordinator {
   private sessions = new Map<string, AudioPlaybackSession>();
   private sessionListeners = new Map<string, Set<() => void>>();
   private playlistByAgent = new Map<string, VoiceMemoPlaylistItem[]>();
+  private activeConsumers = new Map<string, Set<symbol>>();
+  private inactiveConsumers = new Map<string, Set<symbol>>();
+  private static readonly DEFAULT_CONSUMER_TOKEN = Symbol('default-audio-consumer');
   private speedCache = new Map<string, WaveformSpeed>();
   private order: string[] = [];
   private seqCounter = 0;
@@ -945,6 +971,8 @@ export class AudioPlaybackCoordinator {
       this.deactivate(s.id);
       if (s.mountedCount === 0) {
         this.disposeAudioElement(s);
+        this.sessions.delete(s.id);
+        this.rebuildOrder();
       }
       this.notifySession(s.id);
     };
@@ -1036,6 +1064,7 @@ export class AudioPlaybackCoordinator {
         preload: 'none',
         isAudioPending: false,
         isSynthesisFailed: false,
+        audioStatus: undefined,
         hasLiveStream: false,
         hasExplicitDuration: false,
         voiceMemo: true,
@@ -1137,28 +1166,92 @@ export class AudioPlaybackCoordinator {
 
   private startSession(id: string): void {
     const s = this.sessions.get(id);
-    if (!s) return;
+    if (!s) {
+      this.deactivate(id);
+      return;
+    }
+    if (s.isSynthesisFailed || s.audioStatus === 'failed') {
+      this.deactivate(id);
+      return;
+    }
     if (s.isAudioPending) {
       s.hasInteracted = true;
       s.waitingForAudio = true;
       this.notifySession(id);
       return;
     }
-    if (s.isSynthesisFailed) {
-      return;
-    }
     if (s.hasLiveStream && s.liveStreamUrl) {
       s.pinnedLiveSrc = s.liveStreamUrl;
     }
     this.syncAudioElement(s);
-    if (!s.audio || !s.effectiveSrc) return;
+    if (!s.audio || !s.effectiveSrc) {
+      this.deactivate(id);
+      return;
+    }
     s.hasInteracted = true;
     s.audioError = false;
     this.notifySession(id);
     this.playAudioElement(s);
   }
 
+  setAgentActive(
+    agentId: string,
+    active: boolean,
+    token: symbol = AudioPlaybackCoordinator.DEFAULT_CONSUMER_TOKEN,
+  ): void {
+    if (!agentId) return;
+    if (active) {
+      const inactiveSet = this.inactiveConsumers.get(agentId);
+      if (inactiveSet) {
+        inactiveSet.delete(token);
+        if (inactiveSet.size === 0) this.inactiveConsumers.delete(agentId);
+      }
+      let activeSet = this.activeConsumers.get(agentId);
+      if (!activeSet) {
+        activeSet = new Set<symbol>();
+        this.activeConsumers.set(agentId, activeSet);
+      }
+      activeSet.add(token);
+    } else {
+      const activeSet = this.activeConsumers.get(agentId);
+      if (activeSet) {
+        activeSet.delete(token);
+        if (activeSet.size === 0) this.activeConsumers.delete(agentId);
+      }
+      let inactiveSet = this.inactiveConsumers.get(agentId);
+      if (!inactiveSet) {
+        inactiveSet = new Set<symbol>();
+        this.inactiveConsumers.set(agentId, inactiveSet);
+      }
+      inactiveSet.add(token);
+    }
+  }
+
+  unregisterAgentConsumer(
+    agentId: string,
+    token: symbol = AudioPlaybackCoordinator.DEFAULT_CONSUMER_TOKEN,
+  ): void {
+    if (!agentId) return;
+    const activeSet = this.activeConsumers.get(agentId);
+    if (activeSet) {
+      activeSet.delete(token);
+      if (activeSet.size === 0) this.activeConsumers.delete(agentId);
+    }
+    const inactiveSet = this.inactiveConsumers.get(agentId);
+    if (inactiveSet) {
+      inactiveSet.delete(token);
+      if (inactiveSet.size === 0) this.inactiveConsumers.delete(agentId);
+    }
+  }
+
+  private isAgentInactive(agentId?: string): boolean {
+    if (!agentId) return false;
+    if ((this.activeConsumers.get(agentId)?.size ?? 0) > 0) return false;
+    return (this.inactiveConsumers.get(agentId)?.size ?? 0) > 0;
+  }
+
   private applySourceTransitions(s: AudioPlaybackSession, prevEffectiveSrc: string): void {
+    const agentInactive = this.isAgentInactive(s.agentId);
     const nextEffectiveSrc = this.computeEffectiveSrc(s);
     const srcChanged = nextEffectiveSrc !== prevEffectiveSrc;
 
@@ -1177,15 +1270,18 @@ export class AudioPlaybackCoordinator {
       s.audioError = false;
       if (s.shouldReplayFinalized && s.effectiveSrc && s.effectiveSrc === s.src && s.audio) {
         s.shouldReplayFinalized = false;
-        this.activate(s.id);
-        this.playAudioElement(s);
-        this.notifySession(s.id);
-        return;
+        if (!agentInactive) {
+          this.activate(s.id);
+          this.playAudioElement(s);
+          this.notifySession(s.id);
+          return;
+        }
       }
     }
 
     // Live-stream auto-play when auto-advance is enabled and idle
     if (
+      !agentInactive &&
       s.hasLiveStream &&
       s.liveStreamUrl &&
       !s.isUser &&
@@ -1210,7 +1306,7 @@ export class AudioPlaybackCoordinator {
     }
 
     if (s.isAudioPending) {
-      s.sawPendingAudio = true;
+      s.sawPendingAudio = !agentInactive;
       this.notifySession(s.id);
       return;
     }
@@ -1246,6 +1342,7 @@ export class AudioPlaybackCoordinator {
     s.suppressedAutoPlay = false;
 
     const claimedAutoPlay =
+      !agentInactive &&
       !s.waitingForAudio &&
       s.voiceMemo &&
       !s.isUser &&
@@ -1253,7 +1350,11 @@ export class AudioPlaybackCoordinator {
       !wasSuppressed &&
       this.claimAutoPlayIfIdle(s.id);
 
-    if (!s.waitingForAudio && !claimedAutoPlay) {
+    if (agentInactive && s.waitingForAudio) {
+      s.waitingForAudio = false;
+    }
+
+    if (agentInactive || (!s.waitingForAudio && !claimedAutoPlay)) {
       this.notifySession(s.id);
       return;
     }
@@ -1301,6 +1402,7 @@ export class AudioPlaybackCoordinator {
     s.agentId = cfg.agentId ?? s.agentId;
     s.src = cfg.src;
     s.liveStreamUrl = cfg.liveStreamUrl ?? '';
+    s.audioStatus = cfg.audioStatus;
     s.isAudioPending = flags.isAudioPending;
     s.isSynthesisFailed = flags.isSynthesisFailed;
     s.hasLiveStream = flags.hasLiveStream;
@@ -1346,6 +1448,7 @@ export class AudioPlaybackCoordinator {
       s.agentId = item.agentId;
       s.src = item.src;
       s.liveStreamUrl = item.liveStreamUrl ?? '';
+      s.audioStatus = item.audioStatus;
       s.isAudioPending = flags.isAudioPending;
       s.isSynthesisFailed = flags.isSynthesisFailed;
       s.hasLiveStream = flags.hasLiveStream;
@@ -1356,6 +1459,7 @@ export class AudioPlaybackCoordinator {
   }
 
   clearPlaylist(agentId: string): void {
+    if ((this.activeConsumers.get(agentId)?.size ?? 0) > 0) return;
     this.playlistByAgent.delete(agentId);
   }
 
@@ -1664,68 +1768,130 @@ export class AudioPlaybackCoordinator {
     return advanced;
   }
 
+  private isPlaylistItemPlayable(
+    item: VoiceMemoPlaylistItem,
+    existing?: AudioPlaybackSession,
+  ): boolean {
+    if (
+      item.audioStatus === 'failed' ||
+      existing?.isSynthesisFailed ||
+      existing?.audioStatus === 'failed' ||
+      Boolean(existing?.audioError)
+    ) {
+      return false;
+    }
+    if (
+      item.src ||
+      item.liveStreamUrl ||
+      existing?.effectiveSrc ||
+      existing?.src ||
+      existing?.liveStreamUrl
+    ) {
+      return true;
+    }
+    return item.audioStatus === 'synthesizing' || existing?.audioStatus === 'synthesizing';
+  }
+
+  private isSessionPlayable(s: AudioPlaybackSession): boolean {
+    if (s.isSynthesisFailed || s.audioStatus === 'failed' || Boolean(s.audioError)) {
+      return false;
+    }
+    if (s.effectiveSrc || s.src || s.liveStreamUrl) {
+      return true;
+    }
+    return s.audioStatus === 'synthesizing' || (s.isAudioPending && s.audioStatus !== 'ready');
+  }
+
+  ensurePlaying(id: string): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    if (s.playing || s.buffering || s.waitingForAudio) return;
+    this.togglePlay(id);
+  }
+
   playNext(currentId: string): boolean {
     // 1. Prefer chronological per-agent playlist so auto-advance works even when next item is scrolled off-screen.
     const curSession = this.sessions.get(currentId);
+    if (curSession && this.isAgentInactive(curSession.agentId)) {
+      this.deactivate(currentId);
+      return false;
+    }
     const agentId = curSession?.agentId;
     if (agentId) {
       const playlist = this.playlistByAgent.get(agentId);
       if (playlist && playlist.length > 0) {
         const pIdx = playlist.findIndex((item) => item.id === currentId);
-        if (pIdx >= 0 && pIdx + 1 < playlist.length) {
-          const nextItem = playlist[pIdx + 1]!;
-          const existing = this.sessions.get(nextItem.id);
-          if (!existing) {
-            const created = this.getOrCreateSession(nextItem.id, nextItem.sortOrder);
-            const flags = deriveAudioFlags({
-              src: nextItem.src,
-              liveStreamUrl: nextItem.liveStreamUrl,
-              audioStatus: nextItem.audioStatus,
-              voiceMemo: true,
-            });
-            created.agentId = nextItem.agentId;
-            created.src = nextItem.src;
-            created.liveStreamUrl = nextItem.liveStreamUrl ?? '';
-            created.isAudioPending = flags.isAudioPending;
-            created.isSynthesisFailed = flags.isSynthesisFailed;
-            created.hasLiveStream = flags.hasLiveStream;
-            created.hasExplicitDuration = Boolean(nextItem.durationMs && nextItem.durationMs > 0);
-            created.isUser = Boolean(nextItem.isUser);
-            created.voiceMemo = true;
-            this.syncAudioElement(created);
+        if (pIdx >= 0) {
+          for (let i = pIdx + 1; i < playlist.length; i += 1) {
+            const nextItem = playlist[i]!;
+            const existing = this.sessions.get(nextItem.id);
+            if (!this.isPlaylistItemPlayable(nextItem, existing)) {
+              continue;
+            }
+            if (!existing) {
+              const created = this.getOrCreateSession(nextItem.id, nextItem.sortOrder);
+              const flags = deriveAudioFlags({
+                src: nextItem.src,
+                liveStreamUrl: nextItem.liveStreamUrl,
+                audioStatus: nextItem.audioStatus,
+                voiceMemo: true,
+              });
+              created.agentId = nextItem.agentId;
+              created.src = nextItem.src;
+              created.liveStreamUrl = nextItem.liveStreamUrl ?? '';
+              created.audioStatus = nextItem.audioStatus;
+              created.isAudioPending = flags.isAudioPending;
+              created.isSynthesisFailed = flags.isSynthesisFailed;
+              created.hasLiveStream = flags.hasLiveStream;
+              created.hasExplicitDuration = Boolean(nextItem.durationMs && nextItem.durationMs > 0);
+              created.isUser = Boolean(nextItem.isUser);
+              created.voiceMemo = true;
+              this.syncAudioElement(created);
+            }
+            this.activate(nextItem.id);
+            const entry = this.entries.get(nextItem.id);
+            if (entry) {
+              entry.play();
+            } else {
+              this.startSession(nextItem.id);
+            }
+            return true;
           }
-          this.activate(nextItem.id);
-          const entry = this.entries.get(nextItem.id);
-          if (entry) {
-            entry.play();
-          } else {
-            this.startSession(nextItem.id);
-          }
-          return true;
+          this.deactivate(currentId);
+          return false;
         }
       }
     }
 
     // 2. Fallback to registered/mounted order.
     const idx = this.order.indexOf(currentId);
-    if (idx < 0 || idx + 1 >= this.order.length) return false;
-    const nextId = this.order[idx + 1]!;
-    const entry = this.entries.get(nextId);
-    if (entry) {
-      this.activate(nextId);
-      entry.play();
-      return true;
+    if (idx >= 0) {
+      for (let i = idx + 1; i < this.order.length; i += 1) {
+        const nextId = this.order[i]!;
+        const nextSession = this.sessions.get(nextId);
+        if (nextSession && !this.isSessionPlayable(nextSession)) {
+          continue;
+        }
+        const entry = this.entries.get(nextId);
+        if (entry) {
+          this.activate(nextId);
+          entry.play();
+          return true;
+        }
+        if (nextSession) {
+          this.activate(nextId);
+          this.startSession(nextId);
+          return true;
+        }
+      }
     }
-    const nextSession = this.sessions.get(nextId);
-    if (nextSession) {
-      this.activate(nextId);
-      this.startSession(nextId);
-      return true;
-    }
+    this.deactivate(currentId);
     return false;
   }
 
   claimAutoPlayIfIdle(id: string): boolean {
+    const s = this.sessions.get(id);
+    if (s && this.isAgentInactive(s.agentId)) return false;
     if (!this.autoAdvanceEnabled || this.activeId !== null) return false;
     this.activeId = id;
     this.lastInteractedId = id;
@@ -1766,6 +1932,10 @@ export class AudioPlaybackCoordinator {
       s.waitingForAudio = false;
       s.buffering = false;
       s.playing = false;
+      s.sawPendingAudio = false;
+      s.shouldReplayFinalized = false;
+      s.pinnedLiveSrc = null;
+      s.suppressedAutoPlay = true;
       this.disposeAudioElement(s);
       if (this.activeId === id) {
         this.activeId = null;
@@ -1785,11 +1955,18 @@ export class AudioPlaybackCoordinator {
   }
 
   stopAll(): void {
+    for (const entry of this.entries.values()) {
+      entry.pause();
+    }
     for (const [id, s] of Array.from(this.sessions.entries())) {
       s.playAttemptSeq += 1;
       s.waitingForAudio = false;
       s.buffering = false;
       s.playing = false;
+      s.sawPendingAudio = false;
+      s.shouldReplayFinalized = false;
+      s.pinnedLiveSrc = null;
+      s.suppressedAutoPlay = true;
       this.disposeAudioElement(s);
       this.notifySession(id);
       if (s.mountedCount === 0) {
@@ -1800,6 +1977,17 @@ export class AudioPlaybackCoordinator {
     this.lastInteractedId = null;
     this.rebuildOrder();
     this.emit();
+  }
+
+  /** Stops all active audio and clears session-scoped playback state on account switch or logout. */
+  resetForSessionSwitch(): void {
+    this.stopAll();
+    this.playlistByAgent.clear();
+    this.speedCache.clear();
+    if (this.autoAdvanceEnabled) {
+      this.autoAdvanceEnabled = false;
+      this.emit();
+    }
   }
 
   reset(): void {
@@ -1817,6 +2005,8 @@ export class AudioPlaybackCoordinator {
     this.sessions.clear();
     this.sessionListeners.clear();
     this.playlistByAgent.clear();
+    this.activeConsumers.clear();
+    this.inactiveConsumers.clear();
     this.speedCache.clear();
     this.order = [];
     this.emit();
@@ -1824,6 +2014,10 @@ export class AudioPlaybackCoordinator {
 }
 
 export const audioPlaybackCoordinator = new AudioPlaybackCoordinator();
+
+registerWorkspaceCacheCleaner(() => {
+  audioPlaybackCoordinator.resetForSessionSwitch();
+});
 
 export interface AudioWaveformBubbleProps {
   src: string;
@@ -2035,7 +2229,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     autoPlayNext,
   };
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     audioPlaybackCoordinator.attachBubble(sessionId, latestSyncConfigRef.current);
     return () => {
       audioPlaybackCoordinator.setScrubbing(sessionId, false);
@@ -2043,7 +2237,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     };
   }, [sessionId]);
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     audioPlaybackCoordinator.syncBubble(sessionId, {
       agentId,
       src,
@@ -2445,8 +2639,8 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
               aria-pressed={coordSnap.autoAdvanceEnabled}
               onClick={() => {
                 const enabledNow = audioPlaybackCoordinator.toggleAutoAdvance();
-                if (enabledNow && !effectivePlaying) {
-                  audioPlaybackCoordinator.togglePlay(sessionId);
+                if (enabledNow && !effectivePlaying && !audioBuffering && !waitingForAudio) {
+                  audioPlaybackCoordinator.ensurePlaying(sessionId);
                 }
               }}
               className={`h-6 px-[9px] rounded-full text-[11px] font-medium inline-flex items-center gap-[3px] cursor-pointer transition ${

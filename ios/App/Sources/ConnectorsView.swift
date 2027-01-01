@@ -330,30 +330,35 @@ struct UnifiedMarketplaceView: View {
     var body: some View {
         let _ = session.language
         let content = mainContent
-        if embeddedInNavigation {
-            content
-                .navigationDestination(isPresented: $showYoursPush) {
-                    yoursDestination
-                        .enableInteractivePopGesture()
-                }
-                .navigationDestination(item: $activeShelfPush) { shelf in
-                    shelfDestination(shelf)
-                        .enableInteractivePopGesture()
-                }
-        } else {
-            NavigationStack(path: $routePath) {
+        Group {
+            if embeddedInNavigation {
                 content
-                    .navigationDestination(for: MarketplaceRoute.self) { route in
-                        switch route {
-                        case .yours:
-                            yoursDestination
-                                .enableInteractivePopGesture()
-                        case .shelf(let shelf):
-                            shelfDestination(shelf)
-                                .enableInteractivePopGesture()
-                        }
+                    .navigationDestination(isPresented: $showYoursPush) {
+                        yoursDestination
+                            .enableInteractivePopGesture()
                     }
+                    .navigationDestination(item: $activeShelfPush) { shelf in
+                        shelfDestination(shelf)
+                            .enableInteractivePopGesture()
+                    }
+            } else {
+                NavigationStack(path: $routePath) {
+                    content
+                        .navigationDestination(for: MarketplaceRoute.self) { route in
+                            switch route {
+                            case .yours:
+                                yoursDestination
+                                    .enableInteractivePopGesture()
+                            case .shelf(let shelf):
+                                shelfDestination(shelf)
+                                    .enableInteractivePopGesture()
+                            }
+                        }
+                }
             }
+        }
+        .onDisappear {
+            oauthPresenter.cancel()
         }
     }
 
@@ -529,7 +534,7 @@ struct UnifiedMarketplaceView: View {
             }
         }
         .sheet(item: $webPanel) { panel in
-            PluginSandboxedPanelSheet(title: panel.title, url: panel.url)
+            PluginSandboxedPanelSheet(title: panel.title, url: panel.url, pairedOrigins: panel.pairedOrigins)
         }
     }
 
@@ -868,8 +873,15 @@ struct UnifiedMarketplaceView: View {
     private func openPluginUi(_ plugin: MarketplacePlugin) async {
         do {
             let ticket = try await session.http.issuePluginUiTicket(pluginId: plugin.id)
-            if let url = await session.http.resolveAbsoluteURL(pathOrUrl: ticket.url) {
-                webPanel = PluginPresentedWebPanel(title: plugin.name.localized, url: url)
+            let pairedOrigins = await session.http.pairedOriginURLs()
+            if let url = await session.http.resolvePairedOriginURL(pathOrUrl: ticket.url) {
+                webPanel = PluginPresentedWebPanel(
+                    title: plugin.name.localized,
+                    url: url,
+                    pairedOrigins: pairedOrigins
+                )
+            } else {
+                session.showToast(L10n.t("插件面板地址未通过安全校验", "Plugin panel URL blocked by origin policy"))
             }
         } catch {
             session.showToast(error.localizedDescription)
@@ -1874,6 +1886,9 @@ private struct ConnectorSheet: View {
                 instructions = liveInstalled?.customInstructions ?? ""
                 endpointURL = liveInstalled?.url ?? catalogItem?.endpointUrl ?? ""
             }
+            .onDisappear {
+                oauthPresenter.cancel()
+            }
             .alert(L10n.t("移除连接器？", "Uninstall connector?"), isPresented: $showRemoveConfirm) {
                 Button(L10n.t("移除", "Remove"), role: .destructive) {
                     if let conn = liveInstalled {
@@ -1931,6 +1946,8 @@ private struct ConnectorSheet: View {
 @MainActor
 private final class OAuthWebSessionPresenter: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var activeSession: ASWebAuthenticationSession?
+    private var activeSessionId: UUID?
+    private var activeContinuation: CheckedContinuation<URL?, Never>?
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         UIApplication.shared.connectedScenes
@@ -1940,18 +1957,43 @@ private final class OAuthWebSessionPresenter: NSObject, ASWebAuthenticationPrese
     }
 
     func authenticate(url: URL, callbackScheme: String) async -> URL? {
-        await withCheckedContinuation { continuation in
-            let authSession = ASWebAuthenticationSession(url: url, callbackURLScheme: callbackScheme) { callbackURL, _ in
-                continuation.resume(returning: callbackURL)
+        cancel()
+        let sessionId = UUID()
+        return await withCheckedContinuation { continuation in
+            self.activeSessionId = sessionId
+            self.activeContinuation = continuation
+            let authSession = ASWebAuthenticationSession(url: url, callbackURLScheme: callbackScheme) { [weak self] callbackURL, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeSessionId == sessionId else { return }
+                    self.activeSession = nil
+                    self.activeSessionId = nil
+                    let cont = self.activeContinuation
+                    self.activeContinuation = nil
+                    cont?.resume(returning: callbackURL)
+                }
             }
             authSession.presentationContextProvider = self
             authSession.prefersEphemeralWebBrowserSession = false
             self.activeSession = authSession
             if !authSession.start() {
+                guard self.activeSessionId == sessionId else { return }
                 self.activeSession = nil
-                continuation.resume(returning: nil)
+                self.activeSessionId = nil
+                let cont = self.activeContinuation
+                self.activeContinuation = nil
+                cont?.resume(returning: nil)
             }
         }
+    }
+
+    func cancel() {
+        let session = activeSession
+        activeSession = nil
+        activeSessionId = nil
+        let cont = activeContinuation
+        activeContinuation = nil
+        session?.cancel()
+        cont?.resume(returning: nil)
     }
 }
 
@@ -2031,6 +2073,7 @@ private struct ImportRokBotAppSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var rawJson = ""
     @State private var parseError: String?
+    @State private var isImporting = false
 
     var body: some View {
         NavigationStack {
@@ -2047,24 +2090,31 @@ private struct ImportRokBotAppSheet: View {
             .navigationTitle(L10n.t("导入 rokbot-app", "Import rokbot-app"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(L10n.t("取消", "Cancel")) { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.t("取消", "Cancel")) { dismiss() }
+                        .disabled(isImporting)
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.t("导入", "Import")) {
+                    Button(isImporting ? L10n.t("导入中…", "Importing…") : L10n.t("导入", "Import")) {
                         guard let data = rawJson.data(using: .utf8),
-                              let json = try? JSONValue.decode(data) else {
+                              let json = try? JSONValue.decode(data),
+                              json.object != nil else {
                             parseError = L10n.t("JSON 格式无效", "Invalid JSON")
                             return
                         }
+                        parseError = nil
+                        isImporting = true
                         Task {
-                            await vm.installFromCatalog(ConnectorCatalogItem(
-                                id: json["id"]?.text ?? "imported-\(UUID().uuidString.prefix(6))",
-                                name: json["name"]?.text ?? "Imported App",
-                                description: json["description"]?.text ?? "",
-                                category: .custom
-                            ))
-                            dismiss()
+                            defer { isImporting = false }
+                            do {
+                                try await vm.importRokBotApp(json: json)
+                                dismiss()
+                            } catch {
+                                parseError = error.localizedDescription
+                            }
                         }
                     }
+                    .disabled(isImporting || rawJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }

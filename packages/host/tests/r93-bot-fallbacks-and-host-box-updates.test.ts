@@ -210,6 +210,7 @@ describe('r93: per-bot multi-fallbacks, host self-update, and box image updater'
     const tarBuf = createTarGz([
       { name: 'package.json', content: JSON.stringify({ name: '@rokbot/host', version: '9.9.9' }) },
       { name: 'dist/cli.standalone.mjs', content: 'console.log("updated-v9.9.9");\n' },
+      { name: 'dist/doc-extract-worker.mjs', content: '// worker\n' },
       { name: 'web-dist/index.html', content: '<html><body>web-v9.9.9</body></html>' },
     ]);
     const sha256 = createHash('sha256').update(tarBuf).digest('hex');

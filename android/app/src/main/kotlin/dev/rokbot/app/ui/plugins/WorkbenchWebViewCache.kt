@@ -65,6 +65,8 @@ class WorkbenchWebViewCache {
     private val entries = LinkedHashMap<String, CachedWorkbenchEntry>()
     var cachedGatewayUrl: String? = null
         private set
+    var cachedAccountKey: String? = null
+        private set
     var cachedAgyMachines: List<AgyMachineInfo>? = null
     var cachedWbMachines: List<WorkbenchProxyMachineInfo>? = null
 
@@ -81,14 +83,21 @@ class WorkbenchWebViewCache {
         entries.remove(tabId)?.let(::destroyEntry)
     }
 
-    fun ensureGateway(gatewayUrl: String?) {
+    fun ensureGateway(gatewayUrl: String?, accountKey: String? = null) {
         val normalized = gatewayUrl?.trim()?.trimEnd('/').orEmpty()
         if (normalized.isEmpty()) return
+        val normalizedAccount = accountKey?.trim().orEmpty()
         val prev = cachedGatewayUrl
-        if (prev != null && prev != normalized) {
+        val prevAccount = cachedAccountKey
+        if ((prev != null && prev != normalized) ||
+            (normalizedAccount.isNotEmpty() && prevAccount != null && prevAccount != normalizedAccount)
+        ) {
             clearAndDestroy()
         }
         cachedGatewayUrl = normalized
+        if (normalizedAccount.isNotEmpty()) {
+            cachedAccountKey = normalizedAccount
+        }
     }
 
     fun attachToContext(tabId: String, context: Context): CachedWorkbenchEntry? {
@@ -122,6 +131,7 @@ class WorkbenchWebViewCache {
         cachedAgyMachines = null
         cachedWbMachines = null
         cachedGatewayUrl = null
+        cachedAccountKey = null
         snapshot.forEach(::destroyEntry)
     }
 

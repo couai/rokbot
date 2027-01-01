@@ -1613,7 +1613,13 @@ private struct AccountProfileView: View {
     @State private var savingName = false
     @State private var errorMessage: String? = nil
 
+    private enum PendingPhotoPickerAction {
+        case camera
+        case photoLibrary
+    }
+
     @State private var showPhotoSheet = false
+    @State private var pendingPhotoAction: PendingPhotoPickerAction? = nil
     @State private var showPhotoPicker = false
     @State private var pickerItem: PhotosPickerItem? = nil
     @State private var showCameraPicker = false
@@ -1853,7 +1859,16 @@ private struct AccountProfileView: View {
             guard let newItem else { return }
             Task { await handlePickedPhoto(newItem) }
         }
-        .sheet(isPresented: $showPhotoSheet) {
+        .sheet(isPresented: $showPhotoSheet, onDismiss: {
+            guard let action = pendingPhotoAction else { return }
+            pendingPhotoAction = nil
+            switch action {
+            case .camera:
+                showCameraPicker = true
+            case .photoLibrary:
+                showPhotoPicker = true
+            }
+        }) {
             changePhotoSheet(palette: p)
                 .presentationDetents([.height(hasAvatar ? 310 : 255)])
                 .presentationCornerRadius(RokBotRadius.sheet)
@@ -1898,12 +1913,12 @@ private struct AccountProfileView: View {
 
             RokBotCardGroup {
                 Button {
-                    showPhotoSheet = false
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            showCameraPicker = true
-                        }
+                        pendingPhotoAction = .camera
+                        showPhotoSheet = false
                     } else {
+                        pendingPhotoAction = nil
+                        showPhotoSheet = false
                         RokBotHaptics.reject()
                         errorMessage = L10n.t("此设备没有可用相机，请从相册选择照片。", "No camera available on this device. Choose from Photos instead.")
                         session.showToast(L10n.t("此设备没有可用相机", "No camera available on this device"))
@@ -1929,10 +1944,8 @@ private struct AccountProfileView: View {
                 RokBotDivider()
 
                 Button {
+                    pendingPhotoAction = .photoLibrary
                     showPhotoSheet = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        showPhotoPicker = true
-                    }
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "photo")
@@ -1954,6 +1967,7 @@ private struct AccountProfileView: View {
                 if hasAvatar {
                     RokBotDivider()
                     Button {
+                        pendingPhotoAction = nil
                         showPhotoSheet = false
                         Task { await removeAvatar() }
                     } label: {
@@ -1976,6 +1990,7 @@ private struct AccountProfileView: View {
             }
 
             Button {
+                pendingPhotoAction = nil
                 showPhotoSheet = false
             } label: {
                 Text(L10n.t("取消", "Cancel"))
@@ -2018,20 +2033,15 @@ private struct AccountProfileView: View {
     private func handlePickedPhoto(_ item: PhotosPickerItem) async {
         defer { pickerItem = nil }
         errorMessage = nil
-        guard let data = try? await item.loadTransferable(type: Data.self) else {
-            errorMessage = L10n.t("无法打开此图片，请重新选择", "Couldn't open this photo. Choose another.")
-            return
+        let result = await PickedMediaTransferable.loadBoundedAvatarImage(from: item)
+        if let img = result.image {
+            pendingCropImage = img
+            showAdjustPhotoSheet = true
+        } else if let msg = result.errorMessage {
+            RokBotHaptics.reject()
+            errorMessage = msg
+            session.showToast(msg)
         }
-        if data.count > AvatarCropMath.maxSourceBytes {
-            errorMessage = L10n.t("请选择小于 25 MB 的图片", "Choose a photo under 25 MB.")
-            return
-        }
-        guard let img = UIImage(data: data) else {
-            errorMessage = L10n.t("无法解析此图片，请重新选择", "Couldn't open this photo. Choose another.")
-            return
-        }
-        pendingCropImage = img
-        showAdjustPhotoSheet = true
     }
 
     private func uploadAvatar(pngBase64: String) async {
@@ -3020,6 +3030,7 @@ private struct NotificationSoundsView: View {
     @State private var player: AVAudioPlayer?
     @State private var playingSoundKey: String? = nil
     @State private var playIndicatorTask: Task<Void, Never>? = nil
+    @State private var previewAudioSessionActive = false
     @State private var saving = false
     @State private var savingNotif = false
     @State private var savingFreq = false
@@ -3456,6 +3467,9 @@ private struct NotificationSoundsView: View {
         .background(p.bgPaper.ignoresSafeArea())
         .navigationTitle(L10n.t("通知与音效", "Notifications & Sound"))
         .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            stopPreviewSound()
+        }
         .fileImporter(
             isPresented: $showCustomSoundImporter,
             allowedContentTypes: [.audio],
@@ -3486,6 +3500,9 @@ private struct NotificationSoundsView: View {
 
     private func updatePlaySound(_ enabled: Bool) async {
         playSound = enabled
+        if !enabled {
+            stopPreviewSound()
+        }
         LocalNotificationManager.shared.setPlaySound(enabled)
         saving = true
         errorMessage = nil
@@ -3506,10 +3523,46 @@ private struct NotificationSoundsView: View {
         }
     }
 
-    private func configurePreviewAudioSession() {
-        let audioSession = AVAudioSession.sharedInstance()
-        try? audioSession.setCategory(.ambient, options: [.mixWithOthers])
-        try? audioSession.setActive(true)
+    private func configurePreviewAudioSession(completion: (@MainActor @Sendable () -> Void)? = nil) {
+        guard !session.voiceCall.isCallActive else {
+            previewAudioSessionActive = false
+            completion?()
+            return
+        }
+        let enqueued = session.voiceCall.enqueueAudioSessionPreviewIfCallInactive(
+            eventName: "notifPreview.activate",
+            work: {
+                let audioSession = AVAudioSession.sharedInstance()
+                try? audioSession.setCategory(.ambient, options: [.mixWithOthers])
+                try? audioSession.setActive(true)
+            },
+            onComplete: completion
+        )
+        if !enqueued {
+            previewAudioSessionActive = false
+        }
+    }
+
+    private func deactivatePreviewAudioSession() {
+        guard !session.voiceCall.isCallActive else { return }
+        session.voiceCall.enqueueAudioSessionPreviewIfCallInactive(
+            eventName: "notifPreview.deactivate",
+            work: {
+                try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            }
+        )
+    }
+
+    private func stopPreviewSound() {
+        playIndicatorTask?.cancel()
+        playIndicatorTask = nil
+        player?.stop()
+        player = nil
+        playingSoundKey = nil
+        if previewAudioSessionActive {
+            previewAudioSessionActive = false
+            deactivatePreviewAudioSession()
+        }
     }
 
     private func playCustomSound() {
@@ -3525,19 +3578,25 @@ private struct NotificationSoundsView: View {
 
     private func playSoundFile(url: URL, key: String) {
         playIndicatorTask?.cancel()
+        playIndicatorTask = nil
+        player?.stop()
+        player = nil
         playingSoundKey = key
-        configurePreviewAudioSession()
-        var durationSec: Double = 1.2
-        if let audio = try? AVAudioPlayer(contentsOf: url) {
-            audio.volume = 0.85
-            player = audio
-            if audio.duration > 0 { durationSec = max(0.8, audio.duration) }
-            audio.play()
-        }
-        playIndicatorTask = Task {
-            try? await Task.sleep(for: .seconds(durationSec))
-            if !Task.isCancelled && playingSoundKey == key {
-                playingSoundKey = nil
+        previewAudioSessionActive = !session.voiceCall.isCallActive
+        configurePreviewAudioSession {
+            guard playingSoundKey == key else { return }
+            var durationSec: Double = 1.2
+            if let audio = try? AVAudioPlayer(contentsOf: url) {
+                audio.volume = 0.85
+                player = audio
+                if audio.duration > 0 { durationSec = max(0.8, audio.duration) }
+                audio.play()
+            }
+            playIndicatorTask = Task {
+                try? await Task.sleep(for: .seconds(durationSec))
+                if !Task.isCancelled && playingSoundKey == key {
+                    stopPreviewSound()
+                }
             }
         }
     }
@@ -5969,11 +6028,7 @@ private struct GlobalLibrarySettingsView: View {
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item]) { res in
             if case .success(let url) = res {
-                let ok = url.startAccessingSecurityScopedResource()
-                defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    Task { await uploadData(name: url.lastPathComponent, data: data) }
-                }
+                Task { await uploadImportedFile(url) }
             }
         }
         .fullScreenCover(item: $fullscreenPreview) { item in
@@ -6012,15 +6067,34 @@ private struct GlobalLibrarySettingsView: View {
     }
 
     private func uploadPickedPhoto(_ item: PhotosPickerItem) async {
-        guard let data = try? await item.loadTransferable(type: Data.self) else { return }
-        let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-        await uploadData(name: "media-\(Int(Date().timeIntervalSince1970)).\(ext)", data: data)
+        isUploading = true
+        defer { isUploading = false }
+        do {
+            let (name, data) = try await PickedMediaTransferable.loadBoundedLibraryUpload(from: item)
+            await uploadData(name: name, data: data)
+        } catch {
+            RokBotHaptics.reject()
+            session.showToast(error.localizedDescription)
+        }
+    }
+
+    private func uploadImportedFile(_ url: URL) async {
+        isUploading = true
+        defer { isUploading = false }
+        do {
+            let (name, data) = try await PickedMediaTransferable.loadBoundedLibraryUpload(fromSecurityScopedURL: url)
+            await uploadData(name: name, data: data)
+        } catch {
+            RokBotHaptics.reject()
+            session.showToast(error.localizedDescription)
+        }
     }
 
     private func uploadData(name: String, data: Data) async {
         guard !selectedAgentId.isEmpty else { return }
-        isUploading = true
-        defer { isUploading = false }
+        let wasUploading = isUploading
+        if !wasUploading { isUploading = true }
+        defer { if !wasUploading { isUploading = false } }
         do {
             _ = try await session.http.uploadLibraryFile(agentId: selectedAgentId, fileName: name, contentType: nil, data: data)
             RokBotHaptics.confirm()
@@ -6312,8 +6386,11 @@ private struct UpdatesSettingsView: View {
                             }
                             .padding(.vertical, 4)
                         }
-                        if let targetStr = (m.provisioned ? m.itmsServicesUrl : nil) ?? m.downloadUrl,
-                           let url = URL(string: targetStr) {
+                        if let url = WebViewURLPolicy.safeAppUpdateTargetURL(
+                            provisioned: m.provisioned,
+                            itmsServicesUrl: m.itmsServicesUrl,
+                            downloadUrl: m.downloadUrl
+                        ) {
                             Button {
                                 openURL(url)
                             } label: {
@@ -6944,5 +7021,35 @@ private struct DiagnosticsSettingsView: View {
         .padding(.horizontal, 6)
         .background(p.bgSurface2)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+extension PickedMediaTransferable {
+    @MainActor
+    static func loadBoundedAvatarImage(from item: PhotosPickerItem) async -> (image: UIImage?, errorMessage: String?) {
+        do {
+            guard let picked = try? await item.loadTransferable(type: PickedMediaTransferable.self) else {
+                return (nil, L10n.t("无法打开此图片，请重新选择", "Couldn't open this photo. Choose another."))
+            }
+            let data = try await LibraryUploadLimit.readBoundedFileOffMain(
+                at: picked.fileURL,
+                securityScoped: false,
+                deleteTempFileOnFinish: true,
+                maxBytes: AvatarCropMath.maxSourceBytes
+            )
+            guard let image = UIImage(data: data) else {
+                return (nil, L10n.t("无法解析此图片，请重新选择", "Couldn't open this photo. Choose another."))
+            }
+            return (image, nil)
+        } catch let readError as LibraryUploadLimit.ReadError {
+            switch readError {
+            case .fileTooLarge:
+                return (nil, readError.localizedDescription)
+            case .unreadableFile:
+                return (nil, L10n.t("无法打开此图片，请重新选择", "Couldn't open this photo. Choose another."))
+            }
+        } catch {
+            return (nil, error.localizedDescription)
+        }
     }
 }

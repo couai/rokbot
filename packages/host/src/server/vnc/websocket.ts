@@ -181,18 +181,27 @@ export function proxyVncWebSocket(
         connectedAtMs: Date.now(),
         remoteAddr: req.socket.remoteAddress,
       });
+      let viewerCleaned = false;
       const cleanupViewer = (): void => {
+        if (viewerCleaned) return;
+        viewerCleaned = true;
         boxManager.unregisterVncViewer(viewerId);
       };
-      socket.on('close', cleanupViewer);
-      upstreamSocket.on('close', cleanupViewer);
+      socket.on('close', () => {
+        cleanupViewer();
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+      });
+      upstreamSocket.on('close', () => {
+        cleanupViewer();
+        if (!socket.destroyed) socket.destroy();
+      });
       socket.on('error', () => {
         cleanupViewer();
-        upstreamSocket.destroy();
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
       });
       upstreamSocket.on('error', () => {
         cleanupViewer();
-        socket.destroy();
+        if (!socket.destroyed) socket.destroy();
       });
       if (vncTarget.isHost && vncTarget.vncPassword) {
         void bridgeWebSocketRfbAuth({

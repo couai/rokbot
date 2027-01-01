@@ -11,6 +11,7 @@ export interface ExternalMemoryHit {
 }
 
 export interface ExternalMemoryRetainItem {
+  id?: string;
   content: string;
   category: string;
   title?: string;
@@ -32,6 +33,7 @@ export interface ExternalMemoryProviderAdapter {
     scope: 'agent' | 'user' | 'all';
     query: string;
     limit: number;
+    timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<ExternalMemoryHit[]>;
   retain(params: {
@@ -40,13 +42,14 @@ export interface ExternalMemoryProviderAdapter {
     scope: 'agent' | 'user';
     items: ExternalMemoryRetainItem[];
     signal?: AbortSignal;
-  }): Promise<{ ok: boolean; written: number }>;
+  }): Promise<{ ok: boolean; written: number; statusCode?: number; error?: string }>;
   prefetch?(params: {
     userId: string;
     agentId: string;
     scope: 'agent' | 'user' | 'all';
     query: string;
     limit: number;
+    timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<ExternalMemoryHit[]>;
   forget?(params: {
@@ -56,7 +59,14 @@ export interface ExternalMemoryProviderAdapter {
     itemId?: string;
     content?: string;
     signal?: AbortSignal;
-  }): Promise<{ ok: boolean; deleted: number }>;
+  }): Promise<{ ok: boolean; deleted: number; statusCode?: number; error?: string }>;
+  forgetOwner?(params: {
+    scope: 'agent' | 'user';
+    ownerId: string;
+    userId?: string;
+    agentId?: string;
+    signal?: AbortSignal;
+  }): Promise<{ ok: boolean; deleted: number; statusCode?: number; error?: string }>;
   syncTurn?(params: {
     userId: string;
     agentId: string;

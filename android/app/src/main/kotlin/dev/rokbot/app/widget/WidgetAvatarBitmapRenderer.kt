@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
+import android.util.LruCache
 import androidx.compose.ui.graphics.toArgb
 import dev.rokbot.app.ui.theme.AvatarHelpers
 import dev.rokbot.nativeapp.RokBotAvatarShapes
@@ -18,6 +19,35 @@ import dev.rokbot.nativeapp.RokBotAvatarShapes
  * twin vertical capsule eyes and an optional subtle status dot into a crisp Bitmap for Glance/AppWidgets.
  */
 object WidgetAvatarBitmapRenderer {
+    private const val MAX_CACHE_BYTES = 2 * 1024 * 1024 // 2 MiB
+
+    private data class CacheKey(
+        val shapeKey: String,
+        val colorKey: String,
+        val statusKind: String,
+        val safeSize: Int,
+        val isDark: Boolean,
+        val ringColorArgb: Int
+    )
+
+    private val cacheLock = Any()
+
+    // Cached bitmaps are never mutated after rendering and never recycled on eviction
+    // because Glance / Compose ImageProviders may still reference an evicted bitmap.
+    private val bitmapCache = object : LruCache<CacheKey, Bitmap>(MAX_CACHE_BYTES) {
+        override fun sizeOf(key: CacheKey, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
+    }
+
+    internal fun clearCacheForTest() {
+        synchronized(cacheLock) {
+            bitmapCache.evictAll()
+        }
+    }
+
+    internal fun cacheByteSizeForTest(): Int = synchronized(cacheLock) { bitmapCache.size() }
+
+    internal fun cacheMaxByteSizeForTest(): Int = bitmapCache.maxSize()
+
     fun render(
         shapeKey: String,
         colorKey: String,
@@ -27,6 +57,35 @@ object WidgetAvatarBitmapRenderer {
         ringColorArgb: Int
     ): Bitmap {
         val safeSize = sizePx.coerceIn(32, 256)
+        val key = CacheKey(shapeKey, colorKey, statusKind, safeSize, isDark, ringColorArgb)
+        synchronized(cacheLock) {
+            val cached = bitmapCache.get(key)
+            if (cached != null && !cached.isRecycled) {
+                return cached
+            }
+            if (cached != null) {
+                bitmapCache.remove(key)
+            }
+        }
+
+        val bitmap = renderUncached(shapeKey, colorKey, statusKind, safeSize, isDark)
+        synchronized(cacheLock) {
+            val existing = bitmapCache.get(key)
+            if (existing != null && !existing.isRecycled) {
+                return existing
+            }
+            bitmapCache.put(key, bitmap)
+        }
+        return bitmap
+    }
+
+    private fun renderUncached(
+        shapeKey: String,
+        colorKey: String,
+        statusKind: String,
+        safeSize: Int,
+        isDark: Boolean
+    ): Bitmap {
         val bitmap = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
 

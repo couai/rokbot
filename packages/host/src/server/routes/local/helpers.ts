@@ -23,6 +23,7 @@ export interface LocalRouteContext {
 
 export const migrateUploadLimiter = new RateLimiter();
 export const mediaQuotaLimiter = new RateLimiter();
+export const skillEvalLimiter = new RateLimiter();
 
 export function startOfUtcDayMs(nowMs = Date.now()): number {
   const d = new Date(nowMs);

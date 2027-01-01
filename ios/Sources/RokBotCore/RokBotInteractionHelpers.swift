@@ -812,3 +812,55 @@ public enum ChatTranscriptLayoutRules {
         return distanceFromBottom > jumpToBottomThresholdPt
     }
 }
+
+/// Copies sensitive secrets to the system clipboard with `localOnly = true` and a short expiration
+/// so Universal Clipboard (Handoff) never syncs secrets across devices and clipboard history auto-expires.
+public enum RokBotSensitiveClipboard {
+    public static let defaultExpirationInterval: TimeInterval = 120
+
+    public struct CopyPayload: Equatable, Sendable {
+        public let value: String
+        public let localOnly: Bool
+        public let expirationDate: Date
+
+        public init(value: String, localOnly: Bool, expirationDate: Date) {
+            self.value = value
+            self.localOnly = localOnly
+            self.expirationDate = expirationDate
+        }
+    }
+
+    public static func makePayload(
+        secret: String,
+        now: Date = Date(),
+        expirationInterval: TimeInterval = defaultExpirationInterval
+    ) -> CopyPayload {
+        CopyPayload(
+            value: secret,
+            localOnly: true,
+            expirationDate: now.addingTimeInterval(expirationInterval)
+        )
+    }
+
+    @MainActor
+    package static var onCopyForTesting: ((CopyPayload) -> Void)?
+
+    @MainActor
+    public static func copySecret(
+        _ secret: String,
+        now: Date = Date(),
+        expirationInterval: TimeInterval = defaultExpirationInterval
+    ) {
+        let payload = makePayload(secret: secret, now: now, expirationInterval: expirationInterval)
+        onCopyForTesting?(payload)
+#if os(iOS) && canImport(UIKit)
+        UIPasteboard.general.setItems(
+            [[UIPasteboard.typeAutomatic: payload.value]],
+            options: [
+                .localOnly: payload.localOnly,
+                .expirationDate: payload.expirationDate,
+            ]
+        )
+#endif
+    }
+}

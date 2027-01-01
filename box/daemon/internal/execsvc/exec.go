@@ -66,14 +66,15 @@ type Job struct {
 	Streaming   bool
 	Interactive bool
 
-	mu        sync.Mutex
-	cmd       *exec.Cmd
-	pgid      int
-	stdinPipe io.WriteCloser
-	cancelFn  func(syscall.Signal)
-	cancelled bool
-	timedOut  bool
-	done      chan struct{}
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	pgid       int
+	stdinPipe  io.WriteCloser
+	cancelFn   func(syscall.Signal)
+	stopTimers func()
+	cancelled  bool
+	timedOut   bool
+	done       chan struct{}
 }
 
 // ExecRequest is the body of POST /v1/exec and POST /v1/exec/stream.
@@ -450,7 +451,6 @@ type preparedExec struct {
 	stdinBytes []byte
 	timeout    time.Duration
 	maxOut     int
-	stopTimers func()
 }
 
 func (s *Service) prepare(req ExecRequest, streaming bool) (*preparedExec, error) {
@@ -591,19 +591,17 @@ func (s *Service) finishStart(job *Job, cmd *exec.Cmd, timeout time.Duration, re
 		killGroup(syscall.SIGTERM)
 	})
 
-	job.mu.Lock()
-	// Store stop hook via a small goroutine waiter or closure on untrack.
-	prevCancel := job.cancelFn
-	job.cancelFn = func(sig syscall.Signal) {
-		prevCancel(sig)
+	var stopOnce sync.Once
+	cleanup := func() {
+		stopOnce.Do(func() {
+			timer.Stop()
+			stopCtx()
+		})
 	}
-	job.mu.Unlock()
 
-	go func() {
-		<-job.done
-		timer.Stop()
-		stopCtx()
-	}()
+	job.mu.Lock()
+	job.stopTimers = cleanup
+	job.mu.Unlock()
 }
 
 func (s *Service) stopTimersAndWait(prep *preparedExec) {
@@ -612,7 +610,12 @@ func (s *Service) stopTimersAndWait(prep *preparedExec) {
 		_ = prep.job.stdinPipe.Close()
 		prep.job.stdinPipe = nil
 	}
+	stopFn := prep.job.stopTimers
+	prep.job.stopTimers = nil
 	prep.job.mu.Unlock()
+	if stopFn != nil {
+		stopFn()
+	}
 }
 
 func (s *Service) untrack(id string) {
@@ -621,6 +624,13 @@ func (s *Service) untrack(id string) {
 	delete(s.jobs, id)
 	s.mu.Unlock()
 	if j != nil {
+		j.mu.Lock()
+		stopFn := j.stopTimers
+		j.stopTimers = nil
+		j.mu.Unlock()
+		if stopFn != nil {
+			stopFn()
+		}
 		select {
 		case <-j.done:
 		default:

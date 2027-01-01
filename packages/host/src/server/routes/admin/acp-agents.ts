@@ -5,26 +5,46 @@ import { badRequest, notFound, readJson, sendJson } from '../../../util/http.js'
 import type { AdminRouteContext } from './context.js';
 
 const PRESET_PROBE_TTL_MS = 30_000;
-let cachedPresetProbes: { expiresAtMs: number; byCommand: Map<string, { available: boolean; executablePath?: string }> } | null = null;
+type PresetProbeMap = Map<string, { available: boolean; executablePath?: string }>;
+let cachedPresetProbes: { expiresAtMs: number; byCommand: PresetProbeMap } | null = null;
+const inFlightPresetProbes = new Map<string, Promise<PresetProbeMap>>();
 
 async function detectPresetBinaries(
   commands: string[],
   forceRefresh: boolean,
-): Promise<Map<string, { available: boolean; executablePath?: string }>> {
+): Promise<PresetProbeMap> {
   const now = Date.now();
-  if (!forceRefresh && cachedPresetProbes && cachedPresetProbes.expiresAtMs > now) {
+  const unique = [...new Set(commands.map((c) => c.trim()).filter(Boolean))];
+  if (
+    !forceRefresh &&
+    cachedPresetProbes &&
+    cachedPresetProbes.expiresAtMs > now &&
+    unique.every((cmd) => cachedPresetProbes!.byCommand.has(cmd))
+  ) {
     return cachedPresetProbes.byCommand;
   }
-  const unique = [...new Set(commands.map((c) => c.trim()).filter(Boolean))];
-  const entries = await Promise.all(
-    unique.map(async (cmd) => {
-      const res = await probeCliExecutable(cmd);
-      return [cmd, { available: res.available, ...(res.path ? { executablePath: res.path } : {}) }] as const;
-    }),
-  );
-  const byCommand = new Map(entries);
-  cachedPresetProbes = { expiresAtMs: now + PRESET_PROBE_TTL_MS, byCommand };
-  return byCommand;
+  const cacheKey = unique.join('\0');
+  if (!forceRefresh) {
+    const existing = inFlightPresetProbes.get(cacheKey);
+    if (existing) return existing;
+  }
+  const promise = (async () => {
+    const entries = await Promise.all(
+      unique.map(async (cmd) => {
+        const res = await probeCliExecutable(cmd);
+        return [cmd, { available: res.available, ...(res.path ? { executablePath: res.path } : {}) }] as const;
+      }),
+    );
+    const byCommand: PresetProbeMap = new Map(entries);
+    cachedPresetProbes = { expiresAtMs: Date.now() + PRESET_PROBE_TTL_MS, byCommand };
+    return byCommand;
+  })().finally(() => {
+    if (inFlightPresetProbes.get(cacheKey) === promise) {
+      inFlightPresetProbes.delete(cacheKey);
+    }
+  });
+  inFlightPresetProbes.set(cacheKey, promise);
+  return promise;
 }
 
 export async function handleAdminAcpAgentsRoutes(ctx: AdminRouteContext): Promise<boolean> {

@@ -253,9 +253,9 @@ export const ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS = `
       agentBudgetChars: 3000,
       userBudgetChars: 2000,
       promptBudgetChars: 3000,
-      externalProvider: { provider: 'none', mode: 'recall_only', baseUrl: '', hasApiKey: false, apiKeyMasked: '', namespace: '', timeoutMs: 15000, allowLocalhost: true, pluginId: '', mcpConnectorId: '', mcpTools: {}, scopePolicy: 'both', prefetchEnabled: false, prefetchTimeoutMs: 1200, syncTurnEnabled: false, forgetEnabled: true }
+      externalProvider: { provider: 'none', mode: 'recall_only', baseUrl: '', hasApiKey: false, apiKeyMasked: '', namespace: '', timeoutMs: 15000, retainTimeoutMs: 60000, allowLocalhost: true, allowPrivateNetworks: false, pluginId: '', mcpConnectorId: '', mcpTools: {}, scopePolicy: 'both', prefetchEnabled: false, prefetchTimeoutMs: 1200, syncTurnEnabled: false, forgetEnabled: true }
     };
-    var ext = cfg.externalProvider || { provider: 'none', mode: 'recall_only', baseUrl: '', hasApiKey: false, apiKeyMasked: '', namespace: '', timeoutMs: 15000, allowLocalhost: true, pluginId: '', mcpConnectorId: '', mcpTools: {}, scopePolicy: 'both', prefetchEnabled: false, prefetchTimeoutMs: 1200, syncTurnEnabled: false, forgetEnabled: true };
+    var ext = cfg.externalProvider || { provider: 'none', mode: 'recall_only', baseUrl: '', hasApiKey: false, apiKeyMasked: '', namespace: '', timeoutMs: 15000, retainTimeoutMs: 60000, allowLocalhost: true, allowPrivateNetworks: false, pluginId: '', mcpConnectorId: '', mcpTools: {}, scopePolicy: 'both', prefetchEnabled: false, prefetchTimeoutMs: 1200, syncTurnEnabled: false, forgetEnabled: true };
     var mcpTools = ext.mcpTools || {};
     var stats = data.stats || { totalActive: 0, totalArchived: 0, totalSuperseded: 0, agentActive: 0, userActive: 0 };
     var sr = data.scenarioRoute || null;
@@ -399,15 +399,19 @@ export const ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS = `
             (ext.hasApiKey ? checkboxHtml('memExtClearKey', false, esc(t('清除', 'Clear'))) : '') +
             '</div>' +
           '</div>' +
-          '<div class="field-group"><label class="field-label">' + esc(t('超时 (ms) / Prefetch 超时 (ms)', 'Timeout / Prefetch timeout (ms)')) + '</label>' +
-            '<div class="row" style="gap:6px"><input class="input" id="memExtTimeout" type="number" min="2000" max="30000" value="' + esc(String(ext.timeoutMs || 15000)) + '" /><input class="input" id="memExtPrefetchTimeout" type="number" min="200" max="5000" value="' + esc(String(ext.prefetchTimeoutMs || 1200)) + '" /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('超时 / Retain / Prefetch 超时 (ms)', 'Timeout / Retain / Prefetch timeout (ms)')) + '</label>' +
+            '<div class="row" style="gap:6px"><input class="input" id="memExtTimeout" type="number" min="2000" max="30000" value="' + esc(String(ext.timeoutMs || 15000)) + '" title="' + esc(t('Recall / Forget 超时 (ms)', 'Recall / Forget timeout (ms)')) + '" /><input class="input" id="memExtRetainTimeout" type="number" min="5000" max="120000" value="' + esc(String(ext.retainTimeoutMs || 60000)) + '" title="' + esc(t('Retain 写入超时 (ms)', 'Retain write timeout (ms)')) + '" /><input class="input" id="memExtPrefetchTimeout" type="number" min="200" max="5000" value="' + esc(String(ext.prefetchTimeoutMs || 1200)) + '" title="' + esc(t('Prefetch 预取超时 (ms)', 'Prefetch timeout (ms)')) + '" /></div>' +
           '</div>' +
+        '</div>' +
+        '<div id="memExtHindsightTip" style="display:' + (ext.provider === 'hindsight' ? 'block' : 'none') + ';margin-top:8px;padding:8px 12px;border-radius:10px;font-size:12px;color:var(--text-secondary);background:var(--bg-muted, rgba(127,127,127,0.08));border:1px solid var(--border-color, rgba(127,127,127,0.2))">' +
+          esc(t('Hindsight 提示：RokBot 写入单条结构化事实，并在首次访问每个 bank 时自动将 enable_observations 设为 false（避免 recall 出现 observation 与 world 重复条目并占掉配额）；建议保持较长的 Retain 超时（默认 60s），「测试连接」仅做只读 recall 探测。', 'Hindsight tip: RokBot writes structured single-fact items and automatically sets enable_observations=false on each bank on first use to prevent duplicate observation/world recall hits. Keep Retain timeout generous (default 60s); Test Connection runs a read-only recall probe.')) +
         '</div>' +
         '<div class="grid-2" style="gap:10px;margin-top:10px">' +
           switchRowHtml('memExtPrefetch', ext.prefetchEnabled === true, esc(t('每轮自动预取相关外部记忆 (Prefetch)', 'Prefetch relevant external memories per turn'))) +
           switchRowHtml('memExtSyncTurn', ext.syncTurnEnabled === true, esc(t('每轮结束异步同步对话到外部后端 (Sync Turn)', 'Sync completed turns to external backend'))) +
           switchRowHtml('memExtForget', ext.forgetEnabled !== false, esc(t('删除/归档时联动外部忘记 (Forget)', 'Propagate delete/archive to external forget'))) +
-          switchRowHtml('memExtAllowLocal', ext.allowLocalhost !== false, esc(t('允许本机 / 自托管地址（屏蔽云元数据 IP）', 'Allow localhost / self-hosted endpoints'))) +
+          switchRowHtml('memExtAllowLocal', ext.allowLocalhost !== false, esc(t('允许本机回环地址 (localhost / 127.0.0.1)', 'Allow localhost (loopback only)'))) +
+          switchRowHtml('memExtAllowPrivate', ext.allowPrivateNetworks === true, esc(t('允许内网 / 局域网地址（RFC1918 / CGNAT / ULA，屏蔽云元数据 IP）', 'Allow private / LAN networks (RFC1918 / CGNAT / ULA; cloud metadata stays blocked)'))) +
         '</div>' +
         testBadge +
       '</div>' +
@@ -447,11 +451,13 @@ export const ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS = `
         baseUrl: ((document.getElementById('memExtBaseUrl') || {}).value || '').trim(),
         namespace: ((document.getElementById('memExtNamespace') || {}).value || '').trim(),
         timeoutMs: Number((document.getElementById('memExtTimeout') || {}).value || 15000),
+        retainTimeoutMs: Number((document.getElementById('memExtRetainTimeout') || {}).value || 60000),
         prefetchTimeoutMs: Number((document.getElementById('memExtPrefetchTimeout') || {}).value || 1200),
         prefetchEnabled: Boolean((document.getElementById('memExtPrefetch') || {}).checked),
         syncTurnEnabled: Boolean((document.getElementById('memExtSyncTurn') || {}).checked),
         forgetEnabled: Boolean((document.getElementById('memExtForget') || {}).checked),
         allowLocalhost: Boolean((document.getElementById('memExtAllowLocal') || {}).checked),
+        allowPrivateNetworks: Boolean((document.getElementById('memExtAllowPrivate') || {}).checked),
         apiKey: apiKeyEl ? apiKeyEl.value : '',
         clearApiKey: Boolean(clearKeyEl && clearKeyEl.checked)
       }
@@ -474,9 +480,11 @@ export const ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS = `
         var pluginWrap = document.getElementById('memExtPluginWrap');
         var mcpWrap = document.getElementById('memExtMcpWrap');
         var mcpToolsWrap = document.getElementById('memExtMcpToolsWrap');
+        var hindsightTip = document.getElementById('memExtHindsightTip');
         if (pluginWrap) pluginWrap.style.display = p === 'plugin' ? 'block' : 'none';
         if (mcpWrap) mcpWrap.style.display = p === 'mcp' ? 'block' : 'none';
         if (mcpToolsWrap) mcpToolsWrap.style.display = p === 'mcp' ? 'block' : 'none';
+        if (hindsightTip) hindsightTip.style.display = p === 'hindsight' ? 'block' : 'none';
       };
     }
 

@@ -70,7 +70,6 @@ export class ContextMaintenance {
     const candidates = this.deps.router.resolveCandidates(agentId);
     const contextWindowTokens = candidates[0]?.contextWindowTokens ?? 128_000;
     const summaryThresholdTokens = autoCompactionThreshold(candidates[0], this.deps.router.getCompactionDefaults?.());
-    const allEntries = this.deps.db.getTranscriptTail(agentId, undefined, 500).entries;
     const agent = this.deps.db.getAgentRecord(agentId);
 
     const allPermittedTools = this.deps.tools.getToolsForAgent(agentId, {

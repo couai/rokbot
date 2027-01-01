@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { buildCliProbeEnv, probeCliBinary, resolveWindowsCommandSpawn } from '../codex-bridge.js';
-import { stripParentAgentEnv } from './codex-app-server.js';
+import { stripParentAgentEnv, terminateChildWithGrace } from './codex-app-server.js';
 import type { WorkbenchEngineInfo, WorkbenchModelOption, WorkbenchPermissionMode } from './types.js';
 
 async function readClaudeSettingsModel(homeDir: string): Promise<string | undefined> {
@@ -121,8 +121,61 @@ export function runClaudeStreamTurn(params: {
   args.push(finalPrompt);
 
   let cancelled = false;
+  let settled = false;
   let buffer = '';
   let discardingOversizedLine = false;
+
+  const processStdoutLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (typeof msg.session_id === 'string' && msg.session_id) {
+      params.callbacks.onSessionId(msg.session_id);
+    }
+    if (msg.type === 'assistant' && msg.message && typeof msg.message === 'object') {
+      const content = (msg.message as { content?: unknown[] }).content;
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!block || typeof block !== 'object') continue;
+          const b = block as { type?: string; text?: string; thinking?: string; name?: string; input?: unknown };
+          if (b.type === 'text' && b.text) {
+            params.callbacks.onTextDelta(b.text);
+          } else if (b.type === 'thinking' && b.thinking) {
+            params.callbacks.onReasoningDelta?.(b.thinking);
+          } else if (b.type === 'tool_use' && b.name) {
+            params.callbacks.onToolUse(b.name, JSON.stringify(b.input ?? {}).slice(0, 600));
+          }
+        }
+      }
+    } else if (msg.type === 'user' && msg.message && typeof msg.message === 'object') {
+      const content = (msg.message as { content?: unknown[] }).content;
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!block || typeof block !== 'object') continue;
+          const b = block as { type?: string; content?: unknown };
+          if (b.type === 'tool_result' && b.content !== undefined) {
+            const text =
+              typeof b.content === 'string'
+                ? b.content
+                : JSON.stringify(b.content);
+            if (text.trim()) params.callbacks.onToolResult?.(text.slice(0, 600));
+          }
+        }
+      }
+    }
+  };
+
+  const finish = (status: 'completed' | 'failed' | 'interrupted', error?: string) => {
+    if (settled) return;
+    settled = true;
+    params.callbacks.onComplete(status, error);
+  };
+
   const childEnv = buildCliProbeEnv(params.executable, stripParentAgentEnv(process.env));
   const resolved = resolveWindowsCommandSpawn(params.executable, args, { env: childEnv });
   const child: ChildProcessWithoutNullStreams = spawn(resolved.command, resolved.args, {
@@ -132,6 +185,16 @@ export function runClaudeStreamTurn(params: {
     windowsHide: true,
     ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
+  child.stdin?.on('error', () => {
+    // Ignore EPIPE / ERR_STREAM_DESTROYED on unused stdin.
+  });
+  if (child.stdin && child.stdin.writable && !child.stdin.destroyed) {
+    try {
+      child.stdin.end();
+    } catch {
+      // ignore
+    }
+  }
 
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
@@ -145,49 +208,9 @@ export function runClaudeStreamTurn(params: {
     }
     let idx: number;
     while ((idx = buffer.indexOf('\n')) >= 0) {
-      const line = idx > MAX_CLAUDE_STDOUT_BUFFER_CHARS ? '' : buffer.slice(0, idx).trim();
+      const line = idx > MAX_CLAUDE_STDOUT_BUFFER_CHARS ? '' : buffer.slice(0, idx);
       buffer = buffer.slice(idx + 1);
-      if (!line) continue;
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (typeof msg.session_id === 'string' && msg.session_id) {
-        params.callbacks.onSessionId(msg.session_id);
-      }
-      if (msg.type === 'assistant' && msg.message && typeof msg.message === 'object') {
-        const content = (msg.message as { content?: unknown[] }).content;
-        if (Array.isArray(content)) {
-          for (const block of content) {
-            if (!block || typeof block !== 'object') continue;
-            const b = block as { type?: string; text?: string; thinking?: string; name?: string; input?: unknown };
-            if (b.type === 'text' && b.text) {
-              params.callbacks.onTextDelta(b.text);
-            } else if (b.type === 'thinking' && b.thinking) {
-              params.callbacks.onReasoningDelta?.(b.thinking);
-            } else if (b.type === 'tool_use' && b.name) {
-              params.callbacks.onToolUse(b.name, JSON.stringify(b.input ?? {}).slice(0, 600));
-            }
-          }
-        }
-      } else if (msg.type === 'user' && msg.message && typeof msg.message === 'object') {
-        const content = (msg.message as { content?: unknown[] }).content;
-        if (Array.isArray(content)) {
-          for (const block of content) {
-            if (!block || typeof block !== 'object') continue;
-            const b = block as { type?: string; content?: unknown };
-            if (b.type === 'tool_result' && b.content !== undefined) {
-              const text =
-                typeof b.content === 'string'
-                  ? b.content
-                  : JSON.stringify(b.content);
-              if (text.trim()) params.callbacks.onToolResult?.(text.slice(0, 600));
-            }
-          }
-        }
-      }
+      if (line) processStdoutLine(line);
     }
     if (buffer.length > MAX_CLAUDE_STDOUT_BUFFER_CHARS) {
       buffer = '';
@@ -202,28 +225,28 @@ export function runClaudeStreamTurn(params: {
   });
 
   child.on('error', (err) => {
-    params.callbacks.onComplete('failed', err.message);
+    finish('failed', err.message);
   });
-  child.on('exit', (code) => {
+  // Wait for 'close' (not 'exit') so stdout/stderr NDJSON streams flush completely first.
+  child.on('close', (code) => {
+    if (!discardingOversizedLine && buffer.trim()) {
+      const tail = buffer;
+      buffer = '';
+      processStdoutLine(tail);
+    }
     if (cancelled) {
-      params.callbacks.onComplete('interrupted');
+      finish('interrupted');
     } else if (code === 0) {
-      params.callbacks.onComplete('completed');
+      finish('completed');
     } else {
-      params.callbacks.onComplete('failed', stderr.trim() || `Claude CLI exited with code ${code}`);
+      finish('failed', stderr.trim() || `Claude CLI exited with code ${code}`);
     }
   });
 
   return {
     cancel() {
       cancelled = true;
-      if (!child.killed) {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-      }
+      terminateChildWithGrace(child);
     },
   };
 }

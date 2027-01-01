@@ -13,6 +13,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -158,10 +159,10 @@ class Wave36OriginAuthTest {
         assertEquals(emptyMap<String, String>(), domainSpoof?.headers)
 
         val userInfoSpoof = httpsApi.attachmentStreamSpec("main", "https://host.example.com@attacker.com/x")
-        assertEquals(emptyMap<String, String>(), userInfoSpoof?.headers)
+        assertNull(userInfoSpoof)
 
         val embeddedUserInfo = httpsApi.attachmentStreamSpec("main", "https://user@host.example.com/x")
-        assertEquals(emptyMap<String, String>(), embeddedUserInfo?.headers)
+        assertNull(embeddedUserInfo)
 
         val schemeDowngrade = httpsApi.attachmentStreamSpec("main", "http://host.example.com/x")
         assertEquals(emptyMap<String, String>(), schemeDowngrade?.headers)
@@ -176,7 +177,7 @@ class Wave36OriginAuthTest {
         assertEquals(mapOf("Authorization" to "Bearer $token"), exactPort?.headers)
 
         val portPrefixSpoof = portApi.attachmentStreamSpec("main", "http://10.0.0.5:30000/x")
-        assertEquals(emptyMap<String, String>(), portPrefixSpoof?.headers)
+        assertNull(portPrefixSpoof)
     }
 
     @Test
@@ -204,10 +205,10 @@ class Wave36OriginAuthTest {
         assertEquals(emptyMap<String, String>(), spoofDirect?.headers)
 
         val spoofUserInfo = api.attachmentStreamSpec("main", "https://direct.example.com@attacker.com/x")
-        assertEquals(emptyMap<String, String>(), spoofUserInfo?.headers)
+        assertNull(spoofUserInfo)
 
         val spoofPort = api.attachmentStreamSpec("main", "http://127.0.0.1:18999/x")
-        assertEquals(emptyMap<String, String>(), spoofPort?.headers)
+        assertNull(spoofPort)
     }
 
     @Test
@@ -327,7 +328,8 @@ class Wave36OriginAuthTest {
             assertEquals("Bearer tok-download-secret", pairedServer.takeRequest().getHeader("Authorization"))
             assertEquals("Bearer tok-download-secret", pairedServer.takeRequest().getHeader("Authorization"))
 
-            // 3. URL containing userInfo -> Authorization stripped even if host/port matches
+            // 3. URL containing userInfo -> unpaired and targeting loopback, blocked before leaking Authorization
+            val countBeforeUserInfo = attackerServer.requestCount
             attackerServer.enqueue(MockResponse().setResponseCode(200).setBody("userinfo-test"))
             val userInfoUrl = "http://trusted@127.0.0.1:${attackerServer.port}/leak"
             val okUserInfo = api.downloadStreamToFile(
@@ -337,10 +339,14 @@ class Wave36OriginAuthTest {
                 ),
                 dest
             )
-            assertTrue(okUserInfo)
-            assertNull(
-                "URL with userInfo must never receive Authorization",
-                attackerServer.takeRequest().getHeader("Authorization")
+            assertFalse(
+                "Unpaired userInfo URL targeting loopback must be blocked",
+                okUserInfo
+            )
+            assertEquals(
+                "Blocked userInfo loopback URL must not send any request",
+                countBeforeUserInfo,
+                attackerServer.requestCount
             )
         } finally {
             dest.delete()

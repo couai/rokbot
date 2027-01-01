@@ -342,14 +342,15 @@ describe('Wave 40B P0/P1 regressions: providers, TTFT, doc-extract & attachments
       }
     };
 
-    // 1) Multimodal user turn: text + image -> cache_control on last non-reminder text part
+    // 1) Multimodal user turn: text + image -> cache_control on final eligible content part (covering image too)
     await drainOr([
       { role: 'system', content: 'System prompt' },
       { role: 'user', content: 'Describe this', images: [{ mimeType: 'image/png', base64: PNG_1X1_BASE64 }] },
     ]);
     const orMultiParts = ((orBodies[0]!.messages as Array<{ role: string; content: unknown }>)[1]!.content) as Array<Record<string, unknown>>;
-    expect(orMultiParts[0]!.cache_control).toEqual({ type: 'ephemeral' });
-    expect(orMultiParts[1]!.cache_control).toBeUndefined();
+    expect(orMultiParts[0]!.cache_control).toBeUndefined();
+    expect(orMultiParts[1]!.type).toBe('image_url');
+    expect(orMultiParts[1]!.cache_control).toEqual({ type: 'ephemeral' });
 
     // 2) Image-only user turn (with volatile system-reminder) -> skips reminder text, puts cache_control on image_url
     await drainOr([

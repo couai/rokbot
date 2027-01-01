@@ -265,6 +265,9 @@ export async function* streamWithFallback(
                 yield { event, candidate: candidateOut };
               } else if (event.type === 'discard-prefix-as-reasoning') {
                 // No visible text has been forwarded yet during pre-visible buffering.
+              } else if (event.type === 'done' && event.stopReason === 'error') {
+                // Discard buffered pre-visible usage/error events instead of flushing them on error end.
+                bufferedEvents.length = 0;
               } else {
                 bufferedEvents.push(event);
               }
@@ -417,10 +420,17 @@ export async function* streamWithFallback(
           if (isQuotaErr) {
             ctx.providerCooldownUntil.set(cand.providerId, now + MAX_ROUTE_COOLDOWN_MS);
             // Skip subsequent candidates sharing the exact same exhausted API key.
-            const exhaustedKey = cand.providerConfig?.apiKey;
+            const exhaustedKey = cand.providerConfig
+              ? resolveActiveProviderCredentials(cand.providerConfig).apiKey
+              : undefined;
             if (exhaustedKey) {
               const before = candidates.slice(0, i + 1);
-              const later = candidates.slice(i + 1).filter((item) => item.providerConfig?.apiKey !== exhaustedKey);
+              const later = candidates.slice(i + 1).filter((item) => {
+                const itemKey = item.providerConfig
+                  ? resolveActiveProviderCredentials(item.providerConfig).apiKey
+                  : undefined;
+                return itemKey !== exhaustedKey;
+              });
               candidates = [...before, ...later];
             }
           } else if (

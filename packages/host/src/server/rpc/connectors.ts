@@ -113,8 +113,12 @@ export function importPackage({ deps, args }: ConnectorCall): unknown {
   return deps.connectors.importPackage(args.package ?? args);
 }
 
-export function exportPackage({ deps, method, args }: ConnectorCall): unknown {
-  return deps.connectors.exportPackage(optStr(args, 'id', method));
+export function exportPackage({ deps, method, args, auth }: ConnectorCall): unknown {
+  const role: 'admin' | 'member' = auth.user.role === 'admin' ? 'admin' : 'member';
+  return deps.connectors.exportPackage(optStr(args, 'id', method), {
+    userId: auth.user.id,
+    role,
+  });
 }
 
 export function agentsToolPermissionsGet({ deps, method, args, auth }: ConnectorCall): unknown {

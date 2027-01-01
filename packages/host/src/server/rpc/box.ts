@@ -146,6 +146,6 @@ export async function resetForeverBox({ deps, method, args, auth }: BoxCall): Pr
   deps.auth.assertAgentAccess(auth, id);
   deps.boxManager.setHandoff(id, null);
   deps.boxManager.setScreenSeat(id, 'agent');
-  const st = await deps.boxManager.ensureBox(id);
+  const st = await deps.boxManager.ensureBox(id, { userId: auth.user.id, deviceId: auth.device?.id });
   return { ok: true, status: st };
 }

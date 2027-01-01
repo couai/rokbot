@@ -46,6 +46,7 @@ export const NotificationsDrawer: React.FC = () => {
   const setOpen = useUiStore((s) => s.setNotificationsOpen);
   const pushToast = useUiStore((s) => s.pushToast);
   const lang = useSessionStore((s) => s.lang);
+  const activeAccountId = useSessionStore((s) => s.activeAccount?.id ?? null);
   const notifications = useSessionStore((s) => s.notifications);
   const unreadIds = useSessionStore((s) => s.unreadNotificationIds);
   const unreadCount = useSessionStore((s) => s.unreadNotificationCount);
@@ -68,15 +69,20 @@ export const NotificationsDrawer: React.FC = () => {
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
+    const expectedAccountId = useSessionStore.getState().activeAccount?.id ?? null;
     void loadActivityInbox().catch(() => undefined);
     const bridge = getDesktopBridge();
     if (bridge?.notify?.getPreferences) {
       void bridge.notify
         .getPreferences()
         .then((prefs) => {
+          if (cancelled) return;
+          const session = useSessionStore.getState();
+          if ((session.activeAccount?.id ?? null) !== expectedAccountId) return;
           if (typeof prefs?.enabled === 'boolean') {
-            const cur = useSessionStore.getState().hostSettings;
-            useSessionStore.getState().setHostSettingsLocal({
+            const cur = session.hostSettings;
+            session.setHostSettingsLocal({
               ...cur,
               notifications: { ...cur.notifications, isEnabled: prefs.enabled },
             });
@@ -84,7 +90,10 @@ export const NotificationsDrawer: React.FC = () => {
         })
         .catch(() => undefined);
     }
-  }, [open, loadActivityInbox]);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, loadActivityInbox, activeAccountId]);
 
   const unread = new Set(unreadIds);
   const fail = (err: unknown, fallback: string) =>

@@ -122,6 +122,9 @@ export class WorkerLoop {
     const session = new WorkerSession(this.deps, params, speaker, conv, pinnedModel);
 
     return session.run(async (ctx) => {
+      if (ctx.signal.aborted) {
+        return session.abort(ctx, []);
+      }
       const shouldAdaptRoute =
         !inheritParentRoute && !params.resumeSessionId && !params.pinnedModelOverride && subScenario !== 'computerUse';
       const shouldPreclassifyDomain = !inheritParentRoute;
@@ -198,8 +201,12 @@ export class WorkerLoop {
           attempt: 1,
           summarizer: this.deps.summarizer,
           useLlm: !this.deps.isDemoLlmMode(),
+          signal: ctx.signal,
           streamSummaryFn: this.deps.isDemoLlmMode() ? undefined : (p) => this.deps.summaries.streamSummaryText(p),
         });
+        if (ctx.signal.aborted) {
+          return session.abort(ctx, messages);
+        }
         if (preCompacted) {
           messages.splice(0, messages.length, ...preCompacted.messages);
           this.deps.observations.lastObservedWorkerContext.delete(ctx.subagentId);
@@ -284,8 +291,12 @@ export class WorkerLoop {
             attempt: 1,
             summarizer: this.deps.summarizer,
             useLlm: !this.deps.isDemoLlmMode(),
+            signal: ctx.signal,
             streamSummaryFn: this.deps.isDemoLlmMode() ? undefined : (p) => this.deps.summaries.streamSummaryText(p),
           });
+          if (ctx.signal.aborted) {
+            return session.abort(ctx, messages);
+          }
           if (compacted) {
             clearWorkerContinuation();
             messages.splice(0, messages.length, ...compacted.messages);
@@ -437,8 +448,12 @@ export class WorkerLoop {
               attempt: workerOverflowRetries,
               summarizer: this.deps.summarizer,
               useLlm: !this.deps.isDemoLlmMode(),
+              signal: ctx.signal,
               streamSummaryFn: this.deps.isDemoLlmMode() ? undefined : (p) => this.deps.summaries.streamSummaryText(p),
             });
+            if (ctx.signal.aborted) {
+              return session.abort(ctx, messages);
+            }
             if (compacted) {
               clearWorkerContinuation();
               messages.splice(0, messages.length, ...compacted.messages);

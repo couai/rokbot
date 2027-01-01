@@ -438,6 +438,7 @@ export class TurnDelivery {
       if (ok && (tc.name === 'SendVoiceNote' || tc.name === 'send_voice_note')) {
         const outRec = toolOutcomeRawById.get(tc.id);
         if (outRec?.suppressedSilent === true) {
+          this.workAfterDelivery = false;
           this.endAfterBatch = true;
         } else {
           const spoken = normalizeDeliveredTextForDedupe(String(tc.arguments.text ?? ''));
@@ -483,7 +484,7 @@ export class TurnDelivery {
     if (!this.sentTexts.length && !this.voiceTranscripts.length) return false;
     const norm = normalizeDeliveredTextForDedupe(textAccum);
     if (!norm) return false;
-    if (this.sentTexts.some((s) => s === norm || s.includes(norm))) return true;
+    if (this.sentTexts.some((s) => s === norm || (norm.length >= 24 && s.includes(norm)))) return true;
     if (!this.voiceTranscripts.length) return false;
     const unwrapped = stripVoiceEchoWrapper(norm);
     if (!unwrapped) return true;

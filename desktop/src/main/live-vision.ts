@@ -148,6 +148,7 @@ export class LiveScreenVisionController {
     this.lastRawLen = null;
     this.lastDeliveredNote = null;
     this.lastDeliveredNoteAtMs = null;
+    this.inFlight = false;
     this.inFlightPromise = null;
   }
 
@@ -276,7 +277,9 @@ export class LiveScreenVisionController {
       } catch {
         return { ok: false, images: [], skippedReason: 'capture_failed', frameCount: this.frameCount, capturedAtMs: reqTs };
       } finally {
-        this.inFlight = false;
+        if (myEpoch === this.epoch) {
+          this.inFlight = false;
+        }
         if (this.inFlightPromise === workPromise) {
           this.inFlightPromise = null;
         }

@@ -1,4 +1,5 @@
 import { HybridMemoryEngine } from '../../kernel/engine/memory-engine.js';
+import { toExternalRetainItem } from '../../kernel/engine/memory-manager.js';
 import { getDecryptedEnvForAgent } from '../../storage/vault.js';
 import {
   assertMcpAgentAccess,
@@ -148,6 +149,15 @@ export function createMemoryModule(deps: BuiltinMcpToolDeps): McpModule {
               [],
               true,
             );
+          }
+
+          if (res.item) {
+            void deps.kernel?.memoryManager?.syncLocalMemoryDelta({
+              agentId: scope === 'agent' ? ownerId : undefined,
+              userId: scope === 'user' ? ownerId : auth.user.id,
+              scope,
+              retained: [toExternalRetainItem(res.item)],
+            });
           }
 
           if (scope === 'user') deps.db.clearPromptBaselinesForUser?.(ownerId);

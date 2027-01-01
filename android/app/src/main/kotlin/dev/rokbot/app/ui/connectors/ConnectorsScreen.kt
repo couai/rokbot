@@ -159,6 +159,97 @@ internal fun reconcileSelectedBotId(
     return agents.firstOrNull()?.id.orEmpty()
 }
 
+internal data class BotToolPolicyState(
+    val selectedBotId: String = "",
+    val policy: BotToolPermissions = BotToolPermissions(agentId = selectedBotId),
+    val connectors: List<ConnectorInfo> = emptyList(),
+    val loading: Boolean = false,
+    val savingBotIds: Set<String> = emptySet(),
+    val statusText: String? = null
+) {
+    val saving: Boolean
+        get() = selectedBotId.isNotBlank() && selectedBotId in savingBotIds
+
+    fun selectBot(botId: String): BotToolPolicyState {
+        if (botId == selectedBotId) return this
+        return copy(
+            selectedBotId = botId,
+            policy = BotToolPermissions(agentId = botId),
+            loading = false,
+            statusText = null
+        )
+    }
+
+    fun beginLoad(targetBotId: String): BotToolPolicyState {
+        if (targetBotId.isBlank() || targetBotId != selectedBotId) return this
+        return copy(loading = true, statusText = null)
+    }
+
+    fun completeLoad(
+        targetBotId: String,
+        permsResult: Result<BotToolPermissions>,
+        connectorsResult: Result<List<ConnectorInfo>>
+    ): BotToolPolicyState {
+        val nextConnectors = connectorsResult.getOrNull()?.filter { it.installed } ?: connectors
+        if (targetBotId != selectedBotId) {
+            return copy(connectors = nextConnectors)
+        }
+        return copy(
+            policy = permsResult.getOrNull() ?: policy,
+            connectors = nextConnectors,
+            loading = false
+        )
+    }
+
+    fun finishLoadIfCurrent(targetBotId: String): BotToolPolicyState {
+        if (targetBotId != selectedBotId || !loading) return this
+        return copy(loading = false)
+    }
+
+    fun clearLoadingOnCollapse(): BotToolPolicyState {
+        return if (loading) copy(loading = false) else this
+    }
+
+    fun beginSave(targetBotId: String, nextPolicy: BotToolPermissions): BotToolPolicyState {
+        if (targetBotId.isBlank() || targetBotId != selectedBotId || targetBotId in savingBotIds) {
+            return this
+        }
+        return copy(
+            policy = nextPolicy,
+            savingBotIds = savingBotIds + targetBotId
+        )
+    }
+
+    fun completeSave(
+        targetBotId: String,
+        previousPolicy: BotToolPermissions,
+        result: Result<BotToolPermissions>,
+        successLabel: String,
+        failureFallback: String
+    ): BotToolPolicyState {
+        val nextSavingBotIds = savingBotIds - targetBotId
+        if (targetBotId != selectedBotId) {
+            return copy(savingBotIds = nextSavingBotIds)
+        }
+        return result.fold(
+            onSuccess = { saved ->
+                copy(
+                    policy = saved,
+                    savingBotIds = nextSavingBotIds,
+                    statusText = successLabel
+                )
+            },
+            onFailure = { err ->
+                copy(
+                    policy = previousPolicy,
+                    savingBotIds = nextSavingBotIds,
+                    statusText = err.message ?: failureFallback
+                )
+            }
+        )
+    }
+}
+
 @Composable
 private fun BotToolPolicyDock(
     repository: ChatRepository,
@@ -172,61 +263,67 @@ private fun BotToolPolicyDock(
     val haptics = rememberRokBotHaptics()
 
     var expanded by remember(initialAgentId) { mutableStateOf(!initialAgentId.isNullOrBlank()) }
-    var selectedBotId by remember(initialAgentId) {
-        mutableStateOf(
-            initialAgentId?.takeIf { it.isNotBlank() }
-                ?: agents.firstOrNull()?.id.orEmpty()
-        )
+    val initialBotId = initialAgentId?.takeIf { it.isNotBlank() } ?: agents.firstOrNull()?.id.orEmpty()
+    var policyState by remember(initialAgentId) {
+        mutableStateOf(BotToolPolicyState(selectedBotId = initialBotId))
     }
-    LaunchedEffect(agents, initialAgentId) {
-        val next = reconcileSelectedBotId(selectedBotId, initialAgentId, agents)
-        if (next != selectedBotId) {
-            selectedBotId = next
-        }
-    }
-    var policy by remember(selectedBotId) {
-        mutableStateOf(BotToolPermissions(agentId = selectedBotId))
-    }
-    var connectors by remember { mutableStateOf<List<ConnectorInfo>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
-    var saving by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf<String?>(null) }
+    val selectedBotId = policyState.selectedBotId
+    val policy = policyState.policy
+    val connectors = policyState.connectors
+    val loading = policyState.loading
+    val saving = policyState.saving
+    val statusText = policyState.statusText
 
-    fun loadPolicyAndConnectors(agentId: String) {
-        if (agentId.isBlank()) return
-        scope.launch {
-            loading = true
-            statusText = null
-            val permsRes = runCatching { repository.api.getBotToolPermissions(agentId) }
-            val connRes = runCatching { repository.api.listConnectorsStrict(context) }
-            permsRes.onSuccess { policy = it }
-            connRes.onSuccess { connectors = it.filter { c -> c.installed } }
-            loading = false
+    LaunchedEffect(agents, initialAgentId) {
+        val next = reconcileSelectedBotId(policyState.selectedBotId, initialAgentId, agents)
+        if (next != policyState.selectedBotId) {
+            policyState = policyState.selectBot(next)
         }
     }
 
     LaunchedEffect(selectedBotId, expanded) {
         if (expanded && selectedBotId.isNotBlank()) {
-            loadPolicyAndConnectors(selectedBotId)
+            val targetBotId = selectedBotId
+            policyState = policyState.beginLoad(targetBotId)
+            try {
+                val permsRes = try {
+                    Result.success(repository.api.getBotToolPermissions(targetBotId))
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                val connRes = try {
+                    Result.success(repository.api.listConnectorsStrict(context))
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                policyState = policyState.completeLoad(targetBotId, permsRes, connRes)
+            } finally {
+                policyState = policyState.finishLoadIfCurrent(targetBotId)
+            }
+        } else {
+            policyState = policyState.clearLoadingOnCollapse()
         }
     }
 
     fun persistPolicy(next: BotToolPermissions, label: String) {
-        if (selectedBotId.isBlank() || saving) return
-        val previous = policy
-        policy = next
-        saving = true
+        val targetBotId = policyState.selectedBotId
+        if (targetBotId.isBlank() || targetBotId in policyState.savingBotIds) return
+        val previous = policyState.policy
+        policyState = policyState.beginSave(targetBotId, next)
         haptics.tick()
         scope.launch {
-            val saved = runCatching { repository.api.putBotToolPermissions(selectedBotId, next) }
-            saving = false
-            saved.onSuccess {
-                policy = it
-                statusText = label
-            }.onFailure { err ->
-                policy = previous
-                statusText = err.message ?: if (isZh) "策略保存失败" else "Failed to save policy"
-            }
+            val saved = runCatching { repository.api.putBotToolPermissions(targetBotId, next) }
+            policyState = policyState.completeSave(
+                targetBotId = targetBotId,
+                previousPolicy = previous,
+                result = saved,
+                successLabel = label,
+                failureFallback = if (isZh) "策略保存失败" else "Failed to save policy"
+            )
         }
     }
 
@@ -311,7 +408,7 @@ private fun BotToolPolicyDock(
                                     selected = bot.id == selectedBotId,
                                     onClick = {
                                         haptics.tick()
-                                        selectedBotId = bot.id
+                                        policyState = policyState.selectBot(bot.id)
                                     },
                                     label = { Text(bot.name, fontSize = 12.sp, maxLines = 1) },
                                     shape = RoundedCornerShape(RokBotRadius.pill)

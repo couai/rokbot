@@ -244,8 +244,18 @@ export const AutoReviewSettingsPanel: React.FC = () => {
     allowInstructions: [],
     blockInstructions: [],
   };
-  const [allowText, setAllowText] = useState(ar.allowInstructions.join('\n'));
-  const [blockText, setBlockText] = useState(ar.blockInstructions.join('\n'));
+  const allowRulesJoined = ar.allowInstructions.join('\n');
+  const blockRulesJoined = ar.blockInstructions.join('\n');
+  const [allowText, setAllowText] = useState(allowRulesJoined);
+  const [blockText, setBlockText] = useState(blockRulesJoined);
+
+  useEffect(() => {
+    setAllowText(allowRulesJoined);
+  }, [allowRulesJoined]);
+
+  useEffect(() => {
+    setBlockText(blockRulesJoined);
+  }, [blockRulesJoined]);
   const [standingGrants, setStandingGrants] = useState<LocalToolStandingGrant[]>([]);
   const bridge = getDesktopBridge();
 
@@ -2265,7 +2275,7 @@ export const ComputersSettingsPanel: React.FC = () => {
   const openLightbox = useUiStore((s) => s.openLightbox);
   const openWorkbenchTab = useUiStore((s) => s.openWorkbenchTab);
   const pushToast = useUiStore((s) => s.pushToast);
-  const { runtime: pluginRuntime } = usePluginRuntime();
+  const { runtime: pluginRuntime } = usePluginRuntime(undefined, { trackLoading: false });
   const agyRemoteEnabled = isPluginEnabledInRuntime(pluginRuntime, 'agy-remote');
   const codingWorkbenchEnabled = isPluginEnabledInRuntime(pluginRuntime, 'coding-workbench');
   const [computers, setComputers] = useState<ComputerNodeInfo[]>([]);

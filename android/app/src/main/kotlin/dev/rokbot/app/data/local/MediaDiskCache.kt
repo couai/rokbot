@@ -255,4 +255,23 @@ object MediaDiskCache {
             return cache
         }
     }
+
+    @OptIn(UnstableApi::class)
+    fun clearAll(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        synchronized(videoCacheLock) {
+            videoCacheInstance?.let { cache ->
+                runCatching {
+                    cache.keys.toList().forEach { key ->
+                        cache.removeResource(key)
+                    }
+                }
+                runCatching { cache.release() }
+            }
+            videoCacheInstance = null
+        }
+        runCatching { imagesDir(appCtx).deleteRecursively() }
+        runCatching { postersDir(appCtx).deleteRecursively() }
+        runCatching { videoDir(appCtx).deleteRecursively() }
+    }
 }

@@ -518,6 +518,7 @@ describe('Wave 39A P0/P1 fixes', () => {
             name: 'cached_tool_ro',
             description: 'Read only cached tool',
             readOnlyHint: true,
+            handler: { op: 'state.get', key: 'cached_ro' },
             parameters: { type: 'object', properties: {} },
           },
         ],

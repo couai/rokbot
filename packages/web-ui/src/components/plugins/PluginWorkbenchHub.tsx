@@ -23,8 +23,15 @@ import {
   type I18nText,
   type PluginWorkbenchTabItem,
 } from '@/transport';
-import { parseSafePluginDrawerUrl, resolvePluginPanelUrl, usePluginRuntime } from './PluginSlotRenderer';
-import { usePluginIframeBridge } from './usePluginIframeBridge';
+import {
+  isLoopbackHttpUrl,
+  openResolvedPluginUrlExternally,
+  parseSafePluginDrawerUrl,
+  resolvePluginPanelTarget,
+  resolvePluginPanelUrl,
+  usePluginRuntime,
+} from './PluginSlotRenderer';
+import { isTrustedPluginBridgeUrl, usePluginIframeBridge } from './usePluginIframeBridge';
 
 function tI18n(text: I18nText | string | undefined, lang: Lang): string {
   if (!text) return '';
@@ -56,13 +63,31 @@ function mergeWorkbenchUiUrl(
     lang: 'en' | 'zh';
     machineId?: string;
     ticket?: string;
+    hostGatewayUrl?: string | null;
   },
 ): string {
-  const [withoutHash = '', hash = ''] = baseUrl.split('#');
+  const isFirstPartyPluginId = opts.pluginId === 'agy-remote' || opts.pluginId === 'coding-workbench';
+  const safeBase = parseSafePluginDrawerUrl(baseUrl);
+  if (!safeBase) return '';
+  if (isFirstPartyPluginId && !isTrustedPluginBridgeUrl(safeBase.safeUrl, opts.hostGatewayUrl)) {
+    return '';
+  }
+  const [withoutHash = '', hash = ''] = safeBase.safeUrl.split('#');
   const qIndex = withoutHash.indexOf('?');
+  let originPrefix = '';
   let pathname = qIndex >= 0 ? withoutHash.slice(0, qIndex) : withoutHash;
+  if (/^https?:\/\//i.test(pathname)) {
+    try {
+      const parsed = new URL(pathname);
+      originPrefix = parsed.origin;
+      pathname = parsed.pathname;
+    } catch {
+      return '';
+    }
+  }
   const params = new URLSearchParams(qIndex >= 0 ? withoutHash.slice(qIndex + 1) : '');
   if (opts.subPath && opts.subPath.startsWith('/') && !opts.subPath.startsWith('//')) {
+    if (opts.subPath.split('/').some((seg) => seg === '..')) return '';
     pathname = opts.subPath;
   } else if (opts.conversationId && !/\/c\//.test(pathname)) {
     pathname = `${pathname.replace(/\/+$/, '')}/c/${encodeURIComponent(opts.conversationId)}`;
@@ -79,7 +104,13 @@ function mergeWorkbenchUiUrl(
   if (opts.machineId) params.set('machine', opts.machineId);
   if (opts.ticket) params.set('ticket', opts.ticket);
   const qs = params.toString();
-  return `${pathname}${qs ? `?${qs}` : ''}${hash ? `#${hash}` : ''}`;
+  const merged = `${originPrefix}${pathname}${qs ? `?${qs}` : ''}${hash ? `#${hash}` : ''}`;
+  const safeMerged = parseSafePluginDrawerUrl(merged);
+  if (!safeMerged) return '';
+  if (isFirstPartyPluginId && !isTrustedPluginBridgeUrl(safeMerged.safeUrl, opts.hostGatewayUrl)) {
+    return '';
+  }
+  return safeMerged.safeUrl;
 }
 
 function renderTabIcon(icon?: string): React.ReactNode {
@@ -130,9 +161,14 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
 }) => {
   const openSettings = useUiStore((s) => s.openSettings);
   const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
+  const activeGatewayUrl = useSessionStore((s) => s.activeAccount?.gatewayUrl ?? null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const lastLoadedTargetRef = useRef<string>('');
-  const [resolvedUrl, setResolvedUrl] = useState<string>('');
+  const loadGenRef = useRef(0);
+  const [resolvedTarget, setResolvedTarget] = useState<{
+    url: string;
+    resolvedByPluginUiUrl: boolean;
+  }>({ url: '', resolvedByPluginUiUrl: false });
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const themeRef = useRef<'light' | 'dark'>(effectiveTheme);
@@ -142,13 +178,29 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
 
   const pluginId = tab.pluginId;
   const parsedResolvedUrl = useMemo(
-    () => (resolvedUrl ? parseSafePluginDrawerUrl(resolvedUrl) : null),
-    [resolvedUrl],
+    () => (resolvedTarget.url ? parseSafePluginDrawerUrl(resolvedTarget.url) : null),
+    [resolvedTarget.url],
+  );
+  const hasTrustedInteractiveOrigin = Boolean(
+    parsedResolvedUrl &&
+      (isTrustedPluginBridgeUrl(parsedResolvedUrl.safeUrl, activeGatewayUrl) ||
+        (resolvedTarget.resolvedByPluginUiUrl && isLoopbackHttpUrl(parsedResolvedUrl.safeUrl))),
   );
   const isFirstPartyInteractiveApp = Boolean(
     parsedResolvedUrl &&
+      hasTrustedInteractiveOrigin &&
       ((pluginId === 'agy-remote' && parsedResolvedUrl.pathname.startsWith('/plugins/agy-remote/')) ||
         (pluginId === 'coding-workbench' && parsedResolvedUrl.pathname.startsWith('/plugins/coding-workbench/'))),
+  );
+  const iframeSandbox = isFirstPartyInteractiveApp
+    ? 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-storage-access-by-user-activation'
+    : 'allow-scripts allow-forms';
+  const allowsSameOriginSandbox = iframeSandbox.split(/\s+/).includes('allow-same-origin');
+  const isTrustedBridgeTarget = Boolean(
+    pluginId &&
+      parsedResolvedUrl &&
+      !isFirstPartyInteractiveApp &&
+      isTrustedPluginBridgeUrl(parsedResolvedUrl.safeUrl, activeGatewayUrl),
   );
   usePluginIframeBridge({
     iframeRef,
@@ -156,24 +208,31 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
     agentId: selectedAgentId,
     theme: effectiveTheme,
     lang,
-    enabled: Boolean(pluginId && parsedResolvedUrl && !isFirstPartyInteractiveApp),
+    enabled: isTrustedBridgeTarget,
+    iframeUrl: parsedResolvedUrl?.safeUrl ?? null,
+    hostGatewayUrl: activeGatewayUrl,
   });
   const basePath = getTabBasePath(tab);
   const queryKey = useMemo(() => JSON.stringify(query ?? null), [query]);
-  const targetKey = `${pluginId}|${basePath}|${machineId ?? ''}|${conversationId ?? ''}|${projectId ?? ''}|${subPath ?? ''}|${queryKey}|${navNonce ?? 0}|${reloadNonce}`;
+  const targetKey = `${pluginId}|${basePath}|${activeGatewayUrl ?? ''}|${machineId ?? ''}|${conversationId ?? ''}|${projectId ?? ''}|${subPath ?? ''}|${queryKey}|${navNonce ?? 0}|${reloadNonce}`;
   const promptRef = useRef<{ prompt?: string; handoffId?: string; nonce?: number }>({});
   promptRef.current = { prompt, handoffId, nonce: promptNonce };
 
   const resolvePostMessageOrigin = useCallback((): string => {
+    if (!allowsSameOriginSandbox) return '*';
     try {
       const target = parsedResolvedUrl?.safeUrl || window.location.href;
-      return new URL(target, window.location.href).origin;
+      const origin = new URL(target, window.location.href).origin;
+      return origin && origin !== 'null' ? origin : '*';
     } catch {
-      return window.location.origin;
+      return window.location.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : '*';
     }
-  }, [parsedResolvedUrl]);
+  }, [allowsSameOriginSandbox, parsedResolvedUrl]);
 
   const postPrefillPrompt = useCallback(() => {
+    if (!hasTrustedInteractiveOrigin) return;
     const p = promptRef.current;
     if (!p.prompt && !p.handoffId) return;
     try {
@@ -189,13 +248,14 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
     } catch {
       // ignore cross-origin postMessage restrictions
     }
-  }, [resolvePostMessageOrigin]);
+  }, [hasTrustedInteractiveOrigin, resolvePostMessageOrigin]);
 
   const loadUrl = useCallback(
     async (force = false) => {
       if (waitForReady) return;
       if (!force && lastLoadedTargetRef.current === targetKey) return;
       lastLoadedTargetRef.current = targetKey;
+      const myGen = ++loadGenRef.current;
       setLoading(true);
       setErrorMsg(null);
       const parsedQuery = queryKey !== 'null' ? (JSON.parse(queryKey) as Record<string, string>) : undefined;
@@ -205,26 +265,47 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
         initialQuery.prompt = promptRef.current.prompt;
       }
       const hasInitialQuery = Object.keys(initialQuery).length > 0 ? initialQuery : undefined;
+      const failClosed = () => {
+        setResolvedTarget({ url: '', resolvedByPluginUiUrl: false });
+        setLoading(false);
+        setErrorMsg(
+          bi('无效或不安全的插件地址', 'Invalid or unsafe plugin URL', langRef.current),
+        );
+      };
+      const isFirstPartyPlugin = pluginId === 'agy-remote' || pluginId === 'coding-workbench';
       const applyResolvedTarget = async (rawCandidate: string) => {
-        if (!parseSafePluginDrawerUrl(rawCandidate)) {
-          setResolvedUrl('');
-          setLoading(false);
-          setErrorMsg(
-            bi('无效或不安全的插件地址', 'Invalid or unsafe plugin URL', langRef.current),
-          );
+        if (loadGenRef.current !== myGen) return;
+        const parsedCandidate = parseSafePluginDrawerUrl(rawCandidate);
+        if (!parsedCandidate) {
+          failClosed();
           return;
         }
-        const resolved = await resolvePluginPanelUrl(rawCandidate);
-        const parsedResolved = parseSafePluginDrawerUrl(resolved);
+        if (isFirstPartyPlugin && !isTrustedPluginBridgeUrl(parsedCandidate.safeUrl, activeGatewayUrl)) {
+          failClosed();
+          return;
+        }
+        const target = await resolvePluginPanelTarget(parsedCandidate.safeUrl, {
+          hostGatewayUrl: activeGatewayUrl,
+          allowOpaqueExternal: !isFirstPartyPlugin,
+        });
+        if (loadGenRef.current !== myGen) return;
+        const parsedResolved = parseSafePluginDrawerUrl(target.url);
         if (!parsedResolved) {
-          setResolvedUrl('');
-          setLoading(false);
-          setErrorMsg(
-            bi('无效或不安全的插件地址', 'Invalid or unsafe plugin URL', langRef.current),
-          );
+          failClosed();
           return;
         }
-        setResolvedUrl(parsedResolved.safeUrl);
+        if (
+          isFirstPartyPlugin &&
+          !target.resolvedByPluginUiUrl &&
+          !isTrustedPluginBridgeUrl(parsedResolved.safeUrl, activeGatewayUrl)
+        ) {
+          failClosed();
+          return;
+        }
+        setResolvedTarget({
+          url: parsedResolved.safeUrl,
+          resolvedByPluginUiUrl: target.resolvedByPluginUiUrl,
+        });
       };
       try {
         const ticketRes = await api.issuePluginUiTicket(pluginId);
@@ -238,11 +319,13 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
           lang: langRef.current === 'en' ? 'en' : 'zh',
           machineId,
           ticket: ticketRes.ticket || undefined,
+          hostGatewayUrl: activeGatewayUrl,
         });
         await applyResolvedTarget(rawTarget);
       } catch (err) {
+        if (loadGenRef.current !== myGen) return;
         if (isUnavailableWorkbenchError(err)) {
-          setResolvedUrl('');
+          setResolvedTarget({ url: '', resolvedByPluginUiUrl: false });
           setLoading(false);
           setErrorMsg(
             bi(
@@ -262,11 +345,12 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
           theme: themeRef.current,
           lang: langRef.current === 'en' ? 'en' : 'zh',
           machineId,
+          hostGatewayUrl: activeGatewayUrl,
         });
         await applyResolvedTarget(rawUrl);
       }
     },
-    [basePath, conversationId, machineId, pluginId, projectId, queryKey, subPath, targetKey, waitForReady],
+    [activeGatewayUrl, basePath, conversationId, machineId, pluginId, projectId, queryKey, subPath, targetKey, waitForReady],
   );
 
   useEffect(() => {
@@ -343,13 +427,12 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
               ref={iframeRef}
               src={parsedResolvedUrl.safeUrl}
               title={tI18n(tab.title, lang)}
+              sandbox={iframeSandbox}
               {...(isFirstPartyInteractiveApp
                 ? {
                     allow: 'clipboard-read; clipboard-write; microphone; camera; fullscreen',
-                    sandbox:
-                      'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-storage-access-by-user-activation',
                   }
-                : { sandbox: 'allow-scripts allow-forms' })}
+                : {})}
               onLoad={() => {
                 setLoading(false);
                 try {
@@ -496,6 +579,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
   >([]);
   const [selectedWbMachineId, setSelectedWbMachineId] = useState<string>('');
   const lastParamMachineRef = useRef<string | undefined>(undefined);
+  const lastWbParamMachineRef = useRef<string | undefined>(undefined);
   const [reloadCounter, setReloadCounter] = useState<Record<string, number>>({});
   const [caffeinateBusy, setCaffeinateBusy] = useState(false);
 
@@ -547,7 +631,18 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
         if (cancelled) return;
         setWbMachines(list);
         const paramMachine = initialMachineId || workbenchParams['coding-workbench']?.machineId;
-        setSelectedWbMachineId((prev) => prev || paramMachine || list[0]?.machineId || '');
+        if (paramMachine && paramMachine !== lastWbParamMachineRef.current) {
+          lastWbParamMachineRef.current = paramMachine;
+          setSelectedWbMachineId(paramMachine);
+        } else {
+          setSelectedWbMachineId((prev) => {
+            if (prev && list.some((m) => m.machineId === prev)) return prev;
+            if (paramMachine && (list.length === 0 || list.some((m) => m.machineId === paramMachine))) {
+              return paramMachine;
+            }
+            return list[0]?.machineId || '';
+          });
+        }
       })
       .catch(() => {
         if (!cancelled) setWbMachines([]);
@@ -603,6 +698,17 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
     }
   }, [effectiveActiveTabId, workbenchParams]);
 
+  // Sync coding-workbench deep-link / handoff machineId when it changes
+  useEffect(() => {
+    const pm = initialMachineId || workbenchParams['coding-workbench']?.machineId;
+    if (pm && pm !== lastWbParamMachineRef.current) {
+      lastWbParamMachineRef.current = pm;
+      setSelectedWbMachineId(pm);
+    } else if (!pm) {
+      lastWbParamMachineRef.current = undefined;
+    }
+  }, [initialMachineId, workbenchParams]);
+
   const handleToggleCaffeinate = async () => {
     if (caffeinateBusy) return;
     setCaffeinateBusy(true);
@@ -651,6 +757,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
         : activeTab.pluginId === 'coding-workbench'
           ? selectedWbMachineId || activeParams?.machineId
           : activeParams?.machineId;
+    const activeGatewayUrl = useSessionStore.getState().activeAccount?.gatewayUrl ?? null;
     const mergeOpts = {
       pluginId: activeTab.pluginId,
       conversationId: activeParams?.conversationId,
@@ -660,24 +767,19 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
       theme: effectiveTheme,
       lang: (lang === 'en' ? 'en' : 'zh') as 'en' | 'zh',
       machineId: effectiveMachineId,
+      hostGatewayUrl: activeGatewayUrl,
     };
-    try {
-      const ticketRes = await api.issuePluginUiTicket(activeTab.pluginId);
-      const rawUrl = mergeWorkbenchUiUrl(ticketRes.uiUrl || basePath, {
-        ...mergeOpts,
-        ticket: ticketRes.ticket || undefined,
-      });
-      if (!parseSafePluginDrawerUrl(rawUrl)) return;
-      const url = await resolvePluginPanelUrl(rawUrl);
-      const safe = parseSafePluginDrawerUrl(url);
-      if (safe) window.open(safe.safeUrl, '_blank', 'noopener,noreferrer');
-    } catch {
-      const rawUrl = mergeWorkbenchUiUrl(basePath, mergeOpts);
-      if (!parseSafePluginDrawerUrl(rawUrl)) return;
-      const url = await resolvePluginPanelUrl(rawUrl);
-      const safe = parseSafePluginDrawerUrl(url);
-      if (safe) window.open(safe.safeUrl, '_blank', 'noopener,noreferrer');
-    }
+    await openResolvedPluginUrlExternally(async () => {
+      try {
+        const ticketRes = await api.issuePluginUiTicket(activeTab.pluginId);
+        return mergeWorkbenchUiUrl(ticketRes.uiUrl || basePath, {
+          ...mergeOpts,
+          ticket: ticketRes.ticket || undefined,
+        });
+      } catch {
+        return mergeWorkbenchUiUrl(basePath, mergeOpts);
+      }
+    });
   };
 
   const isVisible = isStandalone || workspaceMode === 'workbench';
@@ -817,10 +919,17 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
               type="button"
               data-testid="workbench-popout-btn"
               onClick={() => {
+                const activeParams = workbenchParams[activeTab.id];
+                const popoutMachineId =
+                  activeTab.pluginId === 'agy-remote'
+                    ? selectedMachineId || activeParams?.machineId
+                    : activeTab.pluginId === 'coding-workbench'
+                      ? selectedWbMachineId || activeParams?.machineId
+                      : activeParams?.machineId;
                 void desktopPopoutFn(activeTab.id, {
                   title: tI18n(activeTab.title, lang),
                   alwaysOnTop: true,
-                  machineId: selectedMachineId || undefined,
+                  machineId: popoutMachineId || undefined,
                 }).then((ok) => {
                   if (ok) closeWorkbench();
                 });
@@ -947,7 +1056,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
                 onOpenPort={(p) => {
                   const lanPath = p.url?.startsWith('/__lan/') ? p.url : `/__lan/127.0.0.1:${p.port}/`;
                   const targetMachine = selectedMachineId || params?.machineId;
-                  const openWithTicket = async () => {
+                  void openResolvedPluginUrlExternally(async () => {
                     let ticket: string | undefined;
                     try {
                       const ticketRes = await api.issuePluginUiTicket('agy-remote');
@@ -959,13 +1068,8 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
                     if (targetMachine) qs.set('machine', targetMachine);
                     if (ticket) qs.set('ticket', ticket);
                     const suffix = qs.toString();
-                    const targetUrl = `/plugins/agy-remote${lanPath}${suffix ? `${lanPath.includes('?') ? '&' : '?'}${suffix}` : ''}`;
-                    if (!parseSafePluginDrawerUrl(targetUrl)) return;
-                    const url = await resolvePluginPanelUrl(targetUrl);
-                    const safe = parseSafePluginDrawerUrl(url);
-                    if (safe) window.open(safe.safeUrl, '_blank', 'noopener,noreferrer');
-                  };
-                  void openWithTicket();
+                    return `/plugins/agy-remote${lanPath}${suffix ? `${lanPath.includes('?') ? '&' : '?'}${suffix}` : ''}`;
+                  });
                 }}
               />
             );

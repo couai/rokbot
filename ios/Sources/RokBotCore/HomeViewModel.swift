@@ -175,6 +175,8 @@ public final class HomeViewModel {
         searchMediaCoverage = nil
         searchMediaContinuation = nil
         pendingJumpEntryId = nil
+        lastLiveActivitySig = 0
+        liveActivitySyncRevision &+= 1
     }
 
     public func setUnreadFilter(_ filter: HomeUnreadFilter) {

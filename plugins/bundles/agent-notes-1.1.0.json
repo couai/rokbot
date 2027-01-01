@@ -1,0 +1,140 @@
+{
+  "manifest": {
+    "id": "agent-notes",
+    "apiVersion": 3,
+    "name": {
+      "zh": "Bot 便签",
+      "en": "Agent Notes"
+    },
+    "description": {
+      "zh": "零服务端代码的声明式插件示例：基于 plugin_state 持久化每个 Bot 的私有便签。",
+      "en": "Zero-code declarative plugin example storing per-Bot notes in isolated plugin_state."
+    },
+    "version": "1.1.0",
+    "author": "RokBot",
+    "category": "productivity",
+    "icon": "sticky-note",
+    "permissions": [
+      "state:read",
+      "state:write"
+    ],
+    "ui": {
+      "entry": "ui/index.html",
+      "title": {
+        "zh": "Bot 便签",
+        "en": "Agent Notes"
+      },
+      "slots": [
+        {
+          "id": "agent-notes-btn",
+          "slot": "chat.composer.actions",
+          "kind": "button",
+          "title": {
+            "zh": "便签",
+            "en": "Notes"
+          },
+          "actionId": "open-notes",
+          "icon": "sparkles"
+        }
+      ]
+    },
+    "actions": [
+      {
+        "id": "open-notes",
+        "title": {
+          "zh": "打开 Bot 便签",
+          "en": "Open Agent Notes"
+        },
+        "openPanel": true
+      }
+    ],
+    "tools": [
+      {
+        "name": "agent_notes_list",
+        "description": "List saved notes for the current Bot.",
+        "readOnlyHint": true,
+        "parameters": {
+          "type": "object",
+          "properties": {}
+        },
+        "handler": {
+          "op": "state.get",
+          "key": "notes",
+          "scope": "agent"
+        }
+      },
+      {
+        "name": "agent_notes_add",
+        "description": "Append a note to the current Bot's persistent notes list.",
+        "readOnlyHint": false,
+        "parameters": {
+          "type": "object",
+          "required": [
+            "text"
+          ],
+          "properties": {
+            "text": {
+              "type": "string",
+              "description": "Note content"
+            },
+            "tag": {
+              "type": "string",
+              "description": "Optional short tag"
+            }
+          }
+        },
+        "handler": {
+          "op": "state.append",
+          "key": "notes",
+          "scope": "agent",
+          "maxItems": 200
+        }
+      },
+      {
+        "name": "agent_notes_remove",
+        "description": "Remove a note by id or index from the current Bot's notes list.",
+        "readOnlyHint": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "Note id"
+            },
+            "index": {
+              "type": "number",
+              "description": "Zero-based index"
+            }
+          }
+        },
+        "handler": {
+          "op": "state.remove_item",
+          "key": "notes",
+          "scope": "agent"
+        }
+      }
+    ]
+  },
+  "files": [
+    {
+      "path": "rokbot-plugin.json",
+      "encoding": "utf8",
+      "content": "{\n  \"id\": \"agent-notes\",\n  \"apiVersion\": 3,\n  \"name\": {\n    \"zh\": \"Bot 便签\",\n    \"en\": \"Agent Notes\"\n  },\n  \"description\": {\n    \"zh\": \"零服务端代码的声明式插件示例：基于 plugin_state 持久化每个 Bot 的私有便签。\",\n    \"en\": \"Zero-code declarative plugin example storing per-Bot notes in isolated plugin_state.\"\n  },\n  \"version\": \"1.1.0\",\n  \"author\": \"RokBot\",\n  \"category\": \"productivity\",\n  \"icon\": \"sticky-note\",\n  \"permissions\": [\"state:read\", \"state:write\"],\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"Bot 便签\",\n      \"en\": \"Agent Notes\"\n    },\n    \"slots\": [\n      {\n        \"id\": \"agent-notes-btn\",\n        \"slot\": \"chat.composer.actions\",\n        \"kind\": \"button\",\n        \"title\": {\n          \"zh\": \"便签\",\n          \"en\": \"Notes\"\n        },\n        \"actionId\": \"open-notes\",\n        \"icon\": \"sparkles\"\n      }\n    ]\n  },\n  \"actions\": [\n    {\n      \"id\": \"open-notes\",\n      \"title\": {\n        \"zh\": \"打开 Bot 便签\",\n        \"en\": \"Open Agent Notes\"\n      },\n      \"openPanel\": true\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"agent_notes_list\",\n      \"description\": \"List saved notes for the current Bot.\",\n      \"readOnlyHint\": true,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      },\n      \"handler\": {\n        \"op\": \"state.get\",\n        \"key\": \"notes\",\n        \"scope\": \"agent\"\n      }\n    },\n    {\n      \"name\": \"agent_notes_add\",\n      \"description\": \"Append a note to the current Bot's persistent notes list.\",\n      \"readOnlyHint\": false,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"required\": [\"text\"],\n        \"properties\": {\n          \"text\": { \"type\": \"string\", \"description\": \"Note content\" },\n          \"tag\": { \"type\": \"string\", \"description\": \"Optional short tag\" }\n        }\n      },\n      \"handler\": {\n        \"op\": \"state.append\",\n        \"key\": \"notes\",\n        \"scope\": \"agent\",\n        \"maxItems\": 200\n      }\n    },\n    {\n      \"name\": \"agent_notes_remove\",\n      \"description\": \"Remove a note by id or index from the current Bot's notes list.\",\n      \"readOnlyHint\": false,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"id\": { \"type\": \"string\", \"description\": \"Note id\" },\n          \"index\": { \"type\": \"number\", \"description\": \"Zero-based index\" }\n        }\n      },\n      \"handler\": {\n        \"op\": \"state.remove_item\",\n        \"key\": \"notes\",\n        \"scope\": \"agent\"\n      }\n    }\n  ]\n}\n"
+    },
+    {
+      "path": "ui/app.css",
+      "encoding": "utf8",
+      "content": "body {\n  margin: 0;\n  font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif;\n  background: #ffffff;\n  color: #111827;\n}\n.notes-shell {\n  padding: 16px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n.notes-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n}\n.notes-header h1 {\n  font-size: 16px;\n  margin: 0;\n}\n.notes-scope {\n  font-size: 11px;\n  font-family: monospace;\n  color: #6b7280;\n}\n.note-form {\n  display: flex;\n  gap: 8px;\n}\n.note-form input {\n  flex: 1;\n  padding: 8px 10px;\n  border: 1px solid #d1d5db;\n  border-radius: 8px;\n  font-size: 13px;\n}\n.note-form button {\n  padding: 8px 14px;\n  border: 0;\n  border-radius: 8px;\n  background: #111827;\n  color: #ffffff;\n  font-size: 13px;\n  cursor: pointer;\n}\n.notes-status {\n  font-size: 12px;\n  color: #dc2626;\n}\n.notes-list {\n  list-style: none;\n  margin: 0;\n  padding: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.note-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 8px 10px;\n  border-radius: 8px;\n  background: #f3f4f6;\n  font-size: 13px;\n}\n.note-row button {\n  border: 0;\n  background: transparent;\n  color: #6b7280;\n  font-size: 12px;\n  cursor: pointer;\n}\n.notes-empty {\n  color: #6b7280;\n  font-size: 13px;\n}\n"
+    },
+    {
+      "path": "ui/app.js",
+      "encoding": "utf8",
+      "content": "(() => {\n  let reqSeq = 0;\n  const pending = new Map();\n  let currentAgentId = null;\n\n  function callHost(method, params) {\n    return new Promise((resolve, reject) => {\n      const id = `an-${++reqSeq}`;\n      pending.set(id, { resolve, reject });\n      window.parent.postMessage({ type: 'rokbot:plugin:request', id, method, params }, '*');\n      setTimeout(() => {\n        if (pending.has(id)) {\n          pending.delete(id);\n          reject(new Error('Bridge request timed out'));\n        }\n      }, 10000);\n    });\n  }\n\n  window.addEventListener('message', (event) => {\n    const data = event.data;\n    if (!data || data.type !== 'rokbot:plugin:response' || !pending.has(data.id)) return;\n    const entry = pending.get(data.id);\n    pending.delete(data.id);\n    if (data.ok) entry.resolve(data.result);\n    else entry.reject(new Error(data.error || 'Unknown error'));\n  });\n\n  const listEl = document.getElementById('notes-list');\n  const statusEl = document.getElementById('status');\n  const scopeEl = document.getElementById('scope-label');\n  const formEl = document.getElementById('note-form');\n  const inputEl = document.getElementById('note-input');\n\n  function stateOpts() {\n    return currentAgentId ? { scope: 'agent', agentId: currentAgentId } : { scope: 'user' };\n  }\n\n  function render(items) {\n    listEl.innerHTML = '';\n    if (!Array.isArray(items) || items.length === 0) {\n      const empty = document.createElement('li');\n      empty.className = 'notes-empty';\n      empty.textContent = 'No notes yet.';\n      listEl.appendChild(empty);\n      return;\n    }\n    items.forEach((item, idx) => {\n      const li = document.createElement('li');\n      li.className = 'note-row';\n      const span = document.createElement('span');\n      span.textContent = typeof item === 'object' && item && item.text ? item.text : String(item);\n      const btn = document.createElement('button');\n      btn.type = 'button';\n      btn.textContent = 'Delete';\n      btn.onclick = async () => {\n        const next = items.filter((_, i) => i !== idx);\n        await callHost('state.set', { key: 'notes', value: next, ...stateOpts() });\n        render(next);\n      };\n      li.appendChild(span);\n      li.appendChild(btn);\n      listEl.appendChild(li);\n    });\n  }\n\n  async function loadNotes() {\n    statusEl.textContent = '';\n    try {\n      const ctx = await callHost('context.get', {});\n      currentAgentId = ctx.agentId || null;\n      scopeEl.textContent = currentAgentId ? `bot:${currentAgentId}` : 'user';\n      const res = await callHost('state.get', { key: 'notes', ...stateOpts() });\n      render(Array.isArray(res.value) ? res.value : []);\n    } catch (err) {\n      statusEl.textContent = err.message;\n    }\n  }\n\n  formEl.addEventListener('submit', async (e) => {\n    e.preventDefault();\n    const text = inputEl.value.trim();\n    if (!text) return;\n    inputEl.value = '';\n    try {\n      const cur = await callHost('state.get', { key: 'notes', ...stateOpts() });\n      const items = Array.isArray(cur.value) ? cur.value.slice() : [];\n      items.push({ id: String(Date.now()), text, createdAtMs: Date.now() });\n      await callHost('state.set', { key: 'notes', value: items.slice(-200), ...stateOpts() });\n      render(items.slice(-200));\n    } catch (err) {\n      statusEl.textContent = err.message;\n    }\n  });\n\n  loadNotes();\n})();\n"
+    },
+    {
+      "path": "ui/index.html",
+      "encoding": "utf8",
+      "content": "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <title>Agent Notes</title>\n    <link rel=\"stylesheet\" href=\"./app.css\" />\n  </head>\n  <body>\n    <main class=\"notes-shell\">\n      <header class=\"notes-header\">\n        <h1>Agent Notes</h1>\n        <span id=\"scope-label\" class=\"notes-scope\"></span>\n      </header>\n      <form id=\"note-form\" class=\"note-form\">\n        <input id=\"note-input\" type=\"text\" placeholder=\"Add a note for this bot...\" autocomplete=\"off\" />\n        <button type=\"submit\">Add</button>\n      </form>\n      <div id=\"status\" class=\"notes-status\"></div>\n      <ul id=\"notes-list\" class=\"notes-list\"></ul>\n    </main>\n    <script src=\"./app.js\"></script>\n  </body>\n</html>\n"
+    }
+  ]
+}

@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import dev.rokbot.app.BuildConfig
+import dev.rokbot.app.CoilImageAuthPolicy
 import dev.rokbot.app.data.model.BoxDiskPressure
 import dev.rokbot.app.data.model.NotificationItem
 import dev.rokbot.nativeapp.Storage
@@ -87,17 +88,36 @@ class HostEventStream(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val sseClient: OkHttpClient = baseClient.newBuilder()
-        .dispatcher(
-            Dispatcher().apply {
-                maxRequests = 16
-                maxRequestsPerHost = 8
+    @Volatile
+    private var lastEventsGatewayOrigin: String? = null
+    @Volatile
+    private var lastNotifGatewayOrigin: String? = null
+
+    internal val sseClient: OkHttpClient = CoilImageAuthPolicy.buildOriginScopedClient(
+        baseClient = baseClient.newBuilder()
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 16
+                    maxRequestsPerHost = 8
+                }
+            )
+            .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
+            .readTimeout(SSE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .build(),
+        allowedOriginsProvider = {
+            if (!Storage.isPaired(context)) {
+                emptyList()
+            } else {
+                val extra = listOfNotNull(lastEventsGatewayOrigin, lastNotifGatewayOrigin)
+                CoilImageAuthPolicy.pairedAllowedOrigins(context, *extra.toTypedArray())
             }
-        )
-        .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
-        .readTimeout(SSE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .build()
+        },
+        isKnownTailcatLoopback = { targetUrl ->
+            CoilImageAuthPolicy.isKnownTailcatLoopback(context, targetUrl)
+        },
+        blockHttpsDowngradeRedirect = true
+    )
 
     private val _connectionState = MutableStateFlow(StreamConnectionState.DISCONNECTED)
     val connectionState: StateFlow<StreamConnectionState> = _connectionState.asStateFlow()
@@ -110,6 +130,15 @@ class HostEventStream(
 
     private val _diskPressure = MutableStateFlow<BoxDiskPressure?>(null)
     val diskPressure: StateFlow<BoxDiskPressure?> = _diskPressure.asStateFlow()
+
+    private val _authExpired = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val authExpired: SharedFlow<Unit> = _authExpired.asSharedFlow()
+
+    private val authLock = Any()
+    private var authGeneration: Long = 0L
+    private val authExpiredState = MutableStateFlow(false)
+    @Volatile
+    private var expiredAuthToken: String? = null
 
     private val eventsWakeSeq = MutableStateFlow(0L)
     private val notifWakeSeq = MutableStateFlow(0L)
@@ -139,6 +168,8 @@ class HostEventStream(
     @Volatile
     private var lastActivityMs: Long = 0L
     @Volatile
+    private var lastTailcatHealthyNotifyMs: Long = 0L
+    @Volatile
     private var activeConnectStartedAtMs: Long = 0L
 
     private var mainJob: Job? = null
@@ -147,7 +178,46 @@ class HostEventStream(
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            triggerReconnect()
+            if (isForeground) {
+                triggerReconnect()
+            }
+        }
+    }
+
+    internal fun isAuthExpiredPaused(): Boolean = authExpiredState.value
+
+    private fun onUnauthorizedResponse(tokenUsed: String?, requestAuthGen: Long? = null) {
+        val triggered = synchronized(authLock) {
+            if (requestAuthGen != null && requestAuthGen != authGeneration) {
+                return
+            }
+            val currentToken = runCatching { Storage.getToken(context) }.getOrNull()
+            if (!Storage.isPaired(context) || tokenUsed.isNullOrBlank() || currentToken != tokenUsed) {
+                return
+            }
+            expiredAuthToken = tokenUsed
+            authExpiredState.compareAndSet(false, true)
+        }
+        if (triggered) {
+            _authExpired.tryEmit(Unit)
+        }
+        _connectionState.value = StreamConnectionState.DISCONNECTED
+        bumpEventsWake()
+        bumpNotifWake()
+        activeEventsCall?.cancel()
+        activeNotifCall?.cancel()
+    }
+
+    private fun maybeClearAuthExpiredIfCredentialsChanged(): Boolean {
+        synchronized(authLock) {
+            if (!authExpiredState.value) return true
+            val currentToken = runCatching { Storage.getToken(context) }.getOrNull()
+            if (!currentToken.isNullOrBlank() && currentToken != expiredAuthToken) {
+                expiredAuthToken = null
+                authExpiredState.value = false
+                return true
+            }
+            return false
         }
     }
 
@@ -164,6 +234,13 @@ class HostEventStream(
     fun stop() {
         started = false
         foregroundFlow.value = true
+        lastEventsGatewayOrigin = null
+        lastNotifGatewayOrigin = null
+        synchronized(authLock) {
+            authGeneration++
+            expiredAuthToken = null
+            authExpiredState.value = false
+        }
         unregisterNetworkCallback()
         mainJob?.cancel()
         notifJob?.cancel()
@@ -199,6 +276,11 @@ class HostEventStream(
     fun setForeground(foreground: Boolean) {
         val changed = isForeground != foreground
         if (foreground) {
+            if (authExpiredState.value && !maybeClearAuthExpiredIfCredentialsChanged()) {
+                isForeground = true
+                foregroundFlow.value = true
+                return
+            }
             val shouldBreakCurrent = changed || isEventsStreamStale(20_000L)
             if (shouldBreakCurrent) {
                 forceGatewayRefresh = true
@@ -230,6 +312,9 @@ class HostEventStream(
     }
 
     fun triggerReconnect(forceRefresh: Boolean = true) {
+        if (authExpiredState.value && !maybeClearAuthExpiredIfCredentialsChanged()) {
+            return
+        }
         if (forceRefresh) {
             forceGatewayRefresh = true
         }
@@ -244,6 +329,13 @@ class HostEventStream(
     fun resetSession() {
         lastEventId = null
         lastNotificationId = null
+        lastEventsGatewayOrigin = null
+        lastNotifGatewayOrigin = null
+        synchronized(authLock) {
+            authGeneration++
+            expiredAuthToken = null
+            authExpiredState.value = false
+        }
         runCatching { Storage.setStringPref(context, PREF_LAST_NOTIF_ID, "") }
         synchronized(seenNotificationIdsLock) { seenNotificationIds.clear() }
         _diskPressure.value = null
@@ -255,18 +347,29 @@ class HostEventStream(
         var baseRetryMs = 1000L
         var attempt = 0
         while (scope.isActive && started) {
-            if (!Storage.isPaired(context)) {
-                _connectionState.value = StreamConnectionState.DISCONNECTED
-                delay(1500)
-                continue
-            }
             if (!isForeground) {
                 attempt = 0
-                _connectionState.value = StreamConnectionState.PAUSED_BACKGROUND
+                _connectionState.value = if (Storage.isPaired(context)) {
+                    StreamConnectionState.PAUSED_BACKGROUND
+                } else {
+                    StreamConnectionState.DISCONNECTED
+                }
                 foregroundFlow.first { it || !started }
                 attempt = 0
                 forceGatewayRefresh = true
                 resetAttemptOnWake = false
+                continue
+            }
+            if (!Storage.isPaired(context)) {
+                _connectionState.value = StreamConnectionState.DISCONNECTED
+                val unpairedWakeSeq = eventsWakeSeq.value
+                awaitBackoffOrWakeSeq(1500L, eventsWakeSeq, unpairedWakeSeq)
+                continue
+            }
+            if (authExpiredState.value) {
+                attempt = 0
+                _connectionState.value = StreamConnectionState.DISCONNECTED
+                authExpiredState.first { !it || !started }
                 continue
             }
 
@@ -276,10 +379,24 @@ class HostEventStream(
             }
 
             val loopWakeSeq = eventsWakeSeq.value
-            val token = Storage.getToken(context)
+            val (token, requestAuthGen) = synchronized(authLock) {
+                if (authExpiredState.value) {
+                    null to authGeneration
+                } else {
+                    Storage.getToken(context) to authGeneration
+                }
+            }
+            if (authExpiredState.value) {
+                attempt = 0
+                continue
+            }
             val shouldForce = forceGatewayRefresh
             forceGatewayRefresh = false
             val gateway = resolveGatewayUrl(shouldForce)?.trimEnd('/')
+            if (!isForeground || !started) {
+                attempt = 0
+                continue
+            }
             if (token.isNullOrBlank() || gateway.isNullOrBlank()) {
                 attempt++
                 _connectionState.value = if (shouldEmitReconnectingState(attempt)) {
@@ -295,6 +412,7 @@ class HostEventStream(
                 }
                 continue
             }
+            lastEventsGatewayOrigin = gateway
 
             _connectionState.value = if (shouldEmitReconnectingState(attempt)) {
                 StreamConnectionState.RECONNECTING
@@ -303,6 +421,7 @@ class HostEventStream(
             }
             val connectedAtMs = System.currentTimeMillis()
             var streamFailed = false
+            var isAuthError = false
             var receivedData = false
 
             val url = "$gateway/events"
@@ -316,6 +435,12 @@ class HostEventStream(
 
             val call = sseClient.newCall(reqBuilder.build())
             activeEventsCall = call
+            if (!isForeground || !started) {
+                call.cancel()
+                if (activeEventsCall === call) activeEventsCall = null
+                attempt = 0
+                continue
+            }
             activeConnectStartedAtMs = System.currentTimeMillis()
             var watchdogJob: Job? = null
             var headerTimeoutJob: Job? = null
@@ -328,7 +453,10 @@ class HostEventStream(
                 headerTimeoutJob.cancel()
                 headerTimeoutJob = null
                 resp.use { r ->
-                    if (!r.isSuccessful) {
+                    if (r.code == 401) {
+                        isAuthError = true
+                        onUnauthorizedResponse(token, requestAuthGen)
+                    } else if (!r.isSuccessful) {
                         streamFailed = true
                     } else {
                         val body = r.body
@@ -356,7 +484,12 @@ class HostEventStream(
                                     receivedData = true
                                     attempt = 0
                                 }
-                                lastActivityMs = System.currentTimeMillis()
+                                val nowMs = System.currentTimeMillis()
+                                lastActivityMs = nowMs
+                                if (nowMs - lastTailcatHealthyNotifyMs >= 1_000L) {
+                                    lastTailcatHealthyNotifyMs = nowMs
+                                    runCatching { dev.rokbot.nativeapp.TailcatManager.get().onHealthyTraffic() }
+                                }
                                 when (val out = parser.feedLine(line)) {
                                     is SseParserOutput.Retry -> baseRetryMs = out.retryMs.coerceIn(500L, 10_000L)
                                     is SseParserOutput.Comment -> Unit
@@ -385,7 +518,7 @@ class HostEventStream(
                 if (activeEventsCall === call) activeEventsCall = null
             }
 
-            if (!started || !isForeground) {
+            if (!started || !isForeground || isAuthError || authExpiredState.value) {
                 attempt = 0
                 continue
             }
@@ -429,10 +562,6 @@ class HostEventStream(
         var notifForceRefresh = false
         while (scope.isActive && started) {
             val loopNotifSeq = notifWakeSeq.value
-            if (!Storage.isPaired(context)) {
-                awaitBackoffOrWakeSeq(2500L, notifWakeSeq, loopNotifSeq)
-                continue
-            }
             if (!isForeground) {
                 attempt = 0
                 foregroundFlow.first { it || !started }
@@ -440,15 +569,39 @@ class HostEventStream(
                 notifForceRefresh = true
                 continue
             }
-            val token = Storage.getToken(context)
+            if (!Storage.isPaired(context)) {
+                awaitBackoffOrWakeSeq(2500L, notifWakeSeq, loopNotifSeq)
+                continue
+            }
+            if (authExpiredState.value) {
+                attempt = 0
+                authExpiredState.first { !it || !started }
+                continue
+            }
+            val (token, requestAuthGen) = synchronized(authLock) {
+                if (authExpiredState.value) {
+                    null to authGeneration
+                } else {
+                    Storage.getToken(context) to authGeneration
+                }
+            }
+            if (authExpiredState.value) {
+                attempt = 0
+                continue
+            }
             val shouldForce = notifForceRefresh
             notifForceRefresh = false
             val gateway = resolveGatewayUrl(shouldForce)?.trimEnd('/')
+            if (!isForeground || !started) {
+                attempt = 0
+                continue
+            }
             if (token.isNullOrBlank() || gateway.isNullOrBlank()) {
                 notifForceRefresh = true
                 awaitBackoffOrWakeSeq(3000L, notifWakeSeq, loopNotifSeq)
                 continue
             }
+            lastNotifGatewayOrigin = gateway
             val reqBuilder = Request.Builder()
                 .url("$gateway/notifications/events")
                 .header("Authorization", "Bearer $token")
@@ -466,6 +619,7 @@ class HostEventStream(
                 continue
             }
             val connectedAtMs = System.currentTimeMillis()
+            var isAuthError = false
             var notifWatchdog: Job? = null
             var notifHeaderTimeoutJob: Job? = null
             try {
@@ -477,51 +631,56 @@ class HostEventStream(
                 notifHeaderTimeoutJob.cancel()
                 notifHeaderTimeoutJob = null
                 resp.use { r ->
-                    val body = r.body
-                    if (r.isSuccessful && body != null) {
-                        var lastNotifPing = System.currentTimeMillis()
-                        notifWatchdog = scope.launch {
-                            while (isActive) {
-                                delay(10_000)
-                                if (System.currentTimeMillis() - lastNotifPing >= 45_000L) {
-                                    call.cancel()
-                                    break
+                    if (r.code == 401) {
+                        isAuthError = true
+                        onUnauthorizedResponse(token, requestAuthGen)
+                    } else {
+                        val body = r.body
+                        if (r.isSuccessful && body != null) {
+                            var lastNotifPing = System.currentTimeMillis()
+                            notifWatchdog = scope.launch {
+                                while (isActive) {
+                                    delay(10_000)
+                                    if (System.currentTimeMillis() - lastNotifPing >= 45_000L) {
+                                        call.cancel()
+                                        break
+                                    }
                                 }
                             }
-                        }
-                        val reader = BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8))
-                        val parser = SseLineParser()
-                        while (scope.isActive && isForeground && started) {
-                            val line = reader.readLine() ?: break
-                            lastNotifPing = System.currentTimeMillis()
-                            when (val out = parser.feedLine(line)) {
-                                is SseParserOutput.Frame -> {
-                                    out.frame.id?.takeIf { it.isNotBlank() }?.let { id ->
-                                        lastNotificationId = id
-                                        runCatching { Storage.setStringPref(context, PREF_LAST_NOTIF_ID, id) }
-                                    }
-                                    HostEventDecoder.decodeNotificationFrame(out.frame)?.let { item ->
-                                        val isDup = item.id.isNotBlank() && synchronized(seenNotificationIdsLock) {
-                                            if (item.id in seenNotificationIds) {
-                                                true
-                                            } else {
-                                                seenNotificationIds.add(item.id)
-                                                if (seenNotificationIds.size > 200) {
-                                                    val it = seenNotificationIds.iterator()
-                                                    if (it.hasNext()) {
-                                                        it.next()
-                                                        it.remove()
+                            val reader = BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8))
+                            val parser = SseLineParser()
+                            while (scope.isActive && isForeground && started) {
+                                val line = reader.readLine() ?: break
+                                lastNotifPing = System.currentTimeMillis()
+                                when (val out = parser.feedLine(line)) {
+                                    is SseParserOutput.Frame -> {
+                                        out.frame.id?.takeIf { it.isNotBlank() }?.let { id ->
+                                            lastNotificationId = id
+                                            runCatching { Storage.setStringPref(context, PREF_LAST_NOTIF_ID, id) }
+                                        }
+                                        HostEventDecoder.decodeNotificationFrame(out.frame)?.let { item ->
+                                            val isDup = item.id.isNotBlank() && synchronized(seenNotificationIdsLock) {
+                                                if (item.id in seenNotificationIds) {
+                                                    true
+                                                } else {
+                                                    seenNotificationIds.add(item.id)
+                                                    if (seenNotificationIds.size > 200) {
+                                                        val it = seenNotificationIds.iterator()
+                                                        if (it.hasNext()) {
+                                                            it.next()
+                                                            it.remove()
+                                                        }
                                                     }
+                                                    false
                                                 }
-                                                false
+                                            }
+                                            if (!isDup) {
+                                                _notifications.emit(item)
                                             }
                                         }
-                                        if (!isDup) {
-                                            _notifications.emit(item)
-                                        }
                                     }
+                                    else -> Unit
                                 }
-                                else -> Unit
                             }
                         }
                     }
@@ -536,6 +695,10 @@ class HostEventStream(
             }
 
             if (!started) break
+            if (isAuthError || authExpiredState.value) {
+                attempt = 0
+                continue
+            }
             if (!isForeground) {
                 attempt = 0
                 continue

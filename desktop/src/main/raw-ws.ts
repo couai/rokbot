@@ -6,7 +6,46 @@ import type { Duplex } from 'node:stream';
 /* -------------------- Minimal Zero-Dep RFC 6455 WS Client & Server -------------------- */
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const MAX_WS_FRAME_BYTES = 32 * 1024 * 1024;
+export const MAX_WS_FRAME_BYTES = 32 * 1024 * 1024;
+export const MAX_WS_CLOSE_REASON_BYTES = 123;
+
+/**
+ * Truncates a string to at most `maxBytes` UTF-8 bytes without splitting
+ * multi-byte UTF-8 sequences or valid UTF-16 surrogate pairs.
+ */
+export function truncateUtf8ToMaxBytes(text: string, maxBytes: number): string {
+  if (!text || maxBytes <= 0) return '';
+  let bytes = 0;
+  let end = 0;
+  while (end < text.length) {
+    const code = text.charCodeAt(end);
+    let step = 1;
+    let cp = code;
+    if (code >= 0xd800 && code <= 0xdbff && end + 1 < text.length) {
+      const next = text.charCodeAt(end + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        step = 2;
+      }
+    }
+    let cpBytes: number;
+    if (cp <= 0x7f) {
+      cpBytes = 1;
+    } else if (cp <= 0x7ff) {
+      cpBytes = 2;
+    } else if (cp <= 0xffff) {
+      cpBytes = 3;
+    } else {
+      cpBytes = 4;
+    }
+    if (bytes + cpBytes > maxBytes) {
+      break;
+    }
+    bytes += cpBytes;
+    end += step;
+  }
+  return text.slice(0, end);
+}
 
 export interface RawWsClient {
   sendText(text: string): void;
@@ -45,6 +84,119 @@ export function encodeWsFrame(opcode: number, payload: Buffer, maskFrame = true)
     masked[i] = payload[i]! ^ mask[i & 3]!;
   }
   return Buffer.concat([header, masked]);
+}
+
+export class BufferedByteReader {
+  private chunks: Buffer[] = [];
+  private headIdx = 0;
+  private headOffset = 0;
+  private totalBytes = 0;
+
+  constructor(initial?: Buffer) {
+    if (initial && initial.length > 0) {
+      this.chunks.push(Buffer.from(initial));
+      this.totalBytes = initial.length;
+    }
+  }
+
+  get length(): number {
+    return this.totalBytes;
+  }
+
+  push(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    this.chunks.push(chunk);
+    this.totalBytes += chunk.length;
+  }
+
+  peekUInt8(offset: number): number {
+    let remaining = offset;
+    for (let i = this.headIdx; i < this.chunks.length; i += 1) {
+      const c = this.chunks[i]!;
+      const start = i === this.headIdx ? this.headOffset : 0;
+      const avail = c.length - start;
+      if (remaining < avail) {
+        return c[start + remaining]!;
+      }
+      remaining -= avail;
+    }
+    throw new RangeError(`peekUInt8 out of range: ${offset} >= ${this.totalBytes}`);
+  }
+
+  peekUInt16BE(offset: number): number {
+    return ((this.peekUInt8(offset) << 8) | this.peekUInt8(offset + 1)) >>> 0;
+  }
+
+  peekBigUInt64BE(offset: number): bigint {
+    let val = 0n;
+    for (let i = 0; i < 8; i += 1) {
+      val = (val << 8n) | BigInt(this.peekUInt8(offset + i));
+    }
+    return val;
+  }
+
+  consume(n: number): Buffer {
+    if (n === 0) return Buffer.alloc(0);
+    if (n < 0 || n > this.totalBytes) {
+      throw new RangeError(`consume out of range: ${n} > ${this.totalBytes}`);
+    }
+    const first = this.chunks[this.headIdx]!;
+    const firstAvail = first.length - this.headOffset;
+    if (n <= firstAvail) {
+      const out = Buffer.from(first.subarray(this.headOffset, this.headOffset + n));
+      this.advance(n);
+      return out;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    while (written < n) {
+      const cur = this.chunks[this.headIdx]!;
+      const avail = cur.length - this.headOffset;
+      const take = Math.min(avail, n - written);
+      cur.copy(out, written, this.headOffset, this.headOffset + take);
+      written += take;
+      this.advance(take);
+    }
+    return out;
+  }
+
+  discard(n: number): void {
+    if (n <= 0) return;
+    if (n > this.totalBytes) {
+      throw new RangeError(`discard out of range: ${n} > ${this.totalBytes}`);
+    }
+    this.advance(n);
+  }
+
+  clear(): void {
+    this.chunks = [];
+    this.headIdx = 0;
+    this.headOffset = 0;
+    this.totalBytes = 0;
+  }
+
+  private advance(n: number): void {
+    let rem = n;
+    this.totalBytes -= n;
+    while (rem > 0 && this.headIdx < this.chunks.length) {
+      const cur = this.chunks[this.headIdx]!;
+      const avail = cur.length - this.headOffset;
+      if (rem < avail) {
+        this.headOffset += rem;
+        rem = 0;
+      } else {
+        rem -= avail;
+        this.headIdx += 1;
+        this.headOffset = 0;
+      }
+    }
+    if (this.totalBytes === 0) {
+      this.clear();
+    } else if (this.headIdx >= 32 && this.headIdx * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIdx);
+      this.headIdx = 0;
+    }
+  }
 }
 
 function attachWsFrameLoop(opts: {
@@ -89,7 +241,8 @@ function attachWsFrameLoop(opts: {
     close(code = 1000, reason = '') {
       if (closed) return;
       if (!sock.destroyed && open) {
-        const rb = Buffer.from(reason.slice(0, 100), 'utf8');
+        const safeReason = truncateUtf8ToMaxBytes(reason, MAX_WS_CLOSE_REASON_BYTES);
+        const rb = Buffer.from(safeReason, 'utf8');
         const payload = Buffer.alloc(2 + rb.length);
         payload.writeUInt16BE(code, 0);
         rb.copy(payload, 2);
@@ -104,9 +257,10 @@ function attachWsFrameLoop(opts: {
     },
   };
 
-  let buf = opts.head && opts.head.length > 0 ? Buffer.from(opts.head) : Buffer.alloc(0);
+  const reader = new BufferedByteReader(opts.head);
   let fragOpcode = 0;
   let fragChunks: Buffer[] = [];
+  let fragBytes = 0;
 
   const deliverMessage = (data: Buffer, isBinary: boolean) => {
     try {
@@ -123,21 +277,21 @@ function attachWsFrameLoop(opts: {
   };
 
   const parseLoop = () => {
-    while (!closed && buf.length >= 2) {
-      const b0 = buf[0]!;
-      const b1 = buf[1]!;
+    while (!closed && reader.length >= 2) {
+      const b0 = reader.peekUInt8(0);
+      const b1 = reader.peekUInt8(1);
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let len = b1 & 0x7f;
       let offset = 2;
       if (len === 126) {
-        if (buf.length < 4) return;
-        len = buf.readUInt16BE(2);
+        if (reader.length < 4) return;
+        len = reader.peekUInt16BE(2);
         offset = 4;
       } else if (len === 127) {
-        if (buf.length < 10) return;
-        const bigLen = buf.readBigUInt64BE(2);
+        if (reader.length < 10) return;
+        const bigLen = reader.peekBigUInt64BE(2);
         if (bigLen > BigInt(MAX_WS_FRAME_BYTES)) {
           client.close(1009, 'frame too large');
           return;
@@ -146,17 +300,17 @@ function attachWsFrameLoop(opts: {
         offset = 10;
       }
       const maskLen = masked ? 4 : 0;
-      if (buf.length < offset + maskLen + len) return;
-      let payload = buf.subarray(offset + maskLen, offset + maskLen + len);
+      if (reader.length < offset + maskLen + len) return;
+      const m0 = masked ? reader.peekUInt8(offset) : 0;
+      const m1 = masked ? reader.peekUInt8(offset + 1) : 0;
+      const m2 = masked ? reader.peekUInt8(offset + 2) : 0;
+      const m3 = masked ? reader.peekUInt8(offset + 3) : 0;
+      reader.discard(offset + maskLen);
+      const payload = reader.consume(len);
       if (masked) {
-        const maskKey = buf.subarray(offset, offset + 4);
-        const unmasked = Buffer.allocUnsafe(len);
-        for (let i = 0; i < len; i++) unmasked[i] = payload[i]! ^ maskKey[i & 3]!;
-        payload = unmasked;
-      } else {
-        payload = Buffer.from(payload);
+        const maskKey = [m0, m1, m2, m3];
+        for (let i = 0; i < len; i++) payload[i] = payload[i]! ^ maskKey[i & 3]!;
       }
-      buf = buf.subarray(offset + maskLen + len);
 
       if (opcode === 0x9) {
         if (client.isOpen) {
@@ -175,11 +329,24 @@ function attachWsFrameLoop(opts: {
         finishClose(code, reason);
         return;
       } else if (opcode === 0x0) {
+        if (fragOpcode === 0) {
+          client.close(1002, 'unexpected continuation frame');
+          return;
+        }
+        fragBytes += payload.length;
+        if (fragBytes > MAX_WS_FRAME_BYTES) {
+          fragChunks = [];
+          fragBytes = 0;
+          fragOpcode = 0;
+          client.close(1009, 'message too large');
+          return;
+        }
         fragChunks.push(payload);
         if (fin) {
           const full = Buffer.concat(fragChunks);
           const isBin = fragOpcode === 0x2;
           fragChunks = [];
+          fragBytes = 0;
           fragOpcode = 0;
           deliverMessage(full, isBin);
         }
@@ -187,24 +354,38 @@ function attachWsFrameLoop(opts: {
         if (fin) {
           deliverMessage(payload, opcode === 0x2);
         } else {
+          if (payload.length > MAX_WS_FRAME_BYTES) {
+            fragChunks = [];
+            fragBytes = 0;
+            fragOpcode = 0;
+            client.close(1009, 'message too large');
+            return;
+          }
           fragOpcode = opcode;
           fragChunks = [payload];
+          fragBytes = payload.length;
         }
       }
     }
   };
 
   sock.on('data', (chunk: Buffer) => {
-    buf = buf.length > 0 ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+    reader.push(chunk);
     parseLoop();
   });
-  sock.on('close', () => finishClose(1006, 'closed'));
+  sock.on('close', () => {
+    reader.clear();
+    fragChunks = [];
+    finishClose(1006, 'closed');
+  });
   sock.on('error', (err) => {
+    reader.clear();
+    fragChunks = [];
     opts.onError?.(err);
     finishClose(1006, err.message);
   });
 
-  if (buf.length > 0) {
+  if (reader.length > 0) {
     queueMicrotask(parseLoop);
   }
   return client;

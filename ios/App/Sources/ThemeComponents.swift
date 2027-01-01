@@ -385,6 +385,13 @@ final class AvatarImageCache: @unchecked Sendable {
         lock.unlock()
         for k in keys { cache.removeObject(forKey: k as NSString) }
     }
+
+    func clearAll() {
+        lock.lock()
+        trackedKeys.removeAll()
+        lock.unlock()
+        cache.removeAllObjects()
+    }
 }
 
 struct AgentAvatarView: View {
@@ -700,6 +707,27 @@ enum DataURLImageDecoder {
         let b64 = String(dataUrl[dataUrl.index(after: comma)...])
         guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
         return decodeImageDataDownsampled(data, maxPixelSize: maxPixelSize)
+    }
+
+    static func decodeFileDownsampled(path: String, maxPixelSize: CGFloat = 960) -> UIImage? {
+        let url = URL(fileURLWithPath: path)
+        let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
+        if let source = CGImageSourceCreateWithURL(url as CFURL, srcOpts) {
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                return UIImage(cgImage: cg)
+            }
+        }
+        return UIImage(contentsOfFile: path)
+    }
+
+    static func clearCache() {
+        cache.removeAllObjects()
     }
 }
 
@@ -1365,18 +1393,66 @@ func resolveAttachmentStreamRequest(
     )
 }
 
-func makeStreamingAVPlayer(url: URL, headers: [String: String]) -> AVPlayer {
-    let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+func isValidatedAttachmentStreamURL(_ url: URL, http: RokBotHTTPClient?) async -> Bool {
+    if url.isFileURL { return true }
+    guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+        return false
+    }
+    if let http, await http.isPairedHostURL(url) {
+        return true
+    }
+    return ChatViewModel.isAllowedLinkPreviewURL(url)
+        && ChatViewModel.resolvesToAllowedPublicAddress(url)
+}
+
+func makeStreamingAVPlayer(
+    url: URL,
+    headers: [String: String],
+    http: RokBotHTTPClient? = nil
+) async -> AVPlayer? {
+    guard await isValidatedAttachmentStreamURL(url, http: http) else {
+        return nil
+    }
+    var effectiveHeaders = headers
+    if !url.isFileURL {
+        let isPaired = if let http { await http.isPairedHostURL(url) } else { false }
+        if !isPaired {
+            effectiveHeaders = headers.filter {
+                let k = $0.key.lowercased()
+                return k != "authorization"
+                    && k != "x-rokbot-admin-password"
+                    && k != "cookie"
+                    && k != "cookie2"
+            }
+        }
+    }
+    let options: [String: Any] = effectiveHeaders.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": effectiveHeaders]
     let asset = AVURLAsset(url: url, options: options)
     return AVPlayer(playerItem: AVPlayerItem(asset: asset))
 }
 
 enum ProgressiveImageLoader {
+    private static let fallbackSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForResource = 60
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.waitsForConnectivity = false
+        return URLSession(
+            configuration: cfg,
+            delegate: ChatViewModel.LinkPreviewSessionDelegate.shared,
+            delegateQueue: nil
+        )
+    }()
+
     nonisolated static func load(
         url: URL,
         headers: [String: String],
         maxPixelSize: CGFloat,
         http: RokBotHTTPClient? = nil,
+        session: URLSession? = nil,
         onProgressiveUpdate: (@MainActor (UIImage) -> Void)? = nil
     ) async -> (image: UIImage, rawData: Data)? {
         let fm = FileManager.default
@@ -1384,24 +1460,35 @@ enum ProgressiveImageLoader {
         defer { try? fm.removeItem(at: tempFile) }
 
         if let http {
+            let isPaired = await http.isPairedHostURL(url)
+            if !isPaired {
+                guard ChatViewModel.isAllowedLinkPreviewURL(url),
+                      ChatViewModel.resolvesToAllowedPublicAddress(url) else {
+                    return nil
+                }
+            }
             guard let res = try? await http.downloadURLToTempFile(
                 url: url,
-                headers: headers,
+                headers: isPaired ? headers : [:],
                 destinationURL: tempFile,
                 timeout: 25
             ), (200...299).contains(res.statusCode) else {
                 return nil
             }
         } else {
-            var req = URLRequest(url: url, timeoutInterval: 25)
-            headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
-            guard let (data, response) = try? await URLSession.shared.data(for: req) else {
+            let skipDNSCheck = (session != nil)
+            guard ChatViewModel.isAllowedLinkPreviewURL(url),
+                  (skipDNSCheck || ChatViewModel.resolvesToAllowedPublicAddress(url)) else {
                 return nil
             }
-            if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+            guard let data = await ChatViewModel.ProgressiveImageFetchPolicy.fetchFallbackData(
+                url: url,
+                headers: headers,
+                session: session ?? Self.fallbackSession,
+                skipDNSCheck: skipDNSCheck
+            ) else {
                 return nil
             }
-            guard !data.isEmpty else { return nil }
             try? data.write(to: tempFile, options: .atomic)
         }
 
@@ -1591,14 +1678,36 @@ final class StreamingMediaResourceLoader: NSObject, AVAssetResourceLoaderDelegat
         }
     }
 
+    private func validateExternalHTTPURLIfNeeded(_ url: URL) async -> Bool {
+        if await http.isPairedHostURL(url) {
+            return true
+        }
+        return ChatViewModel.isAllowedLinkPreviewURL(url)
+            && ChatViewModel.resolvesToAllowedPublicAddress(url)
+    }
+
+    private func isExternalRawHTTPURL() async -> Bool {
+        let lower = rawPath.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://"),
+              let url = URL(string: rawPath.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+        }
+        return !(await http.isPairedHostURL(url))
+    }
+
     private func ensureMetadata() async throws -> VideoCacheMeta {
         if let existing = MediaDiskCache.shared.videoMeta(forKey: cacheKey), existing.totalSize > 0 {
             return existing
         }
         if let url = httpURL, !shouldUseChunkFallback() {
+            guard await validateExternalHTTPURLIfNeeded(url) else {
+                throw URLError(.unsupportedURL)
+            }
             do {
                 var req = URLRequest(url: url, timeoutInterval: 15)
-                httpHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+                if await http.isPairedHostURL(url) {
+                    httpHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+                }
                 req.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
                 let (data, resp) = try await http.fetchHTTPBytes(req)
                 if let httpResp = resp as HTTPURLResponse? {
@@ -1645,6 +1754,9 @@ final class StreamingMediaResourceLoader: NSObject, AVAssetResourceLoaderDelegat
                 markChunkFallback()
             }
         }
+        if await isExternalRawHTTPURL() {
+            throw URLError(.unsupportedURL)
+        }
         // Legacy Host chunk RPC probe
         let candidates = buildChunkCandidates(rawPath)
         var lastError: Error = URLError(.fileDoesNotExist)
@@ -1688,8 +1800,13 @@ final class StreamingMediaResourceLoader: NSObject, AVAssetResourceLoaderDelegat
     private func fetchRange(offset: Int64, length: Int, meta: VideoCacheMeta) async throws -> Data {
         let end = min(meta.totalSize - 1, offset + Int64(length) - 1)
         if let url = httpURL, !shouldUseChunkFallback() {
+            guard await validateExternalHTTPURLIfNeeded(url) else {
+                throw URLError(.unsupportedURL)
+            }
             var req = URLRequest(url: url, timeoutInterval: 25)
-            httpHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+            if await http.isPairedHostURL(url) {
+                httpHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+            }
             req.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
             let (data, resp) = try await http.fetchHTTPBytes(req)
             if let httpResp = resp as HTTPURLResponse? {
@@ -1719,6 +1836,9 @@ final class StreamingMediaResourceLoader: NSObject, AVAssetResourceLoaderDelegat
             } else {
                 throw URLError(.badServerResponse)
             }
+        }
+        if await isExternalRawHTTPURL() {
+            throw URLError(.unsupportedURL)
         }
         if let resolved = getResolvedChunkPathOrNil() {
             let res = try await http.readAttachmentChunk(
@@ -1785,7 +1905,7 @@ func makeCachedStreamingAVAsset(
         return AVURLAsset(url: spec.url)
     }
     guard let rawPath = att.path, !rawPath.isEmpty else {
-        if let spec = streamSpec {
+        if let spec = streamSpec, await isValidatedAttachmentStreamURL(spec.url, http: http) {
             let options: [String: Any] = spec.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": spec.headers]
             return AVURLAsset(url: spec.url, options: options)
         }
@@ -1799,7 +1919,7 @@ func makeCachedStreamingAVAsset(
         return AVURLAsset(url: completedURL)
     }
     guard let customURL = URL(string: "rokbot-stream://media/\(cacheKey).\(ext)") else {
-        if let spec = streamSpec {
+        if let spec = streamSpec, await isValidatedAttachmentStreamURL(spec.url, http: http) {
             let options: [String: Any] = spec.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": spec.headers]
             return AVURLAsset(url: spec.url, options: options)
         }
@@ -1856,11 +1976,14 @@ struct VoiceMemoPlaybackSource {
     let http: RokBotHTTPClient
 
     static func makeMemoId(agentId: String, entryId: String?, att: AttachmentRef?, fallback: String) -> String {
-        if let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
-            return "\(agentId):\(eid)"
-        }
-        let suffix = att?.id ?? att?.path ?? att?.dataUrl ?? fallback
-        return "\(agentId):\(suffix)"
+        VoiceMemoPlaybackPolicy.makeMemoId(
+            agentId: agentId,
+            entryId: entryId,
+            attachmentId: att?.id,
+            attachmentPath: att?.path,
+            dataUrl: att?.dataUrl,
+            fallback: fallback
+        )
     }
 
     var hasAudioFile: Bool {
@@ -1903,6 +2026,7 @@ final class VoiceMemoPlaybackCoordinator {
 
     private(set) var activeMemoId: String?
     private(set) var loadedMemoId: String?
+    private(set) var lastInteractedMemoId: String?
     private(set) var activeAgentId: String?
     private(set) var isPlaying: Bool = false
     private(set) var isLoading: Bool = false
@@ -1916,17 +2040,17 @@ final class VoiceMemoPlaybackCoordinator {
     var autoAdvanceEnabled: Bool = false
 
     private struct Registration {
-        let id: String
+        var id: String
         var pause: () -> Void
         var play: () -> Void
     }
 
     @ObservationIgnored private var entries: [Registration] = []
-    @ObservationIgnored private var player: AVPlayer?
-    @ObservationIgnored private var timeObserver: Any?
-    @ObservationIgnored private var endObserver: NSObjectProtocol? = nil
-    @ObservationIgnored private var failObserver: NSObjectProtocol? = nil
-    @ObservationIgnored private var tempSynthURL: URL? = nil
+    @ObservationIgnored nonisolated(unsafe) private var player: AVPlayer?
+    @ObservationIgnored nonisolated(unsafe) private var timeObserver: Any?
+    @ObservationIgnored nonisolated(unsafe) private var endObserver: NSObjectProtocol? = nil
+    @ObservationIgnored nonisolated(unsafe) private var failObserver: NSObjectProtocol? = nil
+    @ObservationIgnored nonisolated(unsafe) private var tempSynthURL: URL? = nil
     @ObservationIgnored private var retriedFinalizedAfterLiveError: Bool = false
     @ObservationIgnored private var loadGeneration: UInt64 = 0
     @ObservationIgnored private var activeSource: VoiceMemoPlaybackSource? = nil
@@ -2000,6 +2124,7 @@ final class VoiceMemoPlaybackCoordinator {
             isLoading = false
         }
         if let current = activeMemoId, current != id {
+            pendingSeekAfterSynthesis.removeValue(forKey: current)
             if loadedMemoId == current {
                 player?.pause()
                 isPlaying = false
@@ -2012,6 +2137,32 @@ final class VoiceMemoPlaybackCoordinator {
             }
         }
         activeMemoId = id
+        lastInteractedMemoId = id
+    }
+
+    func rebindMemoId(from oldId: String, to newId: String, updatedSource: VoiceMemoPlaybackSource) {
+        guard oldId != newId else { return }
+        for idx in entries.indices where entries[idx].id == oldId {
+            entries[idx].id = newId
+        }
+        if activeMemoId == oldId { activeMemoId = newId }
+        if loadedMemoId == oldId { loadedMemoId = newId }
+        if lastInteractedMemoId == oldId { lastInteractedMemoId = newId }
+        if waitingForSynthesisMemoId == oldId { waitingForSynthesisMemoId = newId }
+        if errorMemoId == oldId { errorMemoId = newId }
+        if activeSource?.memoId == oldId { activeSource = updatedSource }
+        if let spd = speedByMemoId.removeValue(forKey: oldId) {
+            speedByMemoId[newId] = spd
+        }
+        if let seek = pendingSeekAfterSynthesis.removeValue(forKey: oldId) {
+            pendingSeekAfterSynthesis[newId] = seek
+        }
+        if sawSynthesizingMemoIds.remove(oldId) != nil {
+            sawSynthesizingMemoIds.insert(newId)
+        }
+        if suppressedAutoPlayMemoIds.remove(oldId) != nil {
+            suppressedAutoPlayMemoIds.insert(newId)
+        }
     }
 
     func deactivate(id: String) {
@@ -2077,9 +2228,11 @@ final class VoiceMemoPlaybackCoordinator {
         cleanupPlayer()
         activeMemoId = nil
         loadedMemoId = nil
+        lastInteractedMemoId = nil
         activeAgentId = nil
         activeSource = nil
         waitingForSynthesisMemoId = nil
+        pendingSeekAfterSynthesis.removeAll()
         isLoading = false
         currentTime = 0
         duration = 0
@@ -2087,6 +2240,19 @@ final class VoiceMemoPlaybackCoordinator {
         loadError = nil
         isScrubbingActive = false
         retriedFinalizedAfterLiveError = false
+    }
+
+    func clearSession() {
+        stopAll()
+        speed = 1.0
+        autoAdvanceEnabled = false
+        entries.removeAll()
+        speedByMemoId.removeAll()
+        pendingSeekAfterSynthesis.removeAll()
+        sawSynthesizingMemoIds.removeAll()
+        suppressedAutoPlayMemoIds.removeAll()
+        playlistAgentId = nil
+        playlist = []
     }
 
     func handleSourceUpdated(_ source: VoiceMemoPlaybackSource) {
@@ -2100,6 +2266,7 @@ final class VoiceMemoPlaybackCoordinator {
         if source.isSynthesisFailed {
             sawSynthesizingMemoIds.remove(source.memoId)
             suppressedAutoPlayMemoIds.remove(source.memoId)
+            pendingSeekAfterSynthesis.removeValue(forKey: source.memoId)
             if waitingForSynthesisMemoId == source.memoId {
                 waitingForSynthesisMemoId = nil
                 deactivate(id: source.memoId)
@@ -2138,19 +2305,20 @@ final class VoiceMemoPlaybackCoordinator {
             if waitingForSynthesisMemoId == source.memoId {
                 waitingForSynthesisMemoId = nil
             }
-            if isPlaying || isLoading {
-                return
-            }
             if let queuedSeek = pendingSeekAfterSynthesis.removeValue(forKey: source.memoId) {
-                if player != nil {
-                    cleanupPlayer()
-                    loadedMemoId = nil
-                }
                 Task { [weak self] in
                     guard let self else { return }
+                    guard self.loadedMemoId == source.memoId || self.activeMemoId == source.memoId else { return }
                     self.activate(id: source.memoId)
-                    guard let p = await self.ensurePlayerLoaded(for: source, forceFinalized: true) else {
-                        self.deactivate(id: source.memoId)
+                    let (maybePlayer, outcome) = await self.ensurePlayerLoaded(for: source, forceFinalized: true)
+                    guard let p = maybePlayer else {
+                        if VoiceMemoPlaybackPolicy.shouldDeactivateAfterLoadOutcome(
+                            outcome,
+                            memoId: source.memoId,
+                            waitingForSynthesisMemoId: self.waitingForSynthesisMemoId
+                        ) {
+                            self.deactivate(id: source.memoId)
+                        }
                         return
                     }
                     let effDur = self.duration > 0 ? self.duration : (p.currentItem?.duration.seconds ?? 0)
@@ -2164,9 +2332,32 @@ final class VoiceMemoPlaybackCoordinator {
                 }
                 return
             }
+            if isPlaying || isLoading {
+                return
+            }
             // Preserve a paused non-ended live player when there is no pending seek.
             if player != nil {
                 return
+            }
+            return
+        }
+
+        if loadedMemoId == source.memoId && !isPlayingLiveStream && (player != nil || isLoading) {
+            sawSynthesizingMemoIds.remove(source.memoId)
+            suppressedAutoPlayMemoIds.remove(source.memoId)
+            if waitingForSynthesisMemoId == source.memoId {
+                waitingForSynthesisMemoId = nil
+            }
+            if let p = player, let queuedSeek = pendingSeekAfterSynthesis.removeValue(forKey: source.memoId) {
+                Task { [weak self] in
+                    guard let self, self.player === p else { return }
+                    let effDur = self.duration > 0 ? self.duration : (p.currentItem?.duration.seconds ?? 0)
+                    if effDur.isFinite, effDur > 0 {
+                        let targetSec = max(0, min(effDur, queuedSeek * effDur))
+                        await p.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                        self.currentTime = targetSec
+                    }
+                }
             }
             return
         }
@@ -2193,8 +2384,15 @@ final class VoiceMemoPlaybackCoordinator {
             if wasWaiting {
                 self.activate(id: source.memoId)
             }
-            guard let p = await self.ensurePlayerLoaded(for: source, forceFinalized: true) else {
-                self.deactivate(id: source.memoId)
+            let (maybePlayer, outcome) = await self.ensurePlayerLoaded(for: source, forceFinalized: true)
+            guard let p = maybePlayer else {
+                if VoiceMemoPlaybackPolicy.shouldDeactivateAfterLoadOutcome(
+                    outcome,
+                    memoId: source.memoId,
+                    waitingForSynthesisMemoId: self.waitingForSynthesisMemoId
+                ) {
+                    self.deactivate(id: source.memoId)
+                }
                 return
             }
             if let frac = queuedSeek {
@@ -2215,6 +2413,7 @@ final class VoiceMemoPlaybackCoordinator {
             if isPlaying {
                 player.pause()
                 isPlaying = false
+                lastInteractedMemoId = source.memoId
                 deactivate(id: source.memoId)
             } else {
                 activate(id: source.memoId)
@@ -2233,6 +2432,7 @@ final class VoiceMemoPlaybackCoordinator {
         }
         if source.isSynthesizing && !source.hasLiveStream {
             if waitingForSynthesisMemoId == source.memoId {
+                pendingSeekAfterSynthesis.removeValue(forKey: source.memoId)
                 suppressedAutoPlayMemoIds.insert(source.memoId)
                 waitingForSynthesisMemoId = nil
                 deactivate(id: source.memoId)
@@ -2259,8 +2459,15 @@ final class VoiceMemoPlaybackCoordinator {
 
     func startPlayback(for source: VoiceMemoPlaybackSource) async {
         activate(id: source.memoId)
-        guard let p = await ensurePlayerLoaded(for: source) else {
-            deactivate(id: source.memoId)
+        let (maybePlayer, outcome) = await ensurePlayerLoaded(for: source)
+        guard let p = maybePlayer else {
+            if VoiceMemoPlaybackPolicy.shouldDeactivateAfterLoadOutcome(
+                outcome,
+                memoId: source.memoId,
+                waitingForSynthesisMemoId: waitingForSynthesisMemoId
+            ) {
+                deactivate(id: source.memoId)
+            }
             return
         }
         let rate = speed(for: source.memoId)
@@ -2271,10 +2478,15 @@ final class VoiceMemoPlaybackCoordinator {
 
     func seek(for source: VoiceMemoPlaybackSource, fraction: Double) async {
         let clamped = max(0, min(1, fraction))
+        lastInteractedMemoId = source.memoId
         if loadedMemoId == source.memoId && isPlayingLiveStream && source.hasAudioFile {
             cleanupPlayer()
             loadedMemoId = nil
-            guard let p = await ensurePlayerLoaded(for: source, forceFinalized: true) else { return }
+            let (maybePlayer, outcome) = await ensurePlayerLoaded(for: source, forceFinalized: true)
+            guard let p = maybePlayer else {
+                if outcome == .failed { deactivate(id: source.memoId) }
+                return
+            }
             let effDur = duration > 0 ? duration : (p.currentItem?.duration.seconds ?? 0)
             if effDur.isFinite, effDur > 0 {
                 let targetSeconds = max(0, min(effDur, clamped * effDur))
@@ -2305,20 +2517,14 @@ final class VoiceMemoPlaybackCoordinator {
             await retrySynthesisAndPlay(for: source, entryId: eid)
             return
         }
-        if let cur = activeMemoId, cur != source.memoId {
-            if loadedMemoId == cur {
-                player?.pause()
-                isPlaying = false
-            }
-            if waitingForSynthesisMemoId == cur {
-                waitingForSynthesisMemoId = nil
-            }
-            if let match = entries.first(where: { $0.id == cur }) {
-                match.pause()
-            }
-            deactivate(id: cur)
+        if activeMemoId != source.memoId {
+            activate(id: source.memoId)
         }
-        guard let p = await ensurePlayerLoaded(for: source) else { return }
+        let (maybePlayer, outcome) = await ensurePlayerLoaded(for: source)
+        guard let p = maybePlayer else {
+            if outcome == .failed { deactivate(id: source.memoId) }
+            return
+        }
         let effectiveDuration: Double
         if duration > 0 {
             effectiveDuration = duration
@@ -2356,9 +2562,12 @@ final class VoiceMemoPlaybackCoordinator {
         }
     }
 
-    private func ensurePlayerLoaded(for source: VoiceMemoPlaybackSource, forceFinalized: Bool = false) async -> AVPlayer? {
+    private func ensurePlayerLoaded(for source: VoiceMemoPlaybackSource, forceFinalized: Bool = false) async -> (player: AVPlayer?, outcome: VoiceMemoLoadOutcome) {
         if loadedMemoId == source.memoId, let player, (!forceFinalized || !isPlayingLiveStream) {
-            return player
+            if waitingForSynthesisMemoId == source.memoId {
+                waitingForSynthesisMemoId = nil
+            }
+            return (player, .loaded)
         }
 
         if loadedMemoId != source.memoId || (forceFinalized && isPlayingLiveStream) {
@@ -2383,7 +2592,7 @@ final class VoiceMemoPlaybackCoordinator {
         if source.isSynthesizing && !forceFinalized {
             guard source.hasLiveStream else {
                 waitingForSynthesisMemoId = source.memoId
-                return nil
+                return (nil, .waitingForSynthesis)
             }
             isLoading = true
             errorMemoId = nil
@@ -2397,32 +2606,34 @@ final class VoiceMemoPlaybackCoordinator {
             var resolvedPlayer: AVPlayer? = nil
             if let eid = source.entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty,
                let ticketURL = try? await source.http.issueVoiceMemoStreamTicket(agentId: source.agentId, entryId: eid) {
-                guard generation == loadGeneration else { return nil }
-                resolvedPlayer = makeStreamingAVPlayer(url: ticketURL, headers: [:])
+                guard generation == loadGeneration else { return (nil, .cancelled) }
+                resolvedPlayer = await makeStreamingAVPlayer(url: ticketURL, headers: [:], http: source.http)
             } else if let raw = source.att?.liveStreamUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
                       let resolvedURL = await source.http.resolveRelativeURL(raw) {
-                guard generation == loadGeneration else { return nil }
+                guard generation == loadGeneration else { return (nil, .cancelled) }
                 var headers: [String: String] = [:]
                 if await source.http.isPairedHostURL(resolvedURL),
                    let token = await source.http.currentToken(),
                    !token.isEmpty {
-                    guard generation == loadGeneration else { return nil }
+                    guard generation == loadGeneration else { return (nil, .cancelled) }
                     headers["Authorization"] = "Bearer \(token)"
                 }
-                guard generation == loadGeneration else { return nil }
-                resolvedPlayer = makeStreamingAVPlayer(url: resolvedURL, headers: headers)
+                guard generation == loadGeneration else { return (nil, .cancelled) }
+                resolvedPlayer = await makeStreamingAVPlayer(url: resolvedURL, headers: headers, http: source.http)
             }
-            guard generation == loadGeneration else { return nil }
+            guard generation == loadGeneration else { return (nil, .cancelled) }
             guard let streamPlayer = resolvedPlayer else {
                 waitingForSynthesisMemoId = source.memoId
-                return nil
+                return (nil, .waitingForSynthesis)
+            }
+            if waitingForSynthesisMemoId == source.memoId {
+                waitingForSynthesisMemoId = nil
             }
             isPlayingLiveStream = true
-            attachStreamObservers(to: streamPlayer, memoId: source.memoId, source: source, isLive: true)
-            let memoId = source.memoId
+            attachStreamObservers(to: streamPlayer, source: source, isLive: true)
             let obs = streamPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.08, preferredTimescale: 600), queue: .main) { [weak self] time in
                 Task { @MainActor in
-                    guard let self, self.player === streamPlayer, self.loadedMemoId == memoId else { return }
+                    guard let self, self.player === streamPlayer, self.loadedMemoId != nil else { return }
                     if !self.isScrubbingActive {
                         self.currentTime = time.seconds.isFinite ? max(0, time.seconds) : 0
                     }
@@ -2433,9 +2644,12 @@ final class VoiceMemoPlaybackCoordinator {
             }
             timeObserver = obs
             player = streamPlayer
-            return streamPlayer
+            return (streamPlayer, .loaded)
         }
 
+        if waitingForSynthesisMemoId == source.memoId {
+            waitingForSynthesisMemoId = nil
+        }
         isLoading = true
         errorMemoId = nil
         loadError = nil
@@ -2446,34 +2660,50 @@ final class VoiceMemoPlaybackCoordinator {
         }
 
         let streamPlayer: AVPlayer
-        if let att = source.att, let spec = await resolveAttachmentStreamRequest(att: att, agentId: source.agentId, http: source.http) {
-            guard generation == loadGeneration else { return nil }
-            streamPlayer = makeStreamingAVPlayer(url: spec.url, headers: spec.headers)
+        if let att = source.att,
+           let spec = await resolveAttachmentStreamRequest(att: att, agentId: source.agentId, http: source.http),
+           let validatedPlayer = await makeStreamingAVPlayer(url: spec.url, headers: spec.headers, http: source.http) {
+            guard generation == loadGeneration else { return (nil, .cancelled) }
+            streamPlayer = validatedPlayer
         } else if let text = source.resolvedPresetTranscript, !text.isEmpty {
             do {
                 let (data, _) = try await source.http.synthesizeSpeech(text: text, agentId: source.agentId)
-                guard generation == loadGeneration else { return nil }
+                guard generation == loadGeneration else { return (nil, .cancelled) }
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("rokbot-vm-\(UUID().uuidString).mp3")
                 try data.write(to: url)
                 guard generation == loadGeneration else {
                     try? FileManager.default.removeItem(at: url)
-                    return nil
+                    return (nil, .cancelled)
                 }
                 tempSynthURL = url
                 streamPlayer = AVPlayer(url: url)
             } catch {
-                guard generation == loadGeneration else { return nil }
+                guard generation == loadGeneration else { return (nil, .cancelled) }
+                if waitingForSynthesisMemoId == source.memoId {
+                    waitingForSynthesisMemoId = nil
+                }
+                if loadedMemoId == source.memoId {
+                    loadedMemoId = nil
+                }
+                deactivate(id: source.memoId)
                 errorMemoId = source.memoId
                 loadError = error.localizedDescription
-                return nil
+                return (nil, .failed)
             }
         } else {
+            if waitingForSynthesisMemoId == source.memoId {
+                waitingForSynthesisMemoId = nil
+            }
+            if loadedMemoId == source.memoId {
+                loadedMemoId = nil
+            }
+            deactivate(id: source.memoId)
             errorMemoId = source.memoId
             loadError = L10n.t("语音资源不可用", "Audio unavailable")
-            return nil
+            return (nil, .failed)
         }
 
-        guard generation == loadGeneration else { return nil }
+        guard generation == loadGeneration else { return (nil, .cancelled) }
         isPlayingLiveStream = false
         if let item = streamPlayer.currentItem,
            let loaded = try? await item.asset.load(.duration),
@@ -2481,13 +2711,12 @@ final class VoiceMemoPlaybackCoordinator {
            loaded.seconds.isFinite, loaded.seconds > 0 {
             duration = loaded.seconds
         }
-        guard generation == loadGeneration else { return nil }
+        guard generation == loadGeneration else { return (nil, .cancelled) }
 
-        let memoId = source.memoId
-        attachStreamObservers(to: streamPlayer, memoId: memoId, source: source, isLive: false)
+        attachStreamObservers(to: streamPlayer, source: source, isLive: false)
         let obs = streamPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.08, preferredTimescale: 600), queue: .main) { [weak self] time in
             Task { @MainActor in
-                guard let self, self.player === streamPlayer, self.loadedMemoId == memoId else { return }
+                guard let self, self.player === streamPlayer, let currentMemoId = self.loadedMemoId else { return }
                 if !self.isScrubbingActive {
                     self.currentTime = time.seconds.isFinite ? max(0, time.seconds) : 0
                 }
@@ -2498,17 +2727,17 @@ final class VoiceMemoPlaybackCoordinator {
                         streamPlayer.seek(to: .zero)
                         streamPlayer.pause()
                         self.currentTime = 0
-                        self.handleEnded(id: memoId)
+                        self.handleEnded(id: currentMemoId)
                     }
                 }
             }
         }
         timeObserver = obs
         player = streamPlayer
-        return streamPlayer
+        return (streamPlayer, .loaded)
     }
 
-    private func attachStreamObservers(to streamPlayer: AVPlayer, memoId: String, source: VoiceMemoPlaybackSource, isLive: Bool) {
+    private func attachStreamObservers(to streamPlayer: AVPlayer, source: VoiceMemoPlaybackSource, isLive: Bool) {
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
@@ -2524,15 +2753,15 @@ final class VoiceMemoPlaybackCoordinator {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.player === streamPlayer else { return }
+                guard let self, self.player === streamPlayer, let currentMemoId = self.loadedMemoId else { return }
                 if isLive {
-                    self.handleEnded(id: memoId)
+                    self.handleEnded(id: currentMemoId)
                 } else if self.isPlaying || self.currentTime > 0 {
                     self.isPlaying = false
                     streamPlayer.seek(to: .zero)
                     streamPlayer.pause()
                     self.currentTime = 0
-                    self.handleEnded(id: memoId)
+                    self.handleEnded(id: currentMemoId)
                 }
             }
         }
@@ -2542,19 +2771,26 @@ final class VoiceMemoPlaybackCoordinator {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.player === streamPlayer else { return }
+                guard let self, self.player === streamPlayer, let currentMemoId = self.loadedMemoId else { return }
                 let latest = self.activeSource ?? source
                 if isLive && latest.hasAudioFile && !self.retriedFinalizedAfterLiveError {
                     self.retriedFinalizedAfterLiveError = true
                     self.cleanupPlayer()
                     self.loadedMemoId = nil
-                    if let finalized = await self.ensurePlayerLoaded(for: latest, forceFinalized: true) {
+                    let (finalized, outcome) = await self.ensurePlayerLoaded(for: latest, forceFinalized: true)
+                    if let finalized {
                         finalized.playImmediately(atRate: self.speed(for: latest.memoId))
                         self.isPlaying = true
+                    } else if outcome == .failed {
+                        self.deactivate(id: latest.memoId)
                     }
                 } else {
                     self.isPlaying = false
-                    self.errorMemoId = memoId
+                    if self.waitingForSynthesisMemoId == currentMemoId {
+                        self.waitingForSynthesisMemoId = nil
+                    }
+                    self.deactivate(id: currentMemoId)
+                    self.errorMemoId = currentMemoId
                     self.loadError = L10n.t("语音播放失败", "Playback failed")
                 }
             }
@@ -2576,8 +2812,30 @@ final class VoiceMemoPlaybackCoordinator {
         }
         player?.pause()
         player = nil
+        loadedMemoId = nil
         isPlayingLiveStream = false
         isPlaying = false
+        if let tempSynthURL {
+            try? FileManager.default.removeItem(at: tempSynthURL)
+            self.tempSynthURL = nil
+        }
+    }
+
+    deinit {
+        if let obs = timeObserver, let player {
+            player.removeTimeObserver(obs)
+        }
+        timeObserver = nil
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        if let obs = failObserver {
+            NotificationCenter.default.removeObserver(obs)
+            failObserver = nil
+        }
+        player?.pause()
+        player = nil
         if let tempSynthURL {
             try? FileManager.default.removeItem(at: tempSynthURL)
             self.tempSynthURL = nil
@@ -2689,39 +2947,13 @@ struct VoiceMemoTranscriptSheet: View {
 
                 case .ready(let text):
                     let segments = KaraokeTranscriptSegmenter.segment(text)
-                    let activeIndex = KaraokeTranscriptSegmenter.activeSegmentIndex(
-                        in: segments,
-                        progress: playback?.progress ?? 0
-                    )
                     VStack(spacing: 0) {
                         if let playback {
-                            HStack(spacing: 12) {
-                                Button {
-                                    RokBotHaptics.tick()
-                                    playback.togglePlayHandler?()
-                                } label: {
-                                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                        .font(.system(size: 28))
-                                        .foregroundStyle(p.accent)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(playback.isPlaying ? L10n.t("暂停", "Pause") : L10n.t("播放", "Play"))
-
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ProgressView(value: playback.progress)
-                                        .tint(p.accent)
-                                    HStack {
-                                        Text(Self.formatClock(playback.currentTime))
-                                        Spacer()
-                                        Text(Self.formatClock(max(playback.duration, durationSeconds ?? 0)))
-                                    }
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(p.textMuted)
-                                }
-                            }
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(p.bgSurface2.opacity(0.65))
+                            VoiceMemoTranscriptPlaybackHeader(
+                                playback: playback,
+                                durationSeconds: durationSeconds,
+                                palette: p
+                            )
 
                             Divider()
                                 .overlay(p.borderSubtle)
@@ -2729,32 +2961,11 @@ struct VoiceMemoTranscriptSheet: View {
 
                         ScrollView {
                             if !segments.isEmpty {
-                                KaraokeFlowLayout(horizontalSpacing: 3, verticalSpacing: 6) {
-                                    ForEach(segments) { seg in
-                                        let isActive = activeIndex == seg.id
-                                        let isSpoken = activeIndex.map { seg.id < $0 } ?? false
-                                        Button {
-                                            RokBotHaptics.tick()
-                                            playback?.seekHandler?(seg.startRatio)
-                                        } label: {
-                                            Text(seg.text)
-                                                .font(.system(size: 17, weight: isActive ? .semibold : .regular))
-                                                .foregroundStyle(
-                                                    isActive
-                                                        ? p.accentText
-                                                        : (isSpoken ? p.textPrimary : (playback != nil ? p.textSecondary : p.textPrimary))
-                                                )
-                                                .padding(.horizontal, isActive ? 5 : 1)
-                                                .padding(.vertical, 2)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                        .fill(isActive ? p.accent : Color.clear)
-                                                )
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(playback?.seekHandler == nil)
-                                    }
-                                }
+                                VoiceMemoTranscriptKaraokeBody(
+                                    segments: segments,
+                                    playback: playback,
+                                    palette: p
+                                )
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(18)
                             } else {
@@ -2872,6 +3083,81 @@ struct VoiceMemoTranscriptSheet: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
+    private struct VoiceMemoTranscriptPlaybackHeader: View {
+        let playback: VoiceMemoLivePlaybackState
+        let durationSeconds: Double?
+        let palette: RokBotPalette
+
+        var body: some View {
+            HStack(spacing: 12) {
+                Button {
+                    RokBotHaptics.tick()
+                    playback.togglePlayHandler?()
+                } label: {
+                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(palette.accent)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(playback.isPlaying ? L10n.t("暂停", "Pause") : L10n.t("播放", "Play"))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: playback.progress)
+                        .tint(palette.accent)
+                    HStack {
+                        Text(VoiceMemoTranscriptSheet.formatClock(playback.currentTime))
+                        Spacer()
+                        Text(VoiceMemoTranscriptSheet.formatClock(max(playback.duration, durationSeconds ?? 0)))
+                    }
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(palette.textMuted)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(palette.bgSurface2.opacity(0.65))
+        }
+    }
+
+    private struct VoiceMemoTranscriptKaraokeBody: View {
+        let segments: [KaraokeTranscriptSegment]
+        let playback: VoiceMemoLivePlaybackState?
+        let palette: RokBotPalette
+
+        var body: some View {
+            let activeIndex = KaraokeTranscriptSegmenter.activeSegmentIndex(
+                in: segments,
+                progress: playback?.progress ?? 0
+            )
+            KaraokeFlowLayout(horizontalSpacing: 3, verticalSpacing: 6) {
+                ForEach(segments) { seg in
+                    let isActive = activeIndex == seg.id
+                    let isSpoken = activeIndex.map { seg.id < $0 } ?? false
+                    Button {
+                        RokBotHaptics.tick()
+                        playback?.seekHandler?(seg.startRatio)
+                    } label: {
+                        Text(seg.text)
+                            .font(.system(size: 17, weight: isActive ? .semibold : .regular))
+                            .foregroundStyle(
+                                isActive
+                                    ? palette.accentText
+                                    : (isSpoken ? palette.textPrimary : (playback != nil ? palette.textSecondary : palette.textPrimary))
+                            )
+                            .padding(.horizontal, isActive ? 5 : 1)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isActive ? palette.accent : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(playback?.seekHandler == nil)
+                }
+            }
+        }
+    }
+
     private var transcriptNavigationTitle: String {
         if let dur = durationSeconds, dur > 0 {
             let total = Int(dur.rounded())
@@ -2965,6 +3251,7 @@ private func fetchAttachmentAudioForTranscription(
     let safeExt = (att.name as NSString).pathExtension
     let ext = safeExt.isEmpty ? "m4a" : safeExt
     let dest = FileManager.default.temporaryDirectory.appendingPathComponent("rokbot_aud_\(digest.prefix(20)).\(ext)")
+    defer { TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [dest]) }
     do {
         let res = try await http.downloadURLToTempFile(url: spec.url, headers: spec.headers, destinationURL: dest, timeout: 45)
         if res.statusCode == 404 || res.statusCode == 410 {
@@ -2988,11 +3275,19 @@ private func fetchAttachmentAudioForTranscription(
 }
 
 @MainActor
-private enum VoiceMemoTranscriptCache {
+enum VoiceMemoTranscriptCache {
     private static var entries: [String: String] = [:]
+
+    static func scopedKey(hostKey: String, key: String) -> String {
+        "\(MediaDiskCache.normalizedHostKey(hostKey))|\(key)"
+    }
 
     static func get(_ key: String) -> String? {
         entries[key]
+    }
+
+    static func get(hostKey: String, key: String) -> String? {
+        entries[scopedKey(hostKey: hostKey, key: key)]
     }
 
     static func set(_ key: String, value: String) {
@@ -3002,6 +3297,14 @@ private enum VoiceMemoTranscriptCache {
             entries.removeAll(keepingCapacity: true)
         }
         entries[key] = trimmed
+    }
+
+    static func set(hostKey: String, key: String, value: String) {
+        set(scopedKey(hostKey: hostKey, key: key), value: value)
+    }
+
+    static func clearAll() {
+        entries.removeAll(keepingCapacity: false)
     }
 }
 
@@ -3040,6 +3343,7 @@ struct VoiceMemoPellet: View {
     @State private var copiedTranscript = false
     @State private var cachedTranscript: String? = nil
     @State private var fallbackInstanceId = UUID().uuidString
+    @State private var lastObservedMemoId: String? = nil
     private var coordinator: VoiceMemoPlaybackCoordinator { VoiceMemoPlaybackCoordinator.shared }
 
     private var memoId: String {
@@ -3072,17 +3376,6 @@ struct VoiceMemoPellet: View {
 
     private var waitingForSynthesisHere: Bool {
         coordinator.waitingForSynthesisMemoId == memoId
-    }
-
-    private var currentTimeHere: Double {
-        isLoadedHere ? coordinator.currentTime : 0
-    }
-
-    private var durationHere: Double {
-        if isLoadedHere && coordinator.duration > 0 {
-            return coordinator.duration
-        }
-        return preloadedDuration
     }
 
     private var speedHere: Float {
@@ -3123,7 +3416,13 @@ struct VoiceMemoPellet: View {
     }
 
     private var transcriptCacheKey: String {
-        "\(agentId):\(att?.path ?? att?.name ?? memoId)"
+        MediaDiskCache.voiceMemoTranscriptCacheKey(
+            hostKey: http.currentHostCacheKeySync(),
+            agentId: agentId,
+            path: att?.path,
+            name: att?.name,
+            memoId: memoId
+        )
     }
 
     private var resolvedMimeType: String {
@@ -3176,23 +3475,6 @@ struct VoiceMemoPellet: View {
         return "1×"
     }
 
-    private var liveProgress: Double {
-        let dur = durationHere
-        guard dur > 0.0 else { return 0.0 }
-        let ratio: Double = currentTimeHere / dur
-        return min(Double(1.0), max(Double(0.0), ratio))
-    }
-
-    private var displayProgress: Double {
-        isScrubbing ? scrubFraction : liveProgress
-    }
-
-    private var remainingDuration: Double {
-        let dur = durationHere
-        let elapsed: Double = (isScrubbing && dur > 0.0) ? (scrubFraction * dur) : currentTimeHere
-        return max(Double(0.0), dur - elapsed)
-    }
-
     private var isSpeedActive: Bool {
         abs(Double(speedHere) - 1.0) > 0.05
     }
@@ -3209,9 +3491,18 @@ struct VoiceMemoPellet: View {
         }
     }
 
+    private func syncSourceWithCoordinator() {
+        let currentId = memoId
+        if let previousId = lastObservedMemoId, previousId != currentId {
+            coordinator.rebindMemoId(from: previousId, to: currentId, updatedSource: currentSource)
+        }
+        lastObservedMemoId = currentId
+        coordinator.handleSourceUpdated(currentSource)
+    }
+
     private func handleVoiceMemoAppear() {
         localSpeed = coordinator.speed(for: memoId)
-        coordinator.handleSourceUpdated(currentSource)
+        syncSourceWithCoordinator()
         autoExpandTranscriptIfFailed()
     }
 
@@ -3239,24 +3530,23 @@ struct VoiceMemoPellet: View {
     }
 
     var body: some View {
-        voiceMemoContent(
-            displayProgress: displayProgress,
-            remaining: remainingDuration,
-            speedActive: isSpeedActive
-        )
+        voiceMemoContent(speedActive: isSpeedActive)
         .task(id: "\(inlineTranscriptOpen)|\(transcriptReloadNonce)") {
             guard inlineTranscriptOpen else { return }
             await loadInlineTranscriptIfNeeded()
         }
         .onAppear(perform: handleVoiceMemoAppear)
+        .onChange(of: memoId) { _, _ in
+            syncSourceWithCoordinator()
+        }
         .onChange(of: hasAudioFile) { _, ready in
             if ready, let ms = att?.durationMs, ms > 0, preloadedDuration <= 0 {
                 preloadedDuration = ms / 1000.0
             }
-            coordinator.handleSourceUpdated(currentSource)
+            syncSourceWithCoordinator()
         }
         .onChange(of: att?.audioStatus) { _, _ in
-            coordinator.handleSourceUpdated(currentSource)
+            syncSourceWithCoordinator()
             autoExpandTranscriptIfFailed()
         }
         .task(id: "\(isSynthesizing)|\(att?.liveStreamUrl ?? "")") {
@@ -3264,7 +3554,7 @@ struct VoiceMemoPellet: View {
                 withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
                     synthPulse = true
                 }
-                coordinator.handleSourceUpdated(currentSource)
+                syncSourceWithCoordinator()
             } else {
                 withAnimation(.easeOut(duration: 0.15)) {
                     synthPulse = false
@@ -3282,12 +3572,12 @@ struct VoiceMemoPellet: View {
         }
     }
 
-    private func voiceMemoContent(displayProgress: Double, remaining: Double, speedActive: Bool) -> some View {
+    private func voiceMemoContent(speedActive: Bool) -> some View {
         VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
             HStack(spacing: 8) {
                 playToggleButton
-                waveformScrubberView(displayProgress: displayProgress)
-                speedAndDurationStack(remaining: remaining, speedActive: speedActive)
+                waveformScrubberView()
+                speedAndDurationStack(speedActive: speedActive)
             }
             .padding(.leading, 9)
             .padding(.trailing, 13)
@@ -3298,12 +3588,17 @@ struct VoiceMemoPellet: View {
             .contentShape(Rectangle())
 
             if inlineTranscriptOpen {
-                inlineTranscriptCard(displayProgress: displayProgress)
+                inlineTranscriptCard()
                     .frame(maxWidth: 304, alignment: .leading)
                     .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
             }
 
-            if isPlayingHere || coordinator.activeMemoId == memoId {
+            if VoiceMemoPlaybackPolicy.shouldShowAutoAdvanceRow(
+                memoId: memoId,
+                isPlayingHere: isPlayingHere,
+                activeMemoId: coordinator.activeMemoId,
+                lastInteractedMemoId: coordinator.lastInteractedMemoId
+            ) {
                 autoAdvanceToggleRow
             }
 
@@ -3341,68 +3636,26 @@ struct VoiceMemoPellet: View {
         .accessibilityLabel(playing ? L10n.t("暂停语音", "Pause audio") : L10n.t("播放语音", "Play audio"))
     }
 
-    private func waveformScrubberView(displayProgress: Double) -> some View {
-        Canvas { ctx, size in
-            let barW: CGFloat = 2.0
-            let gap: CGFloat = 2.0
-            let step = barW + gap
-            let barCount = max(12, min(72, Int((size.width + gap) / step)))
-            let totalW = CGFloat(barCount) * barW + CGFloat(max(0, barCount - 1)) * gap
-            let startX = max(0, (size.width - totalW) * 0.5)
-            let maxBarH = size.height
-            let minBarH: CGFloat = 3.0
-            let activeColor = palette.textPrimary
-            let idleColor = palette.textPrimary.opacity(0.35)
-
-            for idx in 0..<barCount {
-                let amp = waveformAmplitude(index: idx, total: barCount)
-                let h = max(minBarH, amp * maxBarH)
-                let x = startX + CGFloat(idx) * step
-                let y = (size.height - h) * 0.5
-                let rect = CGRect(x: x, y: y, width: barW, height: h)
-                let path = Path(roundedRect: rect, cornerRadius: barW * 0.5)
-                let frac = Double(idx + 1) / Double(barCount)
-                let lit = frac <= displayProgress + 0.001
-                ctx.fill(path, with: .color(lit ? activeColor : idleColor))
-            }
-        }
-        .frame(minWidth: 120, maxWidth: .infinity)
-        .frame(height: isScrubbing ? 24 : 20)
-        .frame(height: 38)
-        .opacity((isSynthesizing && !isPlayingHere && currentTimeHere <= 0) ? (synthPulse ? 0.42 : 0.92) : 1.0)
-        .contentShape(Rectangle())
-        .overlay {
-            HorizontalScrubOverlay(
-                coordinator: nil,
-                onScrubFraction: { frac in
-                    if !isScrubbing {
-                        isScrubbing = true
-                        coordinator.setScrubbing(true, for: memoId)
-                        RokBotHaptics.tick()
-                    }
-                    scrubFraction = frac
-                },
-                onScrubEnded: { frac in
-                    if isScrubbing {
-                        isScrubbing = false
-                        coordinator.setScrubbing(false, for: memoId)
-                        Task { await coordinator.seek(for: currentSource, fraction: frac) }
-                    } else {
-                        RokBotHaptics.tick()
-                        withAnimation(.easeInOut(duration: 0.20)) {
-                            inlineTranscriptOpen.toggle()
-                        }
-                    }
-                }
-            )
-        }
-        .accessibilityHint(L10n.t("点按展开语音文字，左右滑动定位进度", "Tap to expand transcript, drag to scrub"))
+    private func waveformScrubberView() -> some View {
+        VoiceMemoWaveformView(
+            memoId: memoId,
+            isLoadedHere: isLoadedHere,
+            isPlayingHere: isPlayingHere,
+            isSynthesizing: isSynthesizing,
+            synthPulse: synthPulse,
+            preloadedDuration: preloadedDuration,
+            palette: palette,
+            coordinator: coordinator,
+            currentSource: currentSource,
+            amplitudeAt: waveformAmplitude(index:total:),
+            isScrubbing: $isScrubbing,
+            scrubFraction: $scrubFraction,
+            inlineTranscriptOpen: $inlineTranscriptOpen
+        )
     }
 
-    private func speedAndDurationStack(remaining: Double, speedActive: Bool) -> some View {
-        let showSynthesizingPlaceholder = isSynthesizing && !isPlayingHere && currentTimeHere <= 0
-        let dur = durationHere
-        return VStack(alignment: .center, spacing: 1) {
+    private func speedAndDurationStack(speedActive: Bool) -> some View {
+        VStack(alignment: .center, spacing: 1) {
             Button {
                 RokBotHaptics.tick()
                 withAnimation(.easeInOut(duration: 0.16)) {
@@ -3421,17 +3674,17 @@ struct VoiceMemoPellet: View {
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.t("播放倍速 \(speedLabel)", "Playback speed \(speedLabel)"))
 
-            if showSynthesizingPlaceholder {
-                Text(L10n.t("合成中…", "Generating…"))
-                    .font(.system(size: 10.5, weight: .regular))
-                    .lineLimit(1)
-                    .foregroundStyle(palette.textSecondary)
-            } else {
-                Text(!isSynthesisFailed ? (dur > 0 ? formatShortClock(remaining) : formatShortClock(currentTimeHere)) : "--:--")
-                    .font(.system(size: 11.5, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.textSecondary)
-            }
+            VoiceMemoClockText(
+                isLoadedHere: isLoadedHere,
+                isPlayingHere: isPlayingHere,
+                isSynthesizing: isSynthesizing,
+                isSynthesisFailed: isSynthesisFailed,
+                preloadedDuration: preloadedDuration,
+                isScrubbing: isScrubbing,
+                scrubFraction: scrubFraction,
+                palette: palette,
+                coordinator: coordinator
+            )
         }
     }
 
@@ -3490,7 +3743,7 @@ struct VoiceMemoPellet: View {
     }
 
     @ViewBuilder
-    private func inlineTranscriptCard(displayProgress: Double) -> some View {
+    private func inlineTranscriptCard() -> some View {
         Group {
             switch transcriptState {
             case .idle, .loading:
@@ -3508,11 +3761,16 @@ struct VoiceMemoPellet: View {
 
             case .ready(let text):
                 HStack(alignment: .top, spacing: 4) {
-                    Text(karaokeAttributedTranscript(text: text, displayProgress: displayProgress))
-                        .font(.system(size: 13.5))
-                        .lineSpacing(4)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VoiceMemoInlineKaraokeTextView(
+                        text: text,
+                        isLoadedHere: isLoadedHere,
+                        isPlayingHere: isPlayingHere,
+                        isScrubbing: isScrubbing,
+                        scrubFraction: scrubFraction,
+                        preloadedDuration: preloadedDuration,
+                        palette: palette,
+                        coordinator: coordinator
+                    )
 
                     Button {
                         UIPasteboard.general.string = text
@@ -3576,30 +3834,6 @@ struct VoiceMemoPellet: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private func karaokeAttributedTranscript(text: String, displayProgress: Double) -> AttributedString {
-        guard isPlayingHere || isScrubbing || displayProgress > 0.001 else {
-            var plain = AttributedString(text)
-            plain.foregroundColor = palette.textPrimary
-            return plain
-        }
-        let segments = KaraokeTranscriptSegmenter.segment(text)
-        guard !segments.isEmpty else {
-            var plain = AttributedString(text)
-            plain.foregroundColor = palette.textPrimary
-            return plain
-        }
-        var out = AttributedString()
-        for (idx, seg) in segments.enumerated() {
-            if idx > 0 { out.append(AttributedString(" ")) }
-            var piece = AttributedString(seg.text)
-            let spoken = displayProgress >= seg.startRatio
-            piece.foregroundColor = spoken ? palette.textPrimary : palette.textSecondary
-            piece.font = .system(size: 13.5, weight: spoken ? .medium : .regular)
-            out.append(piece)
-        }
-        return out
-    }
-
     private func loadInlineTranscriptIfNeeded() async {
         if let preset = resolvedPresetTranscript {
             transcriptState = .ready(preset)
@@ -3650,12 +3884,266 @@ struct VoiceMemoPellet: View {
     }
 
     private func preloadDurationIfNeeded() async {
-        guard let att, let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http) else { return }
+        guard let att,
+              let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http),
+              await isValidatedAttachmentStreamURL(spec.url, http: http) else { return }
         let options: [String: Any] = spec.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": spec.headers]
         let asset = AVURLAsset(url: spec.url, options: options)
         if let loaded = try? await asset.load(.duration), loaded.seconds.isFinite, loaded.seconds > 0 {
             preloadedDuration = loaded.seconds
         }
+    }
+}
+
+private struct VoiceMemoWaveformView: View {
+    let memoId: String
+    let isLoadedHere: Bool
+    let isPlayingHere: Bool
+    let isSynthesizing: Bool
+    let synthPulse: Bool
+    let preloadedDuration: Double
+    let palette: RokBotPalette
+    let coordinator: VoiceMemoPlaybackCoordinator
+    let currentSource: VoiceMemoPlaybackSource
+    let amplitudeAt: (Int, Int) -> CGFloat
+    @Binding var isScrubbing: Bool
+    @Binding var scrubFraction: Double
+    @Binding var inlineTranscriptOpen: Bool
+
+    var body: some View {
+        let currentTime = isLoadedHere ? coordinator.currentTime : 0
+        let dur = (isLoadedHere && coordinator.duration > 0) ? coordinator.duration : preloadedDuration
+        let liveProgress: Double = dur > 0 ? min(1.0, max(0.0, currentTime / dur)) : 0.0
+        let displayProgress = isScrubbing ? scrubFraction : liveProgress
+
+        Canvas { ctx, size in
+            let barW: CGFloat = 2.0
+            let gap: CGFloat = 2.0
+            let step = barW + gap
+            let barCount = max(12, min(72, Int((size.width + gap) / step)))
+            let totalW = CGFloat(barCount) * barW + CGFloat(max(0, barCount - 1)) * gap
+            let startX = max(0, (size.width - totalW) * 0.5)
+            let maxBarH = size.height
+            let minBarH: CGFloat = 3.0
+            let activeColor = palette.textPrimary
+            let idleColor = palette.textPrimary.opacity(0.35)
+
+            for idx in 0..<barCount {
+                let amp = amplitudeAt(idx, barCount)
+                let h = max(minBarH, amp * maxBarH)
+                let x = startX + CGFloat(idx) * step
+                let y = (size.height - h) * 0.5
+                let rect = CGRect(x: x, y: y, width: barW, height: h)
+                let path = Path(roundedRect: rect, cornerRadius: barW * 0.5)
+                let frac = Double(idx + 1) / Double(barCount)
+                let lit = frac <= displayProgress + 0.001
+                ctx.fill(path, with: .color(lit ? activeColor : idleColor))
+            }
+        }
+        .frame(minWidth: 120, maxWidth: .infinity)
+        .frame(height: isScrubbing ? 24 : 20)
+        .frame(height: 38)
+        .opacity((isSynthesizing && !isPlayingHere && currentTime <= 0) ? (synthPulse ? 0.42 : 0.92) : 1.0)
+        .contentShape(Rectangle())
+        .overlay {
+            HorizontalScrubOverlay(
+                coordinator: nil,
+                onScrubFraction: { frac in
+                    if !isScrubbing {
+                        isScrubbing = true
+                        coordinator.setScrubbing(true, for: memoId)
+                        RokBotHaptics.tick()
+                    }
+                    scrubFraction = frac
+                },
+                onScrubEnded: { frac in
+                    if isScrubbing {
+                        isScrubbing = false
+                        coordinator.setScrubbing(false, for: memoId)
+                        Task { await coordinator.seek(for: currentSource, fraction: frac) }
+                    } else {
+                        RokBotHaptics.tick()
+                        withAnimation(.easeInOut(duration: 0.20)) {
+                            inlineTranscriptOpen.toggle()
+                        }
+                    }
+                }
+            )
+        }
+        .accessibilityHint(L10n.t("点按展开语音文字，左右滑动定位进度", "Tap to expand transcript, drag to scrub"))
+    }
+}
+
+private struct VoiceMemoClockText: View {
+    let isLoadedHere: Bool
+    let isPlayingHere: Bool
+    let isSynthesizing: Bool
+    let isSynthesisFailed: Bool
+    let preloadedDuration: Double
+    let isScrubbing: Bool
+    let scrubFraction: Double
+    let palette: RokBotPalette
+    let coordinator: VoiceMemoPlaybackCoordinator
+
+    var body: some View {
+        let currentTime = isLoadedHere ? coordinator.currentTime : 0
+        let dur = (isLoadedHere && coordinator.duration > 0) ? coordinator.duration : preloadedDuration
+        let showSynthesizingPlaceholder = isSynthesizing && !isPlayingHere && currentTime <= 0
+        let elapsed = (isScrubbing && dur > 0) ? (scrubFraction * dur) : currentTime
+        let remaining = max(0.0, dur - elapsed)
+
+        if showSynthesizingPlaceholder {
+            Text(L10n.t("合成中…", "Generating…"))
+                .font(.system(size: 10.5, weight: .regular))
+                .lineLimit(1)
+                .foregroundStyle(palette.textSecondary)
+        } else {
+            Text(!isSynthesisFailed ? (dur > 0 ? formatShortClock(remaining) : formatShortClock(currentTime)) : "--:--")
+                .font(.system(size: 11.5, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(palette.textSecondary)
+        }
+    }
+}
+
+private final class KaraokeAttributedBox: NSObject {
+    let sourceText: String
+    let layout: KaraokeTranscriptLayout
+    let baseAttributed: AttributedString
+
+    init(sourceText: String, layout: KaraokeTranscriptLayout, baseAttributed: AttributedString) {
+        self.sourceText = sourceText
+        self.layout = layout
+        self.baseAttributed = baseAttributed
+    }
+}
+
+private enum KaraokeAttributedStringCache {
+    nonisolated(unsafe) static let cache: NSCache<NSString, KaraokeAttributedBox> = {
+        let c = NSCache<NSString, KaraokeAttributedBox>()
+        c.countLimit = 64
+        c.totalCostLimit = 1024 * 1024
+        return c
+    }()
+}
+
+private struct VoiceMemoInlineKaraokeTextView: View {
+    let text: String
+    let isLoadedHere: Bool
+    let isPlayingHere: Bool
+    let isScrubbing: Bool
+    let scrubFraction: Double
+    let preloadedDuration: Double
+    let palette: RokBotPalette
+    let coordinator: VoiceMemoPlaybackCoordinator
+
+    var body: some View {
+        let currentTime = isLoadedHere ? coordinator.currentTime : 0
+        let dur = (isLoadedHere && coordinator.duration > 0) ? coordinator.duration : preloadedDuration
+        let liveProgress: Double = dur > 0 ? min(1.0, max(0.0, currentTime / dur)) : 0.0
+        let displayProgress = isScrubbing ? scrubFraction : liveProgress
+        let segments = KaraokeTranscriptSegmenter.segment(text)
+        let spokenCount: Int = {
+            guard isPlayingHere || isScrubbing || displayProgress > 0.001, !segments.isEmpty else {
+                return -1
+            }
+            return KaraokeTranscriptSegmenter.spokenSegmentCount(in: segments, progress: displayProgress)
+        }()
+
+        KaraokeRenderedTextView(
+            text: text,
+            segments: segments,
+            spokenCount: spokenCount,
+            isDark: palette.isDark,
+            primaryColor: palette.textPrimary,
+            secondaryColor: palette.textSecondary
+        )
+        .equatable()
+    }
+}
+
+private struct KaraokeRenderedTextView: View, Equatable {
+    let text: String
+    let segments: [KaraokeTranscriptSegment]
+    let spokenCount: Int
+    let isDark: Bool
+    let primaryColor: Color
+    let secondaryColor: Color
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.spokenCount == rhs.spokenCount && lhs.isDark == rhs.isDark && lhs.text == rhs.text
+    }
+
+    var body: some View {
+        Text(Self.attributedTranscript(
+            text: text,
+            segments: segments,
+            spokenCount: spokenCount,
+            isDark: isDark,
+            primaryColor: primaryColor,
+            secondaryColor: secondaryColor
+        ))
+        .font(.system(size: 13.5))
+        .lineSpacing(4)
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private static func baseTemplate(
+        text: String,
+        segments: [KaraokeTranscriptSegment],
+        isDark: Bool,
+        secondaryColor: Color
+    ) -> KaraokeAttributedBox {
+        let cacheKey = "\(isDark ? 1 : 0)|\(text.count):\(text.hashValue)" as NSString
+        if let hit = KaraokeAttributedStringCache.cache.object(forKey: cacheKey),
+           hit.sourceText == text {
+            return hit
+        }
+        let layout = KaraokeTranscriptSegmenter.buildPreservedLayout(for: text, segments: segments)
+        var base = AttributedString(layout.joinedText)
+        base.foregroundColor = secondaryColor
+        base.font = .system(size: 13.5, weight: .regular)
+        let box = KaraokeAttributedBox(sourceText: text, layout: layout, baseAttributed: base)
+        if text.utf8.count <= 32_768 {
+            KaraokeAttributedStringCache.cache.setObject(box, forKey: cacheKey, cost: text.utf8.count)
+        }
+        return box
+    }
+
+    private static func attributedTranscript(
+        text: String,
+        segments: [KaraokeTranscriptSegment],
+        spokenCount: Int,
+        isDark: Bool,
+        primaryColor: Color,
+        secondaryColor: Color
+    ) -> AttributedString {
+        guard spokenCount >= 0, !segments.isEmpty else {
+            var plain = AttributedString(text)
+            plain.foregroundColor = primaryColor
+            return plain
+        }
+        let box = baseTemplate(
+            text: text,
+            segments: segments,
+            isDark: isDark,
+            secondaryColor: secondaryColor
+        )
+        guard spokenCount > 0 else {
+            return box.baseAttributed
+        }
+        var out = box.baseAttributed
+        if let endIdx = KaraokeTranscriptSegmenter.spokenPrefixEndIndex(
+            in: out,
+            layout: box.layout,
+            spokenCount: spokenCount
+        ) {
+            let spokenRange = out.startIndex..<endIdx
+            out[spokenRange].foregroundColor = primaryColor
+            out[spokenRange].font = .system(size: 13.5, weight: .medium)
+        }
+        return out
     }
 }
 
@@ -3917,23 +4405,45 @@ struct FileAttachmentCard: View {
         let stableKey = MediaDiskCache.sha256Hex(rawKey)
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent("ql_\(stableKey.prefix(20))_\(safeName)")
         if FileManager.default.fileExists(atPath: dest.path) {
+            TemporaryAttachmentCachePruner.touch(dest)
+            TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [dest])
             return dest
         }
         if let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http, download: true) {
             if spec.url.isFileURL {
                 return spec.url
             }
-            if let res = try? await http.downloadURLToTempFile(
+            if await isValidatedAttachmentStreamURL(spec.url, http: http),
+               let res = try? await http.downloadURLToTempFile(
                 url: spec.url,
                 headers: spec.headers,
                 destinationURL: dest,
                 timeout: 90
             ), (200...299).contains(res.statusCode) {
+                TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [res.url])
                 return res.url
             }
         }
         // Fallback for legacy Hosts where /local/attachments/stream returns 404 or ENOENT
         if let rawPath = att.path, !rawPath.isEmpty {
+            let trimmedRaw = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerRaw = trimmedRaw.lowercased()
+            if lowerRaw.hasPrefix("http://") || lowerRaw.hasPrefix("https://") {
+                guard let url = URL(string: trimmedRaw),
+                      await isValidatedAttachmentStreamURL(url, http: http) else {
+                    return nil
+                }
+                var headers: [String: String] = [:]
+                if await http.isPairedHostURL(url), let token = await http.currentToken(), !token.isEmpty {
+                    headers["Authorization"] = "Bearer \(token)"
+                }
+                if let res = try? await http.downloadURLToTempFile(url: url, headers: headers, destinationURL: dest, timeout: 90),
+                   (200...299).contains(res.statusCode) {
+                    TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [res.url])
+                    return res.url
+                }
+                return nil
+            }
             if let tempURL = try? await http.downloadAttachmentToTempFile(
                 agentId: agentId,
                 path: rawPath,
@@ -3942,15 +4452,16 @@ struct FileAttachmentCard: View {
             ) {
                 return tempURL
             }
-            let lowerRaw = rawPath.lowercased()
-            if lowerRaw.hasPrefix("http://") || lowerRaw.hasPrefix("https://") || rawPath.hasPrefix("/local/") {
-                if let url = await http.resolveAbsoluteURL(pathOrUrl: rawPath) {
+            if rawPath.hasPrefix("/local/") {
+                if let url = await http.resolveAbsoluteURL(pathOrUrl: rawPath),
+                   await isValidatedAttachmentStreamURL(url, http: http) {
                     var headers: [String: String] = [:]
                     if await http.isPairedHostURL(url), let token = await http.currentToken(), !token.isEmpty {
                         headers["Authorization"] = "Bearer \(token)"
                     }
                     if let res = try? await http.downloadURLToTempFile(url: url, headers: headers, destinationURL: dest, timeout: 90),
                        (200...299).contains(res.statusCode) {
+                        TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [res.url])
                         return res.url
                     }
                 }
@@ -4248,7 +4759,7 @@ struct AudioNowPlayingSheet: View {
         isLoading = true
         defer { isLoading = false }
         guard let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http) else { return nil }
-        let p = makeStreamingAVPlayer(url: spec.url, headers: spec.headers)
+        guard let p = await makeStreamingAVPlayer(url: spec.url, headers: spec.headers, http: http) else { return nil }
         p.volume = volume
         if let item = p.currentItem,
            let loaded = try? await item.asset.load(.duration),
@@ -4973,7 +5484,11 @@ struct LibraryFilePreviewModal: View {
             localURL = dest
             switch item.previewKind {
             case .image:
-                if let img = UIImage(contentsOfFile: dest.path) {
+                let path = dest.path
+                let img = await Task.detached(priority: .userInitiated) {
+                    DataURLImageDecoder.decodeFileDownsampled(path: path, maxPixelSize: 4096)
+                }.value
+                if let img {
                     loadedImage = img
                 } else {
                     errorMessage = L10n.t("无法解析此图片", "Could not decode image")

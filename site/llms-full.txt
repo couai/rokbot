@@ -40,7 +40,7 @@ Default ports:
 - GitHub Releases (full installers + SHA256SUMS.txt): https://github.com/hongfaqiu/rokbot/releases/latest
 - iOS TestFlight Public Beta (Open): https://testflight.apple.com/join/fkxkCeAz
 - Cloudflare R2 CDN (latest builds + RBDELTA1 incremental patches): https://updates.rokbot.cosfoc.com/
-- Current live versions: Desktop/Web `v0.3.13`, Host `v0.3.13`, Android `v0.3.13` (versionCode 83), iOS `v0.3.0` (Build 71), Cloud Box / Tailcat `v0.3.13`.
+- Current live versions: Desktop/Web `v0.3.14`, Host `v0.3.14`, Android `v0.3.14` (versionCode 84), iOS `v0.3.0` (Build 72), Cloud Box `v0.3.14` (Tailcat `v0.3.13`).
 - Verified Benchmarks (`origin/main` `3fee98d6`, `2026-12-31`):
   - `bench:host` (Deterministic Protocol & KV-Continuity Gate, 63 cases — loopback mock gate, NOT live LLM latency): `86.67/100`, `63/63` pass, `P0=0 P1=0` (Task `88.64`, Resp `82.19`, KV `82.88`, Polish `93.33`, Reliability `89.53`), `96.9%` `warmAppendRatio` (`247/255`), `95.9%` est. avg KV hit, `81 ms` P50 mock TTFT, `12/27 ms` P50/P95 Host overhead (`long-context-100k-cache-cliff` PASS `93.0` at `23,789` tok, `memory-retrieval-quality-recall` PASS `91.2`).
   - `bench:competitor` `full11` (`--runs 3`, `--warmup`, `--schedule interleaved`, `codex/gpt-6.3-astra`, same gateway endpoint, `PARITY=MATCH (MIXED_API_FORMATS: anthropic, openai, openai-responses)`, `--rokbot-single-host`, `streamingReplies: false`, 10 allowed file tools / shell denied, hidden `tool-progress` excluded from `First ms`, uniform `Ref. USD` = `$8/$0.40/$10/$40` per 1M tokens):

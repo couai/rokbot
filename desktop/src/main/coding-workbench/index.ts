@@ -1,7 +1,23 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { probeCodexCli } from '../codex-bridge.js';
+import {
+  assertSafeShellCommand,
+  expandHomeAndFileUrl,
+  INTERPRETER_EXECUTABLES,
+  isSensitiveCanonical,
+  isSensitivePath,
+  realpathNearestSync,
+  SensitivePathError,
+  SHELL_EXECUTABLES,
+  splitEnvSplitString,
+  unwrapWrapperCommand,
+  WRAPPER_EXECUTABLES,
+} from '../local-exec.js';
+import { LocalPermissionStore } from '../local-permissions.js';
 import { probeClaudeCli, runClaudeStreamTurn } from './claude-code.js';
 import { AcpAgentClient, probeAcpEngines, type AcpMcpInjectionConfig } from './acp-client.js';
 import {
@@ -11,7 +27,7 @@ import {
   normalizeEffort,
   readLocalCodexSessionPreview,
 } from './codex-app-server.js';
-import { WorkbenchPtyManager } from './pty-manager.js';
+import { WorkbenchPtyManager, type PtyClientListener } from './pty-manager.js';
 import { WorkbenchStore } from './store.js';
 import type {
   WorkbenchApprovalDecision,
@@ -70,6 +86,8 @@ export type {
 const MAX_IMAGES_PER_TURN = 8;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_CHECKPOINTS_PER_THREAD = 30;
+const DISALLOWED_CLI_SCRIPT_EXT_RE =
+  /\.(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|ps1|psm1|psd1|py|pyw|rb|pl|php|vbs|vbe|jse|wsf|wsh|scpt|applescript|js|mjs|cjs|ts)$/i;
 
 const ALLOWED_IMAGE_EXT: Record<string, string> = {
   'image/png': '.png',
@@ -99,6 +117,7 @@ interface PendingApprovalEntry {
   resolve: (response: WorkbenchApprovalResponse) => void;
   threadId: string;
   itemId: string;
+  rpcId: string | number;
 }
 
 export interface CodingWorkbenchServiceOptions {
@@ -110,6 +129,9 @@ export interface CodingWorkbenchServiceOptions {
   mediaBaseDir?: string;
   getMcpInjectionConfig?: () => Promise<AcpMcpInjectionConfig | null>;
   onLifecycleEvent?: (event: WorkbenchLifecycleEvent) => void;
+  permissionStore?: LocalPermissionStore;
+  userDataDir?: string;
+  homeDir?: string;
 }
 
 export class CodingWorkbenchService {
@@ -125,6 +147,7 @@ export class CodingWorkbenchService {
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
   private readonly turnStartedAt = new Map<string, number>();
   private readonly eventListeners = new Set<(event: WorkbenchEvent) => void>();
+  private readonly permissionStore: LocalPermissionStore;
   private cachedEngines: WorkbenchEngineInfo[] | null = null;
   private cachedAcpArgs = new Map<string, string[]>();
   readonly ptyManager = new WorkbenchPtyManager();
@@ -137,6 +160,12 @@ export class CodingWorkbenchService {
     this.store = new WorkbenchStore(path.join(dataDir, 'coding-workbench.json'));
     this.worktreesBaseDir = options?.worktreesBaseDir ?? path.join(dataDir, 'workbench-worktrees');
     this.mediaBaseDir = options?.mediaBaseDir ?? path.join(dataDir, 'workbench-media');
+    this.permissionStore =
+      options?.permissionStore ??
+      new LocalPermissionStore({
+        baseDir: path.join(dataDir, 'local-exec'),
+        defaultPermission: 'ask',
+      });
   }
 
   subscribe(listener: (event: WorkbenchEvent) => void): () => void {
@@ -169,17 +198,194 @@ export class CodingWorkbenchService {
     }
   }
 
+  private getPathGuardOptions(): {
+    homeDir: string;
+    userDataDir: string;
+    rawOptions: { homeDir: string; userDataDir: string; exemptRoots: readonly string[] };
+    realOptions: { homeDir: string; userDataDir: string; exemptRoots: readonly string[] };
+  } {
+    const homeDir = this.options?.homeDir ?? os.homedir();
+    const userDataDir = this.options?.userDataDir ?? this.dataDir;
+    const exemptRoots = [this.worktreesBaseDir];
+    return {
+      homeDir,
+      userDataDir,
+      rawOptions: { homeDir, userDataDir, exemptRoots },
+      realOptions: {
+        homeDir: realpathNearestSync(homeDir),
+        userDataDir: realpathNearestSync(userDataDir),
+        exemptRoots: exemptRoots.map((r) => realpathNearestSync(r)),
+      },
+    };
+  }
+
+  private assertPathNotSensitive(targetPath: string, messagePrefix = 'Access to sensitive path is blocked'): string {
+    const { homeDir, rawOptions, realOptions } = this.getPathGuardOptions();
+    const expanded = expandHomeAndFileUrl(targetPath.trim(), homeDir);
+    const resolved = path.resolve(expanded);
+    if (isSensitiveCanonical(resolved, rawOptions, realOptions)) {
+      throw new SensitivePathError(`${messagePrefix}: ${resolved}`);
+    }
+    return resolved;
+  }
+
+  private validateCustomBinaryPath(rawPath: string | undefined, label: string): string | undefined {
+    const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
+    if (!trimmed) return undefined;
+    if (trimmed.length > 2048 || /[\r\n\0|&;<>()$`*?{}[\]'"]/.test(trimmed)) {
+      throw new SensitivePathError(`Invalid ${label} path: unsafe characters are not allowed`);
+    }
+    const { homeDir, rawOptions, realOptions } = this.getPathGuardOptions();
+    const expanded = expandHomeAndFileUrl(trimmed, homeDir);
+    if (/\s/.test(trimmed)) {
+      let isExistingFile = false;
+      try {
+        isExistingFile = fsSync.statSync(expanded).isFile();
+      } catch {
+        isExistingFile = false;
+      }
+      if (!isExistingFile) {
+        throw new SensitivePathError(`Invalid ${label} path: arguments or whitespace are not allowed`);
+      }
+    }
+    if (isSensitivePath(trimmed, rawOptions) || isSensitivePath(trimmed, realOptions)) {
+      throw new SensitivePathError(`${label} path is protected: ${trimmed}`);
+    }
+    if (
+      trimmed.includes('/') ||
+      trimmed.includes('\\') ||
+      trimmed.startsWith('~') ||
+      trimmed.startsWith('$') ||
+      trimmed.startsWith('%') ||
+      trimmed.startsWith('file://')
+    ) {
+      const resolved = path.resolve(expanded);
+      if (isSensitiveCanonical(resolved, rawOptions, realOptions)) {
+        throw new SensitivePathError(`${label} path is protected: ${resolved}`);
+      }
+    }
+    const base = path.basename(trimmed).toLowerCase();
+    const realBase = path.basename(realpathNearestSync(expanded)).toLowerCase();
+    if (
+      SHELL_EXECUTABLES.has(base) ||
+      INTERPRETER_EXECUTABLES.has(base) ||
+      WRAPPER_EXECUTABLES.has(base) ||
+      SHELL_EXECUTABLES.has(realBase) ||
+      INTERPRETER_EXECUTABLES.has(realBase) ||
+      WRAPPER_EXECUTABLES.has(realBase) ||
+      DISALLOWED_CLI_SCRIPT_EXT_RE.test(trimmed)
+    ) {
+      throw new SensitivePathError(`Disallowed ${label} executable: ${trimmed}`);
+    }
+    return trimmed;
+  }
+
+  private validateCustomAcpCommand(rawCommand: string | undefined): string | undefined {
+    const trimmed = typeof rawCommand === 'string' ? rawCommand.trim() : '';
+    if (!trimmed) return undefined;
+    if (trimmed.length > 2048 || /[\r\n\0|&;<>()$`*?{}[\]]/.test(trimmed)) {
+      throw new SensitivePathError('Invalid acpCommand: shell metacharacters are not allowed');
+    }
+    const { homeDir, userDataDir, rawOptions, realOptions } = this.getPathGuardOptions();
+    assertSafeShellCommand({
+      command: trimmed,
+      cwd: homeDir,
+      homeDir,
+      userDataDir,
+      exemptRoots: [this.worktreesBaseDir],
+    });
+    const tokens = splitEnvSplitString(trimmed);
+    if (tokens.length === 0) {
+      throw new SensitivePathError('Invalid acpCommand: command must be non-empty');
+    }
+    const unwrapped = unwrapWrapperCommand(tokens[0]!, tokens.slice(1));
+    if (
+      SHELL_EXECUTABLES.has(unwrapped.execBase) ||
+      INTERPRETER_EXECUTABLES.has(unwrapped.execBase) ||
+      WRAPPER_EXECUTABLES.has(unwrapped.execBase) ||
+      DISALLOWED_CLI_SCRIPT_EXT_RE.test(unwrapped.command)
+    ) {
+      throw new SensitivePathError(`Disallowed acpCommand executable: ${unwrapped.command}`);
+    }
+    for (const tok of tokens) {
+      const expanded = expandHomeAndFileUrl(tok, homeDir);
+      if (isSensitivePath(tok, rawOptions) || isSensitivePath(tok, realOptions)) {
+        throw new SensitivePathError(`acpCommand references protected path: ${tok}`);
+      }
+      if (
+        tok.includes('/') ||
+        tok.includes('\\') ||
+        tok.startsWith('~') ||
+        tok.startsWith('$') ||
+        tok.startsWith('%') ||
+        tok.startsWith('file://')
+      ) {
+        const resolved = path.resolve(expanded);
+        if (isSensitiveCanonical(resolved, rawOptions, realOptions)) {
+          throw new SensitivePathError(`acpCommand references protected path: ${resolved}`);
+        }
+      }
+    }
+    return trimmed;
+  }
+
   getCustomCliPaths(): WorkbenchCustomPaths {
     return this.store.getCustomPaths();
   }
 
-  async setCustomCliPaths(paths: WorkbenchCustomPaths): Promise<WorkbenchEngineInfo[]> {
+  async setCustomCliPaths(
+    paths: WorkbenchCustomPaths,
+    options?: { approvalId?: string },
+  ): Promise<WorkbenchEngineInfo[]> {
+    const sanitized: WorkbenchCustomPaths = {
+      ...(paths.codexPath !== undefined ? { codexPath: this.validateCustomBinaryPath(paths.codexPath, 'codexPath') } : {}),
+      ...(paths.claudePath !== undefined ? { claudePath: this.validateCustomBinaryPath(paths.claudePath, 'claudePath') } : {}),
+      ...(paths.agyPath !== undefined ? { agyPath: this.validateCustomBinaryPath(paths.agyPath, 'agyPath') } : {}),
+      ...(paths.acpCommand !== undefined ? { acpCommand: this.validateCustomAcpCommand(paths.acpCommand) } : {}),
+    };
+    const targetSummary = JSON.stringify(sanitized);
+    await this.permissionStore.checkAndConsume({
+      tool: 'workbench.setEnginePaths',
+      target: targetSummary,
+      isMutating: true,
+      approvalId: options?.approvalId,
+    });
     await this.store.load();
-    this.store.setCustomPaths(paths);
+    this.store.setCustomPaths(sanitized);
     await this.store.save();
     const engines = await this.detectEngines(true);
     this.emit({ type: 'engines_updated', threadId: '', engines });
     return engines;
+  }
+
+  async authorizeTerminalAttach(
+    threadId: string,
+    options?: { approvalId?: string },
+  ): Promise<WorkbenchThread> {
+    await this.store.load();
+    const thread = this.store.getThread(threadId);
+    if (!thread) {
+      throw Object.assign(new Error('Thread not found'), { status: 404 });
+    }
+    this.assertPathNotSensitive(thread.cwd, 'Terminal working directory is protected');
+    await this.permissionStore.checkAndConsume({
+      tool: 'workbench.terminal',
+      target: thread.cwd,
+      isMutating: true,
+      approvalId: options?.approvalId,
+    });
+    return thread;
+  }
+
+  async attachTerminal(
+    threadId: string,
+    cols: number,
+    rows: number,
+    listener: PtyClientListener,
+    options?: { approvalId?: string },
+  ) {
+    const thread = await this.authorizeTerminalAttach(threadId, options);
+    return this.ptyManager.attach(thread.id, thread.cwd, cols, rows, listener);
   }
 
   async detectEngines(force = false): Promise<WorkbenchEngineInfo[]> {
@@ -257,7 +463,12 @@ export class CodingWorkbenchService {
   }
 
   async browseDirectory(dirPath?: string) {
-    return browseLocalDirectory(dirPath);
+    const { homeDir, userDataDir } = this.getPathGuardOptions();
+    return browseLocalDirectory(dirPath, {
+      homeDir,
+      userDataDir,
+      exemptRoots: [this.worktreesBaseDir],
+    });
   }
 
   async listBranches(projectId: string): Promise<{ current?: string; branches: string[] }> {
@@ -269,7 +480,9 @@ export class CodingWorkbenchService {
 
   async addProject(dirPath: string): Promise<WorkbenchProject> {
     await this.store.load();
-    const resolved = path.resolve(dirPath.trim());
+    const trimmed = dirPath.trim();
+    if (!trimmed) throw new Error('Project path is required');
+    const resolved = this.assertPathNotSensitive(trimmed, 'Project path is protected');
     const st = await fs.stat(resolved);
     if (!st.isDirectory()) throw new Error('Selected path is not a directory');
     const git = await detectGitRepo(resolved);
@@ -306,6 +519,7 @@ export class CodingWorkbenchService {
     await this.store.load();
     const project = this.store.getProjects().find((p) => p.id === input.projectId);
     if (!project) throw new Error('Project not found');
+    this.assertPathNotSensitive(project.path, 'Project path is protected');
     const shortId = crypto.randomBytes(4).toString('hex');
     let cwd = project.path;
     let worktreePath: string | undefined;
@@ -320,6 +534,7 @@ export class CodingWorkbenchService {
       worktreePath = wt.worktreePath;
       branch = wt.branch;
     }
+    this.assertPathNotSensitive(cwd, 'Thread working directory is protected');
 
     const now = Date.now();
     const thread: WorkbenchThread = {
@@ -515,6 +730,9 @@ export class CodingWorkbenchService {
     const hasImages = Array.isArray(input.images) && input.images.length > 0;
     if (!rawPrompt && !hasImages) throw new Error('Prompt or image is required');
     if (thread.status === 'running') throw new Error('A turn is already running on this thread');
+    if (thread.status === 'awaiting_approval') {
+      throw new Error('An approval request is pending on this thread; resolve or interrupt it before sending a turn');
+    }
 
     // Cross-engine handoff: save previous engine session ID before switching
     if (input.engine && input.engine !== thread.engine) {
@@ -792,7 +1010,7 @@ export class CodingWorkbenchService {
         turn.status === 'interrupted' ? 'interrupted' : turn.status === 'failed' ? 'failed' : 'completed';
       thread.status = status;
       thread.updatedAt = Date.now();
-      thread.pendingApprovals = [];
+      this.declineThreadPendingApprovals(thread.id, thread);
       if (turn.error?.message) {
         this.appendItem(thread, {
           id: `err-${crypto.randomBytes(4).toString('hex')}`,
@@ -853,7 +1071,12 @@ export class CodingWorkbenchService {
   ): Promise<WorkbenchApprovalResponse> {
     const thread = this.store.getThread(threadId);
     if (!thread) return Promise.resolve({ decision: 'decline' });
-    const approvalId = String(req.id);
+    const rawRpcId = String(req.id);
+    const baseApprovalId = `${threadId}:${rawRpcId}`;
+    let approvalId = baseApprovalId;
+    while (this.pendingApprovals.has(approvalId)) {
+      approvalId = `${baseApprovalId}:${crypto.randomBytes(3).toString('hex')}`;
+    }
     const approval: WorkbenchApprovalRequest = {
       id: approvalId,
       threadId,
@@ -884,7 +1107,7 @@ export class CodingWorkbenchService {
     thread.updatedAt = Date.now();
 
     return new Promise((resolve) => {
-      this.pendingApprovals.set(approvalId, { resolve, threadId, itemId });
+      this.pendingApprovals.set(approvalId, { resolve, threadId, itemId, rpcId: req.id });
       this.emit({ type: 'approval_requested', threadId, approval });
       this.emitThreadPatch(thread);
       this.emitLifecycle({
@@ -983,6 +1206,7 @@ export class CodingWorkbenchService {
         },
         onComplete: (status, error) => {
           this.claudeCancels.delete(thread.id);
+          this.declineThreadPendingApprovals(thread.id, thread);
           thread.status = status;
           thread.updatedAt = Date.now();
           if (error) {
@@ -1128,6 +1352,7 @@ export class CodingWorkbenchService {
       await session.client.promptTurn(prompt);
       const t = this.store.getThread(thread.id);
       if (t && (t.status === 'running' || t.status === 'awaiting_approval')) {
+        this.declineThreadPendingApprovals(t.id, t);
         t.status = 'completed';
         t.updatedAt = Date.now();
         const startedAt = this.turnStartedAt.get(t.id);
@@ -1172,11 +1397,7 @@ export class CodingWorkbenchService {
     if (codex && thread?.externalSessionId && codex.turnId) {
       await codex.client.interruptTurn(thread.externalSessionId, codex.turnId);
     }
-    for (const [id, entry] of this.pendingApprovals) {
-      if (entry.threadId === threadId) {
-        this.resolveApproval(id, 'decline');
-      }
-    }
+    this.declineThreadPendingApprovals(threadId, thread);
     if (thread && (thread.status === 'running' || thread.status === 'awaiting_approval')) {
       thread.status = 'interrupted';
       thread.updatedAt = Date.now();
@@ -1245,6 +1466,9 @@ export class CodingWorkbenchService {
     if (thread.status === 'running') {
       throw new Error('Cannot revert while a turn is running');
     }
+    if (thread.status === 'awaiting_approval') {
+      throw new Error('Cannot revert while an approval request is pending');
+    }
     const cp = (thread.checkpoints ?? []).find((c) => c.id === checkpointId);
     if (!cp) throw new Error('Checkpoint not found');
     await revertToGitCheckpoint(thread.cwd, cp.treeHash);
@@ -1281,6 +1505,7 @@ export class CodingWorkbenchService {
     await this.store.load();
     const thread = this.store.getThread(threadId);
     if (!thread) throw new Error('Thread not found');
+    this.assertPathNotSensitive(thread.cwd, 'Thread working directory is protected');
     await openPathInApp(thread.cwd, target);
   }
 
@@ -1296,13 +1521,15 @@ export class CodingWorkbenchService {
 
     const preview = await readLocalCodexSessionPreview(match.filePath, 100);
     const cwd = preview.cwd || match.cwd || process.cwd();
+    this.assertPathNotSensitive(cwd, 'Imported session directory is protected');
 
     // Ensure a matching project exists
     let project = this.store.getProjects().find((p) => p.path === cwd);
     if (!project) {
       try {
         project = await this.addProject(cwd);
-      } catch {
+      } catch (err) {
+        if (err instanceof SensitivePathError) throw err;
         const git = await detectGitRepo(cwd);
         project = {
           id: crypto.randomBytes(6).toString('hex'),
@@ -1343,16 +1570,37 @@ export class CodingWorkbenchService {
   async runCommand(
     threadId: string,
     command: string,
+    options?: { approvalId?: string; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<{ stdout: string; stderr: string; exitCode: number; item: WorkbenchItem }> {
     await this.store.load();
     const thread = this.store.getThread(threadId);
     if (!thread) throw new Error('Thread not found');
-    const result = await runOneShotCommand(thread.cwd, command);
+    const trimmed = command.trim();
+    if (!trimmed) throw new Error('Command is required');
+
+    const userDataDir = this.options?.userDataDir ?? this.dataDir;
+    assertSafeShellCommand({
+      command: trimmed,
+      cwd: thread.cwd,
+      shellKind: process.platform === 'win32' ? 'cmd' : 'sh',
+      homeDir: this.options?.homeDir,
+      userDataDir,
+      exemptRoots: [this.worktreesBaseDir],
+    });
+
+    await this.permissionStore.checkAndConsume({
+      tool: 'workbench.runCommand',
+      target: trimmed,
+      approvalId: options?.approvalId,
+      isMutating: true,
+    });
+
+    const result = await runOneShotCommand(thread.cwd, trimmed, options?.timeoutMs, options?.signal);
     const item: WorkbenchItem = {
       id: `cmd-${crypto.randomBytes(4).toString('hex')}`,
       kind: 'command',
-      title: command,
-      command,
+      title: trimmed,
+      command: trimmed,
       text: [result.stdout, result.stderr].filter(Boolean).join('\n'),
       exitCode: result.exitCode,
       status: result.exitCode === 0 ? 'completed' : 'failed',
@@ -1381,7 +1629,29 @@ export class CodingWorkbenchService {
     this.emit({ type: 'item_upsert', threadId: thread.id, item });
   }
 
+  private declineThreadPendingApprovals(threadId: string, thread?: WorkbenchThread): void {
+    const targetThread = thread ?? this.store.getThread(threadId);
+    for (const [id, entry] of [...this.pendingApprovals.entries()]) {
+      if (entry.threadId !== threadId) continue;
+      this.pendingApprovals.delete(id);
+      if (targetThread) {
+        const item = targetThread.items.find((i) => i.id === entry.itemId);
+        if (item && item.status === 'pending') {
+          item.approvalDecision = 'decline';
+          item.status = 'declined';
+          this.emit({ type: 'item_upsert', threadId: targetThread.id, item });
+        }
+      }
+      this.emit({ type: 'approval_resolved', threadId, approvalId: id, decision: 'decline' });
+      entry.resolve({ decision: 'decline' });
+    }
+    if (targetThread) {
+      targetThread.pendingApprovals = [];
+    }
+  }
+
   private failThread(thread: WorkbenchThread, message: string): void {
+    this.declineThreadPendingApprovals(thread.id, thread);
     thread.status = 'failed';
     thread.updatedAt = Date.now();
     this.turnStartedAt.delete(thread.id);
@@ -1416,6 +1686,27 @@ export class CodingWorkbenchService {
     });
   }
 
+  resetForAccountSwitch(): void {
+    for (const id of [...this.pendingApprovals.keys()]) {
+      this.resolveApproval(id, 'decline');
+    }
+    this.dispose();
+    this.turnStartedAt.clear();
+    let changed = false;
+    for (const thread of this.store.getThreads()) {
+      if (thread.status === 'running' || thread.status === 'awaiting_approval') {
+        thread.status = 'interrupted';
+        thread.pendingApprovals = [];
+        thread.updatedAt = Date.now();
+        changed = true;
+        this.emitThreadPatch(thread);
+      }
+    }
+    if (changed) {
+      void this.store.save().catch(() => undefined);
+    }
+  }
+
   dispose(): void {
     this.ptyManager.dispose();
     for (const [, session] of this.codexSessions) {
@@ -1430,6 +1721,10 @@ export class CodingWorkbenchService {
       cancel();
     }
     this.claudeCancels.clear();
+    const pendingThreadIds = new Set([...this.pendingApprovals.values()].map((e) => e.threadId));
+    for (const threadId of pendingThreadIds) {
+      this.declineThreadPendingApprovals(threadId);
+    }
     this.pendingApprovals.clear();
   }
 }

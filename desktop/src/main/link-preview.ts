@@ -445,7 +445,7 @@ async function fetchImageAsDataUrl(
   }
   if (mime === 'image/svg+xml') {
     const text = fetched.buffer.toString('utf8');
-    if (/<script\b/i.test(text)) return undefined;
+    if (/<script\b|\bon[a-z]+\s*=|<foreignObject\b|<iframe\b|javascript:/i.test(text)) return undefined;
   } else {
     const head = fetched.buffer
       .subarray(0, 64)

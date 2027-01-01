@@ -108,9 +108,12 @@ export function extractDirFromExeCommand(rawCommand: string | null | undefined):
   return fullExe.slice(0, lastSlash);
 }
 
+const CMD_METACHAR_RE = /["&|^%<>!\r\n\0]/;
+
 export function isSafeRemovalDir(dirPath: string): boolean {
+  if (typeof dirPath !== 'string' || CMD_METACHAR_RE.test(dirPath)) return false;
   const cleaned = stripOuterQuotes(dirPath).replace(/\//g, '\\').replace(/\\+$/, '');
-  if (!cleaned || cleaned.length < 8) return false;
+  if (!cleaned || cleaned.length < 8 || CMD_METACHAR_RE.test(cleaned)) return false;
   if (/^[A-Za-z]:\\?$/.test(cleaned)) return false;
   const lower = cleaned.toLowerCase();
   const forbiddenExact = new Set([

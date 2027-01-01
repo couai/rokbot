@@ -317,7 +317,7 @@ export class VoiceGateway {
     return this.replay.replayTurnAsync(params);
   }
 
-  createSpeechStream(opts: { text: string; voice?: string; speed?: number }) {
+  createSpeechStream(opts: { text: string; voice?: string; speed?: number; userId?: string }) {
     return this.streamTickets.createSpeechStream({
       ...opts,
       dataDir: this.db.dataDir,
@@ -325,8 +325,17 @@ export class VoiceGateway {
     });
   }
 
-  createReplayStream(opts: { agentId: string; speaker: 'user' | 'assistant'; text: string; voice?: unknown }) {
+  createReplayStream(opts: { agentId: string; speaker: 'user' | 'assistant'; text: string; voice?: unknown; userId?: string }) {
     return this.streamTickets.createReplayStream({
+      ...opts,
+      replay: this.replay,
+      db: this.db,
+      fetchImpl: this.fetchImpl,
+    });
+  }
+
+  createReplayStreamAsync(opts: { agentId: string; speaker: 'user' | 'assistant'; text: string; voice?: unknown; userId?: string }) {
+    return this.streamTickets.createReplayStreamAsync({
       ...opts,
       replay: this.replay,
       db: this.db,

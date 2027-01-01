@@ -1075,11 +1075,33 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
   );
   const [fadingOut, setFadingOut] = useState(false);
   const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const projectionEpochRef = useRef(0);
+  const projectionRequestSeqRef = useRef(0);
+  const currentAgentIdRef = useRef(agentId);
+  currentAgentIdRef.current = agentId;
+
+  useEffect(() => {
+    projectionEpochRef.current += 1;
+    setProjection(null);
+    return () => {
+      projectionEpochRef.current += 1;
+    };
+  }, [agentId]);
 
   const loadProjection = useCallback(async () => {
     if (typeof api.getSessionProjection !== 'function') return;
+    const requestAgentId = agentId;
+    const requestEpoch = projectionEpochRef.current;
+    const requestSeq = ++projectionRequestSeqRef.current;
     try {
-      const res = await api.getSessionProjection(agentId);
+      const res = await api.getSessionProjection(requestAgentId);
+      if (
+        projectionEpochRef.current !== requestEpoch ||
+        currentAgentIdRef.current !== requestAgentId ||
+        projectionRequestSeqRef.current !== requestSeq
+      ) {
+        return;
+      }
       if (res?.ok && res.projection) {
         setProjection(res.projection);
       }
@@ -1116,6 +1138,7 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
     if (isRunning || isComposingMessage || activeBgCount > 0) {
       setRunStartedAtMs((prev) => prev ?? Date.now());
     } else {
+      projectionEpochRef.current += 1;
       setRunStartedAtMs(null);
       setExpanded(false);
       setProjection(null);

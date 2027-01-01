@@ -70,6 +70,7 @@ import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.RokBotRadius
+import dev.rokbot.nativeapp.PluginModel
 import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -79,6 +80,9 @@ import java.net.URLEncoder
 
 private fun encodeWorkbenchComponent(value: String): String =
     URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+internal fun stripTicketQueryParam(rawUrl: String): String =
+    PluginModel.stripTicketQueryParam(rawUrl)
 
 internal fun isAllowedWorkbenchNavigation(url: String?, gatewayOrigin: String?): Boolean {
     val trimmed = url?.trim().orEmpty()
@@ -219,9 +223,12 @@ fun PluginWorkbenchScreen(
         (selectEffectiveHttpGatewayUrl(repository.api.currentGatewayUrl(), Storage.getGatewayUrl(context))
             ?: "").trimEnd('/')
     }
-    LaunchedEffect(effectiveGateway) {
+    val accountKey = remember(homeState.profile.username, homeState.isPaired) {
+        "${repository.api.currentHostStorageKey()}|${Storage.getAccountUserId(context) ?: Storage.getAccountUsername(context) ?: ""}|${Storage.getDeviceId(context) ?: ""}"
+    }
+    LaunchedEffect(effectiveGateway, accountKey) {
         if (effectiveGateway.isNotEmpty()) {
-            webViewCache.ensureGateway(effectiveGateway)
+            webViewCache.ensureGateway(effectiveGateway, accountKey)
         }
     }
 
@@ -380,13 +387,14 @@ fun PluginWorkbenchScreen(
     suspend fun resolveTabUrl(
         tab: PluginRuntimeWorkbenchTab,
         explicitMachineOverride: String? = null,
-        overridePath: String? = null
+        overridePath: String? = null,
+        includeTicket: Boolean = true
     ): String? {
         val base = (selectEffectiveHttpGatewayUrl(repository.api.resolveGatewayUrl(), repository.api.currentGatewayUrl())
             ?: selectEffectiveHttpGatewayUrl(Storage.getGatewayUrl(context), null))
             ?.trimEnd('/')
             ?: return null
-        val ticketInfo = repository.api.issuePluginUiTicket(tab.pluginId)
+        val ticketInfo = if (includeTicket) repository.api.issuePluginUiTicket(tab.pluginId) else null
         val mid = explicitMachineOverride?.takeIf { it.isNotBlank() }
             ?: when (tab.pluginId) {
                 "agy-remote" -> explicitAgyMachineId.takeIf { it.isNotBlank() }
@@ -664,9 +672,16 @@ fun PluginWorkbenchScreen(
                                             val overridePath = currentUri?.encodedPath?.takeIf { path ->
                                                 path.startsWith("/plugins/") || path.startsWith("/plugin-ui/") || path.startsWith("/local/plugins/")
                                             }
-                                            val url = resolveTabUrl(tab, overridePath = overridePath) ?: return@launch
+                                            val url = resolveTabUrl(tab, overridePath = overridePath, includeTicket = false) ?: return@launch
+                                            val safeUrl = stripTicketQueryParam(url)
                                             runCatching {
-                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                                                    putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
+                                                    if (context !is Activity) {
+                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    }
+                                                }
+                                                context.startActivity(intent)
                                             }
                                         }
                                     },
@@ -748,8 +763,8 @@ fun PluginWorkbenchScreen(
                                                             "/plugins/agy-remote/__lan/127.0.0.1:${port.port}/"
                                                         }
                                                         val ticketTab = tabs.firstOrNull { it.pluginId == "agy-remote" } ?: return@launch
-                                                        val url = resolveTabUrl(ticketTab, overridePath = lanPath) ?: return@launch
-                                                        portDialog = ":${port.port}" to url
+                                                        val url = resolveTabUrl(ticketTab, overridePath = lanPath, includeTicket = false) ?: return@launch
+                                                        portDialog = ":${port.port}" to stripTicketQueryParam(url)
                                                     }
                                                 }
                                             )
@@ -1047,7 +1062,7 @@ private fun WorkbenchIframePane(
                                 settings.allowFileAccess = false
                                 settings.allowContentAccess = false
                                 CookieManager.getInstance().setAcceptCookie(true)
-                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                                 WebViewDownloadHelper.attach(
                                     context = wrapper,
                                     webView = this,
@@ -1089,7 +1104,8 @@ private fun WorkbenchIframePane(
                                             (scheme == "http" || scheme == "https")
                                         ) {
                                             runCatching {
-                                                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                                val safeUri = Uri.parse(stripTicketQueryParam(urlStr))
+                                                val intent = Intent(Intent.ACTION_VIEW, safeUri).apply {
                                                     putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
                                                     if (wrapper.baseContext !is Activity) {
                                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

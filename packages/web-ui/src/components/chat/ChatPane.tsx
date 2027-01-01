@@ -34,7 +34,13 @@ import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { requestComposerFocus } from '@/lib/desktop-focus';
 import { extractEntryAttachments } from '@/lib/entry-attachments';
-import { applyChatFindHighlights, clearChatFindHighlights } from '@/lib/css-highlight';
+import {
+  clearChatFindHighlights,
+  collectChatFindMatches,
+  setChatFindActiveHighlight,
+  setChatFindMatchHighlights,
+  type CssHighlightMatch,
+} from '@/lib/css-highlight';
 import { extractDroppedFiles, hasDraggedFiles, isFileDropHandled } from '@/lib/file-drop';
 import { useTtsStore } from '@/lib/tts-player';
 import { generateNonce, useChatStore } from '@/stores/chat-store';
@@ -482,19 +488,36 @@ const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false })
     };
   }, [findOpen, findQuery, activeSearchAgentId, lang, setPendingJumpEntryId]);
 
+  const findMatchesRef = useRef<CssHighlightMatch[]>([]);
+
   useEffect(() => {
     if (!findOpen || !findQuery.trim()) {
+      findMatchesRef.current = [];
       clearChatFindHighlights();
       return;
     }
+    const activeKeepalivePane = chatPaneRootRef.current?.querySelector(
+      '[data-keepalive-active="true"]',
+    ) as HTMLElement | null;
     const activeTranscriptEl =
-      (chatPaneRootRef.current?.querySelector('[data-testid="transcript-list"]') as HTMLElement | null) ??
+      ((activeKeepalivePane ?? chatPaneRootRef.current)?.querySelector(
+        '[data-testid="transcript-list"]',
+      ) as HTMLElement | null) ??
+      activeKeepalivePane ??
       chatPaneRootRef.current;
-    applyChatFindHighlights(activeTranscriptEl, findQuery, findIndex);
+    const matches = collectChatFindMatches(activeTranscriptEl, findQuery);
+    findMatchesRef.current = matches;
+    setChatFindMatchHighlights(matches);
     return () => {
+      findMatchesRef.current = [];
       clearChatFindHighlights();
     };
-  }, [findOpen, findQuery, findIndex, findEntriesCount]);
+  }, [findOpen, findQuery, findEntriesCount, agent?.id]);
+
+  useEffect(() => {
+    if (!findOpen || !findQuery.trim()) return;
+    setChatFindActiveHighlight(findMatchesRef.current, findIndex);
+  }, [findOpen, findQuery, findIndex, findEntriesCount, agent?.id]);
 
   const stepFind = useCallback(
     (delta: number) => {

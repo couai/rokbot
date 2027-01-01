@@ -19,10 +19,13 @@ export interface AutomationRunContext {
   runId: string;
   automationId: string;
   automationName: string;
+  trigger?: 'cron' | 'webhook' | 'manual' | 'event';
   startedAtMs: number;
   runTimeoutMs: number;
   unattendedPolicy: AutomationUnattendedPolicy;
   extraAllowedTools?: string[];
+  ownerUserId?: string;
+  ownerRole?: 'admin' | 'member';
 }
 
 export interface AutomationTriggerPayloadContext {

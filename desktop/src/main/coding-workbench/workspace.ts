@@ -4,12 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { buildCliProbeEnv } from '../codex-bridge.js';
+import { isSensitiveCanonical, realpathNearestSync, sanitizeChildEnv, SensitivePathError } from '../local-exec.js';
 import type { WorkbenchDiffFile, WorkbenchDiffSummary } from './types.js';
 
 const execFileAsync = promisify(execFile);
 
 function enrichedGitEnv(): NodeJS.ProcessEnv {
-  return buildCliProbeEnv('/opt/homebrew/bin/git', process.env);
+  return buildCliProbeEnv('/opt/homebrew/bin/git', sanitizeChildEnv());
 }
 
 async function hasGitHead(cwd: string): Promise<boolean> {
@@ -170,42 +171,170 @@ function countDiffLines(patch: string): { additions: number; deletions: number }
   return { additions, deletions };
 }
 
-function parsePorcelainLine(rawLine: string): { code: string; relPath: string } | null {
+export function unescapeGitCQuotedPath(raw: string): string {
+  if (!raw.startsWith('"') || !raw.endsWith('"') || raw.length < 2) {
+    return raw;
+  }
+  const inner = raw.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch !== '\\') {
+      const encoded = Buffer.from(ch, 'utf8');
+      for (const b of encoded) bytes.push(b);
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next === undefined) {
+      bytes.push(0x5c);
+      break;
+    }
+    if (/[0-7]{3}/.test(inner.slice(i + 1, i + 4))) {
+      bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8));
+      i += 3;
+      continue;
+    }
+    i += 1;
+    switch (next) {
+      case 'a':
+        bytes.push(0x07);
+        break;
+      case 'b':
+        bytes.push(0x08);
+        break;
+      case 't':
+        bytes.push(0x09);
+        break;
+      case 'n':
+        bytes.push(0x0a);
+        break;
+      case 'v':
+        bytes.push(0x0b);
+        break;
+      case 'f':
+        bytes.push(0x0c);
+        break;
+      case 'r':
+        bytes.push(0x0d);
+        break;
+      case '"':
+        bytes.push(0x22);
+        break;
+      case '\\':
+        bytes.push(0x5c);
+        break;
+      default: {
+        const encoded = Buffer.from(next, 'utf8');
+        for (const b of encoded) bytes.push(b);
+        break;
+      }
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function splitPorcelainRenameTarget(rest: string): string {
+  // In non-NUL porcelain output, renames/copies are `ORIG -> NEW`, where either side may be C-quoted.
+  if (rest.startsWith('"')) {
+    let i = 1;
+    while (i < rest.length) {
+      const ch = rest[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        const afterQuote = rest.slice(i + 1);
+        if (afterQuote.startsWith(' -> ')) {
+          return afterQuote.slice(4);
+        }
+        break;
+      }
+      i += 1;
+    }
+  }
+  const arrowIdx = rest.indexOf(' -> ');
+  return arrowIdx >= 0 ? rest.slice(arrowIdx + 4) : rest;
+}
+
+export function parsePorcelainLine(rawLine: string): { code: string; relPath: string } | null {
   if (!rawLine || rawLine.length < 4) return null;
   const x = rawLine[0] ?? ' ';
   const y = rawLine[1] ?? ' ';
-  let rest = rawLine.slice(3).trim();
+  let rest = rawLine.slice(3);
   if (!rest) return null;
-  // Unquote git C-quoted paths if needed
-  if (rest.startsWith('"') && rest.endsWith('"')) {
-    rest = rest.slice(1, -1);
+  if (x === 'R' || y === 'R' || x === 'C' || y === 'C') {
+    rest = splitPorcelainRenameTarget(rest);
   }
-  const arrowIdx = rest.indexOf(' -> ');
-  if (arrowIdx >= 0 && (x === 'R' || y === 'R' || x === 'C' || y === 'C')) {
-    rest = rest.slice(arrowIdx + 4).trim();
-  }
+  const relPath = unescapeGitCQuotedPath(rest);
+  if (!relPath) return null;
   const code = x === '?' && y === '?' ? '?' : (x !== ' ' ? x : y).trim() || 'M';
-  return { code, relPath: rest };
+  return { code, relPath };
+}
+
+export function parsePorcelainZOutput(statusOut: string): Array<{ code: string; relPath: string }> {
+  const results: Array<{ code: string; relPath: string }> = [];
+  const records = statusOut.split('\0');
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i];
+    if (!rec || rec.length < 4) continue;
+    const x = rec[0] ?? ' ';
+    const y = rec[1] ?? ' ';
+    const relPath = rec.slice(3);
+    if (x === 'R' || y === 'R' || x === 'C' || y === 'C') {
+      // In -z mode, rename/copy emits `XY PATH\0ORIG_PATH\0`; skip ORIG_PATH.
+      i += 1;
+    }
+    if (!relPath) continue;
+    const code = x === '?' && y === '?' ? '?' : (x !== ' ' ? x : y).trim() || 'M';
+    results.push({ code, relPath });
+  }
+  return results;
+}
+
+const MAX_UNTRACKED_DIFF_BYTES = 24 * 1024;
+
+async function readUntrackedDiffPreview(filePath: string, maxBytes = MAX_UNTRACKED_DIFF_BYTES): Promise<string | null> {
+  const handle = await fs.open(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    let totalRead = 0;
+    while (totalRead < maxBytes) {
+      const { bytesRead } = await handle.read(buf, totalRead, maxBytes - totalRead, totalRead);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+    }
+    const slice = buf.subarray(0, totalRead);
+    if (slice.includes(0)) {
+      return null;
+    }
+    return slice.toString('utf8');
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 export async function getGitDiff(cwd: string): Promise<WorkbenchDiffFile[]> {
   try {
     const headExists = await hasGitHead(cwd);
-    const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain', '-uall'], {
+    const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain', '-z', '-uall'], {
       cwd,
       timeout: 8000,
+      maxBuffer: 8 * 1024 * 1024,
     });
     const files: WorkbenchDiffFile[] = [];
-    for (const rawLine of statusOut.split(/\r?\n/)) {
-      const parsed = parsePorcelainLine(rawLine);
-      if (!parsed) continue;
+    for (const parsed of parsePorcelainZOutput(statusOut)) {
       const { code, relPath } = parsed;
       let patch = '';
       if (code === '?') {
         try {
-          const full = await fs.readFile(path.join(cwd, relPath), 'utf8');
-          const lines = full.slice(0, 24_000).split(/\r?\n/);
-          patch = `--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`;
+          const preview = await readUntrackedDiffPreview(path.join(cwd, relPath));
+          if (preview === null) {
+            patch = '(binary or unreadable new file)';
+          } else {
+            const lines = preview.slice(0, 24_000).split(/\r?\n/);
+            patch = `--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`;
+          }
         } catch {
           patch = '(binary or unreadable new file)';
         }
@@ -384,23 +513,54 @@ export async function revertToGitCheckpoint(cwd: string, treeHash: string): Prom
   }
 }
 
+async function resolveWithRealpath(targetPath: string): Promise<string> {
+  try {
+    return await fs.realpath(targetPath);
+  } catch {
+    const parent = path.dirname(targetPath);
+    if (parent === targetPath) return targetPath;
+    const realParent = await resolveWithRealpath(parent);
+    return path.join(realParent, path.basename(targetPath));
+  }
+}
+
 export async function discardGitFile(cwd: string, relPath: string): Promise<void> {
   const safeRel = relPath.trim();
-  if (!safeRel || path.isAbsolute(safeRel) || safeRel.includes('..')) {
+  if (!safeRel || safeRel.includes('\0') || path.isAbsolute(safeRel) || path.win32.isAbsolute(safeRel)) {
     throw new Error('Invalid file path');
   }
-  const { stdout } = await execFileAsync('git', ['status', '--porcelain', '--', safeRel], {
-    cwd,
+  const rawSegments = safeRel.split(/[\\/]+/).filter(Boolean);
+  if (rawSegments.length === 0 || rawSegments.some((seg) => seg === '..') || rawSegments[0]!.toLowerCase() === '.git') {
+    throw new Error('Invalid file path');
+  }
+  const realCwd = await fs.realpath(cwd);
+  const candidateAbs = path.resolve(realCwd, safeRel);
+  const relFromRealCwd = path.relative(realCwd, candidateAbs);
+  if (!relFromRealCwd || relFromRealCwd === '.' || relFromRealCwd.startsWith('..') || path.isAbsolute(relFromRealCwd)) {
+    throw new Error('Invalid file path');
+  }
+  const realTarget = await resolveWithRealpath(candidateAbs);
+  const relRealTarget = path.relative(realCwd, realTarget);
+  if (!relRealTarget || relRealTarget === '.' || relRealTarget.startsWith('..') || path.isAbsolute(relRealTarget)) {
+    throw new Error('Invalid file path');
+  }
+  const realSegments = relRealTarget.split(path.sep).filter(Boolean);
+  if (realSegments.length === 0 || realSegments[0]!.toLowerCase() === '.git') {
+    throw new Error('Invalid file path');
+  }
+  const gitRel = relFromRealCwd.split(path.sep).join('/');
+  const { stdout } = await execFileAsync('git', ['status', '--porcelain', '--', gitRel], {
+    cwd: realCwd,
     timeout: 5000,
   });
   if (stdout.trim().startsWith('??')) {
-    await fs.rm(path.join(cwd, safeRel), { force: true, recursive: true });
+    await fs.rm(candidateAbs, { force: true, recursive: true });
     return;
   }
-  if (await hasGitHead(cwd)) {
-    await execFileAsync('git', ['checkout', 'HEAD', '--', safeRel], { cwd, timeout: 8000 });
+  if (await hasGitHead(realCwd)) {
+    await execFileAsync('git', ['checkout', 'HEAD', '--', gitRel], { cwd: realCwd, timeout: 8000 });
   } else {
-    await execFileAsync('git', ['checkout', '--', safeRel], { cwd, timeout: 8000 });
+    await execFileAsync('git', ['checkout', '--', gitRel], { cwd: realCwd, timeout: 8000 });
   }
 }
 
@@ -508,18 +668,49 @@ export async function openPathInApp(
   spawnFn(cmd, [resolved], { detached: true, stdio: 'ignore' }).unref();
 }
 
-export async function browseLocalDirectory(dirPath?: string): Promise<{
+export async function browseLocalDirectory(
+  dirPath?: string,
+  options?: { homeDir?: string; userDataDir?: string; exemptRoots?: readonly string[] },
+): Promise<{
   path: string;
   current: string;
   parent: string | null;
   entries: Array<{ name: string; path: string; isGitRepo: boolean }>;
 }> {
-  const current = path.resolve(dirPath?.trim() || os.homedir());
+  const homeDir = options?.homeDir ?? os.homedir();
+  const rawOptions = {
+    homeDir,
+    userDataDir: options?.userDataDir,
+    exemptRoots: options?.exemptRoots,
+  };
+  const realOptions = {
+    homeDir: realpathNearestSync(homeDir),
+    ...(options?.userDataDir ? { userDataDir: realpathNearestSync(options.userDataDir) } : {}),
+    ...(options?.exemptRoots ? { exemptRoots: options.exemptRoots.map((r) => realpathNearestSync(r)) } : {}),
+  };
+  const rawInput = dirPath?.trim();
+  const expanded = rawInput
+    ? rawInput === '~'
+      ? homeDir
+      : rawInput.startsWith('~/') || rawInput.startsWith('~\\')
+        ? path.join(homeDir, rawInput.slice(2))
+        : rawInput
+    : homeDir;
+  const current = path.resolve(expanded);
+  if (isSensitiveCanonical(current, rawOptions, realOptions)) {
+    throw new SensitivePathError(`Access to sensitive directory is blocked: ${current}`);
+  }
   const st = await fs.stat(current);
   if (!st.isDirectory()) throw new Error('Path is not a directory');
   const rawEntries = await fs.readdir(current, { withFileTypes: true });
   const dirs = rawEntries
-    .filter((e) => e.isDirectory() && e.name !== '.git' && !e.name.startsWith('.'))
+    .filter((e) => {
+      if (!e.isDirectory() && !e.isSymbolicLink()) return false;
+      if (e.name === '.git' || e.name.startsWith('.')) return false;
+      const full = path.join(current, e.name);
+      if (isSensitiveCanonical(full, rawOptions, realOptions)) return false;
+      return e.isDirectory();
+    })
     .sort((a, b) => a.name.localeCompare(b.name))
     .slice(0, 120);
 
@@ -537,10 +728,12 @@ export async function browseLocalDirectory(dirPath?: string): Promise<{
     }),
   );
   const parentDir = path.dirname(current);
+  const safeParent =
+    parentDir && parentDir !== current && !isSensitiveCanonical(parentDir, rawOptions, realOptions) ? parentDir : null;
   return {
     path: current,
     current,
-    parent: parentDir && parentDir !== current ? parentDir : null,
+    parent: safeParent,
     entries,
   };
 }
@@ -549,37 +742,129 @@ export async function runOneShotCommand(
   cwd: string,
   command: string,
   timeoutMs = 30_000,
+  signal?: AbortSignal,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const trimmed = command.trim();
   if (!trimmed) throw new Error('Command is required');
+  if (signal?.aborted) {
+    return { stdout: '', stderr: 'Command aborted', exitCode: 1 };
+  }
+  const useDetachedGroup = process.platform !== 'win32';
   return new Promise((resolve) => {
     const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
-    const args = process.platform === 'win32' ? ['/d', '/s', '/c', trimmed] : ['-lc', trimmed];
-    const child = spawn(shell, args, { cwd, env: enrichedGitEnv(), windowsHide: true });
+    const args = process.platform === 'win32' ? ['/d', '/s', '/c', trimmed] : ['-c', trimmed];
+    const child = spawn(shell, args, {
+      cwd,
+      env: enrichedGitEnv(),
+      detached: useDetachedGroup,
+      windowsHide: true,
+    });
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => {
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let escalationTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const terminateProcessTree = (sig: NodeJS.Signals) => {
+      if (typeof child.pid === 'number' && child.pid > 0) {
+        if (process.platform === 'win32') {
+          try {
+            const killer = spawn('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
+              windowsHide: true,
+              stdio: 'ignore',
+            });
+            killer.unref?.();
+          } catch {
+            // fall through
+          }
+          try {
+            child.kill(sig);
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (useDetachedGroup) {
+          try {
+            process.kill(-child.pid, sig);
+            return;
+          } catch {
+            // fall through to direct child.kill
+          }
+        }
+      }
       try {
-        child.kill('SIGTERM');
+        child.kill(sig);
       } catch {
         // ignore
       }
+    };
+
+    const terminateWithEscalation = () => {
+      terminateProcessTree('SIGTERM');
+      if (!escalationTimer && process.platform !== 'win32') {
+        escalationTimer = setTimeout(() => {
+          escalationTimer = null;
+          terminateProcessTree('SIGKILL');
+        }, 1000);
+        escalationTimer.unref?.();
+      }
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (escalationTimer) {
+        clearTimeout(escalationTimer);
+        escalationTimer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      clearTimeout(timer);
+      terminateWithEscalation();
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateWithEscalation();
     }, timeoutMs);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (c: string) => {
+    timer.unref?.();
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (c: string) => {
       if (stdout.length < 32_000) stdout += c;
     });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (c: string) => {
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (c: string) => {
       if (stderr.length < 16_000) stderr += c;
     });
     child.on('error', (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve({ stdout, stderr: `${stderr}\n${err.message}`.trim(), exitCode: 1 });
     });
-    child.on('exit', (code) => {
-      clearTimeout(timer);
-      resolve({ stdout: stdout.slice(0, 32_000), stderr: stderr.slice(0, 16_000), exitCode: code ?? 0 });
+    child.on('close', (code, sig) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        stdout: stdout.slice(0, 32_000),
+        stderr: stderr.slice(0, 16_000),
+        exitCode: code ?? (timedOut || aborted || sig ? 1 : 0),
+      });
     });
   });
 }

@@ -10,6 +10,12 @@ const MAX_RETIRED_ANCHORS = 4096;
 export const MAX_SSE_STREAMS_PER_USER = 64;
 export const MAX_SSE_STREAMS_GLOBAL = 1024;
 
+const busByDb = new WeakMap<object, EventBus>();
+
+export function getEventBusForDb(db: HostDatabase): EventBus | undefined {
+  return busByDb.get(db);
+}
+
 export interface BufferedEvent {
   id: string;
   seq: number;
@@ -21,10 +27,12 @@ export interface BufferedEvent {
   agentId?: string;
   /** Admin-only events are restricted to subscribers with role === 'admin'. */
   adminOnly?: boolean;
+  /** Explicitly public/shared events on fail-closed channels (e.g. shared connector catalog). */
+  public?: boolean;
   createdAtMs: number;
 }
 
-type ReplayAnchor = Pick<BufferedEvent, 'seq' | 'channel' | 'ownerUserId' | 'agentId' | 'adminOnly'>;
+type ReplayAnchor = Pick<BufferedEvent, 'seq' | 'channel' | 'ownerUserId' | 'agentId' | 'adminOnly' | 'public'>;
 type SseFrame = Pick<BufferedEvent, 'id' | 'channel' | 'payload'>;
 
 function bufferedEventId(): string {
@@ -75,6 +83,7 @@ interface SimpleSseSubscriber {
   id: string;
   res: ServerResponse;
   userId: string;
+  role: UserRole;
   deviceId: string | null;
   timer: NodeJS.Timeout;
 }
@@ -99,6 +108,9 @@ export class EventBus {
     this.keepaliveMs = opts.keepaliveMs ?? 15_000;
     this.maxStreamsPerUser = Math.max(1, Math.floor(opts.maxStreamsPerUser ?? MAX_SSE_STREAMS_PER_USER));
     this.maxStreamsGlobal = Math.max(1, Math.floor(opts.maxStreamsGlobal ?? MAX_SSE_STREAMS_GLOBAL));
+    if (db && typeof db === 'object') {
+      busByDb.set(db, this);
+    }
   }
 
   private closeMatchingSubscribers<T extends { res: ServerResponse; timer: NodeJS.Timeout }>(
@@ -229,10 +241,10 @@ export class EventBus {
     return ids;
   }
 
-  private rememberAnchor(id: string, { seq, channel, ownerUserId, agentId, adminOnly }: ReplayAnchor): void {
+  private rememberAnchor(id: string, { seq, channel, ownerUserId, agentId, adminOnly, public: isPublic }: ReplayAnchor): void {
     // Never retain the superseded transcript payload. Even a single streaming
     // entry or a burst of connections can generate many more IDs than events.
-    this.retiredAnchors.set(id, { seq, channel, ownerUserId, agentId, adminOnly });
+    this.retiredAnchors.set(id, { seq, channel, ownerUserId, agentId, adminOnly, public: isPublic });
     if (this.retiredAnchors.size > MAX_RETIRED_ANCHORS) {
       this.retiredAnchors.delete(this.retiredAnchors.keys().next().value!);
     }
@@ -253,7 +265,7 @@ export class EventBus {
   publish(
     channel: string,
     payload: unknown,
-    opts: { ownerUserId?: string; agentId?: string; adminOnly?: boolean } = {},
+    opts: { ownerUserId?: string; agentId?: string; adminOnly?: boolean; public?: boolean } = {},
   ): string {
     // API_CONTRACT §7.2: voice-call-stream is never delivered to devices
     if (channel === 'voice-call-stream') return '';
@@ -267,6 +279,7 @@ export class EventBus {
       ownerUserId: opts.ownerUserId,
       agentId: opts.agentId,
       adminOnly: opts.adminOnly,
+      public: opts.public,
       createdAtMs: Date.now(),
     };
     const isStreamingTranscriptUpdate =
@@ -412,10 +425,20 @@ export class EventBus {
     }
   }
 
-  publishPluginEvent(payload: unknown): void {
+  publishPluginEvent(
+    payload: unknown,
+    opts?: { ownerUserId?: string; adminOnly?: boolean; public?: boolean },
+  ): void {
     const id = uuid();
     const frame = `id: ${id}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const isConnectorsUpdated =
+      payload !== null &&
+      typeof payload === 'object' &&
+      (payload as { type?: unknown }).type === 'connectors-updated';
     for (const sub of [...this.pluginSubscribers]) {
+      if (opts?.adminOnly && sub.role !== 'admin') continue;
+      if (opts?.ownerUserId && sub.userId !== opts.ownerUserId) continue;
+      if (isConnectorsUpdated && !opts?.ownerUserId && !opts?.adminOnly && !opts?.public) continue;
       if (!this.writeSseFrame(sub.res, frame)) {
         this.dropSubscriber(this.pluginSubscribers, sub);
       }
@@ -669,10 +692,17 @@ export class EventBus {
     userId: string,
     initialPayload?: unknown,
     deviceId: string | null = null,
+    role?: UserRole,
   ): boolean {
     if (!this.canAcceptStream(res, userId)) {
       return false;
     }
+    const resolvedRole: UserRole =
+      role === 'admin' || role === 'member'
+        ? role
+        : (typeof (this.db as { getUserById?: (id: string) => { role?: UserRole } | undefined }).getUserById === 'function'
+            ? this.db.getUserById(userId)?.role
+            : undefined) ?? 'member';
     res.setTimeout?.(0);
     res.socket?.setTimeout?.(0);
     res.socket?.setNoDelay?.(true);
@@ -696,6 +726,7 @@ export class EventBus {
       id: uuid(),
       res,
       userId,
+      role: resolvedRole,
       deviceId,
       timer: undefined as unknown as NodeJS.Timeout,
     };
@@ -754,9 +785,18 @@ export class EventBus {
       return true;
     }
     if (
-      (evt.channel === 'host-settings' || evt.channel === 'profile' || evt.channel === 'activity-inbox' || evt.channel === 'automations') &&
+      (evt.channel === 'connectors' || evt.channel === 'skills-review') &&
       !evt.ownerUserId &&
-      !evt.agentId
+      !evt.agentId &&
+      !evt.adminOnly
+    ) {
+      return evt.public === true;
+    }
+    if (
+      (evt.channel === 'host-settings' || evt.channel === 'profile' || evt.channel === 'activity-inbox' || evt.channel === 'automations' || evt.channel === 'connectors' || evt.channel === 'skills-review') &&
+      !evt.ownerUserId &&
+      !evt.agentId &&
+      !evt.adminOnly
     ) {
       return false;
     }

@@ -113,8 +113,11 @@ export function finishBotTurn(deps: CompletionDeps, turn: {
         blockReason: decision.blockReason ?? null,
         version: activeGoal.version + 1,
         updatedAtMs: Date.now(),
+        expectedVersion: activeGoal.version,
       });
-      if (decision.action === 'continue') {
+      if (!nextGoal) {
+        deps.cancelScheduledGoalRound(convId);
+      } else if (decision.action === 'continue') {
         deps.scheduleGoalRound(convId, userId, nextGoal.version);
       } else if (decision.action === 'block') {
         deps.cancelScheduledGoalRound(convId);

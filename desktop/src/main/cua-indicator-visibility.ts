@@ -5,6 +5,7 @@ export const CUA_INDICATOR_DELAY_MS = 3000;
 
 export function getEarliestActiveTaskStartMs(
   snap: CuaDriverSnapshot | null | undefined,
+  fallbackNowMs?: number,
 ): number | null {
   if (!snap || !snap.running || snap.emergencyStopped) {
     return null;
@@ -28,9 +29,12 @@ export function getEarliestActiveTaskStartMs(
       return earliest;
     }
   }
-  return typeof snap.updatedAtMs === 'number' && Number.isFinite(snap.updatedAtMs)
-    ? snap.updatedAtMs
-    : 0;
+  if (typeof snap.updatedAtMs === 'number' && Number.isFinite(snap.updatedAtMs)) {
+    return snap.updatedAtMs;
+  }
+  return typeof fallbackNowMs === 'number' && Number.isFinite(fallbackNowMs)
+    ? fallbackNowMs
+    : Date.now();
 }
 
 export interface CuaIndicatorVisibilityOptions {
@@ -53,6 +57,7 @@ export class CuaIndicatorVisibilityController {
   private readonly onHide: () => void;
 
   private latestSnap: CuaDriverSnapshot | null = null;
+  private fallbackStartMs: number | null = null;
   private enabled: boolean;
   private visible = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -103,6 +108,11 @@ export class CuaIndicatorVisibilityController {
 
   update(snap: CuaDriverSnapshot | null | undefined): void {
     this.latestSnap = snap ?? null;
+    if (!this.latestSnap || !this.latestSnap.running || this.latestSnap.emergencyStopped) {
+      this.fallbackStartMs = null;
+    } else if (this.fallbackStartMs === null) {
+      this.fallbackStartMs = this.now();
+    }
     if (!this.enabled) {
       this.clearTimer();
       if (this.visible) {
@@ -111,7 +121,7 @@ export class CuaIndicatorVisibilityController {
       }
       return;
     }
-    const startedAt = getEarliestActiveTaskStartMs(this.latestSnap);
+    const startedAt = getEarliestActiveTaskStartMs(this.latestSnap, this.fallbackStartMs ?? this.now());
     if (startedAt === null) {
       this.clearTimer();
       if (this.visible) {
@@ -146,7 +156,10 @@ export class CuaIndicatorVisibilityController {
     this.timer = setTimeout(() => {
       this.timer = null;
       this.scheduledTargetMs = null;
-      const currentStartedAt = getEarliestActiveTaskStartMs(this.latestSnap);
+      const currentStartedAt = getEarliestActiveTaskStartMs(
+        this.latestSnap,
+        this.fallbackStartMs ?? this.now(),
+      );
       if (currentStartedAt === null) {
         return;
       }
@@ -166,6 +179,7 @@ export class CuaIndicatorVisibilityController {
   dispose(): void {
     this.clearTimer();
     this.latestSnap = null;
+    this.fallbackStartMs = null;
     if (this.visible) {
       this.visible = false;
       this.onHide();

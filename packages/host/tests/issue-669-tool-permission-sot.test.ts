@@ -254,7 +254,7 @@ describe('Issue #669: Tool permission single source of truth', () => {
     const createdJson = (await createRes.json()) as { automation: { id: string; extraAllowedTools?: string[] } };
     expect(createdJson.automation.extraAllowedTools).toEqual(['message_agent']);
 
-    const memberRes = await fetch(`${server.url}/local/automations`, {
+    const memberAdminOnlyRes = await fetch(`${server.url}/local/automations`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -268,7 +268,25 @@ describe('Issue #669: Tool permission single source of truth', () => {
         extraAllowedTools: ['ManagePlugin'],
       }),
     });
-    expect(memberRes.status).toBe(403);
+    expect(memberAdminOnlyRes.status).toBe(403);
+    const memberAdminOnlyErr = (await memberAdminOnlyRes.json()) as { error?: string };
+    expect(memberAdminOnlyErr.error).toContain('ManagePlugin');
+
+    const memberOwnerAllowableRes = await fetch(`${server.url}/local/automations`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${memberToken}`,
+      },
+      body: JSON.stringify({
+        agentId: memberAgent.id,
+        name: 'Owner Allowed Tools',
+        cron: '0 9 * * *',
+        prompt: 'Check',
+        extraAllowedTools: ['CreateTrackedTasks', 'message_agent'],
+      }),
+    });
+    expect(memberOwnerAllowableRes.status).toBe(201);
 
     const botCreate = await server.kernel.tools.execute('main', admin.id, 'CreateRoutine', {
       name: 'Bot Escalation',

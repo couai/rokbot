@@ -8,7 +8,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
 
 class Wave32SecurityHardeningTest {
 
@@ -52,18 +54,20 @@ class Wave32SecurityHardeningTest {
             val pairedReq = pairedServer.takeRequest()
             assertEquals("Bearer secret-coil-token", pairedReq.getHeader("Authorization"))
 
-            // 2. Direct external request -> no Authorization attached (even if pre-populated)
+            // 2. Direct unpaired loopback request -> blocked on initial hop before sending Authorization
             externalServer.enqueue(MockResponse().setResponseCode(200).setBody("ok-ext"))
-            client.newCall(
-                Request.Builder()
-                    .url(externalServer.url("/external.png"))
-                    .header("Authorization", "Bearer stale-token")
-                    .build()
-            ).execute().use { resp ->
-                assertEquals(200, resp.code)
+            try {
+                client.newCall(
+                    Request.Builder()
+                        .url(externalServer.url("/external.png"))
+                        .header("Authorization", "Bearer stale-token")
+                        .build()
+                ).execute().close()
+                fail("Expected unpaired loopback initial hop to be blocked")
+            } catch (_: IOException) {
+                // expected
             }
-            val directExtReq = externalServer.takeRequest()
-            assertNull("External origin must never receive Authorization", directExtReq.getHeader("Authorization"))
+            assertEquals("Blocked initial hop must never reach externalServer", 0, externalServer.requestCount)
 
             // 3. Cross-origin redirect from paired origin to external host -> Authorization stripped on hop 2
             pairedServer.enqueue(

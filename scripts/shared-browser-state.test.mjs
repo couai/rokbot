@@ -7,7 +7,10 @@ import { test } from 'node:test';
 import {
   collectFrameOrigins,
   exportSharedBrowserState,
+  hostMatchesAllowed,
   importSharedBrowserState,
+  isPrivateOrLoopbackHost,
+  validateSharedBrowserPayload,
 } from '../box/docker/stealth/shared-browser-state.mjs';
 
 function createMockCdpHarness({
@@ -313,4 +316,96 @@ test('importSharedBrowserState rolls back cookies and DOMStorage when DOMStorage
   } finally {
     fs.rmSync(pauseDir, { recursive: true, force: true });
   }
+});
+
+test('isPrivateOrLoopbackHost blocks private/link-local/CGNAT/loopback IPv4, IPv6, obfuscations, and IPv4-mapped IPv6', () => {
+  const blocked = [
+    'localhost',
+    'sub.localhost',
+    '127.0.0.1',
+    '127.0.0.2',
+    '127.255.255.254',
+    '0.0.0.0',
+    '0.10.20.30',
+    '169.254.169.254',
+    '169.254.0.1',
+    '100.64.0.1',
+    '100.127.255.254',
+    '10.0.0.1',
+    '172.16.0.1',
+    '172.31.255.254',
+    '192.168.1.1',
+    // Decimal / octal / hex / shorthand IPv4 obfuscations
+    '2130706433',
+    '0x7f000001',
+    '0177.0.0.1',
+    '0x7f.0.0.1',
+    '127.1',
+    '0',
+    '2852039166', // 169.254.169.254 in decimal
+    '0xa9fea9fe', // 169.254.169.254 in hex
+    // IPv6 loopback, unspecified, ULA (fc00::/7), link-local (fe80::/10)
+    '::1',
+    '[::1]',
+    '::',
+    '[::]',
+    'fc00::1',
+    'fd12:3456:789a::1',
+    'fe80::1',
+    '[fe80::1%eth0]',
+    'febf:ffff::1',
+    // IPv4-mapped IPv6 (dotted and hex canonical forms)
+    '::ffff:127.0.0.1',
+    '[::ffff:127.0.0.1]',
+    '::ffff:7f00:1',
+    '::ffff:169.254.169.254',
+    '[::ffff:a9fe:a9fe]',
+    '::ffff:10.0.0.1',
+    '::ffff:100.64.0.1',
+    '::ffff:0.0.0.0',
+    '0:0:0:0:0:ffff:a9fe:a9fe',
+  ];
+  for (const host of blocked) {
+    assert.equal(isPrivateOrLoopbackHost(host), true, `Expected blocked private/loopback host: ${host}`);
+    assert.equal(hostMatchesAllowed(host, [host, 'github.com']), false, `Expected hostMatchesAllowed to reject: ${host}`);
+  }
+
+  const allowed = [
+    'github.com',
+    '8.8.8.8',
+    '1.1.1.1',
+    '100.63.255.255',
+    '100.128.0.1',
+    '169.253.255.255',
+    '172.15.255.255',
+    '172.32.0.1',
+    '2001:4860:4860::8888',
+    '::ffff:8.8.8.8',
+    '[::ffff:0808:0808]',
+    'fec0::1',
+  ];
+  for (const host of allowed) {
+    assert.equal(isPrivateOrLoopbackHost(host), false, `Expected public host not to be blocked: ${host}`);
+  }
+
+  // Verify collectFrameOrigins and validateSharedBrowserPayload reject metadata/loopback IPv4-mapped IPv6 frames
+  const frameOrigins = collectFrameOrigins(
+    {
+      frame: { url: 'https://github.com/', securityOrigin: 'https://github.com' },
+      childFrames: [
+        { frame: { url: 'http://169.254.169.254/latest/meta-data/' } },
+        { frame: { url: 'http://[::ffff:169.254.169.254]/latest/meta-data/' } },
+        { frame: { url: 'http://[fe80::1]/' } },
+      ],
+    },
+    ['github.com', '169.254.169.254'],
+  );
+  assert.deepEqual(frameOrigins, ['https://github.com']);
+
+  const badStorage = validateSharedBrowserPayload({
+    allowedHosts: ['github.com'],
+    cookies: [],
+    storage: [{ origin: 'http://[::ffff:127.0.0.1]:8080', localStorage: { k: 'v' } }],
+  });
+  assert.equal(badStorage.ok, false);
 });

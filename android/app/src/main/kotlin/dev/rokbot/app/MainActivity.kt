@@ -15,6 +15,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
@@ -44,6 +46,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.chat.AgentExchangeScreen
@@ -109,6 +112,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.math.roundToInt
 
@@ -124,11 +128,26 @@ private data class PendingDeepLink(
     val verifiedInternalCall: Boolean
 )
 
+internal class MainActivityViewModel : ViewModel() {
+    val voiceCallController = VoiceCallSessionController()
+    val workbenchWebViewCache = WorkbenchWebViewCache()
+
+    override fun onCleared() {
+        workbenchWebViewCache.clearAndDestroy()
+        voiceCallController.clearSession()
+        super.onCleared()
+    }
+}
+
 class MainActivity : ComponentActivity() {
     private val pendingDeepLink = MutableStateFlow<PendingDeepLink?>(null)
     private val pendingWorkbenchRoute = MutableStateFlow<String?>(null)
     private val activePluginDeepLinkPanel = MutableStateFlow<Triple<String, String, String>?>(null)
-    private val workbenchWebViewCache = WorkbenchWebViewCache()
+    private val activityViewModel: MainActivityViewModel by viewModels()
+    internal val voiceCallController: VoiceCallSessionController
+        get() = activityViewModel.voiceCallController
+    internal val workbenchWebViewCache: WorkbenchWebViewCache
+        get() = activityViewModel.workbenchWebViewCache
     private var resumeRefreshJob: Job? = null
 
     private val repository: ChatRepository
@@ -149,7 +168,14 @@ class MainActivity : ComponentActivity() {
         }
         super.onCreate(savedInstanceState)
 
-        handleIncomingIntent(intent)
+        val launchConnectParams = if (savedInstanceState == null) {
+            intent?.data?.toString()?.let { ConnectDeepLink.parse(it) }
+        } else {
+            null
+        }
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val rootConfig by remember(repository) {
@@ -186,16 +212,28 @@ class MainActivity : ComponentActivity() {
             val activeGatewayUrl = remember(liveGateway, resolvedGateway, rootConfig.isPaired) {
                 selectEffectiveHttpGatewayUrl(liveGateway ?: resolvedGateway, Storage.getGatewayUrl(context))
             }
-            val navController = rememberNavController()
-            val unpairedNavController = rememberNavController()
-            val voiceCallController = remember { VoiceCallSessionController() }
+            var pairingGeneration by rememberSaveable { mutableIntStateOf(0) }
+            var lastPairedForNav by rememberSaveable { mutableStateOf(rootConfig.isPaired) }
+            if (lastPairedForNav != rootConfig.isPaired) {
+                if (lastPairedForNav && !rootConfig.isPaired) {
+                    pairingGeneration += 1
+                }
+                lastPairedForNav = rootConfig.isPaired
+            }
+            val navController = key(pairingGeneration) { rememberNavController() }
+            val unpairedNavController = key(pairingGeneration) { rememberNavController() }
+            val voiceCallController = this@MainActivity.voiceCallController
+            LaunchedEffect(activeGatewayUrl) {
+                val gw = activeGatewayUrl
+                if (!gw.isNullOrBlank() && voiceCallController.hasActiveCall && voiceCallController.gatewayUrl.isNullOrBlank()) {
+                    voiceCallController.updateGatewayUrl(gw)
+                }
+            }
             val toastController = remember { RokBotToastController() }
             val deepLink by pendingDeepLink.collectAsState()
             val workbenchDeepLink by pendingWorkbenchRoute.collectAsState()
             val pluginDeepLinkPanel by activePluginDeepLinkPanel.collectAsState()
-            val initialConnectParams = remember {
-                intent?.data?.toString()?.let { ConnectDeepLink.parse(it) }
-            }
+            val initialConnectParams = remember(launchConnectParams) { launchConnectParams }
             val unpairedStartRoute = remember(initialConnectParams) {
                 val hasDirectConnect = initialConnectParams != null && (
                     initialConnectParams.autoPair ||
@@ -228,7 +266,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(rootConfig.isPaired) {
+            LaunchedEffect(rootConfig.isPaired, navController) {
                 if (rootConfig.isPaired) {
                     resolvedGateway = repository.api.resolveGatewayUrl(forceRefresh = true)
                     repository.loadSnapshotThenRefresh()
@@ -248,12 +286,20 @@ class MainActivity : ComponentActivity() {
                         navigateToTab(navController, tab)
                     }
                 } else {
+                    workbenchWebViewCache.clearAndDestroy()
                     resolvedGateway = null
                     voiceCallController.clearSession()
                 }
             }
 
-            LaunchedEffect(Unit) {
+            val accountSwitchEpoch by repository.accountSwitchEpoch.collectAsState()
+            LaunchedEffect(accountSwitchEpoch) {
+                if (accountSwitchEpoch > 0L) {
+                    workbenchWebViewCache.clearAndDestroy()
+                }
+            }
+
+            LaunchedEffect(navController) {
                 repository.authExpiredEvents.collect {
                     if (repository.homeState.value.isPaired) {
                         navController.navigate("pairing?host=&username=&password=") {
@@ -263,14 +309,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(workbenchDeepLink, rootConfig.isPaired) {
+            LaunchedEffect(workbenchDeepLink, rootConfig.isPaired, navController) {
                 val wbRoute = workbenchDeepLink ?: return@LaunchedEffect
                 if (!rootConfig.isPaired) return@LaunchedEffect
                 pendingWorkbenchRoute.value = null
                 navController.navigate(wbRoute) { launchSingleTop = true }
             }
 
-            LaunchedEffect(deepLink, rootConfig.isPaired) {
+            LaunchedEffect(deepLink, rootConfig.isPaired, navController, unpairedNavController) {
                 val pending = deepLink ?: return@LaunchedEffect
                 pendingDeepLink.value = null
                 val uri = pending.uri
@@ -290,10 +336,13 @@ class MainActivity : ComponentActivity() {
                         prefillUsername = connectParams.username
                         prefillPassword = connectParams.password
                         if (rootConfig.isPaired) {
-                            val encodedHost = Uri.encode(targetHost.orEmpty())
-                            val encodedUser = Uri.encode(connectParams.username.orEmpty())
-                            val encodedPass = Uri.encode(connectParams.password.orEmpty())
-                            navController.navigate("pairing?host=$encodedHost&username=$encodedUser&password=$encodedPass")
+                            navController.navigate(
+                                buildPairingNavRoute(
+                                    host = targetHost,
+                                    username = connectParams.username,
+                                    password = connectParams.password
+                                )
+                            )
                         } else {
                             unpairedNavController.navigate("pairing") {
                                 launchSingleTop = true
@@ -327,8 +376,12 @@ class MainActivity : ComponentActivity() {
                 LocalActivePluginDeepLinks provides activePluginDeepLinks,
                 LocalWorkbenchWebViewCache provides workbenchWebViewCache,
                 LocalOpenWorkbenchHandler provides { tabId, machineId, conversationId, prompt ->
-                    pendingWorkbenchRoute.value =
-                        "workbench?tabId=${Uri.encode(tabId.orEmpty())}&machineId=${Uri.encode(machineId.orEmpty())}&conversationId=${Uri.encode(conversationId.orEmpty())}&prompt=${Uri.encode(prompt.orEmpty())}"
+                    pendingWorkbenchRoute.value = buildWorkbenchNavRoute(
+                        tabId = tabId,
+                        machineId = machineId,
+                        conversationId = conversationId,
+                        prompt = prompt
+                    )
                 },
                 LocalInAppLinkHandler provides { rawUrl ->
                     if (isInAppDeepLinkUrl(rawUrl)) {
@@ -432,6 +485,7 @@ class MainActivity : ComponentActivity() {
                                     onSignedOut = {
                                         workbenchWebViewCache.clearAndDestroy()
                                         voiceCallController.clearSession()
+                                        ChatRepository.clearPersistentWebViewAndMediaCaches(this@MainActivity)
                                         repository.onPairingStateChanged()
                                     },
                                     onModalPairedSuccess = {
@@ -542,7 +596,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        workbenchWebViewCache.clearAndDestroy()
+        if (!isChangingConfigurations) {
+            workbenchWebViewCache.clearAndDestroy()
+        }
         super.onDestroy()
     }
 
@@ -577,59 +633,83 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    internal companion object {
+        internal fun shouldKeepLockScreenCallWake(
+            hasIncomingCall: Boolean,
+            hasActiveCall: Boolean
+        ): Boolean = hasIncomingCall || hasActiveCall
+    }
+
+    private fun clearConsumedIntent(intent: Intent?) {
+        if (intent == null) return
+        val hasDeepLinkOrCall = intent.data != null ||
+            intent.action == Intent.ACTION_VIEW ||
+            intent.hasExtra(NotificationService.EXTRA_CALL_ID) ||
+            intent.hasExtra(NotificationService.EXTRA_AGENT_ID) ||
+            intent.hasExtra(RokBotStatusWidgetProvider.EXTRA_START_VOICE_CALL)
+        if (!hasDeepLinkOrCall) return
+        intent.action = null
+        intent.data = null
+        intent.replaceExtras(null as Bundle?)
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
-        val data = intent?.data
-        val isVerifiedInternal = NotificationService.isVerifiedInternalCallIntent(this, intent)
-        val extraCallId = intent?.getStringExtra(NotificationService.EXTRA_CALL_ID)?.takeIf { it.isNotBlank() }
-        val uriCallId = data?.getQueryParameter("incomingCallId")?.takeIf { it.isNotBlank() }
-        if ((extraCallId != null || uriCallId != null) && isVerifiedInternal) {
-            NotificationService.cancelIncomingCallNotification(this)
-            setLockScreenCallWake(true)
-            val callAction = data?.getQueryParameter("callAction")
-            if (callAction != "accept" && extraCallId != null) {
-                val now = System.currentTimeMillis()
-                repository.presentIncomingCallFromIntent(
-                    dev.rokbot.app.data.model.IncomingVoiceCallEvent(
-                        callId = extraCallId,
-                        agentId = intent.getStringExtra(NotificationService.EXTRA_AGENT_ID).orEmpty().ifBlank { "agent-default" },
-                        agentName = intent.getStringExtra(NotificationService.EXTRA_AGENT_NAME),
-                        agentTitle = intent.getStringExtra(NotificationService.EXTRA_AGENT_TITLE),
-                        avatarColor = intent.getStringExtra(NotificationService.EXTRA_AVATAR_COLOR),
-                        avatarShape = intent.getStringExtra(NotificationService.EXTRA_AVATAR_SHAPE),
-                        avatarStyle = intent.getStringExtra(NotificationService.EXTRA_AVATAR_STYLE)?.takeIf { it.isNotBlank() },
-                        avatarUrl = intent.getStringExtra(NotificationService.EXTRA_AVATAR_URL)?.takeIf { it.isNotBlank() },
-                        reason = intent.getStringExtra(NotificationService.EXTRA_REASON),
-                        urgent = intent.getBooleanExtra(NotificationService.EXTRA_URGENT, false),
-                        createdAtMs = now,
-                        expiresAtMs = intent.getLongExtra(NotificationService.EXTRA_EXPIRES_AT_MS, now + 45_000L)
+        try {
+            val data = intent?.data
+            val isVerifiedInternal = NotificationService.isVerifiedInternalCallIntent(this, intent)
+            val extraCallId = intent?.getStringExtra(NotificationService.EXTRA_CALL_ID)?.takeIf { it.isNotBlank() }
+            val uriCallId = data?.getQueryParameter("incomingCallId")?.takeIf { it.isNotBlank() }
+            if ((extraCallId != null || uriCallId != null) && isVerifiedInternal) {
+                NotificationService.cancelIncomingCallNotification(this)
+                setLockScreenCallWake(true)
+                val callAction = data?.getQueryParameter("callAction")
+                if (callAction != "accept" && extraCallId != null) {
+                    val now = System.currentTimeMillis()
+                    repository.presentIncomingCallFromIntent(
+                        dev.rokbot.app.data.model.IncomingVoiceCallEvent(
+                            callId = extraCallId,
+                            agentId = intent.getStringExtra(NotificationService.EXTRA_AGENT_ID).orEmpty().ifBlank { "agent-default" },
+                            agentName = intent.getStringExtra(NotificationService.EXTRA_AGENT_NAME),
+                            agentTitle = intent.getStringExtra(NotificationService.EXTRA_AGENT_TITLE),
+                            avatarColor = intent.getStringExtra(NotificationService.EXTRA_AVATAR_COLOR),
+                            avatarShape = intent.getStringExtra(NotificationService.EXTRA_AVATAR_SHAPE),
+                            avatarStyle = intent.getStringExtra(NotificationService.EXTRA_AVATAR_STYLE)?.takeIf { it.isNotBlank() },
+                            avatarUrl = intent.getStringExtra(NotificationService.EXTRA_AVATAR_URL)?.takeIf { it.isNotBlank() },
+                            reason = intent.getStringExtra(NotificationService.EXTRA_REASON),
+                            urgent = intent.getBooleanExtra(NotificationService.EXTRA_URGENT, false),
+                            createdAtMs = now,
+                            expiresAtMs = intent.getLongExtra(NotificationService.EXTRA_EXPIRES_AT_MS, now + 45_000L)
+                        )
                     )
-                )
-            }
-        }
-        if (data == null) return
-        if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/live-activity") {
-            val mode = data.getQueryParameter("mode") ?: "all"
-            dev.rokbot.app.live.LiveActivityManager.triggerDebugPreview(this, mode)
-            return
-        }
-        if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/incoming-call") {
-            repository.showDebugIncomingCall(
-                agentId = data.getQueryParameter("agentId"),
-                agentName = data.getQueryParameter("name"),
-                reason = data.getQueryParameter("reason"),
-                urgent = data.getQueryParameter("urgent") == "1"
-            )
-            return
-        }
-        if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/proactive-settings") {
-            startActivity(
-                Intent(this, dev.rokbot.nativeapp.ProactiveSettingsActivity::class.java).apply {
-                    putExtra(dev.rokbot.nativeapp.ProactiveSettingsActivity.EXTRA_DEBUG_PREVIEW, true)
                 }
-            )
-            return
+            }
+            if (data == null) return
+            if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/live-activity") {
+                val mode = data.getQueryParameter("mode") ?: "all"
+                dev.rokbot.app.live.LiveActivityManager.triggerDebugPreview(this, mode)
+                return
+            }
+            if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/incoming-call") {
+                repository.showDebugIncomingCall(
+                    agentId = data.getQueryParameter("agentId"),
+                    agentName = data.getQueryParameter("name"),
+                    reason = data.getQueryParameter("reason"),
+                    urgent = data.getQueryParameter("urgent") == "1"
+                )
+                return
+            }
+            if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/proactive-settings") {
+                startActivity(
+                    Intent(this, dev.rokbot.nativeapp.ProactiveSettingsActivity::class.java).apply {
+                        putExtra(dev.rokbot.nativeapp.ProactiveSettingsActivity.EXTRA_DEBUG_PREVIEW, true)
+                    }
+                )
+                return
+            }
+            pendingDeepLink.value = PendingDeepLink(uri = data, verifiedInternalCall = isVerifiedInternal)
+        } finally {
+            clearConsumedIntent(intent)
         }
-        pendingDeepLink.value = PendingDeepLink(uri = data, verifiedInternalCall = isVerifiedInternal)
     }
 
     private fun openPluginDeepLinkPanel(
@@ -754,8 +834,11 @@ class MainActivity : ComponentActivity() {
                     val machine = resolved.target.queryParams.firstOrNull { it.first == "machine" || it.first == "machineId" }?.second.orEmpty()
                     val conv = resolved.target.queryParams.firstOrNull { it.first == "c" || it.first == "conversationId" }?.second
                         ?: resolved.target.relativePath?.let { Regex("/c/([^/?#]+)").find(it)?.groupValues?.getOrNull(1) }.orEmpty()
-                    pendingWorkbenchRoute.value =
-                        "workbench?tabId=${Uri.encode(tabId)}&machineId=${Uri.encode(machine)}&conversationId=${Uri.encode(conv)}&prompt="
+                    pendingWorkbenchRoute.value = buildWorkbenchNavRoute(
+                        tabId = tabId,
+                        machineId = machine,
+                        conversationId = conv
+                    )
                 } else {
                     openPluginDeepLinkPanel(resolved, gatewayUrl)
                 }
@@ -806,13 +889,30 @@ class MainActivity : ComponentActivity() {
                             ?: dev.rokbot.app.data.model.AgentSummary(id = agentId, name = agentId)
                         repository.acceptIncomingCallById(incomingCallId)
                         if (!target.isGroup && voiceCallController != null) {
+                            val immediateGateway = selectEffectiveHttpGatewayUrl(
+                                gatewayUrl,
+                                repository.api.currentGatewayUrl()
+                            ) ?: selectEffectiveHttpGatewayUrl(null, Storage.getGatewayUrl(this))
                             voiceCallController.startOrExpandCall(
                                 agent = target,
                                 agents = agents,
-                                gateway = gatewayUrl,
+                                gateway = immediateGateway,
                                 callId = incomingCallId,
                                 incomingCallId = incomingCallId
                             )
+                            if (immediateGateway == null) {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val resolved = selectEffectiveHttpGatewayUrl(
+                                        repository.api.resolveGatewayUrl(),
+                                        null
+                                    )
+                                    if (!resolved.isNullOrBlank()) {
+                                        withContext(Dispatchers.Main) {
+                                            voiceCallController.updateGatewayUrl(resolved)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else {
                         lifecycleScope.launch(Dispatchers.IO) {
@@ -824,7 +924,24 @@ class MainActivity : ComponentActivity() {
                     val target = agents.find { it.id == agentId }
                         ?: dev.rokbot.app.data.model.AgentSummary(id = agentId, name = agentId)
                     if (!target.isGroup) {
-                        voiceCallController.startOrExpandCall(target, agents, gatewayUrl)
+                        val immediateGateway = selectEffectiveHttpGatewayUrl(
+                            gatewayUrl,
+                            repository.api.currentGatewayUrl()
+                        ) ?: selectEffectiveHttpGatewayUrl(null, Storage.getGatewayUrl(this))
+                        voiceCallController.startOrExpandCall(target, agents, immediateGateway)
+                        if (immediateGateway == null) {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                val resolved = selectEffectiveHttpGatewayUrl(
+                                    repository.api.resolveGatewayUrl(),
+                                    null
+                                )
+                                if (!resolved.isNullOrBlank()) {
+                                    withContext(Dispatchers.Main) {
+                                        voiceCallController.updateGatewayUrl(resolved)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -937,7 +1054,7 @@ class MainActivity : ComponentActivity() {
             if (NativeActivityLauncher.launchSettingsDeepLink(this, normalized)) {
                 return
             }
-            navController.navigate("settings?anchor=$anchor")
+            navController.navigate("settings?anchor=${Uri.encode(anchor)}")
         }
     }
 }
@@ -962,6 +1079,36 @@ internal fun buildChatNavRoute(
     }
     return if (params.isEmpty()) "chat/$encodedAgent" else "chat/$encodedAgent?${params.joinToString("&")}"
 }
+
+/** Builds a `pairing` route with single-encoded optional connection prefill query parameters. */
+internal fun buildPairingNavRoute(
+    host: String? = null,
+    username: String? = null,
+    password: String? = null
+): String =
+    "pairing?host=${Uri.encode(host.orEmpty())}&username=${Uri.encode(username.orEmpty())}&password=${Uri.encode(password.orEmpty())}"
+
+/** Builds a `workbench` route with single-encoded optional tab, machine, conversation, and prompt query parameters. */
+internal fun buildWorkbenchNavRoute(
+    tabId: String? = null,
+    machineId: String? = null,
+    conversationId: String? = null,
+    prompt: String? = null
+): String =
+    "workbench?tabId=${Uri.encode(tabId.orEmpty())}&machineId=${Uri.encode(machineId.orEmpty())}&conversationId=${Uri.encode(conversationId.orEmpty())}&prompt=${Uri.encode(prompt.orEmpty())}"
+
+/**
+ * Reads a string argument already decoded once by Navigation Compose when populating
+ * [NavBackStackEntry.arguments], avoiding double-decoding corruption on `%` sequences.
+ */
+internal fun NavBackStackEntry?.navStringArg(key: String): String =
+    this?.arguments?.getString(key).orEmpty()
+
+/**
+ * Reads an optional non-blank string argument already decoded once by Navigation Compose.
+ */
+internal fun NavBackStackEntry?.navOptionalStringArg(key: String): String? =
+    this?.arguments?.getString(key)?.takeIf { it.isNotBlank() }
 
 @Composable
 private fun RokBotNavHost(
@@ -1122,9 +1269,9 @@ private fun RokBotNavHost(
                 navArgument("openSearch") { type = NavType.BoolType; defaultValue = false }
             )
         ) { entry ->
-            val agentId = Uri.decode(entry.arguments?.getString("agentId").orEmpty())
-            val jumpEntryId = Uri.decode(entry.arguments?.getString("jumpEntryId").orEmpty()).takeIf { it.isNotBlank() }
-            val jumpToken = Uri.decode(entry.arguments?.getString("jumpToken").orEmpty()).takeIf { it.isNotBlank() }
+            val agentId = entry.navStringArg("agentId")
+            val jumpEntryId = entry.navOptionalStringArg("jumpEntryId")
+            val jumpToken = entry.navOptionalStringArg("jumpToken")
             val openSearch = entry.arguments?.getBoolean("openSearch") ?: false
             val consumedTokenInSavedState = entry.savedStateHandle.get<String>("consumed_jump_token")
             val effectiveJumpToken = jumpToken ?: jumpEntryId
@@ -1205,9 +1352,9 @@ private fun RokBotNavHost(
                 navArgument("peerName") { type = NavType.StringType; defaultValue = "" }
             )
         ) { entry ->
-            val selfId = Uri.decode(entry.arguments?.getString("agentId").orEmpty())
-            val peerId = Uri.decode(entry.arguments?.getString("peerAgentId").orEmpty())
-            val peerName = Uri.decode(entry.arguments?.getString("peerName").orEmpty())
+            val selfId = entry.navStringArg("agentId")
+            val peerId = entry.navStringArg("peerAgentId")
+            val peerName = entry.navStringArg("peerName")
             val previousEntry = remember(entry.id) { navController.previousBackStackEntry }
             val hapticsEnabled by remember {
                 derivedStateOf { repository.homeState.value.hapticsEnabled }
@@ -1265,7 +1412,7 @@ private fun RokBotNavHost(
             route = "detail/{agentId}",
             arguments = listOf(navArgument("agentId") { type = NavType.StringType })
         ) { entry ->
-            val agentId = Uri.decode(entry.arguments?.getString("agentId").orEmpty())
+            val agentId = entry.navStringArg("agentId")
             val previousEntry = remember(entry.id) { navController.previousBackStackEntry }
             val hapticsEnabled by remember {
                 derivedStateOf { repository.homeState.value.hapticsEnabled }
@@ -1346,7 +1493,7 @@ private fun RokBotNavHost(
             route = "settings?anchor={anchor}",
             arguments = listOf(navArgument("anchor") { type = NavType.StringType; defaultValue = "" })
         ) { entry ->
-            val anchor = entry.arguments?.getString("anchor")?.takeIf { it.isNotBlank() }
+            val anchor = entry.navOptionalStringArg("anchor")
             val previousEntry = remember(entry.id) { navController.previousBackStackEntry }
             val hapticsEnabled by remember {
                 derivedStateOf { repository.homeState.value.hapticsEnabled }
@@ -1393,7 +1540,7 @@ private fun RokBotNavHost(
                         navController.navigate("connectors?agentId=")
                     },
                     onOpenWorkbench = { tabId ->
-                        navController.navigate("workbench?tabId=${Uri.encode(tabId.orEmpty())}&machineId=&conversationId=&prompt=") {
+                        navController.navigate(buildWorkbenchNavRoute(tabId = tabId)) {
                             launchSingleTop = true
                         }
                     },
@@ -1436,7 +1583,7 @@ private fun RokBotNavHost(
             route = "connectors?agentId={agentId}",
             arguments = listOf(navArgument("agentId") { type = NavType.StringType; defaultValue = "" })
         ) { entry ->
-            val agentId = Uri.decode(entry.arguments?.getString("agentId").orEmpty()).takeIf { it.isNotBlank() }
+            val agentId = entry.navOptionalStringArg("agentId")
             val previousEntry = remember(entry.id) { navController.previousBackStackEntry }
             val hapticsEnabled by remember {
                 derivedStateOf { repository.homeState.value.hapticsEnabled }
@@ -1474,7 +1621,7 @@ private fun RokBotNavHost(
             route = "avatar-style?agentId={agentId}",
             arguments = listOf(navArgument("agentId") { type = NavType.StringType; defaultValue = "" })
         ) { entry ->
-            val agentId = Uri.decode(entry.arguments?.getString("agentId").orEmpty()).takeIf { it.isNotBlank() }
+            val agentId = entry.navOptionalStringArg("agentId")
             val previousEntry = remember(entry.id) { navController.previousBackStackEntry }
             val hapticsEnabled by remember {
                 derivedStateOf { repository.homeState.value.hapticsEnabled }
@@ -1514,9 +1661,9 @@ private fun RokBotNavHost(
             )
         ) { entry ->
             val context = LocalContext.current
-            val host = Uri.decode(entry.arguments?.getString("host").orEmpty()).takeIf { it.isNotBlank() }
-            val user = Uri.decode(entry.arguments?.getString("username").orEmpty()).takeIf { it.isNotBlank() }
-            val pass = Uri.decode(entry.arguments?.getString("password").orEmpty()).takeIf { it.isNotBlank() }
+            val host = entry.navOptionalStringArg("host")
+            val user = entry.navOptionalStringArg("username")
+            val pass = entry.navOptionalStringArg("password")
             val previousEntry = remember(entry.id) { navController.previousBackStackEntry }
             val hapticsEnabled by remember {
                 derivedStateOf { repository.homeState.value.hapticsEnabled }
@@ -1562,7 +1709,7 @@ private fun RokBotNavHost(
             route = "settings/sub/{route}",
             arguments = listOf(navArgument("route") { type = NavType.StringType })
         ) { entry ->
-            val route = entry.arguments?.getString("route").orEmpty()
+            val route = entry.navStringArg("route")
             val previousEntry = remember(entry.id) { navController.previousBackStackEntry }
             val interactiveBack: () -> Unit = {
                 consumedInteractivePop = true
@@ -1631,7 +1778,7 @@ private fun RokBotNavHost(
             route = "usage?agentId={agentId}",
             arguments = listOf(navArgument("agentId") { type = NavType.StringType; defaultValue = "" })
         ) { entry ->
-            val agentId = Uri.decode(entry.arguments?.getString("agentId").orEmpty()).takeIf { it.isNotBlank() }
+            val agentId = entry.navOptionalStringArg("agentId")
             val previousEntry = remember(entry.id) { navController.previousBackStackEntry }
             val hapticsEnabled by remember { derivedStateOf { repository.homeState.value.hapticsEnabled } }
             val interactiveBack: () -> Unit = {
@@ -1691,8 +1838,8 @@ private fun RokBotNavHost(
                 navArgument("agentName") { type = NavType.StringType; defaultValue = "" }
             )
         ) { entry ->
-            val agentId = Uri.decode(entry.arguments?.getString("agentId").orEmpty())
-            val agentName = Uri.decode(entry.arguments?.getString("agentName").orEmpty())
+            val agentId = entry.navStringArg("agentId")
+            val agentName = entry.navStringArg("agentName")
             val previousEntry = remember(entry.id) { navController.previousBackStackEntry }
             val hapticsEnabled by remember { derivedStateOf { repository.homeState.value.hapticsEnabled } }
             val interactiveBack: () -> Unit = {
@@ -1753,7 +1900,7 @@ private fun RokBotNavHost(
             route = "canvas/{canvasId}",
             arguments = listOf(navArgument("canvasId") { type = NavType.StringType })
         ) { entry ->
-            val canvasId = Uri.decode(entry.arguments?.getString("canvasId").orEmpty())
+            val canvasId = entry.navStringArg("canvasId")
             val buttonOrSystemBack: () -> Unit = {
                 consumedInteractivePop = false
                 navController.popBackStack()
@@ -1770,7 +1917,7 @@ private fun RokBotNavHost(
             route = "automations/{agentId}",
             arguments = listOf(navArgument("agentId") { type = NavType.StringType })
         ) { entry ->
-            val agentId = Uri.decode(entry.arguments?.getString("agentId").orEmpty())
+            val agentId = entry.navStringArg("agentId")
             val buttonOrSystemBack: () -> Unit = {
                 consumedInteractivePop = false
                 navController.popBackStack()
@@ -1790,8 +1937,8 @@ private fun RokBotNavHost(
                 navArgument("skillId") { type = NavType.StringType }
             )
         ) { entry ->
-            val agentId = Uri.decode(entry.arguments?.getString("agentId").orEmpty())
-            val skillId = Uri.decode(entry.arguments?.getString("skillId").orEmpty())
+            val agentId = entry.navStringArg("agentId")
+            val skillId = entry.navStringArg("skillId")
             val buttonOrSystemBack: () -> Unit = {
                 consumedInteractivePop = false
                 navController.popBackStack()
@@ -1838,7 +1985,7 @@ private fun RokBotNavHost(
             route = "vault?agentId={agentId}",
             arguments = listOf(navArgument("agentId") { type = NavType.StringType; defaultValue = "" })
         ) { entry ->
-            val agentId = Uri.decode(entry.arguments?.getString("agentId").orEmpty()).takeIf { it.isNotBlank() }
+            val agentId = entry.navOptionalStringArg("agentId")
             val buttonOrSystemBack: () -> Unit = {
                 consumedInteractivePop = false
                 navController.popBackStack()
@@ -1923,10 +2070,10 @@ private fun RokBotNavHost(
             popEnterTransition = { EnterTransition.None },
             popExitTransition = { ExitTransition.None }
         ) { entry ->
-            val tabId = Uri.decode(entry.arguments?.getString("tabId").orEmpty()).takeIf { it.isNotBlank() }
-            val machineId = Uri.decode(entry.arguments?.getString("machineId").orEmpty()).takeIf { it.isNotBlank() }
-            val convId = Uri.decode(entry.arguments?.getString("conversationId").orEmpty()).takeIf { it.isNotBlank() }
-            val prompt = Uri.decode(entry.arguments?.getString("prompt").orEmpty()).takeIf { it.isNotBlank() }
+            val tabId = entry.navOptionalStringArg("tabId")
+            val machineId = entry.navOptionalStringArg("machineId")
+            val convId = entry.navOptionalStringArg("conversationId")
+            val prompt = entry.navOptionalStringArg("prompt")
             PluginWorkbenchScreen(
                 repository = repository,
                 initialTabId = tabId,
@@ -1949,10 +2096,19 @@ private fun RokBotNavHost(
                 repository = repository,
                 onBack = buttonOrSystemBack,
                 onCurrentDeviceRevoked = {
-                    dev.rokbot.nativeapp.ConnectionHistory.forgetCurrent(context)
-                    Storage.clearCredentials(context)
-                    AppContextHolder.onPairingChanged()
-                    onSignedOut()
+                    if (Storage.isPaired(context)) {
+                        (context as? ComponentActivity)?.lifecycleScope?.launch {
+                            repository.unpairCurrentHost()
+                            onSignedOut()
+                        } ?: run {
+                            dev.rokbot.nativeapp.ConnectionHistory.forgetCurrent(context)
+                            Storage.clearCredentials(context)
+                            AppContextHolder.onPairingChanged()
+                            onSignedOut()
+                        }
+                    } else {
+                        onSignedOut()
+                    }
                 }
             )
         }
@@ -1970,8 +2126,12 @@ private fun RokBotNavHost(
 
         val navContext = LocalContext.current
         val activeIncoming by repository.activeIncomingCall.collectAsState()
-        LaunchedEffect(activeIncoming != null) {
-            (navContext as? MainActivity)?.setLockScreenCallWake(activeIncoming != null)
+        val shouldWakeForCall = MainActivity.shouldKeepLockScreenCallWake(
+            hasIncomingCall = activeIncoming != null,
+            hasActiveCall = voiceCallController.hasActiveCall
+        )
+        LaunchedEffect(shouldWakeForCall) {
+            (navContext as? MainActivity)?.setLockScreenCallWake(shouldWakeForCall)
         }
 
         IncomingCallOverlayHost(
@@ -1997,7 +2157,7 @@ private fun UnderlyingRoutePreview(
     val routePattern = previousEntry?.destination?.route.orEmpty()
     when {
         routePattern.startsWith("chat/") -> {
-            val agentId = Uri.decode(previousEntry?.arguments?.getString("agentId").orEmpty())
+            val agentId = previousEntry.navStringArg("agentId")
             ChatScreen(
                 agentId = agentId,
                 repository = repository,
@@ -2008,7 +2168,7 @@ private fun UnderlyingRoutePreview(
             )
         }
         routePattern.startsWith("detail/") -> {
-            val agentId = Uri.decode(previousEntry?.arguments?.getString("agentId").orEmpty())
+            val agentId = previousEntry.navStringArg("agentId")
             BotDetailScreen(
                 agentId = agentId,
                 repository = repository,
@@ -2022,7 +2182,7 @@ private fun UnderlyingRoutePreview(
             )
         }
         routePattern.startsWith("settings/sub/") -> {
-            val subRoute = previousEntry?.arguments?.getString("route").orEmpty()
+            val subRoute = previousEntry.navStringArg("route")
             when (subRoute) {
                 SettingsSubpageRoute.APPEARANCE.route -> AppearanceSubpage(repository = repository, onBack = {})
                 SettingsSubpageRoute.LANGUAGE.route -> LanguageSubpage(repository) {}
@@ -2039,9 +2199,9 @@ private fun UnderlyingRoutePreview(
             }
         }
         routePattern.startsWith("agent-exchange/") -> {
-            val selfId = Uri.decode(previousEntry?.arguments?.getString("agentId").orEmpty())
-            val peerId = Uri.decode(previousEntry?.arguments?.getString("peerAgentId").orEmpty())
-            val peerName = Uri.decode(previousEntry?.arguments?.getString("peerName").orEmpty())
+            val selfId = previousEntry.navStringArg("agentId")
+            val peerId = previousEntry.navStringArg("peerAgentId")
+            val peerName = previousEntry.navStringArg("peerName")
             AgentExchangeScreen(
                 agentId = selfId,
                 peerAgentId = peerId,
@@ -2053,22 +2213,22 @@ private fun UnderlyingRoutePreview(
             )
         }
         routePattern.startsWith("usage") -> {
-            val agentId = Uri.decode(previousEntry?.arguments?.getString("agentId").orEmpty()).takeIf { it.isNotBlank() }
+            val agentId = previousEntry.navOptionalStringArg("agentId")
             UsageScreen(repository = repository, initialAgentId = agentId, onBack = {})
         }
         routePattern.startsWith("push-settings") -> {
             PushSettingsScreen(repository = repository, onBack = {})
         }
         routePattern.startsWith("library/") -> {
-            val agentId = Uri.decode(previousEntry?.arguments?.getString("agentId").orEmpty())
-            val agentName = Uri.decode(previousEntry?.arguments?.getString("agentName").orEmpty())
+            val agentId = previousEntry.navStringArg("agentId")
+            val agentName = previousEntry.navStringArg("agentName")
             LibraryScreen(agentId = agentId, agentName = agentName, repository = repository, onBack = {})
         }
         routePattern.startsWith("computers") -> {
             ComputersScreen(repository = repository, onBack = {})
         }
         routePattern.startsWith("settings") -> {
-            val anchor = previousEntry?.arguments?.getString("anchor")?.takeIf { it.isNotBlank() }
+            val anchor = previousEntry.navOptionalStringArg("anchor")
             SettingsHomeScreen(
                 repository = repository,
                 gatewayUrl = gatewayUrl,
@@ -2083,7 +2243,7 @@ private fun UnderlyingRoutePreview(
             )
         }
         routePattern.startsWith("connectors") -> {
-            val agentId = Uri.decode(previousEntry?.arguments?.getString("agentId").orEmpty()).takeIf { it.isNotBlank() }
+            val agentId = previousEntry.navOptionalStringArg("agentId")
             ConnectorsScreen(
                 repository = repository,
                 initialAgentId = agentId,
@@ -2091,7 +2251,7 @@ private fun UnderlyingRoutePreview(
             )
         }
         routePattern.startsWith("avatar-style") -> {
-            val agentId = Uri.decode(previousEntry?.arguments?.getString("agentId").orEmpty()).takeIf { it.isNotBlank() }
+            val agentId = previousEntry.navOptionalStringArg("agentId")
             AvatarStyleScreen(
                 repository = repository,
                 agentId = agentId,
@@ -2099,9 +2259,9 @@ private fun UnderlyingRoutePreview(
             )
         }
         routePattern.startsWith("pairing") -> {
-            val host = Uri.decode(previousEntry?.arguments?.getString("host").orEmpty()).takeIf { it.isNotBlank() }
-            val user = Uri.decode(previousEntry?.arguments?.getString("username").orEmpty()).takeIf { it.isNotBlank() }
-            val pass = Uri.decode(previousEntry?.arguments?.getString("password").orEmpty()).takeIf { it.isNotBlank() }
+            val host = previousEntry.navOptionalStringArg("host")
+            val user = previousEntry.navOptionalStringArg("username")
+            val pass = previousEntry.navOptionalStringArg("password")
             PairingScreen(
                 repository = repository,
                 isModal = true,

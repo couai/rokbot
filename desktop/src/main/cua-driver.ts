@@ -236,14 +236,59 @@ const BLOCKED_HOTKEY_COMBOS = new Set([
   'ctrl+alt+del',
 ]);
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+export function parseImageDimensions(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length >= 24 && buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    const chunkType = buf.subarray(12, 16).toString('ascii');
+    if (chunkType === 'IHDR') {
+      const width = buf.readUInt32BE(16);
+      const height = buf.readUInt32BE(20);
+      if (width > 0 && height > 0) return { width, height };
+    }
+    return null;
+  }
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset < buf.length) {
+      if (buf[offset] !== 0xff) break;
+      while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+      if (offset >= buf.length) break;
+      const marker = buf[offset++]!;
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0xd8) {
+        continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7) {
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0) return { width, height };
+        return null;
+      }
+      offset += segLen;
+    }
+  }
+  return null;
+}
+
 async function runExecFile(
   file: string,
   args: string[],
   timeoutMs = 8000,
+  extraEnv?: NodeJS.ProcessEnv,
 ): Promise<{ stdout: string; stderr: string }> {
   const { stdout, stderr } = await execFileAsync(file, args, {
     timeout: timeoutMs,
     maxBuffer: 8 * 1024 * 1024,
+    ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
   });
   return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
 }
@@ -523,6 +568,26 @@ function normalizeActionName(raw: string): string {
   return map[clean] ?? clean;
 }
 
+async function assertAndConsumeHostApprovalToken(params: {
+  permissionStore: LocalPermissionStore;
+  inMemorySet: Set<string>;
+  approvalId: string;
+  tool: string;
+}): Promise<void> {
+  const freshInMemory = rememberConsumedApproval(params.inMemorySet, params.approvalId);
+  const freshPersisted = freshInMemory
+    ? await params.permissionStore.consumeHostApprovalToken(params.approvalId)
+    : false;
+  if (!freshPersisted) {
+    throw new LocalToolDeniedError(
+      'LOCAL_TOOL_DENIED',
+      'Approval token already used.',
+      params.tool,
+      'ask',
+    );
+  }
+}
+
 export class CuaDriver {
   readonly pluginId = CUA_PLUGIN_ID;
   private readonly platform: DesktopPlatform;
@@ -607,6 +672,12 @@ export class CuaDriver {
     const snap = await this.getStatus();
     this.onStatusChange?.(snap);
     return snap;
+  }
+
+  dispose(): void {
+    this.activeTasks.clear();
+    this.abortInFlight();
+    this.adapter.dispose?.();
   }
 
   getActionLog(): CuaActionLogEntry[] {
@@ -770,14 +841,12 @@ export class CuaDriver {
         !isReadOnlyMeta &&
         isHostApprovalToken(approvalId)
       ) {
-        if (!rememberConsumedApproval(this.consumedHostApprovals, approvalId)) {
-          throw new LocalToolDeniedError(
-            'LOCAL_TOOL_DENIED',
-            'Approval token already used.',
-            action,
-            'ask',
-          );
-        }
+        await assertAndConsumeHostApprovalToken({
+          permissionStore: this.permissionStore,
+          inMemorySet: this.consumedHostApprovals,
+          approvalId,
+          tool: action,
+        });
       } else {
         const appName = typeof rawArgs.appName === 'string' ? rawArgs.appName.trim() : undefined;
         const target =
@@ -1485,11 +1554,29 @@ export class CuaDriver {
       }
 
       case 'cua_scroll': {
+        const dispId = typeof args.displayId === 'string' ? args.displayId : undefined;
+        let scrollX = args.x;
+        let scrollY = args.y;
+        if (scrollX === undefined || scrollY === undefined) {
+          if (args.coordinateSpace === 'normalized') {
+            if (scrollX === undefined) scrollX = 500;
+            if (scrollY === undefined) scrollY = 500;
+          } else {
+            const displays = await this.getDisplays();
+            const disp =
+              (dispId ? displays.find((d) => d.id === dispId) : undefined) ??
+              displays.find((d) => d.isPrimary) ??
+              displays[0] ??
+              DEFAULT_DISPLAY;
+            if (scrollX === undefined) scrollX = Math.round(disp.x + disp.width / 2);
+            if (scrollY === undefined) scrollY = Math.round(disp.y + disp.height / 2);
+          }
+        }
         const { x, y } = await this.resolveCoordinates(
-          args.x ?? 0,
-          args.y ?? 0,
+          scrollX,
+          scrollY,
           args.coordinateSpace,
-          typeof args.displayId === 'string' ? args.displayId : undefined,
+          dispId,
         );
         const dir = typeof args.direction === 'string' ? args.direction.trim().toLowerCase() : '';
         let deltaX: number;
@@ -1859,6 +1946,12 @@ export interface ElectronCuaDeps {
     openExternal(url: string): Promise<void>;
   };
   osExecRunner?: OsExecRunner;
+  execFileRunner?: (
+    file: string,
+    args: string[],
+    timeoutMs?: number,
+    extraEnv?: NodeJS.ProcessEnv,
+  ) => Promise<{ stdout: string; stderr: string }>;
   /** Delay before restoring the previous clipboard after a paste fallback. */
   clipboardPasteRestoreDelayMs?: number;
   /** Explicit trycua/cua `cua-driver` binary path override. */
@@ -1900,6 +1993,7 @@ function findBundledMacOsCuaHelper(): string | null {
 
 export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatformAdapter {
   const osInput = createOsInputDriver(deps.platform, deps.osExecRunner);
+  const execPlatformFile = deps.execFileRunner ?? runExecFile;
   const macHelper = deps.platform === 'darwin' && !deps.osExecRunner ? findBundledMacOsCuaHelper() : null;
   const macDaemon = macHelper ? new MacOsCuaDaemonClient(macHelper) : null;
   const winWorker = deps.platform === 'win32' && !deps.osExecRunner ? new WindowsCuaWorkerClient('powershell') : null;
@@ -2085,34 +2179,130 @@ export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatfor
       }
 
       // 2. OS fallback capture
-      const tmpFile = path.join(os.tmpdir(), `rokbot-cua-shot-${Date.now()}.${format === 'jpeg' ? 'jpg' : 'png'}`);
+      const allDisplays = getDisplays();
+      const hasDisplayBounds =
+        (Boolean(display) || allDisplays.length > 0) &&
+        targetDisplay.width > 0 &&
+        targetDisplay.height > 0 &&
+        Number.isFinite(targetDisplay.x) &&
+        Number.isFinite(targetDisplay.y);
+      const needsLinuxDisplayCrop =
+        hasDisplayBounds && (allDisplays.length > 1 || targetDisplay.x !== 0 || targetDisplay.y !== 0);
+
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-cua-'));
+      await fs.chmod(tmpDir, 0o700).catch(() => undefined);
+      const tmpFile = path.join(tmpDir, `shot.${format === 'jpeg' ? 'jpg' : 'png'}`);
       try {
         if (deps.platform === 'darwin') {
           const rectArg =
             targetDisplay.width > 0 && targetDisplay.height > 0
               ? ['-R', `${targetDisplay.x},${targetDisplay.y},${targetDisplay.width},${targetDisplay.height}`]
               : [];
-          await runExecFile('screencapture', ['-x', ...rectArg, '-t', format === 'jpeg' ? 'jpg' : 'png', tmpFile]);
+          await execPlatformFile('screencapture', ['-x', ...rectArg, '-t', format === 'jpeg' ? 'jpg' : 'png', tmpFile]);
         } else if (deps.platform === 'win32') {
           const fmtEnum = format === 'jpeg' ? 'Jpeg' : 'Png';
-          const ps = `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); $bmp.Save('${tmpFile.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::${fmtEnum})`;
-          await runExecFile('powershell', ['-NoProfile', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')]);
+          const ps =
+            `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; ` +
+            `$w = 0; $h = 0; $x = 0; $y = 0; ` +
+            `[void][int]::TryParse($env:ROKBOT_SHOT_W, [ref]$w); ` +
+            `[void][int]::TryParse($env:ROKBOT_SHOT_H, [ref]$h); ` +
+            `[void][int]::TryParse($env:ROKBOT_SHOT_X, [ref]$x); ` +
+            `[void][int]::TryParse($env:ROKBOT_SHOT_Y, [ref]$y); ` +
+            `if ($w -gt 0 -and $h -gt 0) { ` +
+            `$bmp = New-Object System.Drawing.Bitmap $w, $h; ` +
+            `$g = [System.Drawing.Graphics]::FromImage($bmp); ` +
+            `$g.CopyFromScreen($x, $y, 0, 0, $bmp.Size) ` +
+            `} else { ` +
+            `$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; ` +
+            `$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; ` +
+            `$g = [System.Drawing.Graphics]::FromImage($bmp); ` +
+            `$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size) ` +
+            `}; ` +
+            `$bmp.Save($env:ROKBOT_SHOT_PATH, [System.Drawing.Imaging.ImageFormat]::${fmtEnum})`;
+          await execPlatformFile(
+            'powershell',
+            ['-NoProfile', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
+            8000,
+            {
+              ROKBOT_SHOT_PATH: tmpFile,
+              ...(hasDisplayBounds
+                ? {
+                    ROKBOT_SHOT_X: String(Math.round(targetDisplay.x)),
+                    ROKBOT_SHOT_Y: String(Math.round(targetDisplay.y)),
+                    ROKBOT_SHOT_W: String(Math.max(1, Math.round(targetDisplay.width))),
+                    ROKBOT_SHOT_H: String(Math.max(1, Math.round(targetDisplay.height))),
+                  }
+                : {}),
+            },
+          );
         } else {
+          const rx = Math.round(targetDisplay.x);
+          const ry = Math.round(targetDisplay.y);
+          const rw = Math.max(1, Math.round(targetDisplay.width));
+          const rh = Math.max(1, Math.round(targetDisplay.height));
           try {
-            await runExecFile('grim', [tmpFile]);
+            const grimArgs = needsLinuxDisplayCrop
+              ? ['-g', `${rx},${ry} ${rw}x${rh}`, tmpFile]
+              : [tmpFile];
+            await execPlatformFile('grim', grimArgs);
           } catch {
-            await runExecFile('scrot', [tmpFile]);
+            if (needsLinuxDisplayCrop) {
+              try {
+                await execPlatformFile('scrot', ['-a', `${rx},${ry},${rw},${rh}`, tmpFile]);
+              } catch {
+                await execPlatformFile('scrot', [tmpFile]);
+              }
+            } else {
+              await execPlatformFile('scrot', [tmpFile]);
+            }
           }
         }
-        const buf = await fs.readFile(tmpFile);
+        let buf: Buffer = await fs.readFile(tmpFile);
+        let dims = parseImageDimensions(buf);
+        if (
+          deps.platform === 'linux' &&
+          needsLinuxDisplayCrop &&
+          dims &&
+          allDisplays.length > 1 &&
+          (dims.width > targetDisplay.width + 16 || dims.height > targetDisplay.height + 16)
+        ) {
+          try {
+            const { nativeImage } = await import('electron');
+            const img = nativeImage.createFromBuffer(buf);
+            if (!img.isEmpty()) {
+              const sz = img.getSize();
+              const minX = Math.min(...allDisplays.map((d) => d.x));
+              const minY = Math.min(...allDisplays.map((d) => d.y));
+              const maxX = Math.max(...allDisplays.map((d) => d.x + d.width));
+              const maxY = Math.max(...allDisplays.map((d) => d.y + d.height));
+              const virtW = Math.max(1, maxX - minX);
+              const virtH = Math.max(1, maxY - minY);
+              const scaleX = sz.width / virtW;
+              const scaleY = sz.height / virtH;
+              const cx = Math.max(0, Math.min(sz.width - 1, Math.round((targetDisplay.x - minX) * scaleX)));
+              const cy = Math.max(0, Math.min(sz.height - 1, Math.round((targetDisplay.y - minY) * scaleY)));
+              const cw = Math.max(1, Math.min(sz.width - cx, Math.round(targetDisplay.width * scaleX)));
+              const ch = Math.max(1, Math.min(sz.height - cy, Math.round(targetDisplay.height * scaleY)));
+              const cropped = img.crop({ x: cx, y: cy, width: cw, height: ch });
+              buf = format === 'jpeg' ? cropped.toJPEG(quality) : cropped.toPNG();
+              const croppedSz = cropped.getSize();
+              dims = {
+                width: croppedSz.width || cw,
+                height: croppedSz.height || ch,
+              };
+            }
+          } catch {
+            // Outside Electron runtime: keep actual parsed dimensions so width/height match buf
+          }
+        }
         return {
           base64: buf.toString('base64'),
-          width: targetDisplay.width,
-          height: targetDisplay.height,
+          width: dims?.width ?? targetDisplay.width,
+          height: dims?.height ?? targetDisplay.height,
           mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
         };
       } finally {
-        await fs.rm(tmpFile, { force: true }).catch(() => undefined);
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
       }
     },
     getActiveWindow: async () => {
@@ -2356,14 +2546,20 @@ export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatfor
         return true;
       }
       if (deps.platform === 'win32') {
-        const needle = (title || appName || '').replace(/'/g, "''");
+        const needle = title || appName || '';
         if (!needle) return false;
         const ps = [
           `Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);' -Name Win32Focus -Namespace RokBot;`,
-          `$p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName -like "*${needle}*" -or $_.MainWindowTitle -like "*${needle}*") } | Select-Object -First 1;`,
+          `$needle = '*' + [Management.Automation.WildcardPattern]::Escape($env:ROKBOT_FOCUS_NEEDLE) + '*';`,
+          `$p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName -like $needle -or $_.MainWindowTitle -like $needle) } | Select-Object -First 1;`,
           `if ($p) { [RokBot.Win32Focus]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; [RokBot.Win32Focus]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; 'OK' } else { 'MISS' }`,
         ].join(' ');
-        await runExecFile('powershell', ['-NoProfile', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')]);
+        await execPlatformFile(
+          'powershell',
+          ['-NoProfile', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
+          8000,
+          { ROKBOT_FOCUS_NEEDLE: needle },
+        );
         return true;
       }
       return Boolean(windowId || appName || title);
@@ -2394,13 +2590,23 @@ export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatfor
         return { launched: true, appName: target };
       }
       if (deps.platform === 'win32') {
-        const target = (appPath || appName || '').replace(/'/g, "''");
-        const argList = args.map((a) => `'${String(a).replace(/'/g, "''")}'`).join(', ');
-        const ps = argList
-          ? `Start-Process -FilePath '${target}' -ArgumentList @(${argList})`
-          : `Start-Process -FilePath '${target}'`;
-        await runExecFile('powershell', ['-NoProfile', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')]);
-        return { launched: true, appName: appPath || appName || '' };
+        const target = appPath || appName || '';
+        const specJson = JSON.stringify({ target, args: args.map((a) => String(a)) });
+        const ps = [
+          '$spec = $env:ROKBOT_LAUNCH_SPEC | ConvertFrom-Json;',
+          'if (@($spec.args).Count -gt 0) {',
+          '  Start-Process -FilePath $spec.target -ArgumentList ([string[]]@($spec.args))',
+          '} else {',
+          '  Start-Process -FilePath $spec.target',
+          '}',
+        ].join(' ');
+        await execPlatformFile(
+          'powershell',
+          ['-NoProfile', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
+          8000,
+          { ROKBOT_LAUNCH_SPEC: specJson },
+        );
+        return { launched: true, appName: target };
       }
       const target = appPath || appName || '';
       return launchLinuxApp(target, args);
@@ -2861,6 +3067,7 @@ export class CuaHostRelay {
   private errorBackoffMs = 0;
   private lastHeartbeatAtMs = 0;
   private lastUpdatePollAtMs = 0;
+  private readonly consumedHostApprovals = new Set<string>();
 
   constructor(options: CuaHostRelayOptions) {
     this.driver = options.driver;
@@ -3216,12 +3423,18 @@ export class CuaHostRelay {
         await this.executePolledPluginCommand(item);
         continue;
       }
-      const args =
-        item.args && typeof item.args === 'object'
+      const rawArgs =
+        item.args && typeof item.args === 'object' && !Array.isArray(item.args)
           ? (item.args as Record<string, unknown>)
-          : item.input && typeof item.input === 'object'
+          : item.input && typeof item.input === 'object' && !Array.isArray(item.input)
             ? (item.input as Record<string, unknown>)
             : item;
+      const args =
+        rawArgs !== item &&
+        typeof item.approvalId === 'string' &&
+        typeof rawArgs.approvalId !== 'string'
+          ? { ...rawArgs, approvalId: item.approvalId }
+          : rawArgs;
 
       const agentId =
         typeof item.agentId === 'string' && item.agentId.trim() ? item.agentId.trim() : undefined;
@@ -3283,12 +3496,52 @@ export class CuaHostRelay {
     const pluginId = String(args.pluginId ?? '').trim();
     const cmd = String(args.command ?? 'tool').trim();
     try {
+      if (this.driver.isEmergencyStopped()) {
+        throw new Error('CUA driver halted by emergency stop');
+      }
       if (!this.pluginHost) throw new Error('Desktop PluginHost unavailable');
       if (!pluginId) throw new Error('pluginId is required');
+      const actionOrTool =
+        cmd === 'action'
+          ? String(args.actionId ?? args.action ?? '').trim()
+          : String(args.tool ?? args.name ?? '').trim();
+      if (this.permissionStore) {
+        const listed = this.pluginHost.listPublic?.() ?? [];
+        const pluginInfo = listed.find((p) => p.id === pluginId);
+        const toolInfo =
+          cmd !== 'action'
+            ? pluginInfo?.tools?.find((t) => t.name === actionOrTool || t.namespacedName === actionOrTool)
+            : undefined;
+        const isMutating = cmd === 'action' ? true : toolInfo?.readOnlyHint !== true;
+        const permTarget = actionOrTool ? `${pluginId}:${actionOrTool}` : pluginId;
+        const approvalId =
+          typeof item.approvalId === 'string'
+            ? item.approvalId
+            : typeof args.approvalId === 'string'
+              ? args.approvalId
+              : undefined;
+        const mode = await this.permissionStore.getPermission();
+        if (mode === 'ask' && isMutating && isHostApprovalToken(approvalId)) {
+          await assertAndConsumeHostApprovalToken({
+            permissionStore: this.permissionStore,
+            inMemorySet: this.consumedHostApprovals,
+            approvalId,
+            tool: 'plugin_command',
+          });
+        } else {
+          await this.permissionStore.checkAndConsume({
+            tool: 'plugin_command',
+            target: permTarget,
+            approvalId,
+            isReadOnlyMeta: false,
+            isMutating,
+          });
+        }
+      }
       const data =
         cmd === 'action'
-          ? await this.pluginHost.runAction(pluginId, String(args.actionId ?? args.action ?? ''), args.payload ?? args)
-          : await this.pluginHost.callTool(pluginId, String(args.tool ?? args.name ?? ''), args.input ?? args.args ?? {});
+          ? await this.pluginHost.runAction(pluginId, actionOrTool, args.payload ?? args)
+          : await this.pluginHost.callTool(pluginId, actionOrTool, args.input ?? args.args ?? {});
       await this.hostBridge.request({
         method: 'POST',
         path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,

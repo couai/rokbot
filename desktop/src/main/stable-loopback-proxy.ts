@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import path from 'node:path';
 import tls from 'node:tls';
 import type { Duplex } from 'node:stream';
 
@@ -10,6 +11,53 @@ const DEFAULT_ALLOWED_PREFIXES = ['/plugins/', '/plugin-ui/', '/local/plugins/',
 export const LOCAL_PROXY_TOKEN_HEADER = 'x-rokbot-local-token';
 export const LOCAL_PROXY_COOKIE_NAME = '__rokbot_local_auth';
 export const LOCAL_PROXY_BOOTSTRAP_PARAM = '__rokbot_token';
+export const LOCAL_PROXY_BOOTSTRAP_TTL_MS = 15_000;
+
+/**
+ * Single-use, short-lived bootstrap nonce store so external browser launches never
+ * place the persistent local proxy `authToken` into URL query strings.
+ */
+export class LocalProxyBootstrapNonceStore {
+  private readonly nonces = new Map<string, number>();
+
+  issue(ttlMs = LOCAL_PROXY_BOOTSTRAP_TTL_MS): string {
+    this.prune();
+    const nonce = crypto.randomBytes(24).toString('hex');
+    this.nonces.set(nonce, Date.now() + Math.max(100, ttlMs));
+    if (this.nonces.size > 256) {
+      const oldest = this.nonces.keys().next().value;
+      if (oldest !== undefined) this.nonces.delete(oldest);
+    }
+    return nonce;
+  }
+
+  consume(candidate: string): boolean {
+    this.prune();
+    const trimmed = candidate.trim();
+    if (!trimmed) return false;
+    const now = Date.now();
+    for (const [nonce, expiresAt] of this.nonces) {
+      if (timingSafeTokenEqual(trimmed, nonce)) {
+        this.nonces.delete(nonce);
+        return expiresAt >= now;
+      }
+    }
+    return false;
+  }
+
+  clear(): void {
+    this.nonces.clear();
+  }
+
+  private prune(): void {
+    const now = Date.now();
+    for (const [nonce, expiresAt] of this.nonces) {
+      if (expiresAt < now) {
+        this.nonces.delete(nonce);
+      }
+    }
+  }
+}
 
 export function timingSafeTokenEqual(a: string, b: string): boolean {
   const ha = crypto.createHash('sha256').update(a).digest();
@@ -77,6 +125,7 @@ export function tryConsumeLocalProxyBootstrap(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   expectedToken: string,
+  nonceStore?: LocalProxyBootstrapNonceStore,
 ): boolean {
   const method = (req.method ?? 'GET').toUpperCase();
   if (method !== 'GET' && method !== 'HEAD') return false;
@@ -87,7 +136,13 @@ export function tryConsumeLocalProxyBootstrap(
     return false;
   }
   const candidate = parsed.searchParams.get(LOCAL_PROXY_BOOTSTRAP_PARAM);
-  if (!candidate || !timingSafeTokenEqual(candidate.trim(), expectedToken)) {
+  if (!candidate) return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const matched = nonceStore
+    ? nonceStore.consume(trimmed)
+    : timingSafeTokenEqual(trimmed, expectedToken);
+  if (!matched) {
     return false;
   }
   parsed.searchParams.delete(LOCAL_PROXY_BOOTSTRAP_PARAM);
@@ -280,6 +335,7 @@ export class StableLoopbackProxy {
   private readonly allowedPathPrefixes: readonly string[];
   private readonly expectedOrigins: readonly string[];
   readonly authToken: string;
+  private readonly bootstrapNonces = new LocalProxyBootstrapNonceStore();
   private server: http.Server | null = null;
   private actualPort = 0;
   private readonly activeSockets = new Set<Duplex>();
@@ -290,6 +346,10 @@ export class StableLoopbackProxy {
     this.allowedPathPrefixes = opts.allowedPathPrefixes ?? DEFAULT_ALLOWED_PREFIXES;
     this.expectedOrigins = opts.expectedOrigins ?? [];
     this.authToken = opts.localToken?.trim() || crypto.randomBytes(32).toString('hex');
+  }
+
+  issueBootstrapNonce(ttlMs?: number): string {
+    return this.bootstrapNonces.issue(ttlMs);
   }
 
   private getAllowedOriginOptions(): AllowedLoopbackOriginOptions {
@@ -309,9 +369,41 @@ export class StableLoopbackProxy {
   }
 
   private isAllowedPath(rawUrl: string): boolean {
-    const pathname = rawUrl.split('?')[0] || '/';
-    if (pathname === '/plugins/agy-remote' || pathname === '/plugins/coding-workbench') return true;
-    return this.allowedPathPrefixes.some((prefix) => pathname.startsWith(prefix));
+    if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+      return false;
+    }
+    const rawPathname = rawUrl.split(/[?#]/, 1)[0] || '/';
+    if (rawPathname.includes('..') || rawPathname.includes('\\') || rawPathname.includes('\0')) {
+      return false;
+    }
+    let decodedPathname: string;
+    try {
+      decodedPathname = decodeURIComponent(rawPathname);
+    } catch {
+      return false;
+    }
+    if (
+      !decodedPathname.startsWith('/') ||
+      decodedPathname.startsWith('//') ||
+      decodedPathname.includes('..') ||
+      decodedPathname.includes('\\') ||
+      decodedPathname.includes('\0')
+    ) {
+      return false;
+    }
+    const normalizedPathname = path.posix.normalize(decodedPathname);
+    if (!normalizedPathname.startsWith('/') || normalizedPathname.startsWith('//')) {
+      return false;
+    }
+    const matchesAllowed = (candidate: string): boolean => {
+      if (candidate === '/plugins/agy-remote' || candidate === '/plugins/coding-workbench') return true;
+      return this.allowedPathPrefixes.some((prefix) => candidate.startsWith(prefix));
+    };
+    return (
+      matchesAllowed(rawPathname) &&
+      matchesAllowed(decodedPathname) &&
+      matchesAllowed(normalizedPathname)
+    );
   }
 
   private listenOnce(server: http.Server, port: number): Promise<number> {
@@ -387,7 +479,7 @@ export class StableLoopbackProxy {
       res.end(JSON.stringify({ ok: false, error: 'Forbidden Origin header' }));
       return;
     }
-    if (tryConsumeLocalProxyBootstrap(req, res, this.authToken)) {
+    if (tryConsumeLocalProxyBootstrap(req, res, this.authToken, this.bootstrapNonces)) {
       return;
     }
     if (!isAuthorizedLocalProxyRequest(req, this.authToken)) {

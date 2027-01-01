@@ -1,4 +1,4 @@
-import { hasVisibleText } from '../util/silent-reply.js';
+import { hasVisibleText, isSilentSentinelText } from '../util/silent-reply.js';
 import { SingleMessageLoopDetector, type TurnSteerController, type TurnSteerHandle } from './engine/index.js';
 import { ThinkTagSplitter, type ThinkSplitEvent } from './providers/think-tag-filter.js';
 import type { ChatMessage, ReasoningOrigin, StreamEvent, ThinkingBlock, ToolCall } from './providers/types.js';
@@ -114,6 +114,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
   let preempted = false;
   let sawSendToUserStart = false;
   let attemptFirstTokenMs: number | null = null;
+  let visibleFirstTokenMs: number | null = null;
   let hasAttemptTokenReset = false;
   const rawReply = createReplyBuffer(deps, options, stepSignal, markVisible, options.pendingDraft);
   const reply = Object.defineProperties(
@@ -133,6 +134,10 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     rawReply.noteToken();
   }
 
+  function markVisibleFirstToken() {
+    visibleFirstTokenMs ??= Date.now();
+  }
+
   function emitFirstSignal(kind: 'reasoning' | 'tool-progress', toolName?: string) {
     if (firstSignalEmitted || visible || stepSignal.aborted || preempted) return;
     firstSignalEmitted = true;
@@ -141,6 +146,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
 
   function markVisible() {
     attemptFirstTokenMs ??= Date.now();
+    markVisibleFirstToken();
     if (visible) return;
     visible = true;
     if (steerHandle) deps.turnSteer.setIdleSamplePreempter(convId, steerHandle, undefined);
@@ -165,6 +171,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       const { draft } = reply;
       if (!draft.text.length && delta.trim().length) {
         noteToken();
+        markVisibleFirstToken();
         draft.timestampMs ??= Date.now();
         draft.text = delta.slice(0, 512);
       }
@@ -191,6 +198,9 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
         if (reasoningDetector.push(draft.text)) abortLoop('reasoning');
       }
       reply.remove();
+      if (!hasVisibleText(reply.draft.text)) {
+        visibleFirstTokenMs = null;
+      }
     } else if (part.type === 'reasoning') {
       noteToken();
       emitFirstSignal('reasoning');
@@ -218,8 +228,18 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     switch (event.type) {
       case 'done':
         acceptParts(splitter.finish());
+        continuationFilter.flush();
         if (!loopDetected) stopReason = event.stopReason;
-        if (toolCalls.length > 0) markVisible();
+        if (
+          toolCalls.length > 0 ||
+          (hasVisibleText(reply.draft.text) &&
+            !isSilentSentinelText(reply.draft.text, {
+              afterSend: options.delivery.toolDeliveries > 0,
+              silenceAllowed: options.isSilenceAllowedTurn,
+            }))
+        ) {
+          markVisible();
+        }
         break;
       case 'reasoning-signature':
         thinkingBlocks.push({
@@ -240,6 +260,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
         acceptParts(splitter.finish());
         continuationFilter.flush();
         if (loopDetected) break;
+        markVisibleFirstToken();
         if (event.call.name === 'SendToUser') sawSendToUserStart = true;
         if (event.call.name !== 'SendToUser') emitFirstSignal('tool-progress', event.call.name);
         if (event.call.name !== 'SendToUser' && !sawSendToUserStart) reply.flushPreTool();
@@ -256,6 +277,9 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     stopReason = undefined;
     sawSendToUserStart = false;
     visible = hasVisibleText(reply.draft.text);
+    if (!visible) {
+      visibleFirstTokenMs = null;
+    }
     if (!visible && steerHandle) {
       deps.turnSteer.setIdleSamplePreempter(convId, steerHandle, () => {
         if (visible || stepSignal.aborted) return false;
@@ -272,6 +296,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     get stopReason() { return stopReason; },
     get loopDetected() { return loopDetected; },
     get preempted() { return preempted; },
+    get visibleFirstTokenMs() { return visibleFirstTokenMs; },
     loopInfo: () => textDetector.check() ?? reasoningDetector.check(),
     finish() {
       if (loopDetected) return;
@@ -303,6 +328,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       firstSignalEmitted = false;
       if (!hasVisibleText(rawReply.draft.text)) {
         attemptFirstTokenMs = null;
+        visibleFirstTokenMs = null;
         hasAttemptTokenReset = true;
       }
     },

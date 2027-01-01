@@ -403,6 +403,16 @@ export const LightboxModal: React.FC = () => {
     moved: false,
   });
   const pinchDistRef = useRef<{ dist: number; startScale: number } | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const resetTransform = useCallback((animate = false) => {
     setAnimatedTransform(animate);
@@ -857,7 +867,13 @@ export const LightboxModal: React.FC = () => {
         copiedAsLink = true;
       }
       setCopiedImg(true);
-      setTimeout(() => setCopiedImg(false), 1500);
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedImg(false);
+      }, 1500);
       pushToast(
         copiedAsLink
           ? bi('已复制图片链接', 'Image link copied', lang)
@@ -1080,7 +1096,11 @@ export const LightboxModal: React.FC = () => {
     }
 
     const pid = e.pointerId ?? 0;
-    e.currentTarget.setPointerCapture?.(pid);
+    try {
+      e.currentTarget.setPointerCapture?.(pid);
+    } catch {
+      // ignore unsupported or synthetic pointer capture
+    }
     const startedOnImage =
       !isVideo &&
       mediaRef.current !== null &&
@@ -1143,8 +1163,12 @@ export const LightboxModal: React.FC = () => {
     const pid = e.pointerId ?? 0;
     if (g.pointerId === null || g.pointerId !== pid) return;
 
-    if (e.currentTarget.hasPointerCapture?.(pid)) {
-      e.currentTarget.releasePointerCapture?.(pid);
+    try {
+      if (e.currentTarget.hasPointerCapture?.(pid)) {
+        e.currentTarget.releasePointerCapture?.(pid);
+      }
+    } catch {
+      // ignore synthetic or already-released pointer capture
     }
 
     const rawDx = (e.clientX ?? g.startX) - g.startX;

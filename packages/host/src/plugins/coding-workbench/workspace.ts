@@ -66,6 +66,34 @@ export async function browseDirectory(dirPath?: string): Promise<WorkbenchBrowse
   };
 }
 
+export async function removeGitWorktree(
+  repoPath: string,
+  worktreePath: string,
+  branch?: string,
+): Promise<void> {
+  const resolvedRepo = path.resolve(repoPath);
+  const resolvedWt = path.resolve(worktreePath);
+  if (resolvedWt === resolvedRepo) return;
+  try {
+    await execFileAsync('git', ['worktree', 'remove', '--force', resolvedWt], {
+      cwd: resolvedRepo,
+      timeout: 15_000,
+    });
+  } catch {
+    await fs.rm(resolvedWt, { recursive: true, force: true }).catch(() => {});
+    await execFileAsync('git', ['worktree', 'prune'], {
+      cwd: resolvedRepo,
+      timeout: 8_000,
+    }).catch(() => {});
+  }
+  if (branch && branch.startsWith('rokbot/')) {
+    await execFileAsync('git', ['branch', '-D', branch], {
+      cwd: resolvedRepo,
+      timeout: 8_000,
+    }).catch(() => {});
+  }
+}
+
 export async function createGitWorktree(
   repoPath: string,
   shortId: string,
@@ -175,16 +203,48 @@ export async function runOneShotCommand(
   return new Promise((resolve) => {
     const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
     const args = process.platform === 'win32' ? ['/d', '/s', '/c', trimmed] : ['-lc', trimmed];
-    const child = spawn(shell, args, { cwd, windowsHide: true });
+    const useDetached = process.platform !== 'win32';
+    const child = spawn(shell, args, { cwd, windowsHide: true, detached: useDetached });
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => {
+    let settled = false;
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const killGroup = (sig: 'SIGTERM' | 'SIGKILL') => {
+      if (useDetached && child.pid) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Fallback to direct child signal if process group already exited.
+        }
+      }
       try {
-        child.kill('SIGTERM');
+        child.kill(sig);
       } catch {
         // ignore
       }
+    };
+
+    const clearTimers = () => {
+      clearTimeout(timer);
+      if (killTimer !== null) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup('SIGTERM');
+      killTimer = setTimeout(() => {
+        killGroup('SIGKILL');
+      }, 500);
+      killTimer.unref?.();
     }, timeoutMs);
+    timer.unref?.();
+
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (c: string) => {
       if (stdout.length < 32_000) stdout += c;
@@ -194,12 +254,17 @@ export async function runOneShotCommand(
       if (stderr.length < 16_000) stderr += c;
     });
     child.on('error', (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      clearTimers();
       resolve({ stdout, stderr: `${stderr}\n${err.message}`.trim(), exitCode: 1 });
     });
-    child.on('exit', (code) => {
-      clearTimeout(timer);
-      resolve({ stdout: stdout.slice(0, 32_000), stderr: stderr.slice(0, 16_000), exitCode: code ?? 0 });
+    child.on('exit', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      const exitCode = code ?? (timedOut || signal ? 124 : 0);
+      resolve({ stdout: stdout.slice(0, 32_000), stderr: stderr.slice(0, 16_000), exitCode });
     });
   });
 }

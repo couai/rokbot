@@ -244,8 +244,8 @@ describe('Issue #628: unattended automation approval policies, TTL clamping, and
     const adminJson = (await adminRes.json()) as { automation: { unattendedPolicy: string } };
     expect(adminJson.automation.unattendedPolicy).toBe('allow-all');
 
-    // Member gets 403 on 'allow-all' via HTTP POST.
-    const memberForbiddenRes = await fetch(`${server.url}/local/automations`, {
+    // Member CAN set 'allow-all' on their own Bot's routine via HTTP POST and PUT.
+    const memberAllowAllRes = await fetch(`${server.url}/local/automations`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -255,13 +255,15 @@ describe('Issue #628: unattended automation approval policies, TTL clamping, and
         agentId: memberAgent.id,
         name: 'Member Allow All',
         triggerType: 'manual',
-        prompt: 'Try bypass',
+        prompt: 'Personal routine',
         unattendedPolicy: 'allow-all',
       }),
     });
-    expect(memberForbiddenRes.status).toBe(403);
+    expect(memberAllowAllRes.status).toBe(201);
+    const memberAllowAllJson = (await memberAllowAllRes.json()) as { automation: { unattendedPolicy: string } };
+    expect(memberAllowAllJson.automation.unattendedPolicy).toBe('allow-all');
 
-    // Member can create a default 'ask' routine, then gets 403 trying to escalate it to 'allow-all' via PUT.
+    // Member can create a default 'ask' routine, then update it to 'allow-all' via PUT on their own Bot.
     const memberCreateRes = await fetch(`${server.url}/local/automations`, {
       method: 'POST',
       headers: {
@@ -277,7 +279,7 @@ describe('Issue #628: unattended automation approval policies, TTL clamping, and
     });
     expect(memberCreateRes.status).toBe(201);
     const memberAutoId = ((await memberCreateRes.json()) as { automation: { id: string } }).automation.id;
-    const memberEscalateRes = await fetch(`${server.url}/local/automations/${encodeURIComponent(memberAutoId)}`, {
+    const memberUpdateRes = await fetch(`${server.url}/local/automations/${encodeURIComponent(memberAutoId)}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -287,7 +289,25 @@ describe('Issue #628: unattended automation approval policies, TTL clamping, and
         unattendedPolicy: 'allow-all',
       }),
     });
-    expect(memberEscalateRes.status).toBe(403);
+    expect(memberUpdateRes.status).toBe(200);
+    expect(((await memberUpdateRes.json()) as { automation: { unattendedPolicy: string } }).automation.unattendedPolicy).toBe('allow-all');
+
+    // Member still cannot create or update routines on another user's Bot.
+    const crossTenantRes = await fetch(`${server.url}/local/automations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${memberToken}`,
+      },
+      body: JSON.stringify({
+        agentId: 'main',
+        name: 'Cross Tenant Allow All',
+        triggerType: 'manual',
+        prompt: 'Try access main',
+        unattendedPolicy: 'allow-all',
+      }),
+    });
+    expect(crossTenantRes.status).toBe(404);
 
     // Invalid policy gets 400.
     const invalidRes = await fetch(`${server.url}/local/automations`, {

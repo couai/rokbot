@@ -26,6 +26,7 @@ export type SkillEvalReplayFn = (input: {
   messages: ChatMessage[];
   tools: ToolSpec[];
   caseIndex: number;
+  signal?: AbortSignal;
 }) => Promise<{ toolCalls: string[]; model?: string }>;
 
 export interface SkillEvalDeps {
@@ -131,6 +132,7 @@ function extractRecentToolUsingCases(db: HostDatabase, agentId: string, maxCases
 function collectDeniedToolNames(
   connectors: ConnectorsManager | undefined,
   agentId: string,
+  userId: string,
   db: HostDatabase,
 ): Set<string> {
   const denied = new Set<string>();
@@ -144,8 +146,9 @@ function collectDeniedToolNames(
     // non-fatal
   }
   try {
-    const rules = connectors.listAutoApproveRules({ includeAll: true });
+    const rules = connectors.listAutoApproveRules({ userId });
     for (const rule of rules) {
+      if (rule.ownerUserId != null && rule.ownerUserId !== userId) continue;
       if (rule.enabled === false || rule.action !== 'block') continue;
       if (Array.isArray(rule.agentIds) && rule.agentIds.length > 0 && !rule.agentIds.includes(agentId)) continue;
       for (const name of rule.toolNames ?? []) {
@@ -162,12 +165,24 @@ function collectDeniedToolNames(
   return denied;
 }
 
-function persistEvalResult(db: HostDatabase, bus: EventBus, skillId: string, agentId: string | null, evalRes: SkillEvalResult): void {
+function persistEvalResult(
+  db: HostDatabase,
+  bus: EventBus,
+  skillId: string,
+  agentId: string | null,
+  evalRes: SkillEvalResult,
+  scope: { ownerUserId?: string; agentId?: string; adminOnly?: boolean; public?: boolean },
+): void {
   const now = Date.now();
   db.db
     .prepare('UPDATE skills SET eval_json = ?, updated_at_ms = ? WHERE id = ?')
     .run(JSON.stringify(evalRes), now, skillId);
-  bus.publish('skills-review', { skillId, agentId, evalStatus: evalRes.status }, { agentId: agentId ?? undefined });
+  bus.publish('skills-review', { skillId, agentId, evalStatus: evalRes.status }, scope);
+}
+
+function throwIfEvalAborted(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) return;
+  throw signal.reason instanceof Error ? signal.reason : new Error('skill eval aborted');
 }
 
 async function defaultReplaySingleTurn(
@@ -176,10 +191,13 @@ async function defaultReplaySingleTurn(
   systemPrompt: string,
   messages: ChatMessage[],
   tools: ToolSpec[],
+  signal?: AbortSignal,
 ): Promise<{ toolCalls: string[]; model?: string }> {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(new Error('skill eval replay timed out')), REPLAY_TIMEOUT_MS);
+  throwIfEvalAborted(signal);
+  const timeoutAc = new AbortController();
+  const timer = setTimeout(() => timeoutAc.abort(new Error('skill eval replay timed out')), REPLAY_TIMEOUT_MS);
   timer.unref?.();
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutAc.signal]) : timeoutAc.signal;
   const toolCalls: string[] = [];
   let usedModel: string | undefined;
   try {
@@ -189,10 +207,11 @@ async function defaultReplaySingleTurn(
         messages: [{ role: 'system', content: systemPrompt }, ...messages],
         tools,
         maxOutputTokens: 512,
-        signal: ac.signal,
+        signal: combinedSignal,
       },
       'summarization',
     )) {
+      throwIfEvalAborted(combinedSignal);
       if (candidate?.model && !usedModel) usedModel = candidate.model;
       if (event.type === 'tool-call' && event.call?.name) {
         toolCalls.push(event.call.name);
@@ -217,6 +236,7 @@ export async function evaluateSkillAblation(
     userId?: string;
     maxCases?: number;
     replayFn?: SkillEvalReplayFn;
+    signal?: AbortSignal;
   },
 ): Promise<SkillEvalResult> {
   const skillRow = deps.db.db
@@ -232,8 +252,12 @@ export async function evaluateSkillAblation(
   }
   const userId = opts.userId ?? agent.ownerUserId;
   const maxCases = Math.max(1, Math.min(20, Math.floor(opts.maxCases ?? DEFAULT_MAX_CASES)));
+  const eventAgentId = skillRow.agent_id ?? null;
+  const eventScope = skillRow.agent_id
+    ? { ownerUserId: agent.ownerUserId, agentId: skillRow.agent_id }
+    : { adminOnly: !skillRow.published, public: Boolean(skillRow.published) };
 
-  persistEvalResult(deps.db, deps.bus, opts.skillId, agentId, {
+  persistEvalResult(deps.db, deps.bus, opts.skillId, eventAgentId, {
     status: 'running',
     ran: 0,
     baselineToolCalls: 0,
@@ -243,9 +267,10 @@ export async function evaluateSkillAblation(
     removedTools: [],
     flagged: [],
     updatedAtMs: Date.now(),
-  });
+  }, eventScope);
 
   try {
+    throwIfEvalAborted(opts.signal);
     const cases = extractRecentToolUsingCases(deps.db, agentId, maxCases);
     if (cases.length === 0) {
       const emptyRes: SkillEvalResult = {
@@ -259,7 +284,7 @@ export async function evaluateSkillAblation(
         flagged: [],
         updatedAtMs: Date.now(),
       };
-      persistEvalResult(deps.db, deps.bus, opts.skillId, agentId, emptyRes);
+      persistEvalResult(deps.db, deps.bus, opts.skillId, eventAgentId, emptyRes, eventScope);
       return emptyRes;
     }
 
@@ -294,11 +319,11 @@ export async function evaluateSkillAblation(
       conversationAgentId: agentId,
       userId,
     });
-    const deniedTools = collectDeniedToolNames(deps.connectors, agentId, deps.db);
+    const deniedTools = collectDeniedToolNames(deps.connectors, agentId, userId, deps.db);
     const replayFn: SkillEvalReplayFn =
       opts.replayFn ??
       ((inp) =>
-        defaultReplaySingleTurn(deps.router, agentId, inp.systemPrompt, inp.messages, inp.tools));
+        defaultReplaySingleTurn(deps.router, agentId, inp.systemPrompt, inp.messages, inp.tools, inp.signal));
 
     let baselineTotal = 0;
     let candidateTotal = 0;
@@ -308,6 +333,7 @@ export async function evaluateSkillAblation(
     let modelUsed: string | undefined;
 
     for (let i = 0; i < cases.length; i += 1) {
+      throwIfEvalAborted(opts.signal);
       const c = cases[i]!;
       const [baseOut, candOut] = await Promise.all([
         replayFn({
@@ -316,6 +342,7 @@ export async function evaluateSkillAblation(
           messages: c.messages,
           tools: offeredTools,
           caseIndex: i,
+          signal: opts.signal,
         }),
         replayFn({
           variant: 'candidate',
@@ -323,8 +350,10 @@ export async function evaluateSkillAblation(
           messages: c.messages,
           tools: offeredTools,
           caseIndex: i,
+          signal: opts.signal,
         }),
       ]);
+      throwIfEvalAborted(opts.signal);
       if (!modelUsed) modelUsed = candOut.model ?? baseOut.model;
       baselineTotal += baseOut.toolCalls.length;
       candidateTotal += candOut.toolCalls.length;
@@ -349,7 +378,7 @@ export async function evaluateSkillAblation(
       ...(modelUsed ? { model: modelUsed } : {}),
       updatedAtMs: Date.now(),
     };
-    persistEvalResult(deps.db, deps.bus, opts.skillId, agentId, result);
+    persistEvalResult(deps.db, deps.bus, opts.skillId, eventAgentId, result, eventScope);
     return result;
   } catch (err) {
     const failed: SkillEvalResult = {
@@ -364,7 +393,7 @@ export async function evaluateSkillAblation(
       error: err instanceof Error ? err.message : String(err),
       updatedAtMs: Date.now(),
     };
-    persistEvalResult(deps.db, deps.bus, opts.skillId, agentId, failed);
+    persistEvalResult(deps.db, deps.bus, opts.skillId, eventAgentId, failed, eventScope);
     return failed;
   }
 }

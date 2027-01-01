@@ -1,8 +1,11 @@
 import type Database from 'better-sqlite3';
-import { harmonyRunScope } from '../harmony-runs.js';
 import type { UserRole, UserRow, DeviceRow } from '../db-types.js';
 import { safeJsonParse } from '../db-helpers.js';
 import type { BoundOperation, SqliteStore } from './context.js';
+import type { SearchIndex } from '../search.js';
+import type { deleteMemoryItemsForOwner } from './memory-v3.js';
+import { purgeAgentAssociatedRows } from './agents-trays.js';
+import { invalidateUserMemoryDiskCache } from './settings-locale.js';
 
 const DEVICE_TOUCH_THROTTLE_MS = 15_000;
 const MAX_DEVICE_TOUCH_CACHE_ENTRIES = 2048;
@@ -38,6 +41,8 @@ function setDeviceTouchCacheEntry(
 }
 
 interface UserStore extends SqliteStore {
+  readonly search: Pick<SearchIndex, 'removeAgent'>;
+  deleteMemoryItemsForOwner: BoundOperation<typeof deleteMemoryItemsForOwner>;
   getDeviceById: BoundOperation<typeof getDeviceById>;
   getUserById: BoundOperation<typeof getUserById>;
   getUserQuota: BoundOperation<typeof getUserQuota>;
@@ -130,9 +135,49 @@ export function deleteUser(self: UserStore, userId: string): boolean {
       for (const { id } of userDevices) touchCache.delete(id);
     }
     const agents = self.db.prepare('SELECT id FROM agents WHERE owner_user_id = ?').all(userId) as Array<{ id: string }>;
+    const runOptional = (fn: () => void) => {
+      try {
+        fn();
+      } catch {
+        // tolerate partial or legacy schemas
+      }
+    };
+    runOptional(() => self.db.prepare('DELETE FROM mcp_tokens WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM mcp_handoffs WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM mcp_user_questions WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM connector_accounts WHERE owner_user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM connectors WHERE owner_user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM auto_approve_rules WHERE owner_user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM user_memory WHERE user_id = ?').run(userId));
+    runOptional(() => self.deleteMemoryItemsForOwner('user', userId));
+    runOptional(() => self.db.prepare('DELETE FROM user_quotas WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM vault_secrets WHERE user_id = ?').run(userId));
+    runOptional(() =>
+      self.db
+        .prepare('DELETE FROM host_settings WHERE scope IN (?, ?, ?) OR scope LIKE ?')
+        .run(`user:${userId}`, `migrate_tokens:${userId}`, `migrate_packages:${userId}`, `draft:${userId}:%`),
+    );
+    runOptional(() =>
+      self.db
+        .prepare('DELETE FROM webhook_deliveries WHERE webhook_id IN (SELECT id FROM webhooks WHERE owner_user_id = ?)')
+        .run(userId),
+    );
+    runOptional(() => self.db.prepare('DELETE FROM webhooks WHERE owner_user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM activity_inbox WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM registered_computers WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM send_nonces WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM acp_runs WHERE owner_user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM notifications WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM trays WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM suggestion_habits WHERE user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM plugin_state WHERE owner_user_id = ?').run(userId));
+    runOptional(() => self.db.prepare('DELETE FROM bot_templates WHERE user_id = ?').run(userId));
+
     const deleted = self.db.prepare('DELETE FROM users WHERE id = ?').run(userId).changes > 0;
-    const deleteScope = self.db.prepare('DELETE FROM host_settings WHERE scope = ?');
-    for (const { id } of agents) deleteScope.run(harmonyRunScope(id));
+    for (const { id } of agents) {
+      purgeAgentAssociatedRows(self, id);
+    }
+    invalidateUserMemoryDiskCache(self.db, userId);
     return deleted;
   })();
 }

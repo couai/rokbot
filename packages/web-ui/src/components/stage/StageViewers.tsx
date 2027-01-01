@@ -24,6 +24,7 @@ import { useUiStore, type StageItem } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { MarkdownContent, renderMermaidSvgMarkup } from '@/components/chat/MarkdownContent';
 import {
+  buildSandboxedHtmlDocument,
   buildSandboxedHtmlSrcDoc as buildInteractiveCanvasSrcDoc,
   createPdfBlobUrlFromBase64,
   fetchVerifiedPdfBlobUrl,
@@ -161,6 +162,11 @@ function stripDangerousMarkup(markup: string): string {
     .replace(/<script\b[\s\S]*?>[\s\S]*?<\/script>/gi, '')
     .replace(/<foreignObject\b[\s\S]*?>[\s\S]*?<\/foreignObject>/gi, '')
     .replace(/<\/?(?:script|iframe|object|embed|foreignObject)\b[^>]*>/gi, '')
+    .replace(/<base\b[^>]*>/gi, '')
+    .replace(
+      /<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"\s*(?:content-security-policy(?:-report-only)?|refresh)\s*"|'\s*(?:content-security-policy(?:-report-only)?|refresh)\s*'|(?:content-security-policy(?:-report-only)?|refresh)(?=[\s/>]))[^>]*>/gi,
+      '',
+    )
     .replace(/(?:^|[\s/])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' ')
     .replace(
       /(\s(?:href|xlink:href|src|action|formaction)\s*=\s*)(?:"\s*(?:javascript|vbscript):[^"]*"|'\s*(?:javascript|vbscript):[^']*'|(?:javascript|vbscript):[^\s>]+)/gi,
@@ -170,24 +176,24 @@ function stripDangerousMarkup(markup: string): string {
 
 function buildSandboxedHtmlSrcDoc(rawHtml: string, theme: 'light' | 'dark' = 'light'): string {
   const safeHtml = stripDangerousMarkup(rawHtml);
-  const cspTag = `<meta http-equiv="Content-Security-Policy" content="${STAGE_SANDBOX_CSP}">`;
-  const themeStyle =
-    theme === 'dark'
-      ? '<style>:root{color-scheme:dark;}html,body{background:#141414;color:#f5f5f7;}</style>'
-      : '<style>:root{color-scheme:light;}</style>';
-  if (/<head[\s>]/i.test(safeHtml)) {
-    const withThemeRoot = /<html[\s>]/i.test(safeHtml)
-      ? safeHtml.replace(/<html([^>]*)>/i, `<html$1 data-theme="${theme}">`)
-      : safeHtml;
-    return withThemeRoot.replace(/<head([^>]*)>/i, `<head$1>${cspTag}${themeStyle}`);
-  }
-  return `<!doctype html><html data-theme="${theme}"><head><meta charset="utf-8">${cspTag}${themeStyle}</head><body style="margin:0;padding:16px;font-family:system-ui,-apple-system,sans-serif;">${safeHtml}</body></html>`;
+  return buildSandboxedHtmlDocument(safeHtml, {
+    csp: STAGE_SANDBOX_CSP,
+    stripScriptsAndHandlers: true,
+    theme,
+    themeMode: 'style',
+    htmlDataTheme: theme,
+    defaultBodyStyle: 'margin:0;padding:16px;font-family:system-ui,-apple-system,sans-serif;',
+  });
 }
 
 function buildSandboxedSvgSrcDoc(rawSvg: string): string {
-  const safeSvg = stripDangerousMarkup(rawSvg);
-  const cspTag = `<meta http-equiv="Content-Security-Policy" content="${STAGE_SANDBOX_CSP}">`;
-  return `<!doctype html><html><head><meta charset="utf-8">${cspTag}</head><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:transparent;">${safeSvg}</body></html>`;
+  const safeSvg = typeof DOMParser !== 'undefined' ? rawSvg : stripDangerousMarkup(rawSvg);
+  return buildSandboxedHtmlDocument(safeSvg, {
+    csp: STAGE_SANDBOX_CSP,
+    stripScriptsAndHandlers: true,
+    defaultBodyStyle:
+      'margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:transparent;',
+  });
 }
 
 function extractStageCanvasId(item: StageItem): string | null {

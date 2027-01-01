@@ -23,8 +23,22 @@ public class UpdateDownloadService extends Service {
     public static final String CHANNEL_UPDATES = "updates";
     public static final int NOTIFICATION_ID = 9009;
     public static final String ACTION_DOWNLOAD_UPDATE = "dev.rokbot.nativeapp.DOWNLOAD_UPDATE";
+    static final long ATTEMPT_INACTIVITY_TIMEOUT_MS = 120_000L;
+    static final long ATTEMPT_TOTAL_DEADLINE_MS = 15L * 60_000L;
+    static final long RETRY_BACKOFF_UNIT_MS = 2_000L;
+
+    public interface StageAttemptLauncher {
+        void launch(Context app, UpdateManager.UpdateManifestInfo info, UpdateManager.Callback callback);
+    }
+
+    public interface StageProgressSink {
+        void onProgress(String message, int progressPercent);
+        void onReady(Context app, UpdateManager.UpdateManifestInfo info, File stagedApk);
+        void onError(Context app, String message);
+    }
 
     private static volatile boolean sRunning = false;
+    private static int sLatestStartId = 0;
     private static volatile UpdateManager.UpdateManifestInfo sPendingInfo;
 
     public static void enqueue(Context context, UpdateManager.UpdateManifestInfo info) {
@@ -52,13 +66,16 @@ public class UpdateDownloadService extends Service {
         promoteForeground(Localize.t(this, "正在后台准备应用更新…", "Downloading update in background…"), 0);
 
         final UpdateManager.UpdateManifestInfo info = sPendingInfo != null ? sPendingInfo : AppUpdater.info();
-        if (info == null || !Storage.isAutoDownloadUpdatesEnabled(this)) {
-            stopSelf(startId);
-            return START_NOT_STICKY;
-        }
         synchronized (UpdateDownloadService.class) {
+            sLatestStartId = startId;
+            if (info == null || !Storage.isAutoDownloadUpdatesEnabled(this)) {
+                if (!sRunning) {
+                    stopServiceWithStartId(sLatestStartId);
+                }
+                return START_NOT_STICKY;
+            }
             if (sRunning) {
-                return START_STICKY;
+                return START_NOT_STICKY;
             }
             sRunning = true;
         }
@@ -67,17 +84,61 @@ public class UpdateDownloadService extends Service {
             try {
                 runWithRetry(app, info);
             } finally {
+                final int latestStartId;
                 synchronized (UpdateDownloadService.class) {
                     sRunning = false;
+                    latestStartId = sLatestStartId;
                 }
-                stopSelf(startId);
+                stopServiceWithStartId(latestStartId);
             }
         }, "RokBotBgUpdate").start();
-        return START_STICKY;
+        return START_NOT_STICKY;
+    }
+
+    protected void stopServiceWithStartId(int startId) {
+        stopSelf(startId);
     }
 
     private void runWithRetry(Context app, UpdateManager.UpdateManifestInfo info) {
+        runWithRetry(
+                app,
+                info,
+                UpdateManager::stageFromInfoAsync,
+                ATTEMPT_INACTIVITY_TIMEOUT_MS,
+                ATTEMPT_TOTAL_DEADLINE_MS,
+                RETRY_BACKOFF_UNIT_MS,
+                new StageProgressSink() {
+                    @Override
+                    public void onProgress(String message, int progressPercent) {
+                        AppUpdater.onBackgroundProgress(message, progressPercent);
+                        promoteForeground(message, progressPercent);
+                    }
+
+                    @Override
+                    public void onReady(Context ctx, UpdateManager.UpdateManifestInfo manifestInfo, File stagedApk) {
+                        AppUpdater.onBackgroundReady(ctx, manifestInfo, stagedApk);
+                    }
+
+                    @Override
+                    public void onError(Context ctx, String message) {
+                        AppUpdater.onBackgroundError(ctx, message);
+                    }
+                }
+        );
+    }
+
+    public static void runWithRetry(
+            Context app,
+            UpdateManager.UpdateManifestInfo info,
+            StageAttemptLauncher launcher,
+            long inactivityTimeoutMs,
+            long totalAttemptDeadlineMs,
+            long retryBackoffUnitMs,
+            StageProgressSink sink
+    ) {
         final int maxRetries = 3;
+        final long effectiveInactivityMs = Math.max(1L, inactivityTimeoutMs);
+        final long effectiveTotalMs = Math.max(effectiveInactivityMs, totalAttemptDeadlineMs);
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             if (!Storage.isAutoDownloadUpdatesEnabled(app)) return;
             final int currentAttempt = attempt;
@@ -85,49 +146,101 @@ public class UpdateDownloadService extends Service {
             final boolean[] fatal = new boolean[1];
             final Object latch = new Object();
             final boolean[] finished = new boolean[1];
+            final long attemptStartMs = monotonicMillis();
+            final long[] lastActivityMs = new long[] { attemptStartMs };
+            final long totalDeadlineMs = attemptStartMs + effectiveTotalMs;
 
-            UpdateManager.stageFromInfoAsync(app, info, new UpdateManager.Callback() {
+            launcher.launch(app, info, new UpdateManager.Callback() {
                 @Override
                 public void onStage(String message, int progressPercent) {
-                    AppUpdater.onBackgroundProgress(message, progressPercent);
-                    promoteForeground(message, progressPercent);
+                    synchronized (latch) {
+                        lastActivityMs[0] = monotonicMillis();
+                    }
+                    if (sink != null) {
+                        sink.onProgress(message, progressPercent);
+                    }
                 }
 
                 @Override
                 public void onUpToDate(String currentVersion, String shortSha) {
-                    succeeded[0] = true;
-                    synchronized (latch) { finished[0] = true; latch.notifyAll(); }
+                    synchronized (latch) {
+                        succeeded[0] = true;
+                        finished[0] = true;
+                        lastActivityMs[0] = monotonicMillis();
+                        latch.notifyAll();
+                    }
                 }
 
                 @Override
                 public void onReady(File stagedApk, String versionLabel, boolean usedDelta, long downloadBytes, long fullBytes, String notes) {
-                    AppUpdater.onBackgroundReady(app, info, stagedApk);
-                    succeeded[0] = true;
-                    synchronized (latch) { finished[0] = true; latch.notifyAll(); }
+                    if (sink != null) {
+                        sink.onReady(app, info, stagedApk);
+                    }
+                    synchronized (latch) {
+                        succeeded[0] = true;
+                        finished[0] = true;
+                        lastActivityMs[0] = monotonicMillis();
+                        latch.notifyAll();
+                    }
                 }
 
                 @Override
                 public void onError(String message) {
-                    if (message != null && (message.contains("SHA-256") || message.contains("signature") || message.contains("证书"))) {
-                        fatal[0] = true;
+                    boolean isFatal = message != null && (message.contains("SHA-256") || message.contains("signature") || message.contains("证书"));
+                    if ((currentAttempt >= maxRetries || isFatal) && sink != null) {
+                        sink.onError(app, message);
                     }
-                    if (currentAttempt >= maxRetries || fatal[0]) {
-                        AppUpdater.onBackgroundError(app, message);
+                    synchronized (latch) {
+                        if (isFatal) {
+                            fatal[0] = true;
+                        }
+                        finished[0] = true;
+                        lastActivityMs[0] = monotonicMillis();
+                        latch.notifyAll();
                     }
-                    synchronized (latch) { finished[0] = true; latch.notifyAll(); }
                 }
             });
 
+            boolean interrupted = false;
             synchronized (latch) {
                 while (!finished[0]) {
-                    try { latch.wait(120_000L); break; } catch (InterruptedException ignored) {}
+                    long now = monotonicMillis();
+                    long remainingIdle = (lastActivityMs[0] + effectiveInactivityMs) - now;
+                    long remainingTotal = totalDeadlineMs - now;
+                    long waitMs = Math.min(remainingIdle, remainingTotal);
+                    if (waitMs <= 0L) {
+                        break;
+                    }
+                    try {
+                        latch.wait(waitMs);
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                 }
             }
+            if (interrupted || !finished[0]) {
+                // Never spawn a concurrent stageFromInfoAsync while a prior attempt is still in flight.
+                if (!finished[0] && !interrupted && sink != null) {
+                    sink.onError(app, Localize.t(app, "更新下载超时，请稍后重试", "Update download timed out"));
+                }
+                return;
+            }
             if (succeeded[0] || fatal[0]) return;
-            if (attempt < maxRetries) {
-                try { Thread.sleep(2000L * attempt); } catch (InterruptedException ignored) { return; }
+            if (attempt < maxRetries && retryBackoffUnitMs > 0L) {
+                try {
+                    Thread.sleep(retryBackoffUnitMs * attempt);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
             }
         }
+    }
+
+    private static long monotonicMillis() {
+        return java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
     }
 
     private void promoteForeground(String text, int progress) {

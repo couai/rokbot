@@ -16,12 +16,19 @@ import {
   isAllowedLoopbackOriginHeader,
   isAuthorizedLocalProxyRequest,
   LOCAL_PROXY_TOKEN_HEADER,
+  LocalProxyBootstrapNonceStore,
   tryConsumeLocalProxyBootstrap,
   type AllowedLoopbackOriginOptions,
 } from '../stable-loopback-proxy.js';
+import { SensitivePathError } from '../local-exec.js';
+import { LocalToolDeniedError } from '../local-permissions.js';
 import type { CodingWorkbenchService } from './index.js';
-import type { WorkbenchApprovalDecision, WorkbenchEngineId, WorkbenchImageAttachment, WorkbenchLifecycleEvent, WorkbenchPermissionMode } from './types.js';
-import { buildWorkbenchUiHtml } from './workbench-ui-html.js';
+import type { WorkbenchApprovalDecision, WorkbenchEngineId, WorkbenchImageAttachment, WorkbenchLifecycleEvent, WorkbenchPermissionMode, WorkbenchThread } from './types.js';
+import {
+  buildWorkbenchUiHtml,
+  isValidWorkbenchThreadId,
+  WORKBENCH_APP_SCRIPT_MARKER,
+} from './workbench-ui-html.js';
 import { validateGitBranchName } from './workspace.js';
 
 function detectLanIp(): string | null {
@@ -35,6 +42,51 @@ function detectLanIp(): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Extracts the single trusted Workbench inline application script body identified by
+ * `WORKBENCH_APP_SCRIPT_MARKER`. Returns `null` if missing or if multiple marked scripts
+ * appear (fail-closed against injected `<script>` tags).
+ */
+export function extractTrustedWorkbenchScriptBody(html: string): string | null {
+  const matchedBodies: string[] = [];
+  const scriptTagRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = scriptTagRe.exec(html)) !== null) {
+    const attrs = match[1] ?? '';
+    const body = (match[2] ?? '').replace(/\r\n/g, '\n');
+    if (/\bsrc\s*=/i.test(attrs) || body.trim().length === 0) continue;
+    if (body.trimStart().startsWith(WORKBENCH_APP_SCRIPT_MARKER)) {
+      matchedBodies.push(body);
+    }
+  }
+  return matchedBodies.length === 1 ? matchedBodies[0]! : null;
+}
+
+/**
+ * Builds a strict Content-Security-Policy header for the self-contained Workbench HTML UI,
+ * pinning only the single trusted inline application `<script>` via SHA-256 hash while
+ * preserving inline styles, data/blob image previews, and same-origin/WebSocket API traffic.
+ */
+export function buildWorkbenchUiCspHeader(html: string): string {
+  const trustedScriptBody = extractTrustedWorkbenchScriptBody(html);
+  const scriptHashes: string[] = [];
+  if (trustedScriptBody !== null) {
+    const digest = crypto.createHash('sha256').update(trustedScriptBody, 'utf8').digest('base64');
+    scriptHashes.push(`'sha256-${digest}'`);
+  }
+  const scriptSrc = ["'self'", ...scriptHashes].join(' ');
+  return [
+    "default-src 'self'",
+    `script-src ${scriptSrc}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "connect-src 'self' ws: wss:",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+  ].join('; ');
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -120,11 +172,17 @@ export class EmbeddedWorkbenchHttpServer {
   private server: http.Server | null = null;
   private boundPort = 0;
   private readonly sseClients = new Set<http.ServerResponse>();
+  private readonly activeTerminalSockets = new Set<RawWsClient>();
   private unsubEvents: (() => void) | null = null;
   readonly authToken: string;
+  private readonly bootstrapNonces = new LocalProxyBootstrapNonceStore();
 
   constructor(private readonly opts: EmbeddedWorkbenchHttpOptions) {
     this.authToken = opts.localToken?.trim() || crypto.randomBytes(32).toString('hex');
+  }
+
+  issueBootstrapNonce(ttlMs?: number): string {
+    return this.bootstrapNonces.issue(ttlMs);
   }
 
   private getAllowedOriginOptions(): AllowedLoopbackOriginOptions {
@@ -168,6 +226,24 @@ export class EmbeddedWorkbenchHttpServer {
     const server = http.createServer((req, res) => {
       void this.handleHttp(req, res).catch((err) => {
         if (!res.headersSent) {
+          if (err instanceof LocalToolDeniedError) {
+            sendJson(res, 403, {
+              ok: false,
+              code: err.code,
+              tool: err.tool,
+              permission: err.permission,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof SensitivePathError) {
+            sendJson(res, 403, {
+              ok: false,
+              code: 'SENSITIVE_PATH_BLOCKED',
+              error: err.message,
+            });
+            return;
+          }
           const status = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 500;
           sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
         } else {
@@ -210,9 +286,7 @@ export class EmbeddedWorkbenchHttpServer {
     return this.url!;
   }
 
-  async stop(): Promise<void> {
-    this.unsubEvents?.();
-    this.unsubEvents = null;
+  closeActiveSessions(): void {
     for (const res of [...this.sseClients]) {
       try {
         res.end();
@@ -221,6 +295,17 @@ export class EmbeddedWorkbenchHttpServer {
       }
     }
     this.sseClients.clear();
+    for (const ws of [...this.activeTerminalSockets]) {
+      this.activeTerminalSockets.delete(ws);
+      ws.close(1000, 'account switch');
+    }
+    this.bootstrapNonces.clear();
+  }
+
+  async stop(): Promise<void> {
+    this.unsubEvents?.();
+    this.unsubEvents = null;
+    this.closeActiveSessions();
     const srv = this.server;
     this.server = null;
     this.boundPort = 0;
@@ -263,6 +348,7 @@ export class EmbeddedWorkbenchHttpServer {
       return;
     }
     const threadId = u.searchParams.get('threadId')?.trim() || '';
+    const approvalId = u.searchParams.get('approvalId')?.trim() || undefined;
     const cols = Number.parseInt(u.searchParams.get('cols') ?? '80', 10) || 80;
     const rows = Number.parseInt(u.searchParams.get('rows') ?? '24', 10) || 24;
     if (!threadId) {
@@ -271,16 +357,25 @@ export class EmbeddedWorkbenchHttpServer {
       return;
     }
 
-    const snap = await this.opts.service.getSnapshot();
-    const thread = snap.threads.find((t) => t.id === threadId);
-    if (!thread) {
-      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    let thread: WorkbenchThread;
+    try {
+      thread = await this.opts.service.authorizeTerminalAttach(threadId, { approvalId });
+    } catch (err) {
+      if (err instanceof LocalToolDeniedError || err instanceof SensitivePathError) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const status = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 404;
+      socket.write(`HTTP/1.1 ${status === 404 ? '404 Not Found' : '500 Internal Server Error'}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
       return;
     }
+    if (socket.destroyed) return;
 
     let ptyHandle: ReturnType<CodingWorkbenchService['ptyManager']['attach']> | null = null;
-    const ws = acceptRawWebSocket(req, socket, head, {
+    let ws: RawWsClient | null = null;
+    ws = acceptRawWebSocket(req, socket, head, {
       onMessage: (data) => {
         if (!ptyHandle) return;
         try {
@@ -298,13 +393,16 @@ export class EmbeddedWorkbenchHttpServer {
         }
       },
       onClose: () => {
+        if (ws) this.activeTerminalSockets.delete(ws);
         ptyHandle?.detach();
       },
       onError: () => {
+        if (ws) this.activeTerminalSockets.delete(ws);
         ptyHandle?.detach();
       },
     });
     if (!ws) return;
+    this.activeTerminalSockets.add(ws);
 
     ptyHandle = this.opts.service.ptyManager.attach(thread.id, thread.cwd, cols, rows, {
       onData: (chunk) => {
@@ -325,7 +423,7 @@ export class EmbeddedWorkbenchHttpServer {
       sendJson(res, 403, { ok: false, error: 'Forbidden Origin header' });
       return;
     }
-    if (tryConsumeLocalProxyBootstrap(req, res, this.authToken)) {
+    if (tryConsumeLocalProxyBootstrap(req, res, this.authToken, this.bootstrapNonces)) {
       return;
     }
     if (!isAuthorizedLocalProxyRequest(req, this.authToken)) {
@@ -401,12 +499,16 @@ export class EmbeddedWorkbenchHttpServer {
     }
     if (pathname === '/api/engines/paths' && method === 'POST') {
       const body = await readJsonBody(req);
-      const engines = await this.opts.service.setCustomCliPaths({
-        codexPath: typeof body.codexPath === 'string' ? body.codexPath : undefined,
-        claudePath: typeof body.claudePath === 'string' ? body.claudePath : undefined,
-        agyPath: typeof body.agyPath === 'string' ? body.agyPath : undefined,
-        acpCommand: typeof body.acpCommand === 'string' ? body.acpCommand : undefined,
-      });
+      const approvalId = typeof body.approvalId === 'string' && body.approvalId.trim() ? body.approvalId.trim() : undefined;
+      const engines = await this.opts.service.setCustomCliPaths(
+        {
+          codexPath: typeof body.codexPath === 'string' ? body.codexPath : undefined,
+          claudePath: typeof body.claudePath === 'string' ? body.claudePath : undefined,
+          agyPath: typeof body.agyPath === 'string' ? body.agyPath : undefined,
+          acpCommand: typeof body.acpCommand === 'string' ? body.acpCommand : undefined,
+        },
+        approvalId ? { approvalId } : undefined,
+      );
       sendJson(res, 200, { ok: true, engines, customPaths: this.opts.service.getCustomCliPaths() });
       return;
     }
@@ -633,7 +735,12 @@ export class EmbeddedWorkbenchHttpServer {
       }
       if (action === 'command' && method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await this.opts.service.runCommand(threadId, String(body.command ?? ''));
+        const approvalId = typeof body.approvalId === 'string' && body.approvalId.trim() ? body.approvalId.trim() : undefined;
+        const out = await this.opts.service.runCommand(
+          threadId,
+          String(body.command ?? ''),
+          approvalId ? { approvalId } : undefined,
+        );
         sendJson(res, 200, { ok: true, ...out });
         return;
       }
@@ -697,9 +804,24 @@ export class EmbeddedWorkbenchHttpServer {
     // 10. Built-in T3 Code-style Web UI
     const uiThreadMatch = /^\/(?:c|t)\/([^/]+)\/?$/.exec(pathname);
     if (method === 'GET' && (pathname === '/' || pathname === '/index.html' || uiThreadMatch)) {
+      let initialThreadId: string | undefined;
+      if (uiThreadMatch) {
+        let decodedThreadId: string;
+        try {
+          decodedThreadId = decodeURIComponent(uiThreadMatch[1]!);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'Invalid thread ID' });
+          return;
+        }
+        if (!isValidWorkbenchThreadId(decodedThreadId)) {
+          sendJson(res, 400, { ok: false, error: 'Invalid thread ID' });
+          return;
+        }
+        initialThreadId = decodedThreadId;
+      }
       const langParam = u.searchParams.get('lang') === 'en' ? 'en' : 'zh';
       const html = buildWorkbenchUiHtml({
-        initialThreadId: uiThreadMatch ? decodeURIComponent(uiThreadMatch[1]!) : undefined,
+        initialThreadId,
         defaultLang: langParam,
       });
       const data = Buffer.from(html, 'utf8');
@@ -707,6 +829,9 @@ export class EmbeddedWorkbenchHttpServer {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Length': String(data.length),
         'Cache-Control': 'no-store',
+        'Content-Security-Policy': buildWorkbenchUiCspHeader(html),
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
       });
       res.end(data);
       return;
@@ -798,6 +923,19 @@ export class DesktopCodingWorkbenchRemoteService {
     this.statusTimer.unref?.();
   }
 
+  resetForAccountSwitch(): void {
+    for (const r of this.activeHttpReqs.values()) r.destroy();
+    this.activeHttpReqs.clear();
+    for (const p of this.pendingLocalWs.values()) {
+      p.closed = true;
+      p.abort();
+    }
+    this.pendingLocalWs.clear();
+    for (const w of this.activeLocalWs.values()) w.close(1000, 'account switch');
+    this.activeLocalWs.clear();
+    this.server.closeActiveSessions();
+  }
+
   reconnect(): void {
     this.tunnelUnsupportedAccountId = null;
     this.backoffMs = 1_500;
@@ -806,6 +944,7 @@ export class DesktopCodingWorkbenchRemoteService {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.resetForAccountSwitch();
     this.activeTunnel?.abort();
     this.activeTunnel = null;
     this.tunnelClient = null;

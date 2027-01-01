@@ -381,7 +381,7 @@ final class ChatRefreshFastPathTests: XCTestCase {
         let transport = MockTransport { req in
             let path = req.url?.path ?? ""
             if path == "/connect/login" {
-                return (200, [:], Data(#"{"deviceId":"dev-1","token":"tok-1","gatewayUrl":"http://127.0.0.1:18990","notificationUrl":"http://127.0.0.1:18990/notifications/events"}"#.utf8))
+                return (200, [:], Data(#"{"deviceId":"dev-1","token":"tok-1","gatewayUrl":"http://rokbot-unit-test.invalid","notificationUrl":"http://rokbot-unit-test.invalid/notifications/events"}"#.utf8))
             }
             if path == "/api/promptAcceptanceStatus" {
                 return (404, [:], Data(#"{"error":"not found"}"#.utf8))
@@ -399,10 +399,10 @@ final class ChatRefreshFastPathTests: XCTestCase {
             }
             return (200, [:], Data("{}".utf8))
         }
-        let http = RokBotHTTPClient(baseURL: URL(string: "http://127.0.0.1:18990"), token: "tok", transport: transport)
+        let http = RokBotHTTPClient(baseURL: URL(string: "http://rokbot-unit-test.invalid"), token: "tok", transport: transport)
         let store = try PersistenceStore(databaseURL: nil)
         let session = AppSessionViewModel(http: http, secrets: InMemorySecretStore(), store: store)
-        try await session.login(hostURLString: "http://127.0.0.1:18990", username: "admin", password: "pw", preferTailcat: false)
+        try await session.login(hostURLString: "http://rokbot-unit-test.invalid", username: "admin", password: "pw", preferTailcat: false)
         session.activeChatAgentId = "bot-a"
         session.registerChatListeners(
             transcript: { event in
@@ -482,14 +482,14 @@ final class ChatRefreshFastPathTests: XCTestCase {
         let refreshCount = TestCapture<Int>(0)
         let transport = MockTransport { req in
             if req.url?.path == "/connect/login" {
-                return (200, [:], Data(#"{"deviceId":"dev-1","token":"tok-1","gatewayUrl":"http://127.0.0.1:18990","notificationUrl":"http://127.0.0.1:18990/notifications/events"}"#.utf8))
+                return (200, [:], Data(#"{"deviceId":"dev-1","token":"tok-1","gatewayUrl":"http://rokbot-unit-test.invalid","notificationUrl":"http://rokbot-unit-test.invalid/notifications/events"}"#.utf8))
             }
             return (200, [:], Data("{}".utf8))
         }
-        let http = RokBotHTTPClient(baseURL: URL(string: "http://127.0.0.1:18990"), token: "tok", transport: transport)
+        let http = RokBotHTTPClient(baseURL: URL(string: "http://rokbot-unit-test.invalid"), token: "tok", transport: transport)
         let store = try PersistenceStore(databaseURL: nil)
         let session = AppSessionViewModel(http: http, secrets: InMemorySecretStore(), store: store)
-        try await session.login(hostURLString: "http://127.0.0.1:18990", username: "admin", password: "pw", preferTailcat: false)
+        try await session.login(hostURLString: "http://rokbot-unit-test.invalid", username: "admin", password: "pw", preferTailcat: false)
         session.activeChatAgentId = "bot-a"
         session.registerChatListeners(
             transcript: { _ in },

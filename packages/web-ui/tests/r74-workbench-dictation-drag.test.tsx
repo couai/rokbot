@@ -38,7 +38,7 @@ afterEach(() => {
     rightPanelOpen: false,
     mobileView: 'chat',
   });
-  useSessionStore.setState({ appearance: 'light', lang: 'zh', authenticated: true });
+  useSessionStore.setState({ appearance: 'light', lang: 'zh', authenticated: true, activeAccount: null });
   vi.restoreAllMocks();
 });
 
@@ -138,6 +138,16 @@ describe('r74 workbench, deep-link, drag guard & streaming dictation', () => {
       .mockImplementation(async (raw: string) => `https://host.rokbot.test${raw}`);
 
     try {
+      useSessionStore.setState({
+        activeAccount: {
+          id: 'acc-r74',
+          label: 'Test Host',
+          gatewayUrl: 'https://host.rokbot.test',
+          token: 'tok-r74',
+          deviceId: 'dev-r74',
+          pairedAt: 1,
+        },
+      });
       useUiStore.getState().openWorkbenchTab('agy-remote', { machineId: 'mbp-1' });
       render(<PluginWorkbenchHub />);
 
@@ -154,6 +164,7 @@ describe('r74 workbench, deep-link, drag guard & streaming dictation', () => {
       const initialTicketCalls = ticketSpy.mock.calls.length;
       useSessionStore.setState({ appearance: 'dark', lang: 'en' });
 
+      expect(iframe.getAttribute('sandbox')).toContain('allow-same-origin');
       await waitFor(() => {
         expect(postMessageSpy).toHaveBeenCalledWith(
           { type: 'rokbot:theme', theme: 'dark', lang: 'en' },

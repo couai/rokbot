@@ -141,6 +141,8 @@ CREATE INDEX IF NOT EXISTS idx_transcript_nonce ON transcript_entries(agent_id, 
 CREATE INDEX IF NOT EXISTS idx_transcript_agent_branched_kind_seq ON transcript_entries(agent_id, branched, kind, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_transcript_context_compaction_agent ON transcript_entries(agent_id)
   WHERE kind = 'context-compaction';
+CREATE INDEX IF NOT EXISTS idx_transcript_agent_reply_to ON transcript_entries(agent_id, reply_to)
+  WHERE reply_to IS NOT NULL AND reply_to != '';
 
 CREATE TABLE IF NOT EXISTS conversation_topics (
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,

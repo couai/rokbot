@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import {
   Activity,
@@ -20,7 +20,7 @@ import { useChatStore } from '@/stores/chat-store';
 import { useRosterStore } from '@/stores/roster-store';
 import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
-import { usePluginIframeBridge } from './usePluginIframeBridge';
+import { isTrustedPluginBridgeUrl, usePluginIframeBridge } from './usePluginIframeBridge';
 import {
   api,
   type I18nText,
@@ -32,19 +32,153 @@ import {
   type PluginWorkbenchTabItem,
 } from '@/transport';
 import { MarkdownContent } from '@/components/chat/MarkdownContent';
+import { hasOpenModal } from '@/components/common/Modal';
 import { RokBotSwitch } from '@/components/common/RokBotSwitch';
+import { getDesktopBridge } from '@/transport/desktop-bridge';
 
-export async function resolvePluginPanelUrl(rawUrl: string): Promise<string> {
-  if (!rawUrl) return '';
+export interface ResolvePluginPanelUrlOptions {
+  hostGatewayUrl?: string | null;
+  allowOpaqueExternal?: boolean;
+}
+
+export interface ResolvedPluginPanelTarget {
+  url: string;
+  resolvedByPluginUiUrl: boolean;
+}
+
+function isAbsoluteHttpUrl(rawUrl: string): boolean {
+  try {
+    const proto = new URL(rawUrl).protocol.toLowerCase();
+    return proto === 'http:' || proto === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function isLoopbackHttpUrl(rawUrl: string | null | undefined): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves a plugin UI URL via Desktop `resolvePluginUiUrl` when available, failing closed
+ * for untrusted absolute `http(s)://` URLs instead of falling back to `assetUrl`.
+ */
+export async function resolvePluginPanelTarget(
+  rawUrl: string,
+  opts?: ResolvePluginPanelUrlOptions,
+): Promise<ResolvedPluginPanelTarget> {
+  if (typeof rawUrl !== 'string') return { url: '', resolvedByPluginUiUrl: false };
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { url: '', resolvedByPluginUiUrl: false };
+  const isAbsHttp = isAbsoluteHttpUrl(trimmed);
+  const hostGatewayUrl =
+    opts?.hostGatewayUrl !== undefined
+      ? opts.hostGatewayUrl
+      : (useSessionStore.getState().activeAccount?.gatewayUrl ?? null);
+
   if (typeof api.transport.resolvePluginUiUrl === 'function') {
     try {
-      const resolved = await api.transport.resolvePluginUiUrl(rawUrl);
-      if (resolved) return resolved;
+      const resolved = await api.transport.resolvePluginUiUrl(trimmed);
+      if (resolved) {
+        if (
+          isAbsHttp &&
+          !isTrustedPluginBridgeUrl(resolved, hostGatewayUrl) &&
+          !isLoopbackHttpUrl(resolved)
+        ) {
+          return { url: '', resolvedByPluginUiUrl: false };
+        }
+        return { url: resolved, resolvedByPluginUiUrl: true };
+      }
     } catch {
-      // fall back to assetUrl
+      if (isAbsHttp) {
+        return { url: '', resolvedByPluginUiUrl: false };
+      }
+    }
+    if (isAbsHttp) {
+      return { url: '', resolvedByPluginUiUrl: false };
+    }
+  } else if (
+    isAbsHttp &&
+    !opts?.allowOpaqueExternal &&
+    !isTrustedPluginBridgeUrl(trimmed, hostGatewayUrl)
+  ) {
+    return { url: '', resolvedByPluginUiUrl: false };
+  }
+
+  return {
+    url: api.transport.assetUrl(trimmed),
+    resolvedByPluginUiUrl: false,
+  };
+}
+
+export async function resolvePluginPanelUrl(
+  rawUrl: string,
+  opts?: ResolvePluginPanelUrlOptions,
+): Promise<string> {
+  const target = await resolvePluginPanelTarget(rawUrl, opts);
+  return target.url;
+}
+
+export async function openResolvedPluginUrlExternally(
+  buildRawUrl: () => Promise<string>,
+  opts?: ResolvePluginPanelUrlOptions,
+): Promise<void> {
+  const bridgeOpenExternal = getDesktopBridge()?.app?.openExternal;
+  if (bridgeOpenExternal) {
+    try {
+      const rawUrl = await buildRawUrl();
+      if (!parseSafePluginDrawerUrl(rawUrl)) return;
+      const url = await resolvePluginPanelUrl(rawUrl, opts);
+      const safe = parseSafePluginDrawerUrl(url);
+      if (safe) {
+        await bridgeOpenExternal(safe.safeUrl);
+      }
+    } catch {
+      // Ignore failed ticket/URL resolution when opening via Desktop external browser
+    }
+    return;
+  }
+
+  // Open blank tab synchronously within user gesture, without 'noopener' (which forces window.open to return null)
+  const win = window.open('about:blank', '_blank');
+  if (win) {
+    try {
+      win.opener = null;
+    } catch {
+      // Ignore read-only opener in mocked window objects
     }
   }
-  return api.transport.assetUrl(rawUrl);
+  try {
+    const rawUrl = await buildRawUrl();
+    if (!parseSafePluginDrawerUrl(rawUrl)) {
+      win?.close();
+      return;
+    }
+    const url = await resolvePluginPanelUrl(rawUrl, opts);
+    const safe = parseSafePluginDrawerUrl(url);
+    if (safe) {
+      if (win) {
+        if (typeof win.location?.replace === 'function') {
+          win.location.replace(safe.safeUrl);
+        } else {
+          win.location.href = safe.safeUrl;
+        }
+      }
+    } else {
+      win?.close();
+    }
+  } catch {
+    win?.close();
+  }
 }
 
 function tI18n(text: I18nText | string | undefined, lang: Lang): string {
@@ -56,6 +190,12 @@ function tI18n(text: I18nText | string | undefined, lang: Lang): string {
 // Track CSS custom properties modified by plugin themeTokens so disabling/uninstalling restores cleanly
 const appliedThemeTokenKeys = new Set<string>();
 const originalRootStyleValues = new Map<string, string>();
+const SAFE_THEME_TOKEN_KEY_RE = /^--[A-Za-z0-9_-]+$/;
+const UNSAFE_THEME_TOKEN_VALUE_RE = /[;{}]|url\s*\(/i;
+
+function isValidThemeTokenValue(val: string): boolean {
+  return Boolean(val) && !UNSAFE_THEME_TOKEN_VALUE_RE.test(val);
+}
 
 export function applyPluginThemeTokens(themeTokens: Record<string, string> | undefined | null): void {
   if (typeof document === 'undefined') return;
@@ -64,11 +204,13 @@ export function applyPluginThemeTokens(themeTokens: Record<string, string> | und
 
   if (themeTokens && typeof themeTokens === 'object') {
     for (const [rawKey, rawVal] of Object.entries(themeTokens)) {
-      if (typeof rawVal !== 'string' || !rawVal.trim()) continue;
-      if (rawKey.startsWith('--')) {
-        nextTokens[rawKey] = rawVal.trim();
+      if (typeof rawVal !== 'string') continue;
+      const trimmedVal = rawVal.trim();
+      if (!isValidThemeTokenValue(trimmedVal)) continue;
+      if (SAFE_THEME_TOKEN_KEY_RE.test(rawKey)) {
+        nextTokens[rawKey] = trimmedVal;
       } else if (rawKey === 'accentHex' && !themeTokens['--rok-blue-accent']) {
-        nextTokens['--rok-blue-accent'] = rawVal.trim();
+        nextTokens['--rok-blue-accent'] = trimmedVal;
       }
     }
   }
@@ -143,16 +285,65 @@ function dispatchInsertText(text: string, agentId?: string, onInsertText?: (t: s
   }
 }
 
-// Shared module-level cache for /local/plugins/runtime keyed by (api.getPluginRuntime fn, agentId, auth, revision)
-// so many mounted consumers (e.g. TranscriptEntryCard rows) trigger at most one fetch without leaking across spies.
-let runtimeCacheByFn = new WeakMap<
-  object,
-  Map<string, { revision: number; data: PluginRuntimePayload | null }>
->();
-let runtimeInFlightByFn = new WeakMap<
-  object,
-  Map<string, { revision: number; promise: Promise<PluginRuntimePayload | null> }>
->();
+// Shared module-level cache for /local/plugins/runtime partitioned by accountId and keyed by
+// (api.getPluginRuntime fn, agentId, auth, revision) so mounted consumers share at most one fetch.
+interface AccountRuntimeCaches {
+  cacheByFn: WeakMap<object, Map<string, { revision: number; data: PluginRuntimePayload | null }>>;
+  inFlightByFn: WeakMap<
+    object,
+    Map<string, { revision: number; promise: Promise<PluginRuntimePayload | null> }>
+  >;
+  listenersByFn: WeakMap<object, Map<string, Set<() => void>>>;
+}
+
+let runtimeByAccount = new Map<string, AccountRuntimeCaches>();
+let pluginRuntimeSessionGen = 0;
+let lastObservedAccountId = useSessionStore.getState().activeAccount?.id ?? 'anon';
+let lastObservedSessionGen = useSessionStore.getState().sessionGeneration ?? 0;
+let lastObservedAuthenticated = useSessionStore.getState().authenticated;
+
+function syncPluginRuntimeAccountScope(): void {
+  const cur = useSessionStore.getState();
+  const nextAccountId = cur.activeAccount?.id ?? 'anon';
+  const nextSessionGen = cur.sessionGeneration ?? 0;
+  const nextAuthenticated = cur.authenticated;
+  if (
+    nextAccountId !== lastObservedAccountId ||
+    nextSessionGen !== lastObservedSessionGen ||
+    (lastObservedAuthenticated && !nextAuthenticated)
+  ) {
+    if (nextAccountId !== lastObservedAccountId) {
+      runtimeByAccount.delete(lastObservedAccountId);
+    }
+    if (nextSessionGen !== lastObservedSessionGen || !nextAuthenticated) {
+      runtimeByAccount.clear();
+    }
+    pluginRuntimeSessionGen += 1;
+    applyPluginThemeTokens({});
+    lastObservedAccountId = nextAccountId;
+    lastObservedSessionGen = nextSessionGen;
+    lastObservedAuthenticated = nextAuthenticated;
+  } else {
+    lastObservedAuthenticated = nextAuthenticated;
+  }
+}
+
+useSessionStore.subscribe(() => {
+  syncPluginRuntimeAccountScope();
+});
+
+function getAccountRuntimeBucket(accountId: string): AccountRuntimeCaches {
+  let bucket = runtimeByAccount.get(accountId);
+  if (!bucket) {
+    bucket = {
+      cacheByFn: new WeakMap(),
+      inFlightByFn: new WeakMap(),
+      listenersByFn: new WeakMap(),
+    };
+    runtimeByAccount.set(accountId, bucket);
+  }
+  return bucket;
+}
 
 function getFnCacheMap<V>(weak: WeakMap<object, Map<string, V>>, fn: object): Map<string, V> {
   let map = weak.get(fn);
@@ -163,9 +354,88 @@ function getFnCacheMap<V>(weak: WeakMap<object, Map<string, V>>, fn: object): Ma
   return map;
 }
 
+function notifyRuntimeListeners(accountId: string, fn: object, cacheKey: string): void {
+  const listeners = runtimeByAccount.get(accountId)?.listenersByFn.get(fn)?.get(cacheKey);
+  if (!listeners) return;
+  for (const cb of Array.from(listeners)) {
+    cb();
+  }
+}
+
+function startPluginRuntimeFetch(
+  fn: (agentId?: string) => Promise<PluginRuntimePayload>,
+  agentId: string | undefined,
+  accountId: string,
+  cacheKey: string,
+  revision: number,
+  force: boolean,
+): Promise<PluginRuntimePayload | null> {
+  syncPluginRuntimeAccountScope();
+  const bucket = getAccountRuntimeBucket(accountId);
+  const cacheMap = getFnCacheMap(bucket.cacheByFn, fn);
+  const inflightMap = getFnCacheMap(bucket.inFlightByFn, fn);
+  if (!force) {
+    const existing = inflightMap.get(cacheKey);
+    if (existing && existing.revision === revision) {
+      return existing.promise;
+    }
+  }
+  const captured = {
+    accountId,
+    agentId,
+    sessionGen: pluginRuntimeSessionGen,
+    storeSessionGen: useSessionStore.getState().sessionGeneration ?? 0,
+    selectedAgentId: useRosterStore.getState().selectedAgentId,
+  };
+  const promise = fn
+    .call(api, agentId)
+    .then((res) => {
+      syncPluginRuntimeAccountScope();
+      const curSession = useSessionStore.getState();
+      const curAccountId = curSession.activeAccount?.id ?? 'anon';
+      const curStoreSessionGen = curSession.sessionGeneration ?? 0;
+      const curSelectedAgentId = useRosterStore.getState().selectedAgentId;
+      if (
+        !curSession.authenticated ||
+        curAccountId !== captured.accountId ||
+        pluginRuntimeSessionGen !== captured.sessionGen ||
+        curStoreSessionGen !== captured.storeSessionGen ||
+        (captured.agentId !== undefined && curSelectedAgentId !== captured.selectedAgentId)
+      ) {
+        return null;
+      }
+      const normalized = normalizePluginRuntimePayload(res);
+      cacheMap.set(cacheKey, { revision, data: normalized });
+      if (
+        captured.agentId === undefined ||
+        curSelectedAgentId === null ||
+        curSelectedAgentId === captured.agentId
+      ) {
+        applyPluginThemeTokens(normalized?.themeTokens ?? {});
+      }
+      return normalized;
+    })
+    .catch(() => {
+      return null;
+    })
+    .finally(() => {
+      const cur = inflightMap.get(cacheKey);
+      if (cur && cur.promise === promise) inflightMap.delete(cacheKey);
+      notifyRuntimeListeners(accountId, fn, cacheKey);
+    });
+  inflightMap.set(cacheKey, { revision, promise });
+  notifyRuntimeListeners(accountId, fn, cacheKey);
+  return promise;
+}
+
 export function clearPluginRuntimeCacheForTesting(): void {
-  runtimeCacheByFn = new WeakMap();
-  runtimeInFlightByFn = new WeakMap();
+  runtimeByAccount = new Map();
+  pluginRuntimeSessionGen += 1;
+  const cur = useSessionStore.getState();
+  lastObservedAccountId = cur.activeAccount?.id ?? 'anon';
+  lastObservedSessionGen = cur.sessionGeneration ?? 0;
+  lastObservedAuthenticated = cur.authenticated;
+  resetAppliedPluginThemeTokensForTesting();
 }
 
 function canonicalPluginId(pluginId: string): string {
@@ -301,83 +571,82 @@ export function normalizePluginRuntimePayload(raw: unknown): PluginRuntimePayloa
 
 export function usePluginRuntime(
   agentId?: string,
-  opts?: { enabled?: boolean },
+  opts?: { enabled?: boolean; trackLoading?: boolean },
 ): {
   runtime: PluginRuntimePayload | null;
   loading: boolean;
   refresh: () => void;
 } {
   const enabled = opts?.enabled !== false;
+  const trackLoading = opts?.trackLoading !== false;
   const authenticated = useSessionStore((s) => s.authenticated);
   const activeAccountId = useSessionStore((s) => s.activeAccount?.id ?? 'anon');
   const pluginRuntimeRevision = useUiStore((s) => s.pluginRuntimeRevision);
   const cacheKey = `${activeAccountId}:${agentId ?? '__global__'}:${authenticated ? '1' : '0'}`;
   const getRuntimeFn = api.getPluginRuntime;
-  const [runtime, setRuntime] = useState<PluginRuntimePayload | null>(() => {
-    if (!enabled || typeof getRuntimeFn !== 'function') return null;
-    const hit = getFnCacheMap(runtimeCacheByFn, getRuntimeFn).get(cacheKey);
-    return hit && hit.revision === pluginRuntimeRevision ? hit.data : null;
-  });
-  const [loading, setLoading] = useState(false);
 
-  const load = useCallback(
-    (force = false) => {
-      if (!enabled) return;
-      const fn = api.getPluginRuntime;
-      if (!authenticated || typeof fn !== 'function') return;
-      const cacheMap = getFnCacheMap(runtimeCacheByFn, fn);
-      const inflightMap = getFnCacheMap(runtimeInFlightByFn, fn);
-      if (!force) {
-        const hit = cacheMap.get(cacheKey);
-        if (hit && hit.revision === pluginRuntimeRevision) {
-          setRuntime(hit.data);
-          return;
-        }
+  const subscribe = useCallback(
+    (cb: () => void) => {
+      if (!enabled || typeof getRuntimeFn !== 'function') return () => {};
+      const map = getFnCacheMap(getAccountRuntimeBucket(activeAccountId).listenersByFn, getRuntimeFn);
+      let set = map.get(cacheKey);
+      if (!set) {
+        set = new Set<() => void>();
+        map.set(cacheKey, set);
       }
-      let cancelled = false;
-      setLoading(true);
-      let inflight = !force ? inflightMap.get(cacheKey) : undefined;
-      if (!inflight || inflight.revision !== pluginRuntimeRevision) {
-        const promise = api
-          .getPluginRuntime(agentId)
-          .then((res) => {
-            const normalized = normalizePluginRuntimePayload(res);
-            cacheMap.set(cacheKey, { revision: pluginRuntimeRevision, data: normalized });
-            applyPluginThemeTokens(normalized?.themeTokens ?? {});
-            return normalized;
-          })
-          .catch(() => {
-            return null;
-          })
-          .finally(() => {
-            const cur = inflightMap.get(cacheKey);
-            if (cur && cur.promise === promise) inflightMap.delete(cacheKey);
-          });
-        inflight = { revision: pluginRuntimeRevision, promise };
-        inflightMap.set(cacheKey, inflight);
-      }
-      void inflight.promise
-        .then((res) => {
-          if (!cancelled) setRuntime(res);
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
+      set.add(cb);
       return () => {
-        cancelled = true;
+        set.delete(cb);
+        if (set.size === 0) map.delete(cacheKey);
       };
     },
-    [agentId, authenticated, cacheKey, enabled, pluginRuntimeRevision],
+    [activeAccountId, cacheKey, enabled, getRuntimeFn],
   );
 
+  const getRuntimeSnapshot = useCallback((): PluginRuntimePayload | null => {
+    if (!enabled || typeof getRuntimeFn !== 'function') return null;
+    return runtimeByAccount.get(activeAccountId)?.cacheByFn.get(getRuntimeFn)?.get(cacheKey)?.data ?? null;
+  }, [activeAccountId, cacheKey, enabled, getRuntimeFn]);
+
+  const getLoadingSnapshot = useCallback((): boolean => {
+    if (!trackLoading || !enabled || typeof getRuntimeFn !== 'function') return false;
+    const inflight = runtimeByAccount
+      .get(activeAccountId)
+      ?.inFlightByFn.get(getRuntimeFn)
+      ?.get(cacheKey);
+    return Boolean(inflight && inflight.revision === pluginRuntimeRevision);
+  }, [activeAccountId, cacheKey, enabled, getRuntimeFn, pluginRuntimeRevision, trackLoading]);
+
+  const runtime = useSyncExternalStore(subscribe, getRuntimeSnapshot, () => null);
+  const loading = useSyncExternalStore(subscribe, getLoadingSnapshot, () => false);
+
   useEffect(() => {
-    const cleanup = load(false);
-    return cleanup;
-  }, [load]);
+    if (!enabled || !authenticated || typeof getRuntimeFn !== 'function') return;
+    syncPluginRuntimeAccountScope();
+    const hit = runtimeByAccount.get(activeAccountId)?.cacheByFn.get(getRuntimeFn)?.get(cacheKey);
+    if (hit && hit.revision === pluginRuntimeRevision) return;
+    void startPluginRuntimeFetch(
+      getRuntimeFn,
+      agentId,
+      activeAccountId,
+      cacheKey,
+      pluginRuntimeRevision,
+      false,
+    );
+  }, [activeAccountId, agentId, authenticated, cacheKey, enabled, getRuntimeFn, pluginRuntimeRevision]);
 
   const refresh = useCallback(() => {
-    void load(true);
-  }, [load]);
+    if (!enabled || !authenticated || typeof getRuntimeFn !== 'function') return;
+    syncPluginRuntimeAccountScope();
+    void startPluginRuntimeFetch(
+      getRuntimeFn,
+      agentId,
+      activeAccountId,
+      cacheKey,
+      pluginRuntimeRevision,
+      true,
+    );
+  }, [activeAccountId, agentId, authenticated, cacheKey, enabled, getRuntimeFn, pluginRuntimeRevision]);
 
   return { runtime, loading, refresh };
 }
@@ -685,7 +954,7 @@ export const PluginSlotRenderer: React.FC<PluginSlotRendererProps> = ({
   const bumpPluginRuntimeRevision = useUiStore((s) => s.bumpPluginRuntimeRevision);
   const setPluginDrawer = useUiStore((s) => s.setPluginDrawer);
   const openWorkbenchTab = useUiStore((s) => s.openWorkbenchTab);
-  const { runtime } = usePluginRuntime(agentId);
+  const { runtime } = usePluginRuntime(agentId, { trackLoading: false });
 
   const [overrideWidgets, setOverrideWidgets] = useState<Record<string, PluginWidgetPayload>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -966,6 +1235,7 @@ export const PluginSandboxedDrawer: React.FC = () => {
   const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
   const lang = useSessionStore((s) => s.lang);
   const effectiveTheme = useSessionStore(selectEffectiveTheme);
+  const activeGatewayUrl = useSessionStore((s) => s.activeAccount?.gatewayUrl ?? null);
   const [reloadKey, setReloadKey] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const sandboxedIframeRef = useRef<HTMLIFrameElement>(null);
@@ -975,7 +1245,14 @@ export const PluginSandboxedDrawer: React.FC = () => {
     drawer &&
       parsedDrawerUrl &&
       drawer.pluginId === 'agy-remote' &&
-      parsedDrawerUrl.pathname.startsWith('/plugins/agy-remote/'),
+      parsedDrawerUrl.pathname.startsWith('/plugins/agy-remote/') &&
+      isTrustedPluginBridgeUrl(parsedDrawerUrl.safeUrl, activeGatewayUrl),
+  );
+  const isTrustedBridgeTarget = Boolean(
+    drawer &&
+      parsedDrawerUrl &&
+      !isInteractiveApp &&
+      isTrustedPluginBridgeUrl(parsedDrawerUrl.safeUrl, activeGatewayUrl),
   );
 
   usePluginIframeBridge({
@@ -984,12 +1261,28 @@ export const PluginSandboxedDrawer: React.FC = () => {
     agentId: selectedAgentId,
     theme: effectiveTheme === 'dark' ? 'dark' : 'light',
     lang,
-    enabled: Boolean(drawer && parsedDrawerUrl && !isInteractiveApp),
+    enabled: isTrustedBridgeTarget,
+    iframeUrl: parsedDrawerUrl?.safeUrl ?? null,
+    hostGatewayUrl: activeGatewayUrl,
   });
 
   useEffect(() => {
     setLoaded(false);
   }, [drawer?.url, reloadKey]);
+
+  useEffect(() => {
+    if (!drawer) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (hasOpenModal() || useUiStore.getState().lightbox) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      setDrawer(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawer, setDrawer]);
 
   if (!drawer) return null;
 
@@ -1035,6 +1328,19 @@ export const PluginSandboxedDrawer: React.FC = () => {
                 href={parsedDrawerUrl.safeUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                data-testid="plugin-drawer-external-link"
+                onClick={(e) => {
+                  e.preventDefault();
+                  const isFirstPartyPlugin =
+                    drawer.pluginId === 'agy-remote' || drawer.pluginId === 'coding-workbench';
+                  void openResolvedPluginUrlExternally(
+                    async () => parsedDrawerUrl.safeUrl,
+                    {
+                      hostGatewayUrl: activeGatewayUrl,
+                      allowOpaqueExternal: !isFirstPartyPlugin,
+                    },
+                  );
+                }}
                 className="w-8 h-8 rounded-full hover:bg-[var(--rok-bg-surface-2)] flex items-center justify-center text-[var(--rok-text-secondary)]"
                 title={bi('在新窗口打开', 'Open in new window', lang)}
               >

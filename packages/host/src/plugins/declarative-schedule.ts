@@ -220,10 +220,24 @@ export function executeDeclarativeScheduleHandler(params: {
         };
       }
       const cronKey = handler.cronField ?? 'cron';
-      const cron = args[cronKey] !== undefined ? String(args[cronKey]).trim() : undefined;
+      if (args[cronKey] !== undefined && typeof args[cronKey] !== 'string') {
+        return {
+          output: { ok: false, code: 'INVALID_CRON', error: `${cronKey} must be a string` },
+          isError: true,
+          code: 'INVALID_CRON',
+        };
+      }
+      const cron = args[cronKey] !== undefined ? args[cronKey].trim() : undefined;
       const runAtMs = parseScheduleRunAtMs(args, handler);
       const tzKey = handler.timeZoneField ?? 'timeZone';
-      const timeZone = args[tzKey] !== undefined ? String(args[tzKey]).trim() || null : undefined;
+      if (args[tzKey] !== undefined && typeof args[tzKey] !== 'string') {
+        return {
+          output: { ok: false, code: 'INVALID_TIMEZONE', error: `${tzKey} must be a string` },
+          isError: true,
+          code: 'INVALID_TIMEZONE',
+        };
+      }
+      const timeZone = args[tzKey] !== undefined ? args[tzKey].trim() || null : undefined;
       const enabled = typeof args.enabled === 'boolean' ? args.enabled : undefined;
 
       const payloadPatch: Record<string, unknown> = {};

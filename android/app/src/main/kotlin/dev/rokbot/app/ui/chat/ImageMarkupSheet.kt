@@ -134,9 +134,8 @@ fun ImageMarkupSheet(
 
     LaunchedEffect(sourceUri) {
         isLoading = true
-        val prev = sourceBitmap
+        // Let ART GC reclaim any previous display bitmap after RenderThread finishes drawing.
         sourceBitmap = null
-        if (prev != null && !prev.isRecycled) prev.recycle()
         AvatarPhotoLoader.decodeSafelyWithExif(context, sourceUri, maxEdgePx = 2048)
             .onSuccess { bmp ->
                 sourceBitmap = bmp
@@ -145,13 +144,6 @@ fun ImageMarkupSheet(
             .onFailure {
                 isLoading = false
             }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            val bmp = sourceBitmap
-            if (bmp != null && !bmp.isRecycled) bmp.recycle()
-        }
     }
 
     Dialog(

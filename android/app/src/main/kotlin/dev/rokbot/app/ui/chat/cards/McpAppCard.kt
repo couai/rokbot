@@ -1,6 +1,9 @@
 package dev.rokbot.app.ui.chat.cards
 
 import android.annotation.SuppressLint
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -13,6 +16,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -23,8 +27,57 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.rokbot.app.data.model.str
 import dev.rokbot.app.data.repo.NormalizedChatItem
+import dev.rokbot.app.ui.chat.htmlPreviewDocumentSignature
+import dev.rokbot.app.ui.detail.isAllowedInlineCanvasResourceUrl
+import dev.rokbot.app.ui.detail.wrapCanvasSandboxedHtml
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
+import java.io.ByteArrayInputStream
+
+internal const val MCP_APP_SANDBOX_BASE_URL = "https://mcp-app.rokbot.invalid/"
+
+internal fun wrapMcpAppSandboxedHtml(rawHtml: String, isDark: Boolean): String =
+    wrapCanvasSandboxedHtml(rawHtml, isDark)
+
+internal fun isAllowedMcpAppResourceUrl(url: String?): Boolean =
+    isAllowedInlineCanvasResourceUrl(url)
+
+@SuppressLint("SetJavaScriptEnabled")
+internal fun configureSandboxedMcpWebView(webView: WebView) {
+    webView.settings.apply {
+        javaScriptEnabled = true
+        domStorageEnabled = false
+        databaseEnabled = false
+        allowFileAccess = false
+        allowContentAccess = false
+        @Suppress("DEPRECATION")
+        allowFileAccessFromFileURLs = false
+        @Suppress("DEPRECATION")
+        allowUniversalAccessFromFileURLs = false
+        setGeolocationEnabled(false)
+        setSupportMultipleWindows(false)
+        javaScriptCanOpenWindowsAutomatically = false
+        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        blockNetworkLoads = true
+    }
+    CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+    webView.webViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+        @Deprecated("Deprecated in Java")
+        @Suppress("DEPRECATION")
+        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+
+        override fun shouldInterceptRequest(
+            view: WebView?,
+            request: WebResourceRequest?
+        ): WebResourceResponse? {
+            val reqUrl = request?.url?.toString()
+            if (isAllowedMcpAppResourceUrl(reqUrl)) return null
+            return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+        }
+    }
+}
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -53,6 +106,13 @@ fun McpAppCard(
         }
 
         if (!html.isNullOrBlank()) {
+            val isDark = colors.isDark
+            val sandboxedHtml = remember(html, isDark) {
+                wrapMcpAppSandboxedHtml(html, isDark)
+            }
+            val docTag = remember(item.key, sandboxedHtml, isDark) {
+                "${item.key}:$isDark:${htmlPreviewDocumentSignature(sandboxedHtml)}"
+            }
             val webViewReady = dev.rokbot.app.ui.chat.rememberScrollSettledWebViewReady(item.key, settleMs = 140L)
             Surface(
                 shape = RoundedCornerShape(10.dp),
@@ -66,14 +126,27 @@ fun McpAppCard(
                     AndroidView(
                         factory = { ctx ->
                             WebView(ctx).apply {
-                                settings.apply {
-                                    javaScriptEnabled = true
-                                    allowFileAccess = false
-                                    allowContentAccess = false
-                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                                }
-                                webViewClient = WebViewClient()
-                                loadDataWithBaseURL("https://rokbot.local/", html, "text/html", "utf-8", null)
+                                configureSandboxedMcpWebView(this)
+                                tag = docTag
+                                loadDataWithBaseURL(
+                                    MCP_APP_SANDBOX_BASE_URL,
+                                    sandboxedHtml,
+                                    "text/html",
+                                    "utf-8",
+                                    null
+                                )
+                            }
+                        },
+                        update = { wv ->
+                            if (wv.tag != docTag) {
+                                wv.tag = docTag
+                                wv.loadDataWithBaseURL(
+                                    MCP_APP_SANDBOX_BASE_URL,
+                                    sandboxedHtml,
+                                    "text/html",
+                                    "utf-8",
+                                    null
+                                )
                             }
                         },
                         onRelease = { wv ->

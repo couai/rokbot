@@ -5,8 +5,10 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -18,7 +20,7 @@ import java.util.regex.Pattern;
  *
  * Kept free of Android framework dependencies so JVM unit tests exercise the exact runtime logic.
  */
-final class PluginModel {
+public final class PluginModel {
     static final String CODING_AGENTS_ID = "coding-agents";
     static final String CUA_ID = "cua";
 
@@ -303,5 +305,40 @@ final class PluginModel {
         } catch (IllegalArgumentException | UnsupportedEncodingException e) {
             return "";
         }
+    }
+
+    public static String stripTicketQueryParam(String rawUrl) {
+        if (rawUrl == null) return "";
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty()) return trimmed;
+        int hashIdx = trimmed.indexOf('#');
+        String fragment = hashIdx >= 0 ? trimmed.substring(hashIdx) : "";
+        String withoutHash = hashIdx >= 0 ? trimmed.substring(0, hashIdx) : trimmed;
+        int queryIdx = withoutHash.indexOf('?');
+        if (queryIdx < 0) return trimmed;
+        String basePart = withoutHash.substring(0, queryIdx);
+        String rawQuery = withoutHash.substring(queryIdx + 1);
+        if (rawQuery.isEmpty()) return trimmed;
+
+        String[] pairs = rawQuery.split("&", -1);
+        List<String> kept = new ArrayList<>();
+        for (String pair : pairs) {
+            if (pair.isEmpty()) continue;
+            int eqIdx = pair.indexOf('=');
+            String rawKey = eqIdx >= 0 ? pair.substring(0, eqIdx) : pair;
+            String decodedKey;
+            try {
+                decodedKey = URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name());
+            } catch (Throwable ignored) {
+                decodedKey = rawKey;
+            }
+            if (!"ticket".equalsIgnoreCase(decodedKey)) {
+                kept.add(pair);
+            }
+        }
+        if (kept.isEmpty()) {
+            return basePart + fragment;
+        }
+        return basePart + "?" + String.join("&", kept) + fragment;
     }
 }

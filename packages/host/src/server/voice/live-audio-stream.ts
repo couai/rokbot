@@ -19,6 +19,7 @@ export class LiveAudioBuffer {
   public error: string | null = null;
   public finalAbsPath: string | null = null;
   public finalFileName: string | null = null;
+  public activeReaders = 0;
   public readonly abortController = new AbortController();
 
   private waiters: Array<() => void> = [];
@@ -206,6 +207,7 @@ export async function pipeLiveAudioBufferToResponse(
   const onReqAborted = () => clientAbort.abort();
   res.once('close', onResClose);
   req.once('aborted', onReqAborted);
+  buf.activeReaders += 1;
 
   try {
     while (!buf.started && !buf.done && !clientAbort.signal.aborted) {
@@ -228,17 +230,24 @@ export async function pipeLiveAudioBufferToResponse(
     const fileName = buf.finalFileName || opts.fileName || (buf.contentType.includes('wav') ? 'audio.wav' : 'audio.mp3');
     const cacheControl = opts.cacheControl ?? 'private, max-age=300';
 
-    if (buf.done && buf.finalAbsPath && fs.existsSync(buf.finalAbsPath)) {
-      const st = fs.statSync(buf.finalAbsPath);
-      serveRangeFile(req, res, {
-        absPath: buf.finalAbsPath,
-        size: st.size,
-        contentType: buf.contentType,
-        name: fileName,
-        disposition: 'inline',
-        cacheControl,
-      });
-      return;
+    if (buf.done && buf.finalAbsPath) {
+      let st: fs.Stats | null = null;
+      try {
+        st = await fs.promises.stat(buf.finalAbsPath);
+      } catch {
+        st = null;
+      }
+      if (st?.isFile()) {
+        serveRangeFile(req, res, {
+          absPath: buf.finalAbsPath,
+          size: st.size,
+          contentType: buf.contentType,
+          name: fileName,
+          disposition: 'inline',
+          cacheControl,
+        });
+        return;
+      }
     }
 
     if (buf.done && buf.totalBytes > 0) {
@@ -295,6 +304,7 @@ export async function pipeLiveAudioBufferToResponse(
       res.end();
     }
   } finally {
+    buf.activeReaders = Math.max(0, buf.activeReaders - 1);
     res.removeListener('close', onResClose);
     req.removeListener('aborted', onReqAborted);
   }

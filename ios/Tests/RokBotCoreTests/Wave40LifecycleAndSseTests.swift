@@ -406,67 +406,71 @@ struct Wave40LifecycleAndSseTests {
     @MainActor
     @Test("AudioHelper.playAudioData invokes onFinished when stopped early and when playback completes")
     func audioHelperPlayAudioDataInvokesOnFinished() async throws {
-        let helper = AudioHelper()
-        let wav = makeShortTestWAV(durationSec: 0.15)
+        try await withExclusiveAudioSessionQueue {
+            let helper = AudioHelper()
+            let wav = makeShortTestWAV(durationSec: 0.15)
 
-        var earlyStopFired = 0
-        try helper.playAudioData(wav, label: "Early stop") {
-            earlyStopFired += 1
-        }
-        #expect(helper.isPlayingTTS)
-        helper.stopPlayback()
-        #expect(!helper.isPlayingTTS)
-        #expect(earlyStopFired == 1)
+            var earlyStopFired = 0
+            try helper.playAudioData(wav, label: "Early stop") {
+                earlyStopFired += 1
+            }
+            #expect(helper.isPlayingTTS)
+            helper.stopPlayback()
+            #expect(!helper.isPlayingTTS)
+            #expect(earlyStopFired == 1)
 
-        var naturalFinishFired = 0
-        try helper.playAudioData(wav, label: "Natural finish") {
-            naturalFinishFired += 1
+            var naturalFinishFired = 0
+            try helper.playAudioData(wav, label: "Natural finish") {
+                naturalFinishFired += 1
+            }
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(2)
+            while naturalFinishFired == 0 && clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(naturalFinishFired == 1)
+            #expect(!helper.isPlayingTTS)
         }
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(2)
-        while naturalFinishFired == 0 && clock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(naturalFinishFired == 1)
-        #expect(!helper.isPlayingTTS)
     }
 
     @MainActor
     @Test("ChatViewModel.replayVoiceTurn base64 fallback clears replayingTurnId on natural finish and early stop")
     func replayVoiceTurnBase64FallbackClearsReplayingTurnId() async throws {
-        let wavB64 = makeShortTestWAV(durationSec: 0.25).base64EncodedString()
-        let transport = Wave40MockTransport { req in
-            let path = req.url?.path ?? ""
-            if path == "/local/voice/replay/stream" {
-                return (404, Data(#"{"error":"not_found"}"#.utf8))
+        try await withExclusiveAudioSessionQueue {
+            let wavB64 = makeShortTestWAV(durationSec: 0.25).base64EncodedString()
+            let transport = Wave40MockTransport { req in
+                let path = req.url?.path ?? ""
+                if path == "/local/voice/replay/stream" {
+                    return (404, Data(#"{"error":"not_found"}"#.utf8))
+                }
+                if path == "/local/voice/replay" {
+                    return (200, Data(#"{"audioBase64":"\#(wavB64)","mimeType":"audio/wav"}"#.utf8))
+                }
+                return (200, Data("{}".utf8))
             }
-            if path == "/local/voice/replay" {
-                return (200, Data(#"{"audioBase64":"\#(wavB64)","mimeType":"audio/wav"}"#.utf8))
+            let session = try await makeSession(transport: transport)
+            let chat = ChatViewModel(agentId: "bot-a", session: session)
+
+            // 1. Natural finish clears replayingTurnId.
+            await chat.replayVoiceTurn(speaker: "assistant", text: "Hello", turnId: "turn-natural")
+            #expect(chat.replayingTurnId == "turn-natural")
+
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(2)
+            while chat.replayingTurnId != nil && clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
             }
-            return (200, Data("{}".utf8))
+            #expect(chat.replayingTurnId == nil)
+
+            // 2. Switching directly from turn-1 to turn-2 does not let turn-1's stopPlayback wipe turn-2.
+            await chat.replayVoiceTurn(speaker: "assistant", text: "First", turnId: "turn-1")
+            #expect(chat.replayingTurnId == "turn-1")
+            await chat.replayVoiceTurn(speaker: "assistant", text: "Second", turnId: "turn-2")
+            #expect(chat.replayingTurnId == "turn-2")
+
+            // 3. Stopping playback early clears replayingTurnId immediately.
+            chat.stopReadAloud()
+            #expect(chat.replayingTurnId == nil)
         }
-        let session = try await makeSession(transport: transport)
-        let chat = ChatViewModel(agentId: "bot-a", session: session)
-
-        // 1. Natural finish clears replayingTurnId.
-        await chat.replayVoiceTurn(speaker: "assistant", text: "Hello", turnId: "turn-natural")
-        #expect(chat.replayingTurnId == "turn-natural")
-
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(2)
-        while chat.replayingTurnId != nil && clock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(chat.replayingTurnId == nil)
-
-        // 2. Switching directly from turn-1 to turn-2 does not let turn-1's stopPlayback wipe turn-2.
-        await chat.replayVoiceTurn(speaker: "assistant", text: "First", turnId: "turn-1")
-        #expect(chat.replayingTurnId == "turn-1")
-        await chat.replayVoiceTurn(speaker: "assistant", text: "Second", turnId: "turn-2")
-        #expect(chat.replayingTurnId == "turn-2")
-
-        // 3. Stopping playback early clears replayingTurnId immediately.
-        chat.stopReadAloud()
-        #expect(chat.replayingTurnId == nil)
     }
 }

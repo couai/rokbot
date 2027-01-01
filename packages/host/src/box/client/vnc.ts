@@ -33,11 +33,21 @@ export function resolveVncOriginForEndpoint(def: BoxdEndpoint | null, slot: 'des
     if (!def.vncBaseUrl) return null;
     try {
       const u = new URL(def.vncBaseUrl);
+      // Reverse-proxied / single-port gateway paths (/vnc/fork -> /vnc/desktop) must keep their proxy port intact.
+      if (/\/vnc\/fork\/?$/i.test(u.pathname)) {
+        u.pathname = u.pathname.replace(/\/vnc\/fork\/?$/i, '/vnc/desktop');
+        return u.toString().replace(/\/+$/, '');
+      }
+      if (/\/vnc\/desktop\/?$/i.test(u.pathname)) {
+        return u.toString().replace(/\/+$/, '');
+      }
       if (u.port === '6081') {
         u.port = '6080';
       } else if (u.port === '16081') {
         u.port = '16080';
-      } else if (u.port) {
+      } else if (u.port === '6080' || u.port === '16080' || u.port === '80' || u.port === '443') {
+        // Already a desktop VNC or standard web port; do not decrement.
+      } else if (u.port && /^\d*081$/.test(u.port)) {
         const p = Number(u.port);
         if (Number.isFinite(p) && p > 1) {
           u.port = String(p - 1);
@@ -45,7 +55,10 @@ export function resolveVncOriginForEndpoint(def: BoxdEndpoint | null, slot: 'des
       }
       return u.toString().replace(/\/+$/, '');
     } catch {
-      return def.vncBaseUrl.replace(/:6081(\/|$)/, ':6080$1').replace(/:16081(\/|$)/, ':16080$1');
+      return def.vncBaseUrl
+        .replace(/\/vnc\/fork(\/|$)/i, '/vnc/desktop$1')
+        .replace(/:6081(\/|$)/, ':6080$1')
+        .replace(/:16081(\/|$)/, ':16080$1');
     }
   }
   return def.vncBaseUrl ? def.vncBaseUrl.replace(/\/+$/, '') : null;

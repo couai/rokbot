@@ -854,7 +854,7 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
       await waitFor(() =>
         expect(postMessageMock).toHaveBeenCalledWith(
           { rokbotVncCmd: 'pasteText', text: 'pasted from host', autoPaste: true },
-          '*',
+          'http://127.0.0.1:18990',
         ),
       );
 
@@ -863,12 +863,15 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
       expect(readLocalPointerMode()).toBe('trackpad');
       expect(postMessageMock).toHaveBeenCalledWith(
         { rokbotVncCmd: 'setPointerMode', mode: 'trackpad' },
-        '*',
+        'http://127.0.0.1:18990',
       );
 
       // Recenter posts recenter command
       await userEvent.click(screen.getByTestId('computer-recenter-btn'));
-      expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'recenter' }, '*');
+      expect(postMessageMock).toHaveBeenCalledWith(
+        { rokbotVncCmd: 'recenter' },
+        'http://127.0.0.1:18990',
+      );
 
       // Quick-Keys strip: Esc, Tab, sticky Ctrl/Alt/Cmd, Arrows, Del
       await userEvent.click(screen.getByTestId('computer-quick-keys-toggle-btn'));
@@ -890,7 +893,7 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
           ctrl: true,
           keys: expect.arrayContaining(['Control_L', 'Delete']),
         }),
-        '*',
+        'http://127.0.0.1:18990',
       );
       expect(screen.getByTestId('computer-sticky-ctrl')).toHaveAttribute('aria-pressed', 'false');
 
@@ -913,7 +916,10 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
         'data:image/png;base64,iVBORw0KGgo=',
       );
       await userEvent.click(screen.getByTestId('computer-recover-btn'));
-      expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'reconnect' }, '*');
+      expect(postMessageMock).toHaveBeenCalledWith(
+        { rokbotVncCmd: 'reconnect' },
+        'http://127.0.0.1:18990',
+      );
 
       act(() => {
         window.dispatchEvent(

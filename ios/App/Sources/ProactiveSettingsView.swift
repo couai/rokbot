@@ -20,6 +20,7 @@ struct RokBotProactiveSettingsView: View {
     @State private var isLoading = false
     @State private var isSaving = false
     @State private var isTesting = false
+    @State private var isCalling = false
     @State private var statusLine: String = ""
     @State private var errorMessage: String?
 
@@ -332,13 +333,6 @@ struct RokBotProactiveSettingsView: View {
 
         RokBotCardGroup {
             toggleRow(
-                title: L10n.t("允许 Bot 主动打电话", "Allow Proactive Bot Calls"),
-                subtitle: L10n.t("默认关闭；开启后 Bot 遇到紧急阻塞或重要确认时会弹出电话弹窗", "Off by default; allow Bots to ring you with an incoming call popup"),
-                isOn: $gProactiveCallEnabled,
-                palette: p
-            )
-            RokBotDivider()
-            toggleRow(
                 title: L10n.t("显示顶部任务进度胶囊", "Show Task Progress Capsule"),
                 subtitle: L10n.t("默认关闭；开启后在聊天顶栏显示悬浮任务胶囊，关闭后仍可从 Bot 详情查看任务", "Off by default; show floating task capsule in chat header; tasks remain accessible in Bot Details"),
                 isOn: $showTaskCapsule,
@@ -446,7 +440,7 @@ struct RokBotProactiveSettingsView: View {
                     Task { await triggerCallTest(agentId: agentId) }
                 } label: {
                     Label(
-                        L10n.t("测试来电弹窗", "Test Incoming Call Popup"),
+                        isCalling ? L10n.t("正在呼叫…", "Calling…") : L10n.t("测试来电弹窗", "Test Incoming Call Popup"),
                         systemImage: "phone.arrow.down.left.fill"
                     )
                     .font(.system(size: 13.5, weight: .semibold))
@@ -457,6 +451,7 @@ struct RokBotProactiveSettingsView: View {
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(isCalling)
             }
             .padding(16)
         }
@@ -682,6 +677,9 @@ struct RokBotProactiveSettingsView: View {
     }
 
     private func triggerCallTest(agentId: String) async {
+        guard !isCalling else { return }
+        isCalling = true
+        defer { isCalling = false }
         do {
             _ = try await session.http.triggerProactiveCall(
                 agentId: agentId,

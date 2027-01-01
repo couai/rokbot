@@ -19,7 +19,12 @@ const pathMutationLocks = new Map<string, Promise<void>>();
  * Serialize async mutating operations targeting the same path key in FIFO order
  * so overlapping async `fs.promises` writes/truncates/removals cannot interleave.
  */
-export async function withPathMutationLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+export async function withPathMutationLock<T>(
+  lockKey: string,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  throwIfFsAborted(signal);
   const prev = pathMutationLocks.get(lockKey) ?? Promise.resolve();
   let release!: () => void;
   const mine = new Promise<void>((resolve) => {
@@ -27,13 +32,54 @@ export async function withPathMutationLock<T>(lockKey: string, fn: () => Promise
   });
   const tail = prev.then(() => mine, () => mine);
   pathMutationLocks.set(lockKey, tail);
-  await prev;
+  let acquired = false;
   try {
+    if (signal) {
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(fsAbortError(signal));
+          return;
+        }
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          reject(fsAbortError(signal));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        prev.then(
+          () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          },
+        );
+      });
+    } else {
+      await prev;
+    }
+    acquired = true;
+    throwIfFsAborted(signal);
     return await fn();
   } finally {
     release();
-    if (pathMutationLocks.get(lockKey) === tail) {
-      pathMutationLocks.delete(lockKey);
+    if (acquired) {
+      if (pathMutationLocks.get(lockKey) === tail) {
+        pathMutationLocks.delete(lockKey);
+      }
+    } else {
+      void prev.finally(() => {
+        if (pathMutationLocks.get(lockKey) === tail) {
+          pathMutationLocks.delete(lockKey);
+        }
+      });
     }
   }
 }
@@ -41,11 +87,15 @@ export async function withPathMutationLock<T>(lockKey: string, fn: () => Promise
 /**
  * Acquire multiple per-path mutation locks in sorted lexicographical order to avoid deadlocks.
  */
-export async function withPathMutationLocks<T>(lockKeys: readonly string[], fn: () => Promise<T>): Promise<T> {
+export async function withPathMutationLocks<T>(
+  lockKeys: readonly string[],
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   const uniqueSorted = [...new Set(lockKeys)].sort();
   const acquireNext = (idx: number): Promise<T> => {
     if (idx >= uniqueSorted.length) return fn();
-    return withPathMutationLock(uniqueSorted[idx]!, () => acquireNext(idx + 1));
+    return withPathMutationLock(uniqueSorted[idx]!, () => acquireNext(idx + 1), signal);
   };
   return acquireNext(0);
 }
@@ -68,25 +118,37 @@ function resolveLocalFsTimeoutMs(overrideMs?: number): number {
   return DEFAULT_LOCAL_FS_TIMEOUT_MS;
 }
 
+function fsAbortError(signal: AbortSignal, fallback = 'Filesystem operation timed out'): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new BoxdError(504, 'fs_timeout', typeof signal.reason === 'string' && signal.reason ? signal.reason : fallback);
+}
+
+function throwIfFsAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw fsAbortError(signal);
+  }
+}
+
 export async function withFsTimeout<T>(
-  op: () => Promise<T>,
+  op: (signal: AbortSignal) => Promise<T>,
   label: string,
   timeoutMs?: number,
 ): Promise<T> {
   const ms = resolveLocalFsTimeoutMs(timeoutMs);
+  const ac = new AbortController();
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const opPromise = Promise.resolve().then(op);
+  const opPromise = Promise.resolve().then(() => op(ac.signal));
   // Prevent unhandled rejections if the timeout settles first.
   opPromise.catch(() => {});
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      reject(
-        new BoxdError(
-          504,
-          'fs_timeout',
-          `Filesystem operation timed out after ${ms}ms (${label}): target may be blocked by a FIFO/device, hung mount, or macOS permission prompt`,
-        ),
+      const err = new BoxdError(
+        504,
+        'fs_timeout',
+        `Filesystem operation timed out after ${ms}ms (${label}): target may be blocked by a FIFO/device, hung mount, or macOS permission prompt`,
       );
+      ac.abort(err);
+      reject(err);
     }, ms);
     timer.unref?.();
   });
@@ -142,12 +204,13 @@ async function writeAll(
   handle: fs.promises.FileHandle,
   buf: Buffer,
   targetOffset: number,
-  workspaceOnly: boolean | undefined,
   shortWriteMessage: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (buf.length === 0) return;
   let writtenTotal = 0;
   while (writtenTotal < buf.length) {
+    throwIfFsAborted(signal);
     const { bytesWritten } = await handle.write(
       buf,
       writtenTotal,
@@ -155,19 +218,21 @@ async function writeAll(
       targetOffset + writtenTotal,
     );
     if (bytesWritten <= 0) {
-      if (workspaceOnly) {
-        throw new BoxdError(409, 'short_write', shortWriteMessage);
-      }
-      break;
+      throw new BoxdError(409, 'short_write', shortWriteMessage);
     }
     writtenTotal += bytesWritten;
   }
-  if (workspaceOnly && writtenTotal !== buf.length) {
+  if (writtenTotal !== buf.length) {
     throw new BoxdError(409, 'short_write', shortWriteMessage);
   }
 }
 
-async function sha256RegularFileAsync(resolved: string, expectedStat?: fs.Stats): Promise<string> {
+async function sha256RegularFileAsync(
+  resolved: string,
+  expectedStat?: fs.Stats,
+  signal?: AbortSignal,
+): Promise<string> {
+  throwIfFsAborted(signal);
   let fh: fs.promises.FileHandle;
   try {
     fh = await fs.promises.open(resolved, fs.constants.O_RDONLY | OPEN_NONBLOCK_FLAGS);
@@ -178,7 +243,9 @@ async function sha256RegularFileAsync(resolved: string, expectedStat?: fs.Stats)
     throw err;
   }
   try {
+    throwIfFsAborted(signal);
     const fst = await fh.stat();
+    throwIfFsAborted(signal);
     if (!fst.isFile()) {
       throw new BoxdError(400, 'bad_request', `Not a regular file: ${resolved}`);
     }
@@ -186,17 +253,32 @@ async function sha256RegularFileAsync(resolved: string, expectedStat?: fs.Stats)
       throw new BoxdError(403, 'path_forbidden', 'File changed while opening');
     }
     return await new Promise<string>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(fsAbortError(signal));
+        return;
+      }
       const hash = createHash('sha256');
       const stream = fs.createReadStream(resolved, {
         fd: fh.fd,
         autoClose: false,
         highWaterMark: HASH_READ_CHUNK_BYTES,
       });
+      const onAbort = () => {
+        stream.destroy(fsAbortError(signal!));
+      };
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
       stream.on('data', (chunk) => {
         hash.update(chunk);
       });
-      stream.on('error', reject);
+      stream.on('error', (err) => {
+        cleanup();
+        reject(err);
+      });
       stream.on('end', () => {
+        cleanup();
         resolve(hash.digest('hex'));
       });
     });
@@ -211,8 +293,9 @@ export async function statFile(
   hash: boolean,
   timeoutMs?: number,
 ): Promise<Record<string, unknown>> {
-  return withFsTimeout(async () => {
+  return withFsTimeout(async (signal) => {
     const resolved = await resolvePath(paths, filePath);
+    throwIfFsAborted(signal);
     const st = await lstatOptional(resolved);
     if (!st) {
       return { path: filePath, exists: false };
@@ -226,7 +309,7 @@ export async function statFile(
       mtimeMs: Math.round(st.mtimeMs),
     };
     if (hash && st.isFile()) {
-      out.sha256 = await sha256RegularFileAsync(resolved, st);
+      out.sha256 = await sha256RegularFileAsync(resolved, st, signal);
     }
     return out;
   }, `statFile:${filePath}`, timeoutMs);
@@ -239,8 +322,9 @@ export async function listFiles(
   maxEntries = MAX_LIST_FILES_ENTRIES,
   timeoutMs?: number,
 ): Promise<Record<string, unknown>> {
-  return withFsTimeout(async () => {
+  return withFsTimeout(async (signal) => {
     const resolved = await resolvePath(paths, dirPath);
+    throwIfFsAborted(signal);
     let st: fs.Stats;
     try {
       st = await fs.promises.stat(resolved);
@@ -253,7 +337,9 @@ export async function listFiles(
     if (!st.isDirectory()) {
       throw new BoxdError(400, 'bad_request', `Not a directory: ${dirPath}`);
     }
+    throwIfFsAborted(signal);
     const rawNames = await fs.promises.readdir(resolved);
+    throwIfFsAborted(signal);
     const filtered = rawNames
       .filter((name) => hidden || !name.startsWith('.'))
       .sort((a, b) => a.localeCompare(b));
@@ -262,9 +348,11 @@ export async function listFiles(
     const names = truncated ? filtered.slice(0, boundedLimit) : filtered;
     const entries: Record<string, unknown>[] = [];
     for (let i = 0; i < names.length; i += LIST_STAT_CONCURRENCY) {
+      throwIfFsAborted(signal);
       const batch = names.slice(i, i + LIST_STAT_CONCURRENCY);
       const batchResults = await Promise.all(
         batch.map(async (name): Promise<Record<string, unknown> | null> => {
+          if (signal.aborted) return null;
           const full = path.join(resolved, name);
           try {
             const est = await fs.promises.lstat(full);
@@ -281,6 +369,7 @@ export async function listFiles(
           }
         }),
       );
+      throwIfFsAborted(signal);
       for (const entry of batchResults) {
         if (entry) entries.push(entry);
       }
@@ -297,10 +386,11 @@ export async function readFileChunk(
   workspaceOnly: boolean,
   timeoutMs?: number,
 ): Promise<Awaited<ReturnType<BoxClientLike['readFileChunk']>>> {
-  return withFsTimeout(async () => {
+  return withFsTimeout(async (signal) => {
     const resolved = workspaceOnly
       ? await resolveWorkspaceFile(paths, filePath)
       : await resolvePath(paths, filePath);
+    throwIfFsAborted(signal);
     const st = await lstatOptional(resolved);
     if (!st) {
       throw new BoxdError(404, 'not_found', `File not found: ${filePath}`);
@@ -327,6 +417,7 @@ export async function readFileChunk(
     }
     const toRead = Math.min(safeLength, st.size - safeOffset);
     const buf = Buffer.alloc(toRead);
+    throwIfFsAborted(signal);
     let handle: fs.promises.FileHandle;
     try {
       handle = await fs.promises.open(resolved, fs.constants.O_RDONLY | OPEN_NONBLOCK_FLAGS);
@@ -338,6 +429,7 @@ export async function readFileChunk(
     }
     let totalRead = 0;
     try {
+      throwIfFsAborted(signal);
       const fst = await handle.stat();
       if (!fst.isFile()) {
         throw new BoxdError(400, 'bad_request', `Not a regular file: ${filePath}`);
@@ -349,6 +441,7 @@ export async function readFileChunk(
         await resolveWorkspaceFile(paths, resolved, fst, handle.fd);
       }
       while (totalRead < toRead) {
+        throwIfFsAborted(signal);
         const { bytesRead } = await handle.read(buf, totalRead, toRead - totalRead, safeOffset + totalRead);
         if (bytesRead <= 0) break;
         totalRead += bytesRead;
@@ -435,10 +528,11 @@ export async function writeFileChunk(
   params: Parameters<BoxClientLike['writeFileChunk']>[0] & { workspaceOnly?: boolean },
   timeoutMs?: number,
 ): Promise<Record<string, unknown>> {
-  return withFsTimeout(async () => {
+  return withFsTimeout(async (signal) => {
     const resolved = params.workspaceOnly
       ? await resolveWorkspaceFile(paths, params.path)
       : await resolvePath(paths, params.path);
+    throwIfFsAborted(signal);
     const buf = Buffer.from(params.data ?? '', 'base64');
     if (buf.length > MAX_CHUNK_BYTES) {
       throw new BoxdError(413, 'too_large', `Chunk exceeds ${MAX_CHUNK_BYTES} bytes`);
@@ -449,14 +543,18 @@ export async function writeFileChunk(
     }
 
     return withPathMutationLock(`fs:${resolved}`, async () => {
+      throwIfFsAborted(signal);
       await revalidateResolvedWritePath(paths, resolved, params.path, params.workspaceOnly);
+      throwIfFsAborted(signal);
       if (params.mkdirs !== false) {
         await fs.promises.mkdir(path.dirname(resolved), { recursive: true });
+        throwIfFsAborted(signal);
         await revalidateResolvedWritePath(paths, resolved, params.path, params.workspaceOnly);
       }
       const safeOffset = Math.max(0, Math.floor(params.offset ?? 0));
 
       const openNoFollow = async (targetPath: string, flags: number): Promise<fs.promises.FileHandle> => {
+        throwIfFsAborted(signal);
         try {
           return await fs.promises.open(targetPath, flags | OPEN_NONBLOCK_FLAGS);
         } catch (err) {
@@ -475,6 +573,7 @@ export async function writeFileChunk(
         const stagingPath = `${resolved}.${process.pid}.${randomBytes(4).toString('hex')}.part`;
         let staged = false;
         try {
+          throwIfFsAborted(signal);
           const preTargetSt = await lstatOptional(resolved);
           if (preTargetSt?.isSymbolicLink()) {
             throw new BoxdError(403, 'path_forbidden', 'Refusing to write through symlink');
@@ -489,10 +588,12 @@ export async function writeFileChunk(
           );
           staged = true;
           try {
+            throwIfFsAborted(signal);
             await revalidateOpenedWriteTarget(paths, stagingPath, params.path, handle, params.workspaceOnly);
             if (needsBaseCopy) {
               const baseHandle = await openNoFollow(resolved, fs.constants.O_RDONLY);
               try {
+                throwIfFsAborted(signal);
                 await revalidateOpenedWriteTarget(
                   paths,
                   resolved,
@@ -504,10 +605,12 @@ export async function writeFileChunk(
                 const copyBuf = Buffer.allocUnsafe(64 * 1024);
                 let readPos = 0;
                 while (true) {
+                  throwIfFsAborted(signal);
                   const { bytesRead } = await baseHandle.read(copyBuf, 0, copyBuf.length, readPos);
                   if (bytesRead <= 0) break;
                   let writeOffset = 0;
                   while (writeOffset < bytesRead) {
+                    throwIfFsAborted(signal);
                     const { bytesWritten } = await handle.write(
                       copyBuf,
                       writeOffset,
@@ -525,19 +628,22 @@ export async function writeFileChunk(
                 await baseHandle.close().catch(() => {});
               }
             }
+            throwIfFsAborted(signal);
             if (params.truncate) {
               await handle.truncate(safeOffset);
             }
-            await writeAll(handle, buf, safeOffset, params.workspaceOnly, 'Incomplete workspace write');
+            await writeAll(handle, buf, safeOffset, 'Incomplete workspace write', signal);
+            throwIfFsAborted(signal);
             await handle.truncate(safeOffset + buf.length);
           } finally {
             await handle.close().catch(() => {});
           }
 
-          const actual = await sha256RegularFileAsync(stagingPath);
+          const actual = await sha256RegularFileAsync(stagingPath, undefined, signal);
           if (actual.toLowerCase() !== params.fileSha256.toLowerCase()) {
             throw new BoxdError(409, 'checksum_mismatch', 'Final file sha256 mismatch');
           }
+          throwIfFsAborted(signal);
           await revalidateResolvedWritePath(paths, resolved, params.path, params.workspaceOnly);
           if (!params.workspaceOnly) {
             const curTargetSt = await lstatOptional(resolved);
@@ -548,6 +654,7 @@ export async function writeFileChunk(
               throw nonRegularFileError(curTargetSt, params.path);
             }
           }
+          throwIfFsAborted(signal);
           await fs.promises.rename(stagingPath, resolved);
           staged = false;
           const st = await fs.promises.stat(resolved);
@@ -566,6 +673,7 @@ export async function writeFileChunk(
         }
       }
 
+      throwIfFsAborted(signal);
       const preSt = await lstatOptional(resolved);
       if (preSt?.isSymbolicLink()) {
         throw new BoxdError(403, 'path_forbidden', 'Refusing to write through symlink');
@@ -576,11 +684,14 @@ export async function writeFileChunk(
       const handle = await openNoFollow(resolved, fs.constants.O_RDWR | fs.constants.O_CREAT);
       let finalSize = 0;
       try {
+        throwIfFsAborted(signal);
         await revalidateOpenedWriteTarget(paths, resolved, params.path, handle, params.workspaceOnly, preSt);
+        throwIfFsAborted(signal);
         if (params.truncate) {
           await handle.truncate(safeOffset);
         }
-        await writeAll(handle, buf, safeOffset, params.workspaceOnly, 'Incomplete workspace write');
+        await writeAll(handle, buf, safeOffset, 'Incomplete workspace write', signal);
+        throwIfFsAborted(signal);
         if (params.final) {
           await handle.truncate(safeOffset + buf.length);
         }
@@ -595,7 +706,7 @@ export async function writeFileChunk(
         size: finalSize,
         sha256: chunkSha,
       };
-    });
+    }, signal);
   }, `writeFileChunk:${params.path}`, timeoutMs);
 }
 
@@ -605,10 +716,14 @@ export async function mkdir(
   parents: boolean,
   timeoutMs?: number,
 ): Promise<{ ok: boolean }> {
-  return withFsTimeout(async () => {
+  return withFsTimeout(async (signal) => {
     const resolved = await resolvePath(paths, dirPath);
-    await fs.promises.mkdir(resolved, { recursive: parents });
-    return { ok: true };
+    throwIfFsAborted(signal);
+    return withPathMutationLock(`fs:${resolved}`, async () => {
+      throwIfFsAborted(signal);
+      await fs.promises.mkdir(resolved, { recursive: parents });
+      return { ok: true };
+    }, signal);
   }, `mkdir:${dirPath}`, timeoutMs);
 }
 
@@ -629,7 +744,7 @@ export async function removeFile(
   blockedPaths: readonly string[] = [],
   timeoutMs?: number,
 ): Promise<{ ok: boolean }> {
-  return withFsTimeout(async () => {
+  return withFsTimeout(async (signal) => {
     if (!workspaceOnly) {
       const trimmed = filePath.trim();
       const clean = trimmed.replace(/[\\/]+$/, '') || trimmed;
@@ -645,6 +760,7 @@ export async function removeFile(
           }
           // Parent may be an un-allowed ancestor of an allowed root alias; fall through to resolvePath(filePath).
         }
+        throwIfFsAborted(signal);
         if (resolvedParent !== null) {
           const candidate = path.join(resolvedParent, base);
           assertNotProtectedHostPath(candidate, blockedPaths);
@@ -652,9 +768,23 @@ export async function removeFile(
             throw new BoxdError(403, 'path_forbidden', 'Cannot remove allowed root directory itself');
           }
           const lst = await lstatOptional(candidate);
+          throwIfFsAborted(signal);
           if (lst?.isSymbolicLink()) {
-            await unlinkSymlink(candidate);
-            return { ok: true };
+            return withPathMutationLock(`fs:${candidate}`, async () => {
+              throwIfFsAborted(signal);
+              const curSt = await lstatOptional(candidate);
+              if (!curSt) {
+                throw new BoxdError(404, 'not_found', `Path not found: ${filePath}`);
+              }
+              if (curSt.isSymbolicLink()) {
+                throwIfFsAborted(signal);
+                await unlinkSymlink(candidate);
+                return { ok: true };
+              }
+              throwIfFsAborted(signal);
+              await fs.promises.rm(candidate, { recursive, force: false });
+              return { ok: true };
+            }, signal);
           }
         }
       }
@@ -663,20 +793,24 @@ export async function removeFile(
     const resolved = workspaceOnly
       ? await resolveWorkspaceFile(paths, filePath)
       : await resolvePath(paths, filePath);
+    throwIfFsAborted(signal);
     if (allowedRoots.some((r) => path.resolve(r) === path.resolve(resolved))) {
       throw new BoxdError(403, 'path_forbidden', 'Cannot remove allowed root directory itself');
     }
     return withPathMutationLock(`fs:${resolved}`, async () => {
+      throwIfFsAborted(signal);
       const st = await lstatOptional(resolved);
       if (!st) {
         throw new BoxdError(404, 'not_found', `Path not found: ${filePath}`);
       }
       if (st.isSymbolicLink()) {
+        throwIfFsAborted(signal);
         await unlinkSymlink(resolved);
         return { ok: true };
       }
+      throwIfFsAborted(signal);
       await fs.promises.rm(resolved, { recursive, force: false });
       return { ok: true };
-    });
+    }, signal);
   }, `removeFile:${filePath}`, timeoutMs);
 }

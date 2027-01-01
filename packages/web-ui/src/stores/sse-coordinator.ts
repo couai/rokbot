@@ -552,9 +552,21 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
             if (fields.includes('updates')) {
               useUiStore.getState().bumpUpdatesRevision();
             }
-            void api.getHostSettings().then((s) => {
-              useSessionStore.getState().setHostSettingsLocal(s);
-            });
+            const expectedAccountId = useSessionStore.getState().activeAccount?.id ?? null;
+            const expectedSessionGen = useSessionStore.getState().sessionGeneration ?? 0;
+            void api
+              .getHostSettings()
+              .then((s) => {
+                const cur = useSessionStore.getState();
+                if (
+                  (cur.activeAccount?.id ?? null) !== expectedAccountId ||
+                  (cur.sessionGeneration ?? 0) !== expectedSessionGen
+                ) {
+                  return;
+                }
+                cur.setHostSettingsLocal(s);
+              })
+              .catch(() => undefined);
           } else {
             useSessionStore.getState().setHostSettingsLocal(env.payload);
           }
@@ -569,9 +581,21 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
           break;
         }
         case 'tray': {
-          void api.getTrays().then((trays) => {
-            useSessionStore.setState({ trays: Array.isArray(trays) ? trays : [] });
-          });
+          const expectedAccountId = useSessionStore.getState().activeAccount?.id ?? null;
+          const expectedSessionGen = useSessionStore.getState().sessionGeneration ?? 0;
+          void api
+            .getTrays()
+            .then((trays) => {
+              const cur = useSessionStore.getState();
+              if (
+                (cur.activeAccount?.id ?? null) !== expectedAccountId ||
+                (cur.sessionGeneration ?? 0) !== expectedSessionGen
+              ) {
+                return;
+              }
+              useSessionStore.setState({ trays: Array.isArray(trays) ? trays : [] });
+            })
+            .catch(() => undefined);
           break;
         }
         case 'forever-box': {

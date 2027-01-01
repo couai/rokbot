@@ -85,6 +85,9 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
   const [draftContent, setDraftContent] = useState('');
   const [savingDraft, setSavingDraft] = useState(false);
 
+  const mountedRef = useRef(true);
+  const recordingSessionSeqRef = useRef(0);
+  const micStartSeqRef = useRef(0);
   const sessionIdRef = useRef<string | null>(null);
   const webStreamRef = useRef<MediaStream | null>(null);
   const webVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -141,6 +144,7 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
   }, []);
 
   const stopAndFlushMic = useCallback(async (upload: boolean): Promise<void> => {
+    micStartSeqRef.current += 1;
     const rec = recorderRef.current;
     recorderRef.current = null;
     if (rec && rec.state !== 'inactive') {
@@ -257,7 +261,9 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
             inspectCursor: true,
           });
           if (res.cursor) {
-            setLastCursor(res.cursor);
+            if (mountedRef.current) {
+              setLastCursor(res.cursor);
+            }
             syncFloatingBar({ cursor: res.cursor });
           }
           if (res.ok && res.imageDataUrl) {
@@ -269,8 +275,10 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
               cursor: res.cursor,
               capturedAtMs: res.capturedAtMs,
             });
-            setFramesCount(uploaded.framesCount);
-            setAnnotationsCount(uploaded.annotationsCount);
+            if (mountedRef.current) {
+              setFramesCount(uploaded.framesCount);
+              setAnnotationsCount(uploaded.annotationsCount);
+            }
           }
         } catch {
           // ignore transient capture/upload error
@@ -278,7 +286,7 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
         return;
       }
       const dataUrl = await captureWebFrame(force);
-      if (!dataUrl) return;
+      if (!dataUrl || !mountedRef.current) return;
       try {
         const uploaded = await api.recordTeachFrame(agent.id, {
           imageBase64: dataUrl,
@@ -286,8 +294,10 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
           trigger,
           capturedAtMs: Date.now(),
         });
-        setFramesCount(uploaded.framesCount);
-        setAnnotationsCount(uploaded.annotationsCount);
+        if (mountedRef.current) {
+          setFramesCount(uploaded.framesCount);
+          setAnnotationsCount(uploaded.annotationsCount);
+        }
       } catch {
         // ignore transient upload error
       }
@@ -322,12 +332,52 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
     [agent.id, lang, pushToast],
   );
 
-  const startMicRecorder = useCallback(async () => {
+  const startMicRecorder = useCallback(async (expectedSessionSeq?: number) => {
     if (typeof navigator === 'undefined' || typeof MediaRecorder === 'undefined') return;
+    const micSeq = ++micStartSeqRef.current;
+    const sessionSeq = expectedSessionSeq ?? recordingSessionSeqRef.current;
+    const isStaleMic = () =>
+      !mountedRef.current ||
+      micStartSeqRef.current !== micSeq ||
+      recordingSessionSeqRef.current !== sessionSeq ||
+      !micEnabledRef.current;
+
     try {
       const stream = await acquireMicStream('dictation');
+      if (isStaleMic()) {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // ignore
+          }
+        });
+        return;
+      }
+      if (micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // ignore
+          }
+        });
+      }
       micStreamRef.current = stream;
       const rec = new MediaRecorder(stream);
+      if (isStaleMic()) {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // ignore
+          }
+        });
+        if (micStreamRef.current === stream) {
+          micStreamRef.current = null;
+        }
+        return;
+      }
       micChunksRef.current = [];
       rec.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
@@ -337,23 +387,62 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
       rec.start(1000);
       recorderRef.current = rec;
     } catch {
-      setMicEnabled(false);
+      if (
+        mountedRef.current &&
+        micStartSeqRef.current === micSeq &&
+        recordingSessionSeqRef.current === sessionSeq
+      ) {
+        setMicEnabled(false);
+      }
     }
   }, []);
 
   const handleStart = async () => {
     const cleanTitle = title.trim() || undefined;
     const desktopTeach = getDesktopBridge()?.teach;
+    const sessionSeq = ++recordingSessionSeqRef.current;
+    const isStaleSession = () => !mountedRef.current || recordingSessionSeqRef.current !== sessionSeq;
+
+    cleanupWebScreen();
 
     if (!desktopTeach?.captureStepFrame) {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
         pushToast(bi('当前浏览器不支持屏幕共享录制', 'Screen sharing is not supported here', lang), 'warning');
         return;
       }
+      let localStream: MediaStream | null = null;
+      let localVideo: HTMLVideoElement | null = null;
+      const cleanupLocalCapture = () => {
+        if (localStream) {
+          localStream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              // ignore
+            }
+          });
+          localStream = null;
+        }
+        if (localVideo) {
+          try {
+            localVideo.pause();
+            localVideo.srcObject = null;
+            localVideo.remove();
+          } catch {
+            // ignore
+          }
+          localVideo = null;
+        }
+      };
       try {
-        const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        localStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        if (isStaleSession()) {
+          cleanupLocalCapture();
+          return;
+        }
         const video = document.createElement('video');
-        video.srcObject = stream;
+        localVideo = video;
+        video.srcObject = localStream;
         video.muted = true;
         video.playsInline = true;
         video.autoplay = true;
@@ -367,26 +456,36 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
         video.style.zIndex = '-1';
         document.body.appendChild(video);
         await video.play();
-        webStreamRef.current = stream;
+        if (isStaleSession()) {
+          cleanupLocalCapture();
+          return;
+        }
+        webStreamRef.current = localStream;
         webVideoRef.current = video;
       } catch {
-        pushToast(bi('已取消屏幕共享', 'Screen sharing cancelled', lang), 'info');
+        cleanupLocalCapture();
+        if (!isStaleSession()) {
+          pushToast(bi('已取消屏幕共享', 'Screen sharing cancelled', lang), 'info');
+        }
         return;
       }
     }
 
     try {
       const started = await api.startTeachRecording(agent.id, cleanTitle);
+      if (isStaleSession()) {
+        cleanupAllMedia();
+        return;
+      }
       const sid = typeof started.id === 'string' ? started.id : `teach-${Date.now()}`;
       sessionIdRef.current = sid;
-      setElapsedSec(0);
-      setFramesCount(0);
-      setAnnotationsCount(0);
-      setNarrationsCount(0);
-      setPhase('recording');
 
       if (desktopTeach?.resetSession) {
         await desktopTeach.resetSession(sid).catch(() => undefined);
+        if (isStaleSession()) {
+          cleanupAllMedia();
+          return;
+        }
       }
       if (desktopTeach?.showBar) {
         await desktopTeach
@@ -398,35 +497,52 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
             framesCount: 0,
             annotationsCount: 0,
             narrationsCount: 0,
-            micEnabled,
+            micEnabled: micEnabledRef.current,
           })
           .catch(() => undefined);
+        if (isStaleSession()) {
+          cleanupAllMedia();
+          return;
+        }
       }
-      if (micEnabled) {
-        void startMicRecorder();
+
+      setElapsedSec(0);
+      setFramesCount(0);
+      setAnnotationsCount(0);
+      setNarrationsCount(0);
+      setPhase('recording');
+
+      if (micEnabledRef.current) {
+        void startMicRecorder(sessionSeq);
       }
       await captureAndUploadFrame('start', true);
     } catch (err) {
       cleanupAllMedia();
-      pushToast(
-        err instanceof Error ? err.message : bi('无法开始录屏教学', 'Failed to start teach recording', lang),
-        'danger',
-      );
+      if (!isStaleSession()) {
+        pushToast(
+          err instanceof Error ? err.message : bi('无法开始录屏教学', 'Failed to start teach recording', lang),
+          'danger',
+        );
+      }
     }
   };
 
   const handleStopAndSynthesize = useCallback(async () => {
+    recordingSessionSeqRef.current += 1;
+    micStartSeqRef.current += 1;
     setPhase('synthesizing');
     await stopAndFlushMic(true);
     cleanupAllMedia();
     try {
       const res = await api.stopTeachRecording(agent.id, { saveSkill: false, synthesize: true });
+      if (!mountedRef.current) return;
       const d = res.draft;
       setDraftTitle(d?.title || title.trim() || 'Recorded Workflow');
       setDraftDescription(d?.description || '');
       setDraftContent(d?.content || res.generatedSkillContent || '');
       setPhase('draft');
     } catch (err) {
+      if (!mountedRef.current) return;
       pushToast(
         err instanceof Error ? err.message : bi('总结技能失败', 'Failed to synthesize skill', lang),
         'danger',
@@ -436,9 +552,12 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
   }, [agent.id, cleanupAllMedia, lang, onClose, pushToast, stopAndFlushMic, title]);
 
   const handleCancel = useCallback(async () => {
+    recordingSessionSeqRef.current += 1;
+    micStartSeqRef.current += 1;
     await stopAndFlushMic(false);
     cleanupAllMedia();
     await api.cancelTeachRecording(agent.id).catch(() => undefined);
+    if (!mountedRef.current) return;
     onClose();
   }, [agent.id, cleanupAllMedia, onClose, stopAndFlushMic]);
 
@@ -513,6 +632,7 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
           else if (action === 'toggle-mic') {
             setMicEnabled((prev) => {
               const next = !prev;
+              micEnabledRef.current = next;
               if (next) void startMicRecorder();
               else void stopAndFlushMic(true);
               return next;
@@ -592,17 +712,24 @@ export const TeachRecorderPanel: React.FC<TeachRecorderPanelProps> = ({
 
   // Cleanup media if unmounted mid-recording
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      recordingSessionSeqRef.current += 1;
+      micStartSeqRef.current += 1;
       cleanupAllMedia();
-      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      const rec = recorderRef.current;
+      recorderRef.current = null;
+      if (rec && rec.state !== 'inactive') {
         try {
-          recorderRef.current.stop();
+          rec.stop();
         } catch {
           // ignore
         }
       }
       if (micStreamRef.current) {
         micStreamRef.current.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
       }
     };
   }, [cleanupAllMedia]);

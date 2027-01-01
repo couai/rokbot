@@ -284,7 +284,7 @@ struct PluginWorkbenchHubView: View {
             if let next { mountedTabIds.insert(next) }
         }
         .sheet(item: $portSheetPanel) { panel in
-            PluginSandboxedPanelSheet(title: panel.title, url: panel.url)
+            PluginSandboxedPanelSheet(title: panel.title, url: panel.url, pairedOrigins: panel.pairedOrigins)
         }
     }
 
@@ -412,6 +412,8 @@ struct PluginWorkbenchHubView: View {
 
     @MainActor
     private func resolveTabURL(tab: PluginRuntimeWorkbenchTab, subPath: String? = nil, includeTicket: Bool = true) async -> URL? {
+        let pairedOrigins = await session.http.currentPairedOrigins()
+        let baseURL = await session.http.currentBaseURL()
         let basePath = subPath ?? tab.resolvedBasePath
         let ticketInfo: (ticket: String, url: String)? = if includeTicket {
             try? await session.http.issuePluginUiTicket(pluginId: tab.pluginId)
@@ -419,7 +421,7 @@ struct PluginWorkbenchHubView: View {
             nil
         }
         let rawPath = (subPath == nil && ticketInfo?.url.isEmpty == false) ? ticketInfo!.url : basePath
-        guard let abs = await session.http.resolveAbsoluteURL(pathOrUrl: rawPath),
+        guard let abs = RokBotHTTPClient.resolvePairedHostURL(rawPath, pairedOrigins: pairedOrigins, relativeTo: baseURL),
               var comps = URLComponents(url: abs, resolvingAgainstBaseURL: false) else {
             return nil
         }
@@ -439,14 +441,18 @@ struct PluginWorkbenchHubView: View {
         if let prompt = session.workbenchLaunchParams?.prompt, !prompt.isEmpty {
             setQuery("prompt", prompt)
         }
-        if includeTicket, let ticket = ticketInfo?.ticket, !ticket.isEmpty {
+        if includeTicket,
+           let ticket = ticketInfo?.ticket, !ticket.isEmpty,
+           RokBotHTTPClient.isPairedOriginURL(abs, pairedOrigins: pairedOrigins) {
             setQuery("ticket", ticket)
         } else {
             items.removeAll { $0.name.lowercased() == "ticket" }
         }
         if subPath == nil, let cid = session.workbenchLaunchParams?.conversationId, !cid.isEmpty {
             if !comps.path.contains("/c/") {
-                comps.path = "\(comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/c/\(cid)"
+                let segAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
+                let encodedCid = cid.addingPercentEncoding(withAllowedCharacters: segAllowed) ?? cid
+                comps.path = "\(comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/c/\(encodedCid)"
                 if !comps.path.hasPrefix("/") { comps.path = "/\(comps.path)" }
             }
         }
@@ -455,6 +461,9 @@ struct PluginWorkbenchHubView: View {
         }
         comps.queryItems = items.isEmpty ? nil : items
         let built = comps.url ?? abs
+        guard RokBotHTTPClient.isPairedOriginURL(built, pairedOrigins: pairedOrigins) else {
+            return nil
+        }
         return includeTicket ? built : WebViewURLPolicy.externalSanitizedURL(built)
     }
 
@@ -472,7 +481,8 @@ struct PluginWorkbenchHubView: View {
             : "/plugins/agy-remote/__lan/127.0.0.1:\(port.port)/"
         guard let ticketTab = tabs.first(where: { $0.pluginId == "agy-remote" }) else { return }
         if let url = await resolveTabURL(tab: ticketTab, subPath: lanPath) {
-            portSheetPanel = PluginPresentedWebPanel(title: ":\(port.port)", url: url)
+            let pairedOrigins = await session.http.currentPairedOrigins()
+            portSheetPanel = PluginPresentedWebPanel(title: ":\(port.port)", url: url, pairedOrigins: pairedOrigins)
         }
     }
 }
@@ -492,6 +502,7 @@ private struct WorkbenchIframeTabView: View {
 
     @Environment(\.colorScheme) private var scheme
     @State private var resolvedURL: URL? = nil
+    @State private var pairedOrigins: [URL] = []
     @State private var loading: Bool = true
     @State private var errorMsg: String? = nil
 
@@ -546,6 +557,7 @@ private struct WorkbenchIframeTabView: View {
                 if let url = resolvedURL {
                     KeepAliveWorkbenchWebView(
                         url: url,
+                        pairedOrigins: pairedOrigins,
                         theme: theme,
                         lang: lang,
                         onLoaded: { loading = false }
@@ -578,9 +590,12 @@ private struct WorkbenchIframeTabView: View {
         loading = true
         errorMsg = nil
         do {
+            let origins = await session.http.currentPairedOrigins()
+            let baseURL = await session.http.currentBaseURL()
+            pairedOrigins = origins
             let ticketInfo = try await session.http.issuePluginUiTicket(pluginId: tab.pluginId)
             let rawPath = ticketInfo.url.isEmpty ? tab.resolvedBasePath : ticketInfo.url
-            guard let abs = await session.http.resolveAbsoluteURL(pathOrUrl: rawPath),
+            guard let abs = RokBotHTTPClient.resolvePairedHostURL(rawPath, pairedOrigins: origins, relativeTo: baseURL),
                   var comps = URLComponents(url: abs, resolvingAgainstBaseURL: false) else {
                 errorMsg = L10n.t("无法解析工作台地址。", "Could not resolve workbench URL.")
                 loading = false
@@ -588,7 +603,9 @@ private struct WorkbenchIframeTabView: View {
             }
             if let conversationId, !conversationId.isEmpty, !comps.path.contains("/c/") {
                 let clean = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                comps.path = "/\(clean)/c/\(conversationId)"
+                let segAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
+                let encodedCid = conversationId.addingPercentEncoding(withAllowedCharacters: segAllowed) ?? conversationId
+                comps.path = "/\(clean)/c/\(encodedCid)"
             }
             var items = comps.queryItems ?? []
             func setQuery(_ name: String, _ value: String) {
@@ -598,11 +615,19 @@ private struct WorkbenchIframeTabView: View {
             setQuery("theme", theme)
             setQuery("lang", lang)
             if let machineId, !machineId.isEmpty { setQuery("machine", machineId) }
-            if !ticketInfo.ticket.isEmpty { setQuery("ticket", ticketInfo.ticket) }
+            if !ticketInfo.ticket.isEmpty, RokBotHTTPClient.isPairedOriginURL(abs, pairedOrigins: origins) {
+                setQuery("ticket", ticketInfo.ticket)
+            }
             if let projectId, !projectId.isEmpty { setQuery("project", projectId) }
             if let prompt, !prompt.isEmpty { setQuery("prompt", prompt) }
             comps.queryItems = items.isEmpty ? nil : items
-            resolvedURL = comps.url ?? abs
+            let built = comps.url ?? abs
+            guard RokBotHTTPClient.isPairedOriginURL(built, pairedOrigins: origins) else {
+                errorMsg = L10n.t("工作台地址未通过安全校验。", "Workbench URL failed origin verification.")
+                loading = false
+                return
+            }
+            resolvedURL = built
         } catch {
             errorMsg = L10n.t(
                 "当前 Host 未安装或未启用该插件工作台，无法加载远程页面。",
@@ -615,30 +640,45 @@ private struct WorkbenchIframeTabView: View {
 
 private struct KeepAliveWorkbenchWebView: UIViewRepresentable {
     let url: URL
+    let pairedOrigins: [URL]
     let theme: String
     let lang: String
     let onLoaded: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(self)
+        Coordinator(self, pairedOrigins: pairedOrigins)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
-        cfg.allowsInlineMediaPlayback = true
+        if RokBotHTTPClient.shouldUsePersistentPluginDataStore(url: url, pairedOrigins: pairedOrigins) {
+            cfg.websiteDataStore = .default()
+            cfg.allowsInlineMediaPlayback = true
+        } else {
+            cfg.websiteDataStore = .nonPersistent()
+        }
         let webView = WKWebView(frame: .zero, configuration: cfg)
         webView.navigationDelegate = context.coordinator
         context.coordinator.loadedURL = url
-        webView.load(URLRequest(url: url))
+        if RokBotHTTPClient.isAllowedWebViewNavigation(url: url, pairedOrigins: pairedOrigins) {
+            webView.load(URLRequest(url: url))
+        } else {
+            onLoaded()
+        }
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.parent = self
-        if context.coordinator.loadedURL != url {
+        let originsChanged = context.coordinator.pairedOrigins != pairedOrigins
+        context.coordinator.pairedOrigins = pairedOrigins
+        if context.coordinator.loadedURL != url || originsChanged {
             context.coordinator.loadedURL = url
-            uiView.load(URLRequest(url: url))
+            if RokBotHTTPClient.isAllowedWebViewNavigation(url: url, pairedOrigins: pairedOrigins) {
+                uiView.load(URLRequest(url: url))
+            } else {
+                onLoaded()
+            }
         } else if context.coordinator.lastTheme != theme || context.coordinator.lastLang != lang {
             context.coordinator.pushTheme(to: uiView)
         }
@@ -646,12 +686,14 @@ private struct KeepAliveWorkbenchWebView: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         var parent: KeepAliveWorkbenchWebView
+        var pairedOrigins: [URL]
         var loadedURL: URL?
         var lastTheme: String = ""
         var lastLang: String = ""
 
-        init(_ parent: KeepAliveWorkbenchWebView) {
+        init(_ parent: KeepAliveWorkbenchWebView, pairedOrigins: [URL]) {
             self.parent = parent
+            self.pairedOrigins = pairedOrigins
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -672,9 +714,9 @@ private struct KeepAliveWorkbenchWebView: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
-            let allowed = WebViewURLPolicy.isAllowedNavigation(
+            let allowed = RokBotHTTPClient.isAllowedWebViewNavigation(
                 url: navigationAction.request.url,
-                pairedOrigin: loadedURL ?? parent.url
+                pairedOrigins: pairedOrigins
             )
             decisionHandler(allowed ? .allow : .cancel)
         }

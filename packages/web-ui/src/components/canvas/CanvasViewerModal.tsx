@@ -98,10 +98,17 @@ function formatCommentWithSentiment(body: string, sentiment: AnnotationSentiment
 
 const SELECTION_BRIDGE_SCRIPT = `<script>(function(){try{document.addEventListener('mouseup',function(){var s=window.getSelection();var t=s?String(s.toString()||'').trim():'';if(!t){window.parent&&window.parent.postMessage({type:'rokbot-canvas-selection',text:''},'*');return;}var r=s.rangeCount>0?s.getRangeAt(0).getBoundingClientRect():null;var vw=Math.max(1,window.innerWidth||document.documentElement.clientWidth||1);var vh=Math.max(1,window.innerHeight||document.documentElement.clientHeight||1);window.parent&&window.parent.postMessage({type:'rokbot-canvas-selection',text:t.slice(0,240),rectPct:r?{xPct:Math.max(0,Math.min(100,r.left/vw*100)),yPct:Math.max(0,Math.min(100,r.top/vh*100)),wPct:Math.max(1,Math.min(100,r.width/vw*100)),hPct:Math.max(1,Math.min(100,r.height/vh*100))}:null},'*');});}catch(e){}})();</script>`;
 
-function injectSelectionBridge(html: string): string {
+export function injectSelectionBridge(html: string): string {
   if (!html) return html;
-  if (/<\/body>/i.test(html)) {
-    return html.replace(/<\/body>/i, `${SELECTION_BRIDGE_SCRIPT}</body>`);
+  const closeBodyRe = /<\/body\s*>/gi;
+  let lastMatch: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = closeBodyRe.exec(html)) !== null) {
+    lastMatch = match;
+  }
+  if (lastMatch) {
+    const idx = lastMatch.index;
+    return `${html.slice(0, idx)}${SELECTION_BRIDGE_SCRIPT}${html.slice(idx)}`;
   }
   return `${html}${SELECTION_BRIDGE_SCRIPT}`;
 }

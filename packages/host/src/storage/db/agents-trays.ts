@@ -1,5 +1,5 @@
 import type { AgentSummary } from '@rokbot/protocol';
-import type { UserRole, AgentRecord } from '../db-types.js';
+import type { UserRole, AgentDirectoryEntry, AgentRecord } from '../db-types.js';
 import type { HarmonyRunOutcome } from '../harmony-runs.js';
 import * as agentsTrays from '../repos/agents-trays.js';
 import type { RepositoryContext } from './repository-context.js';
@@ -23,6 +23,10 @@ export const agentsTraysMethods = {
 
   listAllAgentRecords(filter?: { ownerUserId?: string }): AgentRecord[] {
     return agentsTrays.listAllAgentRecords(this, filter);
+  },
+
+  listAgentDirectoryEntries(ownerUserId: string): AgentDirectoryEntry[] {
+    return agentsTrays.listAgentDirectoryEntries(this, ownerUserId);
   },
 
   listAgentRecordsForUser(userId: string, _role: UserRole): AgentRecord[] {
@@ -59,6 +63,14 @@ export const agentsTraysMethods = {
 
   toAgentSummary(rec: AgentRecord, slimAvatar = false): AgentSummary {
     return agentsTrays.toAgentSummary(this, rec, slimAvatar);
+  },
+
+  toAgentSummaryAsync(rec: AgentRecord, slimAvatar = false): Promise<AgentSummary> {
+    return agentsTrays.toAgentSummaryAsync(this, rec, slimAvatar);
+  },
+
+  toAgentSummariesAsync(recs: AgentRecord[], slimAvatar = false): Promise<AgentSummary[]> {
+    return agentsTrays.toAgentSummariesAsync(this, recs, slimAvatar);
   },
 
   getMainAgentId(userId: string): string | null {

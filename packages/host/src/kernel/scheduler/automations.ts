@@ -293,6 +293,10 @@ export function updatePluginSchedule(
     }
   }
 
+  if (nextEnabled && isOneShot && nextRunAtMs === null) {
+    throw badRequest('cannot enable a one-shot schedule without a scheduled run time; supply a future runAtMs / dueAt or cron');
+  }
+
   let existingPayload: Record<string, unknown> = {};
   try {
     if (typeof row.plugin_payload_json === 'string' && row.plugin_payload_json) {
@@ -315,8 +319,13 @@ export function updatePluginSchedule(
     }
   }
   if (params.cron !== undefined) {
-    if (nextCron) mergedPayload.cron = nextCron;
-    else delete mergedPayload.cron;
+    if (nextCron) {
+      mergedPayload.cron = nextCron;
+      delete mergedPayload.runAtMs;
+      delete mergedPayload.dueAt;
+    } else {
+      delete mergedPayload.cron;
+    }
   } else if (typeof params.runAtMs === 'number' && Number.isFinite(params.runAtMs)) {
     delete mergedPayload.cron;
   }
@@ -405,6 +414,9 @@ export function insertAutomation(db: HostDatabase, agentId: string, input: Autom
   const unattendedPolicy = normalizeUnattendedPolicy(input.unattendedPolicy);
   const extraAllowedTools = normalizeExtraAllowedTools(input.extraAllowedTools);
   const nextRunAtMs = triggerType === 'cron' && enabled ? computeNextCronRunMs(cron, now, timeZone) : null;
+  if (triggerType === 'cron' && enabled && nextRunAtMs === null) {
+    throw badRequest('cron expression has no upcoming run time');
+  }
 
   const tx = db.db.transaction(() => {
     if (webhookId) {
@@ -497,8 +509,14 @@ export function updateAutomation(
       cur.nextRunAtMs === null
     ) {
       nextRunAtMs = computeNextCronRunMs(nextCron, now, nextTimeZone);
+      if (nextRunAtMs === null) {
+        throw badRequest('cron expression has no upcoming run time');
+      }
     } else {
       nextRunAtMs = cur.nextRunAtMs ?? computeNextCronRunMs(nextCron, now, nextTimeZone);
+      if (nextRunAtMs === null) {
+        throw badRequest('cron expression has no upcoming run time');
+      }
     }
   }
 

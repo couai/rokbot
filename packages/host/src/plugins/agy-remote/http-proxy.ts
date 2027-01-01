@@ -15,6 +15,55 @@ import { getMachineCookie, getMachineFromReferer, rewriteHeaderUrl, stripTicketF
 import { checkAgyAuth, SESSION_TTL_MS, type AgyRemoteHttpDeps } from './session.js';
 
 export const MAX_AGY_BUFFERED_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const AGY_HTTP_UPSTREAM_TIMEOUT_MS = 30_000;
+
+function wantsAgyHtmlResponse(req: IncomingMessage): boolean {
+  return String(req.headers.accept ?? '').toLowerCase().includes('text/html');
+}
+
+function sendAgyOfflineResponse(
+  req: IncomingMessage,
+  res: ServerResponse,
+  message: string,
+  setCookieHeader?: string[],
+): void {
+  if (res.headersSent) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  const headers: http.OutgoingHttpHeaders = { 'Cache-Control': 'no-store' };
+  if (setCookieHeader && setCookieHeader.length > 0) {
+    headers['Set-Cookie'] = setCookieHeader;
+  }
+  if (wantsAgyHtmlResponse(req)) {
+    headers['Content-Type'] = 'text/html; charset=utf-8';
+    res.writeHead(502, headers);
+    res.end(renderAgyOfflineHtml(message));
+  } else {
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+    res.writeHead(502, headers);
+    res.end(JSON.stringify({ ok: false, error: message }));
+  }
+}
+
+function isLoopbackRequestHost(rawHost: string | undefined): boolean {
+  if (!rawHost) return false;
+  const hostOnly = rawHost
+    .trim()
+    .toLowerCase()
+    .replace(/^\[([^\]]+)\](?::\d+)?$/, '$1')
+    .replace(/:\d+$/, '');
+  return hostOnly === '127.0.0.1' || hostOnly === 'localhost' || hostOnly === '::1';
+}
+
+function isCrossOriginIframeHint(req: IncomingMessage): boolean {
+  const secFetchDest = String(req.headers['sec-fetch-dest'] ?? '').trim().toLowerCase();
+  const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+  if (secFetchDest === 'iframe' && secFetchSite !== 'same-origin') {
+    return true;
+  }
+  return secFetchSite === 'cross-site';
+}
 
 function readReqBodyBuffer(req: IncomingMessage, maxBytes = 32 * 1024 * 1024): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -93,16 +142,18 @@ export async function handleAgyRemoteHttp(
   }
 
   const cookiesToSet: string[] = [];
-  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
+  const isHttps = isHttpsRequest(req);
+  const useSameSiteNone = isHttps || (isLoopbackRequestHost(req.headers.host) && isCrossOriginIframeHint(req));
+  const cookieAttrs = `Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=${useSameSiteNone ? 'None; Secure' : 'Lax'}; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`;
   if (authCheck.setCookieValue) {
     cookiesToSet.push(
-      `${AGY_REMOTE_SESSION_COOKIE}=${encodeURIComponent(authCheck.setCookieValue)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureAttr}`,
+      `${AGY_REMOTE_SESSION_COOKIE}=${encodeURIComponent(authCheck.setCookieValue)}; ${cookieAttrs}`,
     );
   }
   const queryMachine = url.searchParams.get('machine')?.trim() || null;
   if (queryMachine) {
     cookiesToSet.push(
-      `${AGY_REMOTE_MACHINE_COOKIE}=${encodeURIComponent(queryMachine)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureAttr}`,
+      `${AGY_REMOTE_MACHINE_COOKIE}=${encodeURIComponent(queryMachine)}; ${cookieAttrs}`,
     );
   }
   const refererMachine = getMachineFromReferer(req.headers.referer);
@@ -289,12 +340,7 @@ export async function handleAgyRemoteHttp(
         },
       });
     } catch (err) {
-      if (!res.headersSent) {
-        res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(renderAgyOfflineHtml(err instanceof Error ? err.message : String(err)));
-      } else {
-        res.end();
-      }
+      sendAgyOfflineResponse(req, res, err instanceof Error ? err.message : String(err), cookiesToSet);
     }
     return true;
   }
@@ -369,7 +415,7 @@ export async function handleAgyRemoteHttp(
         if (
           (proxyRes.statusCode === 502 || proxyRes.statusCode === 503) &&
           !ct.includes('text/html') &&
-          String(req.headers.accept ?? '').includes('text/html')
+          wantsAgyHtmlResponse(req)
         ) {
           const errChunks: Buffer[] = [];
           let errLen = 0;
@@ -381,40 +427,35 @@ export async function handleAgyRemoteHttp(
             }
           });
           proxyRes.on('end', () => {
+            if (settled) return;
             const errText = Buffer.concat(errChunks).toString('utf8').trim();
-            const offlineHeaders: http.OutgoingHttpHeaders = {
-              'Content-Type': 'text/html; charset=utf-8',
-              'Cache-Control': 'no-store',
-            };
-            if (setCookieHeader) offlineHeaders['Set-Cookie'] = setCookieHeader;
-            if (!res.headersSent) {
-              res.writeHead(502, offlineHeaders);
-            }
-            res.end(renderAgyOfflineHtml(errText || '目标电脑上的 Antigravity 桌面端端口未响应'));
-            resolve();
+            sendAgyOfflineResponse(
+              req,
+              res,
+              errText || '目标电脑上的 Antigravity 桌面端端口未响应',
+              setCookieHeader,
+            );
+            finish();
           });
-          proxyRes.on('error', () => {
-            if (!res.headersSent) res.writeHead(502);
-            res.end();
-            resolve();
+          proxyRes.on('error', (err) => {
+            if (settled) return;
+            sendAgyOfflineResponse(req, res, err.message || 'agy-remote upstream error', setCookieHeader);
+            finish();
           });
           return;
         }
 
         if (isHtml || isManifest) {
-          let settled = false;
           const failTooLarge = () => {
             if (settled) return;
-            settled = true;
-            proxyRes.destroy();
-            proxyReq.destroy();
             if (!res.headersSent) {
               res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
               res.end(JSON.stringify({ ok: false, error: 'Upstream buffered response too large' }));
             } else if (!res.writableEnded) {
               res.end();
             }
-            resolve();
+            finish();
+            cleanupUpstream();
           };
           const declaredLen = Number(proxyRes.headers['content-length'] ?? '0');
           if (Number.isFinite(declaredLen) && declaredLen > MAX_AGY_BUFFERED_RESPONSE_BYTES) {
@@ -435,7 +476,6 @@ export async function handleAgyRemoteHttp(
           });
           proxyRes.on('end', () => {
             if (settled) return;
-            settled = true;
             const rawText = Buffer.concat(chunks).toString('utf8');
             const rewritten = isHtml
               ? rewriteAgyHtml(rawText, AGY_REMOTE_MOUNT_PREFIX, defaultLang, effectiveMachineId)
@@ -449,14 +489,13 @@ export async function handleAgyRemoteHttp(
               res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
             }
             res.end(buf);
-            resolve();
+            finish();
           });
-          proxyRes.on('error', () => {
+          proxyRes.on('error', (err) => {
             if (settled) return;
-            settled = true;
-            if (!res.headersSent) res.writeHead(502);
-            res.end();
-            resolve();
+            sendAgyOfflineResponse(req, res, err.message || 'agy-remote upstream error', setCookieHeader);
+            finish();
+            cleanupUpstream();
           });
           return;
         }
@@ -465,6 +504,7 @@ export async function handleAgyRemoteHttp(
         if (isStream) {
           outHeaders['cache-control'] = 'no-cache, no-transform';
           outHeaders['x-accel-buffering'] = 'no';
+          proxyReq.setTimeout(0);
           res.setTimeout?.(0);
         }
         delete outHeaders['content-length'];
@@ -486,14 +526,24 @@ export async function handleAgyRemoteHttp(
       },
     );
 
+    const upstreamTimeoutMs = Math.max(50, deps.upstreamTimeoutMs ?? AGY_HTTP_UPSTREAM_TIMEOUT_MS);
+    proxyReq.setTimeout(upstreamTimeoutMs, () => {
+      if (settled) return;
+      invalidateAgyUpstreamCache();
+      sendAgyOfflineResponse(req, res, 'agy-remote upstream request timeout', setCookieHeader);
+      finish();
+      cleanupUpstream();
+    });
+
     proxyReq.on('error', (err) => {
       invalidateAgyUpstreamCache();
       cleanupUpstream();
-      if (!res.headersSent) {
-        res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(renderAgyOfflineHtml(err.message));
-      } else if (!res.writableEnded) {
-        res.destroy(err);
+      if (!settled) {
+        if (!res.headersSent) {
+          sendAgyOfflineResponse(req, res, err.message, setCookieHeader);
+        } else if (!res.writableEnded) {
+          res.destroy(err);
+        }
       }
       finish();
     });

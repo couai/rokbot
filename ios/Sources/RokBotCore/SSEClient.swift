@@ -172,6 +172,8 @@ public actor SSEStreamClient {
         cfg.timeoutIntervalForRequest = 50
         cfg.timeoutIntervalForResource = 0
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
         cfg.waitsForConnectivity = false
         return URLSession(
             configuration: cfg,
@@ -371,6 +373,18 @@ public actor SSEStreamClient {
 
     public func isCurrentGeneration(_ gen: UInt64) -> Bool {
         streamGeneration == gen
+    }
+
+    package var isPausedForTesting: Bool {
+        isPaused
+    }
+
+    package var isRunningForTesting: Bool {
+        isRunning
+    }
+
+    package var baseURLForTesting: URL {
+        baseURL
     }
 
     private func emitState(_ state: SSEConnectionState, for gen: UInt64) async {

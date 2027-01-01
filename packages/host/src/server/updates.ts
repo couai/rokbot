@@ -9,7 +9,7 @@ import { badRequest, HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 import type { DnsLookupFn } from './link-preview.js';
 import { applyHostBundle } from './updates/apply-host.js';
-import { applyWebBundle, readWebVersion, WEB_DIST_ACTIVE_DIRNAME } from './updates/apply-web.js';
+import { applyWebBundle, getWebDistActivationEpoch, readWebVersion, WEB_DIST_ACTIVE_DIRNAME } from './updates/apply-web.js';
 import { UpdateTransport } from './updates/download.js';
 import {
   compareSemver,
@@ -90,6 +90,9 @@ export class HostUpdatesService {
   private syncInFlight: Promise<SyncPlatformResult[]> | null = null;
   private webApplyInFlight: Promise<ApplyWebUpdateResult> | null = null;
   private hostApplyInFlight: Promise<ApplyHostUpdateResult> | null = null;
+  private stateMutex: Promise<void> = Promise.resolve();
+  private cachedActiveWebDistDir: string | null | undefined = undefined;
+  private cachedWebActivationEpoch = -1;
 
   constructor(
     private readonly db: HostDatabase,
@@ -126,11 +129,26 @@ export class HostUpdatesService {
           ? raw.lastPushedVersionByPlatform
           : {},
       lastSyncedAt: typeof raw?.lastSyncedAt === 'string' ? raw.lastSyncedAt : undefined,
+      ...(raw?.lastHostUpdate ? { lastHostUpdate: raw.lastHostUpdate } : {}),
     };
   }
 
   private saveState(state: PersistedUpdatesState): void {
     this.db.setJsonScope('host_updates_state', state);
+  }
+
+  private mutateState<T>(fn: (state: PersistedUpdatesState) => T | Promise<T>): Promise<T> {
+    const run = this.stateMutex.then(async () => {
+      const state = this.loadState();
+      const result = await fn(state);
+      this.saveState(state);
+      return result;
+    });
+    this.stateMutex = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   getConfig(): HostUpdatesConfig {
@@ -342,29 +360,29 @@ export class HostUpdatesService {
         fetchedAtMs: Date.now(),
       };
       this.memCache.set(platform, entry);
-      const state = this.loadState();
-      state.cache[platform] = entry;
-      this.saveState(state);
+      await this.mutateState((state) => {
+        state.cache[platform] = entry;
+      });
       return { disabled: false, manifest: fetched?.manifest ?? {} };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (cached) {
         const updated: PlatformManifestCacheEntry = { ...cached, lastError: msg };
         this.memCache.set(platform, updated);
-        const state = this.loadState();
-        state.cache[platform] = updated;
-        this.saveState(state);
+        await this.mutateState((state) => {
+          state.cache[platform] = updated;
+        });
         return { disabled: false, stale: true, manifest: cached.manifest };
       }
-      const state = this.loadState();
-      state.cache[platform] = {
-        manifest: {},
-        upstreamUrl,
-        fetchedAt: state.cache[platform]?.fetchedAt ?? new Date(0).toISOString(),
-        fetchedAtMs: 0,
-        lastError: msg,
-      };
-      this.saveState(state);
+      await this.mutateState((state) => {
+        state.cache[platform] = {
+          manifest: {},
+          upstreamUrl,
+          fetchedAt: state.cache[platform]?.fetchedAt ?? new Date(0).toISOString(),
+          fetchedAtMs: 0,
+          lastError: msg,
+        };
+      });
       throw new HttpError(502, `failed to fetch ${platform} update manifest: ${msg}`);
     }
   }
@@ -449,9 +467,9 @@ export class HostUpdatesService {
           });
         }
       }
-      const state = this.loadState();
-      state.lastSyncedAt = new Date().toISOString();
-      this.saveState(state);
+      await this.mutateState((state) => {
+        state.lastSyncedAt = new Date().toISOString();
+      });
       return results;
     })();
 
@@ -523,8 +541,7 @@ export class HostUpdatesService {
       this.bus.publish('app-update', eventPayload);
 
       const deepLink = 'rokbot://settings/updates';
-
-      for (const user of users) {
+      const pendingRows = users.map((user) => {
         const userLocale = this.db.resolveUserPreferredLocale(user.id, {
           fallbackLocale: opts.fallbackLocale,
         });
@@ -536,22 +553,31 @@ export class HostUpdatesService {
           locale: userLocale,
         });
         const notificationId = uuid();
-        const createdAt = new Date().toISOString();
-        this.db.db
-          .prepare(
-            'INSERT INTO notifications (id, user_id, agent_id, type, title, body, deep_link, created_at_iso, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          )
-          .run(
-            notificationId,
-            user.id,
+        const createdAtMs = Date.now();
+        const createdAt = new Date(createdAtMs).toISOString();
+        return { user, userLocalized, notificationId, createdAt, createdAtMs };
+      });
+
+      const insertNotificationStmt = this.db.db.prepare(
+        'INSERT INTO notifications (id, user_id, agent_id, type, title, body, deep_link, created_at_iso, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      this.db.db.transaction(() => {
+        for (const item of pendingRows) {
+          insertNotificationStmt.run(
+            item.notificationId,
+            item.user.id,
             'system',
             'update',
-            userLocalized.title,
-            userLocalized.body,
+            item.userLocalized.title,
+            item.userLocalized.body,
             deepLink,
-            createdAt,
-            Date.now(),
+            item.createdAt,
+            item.createdAtMs,
           );
+        }
+      })();
+
+      for (const { user, userLocalized, notificationId, createdAt } of pendingRows) {
         this.bus.publishNotification(user.id, {
           id: notificationId,
           type: 'update',
@@ -601,8 +627,9 @@ export class HostUpdatesService {
 
       const vKey = versionKeyFor(platform, summary);
       if (vKey) {
-        state.lastPushedVersionByPlatform[platform] = vKey;
-        this.saveState(state);
+        await this.mutateState((state) => {
+          state.lastPushedVersionByPlatform[platform] = vKey;
+        });
       }
       pushedPlatforms.push(platform);
     }
@@ -657,15 +684,21 @@ export class HostUpdatesService {
       track: opts.track,
     });
     const bundle = await this.transport.downloadVerifiedBundle('host', fetched);
-    return applyHostBundle(dataDir, bundle, opts, {
-      bus: this.bus,
-      recordUpdate: (update) => {
-        const state = this.loadState();
-        state.lastHostUpdate = update;
-        this.saveState(state);
-      },
-      onHostUpdatedRestart: this.opts.onHostUpdatedRestart,
-    });
+    try {
+      const result = await applyHostBundle(dataDir, bundle, opts, {
+        bus: this.bus,
+        recordUpdate: (update) => {
+          void this.mutateState((state) => {
+            state.lastHostUpdate = update;
+          });
+        },
+        onHostUpdatedRestart: this.opts.onHostUpdatedRestart,
+      });
+      await this.stateMutex;
+      return result;
+    } finally {
+      this.invalidateActiveWebDistCache();
+    }
   }
 
   getAdminOverview(params: {
@@ -746,13 +779,21 @@ export class HostUpdatesService {
     };
   }
 
+  invalidateActiveWebDistCache(): void {
+    this.cachedActiveWebDistDir = undefined;
+    this.cachedWebActivationEpoch = -1;
+  }
+
   getActiveWebDistDir(): string | null {
     if (!this.dataDir) return null;
-    const activeDir = path.join(this.dataDir, WEB_DIST_ACTIVE_DIRNAME);
-    if (fs.existsSync(path.join(activeDir, 'index.html'))) {
-      return activeDir;
+    const epoch = getWebDistActivationEpoch();
+    if (this.cachedActiveWebDistDir !== undefined && this.cachedWebActivationEpoch === epoch) {
+      return this.cachedActiveWebDistDir;
     }
-    return null;
+    const activeDir = path.join(this.dataDir, WEB_DIST_ACTIVE_DIRNAME);
+    this.cachedActiveWebDistDir = fs.existsSync(path.join(activeDir, 'index.html')) ? activeDir : null;
+    this.cachedWebActivationEpoch = epoch;
+    return this.cachedActiveWebDistDir;
   }
 
   async applyWebUpdate(opts: { refresh?: boolean; track?: string } = {}): Promise<ApplyWebUpdateResult> {
@@ -780,6 +821,10 @@ export class HostUpdatesService {
       track: opts.track,
     });
     const bundle = await this.transport.downloadVerifiedBundle('web', fetched);
-    return applyWebBundle(dataDir, bundle);
+    try {
+      return applyWebBundle(dataDir, bundle);
+    } finally {
+      this.invalidateActiveWebDistCache();
+    }
   }
 }

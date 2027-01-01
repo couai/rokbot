@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Base64
 import dev.rokbot.app.BuildConfig
 import dev.rokbot.app.CoilImageAuthPolicy
+import dev.rokbot.app.PublicUrlValidator
 import dev.rokbot.app.RokBotApp
 import dev.rokbot.app.data.model.*
 import dev.rokbot.nativeapp.HostApiClient
@@ -38,8 +39,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
 import java.net.URLEncoder
@@ -358,6 +357,20 @@ class HostApiService(
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
+    private val timeoutClients = ConcurrentHashMap<Long, OkHttpClient>()
+
+    internal fun clientForTimeout(timeoutSeconds: Long): OkHttpClient {
+        if (timeoutSeconds == 30L) return okHttpClient
+        timeoutClients[timeoutSeconds]?.let { return it }
+        val built = okHttpClient.newBuilder()
+            .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
+            .build()
+        return if (timeoutClients.size < 16) {
+            timeoutClients.putIfAbsent(timeoutSeconds, built) ?: built
+        } else {
+            built
+        }
+    }
     @Volatile
     private var cachedResolvedGateway: String? = null
     @Volatile
@@ -1096,44 +1109,35 @@ class HostApiService(
         return fetchLinkPreviewDirect(url)
     }
 
+    internal fun buildDirectLinkPreviewClient(
+        baseClient: OkHttpClient = okHttpClient,
+        dnsLookup: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) }
+    ): OkHttpClient {
+        val boundedBase = baseClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .dns(
+                object : okhttp3.Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        return PublicUrlValidator.resolveAndValidatePublicHost(hostname, dnsLookup)
+                            ?: throw java.net.UnknownHostException("Blocked non-public link preview host: $hostname")
+                    }
+                }
+            )
+            .build()
+        return CoilImageAuthPolicy.buildOriginScopedClient(
+            baseClient = boundedBase,
+            allowedOrigins = emptyList(),
+            blockHttpsDowngradeRedirect = true
+        )
+    }
+
     internal suspend fun fetchLinkPreviewDirect(rawUrl: String): LinkPreviewResponse = withContext(Dispatchers.IO) {
         val preview = runCatching {
             val browserUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36 RokBot-LinkPreview/1.0"
-            val directClient = okHttpClient.newBuilder()
-                .followRedirects(false)
-                .connectTimeout(6, TimeUnit.SECONDS)
-                .readTimeout(8, TimeUnit.SECONDS)
-                .build()
-
-            fun isPublicTarget(uri: URI): Boolean {
-                val scheme = uri.scheme?.lowercase() ?: return false
-                if (scheme != "http" && scheme != "https") return false
-                if (!uri.userInfo.isNullOrEmpty()) return false
-                val host = uri.host?.lowercase()?.trimEnd('.')?.removePrefix("[")?.removeSuffix("]") ?: return false
-                if (host.isBlank() || host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return false
-                val isLiteralIp = Regex("""^\d{1,3}(\.\d{1,3}){3}$""").matches(host) || host.contains(':')
-                val addrs = runCatching { InetAddress.getAllByName(host) }.getOrNull() ?: return false
-                if (addrs.isEmpty()) return false
-                for (addr in addrs) {
-                    if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress || addr.isSiteLocalAddress) {
-                        return false
-                    }
-                    if (addr is Inet4Address) {
-                        val b = addr.address
-                        val a0 = b[0].toInt() and 0xff
-                        val a1 = b[1].toInt() and 0xff
-                        // Block CGNAT 100.64/10 and reserved >=224
-                        if (a0 == 0 || a0 == 10 || a0 == 127 || (a0 == 100 && a1 in 64..127) || a0 >= 224) return false
-                        // Allow Clash/Surge Fake-IP 198.18.0.0/15 for hostnames only
-                        if (a0 == 198 && (a1 == 18 || a1 == 19) && isLiteralIp) return false
-                    } else if (addr is Inet6Address) {
-                        val b = addr.address
-                        val b0 = b[0].toInt() and 0xff
-                        if ((b0 and 0xfe) == 0xfc) return false // ULA fc00::/7
-                    }
-                }
-                return true
-            }
+            val directClient = buildDirectLinkPreviewClient()
 
             fun readLimited(body: okhttp3.ResponseBody, maxBytes: Int): ByteArray? {
                 val contentLen = body.contentLength()
@@ -1156,9 +1160,10 @@ class HostApiService(
             fun fetchWithRedirects(startUrl: String, accept: String, maxBytes: Int, referer: String? = null): Triple<URI, String, ByteArray>? {
                 var current = runCatching { URI(startUrl) }.getOrNull() ?: return null
                 for (hop in 0..5) {
-                    if (!isPublicTarget(current)) return null
+                    val currentStr = current.toString()
+                    if (!PublicUrlValidator.isSafePublicHttpUrlLexical(currentStr)) return null
                     val reqB = Request.Builder()
-                        .url(current.toString())
+                        .url(currentStr)
                         .header("User-Agent", browserUa)
                         .header("Accept", accept)
                         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
@@ -1167,7 +1172,11 @@ class HostApiService(
                     directClient.newCall(reqB.build()).execute().use { resp ->
                         if (resp.code in setOf(301, 302, 303, 307, 308)) {
                             val loc = resp.header("Location") ?: return null
-                            current = runCatching { current.resolve(loc) }.getOrNull() ?: return null
+                            val nextUri = runCatching { current.resolve(loc) }.getOrNull() ?: return null
+                            val nextStr = nextUri.toString()
+                            if (PublicUrlValidator.isHttpsDowngradeRedirect(currentStr, nextStr)) return null
+                            if (!PublicUrlValidator.isSafePublicHttpUrlLexical(nextStr)) return null
+                            current = nextUri
                             return@use
                         }
                         if (!resp.isSuccessful) return null
@@ -1892,16 +1901,31 @@ class HostApiService(
         val (primaryBase, fallbackBase) = resolveTransferGatewayUrls()
         val base = primaryBase?.trimEnd('/')
         if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
-            val allowedOrigins = listOfNotNull(primaryBase, fallbackBase)
-                .map { it.trimEnd('/') }
-                .filter { it.isNotBlank() }
+            val allowedOrigins = buildList {
+                primaryBase?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { add(it) }
+                fallbackBase?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { add(it) }
+                if (gatewayUrlProvider == null && transferGatewayUrlsProvider == null) {
+                    addAll(CoilImageAuthPolicy.pairedAllowedOrigins(context, liveGatewayUrl.value))
+                }
+            }.distinct()
+            val tailcatCheck: (String) -> Boolean = { url ->
+                gatewayUrlProvider == null && CoilImageAuthPolicy.isKnownTailcatLoopback(context, url)
+            }
+            val isPairedTarget = CoilImageAuthPolicy.isAllowedAuthUrl(
+                requestUrl = trimmed,
+                allowedOrigins = allowedOrigins,
+                isKnownTailcatLoopback = tailcatCheck
+            )
+            // Lexical safety gate avoids blocking DNS/offline test flakiness in spec construction;
+            // downloadStreamToFile / Coil / ExoPlayer still enforce live DNS + socket IP validation on connect.
+            if (!isPairedTarget && !PublicUrlValidator.isSafePublicHttpUrl(trimmed, resolveDns = false)) {
+                return@withContext null
+            }
             val headers = buildAuthenticatedStreamHeaders(
                 targetUrl = trimmed,
                 token = token,
                 allowedOrigins = allowedOrigins,
-                isKnownTailcatLoopback = { url ->
-                    gatewayUrlProvider == null && CoilImageAuthPolicy.isKnownTailcatLoopback(context, url)
-                }
+                isKnownTailcatLoopback = tailcatCheck
             )
             return@withContext StreamRequestSpec(trimmed, headers)
         }
@@ -1997,18 +2021,26 @@ class HostApiService(
 
     suspend fun downloadStreamToFile(spec: StreamRequestSpec, destFile: File): Boolean = withContext(Dispatchers.IO) {
         val tmp = File(destFile.parentFile, "${destFile.name}.part")
+        val (primaryBase, fallbackBase) = resolveTransferGatewayUrls()
+        val allowedOrigins = buildList {
+            primaryBase?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { add(it) }
+            fallbackBase?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { add(it) }
+            if (gatewayUrlProvider == null && transferGatewayUrlsProvider == null) {
+                addAll(CoilImageAuthPolicy.pairedAllowedOrigins(context, liveGatewayUrl.value))
+            }
+        }.distinct()
+        val callClient = CoilImageAuthPolicy.buildOriginScopedClient(
+            baseClient = okHttpClient,
+            allowedOrigins = allowedOrigins,
+            isKnownTailcatLoopback = { targetUrl ->
+                gatewayUrlProvider == null && CoilImageAuthPolicy.isKnownTailcatLoopback(context, targetUrl)
+            },
+            blockHttpsDowngradeRedirect = true
+        )
         fun attemptDownload(url: String): Boolean? {
             return try {
                 val reqBuilder = Request.Builder().url(url).get()
                 spec.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-                val callClient = if (spec.headers.keys.any { it.equals("Authorization", ignoreCase = true) }) {
-                    CoilImageAuthPolicy.buildOriginScopedClient(
-                        baseClient = okHttpClient,
-                        allowedOrigins = listOf(url)
-                    )
-                } else {
-                    okHttpClient
-                }
                 callClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         return if (resp.code >= 500) null else false
@@ -5327,8 +5359,7 @@ class HostApiService(
                 val client = when {
                     fastInteractive && attempt == 0 -> fastTranscriptClient
                     fastInteractive -> fastRetryClient
-                    timeoutSeconds == 30L -> okHttpClient
-                    else -> okHttpClient.newBuilder().readTimeout(timeoutSeconds, TimeUnit.SECONDS).build()
+                    else -> clientForTimeout(timeoutSeconds)
                 }
                 val reqBuilder = Request.Builder()
                     .url("$base$path")
@@ -5361,6 +5392,7 @@ class HostApiService(
                             }
                             throw HostHttpException(resp.code, parseErrorMessage(resp.code, bodyStr))
                         }
+                        runCatching { dev.rokbot.nativeapp.TailcatManager.get().onHealthyTraffic() }
                         bodyStr
                     }
                 } catch (e: IOException) {

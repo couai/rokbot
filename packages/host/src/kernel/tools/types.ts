@@ -304,6 +304,7 @@ export interface ToolRunnerHooks {
     acceptanceCriteria?: string;
     maxRounds?: number;
     maxTokenBudget?: number;
+    signal?: AbortSignal;
   }) => Promise<Record<string, unknown>>;
   toolSpills?: ToolSpillStore;
   backgroundJobs?: BackgroundJobManager;

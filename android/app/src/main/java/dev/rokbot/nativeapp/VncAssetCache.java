@@ -83,7 +83,19 @@ public final class VncAssetCache {
             if (lower.startsWith("transfer-encoding:")) {
                 chunked = lower.contains("chunked");
             } else if (lower.startsWith("content-length:")) {
-                length = Integer.parseInt(lower.substring("content-length:".length()).trim());
+                long parsedLength;
+                try {
+                    parsedLength = Long.parseLong(lower.substring("content-length:".length()).trim());
+                } catch (NumberFormatException nfe) {
+                    throw new IOException("Invalid Content-Length", nfe);
+                }
+                if (parsedLength < 0 || parsedLength > ComputerViewerActivity.MAX_VNC_BODY_BYTES) {
+                    throw new IOException("Invalid or oversized Content-Length: " + parsedLength);
+                }
+                if (length >= 0 && length != (int) parsedLength) {
+                    throw new IOException("Conflicting Content-Length");
+                }
+                length = (int) parsedLength;
             } else if (!lower.startsWith("set-cookie:")) {
                 // A replayed Set-Cookie would bring back an expired viewer ticket.
                 kept.append(line).append("\r\n");
@@ -99,17 +111,26 @@ public final class VncAssetCache {
                 ok && (chunked || length >= 0));
     }
 
-    private static byte[] readBody(InputStream in, int length) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(length, 1024));
+    public static byte[] readBody(InputStream in, int length) throws IOException {
+        if (length < -1 || length > ComputerViewerActivity.MAX_VNC_BODY_BYTES) {
+            throw new IOException("Response body exceeds max size: " + length);
+        }
+        int cap = length < 0 ? ComputerViewerActivity.MAX_VNC_BODY_BYTES : length;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(length > 0 ? Math.min(length, 65536) : 1024);
         byte[] buf = new byte[8192];
-        while (length < 0 || out.size() < length) {
-            int want = length < 0 ? buf.length : Math.min(buf.length, length - out.size());
+        while (out.size() < cap) {
+            int want = Math.min(buf.length, cap - out.size());
             int n = in.read(buf, 0, want);
             if (n == -1) {
                 if (length < 0) break;
                 throw new EOFException("Response body ended early");
             }
-            out.write(buf, 0, n);
+            if (n > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        if (length < 0 && in.read() != -1) {
+            throw new IOException("Response body exceeds max size");
         }
         return out.toByteArray();
     }

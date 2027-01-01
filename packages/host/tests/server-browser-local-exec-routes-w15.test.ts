@@ -545,18 +545,18 @@ describe('W15 Server, Browser, LocalExec & Routes Hardening', () => {
         slim: false,
       }) as never;
 
-    expect(() =>
+    await expect(
       setAgentAvatarBytes(rpcCall('setAgentAvatarBytes', { id: memBotId, pngBase64: Buffer.from('<svg></svg>').toString('base64') })),
-    ).toThrow(/PNG, JPEG, WebP, or GIF/);
+    ).rejects.toThrow(/PNG, JPEG, WebP, or GIF/);
 
-    expect(() =>
+    await expect(
       setAgentAvatarBytes(
         rpcCall('setAgentAvatarBytes', {
           id: memBotId,
           pngBase64: `data:image/svg+xml;base64,${Buffer.from('<svg></svg>').toString('base64')}`,
         }),
       ),
-    ).toThrow(/unsupported image data URI/);
+    ).rejects.toThrow(/unsupported image data URI/);
 
     const validHeaders = [
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]), // PNG
@@ -565,7 +565,9 @@ describe('W15 Server, Browser, LocalExec & Routes Hardening', () => {
       Buffer.concat([Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'ascii')]), // WebP
     ];
     for (const hdr of validHeaders) {
-      const res = setAgentAvatarBytes(rpcCall('setAgentAvatarBytes', { id: memBotId, pngBase64: hdr.toString('base64') })) as {
+      const res = (await setAgentAvatarBytes(
+        rpcCall('setAgentAvatarBytes', { id: memBotId, pngBase64: hdr.toString('base64') }),
+      )) as {
         avatarVersion: number;
       };
       expect(res.avatarVersion).toBeGreaterThan(1);

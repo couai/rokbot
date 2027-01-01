@@ -28,14 +28,21 @@ export async function probeTailcatLink({ binaryPath, link, timeoutMs = 25_000 } 
   try {
     const ready = await new Promise((resolve, reject) => {
       let settled = false;
+      let timer;
+      let rl;
       const done = (fn, arg) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        try {
+          rl?.close();
+        } catch {
+          // ignore
+        }
         fn(arg);
       };
-      const timer = setTimeout(() => done(reject, new Error(withRelayHint('Tailcat forward 探测超时'))), timeoutMs);
-      const rl = readline.createInterface({ input: child.stdout });
+      timer = setTimeout(() => done(reject, new Error(withRelayHint('Tailcat forward 探测超时'))), timeoutMs);
+      rl = readline.createInterface({ input: child.stdout });
       rl.on('line', (line) => {
         try {
           const val = JSON.parse(line);
@@ -80,10 +87,25 @@ export async function probeTailcatLink({ binaryPath, link, timeoutMs = 25_000 } 
       bootId: body?.bootId || null,
     };
   } finally {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // ignore
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const killTimer = setTimeout(() => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+          }
+        } catch {
+          // ignore
+        }
+      }, 1_000);
+      killTimer.unref?.();
+      const clearKillTimer = () => clearTimeout(killTimer);
+      child.once('exit', clearKillTimer);
+      child.once('close', clearKillTimer);
     }
   }
 }

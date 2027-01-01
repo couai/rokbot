@@ -22,25 +22,190 @@ public extension HTTPTransport {
     }
 }
 
-final class RedirectSanitizingSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    static let shared = RedirectSanitizingSessionDelegate()
+public final class RedirectSanitizingSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    public static let shared = RedirectSanitizingSessionDelegate()
 
-    static func sanitizedRedirectRequest(
+    private nonisolated static func normalizedHost(_ rawHost: String?) -> String? {
+        guard var host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let zoneIdx = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIdx])
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host.isEmpty ? nil : host
+    }
+
+    private nonisolated static func isLoopbackIPv4(_ addr: in_addr) -> Bool {
+        let octets = withUnsafeBytes(of: addr.s_addr) { Array($0) }
+        return octets.count == 4 && octets[0] == 127
+    }
+
+    private nonisolated static func isLinkLocalIPv4(_ addr: in_addr) -> Bool {
+        let octets = withUnsafeBytes(of: addr.s_addr) { Array($0) }
+        return octets.count == 4 && octets[0] == 169 && octets[1] == 254
+    }
+
+    private nonisolated static func isPrivateOrReservedIPv4(_ addr: in_addr) -> Bool {
+        let octets = withUnsafeBytes(of: addr.s_addr) { Array($0) }
+        guard octets.count == 4 else { return false }
+        let b0 = octets[0]
+        let b1 = octets[1]
+        if b0 == 0 || b0 == 10 { return true }
+        if b0 == 100 && b1 >= 64 && b1 <= 127 { return true }
+        if b0 == 172 && b1 >= 16 && b1 <= 31 { return true }
+        if b0 == 192 && b1 == 168 { return true }
+        if b0 >= 224 { return true }
+        return false
+    }
+
+    private nonisolated static func parseIPv4(_ host: String) -> in_addr? {
+        var addr = in_addr()
+        guard inet_pton(AF_INET, host, &addr) == 1 || inet_aton(host, &addr) != 0 else { return nil }
+        return addr
+    }
+
+    private nonisolated static func parseIPv6(_ host: String) -> in6_addr? {
+        var addr = in6_addr()
+        guard inet_pton(AF_INET6, host, &addr) == 1 else { return nil }
+        return addr
+    }
+
+    private nonisolated static func isIPv4Mapped(_ bytes: [UInt8]) -> in_addr? {
+        guard bytes.count == 16 else { return nil }
+        let isMapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff
+        let isCompatible = bytes[0..<12].allSatisfy({ $0 == 0 })
+        guard isMapped || isCompatible else {
+            return nil
+        }
+        var v4 = in_addr()
+        withUnsafeMutableBytes(of: &v4.s_addr) { dst in
+            dst[0] = bytes[12]
+            dst[1] = bytes[13]
+            dst[2] = bytes[14]
+            dst[3] = bytes[15]
+        }
+        return v4
+    }
+
+    public nonisolated static func isLoopbackHost(_ rawHost: String?) -> Bool {
+        guard let host = normalizedHost(rawHost) else { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return true
+        }
+        if let v4 = parseIPv4(host) {
+            return isLoopbackIPv4(v4)
+        }
+        if let v6 = parseIPv6(host) {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+                return true
+            }
+            if let mapped = isIPv4Mapped(bytes) {
+                return isLoopbackIPv4(mapped)
+            }
+        }
+        return false
+    }
+
+    public nonisolated static func isLinkLocalOrMetadataHost(_ rawHost: String?) -> Bool {
+        guard let host = normalizedHost(rawHost) else { return false }
+        if let v4 = parseIPv4(host) {
+            return isLinkLocalIPv4(v4)
+        }
+        if let v6 = parseIPv6(host) {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 {
+                return true
+            }
+            if let mapped = isIPv4Mapped(bytes) {
+                return isLinkLocalIPv4(mapped)
+            }
+        }
+        return false
+    }
+
+    public nonisolated static func isPrivateOrReservedNetworkHost(_ rawHost: String?) -> Bool {
+        guard let host = normalizedHost(rawHost) else { return false }
+        if host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || host.hasSuffix(".lan")
+            || host.hasSuffix(".home.arpa") {
+            return true
+        }
+        if let v4 = parseIPv4(host) {
+            return isPrivateOrReservedIPv4(v4)
+        }
+        if let v6 = parseIPv6(host) {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            // Unspecified ::
+            if bytes.allSatisfy({ $0 == 0 }) {
+                return true
+            }
+            // ULA fc00::/7
+            if (bytes[0] & 0xfe) == 0xfc {
+                return true
+            }
+            // Multicast ff00::/8
+            if bytes[0] == 0xff {
+                return true
+            }
+            if let mapped = isIPv4Mapped(bytes) {
+                return isPrivateOrReservedIPv4(mapped)
+            }
+        }
+        return false
+    }
+
+    public static func sanitizedRedirectRequest(
         for task: URLSessionTask,
         response: HTTPURLResponse,
         newRequest request: URLRequest
-    ) -> URLRequest {
+    ) -> URLRequest? {
+        guard let toURL = request.url,
+              let toScheme = toURL.scheme?.lowercased(),
+              (toScheme == "http" || toScheme == "https"),
+              let toHost = toURL.host, !toHost.isEmpty else {
+            return nil
+        }
         let fromURL = task.currentRequest?.url ?? response.url ?? task.originalRequest?.url
-        let toURL = request.url
-        if let fromURL, let toURL, RokBotHTTPClient.urlsMatchOrigin(fromURL, toURL) {
+        if let fromURL, RokBotHTTPClient.urlsMatchOrigin(fromURL, toURL) {
             return request
+        }
+        if let fromURL,
+           fromURL.scheme?.lowercased() == "https",
+           toScheme == "http" {
+            return nil
+        }
+        let fromIsLoopback = fromURL.map { isLoopbackHost($0.host) } ?? false
+        let fromIsLinkLocal = fromURL.map { isLinkLocalOrMetadataHost($0.host) } ?? false
+        let fromIsPrivateOrReserved = fromURL.map {
+            isLoopbackHost($0.host) || isLinkLocalOrMetadataHost($0.host) || isPrivateOrReservedNetworkHost($0.host)
+        } ?? false
+        if isLoopbackHost(toHost) && !fromIsLoopback {
+            return nil
+        }
+        if isLinkLocalOrMetadataHost(toHost) && !fromIsLinkLocal {
+            return nil
+        }
+        if isPrivateOrReservedNetworkHost(toHost) && !fromIsPrivateOrReserved {
+            return nil
         }
         var sanitized = request
         RokBotHTTPClient.stripSensitiveAuthHeaders(from: &sanitized)
         return sanitized
     }
 
-    func urlSession(
+    public func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
@@ -71,6 +236,8 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
             cfg.timeoutIntervalForRequest = 10
             cfg.timeoutIntervalForResource = 60
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
             cfg.waitsForConnectivity = false
         }
         return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
@@ -229,6 +396,7 @@ public actor RokBotHTTPClient {
     private let streamSessionLock = NSLock()
     nonisolated(unsafe) private var streamSession: URLSession?
     var streamSessionFactoryForTesting: (@Sendable () -> URLSession)? = nil
+    var externalAttachmentSessionForTesting: URLSession? = nil
     var maxWorkbenchSSEBufferBytesForTesting: Int? = nil
     var uploadRetryDelaysNsForTesting: [UInt64]? = nil
     public private(set) var lastRouteHeader: String?
@@ -276,6 +444,10 @@ public actor RokBotHTTPClient {
     func setStreamSessionFactoryForTesting(_ factory: (@Sendable () -> URLSession)?) {
         self.streamSessionFactoryForTesting = factory
         resetStreamSession()
+    }
+
+    func setExternalAttachmentSessionForTesting(_ session: URLSession?) {
+        self.externalAttachmentSessionForTesting = session
     }
 
     func setMaxWorkbenchSSEBufferBytesForTesting(_ bytes: Int?) {
@@ -354,21 +526,182 @@ public actor RokBotHTTPClient {
         }
     }
 
-    /// Removes sensitive paired-host auth headers (`Authorization`, `x-rokbot-admin-password`) case-insensitively.
+    /// Removes sensitive paired-host auth/session headers (`Authorization`, `x-rokbot-admin-password`, `Cookie`, `Cookie2`) case-insensitively.
     public nonisolated static func stripSensitiveAuthHeaders(from request: inout URLRequest) {
         guard let fields = request.allHTTPHeaderFields, !fields.isEmpty else { return }
         for key in fields.keys {
             let lower = key.lowercased()
-            if lower == "authorization" || lower == "x-rokbot-admin-password" {
+            if lower == "authorization"
+                || lower == "x-rokbot-admin-password"
+                || lower == "cookie"
+                || lower == "cookie2" {
                 request.setValue(nil, forHTTPHeaderField: key)
             }
         }
+    }
+
+    /// Returns deduplicated paired Host origin URLs across active, direct, and Tailcat paths.
+    public func currentPairedOrigins() -> [URL] {
+        var origins: [URL] = []
+        for candidate in [baseURL, directBaseURL, tailcatBaseURL].compactMap({ $0 }) {
+            if !origins.contains(where: { Self.urlsMatchOrigin($0, candidate) }) {
+                origins.append(candidate)
+            }
+        }
+        return origins
+    }
+
+    /// Actor-isolated helper returning deduplicated paired Host origin URLs for WebView origin pinning.
+    public func pairedOriginURLs() async -> [URL] {
+        currentPairedOrigins()
     }
 
     /// Returns `true` only when `url` matches one of the configured paired Host origins (`baseURL`, `directBaseURL`, `tailcatBaseURL`).
     public func isPairedHostURL(_ url: URL) -> Bool {
         let origins = [baseURL, directBaseURL, tailcatBaseURL].compactMap { $0 }
         return origins.contains { Self.urlsMatchOrigin(url, $0) }
+    }
+
+    /// Shared alias matching `isPairedHostURL(_:)` for origin-pinning call sites.
+    public func isPairedOriginURL(_ url: URL) -> Bool {
+        isPairedHostURL(url)
+    }
+
+    /// Synchronous origin check against a pre-fetched list of paired Host origin URLs.
+    public nonisolated static func isPairedOriginURL(_ url: URL, pairedOrigins: [URL]) -> Bool {
+        pairedOrigins.contains { urlsMatchOrigin(url, $0) }
+    }
+
+    /// Checks whether a WKWebView navigation to `url` is allowed against the paired Host origins
+    /// (allowing `about:blank` and denying any external or mismatched origin even when `pairedOrigins` is empty).
+    public nonisolated static func isAllowedWebViewNavigation(url: URL?, pairedOrigins: [URL]) -> Bool {
+        if pairedOrigins.isEmpty {
+            return WebViewURLPolicy.isAllowedNavigation(url: url, pairedOrigin: nil)
+        }
+        return pairedOrigins.contains { WebViewURLPolicy.isAllowedNavigation(url: url, pairedOrigin: $0) }
+    }
+
+    /// Resolves a relative path or absolute URL only when it targets one of `pairedOrigins`.
+    public nonisolated static func resolvePairedHostURL(
+        _ rawPathOrURL: String,
+        pairedOrigins: [URL],
+        relativeTo base: URL? = nil
+    ) -> URL? {
+        let effectiveBase = base ?? pairedOrigins.first
+        guard let resolved = resolveHTTPURL(rawPathOrURL, relativeTo: effectiveBase),
+              isPairedOriginURL(resolved, pairedOrigins: pairedOrigins) else {
+            return nil
+        }
+        return resolved
+    }
+
+    /// Actor-isolated convenience wrapper for resolving a paired-Host-only URL.
+    public func resolvePairedOriginURL(pathOrUrl: String) -> URL? {
+        Self.resolvePairedHostURL(pathOrUrl, pairedOrigins: currentPairedOrigins(), relativeTo: baseURL)
+    }
+
+    /// Returns `true` only when `url` matches one of `pairedOrigins` AND its standardized path is
+    /// `/plugins/agy-remote`, `/plugins/coding-workbench`, or a subpath under either prefix.
+    public nonisolated static func shouldUsePersistentPluginDataStore(url: URL, pairedOrigins: [URL]) -> Bool {
+        guard isPairedOriginURL(url, pairedOrigins: pairedOrigins) else {
+            return false
+        }
+        let normalizedPath = url.standardized.path
+        return normalizedPath == "/plugins/agy-remote"
+            || normalizedPath.hasPrefix("/plugins/agy-remote/")
+            || normalizedPath == "/plugins/coding-workbench"
+            || normalizedPath.hasPrefix("/plugins/coding-workbench/")
+    }
+
+    /// Resolves a VNC path or URL against `baseURL`/`pairedOrigins` while enforcing origin pinning,
+    /// preserving `%2F`/`%3F`/`%3D`/`%26` percent encoding, and enforcing required VNC query flags.
+    public nonisolated static func resolveVncURL(
+        baseURL: URL?,
+        pairedOrigins: [URL]? = nil,
+        path: String,
+        viewOnly: Bool = true
+    ) -> URL? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("//"),
+              !trimmed.hasPrefix("\\\\") else {
+            return nil
+        }
+
+        var effectiveOrigins: [URL] = []
+        for candidate in (pairedOrigins ?? []) + [baseURL].compactMap({ $0 }) {
+            if !effectiveOrigins.contains(where: { urlsMatchOrigin($0, candidate) }) {
+                effectiveOrigins.append(candidate)
+            }
+        }
+        guard !effectiveOrigins.isEmpty else { return nil }
+
+        let resolved: URL?
+        if let direct = URL(string: trimmed), let scheme = direct.scheme {
+            let lowerScheme = scheme.lowercased()
+            guard lowerScheme == "http" || lowerScheme == "https" else {
+                return nil
+            }
+            resolved = direct
+        } else {
+            if let comps = URLComponents(string: trimmed), (comps.scheme != nil || comps.host != nil) {
+                return nil
+            }
+            guard let anchorBase = baseURL ?? effectiveOrigins.first else {
+                return nil
+            }
+            let normalized = trimmed.hasPrefix("/") ? trimmed : "/" + trimmed
+            resolved = URL(string: normalized, relativeTo: anchorBase)?.absoluteURL
+        }
+
+        guard let url = resolved,
+              isAllowedWebViewNavigation(url: url, pairedOrigins: effectiveOrigins),
+              url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" else {
+            return nil
+        }
+
+        let raw = url.absoluteString
+        let isHttp = url.scheme?.lowercased() == "http"
+
+        let fragParts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let beforeFrag = String(fragParts[0])
+        let fragment = fragParts.count > 1 ? "#" + String(fragParts[1]) : ""
+
+        let queryParts = beforeFrag.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let basePart = String(queryParts[0])
+        let rawQuery = queryParts.count > 1 ? String(queryParts[1]) : ""
+
+        var keptParams: [String] = []
+        if !rawQuery.isEmpty {
+            for partSub in rawQuery.split(separator: "&", omittingEmptySubsequences: true) {
+                let part = String(partSub)
+                let eqIdx = part.firstIndex(of: "=")
+                let key = eqIdx.map { String(part[..<$0]) } ?? part
+                if key == "autoconnect" || key == "reconnect" || key == "resize" || key == "view_only" {
+                    continue
+                }
+                if isHttp, key == "encrypt", let eqIdx {
+                    let val = String(part[part.index(after: eqIdx)...]).lowercased()
+                    if val == "1" || val == "true" {
+                        keptParams.append("encrypt=0")
+                        continue
+                    }
+                }
+                keptParams.append(part)
+            }
+        }
+
+        keptParams.append("autoconnect=true")
+        keptParams.append("reconnect=true")
+        keptParams.append("resize=scale")
+        keptParams.append("view_only=\(viewOnly ? "true" : "false")")
+
+        let rebuilt = basePart + "?" + keptParams.joined(separator: "&") + fragment
+        guard let finalURL = URL(string: rebuilt) ?? Optional(url),
+              isAllowedWebViewNavigation(url: finalURL, pairedOrigins: effectiveOrigins) else {
+            return nil
+        }
+        return finalURL
     }
 
     private func authHeadersIfPaired(for url: URL) -> [String: String] {
@@ -394,11 +727,13 @@ public actor RokBotHTTPClient {
     public nonisolated static func hostCacheKey(for base: URL?) -> String {
         guard let base else { return "default" }
         let host = (base.host ?? "").lowercased()
+        if host.isEmpty { return "default" }
         if host == "127.0.0.1" || host == "localhost" || host == "::1" {
             // Stable across ephemeral local Tailcat loopback port changes.
             return "tailcat-local"
         }
-        return "\(base.scheme ?? "https")://\(host)\(base.port.map { ":\($0)" } ?? "")"
+        let scheme = (base.scheme ?? "https").lowercased()
+        return "\(scheme)://\(host)\(base.port.map { ":\($0)" } ?? "")"
     }
 
     private func syncCachedHostKey() {
@@ -446,6 +781,8 @@ public actor RokBotHTTPClient {
             cfg.timeoutIntervalForRequest = 3600
             cfg.timeoutIntervalForResource = 0
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
             cfg.waitsForConnectivity = false
             created = URLSession(
                 configuration: cfg,
@@ -1638,8 +1975,88 @@ public actor RokBotHTTPClient {
         return (decoded, total, mime)
     }
 
+    private static let externalAttachmentSession: URLSession = {
+        let cfg = ChatViewModel.ProgressiveImageFetchPolicy.makeFallbackSessionConfiguration()
+        return URLSession(
+            configuration: cfg,
+            delegate: ChatViewModel.LinkPreviewSessionDelegate.shared,
+            delegateQueue: nil
+        )
+    }()
+
+    /// Validates whether an attachment URL is either a paired Host origin or a safe public external HTTP(S) URL.
+    public func isAllowedAttachmentURL(_ url: URL) -> Bool {
+        if isPairedHostURL(url) {
+            return true
+        }
+        guard ChatViewModel.isAllowedLinkPreviewURL(url) else {
+            return false
+        }
+        if !(transport is URLSessionTransport) && externalAttachmentSessionForTesting == nil {
+            return true
+        }
+        return ChatViewModel.resolvesToAllowedPublicAddress(url)
+    }
+
+    private func activeExternalAttachmentSession() -> URLSession {
+        externalAttachmentSessionForTesting ?? Self.externalAttachmentSession
+    }
+
+    private func fetchExternalData(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let session = activeExternalAttachmentSession()
+        let taskDelegate: (any URLSessionTaskDelegate)? = session.delegate == nil
+            ? ChatViewModel.LinkPreviewSessionDelegate.shared
+            : nil
+        let (data, response) = try await session.data(for: request, delegate: taskDelegate)
+        guard let httpResp = response as? HTTPURLResponse else {
+            throw RokBotError.invalidResponse("Non-HTTP response")
+        }
+        return (data, httpResp)
+    }
+
+    private func downloadExternalURL(_ request: URLRequest, to partURL: URL) async throws -> HTTPURLResponse {
+        let session = activeExternalAttachmentSession()
+        let taskDelegate: (any URLSessionTaskDelegate)? = session.delegate == nil
+            ? ChatViewModel.LinkPreviewSessionDelegate.shared
+            : nil
+        let (tempURL, response) = try await session.download(for: request, delegate: taskDelegate)
+        guard let httpResp = response as? HTTPURLResponse else {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw RokBotError.invalidResponse("Non-HTTP response")
+        }
+        guard (200...299).contains(httpResp.statusCode) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return httpResp
+        }
+        let fm = FileManager.default
+        let dir = partURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: partURL.path) {
+                try? fm.removeItem(at: partURL)
+            }
+            try fm.moveItem(at: tempURL, to: partURL)
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+        return httpResp
+    }
+
     public func fetchHTTPBytes(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let req = rewriteBaseIfNeeded(request)
+        var req = rewriteBaseIfNeeded(request)
+        guard let effectiveURL = req.url else {
+            throw RokBotError.invalidURL("Missing request URL")
+        }
+        if !isPairedHostURL(effectiveURL) {
+            guard isAllowedAttachmentURL(effectiveURL) else {
+                throw RokBotError.invalidURL("Blocked disallowed external URL")
+            }
+            Self.stripSensitiveAuthHeaders(from: &req)
+            if transport is URLSessionTransport || externalAttachmentSessionForTesting != nil {
+                return try await fetchExternalData(req)
+            }
+        }
         return try await transport.data(for: req)
     }
 
@@ -1654,17 +2071,31 @@ public actor RokBotHTTPClient {
            let attrs = try? fm.attributesOfItem(atPath: destinationURL.path),
            let size = (attrs[.size] as? NSNumber)?.int64Value,
            size > 0 {
+            TemporaryAttachmentCachePruner.touch(destinationURL)
+            TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [destinationURL])
             return (destinationURL, 200, nil)
         }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
         req = rewriteBaseIfNeeded(req)
-        if let effectiveURL = req.url, !isPairedHostURL(effectiveURL) {
+        guard let effectiveURL = req.url else {
+            throw RokBotError.invalidURL("Missing download URL")
+        }
+        let isExternal = !isPairedHostURL(effectiveURL)
+        if isExternal {
+            guard isAllowedAttachmentURL(effectiveURL) else {
+                throw RokBotError.invalidURL("Blocked disallowed external URL")
+            }
             Self.stripSensitiveAuthHeaders(from: &req)
         }
         let part = destinationURL.appendingPathExtension("part-\(UUID().uuidString.prefix(8))")
         defer { try? fm.removeItem(at: part) }
-        let httpResp = try await transport.download(for: req, to: part)
+        let httpResp: HTTPURLResponse
+        if isExternal && (transport is URLSessionTransport || externalAttachmentSessionForTesting != nil) {
+            httpResp = try await downloadExternalURL(req, to: part)
+        } else {
+            httpResp = try await executeDownload(req, to: part)
+        }
         let contentType = httpResp.value(forHTTPHeaderField: "Content-Type")
         guard (200...299).contains(httpResp.statusCode) else {
             return (destinationURL, httpResp.statusCode, contentType)
@@ -1680,6 +2111,7 @@ public actor RokBotHTTPClient {
             try? fm.removeItem(at: destinationURL)
         }
         try fm.moveItem(at: part, to: destinationURL)
+        TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [destinationURL])
         return (destinationURL, httpResp.statusCode, contentType)
     }
 
@@ -1707,7 +2139,10 @@ public actor RokBotHTTPClient {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
-        if (lower.hasPrefix("http://") || lower.hasPrefix("https://")), let direct = URL(string: trimmed) {
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            guard let direct = URL(string: trimmed), isAllowedAttachmentURL(direct) else {
+                return nil
+            }
             return (direct, authHeadersIfPaired(for: direct))
         }
         let kind = TranscriptNormaliser.inferAttachmentKind(mime: att.mimeType, filename: att.name)
@@ -1760,16 +2195,23 @@ public actor RokBotHTTPClient {
         if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
            let size = attrs[.size] as? NSNumber,
            size.int64Value > 0 {
+            TemporaryAttachmentCachePruner.touch(dest)
+            TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [dest])
             return dest
         }
 
         // Fast streaming path via transport.download(for:to:) when HTTP stream endpoint is supported or URL is direct HTTP(S).
-        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://"),
-           let directURL = URL(string: trimmed) {
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+            guard let directURL = URL(string: trimmed), isAllowedAttachmentURL(directURL) else {
+                throw RokBotError.invalidURL("Blocked disallowed attachment URL")
+            }
             let headers = authHeadersIfPaired(for: directURL)
             if let res = try? await downloadURLToTempFile(url: directURL, headers: headers, destinationURL: dest, timeout: 90),
                (200...299).contains(res.statusCode) {
                 return res.url
+            }
+            if !isPairedHostURL(directURL) {
+                throw RokBotError.network("Failed to download external attachment")
             }
         } else if await supportsAttachmentStream(agentId: agentId, path: trimmed),
                   let streamURL = attachmentStreamURL(agentId: agentId, path: trimmed, download: true) {
@@ -1803,6 +2245,7 @@ public actor RokBotHTTPClient {
                 if offset > 0 {
                     try? FileManager.default.removeItem(at: dest)
                     try FileManager.default.moveItem(at: part, to: dest)
+                    TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [dest])
                     return dest
                 }
             } catch {
@@ -1819,21 +2262,53 @@ public actor RokBotHTTPClient {
             "path": .string(path),
         ]), timeout: 15)
         guard let streamPath = json["streamUrl"]?.text, !streamPath.isEmpty,
-              let base = await currentBaseURL(),
-              let resolved = URL(string: streamPath, relativeTo: base)?.absoluteURL else {
+              let resolved = resolveRelativeURL(streamPath) else {
             return nil
         }
         return (resolved, json["exp"]?.double)
     }
 
-    public func resolveRelativeURL(_ rawPath: String) -> URL? {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    public nonisolated static func resolveHTTPURL(_ rawPathOrURL: String, relativeTo base: URL?) -> URL? {
+        let trimmed = rawPathOrURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-            return URL(string: trimmed)
+        if trimmed.hasPrefix("//") || trimmed.hasPrefix("\\\\") {
+            return nil
         }
-        guard let base = baseURL else { return nil }
-        return URL(string: trimmed, relativeTo: base)?.absoluteURL
+        if let parsed = URL(string: trimmed), let scheme = parsed.scheme {
+            let lowerScheme = scheme.lowercased()
+            guard lowerScheme == "http" || lowerScheme == "https",
+                  let host = parsed.host, !host.isEmpty else {
+                return nil
+            }
+            if let comps = URLComponents(url: parsed, resolvingAgainstBaseURL: false) {
+                guard let cScheme = comps.scheme?.lowercased(),
+                      (cScheme == "http" || cScheme == "https"),
+                      let cHost = comps.host, !cHost.isEmpty else {
+                    return nil
+                }
+            }
+            return parsed
+        }
+        if let comps = URLComponents(string: trimmed) {
+            if comps.scheme != nil || comps.host != nil {
+                return nil
+            }
+        }
+        guard let base,
+              let baseScheme = base.scheme?.lowercased(),
+              (baseScheme == "http" || baseScheme == "https"),
+              let resolved = URL(string: trimmed, relativeTo: base)?.absoluteURL,
+              let resolvedScheme = resolved.scheme?.lowercased(),
+              (resolvedScheme == "http" || resolvedScheme == "https"),
+              let resolvedHost = resolved.host, !resolvedHost.isEmpty,
+              Self.urlsMatchOrigin(resolved, base) else {
+            return nil
+        }
+        return resolved
+    }
+
+    public func resolveRelativeURL(_ rawPath: String) -> URL? {
+        Self.resolveHTTPURL(rawPath, relativeTo: baseURL)
     }
 
     public func issueVoiceMemoStreamTicket(agentId: String, entryId: String) async throws -> URL? {
@@ -2987,13 +3462,15 @@ public actor RokBotHTTPClient {
         if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
            let size = (attrs[.size] as? NSNumber)?.int64Value,
            size > 0 {
+            TemporaryAttachmentCachePruner.touch(dest)
+            TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [dest])
             return dest
         }
         let path = "/local/files/content?agentId=\(urlQueryValueEscaped(agentId))&name=\(urlQueryValueEscaped(name))"
         let req = try buildRequest(method: "GET", path: path, body: nil, timeout: 90)
         let part = dest.appendingPathExtension("part-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: part) }
-        let httpResp = try await transport.download(for: req, to: part)
+        let httpResp = try await executeDownload(req, to: part)
         guard (200...299).contains(httpResp.statusCode) else {
             throw RokBotError.httpStatus(httpResp.statusCode, RokBotError.defaultMessage(for: httpResp.statusCode))
         }
@@ -3003,6 +3480,7 @@ public actor RokBotHTTPClient {
             try? FileManager.default.removeItem(at: dest)
         }
         try FileManager.default.moveItem(at: part, to: dest)
+        TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [dest])
         return dest
     }
 
@@ -4283,11 +4761,7 @@ public actor RokBotHTTPClient {
     }
 
     public func resolveAbsoluteURL(pathOrUrl: String) -> URL? {
-        if let abs = URL(string: pathOrUrl), abs.scheme != nil {
-            return abs
-        }
-        guard let baseURL else { return nil }
-        return URL(string: pathOrUrl, relativeTo: baseURL)?.absoluteURL
+        Self.resolveHTTPURL(pathOrUrl, relativeTo: baseURL)
     }
 
     // MARK: - Memory v2 (/local/memory*)
@@ -4546,7 +5020,7 @@ public actor RokBotHTTPClient {
         guard let effectiveBase = base ?? baseURL else {
             throw RokBotError.invalidURL("Host URL not configured")
         }
-        guard let url = URL(string: path, relativeTo: effectiveBase)?.absoluteURL else {
+        guard let url = Self.resolveHTTPURL(path, relativeTo: effectiveBase) else {
             throw RokBotError.invalidURL(path)
         }
         var req = URLRequest(url: url, timeoutInterval: timeout)
@@ -4570,17 +5044,114 @@ public actor RokBotHTTPClient {
         return req
     }
 
+    func rewrittenRequestForTesting(_ request: URLRequest, from oldBase: URL, to newBase: URL) -> URLRequest? {
+        rewrittenRequest(request, from: oldBase, to: newBase)
+    }
+
     private func rewrittenRequest(_ request: URLRequest, from oldBase: URL, to newBase: URL) -> URLRequest? {
-        guard let url = request.url else { return nil }
-        let oldPrefix = oldBase.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let full = url.absoluteString
-        guard full.hasPrefix(oldPrefix) else { return nil }
-        let suffix = String(full.dropFirst(oldPrefix.count))
-        let newPrefix = newBase.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let nextURL = URL(string: newPrefix + suffix) else { return nil }
+        guard let url = request.url,
+              Self.urlsMatchOrigin(url, oldBase),
+              var urlComps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let newComps = URLComponents(url: newBase, resolvingAgainstBaseURL: false),
+              let newScheme = newComps.scheme,
+              let newHost = newComps.host else {
+            return nil
+        }
+        urlComps.scheme = newScheme
+        urlComps.host = newHost
+        urlComps.port = newComps.port
+        urlComps.user = nil
+        urlComps.password = nil
+        let basePath = newComps.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let oldBasePath = URLComponents(url: oldBase, resolvingAgainstBaseURL: false)?
+            .percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        var relPath = urlComps.percentEncodedPath
+        if !oldBasePath.isEmpty {
+            let oldPrefix = "/" + oldBasePath
+            if relPath == oldPrefix {
+                relPath = ""
+            } else if relPath.hasPrefix(oldPrefix + "/") {
+                relPath = String(relPath.dropFirst(oldPrefix.count))
+            }
+        }
+        if !basePath.isEmpty {
+            if relPath.isEmpty {
+                urlComps.percentEncodedPath = "/" + basePath
+            } else if relPath.hasPrefix("/") {
+                urlComps.percentEncodedPath = "/" + basePath + relPath
+            } else {
+                urlComps.percentEncodedPath = "/" + basePath + "/" + relPath
+            }
+        } else if !oldBasePath.isEmpty {
+            if relPath.isEmpty {
+                urlComps.percentEncodedPath = "/"
+            } else if relPath.hasPrefix("/") {
+                urlComps.percentEncodedPath = relPath
+            } else {
+                urlComps.percentEncodedPath = "/" + relPath
+            }
+        }
+        guard let nextURL = urlComps.url else { return nil }
         var copy = request
         copy.url = nextURL
         return copy
+    }
+
+    private func executeDownload(
+        _ request: URLRequest,
+        to partURL: URL,
+        suppressUnauthorizedHook: Bool = false
+    ) async throws -> HTTPURLResponse {
+        let activeTailcat = tailcatBaseURL
+        let fallbackDirect = directBaseURL
+        let http: HTTPURLResponse
+        do {
+            http = try await transport.download(for: request, to: partURL)
+        } catch is CancellationError {
+            throw RokBotError.cancelled
+        } catch {
+            if let tc = activeTailcat,
+               let direct = fallbackDirect,
+               direct != tc,
+               let fallbackReq = rewrittenRequest(request, from: tc, to: direct) {
+                self.tailcatBaseURL = nil
+                self.baseURL = direct
+                syncCachedHostKey()
+                let handler = self.onTailcatFallback
+                Task { await handler?() }
+                let method = (request.httpMethod ?? "GET").uppercased()
+                let isIdempotent = method == "GET" || method == "HEAD"
+                let isConnectRefused = (error as? URLError)?.code == .cannotConnectToHost
+                if isIdempotent || isConnectRefused {
+                    try? FileManager.default.removeItem(at: partURL)
+                    do {
+                        let fbHttp = try await transport.download(for: fallbackReq, to: partURL)
+                        return handleDownloadResponse(fbHttp, requestURL: fallbackReq.url, suppressUnauthorizedHook: suppressUnauthorizedHook)
+                    } catch is CancellationError {
+                        throw RokBotError.cancelled
+                    } catch let fbErr {
+                        throw RokBotError.network(fbErr.localizedDescription)
+                    }
+                }
+            }
+            throw RokBotError.network(error.localizedDescription)
+        }
+        return handleDownloadResponse(http, requestURL: request.url, suppressUnauthorizedHook: suppressUnauthorizedHook)
+    }
+
+    private func handleDownloadResponse(
+        _ http: HTTPURLResponse,
+        requestURL: URL?,
+        suppressUnauthorizedHook: Bool
+    ) -> HTTPURLResponse {
+        if let route = http.value(forHTTPHeaderField: "X-RokBot-Route")?.lowercased() {
+            lastRouteHeader = route
+        }
+        let isPairedTarget = requestURL.map { isPairedHostURL($0) } ?? false
+        if http.statusCode == 401 && isPairedTarget && !suppressUnauthorizedHook {
+            Task { await onUnauthorized?() }
+        }
+        return http
     }
 
     private func execute(
@@ -5237,5 +5808,248 @@ public struct HostUpdatesConfigResponse: Sendable, Equatable {
             }
         }
         self.platforms = map
+    }
+}
+
+/// Bounded TTL and total-byte pruner for cached attachment/preview temp files in `temporaryDirectory`.
+public enum TemporaryAttachmentCachePruner {
+    public static let managedPrefixes = ["rokbot_att_", "rokbot_lib_", "rokbot_aud_", "ql_"]
+    public static let defaultMaxAgeSeconds: TimeInterval = 24 * 60 * 60
+    public static let defaultMaxTotalBytes: Int64 = 128 * 1024 * 1024
+    public static let defaultLowWaterBytes: Int64 = 96 * 1024 * 1024
+
+    private static let stateLock = NSLock()
+    nonisolated(unsafe) private static var lastPruneDate: Date? = nil
+    nonisolated(unsafe) private static var isPruning: Bool = false
+    private static let minPruneIntervalSeconds: TimeInterval = 30
+
+    public static func isManagedTempFilename(_ filename: String) -> Bool {
+        managedPrefixes.contains { filename.hasPrefix($0) }
+    }
+
+    /// Builds a managed temporary filename for downloaded attachment videos so `TemporaryAttachmentCachePruner`
+    /// bounds their retention and size under the `rokbot_att_` prefix.
+    public static func managedVideoTempFilename(digest: String, name: String) -> String {
+        let trimmed = name.replacingOccurrences(of: "/", with: "_")
+        let safeName = (trimmed.isEmpty || trimmed == "." || trimmed == "..") ? "video.mp4" : trimmed
+        return "rokbot_att_vid_\(digest.prefix(20))_\(safeName)"
+    }
+
+    public static func touch(_ url: URL, at date: Date = Date()) {
+        try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    }
+
+    public static func schedulePruneIfNeeded(
+        directory: URL = FileManager.default.temporaryDirectory,
+        excluding: [URL] = []
+    ) {
+        let now = Date()
+        let shouldStart: Bool = stateLock.withLock {
+            if isPruning { return false }
+            if let last = lastPruneDate, now.timeIntervalSince(last) < minPruneIntervalSeconds {
+                return false
+            }
+            isPruning = true
+            lastPruneDate = now
+            return true
+        }
+        guard shouldStart else { return }
+        let excludedSet = Set(excluding.map { $0.standardizedFileURL })
+        Task.detached(priority: .utility) {
+            defer {
+                stateLock.withLock { isPruning = false }
+            }
+            _ = pruneNow(in: directory, now: now, excluding: excludedSet)
+        }
+    }
+
+    @discardableResult
+    public static func pruneNow(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        maxAge: TimeInterval = defaultMaxAgeSeconds,
+        maxTotalBytes: Int64 = defaultMaxTotalBytes,
+        lowWaterBytes: Int64 = defaultLowWaterBytes,
+        now: Date = Date(),
+        excluding: Set<URL> = []
+    ) -> Int {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [
+            .isRegularFileKey,
+            .fileSizeKey,
+            .contentModificationDateKey,
+            .creationDateKey,
+        ]
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
+        ) else {
+            return 0
+        }
+
+        let excludedPaths = Set(excluding.map { $0.standardizedFileURL.path })
+        let effectiveLowWater = max(0, min(lowWaterBytes, maxTotalBytes))
+        var removedCount = 0
+        var survivors: [(url: URL, size: Int64, mtime: Date)] = []
+        var totalBytes: Int64 = 0
+
+        for url in urls {
+            let name = url.lastPathComponent
+            guard isManagedTempFilename(name) else { continue }
+            let stdPath = url.standardizedFileURL.path
+            if excludedPaths.contains(stdPath) { continue }
+            guard let vals = try? url.resourceValues(forKeys: Set(keys)),
+                  vals.isRegularFile == true else {
+                continue
+            }
+            let size = Int64(vals.fileSize ?? 0)
+            let mtime = vals.contentModificationDate ?? vals.creationDate ?? Date.distantPast
+            let age = now.timeIntervalSince(mtime)
+
+            // Leave very recent in-flight `.part` downloads alone unless stale (> 1h).
+            if (name.hasSuffix(".part") || name.contains(".part-")) && age < 3600 {
+                continue
+            }
+
+            if maxAge >= 0 && age > maxAge {
+                if (try? fm.removeItem(at: url)) != nil {
+                    removedCount += 1
+                    continue
+                }
+            }
+
+            survivors.append((url: url, size: size, mtime: mtime))
+            totalBytes += size
+        }
+
+        if totalBytes > maxTotalBytes {
+            survivors.sort { $0.mtime < $1.mtime }
+            for entry in survivors {
+                if totalBytes <= effectiveLowWater { break }
+                if (try? fm.removeItem(at: entry.url)) != nil {
+                    totalBytes -= entry.size
+                    removedCount += 1
+                }
+            }
+        }
+
+        return removedCount
+    }
+
+    @discardableResult
+    public static func clearAll(
+        in directory: URL = FileManager.default.temporaryDirectory
+    ) -> Int {
+        stateLock.withLock {
+            lastPruneDate = nil
+        }
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey]
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
+        ) else {
+            return 0
+        }
+        var removedCount = 0
+        for url in urls {
+            guard isManagedTempFilename(url.lastPathComponent) else { continue }
+            guard let vals = try? url.resourceValues(forKeys: Set(keys)),
+                  vals.isRegularFile == true else {
+                continue
+            }
+            if (try? fm.removeItem(at: url)) != nil {
+                removedCount += 1
+            }
+        }
+        return removedCount
+    }
+}
+
+public extension WebViewURLPolicy {
+    /// Validates and sanitizes an external browser URL (e.g., Canvas "Open in Safari"):
+    /// requires `http` or `https` with a non-empty host, rejects embedded userinfo,
+    /// and strips any `ticket` query parameter before external handoff.
+    static func safeExternalBrowserURL(_ url: URL?) -> URL? {
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return nil
+        }
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: true),
+           comps.user != nil || comps.password != nil || (comps.host?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            return nil
+        }
+        let sanitized = externalSanitizedURL(url)
+        guard let sanitizedScheme = sanitized.scheme?.lowercased(),
+              sanitizedScheme == "http" || sanitizedScheme == "https",
+              sanitized.user == nil,
+              sanitized.password == nil,
+              let sanitizedHost = sanitized.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sanitizedHost.isEmpty else {
+            return nil
+        }
+        return sanitized
+    }
+
+    /// Validates an Apple OTA `itms-services://` manifest install URL:
+    /// requires scheme `itms-services`, no userinfo, and a single valid `https` `url=` query parameter
+    /// pointing to a non-userinfo host.
+    static func safeITMSServicesURL(_ url: URL?) -> URL? {
+        guard let url,
+              url.scheme?.lowercased() == "itms-services",
+              url.user == nil,
+              url.password == nil,
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              comps.user == nil,
+              comps.password == nil,
+              let items = comps.queryItems else {
+            return nil
+        }
+        let urlItems = items.filter { $0.name.lowercased() == "url" }
+        guard urlItems.count == 1,
+              let rawManifest = urlItems[0].value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawManifest.isEmpty,
+              let manifestURL = URL(string: rawManifest),
+              let safeManifest = safeExternalBrowserURL(manifestURL),
+              safeManifest.scheme?.lowercased() == "https" else {
+            return nil
+        }
+        if safeManifest.absoluteString != manifestURL.absoluteString {
+            comps.queryItems = items.map { item in
+                if item.name.lowercased() == "url" {
+                    return URLQueryItem(name: item.name, value: safeManifest.absoluteString)
+                }
+                return item
+            }
+            return comps.url ?? url
+        }
+        return url
+    }
+
+    /// Validates the update target URL for `UpdatesSettingsView`.
+    /// When `provisioned` is true and `itmsServicesUrl` is non-empty, it must pass `safeITMSServicesURL`
+    /// (failing closed rather than falling back to `downloadUrl`). Otherwise validates `downloadUrl`
+    /// with `safeExternalBrowserURL`.
+    static func safeAppUpdateTargetURL(
+        provisioned: Bool,
+        itmsServicesUrl: String?,
+        downloadUrl: String?
+    ) -> URL? {
+        if provisioned,
+           let rawITMS = itmsServicesUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawITMS.isEmpty {
+            return safeITMSServicesURL(URL(string: rawITMS))
+        }
+        guard let rawDownload = downloadUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawDownload.isEmpty else {
+            return nil
+        }
+        return safeExternalBrowserURL(URL(string: rawDownload))
     }
 }

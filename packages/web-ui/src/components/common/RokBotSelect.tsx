@@ -6,6 +6,7 @@ export interface RokBotSelectOption {
   value: string;
   label: string;
   subtitle?: string;
+  disabled?: boolean;
 }
 
 export const RokBotSelect: React.FC<{
@@ -84,8 +85,9 @@ export const RokBotSelect: React.FC<{
 
   useEffect(() => {
     if (!open) return;
-    const selIdx = filtered.findIndex((opt) => opt.value === value);
-    setActiveIdx(selIdx >= 0 ? selIdx : filtered.length > 0 ? 0 : -1);
+    const selIdx = filtered.findIndex((opt) => opt.value === value && !opt.disabled);
+    const firstEnabledIdx = filtered.findIndex((opt) => !opt.disabled);
+    setActiveIdx(selIdx >= 0 ? selIdx : firstEnabledIdx);
   }, [open, filtered, value]);
 
   useEffect(() => {
@@ -112,13 +114,28 @@ export const RokBotSelect: React.FC<{
         setQuery('');
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setActiveIdx((prev) => (filtered.length === 0 ? -1 : (prev + 1) % filtered.length));
+        setActiveIdx((prev) => {
+          if (filtered.length === 0) return -1;
+          for (let step = 1; step <= filtered.length; step += 1) {
+            const next = (Math.max(prev, -1) + step) % filtered.length;
+            if (!filtered[next]?.disabled) return next;
+          }
+          return prev;
+        });
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setActiveIdx((prev) => (filtered.length === 0 ? -1 : (prev - 1 + filtered.length) % filtered.length));
+        setActiveIdx((prev) => {
+          if (filtered.length === 0) return -1;
+          for (let step = 1; step <= filtered.length; step += 1) {
+            const next = ((prev < 0 ? 0 : prev) - step + filtered.length) % filtered.length;
+            if (!filtered[next]?.disabled) return next;
+          }
+          return prev;
+        });
       } else if (e.key === 'Enter' && activeIdx >= 0 && activeIdx < filtered.length) {
         e.preventDefault();
         const opt = filtered[activeIdx]!;
+        if (opt.disabled) return;
         onChange(opt.value);
         setOpen(false);
         setQuery('');
@@ -206,24 +223,32 @@ export const RokBotSelect: React.FC<{
                 filtered.map((opt, idx) => {
                   const selected = opt.value === value;
                   const active = idx === activeIdx;
+                  const isDisabled = Boolean(opt.disabled);
                   return (
                     <button
                       key={opt.value}
                       type="button"
                       role="option"
+                      disabled={isDisabled}
+                      aria-disabled={isDisabled ? 'true' : undefined}
                       aria-selected={selected}
-                      onMouseEnter={() => setActiveIdx(idx)}
+                      onMouseEnter={() => {
+                        if (!isDisabled) setActiveIdx(idx);
+                      }}
                       onClick={() => {
+                        if (isDisabled) return;
                         onChange(opt.value);
                         setOpen(false);
                         setQuery('');
                       }}
-                      className={`w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2 text-left text-[13px] cursor-pointer transition ${
-                        selected
-                          ? 'bg-[#F0F1F4] dark:bg-[#2C2C34] font-semibold text-[var(--rok-text-primary)]'
-                          : active
-                            ? 'bg-[#F6F6F8] dark:bg-[#26262C] text-[var(--rok-text-primary)]'
-                            : 'text-[var(--rok-text-primary)] hover:bg-[#F6F6F8] dark:hover:bg-[#26262C]'
+                      className={`w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2 text-left text-[13px] transition ${
+                        isDisabled
+                          ? 'opacity-45 cursor-not-allowed text-[var(--rok-text-muted)]'
+                          : selected
+                            ? 'bg-[#F0F1F4] dark:bg-[#2C2C34] font-semibold text-[var(--rok-text-primary)] cursor-pointer'
+                            : active
+                              ? 'bg-[#F6F6F8] dark:bg-[#26262C] text-[var(--rok-text-primary)] cursor-pointer'
+                              : 'text-[var(--rok-text-primary)] hover:bg-[#F6F6F8] dark:hover:bg-[#26262C] cursor-pointer'
                       }`}
                     >
                       <span className="min-w-0">

@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.14 · iOS v0.3.0 (Build 72) · Cloud Box v0.3.14</span>
+            <span class="cl-date">2027-01-01</span>
+          </div>
+          <ul>
+            <li><strong>Routine 无人值守策略、Owner 级 <code>allow-all</code> 与 MCP 按 Bot 隔离（#751、#753、#754）</strong>：在 Web、Android 与 iOS 开放 Routine <code>unattendedPolicy</code> 配置与风险提示，支持 Bot 拥有者按运行时角色边界配置 <code>allow-all</code> 及三档 <code>extraAllowedTools</code>；MCP 请求透传 <code>X-RokBot-Agent-Id</code> 并按 Bot 隔离有状态会话。</li>
+            <li><strong>Hindsight 与外部记忆可靠性全面修复（#759、#765、#768、#773、#774）</strong>：默认关闭 Hindsight bank <code>enable_observations</code> 并增加召回去重兜底，写路径新增独立 <code>retainTimeoutMs</code>（默认 <code>60000</code> ms），修复 retain/recall schema 与 <code>document_id</code> 删除，按操作隔离熔断器与每 bank 超时，在 Dream 整合与抽取期间传播 <code>forget</code>/<code>retain</code>，并支持删除拥有者清理 bank 与内网访问开关。</li>
+            <li><strong>结构化 VNC 状态页、<code>agent-notes</code> 插件与全端安全加固（#750、#752、#755、#762、#766）</strong>：修复内置 <code>agent-notes</code> 插件并升级 VNC 兜底状态与重试体验；全面加固多租户 RBAC、KV 前缀稳定性、沙箱 CSP/Origin 隔离、<code>local-exec</code> 解析、CUA 边界、移动端 WebView/链接策略、语音生命周期、Tailcat 恢复及 Cloud Box 容器执行防护。</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.13 · iOS v0.3.0 (Build 71) · Box / Tailcat v0.3.13</span>
             <span class="cl-date">2027-01-01</span>
           </div>

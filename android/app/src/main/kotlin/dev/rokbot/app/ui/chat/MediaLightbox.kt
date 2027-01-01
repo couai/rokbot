@@ -101,6 +101,7 @@ import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
+import dev.rokbot.app.CoilImageAuthPolicy
 import dev.rokbot.app.RokBotApp
 import dev.rokbot.app.data.local.MediaDiskCache
 import dev.rokbot.app.data.remote.AttachmentChunkDataSource
@@ -354,6 +355,22 @@ val LocalLightboxActionBridge = compositionLocalOf<LightboxActionBridge?> { null
 private val lightboxHttpClient: OkHttpClient
     get() = RokBotApp.instance.okHttpClient
 
+internal fun buildLightboxOriginScopedClient(
+    context: Context,
+    baseClient: OkHttpClient = lightboxHttpClient,
+    extraOrigins: List<String?> = listOf(runCatching { RokBotApp.instance.apiService.currentGatewayUrl() }.getOrNull())
+): OkHttpClient {
+    val allowedOrigins = CoilImageAuthPolicy.pairedAllowedOrigins(context, *extraOrigins.toTypedArray())
+    return CoilImageAuthPolicy.buildOriginScopedClient(
+        baseClient = baseClient,
+        allowedOrigins = allowedOrigins,
+        isKnownTailcatLoopback = { targetUrl ->
+            CoilImageAuthPolicy.isKnownTailcatLoopback(context, targetUrl)
+        },
+        blockHttpsDowngradeRedirect = true
+    )
+}
+
 private fun isValidImageFile(file: File): Boolean {
     if (!file.exists() || !file.isFile || file.length() <= 0L) return false
     return runCatching {
@@ -373,12 +390,13 @@ private fun stableFullImageCacheKeyForItem(item: MediaLightboxItem): String? {
     }
 }
 
-private suspend fun resolveHttpImageToCache(
+internal suspend fun resolveHttpImageToCache(
     context: Context,
     url: String,
     headers: Map<String, String>,
     isVideo: Boolean = false,
-    stableCacheKey: String? = null
+    stableCacheKey: String? = null,
+    baseClient: OkHttpClient? = null
 ): File? = withContext(Dispatchers.IO) {
     runCatching {
         if (!isVideo && !stableCacheKey.isNullOrBlank()) {
@@ -403,7 +421,11 @@ private suspend fun resolveHttpImageToCache(
         }
         val reqBuilder = Request.Builder().url(url).get()
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        lightboxHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val scopedClient = buildLightboxOriginScopedClient(
+            context = context,
+            baseClient = baseClient ?: lightboxHttpClient
+        )
+        scopedClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) return@runCatching null
             val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
             if (!isVideo) {
@@ -1875,10 +1897,9 @@ private fun LightboxVideoPageContent(
     var isPlaying by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(false) }
     var playbackSpeed by remember { mutableFloatStateOf(1f) }
-    var positionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember(item.durationMs) { mutableLongStateOf((item.durationMs ?: 0L).coerceAtLeast(0L)) }
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubMs by remember { mutableLongStateOf(0L) }
+    val progressState = remember(item.durationMs) {
+        VideoPlaybackProgressState(initialDurationMs = (item.durationMs ?: 0L).coerceAtLeast(0L))
+    }
     var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
 
     val player = remember(spec, item.attachmentKey) {
@@ -1904,12 +1925,12 @@ private fun LightboxVideoPageContent(
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (player.duration > 0) durationMs = player.duration
+                    if (player.duration > 0) progressState.durationMs = player.duration
                     if (playbackState == Player.STATE_ENDED) {
                         isPlaying = false
                         player.seekTo(0L)
                         player.pause()
-                        positionMs = 0L
+                        progressState.positionMs = 0L
                     }
                 }
 
@@ -1940,8 +1961,8 @@ private fun LightboxVideoPageContent(
 
         LaunchedEffect(player, isPlaying) {
             while (true) {
-                if (player.duration > 0) durationMs = player.duration
-                if (!isScrubbing) positionMs = player.currentPosition.coerceAtLeast(0L)
+                if (player.duration > 0) progressState.durationMs = player.duration
+                if (!progressState.isScrubbing) progressState.positionMs = player.currentPosition.coerceAtLeast(0L)
                 if (!isPlaying) break
                 kotlinx.coroutines.delay(80L)
             }
@@ -2022,11 +2043,18 @@ private fun LightboxVideoPageContent(
             AndroidView(
                 factory = { ctx ->
                     TextureView(ctx).also { tv ->
+                        tv.tag = player
                         player.setVideoTextureView(tv)
                     }
                 },
                 update = { tv ->
-                    player.setVideoTextureView(tv)
+                    if (tv.tag !== player) {
+                        tv.tag = player
+                        player.setVideoTextureView(tv)
+                    }
+                },
+                onRelease = { tv ->
+                    tv.tag = null
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2050,109 +2078,142 @@ private fun LightboxVideoPageContent(
                     .padding(bottom = if (hasMultiStrip) 196.dp else 138.dp)
                     .graphicsLayer { alpha = dragChromeAlpha }
             ) {
-                val displayPos = if (isScrubbing) scrubMs else positionMs
-                val remaining = (durationMs - displayPos).coerceAtLeast(0L)
-                val speedLabel = when {
-                    abs(playbackSpeed - 1.5f) < 0.05f -> "1.5×"
-                    abs(playbackSpeed - 2f) < 0.05f -> "2×"
-                    else -> "1×"
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(Color.Black.copy(alpha = 0.62f))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    IconButton(
-                        onClick = {
-                            haptics.tick()
-                            if (player.isPlaying) player.pause() else player.play()
-                        },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
+                LightboxVideoControlsBar(
+                    player = player,
+                    progressState = progressState,
+                    isPlaying = isPlaying,
+                    isMuted = isMuted,
+                    playbackSpeed = playbackSpeed,
+                    onTogglePlayPause = {
+                        haptics.tick()
+                        if (player.isPlaying) player.pause() else player.play()
+                    },
+                    onToggleMute = {
+                        haptics.tick()
+                        val nextMuted = !isMuted
+                        isMuted = nextMuted
+                        player.volume = if (nextMuted) 0f else 1f
+                    },
+                    onCycleSpeed = {
+                        haptics.tick()
+                        val speeds = listOf(1f, 1.5f, 2f)
+                        val next = speeds[(speeds.indexOfFirst { abs(it - playbackSpeed) < 0.05f }.coerceAtLeast(0) + 1) % speeds.size]
+                        playbackSpeed = next
+                        player.setPlaybackSpeed(next)
                     }
-                    Text(
-                        text = formatDurationSeconds(displayPos),
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontSize = 11.5.sp,
-                        style = TextStyle(fontFeatureSettings = "tnum")
-                    )
-                    Slider(
-                        value = if (durationMs > 0L) (displayPos.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f,
-                        onValueChange = { frac ->
-                            if (durationMs > 0L) {
-                                isScrubbing = true
-                                scrubMs = (frac * durationMs).toLong()
-                            }
-                        },
-                        onValueChangeFinished = {
-                            if (isScrubbing) {
-                                player.seekTo(scrubMs)
-                                positionMs = scrubMs
-                                isScrubbing = false
-                            }
-                        },
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
-                            activeTrackColor = Color.White,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.28f)
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = "-${formatDurationSeconds(remaining)}",
-                        color = Color.White.copy(alpha = 0.78f),
-                        fontSize = 11.5.sp,
-                        style = TextStyle(fontFeatureSettings = "tnum")
-                    )
-                    IconButton(
-                        onClick = {
-                            haptics.tick()
-                            val nextMuted = !isMuted
-                            isMuted = nextMuted
-                            player.volume = if (nextMuted) 0f else 1f
-                        },
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                            contentDescription = if (isMuted) "Unmute" else "Mute",
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    Surface(
-                        onClick = {
-                            haptics.tick()
-                            val speeds = listOf(1f, 1.5f, 2f)
-                            val next = speeds[(speeds.indexOfFirst { abs(it - playbackSpeed) < 0.05f }.coerceAtLeast(0) + 1) % speeds.size]
-                            playbackSpeed = next
-                            player.setPlaybackSpeed(next)
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color.White.copy(alpha = 0.18f)
-                    ) {
-                        Text(
-                            text = speedLabel,
-                            color = Color.White,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                        )
-                    }
-                }
+                )
             }
+        }
+    }
+}
+
+@Stable
+private class VideoPlaybackProgressState(initialDurationMs: Long) {
+    var positionMs by mutableLongStateOf(0L)
+    var durationMs by mutableLongStateOf(initialDurationMs)
+    var isScrubbing by mutableStateOf(false)
+    var scrubMs by mutableLongStateOf(0L)
+}
+
+@Composable
+private fun LightboxVideoControlsBar(
+    player: ExoPlayer,
+    progressState: VideoPlaybackProgressState,
+    isPlaying: Boolean,
+    isMuted: Boolean,
+    playbackSpeed: Float,
+    onTogglePlayPause: () -> Unit,
+    onToggleMute: () -> Unit,
+    onCycleSpeed: () -> Unit
+) {
+    val durationMs = progressState.durationMs
+    val displayPos = if (progressState.isScrubbing) progressState.scrubMs else progressState.positionMs
+    val remaining = (durationMs - displayPos).coerceAtLeast(0L)
+    val speedLabel = when {
+        abs(playbackSpeed - 1.5f) < 0.05f -> "1.5×"
+        abs(playbackSpeed - 2f) < 0.05f -> "2×"
+        else -> "1×"
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(Color.Black.copy(alpha = 0.62f))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        IconButton(
+            onClick = onTogglePlayPause,
+            modifier = Modifier.size(32.dp)
+        ) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                contentDescription = if (isPlaying) "Pause" else "Play",
+                tint = Color.White,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Text(
+            text = formatDurationSeconds(displayPos),
+            color = Color.White.copy(alpha = 0.9f),
+            fontSize = 11.5.sp,
+            style = TextStyle(fontFeatureSettings = "tnum")
+        )
+        Slider(
+            value = if (durationMs > 0L) (displayPos.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f,
+            onValueChange = { frac ->
+                if (durationMs > 0L) {
+                    progressState.isScrubbing = true
+                    progressState.scrubMs = (frac * durationMs).toLong()
+                }
+            },
+            onValueChangeFinished = {
+                if (progressState.isScrubbing) {
+                    val targetMs = progressState.scrubMs
+                    player.seekTo(targetMs)
+                    progressState.positionMs = targetMs
+                    progressState.isScrubbing = false
+                }
+            },
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = Color.White,
+                inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+            ),
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "-${formatDurationSeconds(remaining)}",
+            color = Color.White.copy(alpha = 0.78f),
+            fontSize = 11.5.sp,
+            style = TextStyle(fontFeatureSettings = "tnum")
+        )
+        IconButton(
+            onClick = onToggleMute,
+            modifier = Modifier.size(30.dp)
+        ) {
+            Icon(
+                imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                contentDescription = if (isMuted) "Unmute" else "Mute",
+                tint = Color.White,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Surface(
+            onClick = onCycleSpeed,
+            shape = RoundedCornerShape(12.dp),
+            color = Color.White.copy(alpha = 0.18f)
+        ) {
+            Text(
+                text = speedLabel,
+                color = Color.White,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+            )
         }
     }
 }

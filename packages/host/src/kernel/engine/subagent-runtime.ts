@@ -13,7 +13,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import type Database from 'better-sqlite3';
 import type { WorkerOutcomeReason } from '@rokbot/protocol';
+import { removeIsolatedWorktree } from './worktree-isolation.js';
 
 export const STOPPED_RESULT = 'The subagent was stopped before it finished.';
 const MAX_COMPLETED_PER_PARENT = 50;
@@ -51,6 +53,7 @@ export interface SubagentRecord {
   targetUserSeq?: number;
   targetUserPrompt?: string;
   originRequestIds?: string[];
+  signal?: AbortSignal;
 }
 
 export interface SubagentOutcome {
@@ -87,6 +90,7 @@ export interface SubagentRegisterParams {
   targetUserSeq?: number;
   targetUserPrompt?: string;
   originRequestIds?: string[];
+  signal?: AbortSignal;
 }
 
 export type SubagentExecutor = (ctx: SubagentExecutionContext) => Promise<{
@@ -99,15 +103,27 @@ export type SubagentExecutor = (ctx: SubagentExecutionContext) => Promise<{
 
 export class SubagentRuntime {
   private readonly registry = new Map<string, SubagentRecord>();
+  private readonly byParent = new Map<string, Set<string>>();
   private readonly runningPromises = new Map<string, Promise<SubagentOutcome>>();
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly pendingSteers = new Map<string, string[]>();
   private readonly finished = new Map<string, SubagentOutcome>();
   private readonly waiters = new Map<string, Set<(outcome: SubagentOutcome) => void>>();
+  private readonly worktrees = new Map<string, { worktreePath: string; branch?: string; repoRoot?: string }>();
   private readonly onSettled?: (record: SubagentRecord, outcome: SubagentOutcome) => void;
+  private readonly onPurgeAgent?: (agentId: string) => void;
+  private readonly db?: Database.Database;
 
-  constructor(opts: { onSettled?: (record: SubagentRecord, outcome: SubagentOutcome) => void } = {}) {
+  constructor(
+    opts: {
+      onSettled?: (record: SubagentRecord, outcome: SubagentOutcome) => void;
+      onPurgeAgent?: (agentId: string) => void;
+      db?: Database.Database | { db: Database.Database };
+    } = {},
+  ) {
     this.onSettled = opts.onSettled;
+    this.onPurgeAgent = opts.onPurgeAgent;
+    this.db = opts.db ? ('db' in opts.db ? opts.db.db : opts.db) : undefined;
   }
 
   registerAndRun(
@@ -116,6 +132,15 @@ export class SubagentRuntime {
   ): { record: SubagentRecord; promise: Promise<SubagentOutcome> } {
     const id = params.id ?? `sub-${randomUUID().slice(0, 10)}`;
     const ac = new AbortController();
+    let onOuterAbort: (() => void) | undefined;
+    if (params.signal) {
+      if (params.signal.aborted) {
+        ac.abort(params.signal.reason);
+      } else {
+        onOuterAbort = () => ac.abort(params.signal!.reason);
+        params.signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+    }
     const startedAtMs = Date.now();
     const record: SubagentRecord = {
       id,
@@ -139,7 +164,21 @@ export class SubagentRuntime {
       ...(params.originRequestIds?.length ? { originRequestIds: params.originRequestIds } : {}),
     };
 
+    const prev = this.registry.get(id);
+    if (prev && prev.parentAgentId !== params.parentAgentId) {
+      const prevSet = this.byParent.get(prev.parentAgentId);
+      if (prevSet) {
+        prevSet.delete(id);
+        if (prevSet.size === 0) this.byParent.delete(prev.parentAgentId);
+      }
+    }
     this.registry.set(id, record);
+    let parentSet = this.byParent.get(params.parentAgentId);
+    if (!parentSet) {
+      parentSet = new Set<string>();
+      this.byParent.set(params.parentAgentId, parentSet);
+    }
+    parentSet.add(id);
     this.abortControllers.set(id, ac);
     this.finished.delete(id);
 
@@ -224,6 +263,9 @@ export class SubagentRuntime {
         },
       )
       .finally(() => {
+        if (params.signal && onOuterAbort) {
+          params.signal.removeEventListener('abort', onOuterAbort);
+        }
         if (this.runningPromises.get(id) === promise) {
           this.runningPromises.delete(id);
         }
@@ -243,9 +285,14 @@ export class SubagentRuntime {
     record.result = outcome.result;
     if (outcome.error !== undefined) record.error = outcome.error;
 
-    this.finished.set(record.id, outcome);
+    const stillTracked = this.registry.has(record.id);
+    if (stillTracked) {
+      this.finished.set(record.id, outcome);
+    }
     this.resolveWaiters(record.id, outcome);
-    this.pruneCompletedForParent(record.parentAgentId);
+    if (stillTracked) {
+      this.pruneCompletedForParent(record.parentAgentId);
+    }
 
     try {
       this.onSettled?.(record, outcome);
@@ -265,9 +312,12 @@ export class SubagentRuntime {
   }
 
   private pruneCompletedForParent(parentAgentId: string): void {
+    const ids = this.byParent.get(parentAgentId);
+    if (!ids || ids.size <= MAX_COMPLETED_PER_PARENT) return;
     const completed: SubagentRecord[] = [];
-    for (const rec of this.registry.values()) {
-      if (rec.parentAgentId === parentAgentId && rec.status !== 'running') {
+    for (const id of ids) {
+      const rec = this.registry.get(id);
+      if (rec && rec.status !== 'running') {
         completed.push(rec);
       }
     }
@@ -279,6 +329,11 @@ export class SubagentRuntime {
       if (!old) continue;
       this.registry.delete(old.id);
       this.finished.delete(old.id);
+      this.worktrees.delete(old.id);
+      ids.delete(old.id);
+    }
+    if (ids.size === 0) {
+      this.byParent.delete(parentAgentId);
     }
   }
 
@@ -355,15 +410,128 @@ export class SubagentRuntime {
   }
 
   abortAllForParent(parentAgentId: string, reason: string = 'Parent run interrupted'): number {
+    const ids = this.byParent.get(parentAgentId);
+    if (!ids || ids.size === 0) return 0;
     let aborted = 0;
-    for (const rec of this.registry.values()) {
-      if (rec.parentAgentId === parentAgentId && rec.status === 'running') {
+    for (const id of [...ids]) {
+      const rec = this.registry.get(id);
+      if (rec && rec.status === 'running') {
         if (this.abortSubagent(rec.id, reason)) {
           aborted += 1;
         }
       }
     }
     return aborted;
+  }
+
+  setWorktree(
+    subagentId: string,
+    info: { worktreePath: string; branch?: string; repoRoot?: string } | undefined,
+  ): void {
+    if (!subagentId) return;
+    if (!info) {
+      this.worktrees.delete(subagentId);
+      return;
+    }
+    this.worktrees.set(subagentId, {
+      worktreePath: info.worktreePath,
+      ...(info.branch ? { branch: info.branch } : {}),
+      ...(info.repoRoot ? { repoRoot: info.repoRoot } : {}),
+    });
+  }
+
+  private purgeRecordIds(ids: Iterable<string>, abortReason: string): number {
+    let purged = 0;
+    for (const id of ids) {
+      const rec = this.registry.get(id);
+      if (rec?.status === 'running') {
+        this.abortSubagent(id, abortReason);
+      }
+      if (rec) {
+        const parentIds = this.byParent.get(rec.parentAgentId);
+        if (parentIds) {
+          parentIds.delete(id);
+          if (parentIds.size === 0) {
+            this.byParent.delete(rec.parentAgentId);
+          }
+        }
+      }
+      if (this.registry.delete(id)) {
+        purged += 1;
+      }
+      this.finished.delete(id);
+      this.pendingSteers.delete(id);
+      this.resolveWaiters(id, {
+        id,
+        status: 'aborted',
+        result: STOPPED_RESULT,
+        stepsCompleted: rec?.stepsCompleted ?? 0,
+        durationMs: rec ? Math.max(0, Date.now() - rec.startedAtMs) : 0,
+      });
+    }
+    return purged;
+  }
+
+  purgeParent(parentAgentId: string): number {
+    const ids = this.byParent.get(parentAgentId);
+    if (!ids || ids.size === 0) {
+      this.byParent.delete(parentAgentId);
+      return 0;
+    }
+    const purged = this.purgeRecordIds([...ids], 'Parent purged');
+    this.byParent.delete(parentAgentId);
+    return purged;
+  }
+
+  purgeAgent(agentId: string): number {
+    const targetIds: string[] = [];
+    for (const rec of this.registry.values()) {
+      if (rec.parentAgentId === agentId || rec.conversationAgentId === agentId) {
+        targetIds.push(rec.id);
+      }
+    }
+    const worktreesToRemove = new Map<string, { worktreePath: string; branch?: string; repoRoot?: string }>();
+    for (const id of targetIds) {
+      const wt = this.worktrees.get(id);
+      if (wt) {
+        worktreesToRemove.set(wt.worktreePath, wt);
+        this.worktrees.delete(id);
+      }
+    }
+    const purged = this.purgeRecordIds(targetIds, 'Agent deleted');
+    this.byParent.delete(agentId);
+    if (this.db) {
+      try {
+        const dbWorktrees = this.db
+          .prepare(
+            `SELECT worktree_path, worktree_branch FROM subagent_sessions
+             WHERE (parent_agent_id = ? OR conversation_agent_id = ?) AND worktree_path IS NOT NULL`,
+          )
+          .all(agentId, agentId) as Array<{ worktree_path: string; worktree_branch: string | null }>;
+        for (const row of dbWorktrees) {
+          if (!worktreesToRemove.has(row.worktree_path)) {
+            worktreesToRemove.set(row.worktree_path, {
+              worktreePath: row.worktree_path,
+              ...(row.worktree_branch ? { branch: row.worktree_branch } : {}),
+            });
+          }
+        }
+        this.db
+          .prepare('DELETE FROM subagent_sessions WHERE parent_agent_id = ? OR conversation_agent_id = ?')
+          .run(agentId, agentId);
+      } catch {
+        // ignore if table unavailable or DB closed
+      }
+    }
+    for (const wt of worktreesToRemove.values()) {
+      void removeIsolatedWorktree(wt.repoRoot ?? wt.worktreePath, wt.worktreePath, wt.branch, true).catch(() => {});
+    }
+    try {
+      this.onPurgeAgent?.(agentId);
+    } catch {
+      // Never let purge observers throw.
+    }
+    return purged;
   }
 
   abortAllForConversation(
@@ -392,9 +560,12 @@ export class SubagentRuntime {
   }
 
   listSubagents(parentAgentId: string): SubagentRecord[] {
+    const ids = this.byParent.get(parentAgentId);
+    if (!ids || ids.size === 0) return [];
     const out: SubagentRecord[] = [];
-    for (const rec of this.registry.values()) {
-      if (rec.parentAgentId === parentAgentId) {
+    for (const id of ids) {
+      const rec = this.registry.get(id);
+      if (rec) {
         out.push({ ...rec });
       }
     }
@@ -430,8 +601,11 @@ export class SubagentRuntime {
   }
 
   hasRunningSubagents(parentAgentId: string): boolean {
-    for (const rec of this.registry.values()) {
-      if (rec.parentAgentId === parentAgentId && rec.status === 'running') return true;
+    const ids = this.byParent.get(parentAgentId);
+    if (!ids || ids.size === 0) return false;
+    for (const id of ids) {
+      const rec = this.registry.get(id);
+      if (rec && rec.status === 'running') return true;
     }
     return false;
   }

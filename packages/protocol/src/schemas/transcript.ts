@@ -463,9 +463,9 @@ export type TolerantTranscriptEntry = z.infer<typeof TolerantTranscriptEntrySche
 export const SendPromptRequestSchema = z.object({
   agentId: z.string().min(1),
   clientNonce: z.string().min(1),
-  prompt: z.string().default(''),
-  attachmentPaths: z.array(z.string()).optional(),
-  attachmentNames: z.array(z.string()).optional(),
+  prompt: z.string().max(256 * 1024).default(''),
+  attachmentPaths: z.array(z.string()).max(64).optional(),
+  attachmentNames: z.array(z.string()).max(64).optional(),
   directAddressedAcceptance: z.boolean().optional(),
   replyTo: z.string().optional(),
 });
@@ -480,10 +480,10 @@ export const SendPromptResponseSchema = z.object({
 export type SendPromptResponse = z.infer<typeof SendPromptResponseSchema>;
 
 export const TranscriptWindowRequestSchema = z.object({
-  id: z.string().min(1),
-  beforeSeq: z.number().optional(),
-  afterSeq: z.number().optional(),
-  threadRootId: z.string().min(1).optional(),
+  id: z.string().min(1).max(256),
+  beforeSeq: z.number().int().nonnegative().optional(),
+  afterSeq: z.number().int().nonnegative().optional(),
+  threadRootId: z.string().min(1).max(256).optional(),
   limit: z.number().int().positive().max(5000).optional(),
 });
 export type TranscriptWindowRequest = z.infer<typeof TranscriptWindowRequestSchema>;
@@ -509,10 +509,17 @@ export const ResolveApprovalRequestSchema = z.object({
 export type ResolveApprovalRequest = z.infer<typeof ResolveApprovalRequestSchema>;
 
 export const SubmitUserFormRequestSchema = z.object({
-  agentId: z.string().min(1),
-  entryId: z.string().min(1),
-  requestId: z.string().min(1).optional(),
-  values: z.record(z.string(), z.unknown()),
+  agentId: z.string().min(1).max(256),
+  entryId: z.string().min(1).max(256),
+  requestId: z.string().min(1).max(256).optional(),
+  values: z
+    .record(z.string().min(1).max(256), z.unknown())
+    .refine(
+      (obj) =>
+        Object.keys(obj).length <= 256 &&
+        Object.values(obj).every((v) => typeof v !== 'string' || v.length <= 64 * 1024),
+      'values must have at most 256 keys and string values <= 64 KiB',
+    ),
 });
 export type SubmitUserFormRequest = z.infer<typeof SubmitUserFormRequestSchema>;
 

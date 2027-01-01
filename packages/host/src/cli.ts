@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isMainThread } from 'node:worker_threads';
 import type { BoxMode } from './box/client.js';
 import { runAdminCli, runConfigCli, runDoctorCli } from './cli-commands.js';
 import { installModelRejectionGuard } from './kernel/engine/model-rejection-guard.js';
@@ -507,7 +508,9 @@ async function main() {
   process.on('SIGTERM', () => void shutdown());
 }
 
-main().catch((err) => {
-  console.error('[rokbot-host] Fatal error:', err);
-  process.exit(1);
-});
+if (isMainThread) {
+  main().catch((err) => {
+    console.error('[rokbot-host] Fatal error:', err);
+    process.exit(1);
+  });
+}

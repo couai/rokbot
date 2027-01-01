@@ -109,6 +109,8 @@ export function createReplyBuffer(
     }
   }
 
+  // Kept synchronous: append/flushPreTool/clearComposing callers (and hotpath tests)
+  // expect agent-upserted synchronously; toAgentSummary hits in-memory avatar/summary caches.
   function setComposing(composing: boolean) {
     if (markedComposing === composing) return;
     markedComposing = composing;

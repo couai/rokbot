@@ -19,6 +19,7 @@ import {
   VoiceCallHostContext,
 } from '@/components/chat/VoiceCallOverlay';
 import { AccountSwitcherModal } from '@/components/common/AccountSwitcherModal';
+import { hasOpenModal } from '@/components/common/Modal';
 import { isOnboardingCompleted, OnboardingTour } from '@/components/common/OnboardingTour';
 import { BotDetailPanel } from '@/components/detail/BotDetailPanel';
 import { PluginSandboxedDrawer } from '@/components/plugins/PluginSlotRenderer';
@@ -101,6 +102,72 @@ function useWindowWidth(): number {
     };
   }, []);
   return w;
+}
+
+export function hasOpenOverlay(
+  ui: Pick<
+    ReturnType<typeof useUiStore.getState>,
+    | 'settingsOpen'
+    | 'connectorsOpen'
+    | 'computerModal'
+    | 'pluginStudioOpen'
+    | 'newBotOpen'
+    | 'newGroupOpen'
+    | 'searchOpen'
+    | 'shortcutsOpen'
+    | 'traysOpen'
+    | 'tasksHubOpen'
+    | 'templatesOpen'
+    | 'notificationsOpen'
+    | 'accountSwitcherOpen'
+    | 'onboardingOpen'
+    | 'changelogOpen'
+    | 'hiddenDrawerOpen'
+    | 'pluginDrawer'
+    | 'lightbox'
+    | 'agentExchangeTarget'
+    | 'pendingIncomingCallId'
+    | 'voiceCallFeedback'
+    | 'toolDrawerEntry'
+  >,
+  opts?: { ignoreShortcuts?: boolean },
+): boolean {
+  if (
+    ui.settingsOpen ||
+    ui.connectorsOpen ||
+    Boolean(ui.computerModal) ||
+    ui.pluginStudioOpen ||
+    ui.newBotOpen ||
+    ui.newGroupOpen ||
+    ui.searchOpen ||
+    (!opts?.ignoreShortcuts && ui.shortcutsOpen) ||
+    ui.traysOpen ||
+    ui.tasksHubOpen ||
+    ui.templatesOpen ||
+    ui.notificationsOpen ||
+    ui.accountSwitcherOpen ||
+    ui.onboardingOpen ||
+    ui.changelogOpen ||
+    ui.hiddenDrawerOpen ||
+    Boolean(ui.pluginDrawer) ||
+    Boolean(ui.lightbox) ||
+    Boolean(ui.agentExchangeTarget) ||
+    Boolean(ui.pendingIncomingCallId) ||
+    Boolean(ui.voiceCallFeedback) ||
+    Boolean(ui.toolDrawerEntry) ||
+    hasOpenModal()
+  ) {
+    return true;
+  }
+  if (typeof document !== 'undefined') {
+    const selector = opts?.ignoreShortcuts
+      ? '[aria-modal="true"]:not([data-testid="shortcuts-dialog"])'
+      : '[aria-modal="true"]';
+    if (document.querySelector(selector)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export const WorkspacePage: React.FC = () => {
@@ -385,7 +452,10 @@ export const WorkspacePage: React.FC = () => {
         void fa.hide().catch(() => undefined);
       }
     };
-    const unsubChat = useChatStore.subscribe(syncPending);
+    const unsubChat = useChatStore.subscribe((state, prevState) => {
+      if (state.entriesByAgent === prevState.entriesByAgent) return;
+      syncPending();
+    });
     const unsubResolved = fa.onResolved(() => {
       lastShownEntryId = null;
       void useChatStore.getState().refreshTail(useRosterStore.getState().selectedAgentId || '');
@@ -571,6 +641,15 @@ export const WorkspacePage: React.FC = () => {
   // Keyboard shortcuts (UX_SPEC §8.2 + Wave 3 sand.* shortcuts)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const ui = useUiStore.getState();
+      if (e.key === 'Escape' && ui.shortcutsOpen && !hasOpenOverlay(ui, { ignoreShortcuts: true })) {
+        e.preventDefault();
+        ui.setShortcutsOpen(false);
+        return;
+      }
+      if (hasOpenOverlay(ui)) return;
+
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 'n') {
         e.preventDefault();

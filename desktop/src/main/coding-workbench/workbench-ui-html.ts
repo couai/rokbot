@@ -1,3 +1,20 @@
+export const WORKBENCH_THREAD_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+export const WORKBENCH_APP_SCRIPT_MARKER = '/* ROKBOT_WORKBENCH_APP_SCRIPT */';
+
+export function isValidWorkbenchThreadId(raw: string | undefined | null): raw is string {
+  return typeof raw === 'string' && WORKBENCH_THREAD_ID_RE.test(raw);
+}
+
+export function serializeInlineJson(value: unknown): string {
+  const json = JSON.stringify(value) ?? 'null';
+  return json
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\//g, '\\u002f')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 /**
  * Self-contained, zero-CDN, responsive T3 Code-style Web UI for RokBot Coding Workbench.
  * Works identically on loopback (`/`), behind Host reverse proxy (`/plugins/coding-workbench/`),
@@ -7,8 +24,11 @@ export function buildWorkbenchUiHtml(opts?: {
   initialThreadId?: string;
   defaultLang?: 'zh' | 'en';
 }): string {
-  const initThread = JSON.stringify(opts?.initialThreadId ?? '');
-  const defLang = JSON.stringify(opts?.defaultLang === 'en' ? 'en' : 'zh');
+  const safeInitialThreadId = isValidWorkbenchThreadId(opts?.initialThreadId)
+    ? opts.initialThreadId
+    : '';
+  const initThread = serializeInlineJson(safeInitialThreadId);
+  const defLang = serializeInlineJson(opts?.defaultLang === 'en' ? 'en' : 'zh');
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -359,6 +379,7 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
 <div id="toast" class="toast"></div>
 
 <script>
+${WORKBENCH_APP_SCRIPT_MARKER}
 (function(){
   const INITIAL_THREAD_ID = ${initThread};
   const DEFAULT_LANG = ${defLang};
@@ -392,6 +413,7 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
   }
   applyTheme(theme);
   window.addEventListener('message', (ev) => {
+    if (ev.source !== window.parent || ev.origin !== window.location.origin) return;
     const d = ev && ev.data;
     if (!d) return;
     if (d.type === 'rokbot:theme') {
@@ -444,6 +466,7 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
     termOpen: false,
     termWs: null,
     termRawBuf: '',
+    es: null,
   };
 
   // Strip ?ticket= from address bar cleanly
@@ -878,9 +901,18 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
     if (state.termOpen) connectTerminal();
   }
 
+  const MAX_UI_THREAD_ITEMS = 500;
+  function trimThreadItems(t){
+    if (t && Array.isArray(t.items) && t.items.length > MAX_UI_THREAD_ITEMS) {
+      t.items.splice(0, t.items.length - MAX_UI_THREAD_ITEMS);
+    }
+  }
+
   // SSE live updates
   function startSse(){
+    if (state.es) { try { state.es.close(); } catch {} state.es = null; }
     const es = new EventSource(apiUrl('/api/events'));
+    state.es = es;
     es.onmessage = (ev) => {
       let d;
       try { d = JSON.parse(ev.data); } catch { return; }
@@ -895,16 +927,19 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
         if (d.type === 'thread_updated') void refreshSnapshot();
         return;
       }
-      if (d.type === 'thread_updated' && d.thread) Object.assign(t, d.thread);
-      else if (d.type === 'item_upsert' && d.item) {
+      if (d.type === 'thread_updated' && d.thread) {
+        Object.assign(t, d.thread);
+        trimThreadItems(t);
+      } else if (d.type === 'item_upsert' && d.item) {
         const idx = t.items.findIndex((i) => i.id === d.item.id);
         if (idx >= 0) t.items[idx] = { ...t.items[idx], ...d.item };
-        else t.items.push(d.item);
+        else { t.items.push(d.item); trimThreadItems(t); }
       } else if (d.type === 'item_delta' && d.itemId && d.delta) {
         let ex = t.items.find((i) => i.id === d.itemId);
         if (!ex) {
           ex = { id: d.itemId, kind: d.itemId.startsWith('reason-') ? 'reasoning' : 'assistant', text: '', status: 'streaming', createdAt: Date.now() };
           t.items.push(ex);
+          trimThreadItems(t);
         }
         ex.text += d.delta;
         if (d.threadId === state.activeThreadId) scheduleDeltaPatch(d.threadId, d.itemId);
@@ -1133,7 +1168,7 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
     const optBtn = e.target.closest('[data-qid]');
     if (optBtn) {
       const key = optBtn.dataset.aid + '::' + optBtn.dataset.qid;
-      const inp = document.querySelector('[data-qinput="' + key + '"]');
+      const inp = document.querySelector('[data-qinput="' + CSS.escape(key) + '"]');
       if (inp) inp.value = optBtn.dataset.val;
       optBtn.parentElement.querySelectorAll('.q-opt').forEach((b) => b.classList.remove('sel'));
       optBtn.classList.add('sel');
@@ -1143,7 +1178,7 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
     if (submitUi) {
       const aid = submitUi.dataset.submitUi;
       const answers = {};
-      document.querySelectorAll('[data-qinput^="' + aid + '::"]').forEach((inp) => {
+      document.querySelectorAll('[data-qinput^="' + CSS.escape(aid) + '::"]').forEach((inp) => {
         const qid = inp.dataset.qinput.split('::')[1];
         if (inp.value.trim()) answers[qid] = inp.value.trim();
       });
@@ -1401,8 +1436,15 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
         else if (c >= 40 && c <= 47) bg = ANSI_16[c - 40];
         else if (c >= 100 && c <= 107) bg = ANSI_16[c - 100 + 8];
         else if (c === 49) bg = '';
-        else if (c === 38 && codes[i+1] === 2) { fg = 'rgb(' + codes[i+2] + ',' + codes[i+3] + ',' + codes[i+4] + ')'; i += 4; }
-        else if (c === 48 && codes[i+1] === 2) { bg = 'rgb(' + codes[i+2] + ',' + codes[i+3] + ',' + codes[i+4] + ')'; i += 4; }
+        else if (c === 38 && codes[i+1] === 2 && i + 4 < codes.length) {
+          const clampRgb = (v) => Math.max(0, Math.min(255, Number.isFinite(v) ? Math.trunc(v) : 0));
+          fg = 'rgb(' + clampRgb(codes[i+2]) + ',' + clampRgb(codes[i+3]) + ',' + clampRgb(codes[i+4]) + ')';
+          i += 4;
+        } else if (c === 48 && codes[i+1] === 2 && i + 4 < codes.length) {
+          const clampRgb = (v) => Math.max(0, Math.min(255, Number.isFinite(v) ? Math.trunc(v) : 0));
+          bg = 'rgb(' + clampRgb(codes[i+2]) + ',' + clampRgb(codes[i+3]) + ',' + clampRgb(codes[i+4]) + ')';
+          i += 4;
+        }
       }
     }
     out += wrap(s.slice(last));
@@ -1446,7 +1488,16 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
     $('btnTermToggle').classList.toggle('active', state.termOpen);
     if (state.termOpen) connectTerminal();
   };
-  $('btnTermClose').onclick = () => { state.termOpen = false; $('termPanel').classList.remove('open'); $('btnTermToggle').classList.remove('active'); };
+  $('btnTermClose').onclick = () => {
+    state.termOpen = false;
+    $('termPanel').classList.remove('open');
+    $('btnTermToggle').classList.remove('active');
+    if (state.termWs) { try { state.termWs.close(); } catch {} state.termWs = null; }
+  };
+  window.addEventListener('pagehide', () => {
+    if (state.es) { try { state.es.close(); } catch {} state.es = null; }
+    if (state.termWs) { try { state.termWs.close(); } catch {} state.termWs = null; }
+  });
   $('btnTermReconnect').onclick = () => connectTerminal();
   $('btnTermClear').onclick = () => { state.termRawBuf = ''; $('termScreen').innerHTML = ''; };
   $('termScreen').onkeydown = (e) => {

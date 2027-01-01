@@ -82,6 +82,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -96,6 +98,19 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLParameters;
@@ -353,9 +368,19 @@ public class ComputerViewerActivity extends Activity {
 
     private WebView mWebView;
 
+    public static final int MAX_VNC_BODY_BYTES = 16 * 1024 * 1024;
+    public static final int MAX_VNC_CHUNK_BYTES = 4 * 1024 * 1024;
+    public static final int MAX_VNC_HEADER_LINE_BYTES = 16 * 1024;
+    public static final int MAX_VNC_CHUNK_HEADER_LINE_BYTES = 4096;
+    private static final int MAX_PROXY_WORKERS = 32;
+
     private ServerSocket mProxySocket;
     private int mProxyPort = -1;
     private volatile boolean mProxyRunning = false;
+    private ExecutorService mProxyAcceptExecutor;
+    private ExecutorService mProxyExecutor;
+    private ExecutorService mWsPumpExecutor;
+    private final Set<Socket> mActiveSockets = ConcurrentHashMap.newKeySet();
     private volatile boolean mDestroyed = false;
     private int mStartPollCount = 0;
     private boolean mBootRequested = false;
@@ -2703,22 +2728,119 @@ public class ComputerViewerActivity extends Activity {
         return "/".equals(sub) || VNC_STATIC_SUFFIX_PATTERN.matcher(sub).matches();
     }
 
+    public static ExecutorService newProxyAcceptExecutor(String threadName) {
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, threadName);
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    public static ExecutorService newBoundedProxyExecutor(String threadPrefix) {
+        AtomicInteger seq = new AtomicInteger(1);
+        ThreadFactory tf = r -> {
+            Thread t = new Thread(r, threadPrefix + "-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        };
+        return new ThreadPoolExecutor(
+                0,
+                MAX_PROXY_WORKERS,
+                30L,
+                TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                tf
+        );
+    }
+
+    public static boolean trackProxySocket(Set<Socket> activeSockets, Socket socket, boolean proxyRunning) {
+        if (socket == null) return false;
+        activeSockets.add(socket);
+        if (!proxyRunning) {
+            activeSockets.remove(socket);
+            try { socket.close(); } catch (Throwable ignored) {}
+            return false;
+        }
+        return true;
+    }
+
+    public static void untrackAndCloseSocket(Set<Socket> activeSockets, Socket socket) {
+        if (socket == null) return;
+        activeSockets.remove(socket);
+        try { socket.close(); } catch (Throwable ignored) {}
+    }
+
+    public static void shutdownProxyResources(
+            ServerSocket server,
+            ExecutorService acceptExec,
+            ExecutorService workerExec,
+            Set<Socket> activeSockets
+    ) {
+        shutdownProxyResources(server, acceptExec, workerExec, null, activeSockets);
+    }
+
+    public static void shutdownProxyResources(
+            ServerSocket server,
+            ExecutorService acceptExec,
+            ExecutorService workerExec,
+            ExecutorService wsPumpExec,
+            Set<Socket> activeSockets
+    ) {
+        if (server != null) {
+            try { server.close(); } catch (Throwable ignored) {}
+        }
+        if (acceptExec != null) {
+            acceptExec.shutdownNow();
+        }
+        if (workerExec != null) {
+            workerExec.shutdownNow();
+        }
+        if (wsPumpExec != null) {
+            wsPumpExec.shutdownNow();
+        }
+        if (activeSockets != null) {
+            for (Socket sock : activeSockets) {
+                try { sock.close(); } catch (Throwable ignored) {}
+            }
+            activeSockets.clear();
+        }
+    }
+
     private void startLoopbackProxy() {
         try {
             mProxySocket = new ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"));
             mProxyPort = mProxySocket.getLocalPort();
             mProxyRunning = true;
-            new Thread(() -> {
+            mProxyExecutor = newBoundedProxyExecutor("RokBotVncConn");
+            mWsPumpExecutor = newBoundedProxyExecutor("RokBotVncWsPump");
+            mProxyAcceptExecutor = newProxyAcceptExecutor("RokBotVncProxy");
+            mProxyAcceptExecutor.execute(() -> {
                 while (mProxyRunning) {
                     try {
-                        Socket client = mProxySocket.accept();
-                        new Thread(() -> handleProxyClient(client), "RokBotVncConn").start();
+                        ServerSocket server = mProxySocket;
+                        if (server == null || server.isClosed()) break;
+                        Socket client = server.accept();
+                        if (!trackProxySocket(mActiveSockets, client, mProxyRunning)) {
+                            continue;
+                        }
+                        ExecutorService exec = mProxyExecutor;
+                        if (exec == null || exec.isShutdown()) {
+                            untrackAndCloseSocket(mActiveSockets, client);
+                            continue;
+                        }
+                        try {
+                            exec.execute(() -> handleProxyClient(client));
+                        } catch (RejectedExecutionException rejected) {
+                            try { sendSimpleResponse(client.getOutputStream(), 503, "Service Unavailable", null); } catch (Throwable ignored) {}
+                            untrackAndCloseSocket(mActiveSockets, client);
+                        }
                     } catch (Throwable ignored) {
                         if (!mProxyRunning) break;
                     }
                 }
-            }, "RokBotVncProxy").start();
+            });
         } catch (Throwable t) {
+            stopLoopbackProxy();
             mProxyPort = -1;
             mVncPhase = "error";
             mStatusError = t.getMessage() != null ? t.getMessage() : "Proxy failed";
@@ -2728,10 +2850,15 @@ public class ComputerViewerActivity extends Activity {
 
     private void stopLoopbackProxy() {
         mProxyRunning = false;
-        if (mProxySocket != null) {
-            try { mProxySocket.close(); } catch (Throwable ignored) {}
-            mProxySocket = null;
-        }
+        ServerSocket server = mProxySocket;
+        mProxySocket = null;
+        ExecutorService acceptExec = mProxyAcceptExecutor;
+        mProxyAcceptExecutor = null;
+        ExecutorService workerExec = mProxyExecutor;
+        mProxyExecutor = null;
+        ExecutorService wsPumpExec = mWsPumpExecutor;
+        mWsPumpExecutor = null;
+        shutdownProxyResources(server, acceptExec, workerExec, wsPumpExec, mActiveSockets);
     }
 
     private static void sendSimpleResponse(OutputStream out, int code, String reason, String extraHeaders) {
@@ -2756,7 +2883,7 @@ public class ComputerViewerActivity extends Activity {
     }
 
     private void handleProxyClient(Socket client) {
-        try (client) {
+        try {
             client.setSoTimeout(30000);
             InputStream in = client.getInputStream();
             OutputStream out = client.getOutputStream();
@@ -2960,9 +3087,21 @@ public class ComputerViewerActivity extends Activity {
                 return;
             }
 
+            if (isUpgrade) {
+                ExecutorService wsExec = mWsPumpExecutor;
+                if (wsExec == null || wsExec.isShutdown()) {
+                    sendSimpleResponse(out, 503, "Service Unavailable", null);
+                    return;
+                }
+            }
+
             Socket upstream;
             try {
                 upstream = openUpstream(targetUri.getHost(), port, tls, 15000);
+                if (!trackProxySocket(mActiveSockets, upstream, mProxyRunning)) {
+                    sendSimpleResponse(out, 503, "Service Unavailable", null);
+                    return;
+                }
             } catch (Throwable connectErr) {
                 if (Storage.isTailcatEnabled(this)) {
                     try { TailcatManager.get().onRequestFailure(this); } catch (Throwable ignored) {}
@@ -2971,7 +3110,7 @@ public class ComputerViewerActivity extends Activity {
                 return;
             }
             boolean sentResponseHeaders = false;
-            try (upstream) {
+            try {
                 upstream.setSoTimeout(isUpgrade ? 0 : 15000);
                 OutputStream upOut = upstream.getOutputStream();
                 InputStream upIn = upstream.getInputStream();
@@ -2995,19 +3134,21 @@ public class ComputerViewerActivity extends Activity {
                         return;
                     }
                     String rewrittenUp = rewriteResponseHeaders(upHeaderStr);
-                    out.write(rewrittenUp.getBytes(StandardCharsets.ISO_8859_1));
+                    byte[] rewrittenBytes = rewrittenUp.getBytes(StandardCharsets.ISO_8859_1);
+                    if (isUpgrade && upHeaderStr.startsWith("HTTP/1.") && upHeaderStr.contains(" 101")) {
+                        sentResponseHeaders = true;
+                        relayUpgradedWebSocket(mWsPumpExecutor, rewrittenBytes, in, out, upIn, upOut);
+                        return;
+                    }
+                    out.write(rewrittenBytes);
                     out.flush();
                     sentResponseHeaders = true;
+                } else if (isUpgrade) {
+                    sendSimpleResponse(out, 502, "Bad Gateway", null);
+                    return;
                 }
 
-                if (isUpgrade) {
-                    Thread t1 = new Thread(() -> pipe(in, upOut), "VncUp");
-                    t1.start();
-                    pipe(upIn, out);
-                    try { t1.join(500); } catch (InterruptedException ignored) {}
-                } else {
-                    pipe(upIn, out);
-                }
+                pipe(upIn, out);
             } catch (Throwable upstreamErr) {
                 if (Storage.isTailcatEnabled(this)) {
                     try { TailcatManager.get().onRequestFailure(this); } catch (Throwable ignored) {}
@@ -3015,8 +3156,56 @@ public class ComputerViewerActivity extends Activity {
                 if (!sentResponseHeaders) {
                     sendSimpleResponse(out, 502, "Bad Gateway", null);
                 }
+            } finally {
+                untrackAndCloseSocket(mActiveSockets, upstream);
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {} finally {
+            untrackAndCloseSocket(mActiveSockets, client);
+        }
+    }
+
+    public static boolean relayUpgradedWebSocket(
+            ExecutorService wsPumpExecutor,
+            byte[] rewrittenHeaders,
+            InputStream clientIn,
+            OutputStream clientOut,
+            InputStream upstreamIn,
+            OutputStream upstreamOut
+    ) throws IOException {
+        if (wsPumpExecutor == null || wsPumpExecutor.isShutdown()) {
+            sendSimpleResponse(clientOut, 503, "Service Unavailable", null);
+            return false;
+        }
+        CountDownLatch pumpStartGate = new CountDownLatch(1);
+        AtomicBoolean pumpCancelled = new AtomicBoolean(false);
+        Future<?> upPump;
+        try {
+            upPump = wsPumpExecutor.submit(() -> {
+                try {
+                    pumpStartGate.await();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (!pumpCancelled.get()) {
+                    pipe(clientIn, upstreamOut);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            sendSimpleResponse(clientOut, 503, "Service Unavailable", null);
+            return false;
+        }
+        try {
+            clientOut.write(rewrittenHeaders);
+            clientOut.flush();
+            pumpStartGate.countDown();
+            pipe(upstreamIn, clientOut);
+            return true;
+        } finally {
+            pumpCancelled.set(true);
+            upPump.cancel(true);
+            pumpStartGate.countDown();
+        }
     }
 
     private static Socket openUpstream(String host, int port, boolean tls, int timeoutMs) throws Exception {
@@ -3056,13 +3245,26 @@ public class ComputerViewerActivity extends Activity {
         }
     }
 
-    static byte[] readHttpHeaderBlock(InputStream in, int maxBytes) throws Exception {
+    public static byte[] readHttpHeaderBlock(InputStream in, int maxBytes) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         int state = 0;
+        int lineLen = 0;
+        boolean eof = false;
         while (buf.size() < maxBytes) {
             int b = in.read();
-            if (b == -1) break;
+            if (b == -1) {
+                eof = true;
+                break;
+            }
             buf.write(b);
+            if (b == '\n') {
+                lineLen = 0;
+            } else if (b != '\r') {
+                lineLen++;
+                if (lineLen > MAX_VNC_HEADER_LINE_BYTES) {
+                    throw new IOException("HTTP header line too long");
+                }
+            }
             if ((state == 0 && b == '\r') || (state == 2 && b == '\r')) {
                 state++;
             } else if ((state == 1 && b == '\n') || (state == 3 && b == '\n')) {
@@ -3071,6 +3273,9 @@ public class ComputerViewerActivity extends Activity {
             } else {
                 state = (b == '\r') ? 1 : 0;
             }
+        }
+        if (!eof && state != 4) {
+            throw new IOException("HTTP header block exceeds max size");
         }
         return buf.toByteArray();
     }
@@ -3106,41 +3311,78 @@ public class ComputerViewerActivity extends Activity {
         }
     }
 
-    private static byte[] readAllBytes(InputStream in) throws Exception {
+    public static byte[] readAllBytes(InputStream in) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
+        int total = 0;
         int n;
         while ((n = in.read(buf)) != -1) {
+            if (n == 0) continue;
+            if (total + n > MAX_VNC_BODY_BYTES) {
+                throw new IOException("Response body exceeds max size");
+            }
             out.write(buf, 0, n);
+            total += n;
         }
         return out.toByteArray();
     }
 
-    static byte[] readChunkedBody(InputStream in) throws Exception {
+    public static byte[] readChunkedBody(InputStream in) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int totalRead = 0;
         while (true) {
             StringBuilder lineBuf = new StringBuilder();
             while (true) {
                 int c = in.read();
-                if (c == -1) throw new java.io.EOFException("Chunked body ended early");
+                if (c == -1) throw new EOFException("Chunked body ended early");
                 if (c == '\n') break;
-                if (c != '\r') lineBuf.append((char) c);
+                if (c != '\r') {
+                    if (lineBuf.length() >= MAX_VNC_CHUNK_HEADER_LINE_BYTES) {
+                        throw new IOException("Chunk header line too long");
+                    }
+                    lineBuf.append((char) c);
+                }
             }
             String line = lineBuf.toString().trim();
             int semi = line.indexOf(';');
             if (semi >= 0) line = line.substring(0, semi).trim();
-            int size = Integer.parseInt(line, 16);
-            if (size == 0) break;
-            byte[] chunk = new byte[size];
-            int read = 0;
-            while (read < size) {
-                int r = in.read(chunk, read, size - read);
-                if (r == -1) throw new java.io.EOFException("Chunked body ended early");
-                read += r;
+            if (line.isEmpty() || line.startsWith("+") || line.startsWith("-")) {
+                throw new IOException("Invalid chunk size: " + line);
             }
-            out.write(chunk, 0, read);
+            long parsedSize;
+            try {
+                parsedSize = Long.parseLong(line, 16);
+            } catch (NumberFormatException nfe) {
+                throw new IOException("Invalid chunk size: " + line, nfe);
+            }
+            if (parsedSize < 0 || parsedSize > MAX_VNC_CHUNK_BYTES) {
+                throw new IOException("Chunk size out of bounds: " + parsedSize);
+            }
+            int size = (int) parsedSize;
+            if (size == 0) break;
+            if (totalRead + size > MAX_VNC_BODY_BYTES) {
+                throw new IOException("Chunked body exceeds max size");
+            }
+            int remaining = size;
+            while (remaining > 0) {
+                int r = in.read(buf, 0, Math.min(buf.length, remaining));
+                if (r == -1) throw new EOFException("Chunked body ended early");
+                if (r > 0) {
+                    out.write(buf, 0, r);
+                    remaining -= r;
+                    totalRead += r;
+                }
+            }
             int cr = in.read();
-            if (cr == '\r') in.read();
+            if (cr == -1) throw new EOFException("Chunked body ended early");
+            if (cr == '\r') {
+                int lf = in.read();
+                if (lf == -1) throw new EOFException("Chunked body ended early");
+                if (lf != '\n') throw new IOException("Malformed chunk terminator");
+            } else if (cr != '\n') {
+                throw new IOException("Malformed chunk terminator");
+            }
         }
         return out.toByteArray();
     }

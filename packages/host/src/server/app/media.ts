@@ -33,6 +33,39 @@ async function lstatAvatarFile(absPath: string): Promise<fs.Stats | null> {
   }
 }
 
+export type AvatarMimeType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+
+export function detectAvatarMimeType(buf: Buffer): AvatarMimeType | null {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buf.length >= 6) {
+    const head6 = buf.subarray(0, 6).toString('ascii');
+    if (head6 === 'GIF87a' || head6 === 'GIF89a') return 'image/gif';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
 async function readAvatarNoFollow(absPath: string, expectedStat: fs.Stats): Promise<Buffer | null> {
   let handle: fs.promises.FileHandle;
   try {
@@ -53,6 +86,46 @@ async function readAvatarNoFollow(absPath: string, expectedStat: fs.Stats): Prom
   } finally {
     await handle.close().catch(() => {});
   }
+}
+
+export async function resolveContainedAvatar(
+  agentsDir: string,
+  avatarPath: string,
+): Promise<{ resolvedPath: string; stat: fs.Stats } | null> {
+  const resolvedRootBase = path.resolve(agentsDir);
+  const resolvedRoot = resolvedRootBase.endsWith(path.sep) ? resolvedRootBase : resolvedRootBase + path.sep;
+  const resolvedPath = path.resolve(avatarPath);
+  if (!resolvedPath.startsWith(resolvedRoot)) {
+    return null;
+  }
+  const st = await lstatAvatarFile(resolvedPath);
+  if (!st) {
+    return null;
+  }
+  try {
+    const [realRoot, realPath] = await Promise.all([
+      fs.promises.realpath(agentsDir),
+      fs.promises.realpath(resolvedPath),
+    ]);
+    const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    if (!realPath.startsWith(realRootPrefix)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return { resolvedPath, stat: st };
+}
+
+export async function readContainedAvatarNoFollow(
+  agentsDir: string,
+  avatarPath: string,
+): Promise<{ buf: Buffer; mime: AvatarMimeType } | null> {
+  const verified = await resolveContainedAvatar(agentsDir, avatarPath);
+  if (!verified) return null;
+  const buf = await readAvatarNoFollow(verified.resolvedPath, verified.stat);
+  if (!buf) return null;
+  return { buf, mime: detectAvatarMimeType(buf) ?? 'image/png' };
 }
 
 export async function serveAvatar(ctx: RequestContext, encodedId: string): Promise<void> {
@@ -88,30 +161,12 @@ export async function serveAvatar(ctx: RequestContext, encodedId: string): Promi
     if (!authorizedAvatar) {
       throw notFound('avatar not found');
     }
-    const resolvedRoot = path.resolve(services.db.agentsDir) + path.sep;
-    const resolvedPath = path.resolve(rec.avatarPath);
-    if (!resolvedPath.startsWith(resolvedRoot)) {
+    const verified = await resolveContainedAvatar(services.db.agentsDir, rec.avatarPath);
+    if (!verified) {
+      avatarFileCache.delete(path.resolve(rec.avatarPath));
       throw notFound('avatar not found');
     }
-    const st = await lstatAvatarFile(resolvedPath);
-    if (!st) {
-      avatarFileCache.delete(resolvedPath);
-      throw notFound('avatar not found');
-    }
-    try {
-      const [realRoot, realPath] = await Promise.all([
-        fs.promises.realpath(services.db.agentsDir),
-        fs.promises.realpath(resolvedPath),
-      ]);
-      if (!realPath.startsWith(realRoot + path.sep)) {
-        avatarFileCache.delete(resolvedPath);
-        throw notFound('avatar not found');
-      }
-    } catch (err) {
-      if (err instanceof HttpError) throw err;
-      avatarFileCache.delete(resolvedPath);
-      throw notFound('avatar not found');
-    }
+    const { resolvedPath, stat: st } = verified;
     const etag = `"av-${rec.avatarVersion}"`;
     if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
       if (!res.headersSent && !res.writableEnded) {
@@ -126,7 +181,7 @@ export async function serveAvatar(ctx: RequestContext, encodedId: string): Promi
 
     const cached = avatarFileCache.get(resolvedPath, st.mtimeMs, st.size);
     let buf: Buffer;
-    if (cached?.buf) {
+    if (cached?.buf && cached.etag === etag) {
       buf = cached.buf;
     } else {
       const readBuf = await readAvatarNoFollow(resolvedPath, st);
@@ -139,8 +194,9 @@ export async function serveAvatar(ctx: RequestContext, encodedId: string): Promi
     }
 
     if (res.headersSent || res.writableEnded || res.destroyed) return;
+    const contentType = detectAvatarMimeType(buf) ?? 'image/png';
     res.writeHead(200, {
-      'Content-Type': 'image/png',
+      'Content-Type': contentType,
       'Content-Length': buf.length,
       'Cache-Control': 'private, max-age=3600',
       ETag: etag,

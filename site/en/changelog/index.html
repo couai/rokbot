@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.14 · iOS v0.3.0 (Build 72) · Cloud Box v0.3.14</span>
+            <span class="cl-date">2027-01-01</span>
+          </div>
+          <ul>
+            <li><strong>Routine <code>unattendedPolicy</code>, Owner <code>allow-all</code> &amp; Per-Bot MCP Isolation (#751, #753, #754)</strong>: Exposes routine <code>unattendedPolicy</code> configuration with admin gating and risk warnings across Web, Android, and iOS, enables owner-level <code>allow-all</code> with runtime role scoping and 3-tier <code>extraAllowedTools</code>, and isolates stateful MCP sessions per bot with <code>X-RokBot-Agent-Id</code>.</li>
+            <li><strong>Hindsight &amp; External Memory Reliability Overhaul (#759, #765, #768, #773, #774)</strong>: Disables Hindsight bank <code>enable_observations</code> with recall dedup, separates write-path <code>retainTimeoutMs</code> (default <code>60000</code> ms), fixes retain/recall schemas and <code>document_id</code> forget, isolates breakers by operation and per-bank timeouts, propagates <code>forget</code>/<code>retain</code> during dream consolidation and extraction, cleans banks on owner deletion, and adds <code>allowPrivateNetworks</code>.</li>
+            <li><strong>Structured VNC Fallback, <code>agent-notes</code> Plugin &amp; Cross-Platform Hardening (#750, #752, #755, #762, #766)</strong>: Makes the bundled <code>agent-notes</code> plugin work and replaces cryptic VNC fallbacks with structured status/retry UX; hardens multi-tenant RBAC, KV prefix stability, sandbox CSP/origin isolation, <code>local-exec</code> parsing, CUA bounds, mobile WebView/link policies, voice playback lifecycle, Tailcat recovery, and Cloud Box exec guards.</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.13 · iOS v0.3.0 (Build 71) · Box / Tailcat v0.3.13</span>
             <span class="cl-date">2027-01-01</span>
           </div>

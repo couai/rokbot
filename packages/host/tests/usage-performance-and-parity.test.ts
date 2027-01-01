@@ -703,8 +703,8 @@ describe('usage performance and parity', () => {
     expect(untimed.outputTokensPerSec).toBeNull();
     expect(untimed.totalTokensPerSec).toBeNull();
 
-    // Aggregated speed over timed rows only: (122 + 0) / (5.051 + 2.000) = 17.3 tok/s
-    expect(res.totals.outputTokensPerSec).toBe(Math.round((122 / 7.051) * 10) / 10);
+    // Aggregated output speed excludes reasoning-only rows (visibleOutput === 0): 122 / 5.051 = 24.2 tok/s
+    expect(res.totals.outputTokensPerSec).toBe(Math.round((122 / 5.051) * 10) / 10);
     expect(res.totals.totalTokensPerSec).toBe(Math.round(((3065 + 1500) / 7.051) * 10) / 10);
 
     // Direct summarizeCounts unit check

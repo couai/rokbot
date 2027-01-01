@@ -1,4 +1,7 @@
+import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import zlib from 'node:zlib';
 import { parseZipBuffer } from './zip.js';
 
@@ -3113,17 +3116,38 @@ export function extractPdfText(buf: Buffer): string {
   return extractPdfTextWithMeta(buf).text;
 }
 
+export const DOC_EXTRACT_WORKER_THRESHOLD_BYTES = 256 * 1024;
+const MAX_DOC_EXTRACT_WORKERS = 2;
+const DOC_EXTRACT_WORKER_TIMEOUT_MS = 30_000;
+
 export function isRichDocumentExtension(extOrFilename: string): boolean {
   const ext = normalizeExtensionInput(extOrFilename);
   return ext === '.docx' || ext === '.xlsx' || ext === '.pptx' || ext === '.pdf';
 }
 
-export function extractDocumentText(buf: Buffer, filenameOrMime: string): { kind: 'text' | 'empty'; text: string; truncated: boolean } | null {
+function isSupportedDocumentInput(filenameOrMime: string): boolean {
+  const lower = filenameOrMime.toLowerCase();
+  return (
+    lower.endsWith('.docx') ||
+    lower.includes('wordprocessingml') ||
+    lower.endsWith('.xlsx') ||
+    lower.includes('spreadsheetml') ||
+    lower.endsWith('.pptx') ||
+    lower.includes('presentationml') ||
+    lower.endsWith('.pdf') ||
+    lower === 'application/pdf'
+  );
+}
+
+export function extractDocumentText(
+  buf: Buffer,
+  filenameOrMime: string,
+  maxChars = DEFAULT_OFFICE_MAX_CHARS,
+): { kind: 'text' | 'empty'; text: string; truncated: boolean } | null {
   if (buf.length > MAX_DOC_EXTRACT_BYTES) {
     return { kind: 'empty', text: '', truncated: false };
   }
   const lower = filenameOrMime.toLowerCase();
-  const maxChars = DEFAULT_OFFICE_MAX_CHARS;
   let text = '';
   let truncated = false;
   try {
@@ -3158,4 +3182,345 @@ export function extractDocumentText(buf: Buffer, filenameOrMime: string): { kind
     text,
     truncated,
   };
+}
+
+type DocExtractResult = { kind: 'text' | 'empty'; text: string; truncated: boolean } | null;
+type DocExtractWorkerSpec = { type: 'file'; filePath: string } | { type: 'eval'; code: string };
+
+const DOC_EXTRACT_SPEC_RETRY_COOLDOWN_MS = 30_000;
+
+let cachedWorkerSpec: DocExtractWorkerSpec | null | undefined;
+let cachedWorkerSpecFailedAtMs = 0;
+let workerSpecPromise: Promise<DocExtractWorkerSpec | null> | null = null;
+let activeDocWorkers = 0;
+const docWorkerWaiters: Array<() => void> = [];
+
+export function createDocExtractAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error && reason.name === 'AbortError') return reason;
+  const msg = typeof reason === 'string' && reason.trim() ? reason : 'Document text extraction aborted';
+  return Object.assign(new Error(msg), { name: 'AbortError' });
+}
+
+async function pathExistsAsync(filePath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveDocExtractWorkerSpec(selfPathOverride?: string): Promise<DocExtractWorkerSpec | null> {
+  if (!selfPathOverride && cachedWorkerSpec) return cachedWorkerSpec;
+  if (
+    !selfPathOverride &&
+    cachedWorkerSpec === null &&
+    Date.now() - cachedWorkerSpecFailedAtMs < DOC_EXTRACT_SPEC_RETRY_COOLDOWN_MS
+  ) {
+    return null;
+  }
+  if (!selfPathOverride && workerSpecPromise) return workerSpecPromise;
+  const resolve = async (): Promise<DocExtractWorkerSpec | null> => {
+    let selfPath = selfPathOverride ?? '';
+    if (!selfPath) {
+      try {
+        if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string') {
+          const urlPath = fileURLToPath(import.meta.url);
+          try {
+            selfPath = fs.realpathSync(urlPath);
+          } catch {
+            selfPath = urlPath;
+          }
+        }
+      } catch {
+        selfPath = '';
+      }
+    }
+    if (!selfPath) {
+      if (!selfPathOverride) {
+        cachedWorkerSpec = null;
+        cachedWorkerSpecFailedAtMs = Date.now();
+      }
+      return null;
+    }
+    if (selfPath.endsWith('.ts') || selfPath.endsWith('.mts')) {
+      try {
+        const { build } = await import('esbuild');
+        const bundled = await build({
+          entryPoints: [selfPath],
+          bundle: true,
+          platform: 'node',
+          format: 'cjs',
+          write: false,
+          external: ['node:*'],
+          logLevel: 'silent',
+        });
+        const code = bundled.outputFiles?.[0]?.text ?? '';
+        if (code) {
+          const spec: DocExtractWorkerSpec = { type: 'eval', code };
+          if (!selfPathOverride) {
+            cachedWorkerSpec = spec;
+            cachedWorkerSpecFailedAtMs = 0;
+          }
+          return spec;
+        }
+      } catch {
+        // fall through to dist check / inline fallback
+      }
+    }
+    const baseName = path.basename(selfPath);
+    if ((baseName === 'doc-extract.js' || baseName === 'doc-extract-worker.mjs') && (await pathExistsAsync(selfPath))) {
+      const spec: DocExtractWorkerSpec = { type: 'file', filePath: selfPath };
+      if (!selfPathOverride) {
+        cachedWorkerSpec = spec;
+        cachedWorkerSpecFailedAtMs = 0;
+      }
+      return spec;
+    }
+    const searchDirs = [path.dirname(selfPath)];
+    if (selfPathOverride) {
+      try {
+        const realOverrideDir = path.dirname(fs.realpathSync(selfPath));
+        if (!searchDirs.includes(realOverrideDir)) {
+          searchDirs.push(realOverrideDir);
+        }
+      } catch {
+        // ignore realpath failure for non-existent override paths
+      }
+    }
+    for (const dir of searchDirs) {
+      for (const candidate of [
+        path.resolve(dir, 'doc-extract-worker.mjs'),
+        path.resolve(dir, 'util', 'doc-extract.js'),
+        path.resolve(dir, 'doc-extract.js'),
+      ]) {
+        if (await pathExistsAsync(candidate)) {
+          const spec: DocExtractWorkerSpec = { type: 'file', filePath: candidate };
+          if (!selfPathOverride) {
+            cachedWorkerSpec = spec;
+            cachedWorkerSpecFailedAtMs = 0;
+          }
+          return spec;
+        }
+      }
+    }
+    if (!selfPathOverride) {
+      cachedWorkerSpec = null;
+      cachedWorkerSpecFailedAtMs = Date.now();
+    }
+    return null;
+  };
+  if (selfPathOverride) {
+    return resolve();
+  }
+  workerSpecPromise = resolve();
+  try {
+    return await workerSpecPromise;
+  } finally {
+    workerSpecPromise = null;
+  }
+}
+
+async function withDocWorkerSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    throw createDocExtractAbortError(signal);
+  }
+  while (activeDocWorkers >= MAX_DOC_EXTRACT_WORKERS) {
+    await new Promise<void>((resolve, reject) => {
+      const onSlot = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        const idx = docWorkerWaiters.indexOf(onSlot);
+        if (idx >= 0) docWorkerWaiters.splice(idx, 1);
+        reject(createDocExtractAbortError(signal));
+      };
+      docWorkerWaiters.push(onSlot);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  if (signal?.aborted) {
+    const next = docWorkerWaiters.shift();
+    if (next) next();
+    throw createDocExtractAbortError(signal);
+  }
+  activeDocWorkers += 1;
+  try {
+    return await fn();
+  } finally {
+    activeDocWorkers -= 1;
+    const next = docWorkerWaiters.shift();
+    if (next) next();
+  }
+}
+
+async function runDocExtractWorker(
+  spec: DocExtractWorkerSpec,
+  buf: Buffer,
+  filenameOrMime: string,
+  maxChars: number,
+  signal?: AbortSignal,
+): Promise<
+  | { status: 'ok'; result: DocExtractResult }
+  | { status: 'timeout' }
+  | { status: 'aborted' }
+  | { status: 'spawn-error' }
+> {
+  return withDocWorkerSlot(async () => {
+    if (signal?.aborted) {
+      return { status: 'aborted' };
+    }
+    const workerData = {
+      __rokbotDocExtractWorker: true as const,
+      buf,
+      filenameOrMime,
+      maxChars,
+    };
+    let worker: Worker;
+    try {
+      worker =
+        spec.type === 'eval'
+          ? new Worker(spec.code, { eval: true, workerData })
+          : new Worker(spec.filePath, { workerData });
+    } catch {
+      return signal?.aborted ? { status: 'aborted' } : { status: 'spawn-error' };
+    }
+
+    let settled = false;
+    let timer: NodeJS.Timeout | null = null;
+    let onAbort: (() => void) | null = null;
+    try {
+      return await new Promise<
+        | { status: 'ok'; result: DocExtractResult }
+        | { status: 'timeout' }
+        | { status: 'aborted' }
+        | { status: 'spawn-error' }
+      >((resolve) => {
+        const finish = (
+          outcome:
+            | { status: 'ok'; result: DocExtractResult }
+            | { status: 'timeout' }
+            | { status: 'aborted' }
+            | { status: 'spawn-error' },
+        ) => {
+          if (settled) return;
+          settled = true;
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (onAbort && signal) {
+            signal.removeEventListener('abort', onAbort);
+            onAbort = null;
+          }
+          resolve(outcome);
+        };
+        if (signal) {
+          onAbort = () => finish({ status: 'aborted' });
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => finish({ status: 'timeout' }), DOC_EXTRACT_WORKER_TIMEOUT_MS);
+        timer.unref?.();
+        worker.once('message', (msg: { ok?: boolean; result?: DocExtractResult } | null) => {
+          if (msg && msg.ok === true) {
+            finish({ status: 'ok', result: msg.result ?? null });
+          } else {
+            finish({ status: 'ok', result: { kind: 'empty', text: '', truncated: false } });
+          }
+        });
+        worker.once('error', () => finish({ status: 'spawn-error' }));
+        worker.once('exit', (code) => {
+          if (!settled) {
+            finish(code === 0 ? { status: 'ok', result: { kind: 'empty', text: '', truncated: false } } : { status: 'spawn-error' });
+          }
+        });
+      });
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (onAbort && signal) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
+      await worker.terminate().catch(() => undefined);
+    }
+  }, signal);
+}
+
+export interface ExtractDocumentTextAsyncOptions {
+  maxChars?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Extracts text from rich documents (`.docx`, `.xlsx`, `.pptx`, `.pdf`), offloading payloads
+ * larger than `DOC_EXTRACT_WORKER_THRESHOLD_BYTES` (256 KiB) to a bounded worker thread so
+ * heavy ZIP/inflate/PDF parsing does not block the main event loop.
+ */
+export async function extractDocumentTextAsync(
+  buf: Buffer,
+  filenameOrMime: string,
+  maxCharsOrOptions?: number | ExtractDocumentTextAsyncOptions,
+  options?: ExtractDocumentTextAsyncOptions,
+): Promise<{ kind: 'text' | 'empty'; text: string; truncated: boolean } | null> {
+  const maxChars =
+    typeof maxCharsOrOptions === 'number'
+      ? maxCharsOrOptions
+      : (maxCharsOrOptions?.maxChars ?? options?.maxChars ?? DEFAULT_OFFICE_MAX_CHARS);
+  const signal =
+    typeof maxCharsOrOptions === 'object' && maxCharsOrOptions !== null
+      ? maxCharsOrOptions.signal
+      : options?.signal;
+
+  if (signal?.aborted) {
+    throw createDocExtractAbortError(signal);
+  }
+  if (!isSupportedDocumentInput(filenameOrMime)) {
+    return null;
+  }
+  if (buf.length <= DOC_EXTRACT_WORKER_THRESHOLD_BYTES || buf.length > MAX_DOC_EXTRACT_BYTES) {
+    return extractDocumentText(buf, filenameOrMime, maxChars);
+  }
+  const spec = await resolveDocExtractWorkerSpec();
+  if (signal?.aborted) {
+    throw createDocExtractAbortError(signal);
+  }
+  if (!spec) {
+    throw new Error('Document extraction worker unavailable for payload exceeding worker threshold');
+  }
+  const outcome = await runDocExtractWorker(spec, buf, filenameOrMime, maxChars, signal);
+  if (outcome.status === 'ok') {
+    return outcome.result;
+  }
+  if (outcome.status === 'aborted') {
+    throw createDocExtractAbortError(signal);
+  }
+  if (outcome.status === 'timeout') {
+    return { kind: 'empty', text: '', truncated: false };
+  }
+  if (signal?.aborted) {
+    throw createDocExtractAbortError(signal);
+  }
+  throw new Error('Document extraction worker failed to spawn for payload exceeding worker threshold');
+}
+
+if (
+  !isMainThread &&
+  parentPort &&
+  workerData &&
+  typeof workerData === 'object' &&
+  (workerData as { __rokbotDocExtractWorker?: unknown }).__rokbotDocExtractWorker === true
+) {
+  const payload = workerData as { buf: Uint8Array; filenameOrMime: string; maxChars?: number };
+  try {
+    const buf = Buffer.from(payload.buf.buffer, payload.buf.byteOffset, payload.buf.byteLength);
+    const result = extractDocumentText(buf, payload.filenameOrMime, payload.maxChars);
+    parentPort.postMessage({ ok: true, result });
+  } catch {
+    parentPort.postMessage({ ok: false });
+  }
 }

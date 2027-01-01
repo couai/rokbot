@@ -108,7 +108,7 @@ function getDbPolicyRevisionReader(db: HostDatabase['db']): () => string {
   return reader;
 }
 
-function readTurnToolPolicyRevision(deps: StepRequestDeps, visionKey: boolean): string | null {
+function readTurnToolPolicyRevision(deps: StepRequestDeps, visionKey: boolean, convId: string): string | null {
   const db = deps.db?.db;
   if (db?.inTransaction) return null;
   const parts: Array<string | number | boolean | undefined> = [visionKey];
@@ -121,6 +121,9 @@ function readTurnToolPolicyRevision(deps: StepRequestDeps, visionKey: boolean): 
     connectors?: { pluginRegistry?: { getRevision?: () => number } };
     cuaRelay?: { getPluginToolsRevision?: () => number };
   };
+  const hasLiveWorkers = (deps.db.getLiveWorkersForAgent?.(convId)?.length ?? 0) > 0;
+  const hasLiveBgJobs =
+    deps.db.getLiveBackgroundJobsForAgent?.(convId)?.some((j) => j.status === 'running') ?? false;
   parts.push(
     getHostGuiCapabilityRevision(),
     process.env.DISPLAY,
@@ -128,6 +131,8 @@ function readTurnToolPolicyRevision(deps: StepRequestDeps, visionKey: boolean): 
     process.env.ROKBOT_DEFERRED_TOOLS,
     runner.connectors?.pluginRegistry?.getRevision?.(),
     runner.cuaRelay?.getPluginToolsRevision?.(),
+    hasLiveWorkers,
+    hasLiveBgJobs,
   );
   return JSON.stringify(parts);
 }
@@ -226,7 +231,11 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   const isProactiveTurn = Boolean(
     params.turnOpts?.proactiveTurn || params.turnOpts?.role === 'automation' || params.turnOpts?.isOnboarding,
   );
-  const toolListingProactiveTurn = isProactiveTurn && !params.shareParentPrefixForAutomation;
+  const shareParentPrefix =
+    Boolean(params.shareParentPrefixForAutomation) ||
+    params.turnOpts?.role === undefined ||
+    params.turnOpts?.role === 'parent';
+  const toolListingProactiveTurn = isProactiveTurn && !shareParentPrefix;
   const isAutomationTurn = params.turnOpts?.role === 'automation' || Boolean(params.turnOpts?.automationRun);
   const automationIdKey = isAutomationTurn ? (params.turnOpts?.automationRun?.automationId?.trim() ?? '') : '';
   const extraAllowedKey = isAutomationTurn
@@ -246,7 +255,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   }
   const hideDeniedInIsolatedAutomation = isAutomationTurn && !params.shareParentPrefixForAutomation && rolePolicy.deny.size > 0;
   const toolScopeKey = `${convId}\0${speaker.id}\0${userId}\0${toolListingProactiveTurn ? 1 : 0}\0${hideDeniedInIsolatedAutomation ? 1 : 0}\0${rolePolicyKey}`;
-  const policyRevision = params.turnCache ? readTurnToolPolicyRevision(deps, visionKey) : null;
+  const policyRevision = params.turnCache ? readTurnToolPolicyRevision(deps, visionKey, convId) : null;
   const turnCachedSurface =
     params.turnCache &&
     policyRevision !== null &&

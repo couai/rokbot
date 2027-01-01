@@ -204,6 +204,7 @@ describe('start-container.mjs ESM node_modules linking and fallback (#374)', () 
         content: JSON.stringify({ name: '@rokbot/host', version: '0.1.24', dependencies: { 'better-sqlite3': '^11.0.0' } }),
       },
       { name: 'dist/cli.standalone.mjs', content: 'console.log("ok");\n' },
+      { name: 'dist/doc-extract-worker.mjs', content: '// worker\n' },
     ]);
     const sha256 = createHash('sha256').update(tarBuf).digest('hex');
 

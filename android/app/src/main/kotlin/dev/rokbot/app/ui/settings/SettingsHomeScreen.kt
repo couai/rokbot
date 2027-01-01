@@ -33,6 +33,7 @@ import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.*
 import dev.rokbot.app.ui.detail.BotMarkdownEditorSheet
 import dev.rokbot.app.ui.pairing.PairingScreen
+import dev.rokbot.app.ui.plugins.LocalWorkbenchWebViewCache
 import dev.rokbot.app.ui.plugins.PluginMarketplaceScreen
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
@@ -97,6 +98,7 @@ fun SettingsHomeScreen(
     val context = LocalContext.current
     val haptics = rememberRokBotHaptics()
     val scope = rememberCoroutineScope()
+    val workbenchWebViewCache = LocalWorkbenchWebViewCache.current
 
     var notifFreq by remember { mutableStateOf(repository.getCachedNotifFrequency()) }
     var showRevokeConfirm by remember { mutableStateOf(false) }
@@ -907,6 +909,7 @@ fun SettingsHomeScreen(
                     isModal = true,
                     forceLoginForm = true,
                     onPairedSuccess = {
+                        workbenchWebViewCache?.clearAndDestroy()
                         showAddAccountLogin = false
                         repository.onPairingStateChanged()
                     },

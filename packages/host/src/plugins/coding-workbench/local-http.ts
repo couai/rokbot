@@ -1,8 +1,12 @@
 import http from 'node:http';
+import { HttpError, safeDecodeUriComponent } from '../../util/http.js';
 import { CodingWorkbenchService } from './index.js';
 import type { AcpMcpInjectionConfig } from './acp-client.js';
 import type { WorkbenchApprovalDecision, WorkbenchEngineId, WorkbenchPermissionMode } from './types.js';
 import { buildWorkbenchUiHtml } from './workbench-ui-html.js';
+
+const DEFAULT_MAX_SSE_CLIENTS = 64;
+const DEFAULT_MAX_SSE_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   const data = Buffer.from(JSON.stringify(body), 'utf8');
@@ -53,26 +57,64 @@ export class HostLocalWorkbenchProxy {
   private server: http.Server | null = null;
   private boundPort = 0;
   private startPromise: Promise<string> | null = null;
-  private readonly sseClients = new Set<http.ServerResponse>();
+  private readonly sseClients = new Map<http.ServerResponse, () => void>();
+  private readonly maxSseClients: number;
+  private readonly maxSseBackpressureBytes: number;
+  private readonly trustedOrigins: Set<string>;
 
   constructor(
     dataDir: string,
-    opts?: { getMcpInjectionConfig?: () => Promise<AcpMcpInjectionConfig | null> },
+    opts?: {
+      getMcpInjectionConfig?: () => Promise<AcpMcpInjectionConfig | null>;
+      trustedOrigins?: string[];
+      maxSseClients?: number;
+      maxSseBackpressureBytes?: number;
+    },
   ) {
+    this.maxSseClients = Math.max(1, Math.floor(opts?.maxSseClients ?? DEFAULT_MAX_SSE_CLIENTS));
+    this.maxSseBackpressureBytes = Math.max(
+      1024,
+      Math.floor(opts?.maxSseBackpressureBytes ?? DEFAULT_MAX_SSE_BACKPRESSURE_BYTES),
+    );
+    this.trustedOrigins = new Set(
+      (opts?.trustedOrigins ?? []).map((o) => o.trim().replace(/\/+$/, '')).filter(Boolean),
+    );
     this.service = new CodingWorkbenchService(
       dataDir,
       (event) => {
         const payload = `data: ${JSON.stringify(event)}\n\n`;
-        for (const client of [...this.sseClients]) {
-          try {
-            client.write(payload);
-          } catch {
-            this.sseClients.delete(client);
+        for (const [client, cleanup] of [...this.sseClients.entries()]) {
+          if (!this.writeSsePayload(client, cleanup, payload)) {
+            continue;
           }
         }
       },
       { getMcpInjectionConfig: opts?.getMcpInjectionConfig },
     );
+  }
+
+  private writeSsePayload(res: http.ServerResponse, cleanup: () => void, payload: string): boolean {
+    if (res.writableEnded || res.destroyed || res.writableLength > this.maxSseBackpressureBytes) {
+      cleanup();
+      try {
+        if (!res.destroyed) res.destroy();
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+    try {
+      res.write(payload);
+      return true;
+    } catch {
+      cleanup();
+      try {
+        if (!res.destroyed) res.destroy();
+      } catch {
+        // ignore
+      }
+      return false;
+    }
   }
 
   get port(): number {
@@ -116,8 +158,9 @@ export class HostLocalWorkbenchProxy {
   private async startInternal(): Promise<string> {
     const server = http.createServer((req, res) => {
       void this.handleHttp(req, res).catch((err) => {
+        const status = err instanceof HttpError ? err.status : 500;
         if (!res.headersSent) {
-          sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
         } else {
           try {
             res.end();
@@ -143,7 +186,8 @@ export class HostLocalWorkbenchProxy {
   }
 
   async stop(): Promise<void> {
-    for (const res of [...this.sseClients]) {
+    for (const [res, cleanup] of [...this.sseClients.entries()]) {
+      cleanup();
       try {
         res.end();
       } catch {
@@ -167,25 +211,67 @@ export class HostLocalWorkbenchProxy {
     });
   }
 
-  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const hostHdr = req.headers.host;
-    if (hostHdr && !/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(hostHdr.trim())) {
-      sendJson(res, 403, { ok: false, error: 'Forbidden Host header' });
-      return;
+  private validateLocalRequestHeaders(req: http.IncomingMessage): string | null {
+    const rawHost = req.headers.host;
+    if (Array.isArray(rawHost)) {
+      return 'Forbidden Host header';
     }
-    const originHdr = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-    if (originHdr && originHdr !== 'null' && !originHdr.startsWith('file://') && !originHdr.startsWith('app://')) {
-      try {
-        const parsedOrigin = new URL(originHdr);
-        const h = parsedOrigin.hostname.toLowerCase();
-        if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
-          sendJson(res, 403, { ok: false, error: 'Forbidden cross-origin request' });
-          return;
-        }
-      } catch {
-        sendJson(res, 403, { ok: false, error: 'Forbidden Origin header' });
-        return;
+    const hostHdr = typeof rawHost === 'string' ? rawHost.trim() : '';
+    if (hostHdr) {
+      const hm = hostHdr.match(/^(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i);
+      if (!hm) {
+        return 'Forbidden Host header';
       }
+      if (hm[2] && this.boundPort > 0 && Number(hm[2]) !== this.boundPort) {
+        return 'Forbidden Host header';
+      }
+    }
+    const rawOrigin = req.headers.origin;
+    if (Array.isArray(rawOrigin)) {
+      return 'Forbidden Origin header';
+    }
+    const originHdr = typeof rawOrigin === 'string' ? rawOrigin.trim() : '';
+    if (!originHdr) return null;
+    if (originHdr === 'null') {
+      return 'Forbidden Origin header';
+    }
+    if (
+      originHdr.startsWith('file://') ||
+      originHdr.startsWith('app://') ||
+      originHdr.startsWith('rokbot-app://') ||
+      originHdr.startsWith('capacitor://')
+    ) {
+      return null;
+    }
+    try {
+      const parsedOrigin = new URL(originHdr);
+      if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+        return 'Forbidden Origin header';
+      }
+      if (this.trustedOrigins.has(parsedOrigin.origin)) {
+        return null;
+      }
+      const h = parsedOrigin.hostname.toLowerCase();
+      if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
+        return 'Forbidden cross-origin request';
+      }
+      if (this.boundPort > 0) {
+        const originPort = Number(parsedOrigin.port || (parsedOrigin.protocol === 'https:' ? 443 : 80));
+        if (originPort !== this.boundPort) {
+          return 'Forbidden cross-origin request';
+        }
+      }
+    } catch {
+      return 'Forbidden Origin header';
+    }
+    return null;
+  }
+
+  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const headerErr = this.validateLocalRequestHeaders(req);
+    if (headerErr) {
+      sendJson(res, 403, { ok: false, error: headerErr });
+      return;
     }
     const method = (req.method ?? 'GET').toUpperCase();
     const u = new URL(req.url || '/', 'http://127.0.0.1');
@@ -209,6 +295,15 @@ export class HostLocalWorkbenchProxy {
     }
 
     if ((pathname === '/api/events' || pathname === '/__wb_events') && method === 'GET') {
+      for (const [client, cleanup] of [...this.sseClients.entries()]) {
+        if (client.destroyed || client.writableEnded) {
+          cleanup();
+        }
+      }
+      if (this.sseClients.size >= this.maxSseClients) {
+        sendJson(res, 429, { ok: false, error: 'Too many SSE clients' });
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -216,20 +311,23 @@ export class HostLocalWorkbenchProxy {
         'X-Accel-Buffering': 'no',
       });
       res.write(': connected\n\n');
-      this.sseClients.add(res);
-      const keepAlive = setInterval(() => {
-        try {
-          res.write(': ping\n\n');
-        } catch {
-          clearInterval(keepAlive);
-          this.sseClients.delete(res);
-        }
+      let cleaned = false;
+      let keepAlive: ReturnType<typeof setInterval> | undefined;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (keepAlive) clearInterval(keepAlive);
+        this.sseClients.delete(res);
+        req.off('close', cleanup);
+        res.off('close', cleanup);
+      };
+      this.sseClients.set(res, cleanup);
+      keepAlive = setInterval(() => {
+        this.writeSsePayload(res, cleanup, ': ping\n\n');
       }, 20_000);
       keepAlive.unref?.();
-      req.on('close', () => {
-        clearInterval(keepAlive);
-        this.sseClients.delete(res);
-      });
+      req.once('close', cleanup);
+      res.once('close', cleanup);
       return;
     }
 
@@ -271,7 +369,7 @@ export class HostLocalWorkbenchProxy {
 
     const projItemMatch = /^\/api\/projects\/([^/]+)$/.exec(pathname);
     if (projItemMatch && method === 'DELETE') {
-      await this.service.removeProject(decodeURIComponent(projItemMatch[1]!));
+      await this.service.removeProject(safeDecodeUriComponent(projItemMatch[1]!));
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -310,7 +408,7 @@ export class HostLocalWorkbenchProxy {
 
     const threadActionMatch = /^\/api\/threads\/([^/]+)\/(.+)$/.exec(pathname);
     if (threadActionMatch) {
-      const threadId = decodeURIComponent(threadActionMatch[1]!);
+      const threadId = safeDecodeUriComponent(threadActionMatch[1]!);
       const action = threadActionMatch[2]!;
       if (action === 'turns' && method === 'POST') {
         const body = await readJsonBody(req);
@@ -360,7 +458,7 @@ export class HostLocalWorkbenchProxy {
 
     const threadItemMatch = /^\/api\/threads\/([^/]+)$/.exec(pathname);
     if (threadItemMatch && method === 'DELETE') {
-      await this.service.deleteThread(decodeURIComponent(threadItemMatch[1]!));
+      await this.service.deleteThread(safeDecodeUriComponent(threadItemMatch[1]!));
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -369,13 +467,13 @@ export class HostLocalWorkbenchProxy {
     if (approvalMatch && method === 'POST') {
       const body = await readJsonBody(req);
       const decision = String(body.decision ?? 'decline') as WorkbenchApprovalDecision;
-      const ok = this.service.resolveApproval(decodeURIComponent(approvalMatch[1]!), decision);
+      const ok = this.service.resolveApproval(safeDecodeUriComponent(approvalMatch[1]!), decision);
       sendJson(res, 200, { ok });
       return;
     }
 
     if (pathname === '/' || pathname.startsWith('/c/')) {
-      const threadId = pathname.startsWith('/c/') ? decodeURIComponent(pathname.slice(3)) : '';
+      const threadId = pathname.startsWith('/c/') ? safeDecodeUriComponent(pathname.slice(3)) : '';
       const langParam = u.searchParams.get('lang') === 'en' ? 'en' : 'zh';
       const html = buildWorkbenchUiHtml({ initialThreadId: threadId, defaultLang: langParam });
       res.writeHead(200, {

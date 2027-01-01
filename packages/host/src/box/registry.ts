@@ -484,7 +484,12 @@ export function deriveEndpointsFromBox(
     rawBase || (ep.host ? `http://${ep.host}:${ep.execPort ?? 1337}` : '');
   if (!execBaseUrl) return null;
 
-  const isSinglePortGateway = Boolean(ep.url && !ep.execUrl && !/:1337(\/|$)/.test(ep.url));
+  const isSinglePortGateway = Boolean(
+    ep.url &&
+      !ep.execUrl &&
+      !/:1337(\/|$)/.test(ep.url) &&
+      !(entry.kind !== 'instabox' && /:13370(\/|$)/.test(ep.url)),
+  );
   const replacePort = (baseUrl: string, port: number): string => {
     try {
       const u = new URL(baseUrl);
@@ -502,7 +507,9 @@ export function deriveEndpointsFromBox(
         ? replacePort(execBaseUrl, ep.windowPort)
         : /:1337(\/|$)/.test(execBaseUrl)
           ? execBaseUrl.replace(/:1337(\/|$)/, ':1339$1')
-          : execBaseUrl);
+          : /:13370(\/|$)/.test(execBaseUrl)
+            ? execBaseUrl.replace(/:13370(\/|$)/, ':13390$1')
+            : execBaseUrl);
 
   const derivedVnc =
     ep.vncUrl ||
@@ -512,7 +519,9 @@ export function deriveEndpointsFromBox(
         ? replacePort(execBaseUrl, ep.vncPort)
         : /:1337(\/|$)/.test(execBaseUrl)
           ? execBaseUrl.replace(/:1337(\/|$)/, ':6081$1')
-          : '');
+          : /:13370(\/|$)/.test(execBaseUrl)
+            ? execBaseUrl.replace(/:13370(\/|$)/, ':16081$1')
+            : '');
 
   const derivedDesktopVnc =
     ep.desktopVncUrl ||
@@ -524,7 +533,9 @@ export function deriveEndpointsFromBox(
           ? replacePort(execBaseUrl, ep.desktopVncPort)
           : /:1337(\/|$)/.test(execBaseUrl)
             ? execBaseUrl.replace(/:1337(\/|$)/, ':6080$1')
-            : '');
+            : /:13370(\/|$)/.test(execBaseUrl)
+              ? execBaseUrl.replace(/:13370(\/|$)/, ':16080$1')
+              : '');
 
   return {
     execBaseUrl,

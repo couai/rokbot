@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS approvals (
   created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_agent ON approvals(agent_id, action_signature, status);
+CREATE INDEX IF NOT EXISTS idx_approvals_pending_created ON approvals(created_at_ms ASC)
+  WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_approvals_agent_status ON approvals(agent_id, status, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_approvals_agent_entry ON approvals(agent_id, entry_id);
 
 CREATE TABLE IF NOT EXISTS boxes (
   id TEXT PRIMARY KEY,

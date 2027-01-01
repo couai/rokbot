@@ -10,11 +10,25 @@ public protocol SecretStore: Sendable {
 
 package struct KeychainOperations: Sendable {
     let add: @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    let update: @Sendable (CFDictionary, CFDictionary) -> OSStatus
     let copyMatching: @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
     let delete: @Sendable (CFDictionary) -> OSStatus
 
+    init(
+        add: @escaping @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus,
+        update: @escaping @Sendable (CFDictionary, CFDictionary) -> OSStatus = { SecItemUpdate($0, $1) },
+        copyMatching: @escaping @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus,
+        delete: @escaping @Sendable (CFDictionary) -> OSStatus
+    ) {
+        self.add = add
+        self.update = update
+        self.copyMatching = copyMatching
+        self.delete = delete
+    }
+
     static let system = KeychainOperations(
         add: { SecItemAdd($0, $1) },
+        update: { SecItemUpdate($0, $1) },
         copyMatching: { SecItemCopyMatching($0, $1) },
         delete: { SecItemDelete($0) }
     )
@@ -58,23 +72,18 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
             kSecAttrService: service,
             kSecAttrAccount: account,
         ]
-        let deleteStatus = ops.delete(query as CFDictionary)
-        #if targetEnvironment(simulator)
-        if deleteStatus == errSecMissingEntitlement {
-            fallbackDefaults.set(value, forKey: fallbackKey(forAccount: account))
-            return
-        }
-        #else
-        if deleteStatus == errSecMissingEntitlement {
-            throw RokBotError.validation("Keychain write failed (\(deleteStatus))")
-        }
-        #endif
-
         var insert = query
         insert[kSecValueData] = data
         insert[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
-        let status = ops.add(insert as CFDictionary, nil)
+        var status = ops.add(insert as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            let attributesToUpdate: [CFString: Any] = [
+                kSecValueData: data,
+                kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            status = ops.update(query as CFDictionary, attributesToUpdate as CFDictionary)
+        }
         #if targetEnvironment(simulator)
         if status == errSecMissingEntitlement {
             fallbackDefaults.set(value, forKey: fallbackKey(forAccount: account))

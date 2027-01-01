@@ -665,6 +665,12 @@ export class BoxManager {
     }
   }
 
+  getClientForResolvedBox(resolved: ResolvedAgentBox): BoxClientLike | null {
+    if (resolved.kind !== 'box' || !resolved.endpoint) return null;
+    const targetWithPrivate = this.withPrivateFlag(resolved.endpoint, resolved.boxId, resolved.boxKind);
+    return new BoxdClient(targetWithPrivate, this.getFetchImpl());
+  }
+
   getClientForAgent(agentId: string, userId?: string): BoxClientLike | null {
     const resolved = this.resolveBoxForAgent(agentId, userId);
     if (resolved.kind === 'none' || resolved.kind === 'unavailable') return null;

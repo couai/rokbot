@@ -22,6 +22,7 @@ import {
   type SpotlightHoldPickKey,
 } from '@/transport/desktop-bridge';
 import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
+import { audioPlaybackCoordinator } from '@/components/chat/AudioWaveformBubble';
 import { Composer } from '@/components/chat/Composer';
 import { LightboxModal } from '@/components/chat/LightboxModal';
 import { TranscriptList } from '@/components/chat/TranscriptList';
@@ -145,6 +146,9 @@ export const SpotlightShell: React.FC = () => {
   const [holdPickKey, setHoldPickKey] = useState<SpotlightHoldPickKey>('Alt');
   const [holdPickArmed, setHoldPickArmed] = useState(false);
   const [chatExpanded, setChatExpanded] = useState(false);
+  const [isWindowVisible, setIsWindowVisible] = useState(() =>
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible',
+  );
   const [isDragging, setIsDragging] = useState(false);
   const [switchedFlash, setSwitchedFlash] = useState<string | null>(null);
 
@@ -208,6 +212,27 @@ export const SpotlightShell: React.FC = () => {
       if (flashTimerRef.current !== null) clearTimeout(flashTimerRef.current);
     };
   }, [refreshHostContext, loadAgents, loadModelSummary]);
+
+  // Track document visibility so hiding Spotlight stops active audio in TranscriptList.
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const syncVisibility = () => {
+      setIsWindowVisible(document.visibilityState === 'visible');
+    };
+    const onPageHide = () => {
+      setIsWindowVisible(false);
+    };
+    document.addEventListener('visibilitychange', syncVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', syncVisibility);
+    window.addEventListener('focus', syncVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', syncVisibility);
+      window.removeEventListener('focus', syncVisibility);
+    };
+  }, []);
 
   // Focus the composer input on window focus when the Bot picker is closed.
   useEffect(() => {
@@ -515,9 +540,22 @@ export const SpotlightShell: React.FC = () => {
     [sortedAgents, switchToBot],
   );
 
-  // Subscribe to screen-pick overlay & focus-agent events
+  const bridge = getDesktopBridge();
+  const cycleBotRef = useRef(cycleBot);
+  cycleBotRef.current = cycleBot;
+  const selectAgentRef = useRef(selectAgent);
+  selectAgentRef.current = selectAgent;
+  const attachPickToAgentRef = useRef(attachPickToAgent);
+  attachPickToAgentRef.current = attachPickToAgent;
+  const detachPickByIdRef = useRef(detachPickById);
+  detachPickByIdRef.current = detachPickById;
+  const clearTrackedPicksRef = useRef(clearTrackedPicks);
+  clearTrackedPicksRef.current = clearTrackedPicks;
+  const focusComposerInputRef = useRef(focusComposerInput);
+  focusComposerInputRef.current = focusComposerInput;
+
+  // Subscribe to screen-pick overlay & focus-agent events once per bridge
   useEffect(() => {
-    const bridge = getDesktopBridge();
     if (!bridge) return;
     const unsubState = bridge.screenPick?.onStateChanged?.((st) => {
       setPickModeActive(Boolean(st.active));
@@ -527,26 +565,26 @@ export const SpotlightShell: React.FC = () => {
       if (!aid) return;
       if (mode !== 'add') {
         for (const oldPickId of replaces) {
-          if (oldPickId !== item.pickId) detachPickById(oldPickId);
+          if (oldPickId !== item.pickId) detachPickByIdRef.current(oldPickId);
         }
       }
-      attachPickToAgent(aid, item);
-      focusComposerInput();
+      attachPickToAgentRef.current(aid, item);
+      focusComposerInputRef.current();
     });
     const unsubUnpicked = bridge.screenPick?.onUnpicked?.((pickId) => {
-      detachPickById(pickId);
+      detachPickByIdRef.current(pickId);
     });
     const unsubTab = bridge.screenPick?.onTabSwitch?.((delta) => {
-      cycleBot(delta);
+      cycleBotRef.current(delta);
     });
     const unsubFocusAgent = bridge.spotlight?.onFocusAgent?.((agentId) => {
       if (agentId) {
         setTargetAgentId(agentId);
-        selectAgent(agentId);
+        selectAgentRef.current(agentId);
         setChatExpanded(false);
         setPickerOpen(false);
-        clearTrackedPicks();
-        focusComposerInput();
+        clearTrackedPicksRef.current();
+        focusComposerInputRef.current();
       }
     });
     void bridge.screenPick
@@ -560,7 +598,7 @@ export const SpotlightShell: React.FC = () => {
       unsubTab?.();
       unsubFocusAgent?.();
     };
-  }, [attachPickToAgent, clearTrackedPicks, cycleBot, detachPickById, focusComposerInput, selectAgent]);
+  }, [bridge]);
 
   // Dynamic window sizing (never clips Bot picker, `+` menu, Voice Call, or Lightbox viewer)
   useEffect(() => {
@@ -587,6 +625,9 @@ export const SpotlightShell: React.FC = () => {
   }, [lightboxOpen, voiceCallOpen, pickerOpen, attachMenuOpen, draftAttachments.length, chatExpanded]);
 
   const dismissSpotlight = () => {
+    if (targetAgentIdRef.current) {
+      audioPlaybackCoordinator.stopAgent(targetAgentIdRef.current);
+    }
     setPickerOpen(false);
     setChatExpanded(false);
     clearTrackedPicks();
@@ -969,6 +1010,7 @@ export const SpotlightShell: React.FC = () => {
             className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--rok-bg-paper)] cursor-auto"
           >
             <TranscriptList
+              key={selectedAgent.id}
               agentId={selectedAgent.id}
               agentName={selectedAgent.name}
               agentPreviewText={selectedAgent.lastMessagePreview ?? undefined}
@@ -983,7 +1025,7 @@ export const SpotlightShell: React.FC = () => {
               needsUser={Boolean(selectedAgent.pendingAction || selectedAgent.awaitingUserResponse)}
               activeProgress={selectedAgent.activeProgress}
               isGroup={Boolean(selectedAgent.isGroup)}
-              isActive={true}
+              isActive={isWindowVisible}
               compact={true}
               onOpenToolDrawer={() => undefined}
             />

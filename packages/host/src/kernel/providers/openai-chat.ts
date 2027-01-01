@@ -1333,25 +1333,20 @@ export function createOpenAiChatProvider(
               let targetPart: Record<string, unknown> | undefined;
               for (let pi = parts.length - 1; pi >= 0; pi--) {
                 const part = parts[pi];
-                if (
-                  part &&
-                  part.type === 'text' &&
-                  typeof part.text === 'string' &&
-                  part.text.trim() &&
-                  !isSystemReminderOnly(part.text)
-                ) {
-                  targetPart = part;
-                  break;
-                }
-              }
-              if (!targetPart) {
-                for (let pi = parts.length - 1; pi >= 0; pi--) {
-                  const part = parts[pi];
-                  if (part && part.type !== 'text') {
+                if (!part || typeof part !== 'object') continue;
+                if (part.type === 'text') {
+                  if (
+                    typeof part.text === 'string' &&
+                    part.text.trim() &&
+                    !isSystemReminderOnly(part.text)
+                  ) {
                     targetPart = part;
                     break;
                   }
+                  continue;
                 }
+                targetPart = part;
+                break;
               }
               if (!targetPart) return false;
               targetPart.cache_control = { type: 'ephemeral' };

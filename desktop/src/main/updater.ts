@@ -21,6 +21,70 @@ import type {
 import type { HostBridge } from './host-bridge.js';
 
 export const DEFAULT_CF_UPDATES_BASE = 'https://updates.rokbot.cosfoc.com';
+export const ROKBOT_APPLE_TEAM_ID = '33R6USA42W';
+
+const MAC_TEAM_ID_RE = /^[A-Za-z0-9]{4,32}$/;
+
+function assertValidMacTeamId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!MAC_TEAM_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid macOS Apple TeamIdentifier: ${raw}`);
+  }
+  return trimmed;
+}
+
+export function parseMacCodesignIdentity(output: string): {
+  authorities: string[];
+  teamId?: string;
+  isDeveloperId: boolean;
+} {
+  const authorities: string[] = [];
+  const authRe = /^Authority=(.+)$/gm;
+  let m: RegExpExecArray | null;
+  while ((m = authRe.exec(output)) !== null) {
+    const val = (m[1] ?? '').trim();
+    if (val) authorities.push(val);
+  }
+  const teamMatch = /^TeamIdentifier=(.+)$/m.exec(output);
+  const rawTeam = teamMatch?.[1]?.trim();
+  const teamId = rawTeam && rawTeam.toLowerCase() !== 'not set' ? rawTeam : undefined;
+  const isDeveloperId = authorities.some((a) => a.startsWith('Developer ID Application:'));
+  return { authorities, teamId, isDeveloperId };
+}
+
+export async function resolveExpectedMacTeamId(options?: {
+  expectedTeamId?: string;
+  installedAppPath?: string;
+  execFileImpl?: (
+    file: string,
+    args: readonly string[],
+    opts?: { maxBuffer?: number },
+  ) => Promise<{ stdout: string; stderr: string }>;
+}): Promise<string> {
+  if (typeof options?.expectedTeamId === 'string' && options.expectedTeamId.trim()) {
+    return assertValidMacTeamId(options.expectedTeamId);
+  }
+  if (
+    options?.installedAppPath &&
+    (process.platform === 'darwin' || Boolean(options?.execFileImpl))
+  ) {
+    const execImpl =
+      options.execFileImpl ??
+      (execFileAsync as unknown as NonNullable<NonNullable<typeof options>['execFileImpl']>);
+    try {
+      const res = await execImpl('codesign', ['-dv', '--verbose=4', options.installedAppPath], {
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      const parsed = parseMacCodesignIdentity(`${res.stdout ?? ''}\n${res.stderr ?? ''}`);
+      if (parsed.isDeveloperId && parsed.teamId && MAC_TEAM_ID_RE.test(parsed.teamId)) {
+        return parsed.teamId;
+      }
+    } catch {
+      // Fall back to pinned RokBot Apple Developer ID TeamIdentifier
+    }
+  }
+  return ROKBOT_APPLE_TEAM_ID;
+}
 
 export interface UpdateDeltaEntry {
   format?: string;
@@ -466,13 +530,23 @@ async function streamSliceToFile(
 
 /**
  * Applies a gzipped `RBBUNDLE1` patch onto a cloned copy of `installedAppPath` at `stagedAppPath`.
- * Strictly verifies targetFingerprint and (on darwin) codesign --verify --deep --strict.
+ * Strictly verifies targetFingerprint and (on darwin) codesign --verify --deep --strict
+ * plus Developer ID Application authority & pinned TeamIdentifier.
  */
 export async function applyRbBundlePatch(
   installedAppPath: string,
   patchGzPath: string,
   stagedAppPath: string,
-  options?: { verifySignature?: boolean; notarized?: boolean },
+  options?: {
+    verifySignature?: boolean;
+    notarized?: boolean;
+    expectedTeamId?: string;
+    execFileImpl?: (
+      file: string,
+      args: readonly string[],
+      opts?: { maxBuffer?: number },
+    ) => Promise<{ stdout: string; stderr: string }>;
+  },
 ): Promise<{ targetFingerprint: string; manifest: RbBundleManifest }> {
   const rawPatchPath = `${stagedAppPath}.raw-${process.pid}-${Date.now()}.rbbundle`;
   let patchCreated = false;
@@ -591,13 +665,32 @@ export async function applyRbBundlePatch(
       );
     }
 
-    const shouldVerifySig = options?.verifySignature !== false && process.platform === 'darwin';
+    const shouldVerifySig =
+      options?.verifySignature !== false &&
+      (process.platform === 'darwin' || Boolean(options?.execFileImpl));
     if (shouldVerifySig) {
-      await execFileAsync('codesign', ['--verify', '--deep', '--strict', stagedAppPath], {
+      const execImpl =
+        options?.execFileImpl ??
+        (execFileAsync as unknown as NonNullable<NonNullable<typeof options>['execFileImpl']>);
+      await execImpl('codesign', ['--verify', '--deep', '--strict', stagedAppPath], {
         maxBuffer: 8 * 1024 * 1024,
       });
+      const expectedTeamId = await resolveExpectedMacTeamId({
+        expectedTeamId: options?.expectedTeamId,
+        installedAppPath,
+        execFileImpl: options?.execFileImpl,
+      });
+      const dvRes = await execImpl('codesign', ['-dv', '--verbose=4', stagedAppPath], {
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      const identity = parseMacCodesignIdentity(`${dvRes.stdout ?? ''}\n${dvRes.stderr ?? ''}`);
+      if (!identity.isDeveloperId || identity.teamId !== expectedTeamId) {
+        throw new Error(
+          `macOS bundle signature publisher mismatch: authority=${identity.authorities.join(', ') || 'none'}, teamId=${identity.teamId ?? 'none'} (expected Developer ID Application with teamId=${expectedTeamId})`,
+        );
+      }
       try {
-        await execFileAsync('xcrun', ['stapler', 'validate', stagedAppPath], {
+        await execImpl('xcrun', ['stapler', 'validate', stagedAppPath], {
           maxBuffer: 8 * 1024 * 1024,
         });
       } catch (err) {
@@ -741,23 +834,42 @@ function isWindowsPeBinaryPath(filePath: string): boolean {
   return lower.endsWith('.exe') || lower.endsWith('.msi') || lower.endsWith('.dll') || lower.endsWith('.sys');
 }
 
+export interface VerifyWindowsAuthenticodeOptions {
+  execFileImpl?: (
+    file: string,
+    args: readonly string[],
+    opts?: { env?: NodeJS.ProcessEnv; maxBuffer?: number; windowsHide?: boolean },
+  ) => Promise<{ stdout: string; stderr: string }>;
+  expectedThumbprints?: readonly string[];
+  expectedSubjects?: readonly string[];
+  currentExePath?: string;
+}
+
 /**
- * Verifies the Windows Authenticode signature on a PE binary/installer using PowerShell
- * `Get-AuthenticodeSignature`. Throws if the signature is missing, untrusted, or invalid.
+ * Verifies the Windows Authenticode signature and publisher identity on a PE binary/installer
+ * using PowerShell `Get-AuthenticodeSignature`. Throws if the signature is missing, untrusted,
+ * lacks a SignerCertificate, or fails configured / running-binary publisher identity checks.
  */
 export async function verifyWindowsAuthenticodeSignature(
   filePath: string,
-  options?: {
-    execFileImpl?: (
-      file: string,
-      args: readonly string[],
-      opts?: { env?: NodeJS.ProcessEnv; maxBuffer?: number; windowsHide?: boolean },
-    ) => Promise<{ stdout: string; stderr: string }>;
-  },
+  options?: VerifyWindowsAuthenticodeOptions,
 ): Promise<void> {
   const execImpl =
     options?.execFileImpl ??
-    (execFileAsync as unknown as NonNullable<NonNullable<typeof options>['execFileImpl']>);
+    (execFileAsync as unknown as NonNullable<VerifyWindowsAuthenticodeOptions['execFileImpl']>);
+  const expectedThumbprints = (options?.expectedThumbprints ?? [])
+    .map((t) => t.replace(/[^a-fA-F0-9]/g, '').toUpperCase())
+    .filter(Boolean);
+  const expectedSubjects = (options?.expectedSubjects ?? [])
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const selfExePath =
+    options?.currentExePath !== undefined
+      ? options.currentExePath.trim()
+      : process.platform === 'win32'
+        ? process.execPath
+        : '';
+
   const psExe = path.win32.join(
     process.env.SystemRoot || 'C:\\Windows',
     'System32',
@@ -768,21 +880,96 @@ export async function verifyWindowsAuthenticodeSignature(
   const psCmd = [
     "$ErrorActionPreference = 'Stop'",
     '$sig = Get-AuthenticodeSignature -LiteralPath $env:ROKBOT_SIG_TARGET',
-    "if (-not $sig -or $sig.Status -ne 'Valid') {",
+    "if (-not $sig -or $sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {",
     "  $st = if ($sig) { $sig.Status } else { 'Missing' }",
     '  Write-Error "Invalid Windows Authenticode signature ($st)"',
     '  exit 1',
     '}',
+    "$tp = ($sig.SignerCertificate.Thumbprint + '').ToUpperInvariant()",
+    "$subj = ($sig.SignerCertificate.Subject + '').Trim()",
+    'if ($env:ROKBOT_SIG_THUMBPRINTS) {',
+    "  $allowedTp = $env:ROKBOT_SIG_THUMBPRINTS.Split(',') | ForEach-Object { $_.Trim().ToUpperInvariant() } | Where-Object { $_ }",
+    '  if ($allowedTp.Count -gt 0 -and -not ($allowedTp -contains $tp)) {',
+    '    Write-Error "Windows Authenticode certificate thumbprint mismatch ($tp)"',
+    '    exit 1',
+    '  }',
+    '}',
+    'if ($env:ROKBOT_SIG_SUBJECTS) {',
+    '  $allowedSubj = $env:ROKBOT_SIG_SUBJECTS.Split([char]10) | ForEach-Object { $_.Trim() } | Where-Object { $_ }',
+    '  if ($allowedSubj.Count -gt 0 -and -not ($allowedSubj -contains $subj)) {',
+    '    Write-Error "Windows Authenticode publisher subject mismatch ($subj)"',
+    '    exit 1',
+    '  }',
+    '}',
+    "$selfTp = ''",
+    "$selfSubj = ''",
+    'if ($env:ROKBOT_SIG_SELF_PATH -and (Test-Path -LiteralPath $env:ROKBOT_SIG_SELF_PATH)) {',
+    '  $selfSig = Get-AuthenticodeSignature -LiteralPath $env:ROKBOT_SIG_SELF_PATH',
+    "  if ($selfSig -and $selfSig.Status -eq 'Valid' -and $selfSig.SignerCertificate) {",
+    "    $selfTp = ($selfSig.SignerCertificate.Thumbprint + '').ToUpperInvariant()",
+    "    $selfSubj = ($selfSig.SignerCertificate.Subject + '').Trim()",
+    '    if ($tp -ne $selfTp -and $subj -ne $selfSubj) {',
+    '      Write-Error "Windows Authenticode publisher mismatch ($subj vs $selfSubj)"',
+    '      exit 1',
+    '    }',
+    '  }',
+    '}',
+    '@{ status = [string]$sig.Status; thumbprint = $tp; subject = $subj; selfThumbprint = $selfTp; selfSubject = $selfSubj } | ConvertTo-Json -Compress',
   ].join('; ');
-  await execImpl(
+
+  const psEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ROKBOT_SIG_TARGET: filePath,
+  };
+  if (expectedThumbprints.length > 0) {
+    psEnv.ROKBOT_SIG_THUMBPRINTS = expectedThumbprints.join(',');
+  }
+  if (expectedSubjects.length > 0) {
+    psEnv.ROKBOT_SIG_SUBJECTS = expectedSubjects.join('\n');
+  }
+  if (selfExePath) {
+    psEnv.ROKBOT_SIG_SELF_PATH = selfExePath;
+  }
+
+  const res = await execImpl(
     psExe,
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
     {
-      env: { ...process.env, ROKBOT_SIG_TARGET: filePath },
+      env: psEnv,
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
     },
   );
+
+  const trimmedOut = (res?.stdout ?? '').trim();
+  if (trimmedOut.startsWith('{')) {
+    const parsed = JSON.parse(trimmedOut) as {
+      status?: string;
+      thumbprint?: string;
+      subject?: string;
+      selfThumbprint?: string;
+      selfSubject?: string;
+    };
+    if (parsed.status !== 'Valid') {
+      throw new Error(`Invalid Windows Authenticode signature (${parsed.status ?? 'Missing'})`);
+    }
+    const tp = typeof parsed.thumbprint === 'string' ? parsed.thumbprint.replace(/[^a-fA-F0-9]/g, '').toUpperCase() : '';
+    const subj = typeof parsed.subject === 'string' ? parsed.subject.trim() : '';
+    if (!tp && !subj) {
+      throw new Error('Windows Authenticode signature is missing SignerCertificate');
+    }
+    if (expectedThumbprints.length > 0 && !expectedThumbprints.includes(tp)) {
+      throw new Error(`Windows Authenticode certificate thumbprint mismatch (${tp || 'none'})`);
+    }
+    if (expectedSubjects.length > 0 && !expectedSubjects.includes(subj)) {
+      throw new Error(`Windows Authenticode publisher subject mismatch (${subj || 'none'})`);
+    }
+    const selfTp = typeof parsed.selfThumbprint === 'string' ? parsed.selfThumbprint.replace(/[^a-fA-F0-9]/g, '').toUpperCase() : '';
+    const selfSubj = typeof parsed.selfSubject === 'string' ? parsed.selfSubject.trim() : '';
+    if ((selfTp || selfSubj) && !(selfTp && tp === selfTp) && !(selfSubj && subj === selfSubj)) {
+      throw new Error(`Windows Authenticode publisher mismatch (${subj || 'none'} vs ${selfSubj || 'none'})`);
+    }
+  }
 }
 
 function requireSha256Hex(raw: string | undefined, missingMsg: string): string {
@@ -798,8 +985,16 @@ async function downloadToBufferWithProgress(
   fetchImpl: typeof fetch,
   expectedTotalBytes: number,
   onByteProgress?: (downloadedBytes: number, totalBytes: number, percent: number) => void,
-  options?: { trustedOrigins?: ReadonlySet<string>; expectedUrl?: string; allowLocalhostHttp?: boolean },
+  options?: {
+    trustedOrigins?: ReadonlySet<string>;
+    expectedUrl?: string;
+    allowLocalhostHttp?: boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<Buffer> {
+  if (options?.signal?.aborted) {
+    throw new Error('Update download aborted');
+  }
   const urlOpts: ValidateUpdateUrlOptions = { allowLocalhostHttp: options?.allowLocalhostHttp ?? false };
   const validated = validateUpdateDownloadUrl(url, options?.trustedOrigins, urlOpts);
   if (options?.expectedUrl) {
@@ -808,7 +1003,13 @@ async function downloadToBufferWithProgress(
       throw new Error(`Update download URL mismatch: expected ${expected.origin}, got ${validated.origin}`);
     }
   }
-  const res = await fetchImpl(validated.toString());
+  const res = await fetchImpl(
+    validated.toString(),
+    options?.signal ? { signal: options.signal } : undefined,
+  );
+  if (options?.signal?.aborted) {
+    throw new Error('Update download aborted');
+  }
   if (res.url) {
     validateUpdateDownloadUrl(res.url, options?.trustedOrigins, urlOpts);
   }
@@ -818,6 +1019,9 @@ async function downloadToBufferWithProgress(
 
   if (!res.body || typeof res.body.getReader !== 'function') {
     const buf = Buffer.from(await res.arrayBuffer());
+    if (options?.signal?.aborted) {
+      throw new Error('Update download aborted');
+    }
     const finalTotal = totalBytes > 0 ? totalBytes : buf.length;
     onByteProgress?.(buf.length, finalTotal, 100);
     return buf;
@@ -828,8 +1032,16 @@ async function downloadToBufferWithProgress(
   let downloaded = 0;
   let lastEmitAt = 0;
   while (true) {
+    if (options?.signal?.aborted) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('Update download aborted');
+    }
     const { value, done } = await reader.read();
     if (done) break;
+    if (options?.signal?.aborted) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('Update download aborted');
+    }
     if (value && value.byteLength > 0) {
       const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
       chunks.push(chunk);
@@ -1008,6 +1220,15 @@ function resolveZipStagePath(outPath: string, platform?: DesktopPlatform): strin
   return path.join(parsed.dir, `${parsed.name}.zip`);
 }
 
+function resolvePeStagePath(outPath: string, fullUrl: string): string {
+  const cleanUrl = fullUrl.split(/[?#]/, 1)[0] ?? fullUrl;
+  const extMatch = /\.(exe|msi)$/i.exec(cleanUrl);
+  const targetExt = extMatch ? `.${extMatch[1]!.toLowerCase()}` : '.exe';
+  if (outPath.toLowerCase().endsWith(targetExt)) return outPath;
+  const parsed = path.parse(outPath);
+  return path.join(parsed.dir, `${parsed.name}${targetExt}`);
+}
+
 /**
  * Stages a desktop update package strictly in-app using:
  * 0) macOS `bundle-delta` (RBBUNDLE1 against installed RokBot.app bundle)
@@ -1029,12 +1250,17 @@ export async function stageDesktopUpdatePackage(options: {
   installedAsarPath?: string;
   installedAppPath?: string;
   targetAppPath?: string;
+  execPath?: string;
+  expectedTeamId?: string;
   verifyBundleSignature?: boolean;
   verifyWindowsSignature?: boolean;
   verifyWindowsSignatureImpl?: (filePath: string) => Promise<void>;
+  expectedWindowsThumbprints?: readonly string[];
+  expectedWindowsSubjects?: readonly string[];
   allowLocalhostHttp?: boolean;
   trustedOrigins?: Iterable<string>;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
   onProgress?: (p: StageProgressPayload) => void;
 }): Promise<{
   usedDelta: boolean;
@@ -1043,6 +1269,21 @@ export async function stageDesktopUpdatePackage(options: {
   sha256: string;
   outPath: string;
 }> {
+  if (
+    options.platform === 'darwin' &&
+    typeof options.manifest.teamId === 'string' &&
+    options.manifest.teamId.trim()
+  ) {
+    const expectedTeamId = await resolveExpectedMacTeamId({
+      expectedTeamId: options.expectedTeamId,
+      installedAppPath: options.installedAppPath,
+    });
+    if (options.manifest.teamId.trim() !== expectedTeamId) {
+      throw new Error(
+        `Untrusted macOS update manifest teamId: ${options.manifest.teamId.trim()} (expected ${expectedTeamId})`,
+      );
+    }
+  }
   const f = options.fetchImpl ?? globalThis.fetch;
   const trustedOrigins: Set<string> | undefined = options.trustedOrigins
     ? new Set(options.trustedOrigins)
@@ -1071,7 +1312,11 @@ export async function stageDesktopUpdatePackage(options: {
         }
         return derived.size > 0 ? derived : undefined;
       })();
-  const dlOpts = { trustedOrigins, allowLocalhostHttp: options.allowLocalhostHttp ?? false };
+  const dlOpts = {
+    trustedOrigins,
+    allowLocalhostHttp: options.allowLocalhostHttp ?? false,
+    signal: options.signal,
+  };
   const emit = (
     phase: 'downloading' | 'verifying',
     downloadedBytes: number,
@@ -1141,9 +1386,13 @@ export async function stageDesktopUpdatePackage(options: {
         const applied = await applyRbBundlePatch(options.installedAppPath, patchGzPath, stagedAppPath, {
           verifySignature: options.verifyBundleSignature,
           notarized: options.manifest.notarized,
+          expectedTeamId: options.expectedTeamId,
         });
         if (applied.targetFingerprint !== expectedTargetFp) {
           throw new Error('Reconstructed bundle fingerprint mismatch');
+        }
+        if (options.signal?.aborted) {
+          throw new Error('Update download aborted');
         }
         await fs.unlink(patchGzPath).catch(() => undefined);
         return {
@@ -1154,9 +1403,10 @@ export async function stageDesktopUpdatePackage(options: {
           outPath: stagedAppPath,
         };
       }
-    } catch {
+    } catch (err) {
       if (patchGzPath) await fs.unlink(patchGzPath).catch(() => undefined);
       if (stagedAppPath) await fs.rm(stagedAppPath, { recursive: true, force: true }).catch(() => undefined);
+      if (options.signal?.aborted) throw err;
       // Fall through cleanly to zip-delta -> zip-full
     }
   }
@@ -1210,7 +1460,8 @@ export async function stageDesktopUpdatePackage(options: {
             }
           }
         }
-      } catch {
+      } catch (err) {
+        if (options.signal?.aborted) throw err;
         // Fall through cleanly to asar-full
       }
     }
@@ -1241,6 +1492,7 @@ export async function stageDesktopUpdatePackage(options: {
         if (rawSha !== targetAsarSha) {
           throw new Error('Reconstructed app.asar SHA-256 mismatch');
         }
+        if (options.signal?.aborted) throw new Error('Update download aborted');
         await fs.mkdir(path.dirname(options.outPath), { recursive: true, mode: 0o700 });
         await fs.writeFile(options.outPath, rawAsar);
         return {
@@ -1250,7 +1502,8 @@ export async function stageDesktopUpdatePackage(options: {
           sha256: rawSha,
           outPath: options.outPath,
         };
-      } catch {
+      } catch (err) {
+        if (options.signal?.aborted) throw err;
         // Fall through cleanly to ZIP delta/full
       }
     }
@@ -1316,7 +1569,8 @@ export async function stageDesktopUpdatePackage(options: {
             }
           }
         }
-      } catch {
+      } catch (err) {
+        if (options.signal?.aborted) throw err;
         // Fall through cleanly to full AppImage download
       }
     }
@@ -1389,7 +1643,8 @@ export async function stageDesktopUpdatePackage(options: {
           }
         }
       }
-    } catch {
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
       // Fall through cleanly to full download
     }
   }
@@ -1420,6 +1675,11 @@ export async function stageDesktopUpdatePackage(options: {
         : 'Update manifest has no download URL',
     );
   }
+  const isPePkg = options.platform === 'win32' && isWindowsPeBinaryPath(fullUrl);
+  const pkgOutPath = isPePkg
+    ? resolvePeStagePath(options.outPath, fullUrl)
+    : resolveZipStagePath(options.outPath, options.platform);
+  const pkgKind: DesktopUpdateKind = isPePkg ? 'installer' : 'zip-full';
   const targetSha = requireSha256Hex(
     options.manifest.sha256,
     'Update manifest is missing required sha256 checksum',
@@ -1428,26 +1688,38 @@ export async function stageDesktopUpdatePackage(options: {
     fullUrl,
     f,
     options.manifest.size || 0,
-    (dl, tot, pct) => emit('downloading', dl, tot, pct, false, 'zip-full'),
+    (dl, tot, pct) => emit('downloading', dl, tot, pct, false, pkgKind),
     { ...dlOpts, expectedUrl: fullUrl },
   );
-  emit('verifying', fullBuf.length, options.manifest.size || fullBuf.length, 100, false, 'zip-full');
+  emit('verifying', fullBuf.length, options.manifest.size || fullBuf.length, 100, false, pkgKind);
   const fullSha = crypto.createHash('sha256').update(fullBuf).digest('hex');
   if (fullSha !== targetSha) {
     throw new Error('Downloaded update SHA-256 mismatch');
   }
-  const isPePkg = options.platform === 'win32' && isWindowsPeBinaryPath(fullUrl);
-  const pkgOutPath = isPePkg ? options.outPath : resolveZipStagePath(options.outPath, options.platform);
-  const pkgKind: DesktopUpdateKind = isPePkg ? 'installer' : 'zip-full';
   await fs.mkdir(path.dirname(pkgOutPath), { recursive: true, mode: 0o700 });
+  if (options.signal?.aborted) {
+    throw new Error('Update download aborted');
+  }
   await fs.writeFile(pkgOutPath, fullBuf);
+  if (options.signal?.aborted) {
+    await fs.unlink(pkgOutPath).catch(() => undefined);
+    throw new Error('Update download aborted');
+  }
   if (
     isPePkg &&
     options.verifyWindowsSignature !== false &&
     (process.platform === 'win32' || options.verifyWindowsSignatureImpl)
   ) {
     try {
-      await (options.verifyWindowsSignatureImpl ?? verifyWindowsAuthenticodeSignature)(pkgOutPath);
+      await (
+        options.verifyWindowsSignatureImpl ??
+        ((p: string) =>
+          verifyWindowsAuthenticodeSignature(p, {
+            currentExePath: options.execPath,
+            expectedThumbprints: options.expectedWindowsThumbprints,
+            expectedSubjects: options.expectedWindowsSubjects,
+          }))
+      )(pkgOutPath);
     } catch (err) {
       await fs.unlink(pkgOutPath).catch(() => undefined);
       throw err;
@@ -1576,7 +1848,7 @@ export function buildWindowsSilentAsarUpdateVbs(params: {
   return [
     'Option Explicit',
     'On Error Resume Next',
-    'Dim fso, sh, stagedPath, targetPath, backupPath, unKey, verStr, displayName, tries, ok',
+    'Dim fso, sh, stagedPath, targetPath, backupPath, unKey, verStr, displayName, tries, ok, backupOk',
     'Set fso = CreateObject("Scripting.FileSystemObject")',
     'Set sh = CreateObject("WScript.Shell")',
     `stagedPath = ${toVbsStringExpr(params.stagedAsarPath)}`,
@@ -1586,26 +1858,41 @@ export function buildWindowsSilentAsarUpdateVbs(params: {
     `verStr = ${toVbsStringExpr(params.version)}`,
     `displayName = ${toVbsStringExpr(`RokBot ${params.version}`)}`,
     ...buildVbsWaitAndTerminateBlock(params.parentPid, exePath, params.installDir),
+    'backupOk = True',
     'If fso.FileExists(targetPath) Then',
-    '  Err.Clear',
-    '  fso.CopyFile targetPath, backupPath, True',
+    '  backupOk = False',
+    '  For tries = 1 To 10',
+    '    Err.Clear',
+    '    fso.CopyFile targetPath, backupPath, True',
+    '    If Err.Number = 0 And fso.FileExists(backupPath) Then',
+    '      backupOk = True',
+    '      Exit For',
+    '    End If',
+    '    WScript.Sleep 300',
+    '  Next',
     'End If',
     'ok = False',
-    'For tries = 1 To 15',
-    '  Err.Clear',
-    '  fso.CopyFile stagedPath, targetPath, True',
-    '  If Err.Number = 0 Then',
-    '    ok = True',
-    '    Exit For',
-    '  End If',
-    '  WScript.Sleep 500',
-    'Next',
+    'If backupOk Then',
+    '  For tries = 1 To 15',
+    '    Err.Clear',
+    '    fso.CopyFile stagedPath, targetPath, True',
+    '    If Err.Number = 0 Then',
+    '      ok = True',
+    '      Exit For',
+    '    End If',
+    '    WScript.Sleep 500',
+    '  Next',
+    'End If',
     'If ok Then',
     '  If fso.FileExists(backupPath) Then fso.DeleteFile backupPath, True',
     '  sh.RegWrite unKey & "DisplayVersion", verStr, "REG_SZ"',
     '  sh.RegWrite unKey & "DisplayName", displayName, "REG_SZ"',
     'Else',
-    '  If fso.FileExists(backupPath) Then fso.CopyFile backupPath, targetPath, True',
+    '  If backupOk And fso.FileExists(backupPath) Then',
+    '    Err.Clear',
+    '    fso.CopyFile backupPath, targetPath, True',
+    '    If Err.Number = 0 Then fso.DeleteFile backupPath, True',
+    '  End If',
     'End If',
     'If fso.FileExists(stagedPath) Then fso.DeleteFile stagedPath, True',
     'sh.Run """" & exePath & """", 1, False',
@@ -1628,29 +1915,52 @@ export function buildWindowsSilentZipUpdateVbs(params: {
   const exePath = path.win32.join(params.installDir, exeName);
   const unKey = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${WIN_UNINSTALL_GUID}\\`;
   const verifySig = params.verifySignature !== false;
+  const backupDir = `${params.extractDir}.bak`;
   const psCommands = [
     "$ErrorActionPreference = 'Stop'",
     'if (Test-Path -LiteralPath $env:ROKBOT_EXTRACT) { Remove-Item -LiteralPath $env:ROKBOT_EXTRACT -Recurse -Force }',
+    'if (Test-Path -LiteralPath $env:ROKBOT_BACKUP) { Remove-Item -LiteralPath $env:ROKBOT_BACKUP -Recurse -Force }',
     'try { Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:ROKBOT_ZIP, $env:ROKBOT_EXTRACT) } catch { if (Test-Path -LiteralPath $env:ROKBOT_EXTRACT) { Remove-Item -LiteralPath $env:ROKBOT_EXTRACT -Recurse -Force }; Expand-Archive -LiteralPath $env:ROKBOT_ZIP -DestinationPath $env:ROKBOT_EXTRACT -Force }',
     ...(verifySig
       ? [
           '$exeTarget = Join-Path $env:ROKBOT_EXTRACT $env:ROKBOT_EXE_NAME',
           'if (-not (Test-Path -LiteralPath $exeTarget)) { exit 2 }',
           '$sig = Get-AuthenticodeSignature -LiteralPath $exeTarget',
-          "if (-not $sig -or $sig.Status -ne 'Valid') { exit 3 }",
+          "if (-not $sig -or $sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) { exit 3 }",
+          'if ($env:ROKBOT_SELF_EXE -and (Test-Path -LiteralPath $env:ROKBOT_SELF_EXE)) {',
+          '  $selfSig = Get-AuthenticodeSignature -LiteralPath $env:ROKBOT_SELF_EXE',
+          "  if ($selfSig -and $selfSig.Status -eq 'Valid' -and $selfSig.SignerCertificate) {",
+          '    if ($sig.SignerCertificate.Thumbprint -ne $selfSig.SignerCertificate.Thumbprint -and $sig.SignerCertificate.Subject -ne $selfSig.SignerCertificate.Subject) { exit 4 }',
+          '  }',
+          '}',
         ]
       : []),
+    "$extractRoot = (Get-Item -LiteralPath $env:ROKBOT_EXTRACT).FullName.TrimEnd('\\','/')",
+    'Get-ChildItem -LiteralPath $extractRoot -Recurse -File | ForEach-Object {',
+    "  $rel = $_.FullName.Substring($extractRoot.Length).TrimStart('\\','/')",
+    '  $dstExisting = Join-Path $env:ROKBOT_INSTALL $rel',
+    '  if (Test-Path -LiteralPath $dstExisting) {',
+    '    $bakTarget = Join-Path $env:ROKBOT_BACKUP $rel',
+    '    $bakParent = Split-Path -Parent $bakTarget',
+    '    if (-not (Test-Path -LiteralPath $bakParent)) { New-Item -ItemType Directory -Path $bakParent -Force | Out-Null }',
+    '    [System.IO.File]::Copy($dstExisting, $bakTarget, $true)',
+    '  }',
+    '}',
     '& robocopy $env:ROKBOT_EXTRACT $env:ROKBOT_INSTALL /E /NFL /NDL /NJH /NJS /R:6 /W:1 | Out-Null',
+    '$rc = $LASTEXITCODE',
+    'if ($rc -ge 8) { if (Test-Path -LiteralPath $env:ROKBOT_BACKUP) { & robocopy $env:ROKBOT_BACKUP $env:ROKBOT_INSTALL /E /NFL /NDL /NJH /NJS /R:6 /W:1 | Out-Null; Remove-Item -LiteralPath $env:ROKBOT_BACKUP -Recurse -Force -ErrorAction SilentlyContinue }; $global:LASTEXITCODE = $rc }',
     'if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }',
+    'if (Test-Path -LiteralPath $env:ROKBOT_BACKUP) { Remove-Item -LiteralPath $env:ROKBOT_BACKUP -Recurse -Force -ErrorAction SilentlyContinue }',
     'exit 0',
   ].join('; ');
   return [
     'Option Explicit',
-    'Dim fso, sh, procEnv, stagedPath, zipPath, extractDir, installDir, baselinePath, unKey, verStr, displayName, exeNameVal, psExe, psCmd, psExit',
+    'Dim fso, sh, procEnv, stagedPath, zipPath, extractDir, backupDir, installDir, baselinePath, unKey, verStr, displayName, exeNameVal, psExe, psCmd, psExit',
     'Set fso = CreateObject("Scripting.FileSystemObject")',
     'Set sh = CreateObject("WScript.Shell")',
     `stagedPath = ${toVbsStringExpr(params.stagedZipPath)}`,
     `extractDir = ${toVbsStringExpr(params.extractDir)}`,
+    `backupDir = ${toVbsStringExpr(backupDir)}`,
     `installDir = ${toVbsStringExpr(params.installDir)}`,
     `baselinePath = ${toVbsStringExpr(params.baselineZipPath)}`,
     `unKey = ${toVbsStringExpr(unKey)}`,
@@ -1674,23 +1984,27 @@ export function buildWindowsSilentZipUpdateVbs(params: {
     '  fso.MoveFile stagedPath, zipPath',
     'End If',
     'SafeDeleteFolder extractDir',
+    'SafeDeleteFolder backupDir',
     'psExit = 1',
     'If fso.FileExists(zipPath) Then',
     '  Set procEnv = sh.Environment("PROCESS")',
     '  procEnv("ROKBOT_ZIP") = zipPath',
     '  procEnv("ROKBOT_EXTRACT") = extractDir',
+    '  procEnv("ROKBOT_BACKUP") = backupDir',
     '  procEnv("ROKBOT_INSTALL") = installDir',
     '  procEnv("ROKBOT_EXE_NAME") = exeNameVal',
+    `  procEnv("ROKBOT_SELF_EXE") = ${toVbsStringExpr(exePath)}`,
     '  psExe = sh.ExpandEnvironmentStrings("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")',
     '  psExit = sh.Run("""" & psExe & """ -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command """ & psCmd & """", 0, True)',
     '  If psExit = 0 Then',
     '    fso.CopyFile zipPath, baselinePath, True',
     '    sh.RegWrite unKey & "DisplayVersion", verStr, "REG_SZ"',
     '    sh.RegWrite unKey & "DisplayName", displayName, "REG_SZ"',
-    '    SafeDeleteFile zipPath',
-    '    If zipPath <> stagedPath Then SafeDeleteFile stagedPath',
     '  End If',
     'End If',
+    'SafeDeleteFile zipPath',
+    'If zipPath <> stagedPath Then SafeDeleteFile stagedPath',
+    'SafeDeleteFolder backupDir',
     'SafeDeleteFolder extractDir',
     'sh.Run """" & exePath & """", 1, False',
     'SafeDeleteFile WScript.ScriptFullName',
@@ -1775,18 +2089,37 @@ export function buildWindowsZipUpdateScript(params: {
   const unKey = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${WIN_UNINSTALL_GUID}`;
   const safeVer = params.version.replace(/[^A-Za-z0-9._+-]/g, '_') || '0.0.0';
   const verifySig = params.verifySignature !== false;
+  const backupDir = `${params.extractDir}.bak`;
   const psExtractAndVerify = [
     "$ErrorActionPreference = 'Stop'",
     'if (Test-Path -LiteralPath $env:EXTRACT) { Remove-Item -LiteralPath $env:EXTRACT -Recurse -Force }',
+    'if (Test-Path -LiteralPath $env:BACKUP) { Remove-Item -LiteralPath $env:BACKUP -Recurse -Force }',
     'try { Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:STAGED, $env:EXTRACT) } catch { if (Test-Path -LiteralPath $env:EXTRACT) { Remove-Item -LiteralPath $env:EXTRACT -Recurse -Force }; Expand-Archive -LiteralPath $env:STAGED -DestinationPath $env:EXTRACT -Force }',
     ...(verifySig
       ? [
           '$exeTarget = Join-Path $env:EXTRACT $env:EXE_NAME',
           'if (-not (Test-Path -LiteralPath $exeTarget)) { exit 2 }',
           '$sig = Get-AuthenticodeSignature -LiteralPath $exeTarget',
-          "if (-not $sig -or $sig.Status -ne 'Valid') { exit 3 }",
+          "if (-not $sig -or $sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) { exit 3 }",
+          'if ($env:EXE -and (Test-Path -LiteralPath $env:EXE)) {',
+          '  $selfSig = Get-AuthenticodeSignature -LiteralPath $env:EXE',
+          "  if ($selfSig -and $selfSig.Status -eq 'Valid' -and $selfSig.SignerCertificate) {",
+          '    if ($sig.SignerCertificate.Thumbprint -ne $selfSig.SignerCertificate.Thumbprint -and $sig.SignerCertificate.Subject -ne $selfSig.SignerCertificate.Subject) { exit 4 }',
+          '  }',
+          '}',
         ]
       : []),
+    "$extractRoot = (Get-Item -LiteralPath $env:EXTRACT).FullName.TrimEnd('\\','/')",
+    'Get-ChildItem -LiteralPath $extractRoot -Recurse -File | ForEach-Object {',
+    "  $rel = $_.FullName.Substring($extractRoot.Length).TrimStart('\\','/')",
+    '  $dstExisting = Join-Path $env:INSTALL $rel',
+    '  if (Test-Path -LiteralPath $dstExisting) {',
+    '    $bakTarget = Join-Path $env:BACKUP $rel',
+    '    $bakParent = Split-Path -Parent $bakTarget',
+    '    if (-not (Test-Path -LiteralPath $bakParent)) { New-Item -ItemType Directory -Path $bakParent -Force | Out-Null }',
+    '    [System.IO.File]::Copy($dstExisting, $bakTarget, $true)',
+    '  }',
+    '}',
   ].join('; ');
   return [
     '@echo off',
@@ -1795,6 +2128,7 @@ export function buildWindowsZipUpdateScript(params: {
     `set "PARENT_PID=${params.parentPid}"`,
     `set "STAGED=${params.stagedZipPath}"`,
     `set "EXTRACT=${params.extractDir}"`,
+    `set "BACKUP=${backupDir}"`,
     `set "INSTALL=${params.installDir}"`,
     `set "BASELINE=${params.baselineZipPath}"`,
     `set "EXE=${exePath}"`,
@@ -1811,10 +2145,12 @@ export function buildWindowsZipUpdateScript(params: {
     '  )',
     ')',
     'if exist "%EXTRACT%" rmdir /S /Q "%EXTRACT%" >NUL 2>&1',
+    'if exist "%BACKUP%" rmdir /S /Q "%BACKUP%" >NUL 2>&1',
     `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "${psExtractAndVerify}"`,
     'if errorlevel 1 goto update_failed',
     'robocopy "%EXTRACT%" "%INSTALL%" /E /NFL /NDL /NJH /NJS /R:6 /W:1 >NUL',
     'if errorlevel 8 goto update_failed',
+    'if exist "%BACKUP%" rmdir /S /Q "%BACKUP%" >NUL 2>&1',
     'copy /Y "%STAGED%" "%BASELINE%" >NUL 2>&1',
     `reg add "${unKey}" /v DisplayVersion /t REG_SZ /d "${safeVer}" /f >NUL 2>&1`,
     `reg add "${unKey}" /v DisplayName /t REG_SZ /d "RokBot ${safeVer}" /f >NUL 2>&1`,
@@ -1824,7 +2160,10 @@ export function buildWindowsZipUpdateScript(params: {
     'del "%~f0" >NUL 2>&1',
     'goto :eof',
     ':update_failed',
+    'if exist "%BACKUP%" robocopy "%BACKUP%" "%INSTALL%" /E /NFL /NDL /NJH /NJS /R:6 /W:1 >NUL 2>&1',
+    'if exist "%BACKUP%" rmdir /S /Q "%BACKUP%" >NUL 2>&1',
     'if exist "%EXTRACT%" rmdir /S /Q "%EXTRACT%" >NUL 2>&1',
+    'del /F /Q "%STAGED%" >NUL 2>&1',
     'start "" "%EXE%"',
     'del "%~f0" >NUL 2>&1',
     '',
@@ -1842,8 +2181,10 @@ export function buildMacAppUpdateScript(params: {
   extractDir: string;
   baselineZipPath: string;
   updateKind?: DesktopUpdateKind;
+  expectedTeamId?: string;
 }): string {
   const prevApp = `${params.targetAppPath}.prev`;
+  const expectedTeamId = params.expectedTeamId ? assertValidMacTeamId(params.expectedTeamId) : ROKBOT_APPLE_TEAM_ID;
   if (params.updateKind === 'bundle-delta') {
     return [
       '#!/bin/sh',
@@ -1853,13 +2194,14 @@ export function buildMacAppUpdateScript(params: {
       `TARGET=${shQuote(params.targetAppPath)}`,
       `PREV=${shQuote(prevApp)}`,
       `BASELINE=${shQuote(params.baselineZipPath)}`,
+      `EXPECTED_TEAM=${shQuote(expectedTeamId)}`,
       'i=0',
       'while [ "$i" -lt 15 ] && kill -0 "$PARENT_PID" 2>/dev/null; do',
       '  sleep 1',
       '  i=$((i + 1))',
       'done',
       'rm -rf "$PREV"',
-      'if [ -d "$STAGED" ]; then',
+      'if [ -d "$STAGED" ] && codesign --verify --deep --strict "$STAGED" >/dev/null 2>&1 && { CS_INFO=$(codesign -dv --verbose=4 "$STAGED" 2>&1) && printf \'%s\\n\' "$CS_INFO" | grep -q \'^Authority=Developer ID Application:\' && printf \'%s\\n\' "$CS_INFO" | grep -q "^TeamIdentifier=$EXPECTED_TEAM$"; }; then',
       '  if [ -d "$TARGET" ]; then',
       '    if mv "$TARGET" "$PREV"; then',
       '      if mv "$STAGED" "$TARGET"; then',
@@ -1889,6 +2231,7 @@ export function buildMacAppUpdateScript(params: {
     `PREV=${shQuote(prevApp)}`,
     `EXTRACT=${shQuote(params.extractDir)}`,
     `BASELINE=${shQuote(params.baselineZipPath)}`,
+    `EXPECTED_TEAM=${shQuote(expectedTeamId)}`,
     'i=0',
     'while [ "$i" -lt 15 ] && kill -0 "$PARENT_PID" 2>/dev/null; do',
     '  sleep 1',
@@ -1896,7 +2239,7 @@ export function buildMacAppUpdateScript(params: {
     'done',
     'rm -rf "$EXTRACT" "$PREV"',
     'mkdir -p "$EXTRACT"',
-    'if ditto -xk "$STAGED" "$EXTRACT" && [ -d "$EXTRACT/RokBot.app" ] && codesign --verify --deep --strict "$EXTRACT/RokBot.app" >/dev/null 2>&1; then',
+    'if ditto -xk "$STAGED" "$EXTRACT" && [ -d "$EXTRACT/RokBot.app" ] && codesign --verify --deep --strict "$EXTRACT/RokBot.app" >/dev/null 2>&1 && { CS_INFO=$(codesign -dv --verbose=4 "$EXTRACT/RokBot.app" 2>&1) && printf \'%s\\n\' "$CS_INFO" | grep -q \'^Authority=Developer ID Application:\' && printf \'%s\\n\' "$CS_INFO" | grep -q "^TeamIdentifier=$EXPECTED_TEAM$"; }; then',
     '  if [ -d "$TARGET" ]; then',
     '    if mv "$TARGET" "$PREV"; then',
     '      if mv "$EXTRACT/RokBot.app" "$TARGET"; then',
@@ -2023,6 +2366,60 @@ export async function writePrivateUpdateScript(
   return { scriptPath, nonce };
 }
 
+export function buildWindowsInstallerUpdateVbs(params: {
+  parentPid: number;
+  stagedInstallerPath: string;
+  installDir: string;
+  exeName?: string;
+}): string {
+  const exeName = params.exeName ?? 'RokBot.exe';
+  const exePath = path.win32.join(params.installDir, exeName);
+  const isMsi = params.stagedInstallerPath.split(/[?#]/, 1)[0]!.toLowerCase().endsWith('.msi');
+  return [
+    'Option Explicit',
+    'Dim fso, sh, stagedPath, msiExe, installExit',
+    'Set fso = CreateObject("Scripting.FileSystemObject")',
+    'Set sh = CreateObject("WScript.Shell")',
+    `stagedPath = ${toVbsStringExpr(params.stagedInstallerPath)}`,
+    'Sub SafeDeleteFile(p)',
+    '  On Error Resume Next',
+    '  If fso.FileExists(p) Then fso.DeleteFile p, True',
+    'End Sub',
+    ...buildVbsWaitAndTerminateBlock(params.parentPid, exePath, params.installDir),
+    'installExit = 1',
+    'If fso.FileExists(stagedPath) Then',
+    ...(isMsi
+      ? [
+          '  msiExe = sh.ExpandEnvironmentStrings("%SystemRoot%\\System32\\msiexec.exe")',
+          '  On Error Resume Next',
+          '  installExit = sh.Run("""" & msiExe & """ /i """ & stagedPath & """ /qn /norestart", 0, True)',
+          '  If Err.Number <> 0 Then',
+          '    installExit = Err.Number',
+          '    Err.Clear',
+          '  End If',
+          '  On Error GoTo 0',
+        ]
+      : [
+          '  On Error Resume Next',
+          '  installExit = sh.Run("""" & stagedPath & """ /S", 0, True)',
+          '  If Err.Number <> 0 Then',
+          '    installExit = Err.Number',
+          '    Err.Clear',
+          '  End If',
+          '  On Error GoTo 0',
+        ]),
+    '  If installExit = 0 Or installExit = 3010 Then SafeDeleteFile stagedPath',
+    'End If',
+    'If fso.FileExists(exePath) Then',
+    '  On Error Resume Next',
+    '  sh.Run """" & exePath & """", 1, False',
+    '  On Error GoTo 0',
+    'End If',
+    'SafeDeleteFile WScript.ScriptFullName',
+    '',
+  ].join('\r\n');
+}
+
 export async function applyStagedDesktopUpdate(params: {
   platform: DesktopPlatform;
   execPath: string;
@@ -2034,12 +2431,17 @@ export async function applyStagedDesktopUpdate(params: {
   appImagePath?: string;
   launchArgs?: readonly string[];
   linuxDebElevation?: LinuxDebElevation;
+  expectedTeamId?: string;
   verifyWindowsSignature?: boolean;
   verifyWindowsSignatureImpl?: (filePath: string) => Promise<void>;
+  expectedWindowsThumbprints?: readonly string[];
+  expectedWindowsSubjects?: readonly string[];
+  spawnImpl?: typeof spawn;
 }): Promise<void> {
   await fs.mkdir(params.stagingDir, { recursive: true, mode: 0o700 });
   await fs.chmod(params.stagingDir, 0o700).catch(() => undefined);
   const baselineZipPath = path.join(params.stagingDir, 'installed-baseline.zip');
+  const spawnFn = params.spawnImpl ?? spawn;
 
   if (params.platform === 'win32') {
     const installDir = path.dirname(params.execPath);
@@ -2051,16 +2453,35 @@ export async function applyStagedDesktopUpdate(params: {
         params.verifyWindowsSignature !== false &&
         (process.platform === 'win32' || params.verifyWindowsSignatureImpl)
       ) {
-        await (params.verifyWindowsSignatureImpl ?? verifyWindowsAuthenticodeSignature)(
-          params.stagedPath,
-        );
+        await (
+          params.verifyWindowsSignatureImpl ??
+          ((p: string) =>
+            verifyWindowsAuthenticodeSignature(p, {
+              currentExePath: params.execPath,
+              expectedThumbprints: params.expectedWindowsThumbprints,
+              expectedSubjects: params.expectedWindowsSubjects,
+            }))
+        )(params.stagedPath);
       }
-      const child = spawn(params.stagedPath, ['/S'], {
+      const { scriptPath } = await writePrivateUpdateScript(params.stagingDir, 'vbs', () =>
+        buildWindowsInstallerUpdateVbs({
+          parentPid: params.parentPid,
+          stagedInstallerPath: params.stagedPath,
+          installDir,
+          exeName: path.win32.basename(params.execPath) || 'RokBot.exe',
+        }),
+      );
+      const wscriptPath = path.win32.join(
+        process.env.SystemRoot || 'C:\\Windows',
+        'System32',
+        'wscript.exe',
+      );
+      const child = spawnFn(wscriptPath, ['//B', '//NoLogo', scriptPath], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
       });
-      child.unref();
+      child?.unref?.();
       return;
     }
     let effectiveStagedPath = params.stagedPath;
@@ -2096,12 +2517,12 @@ export async function applyStagedDesktopUpdate(params: {
       'System32',
       'wscript.exe',
     );
-    const child = spawn(wscriptPath, ['//B', '//NoLogo', scriptPath], {
+    const child = spawnFn(wscriptPath, ['//B', '//NoLogo', scriptPath], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
     });
-    child.unref();
+    child?.unref?.();
     return;
   }
 
@@ -2120,6 +2541,10 @@ export async function applyStagedDesktopUpdate(params: {
         `No write permission for ${path.dirname(targetAppPath)}. Please move RokBot to a writable Applications folder or install the DMG manually.`,
       );
     }
+    const expectedTeamId = await resolveExpectedMacTeamId({
+      expectedTeamId: params.expectedTeamId,
+      installedAppPath: resolveMacInstalledAppPath(params.execPath),
+    });
     const { scriptPath } = await writePrivateUpdateScript(params.stagingDir, 'sh', (nonce) =>
       buildMacAppUpdateScript({
         parentPid: params.parentPid,
@@ -2128,13 +2553,14 @@ export async function applyStagedDesktopUpdate(params: {
         extractDir: path.join(params.stagingDir, `rokbot-extract-${nonce}`),
         baselineZipPath,
         updateKind: params.updateKind,
+        expectedTeamId,
       }),
     );
-    const child = spawn('/bin/sh', [scriptPath], {
+    const child = spawnFn('/bin/sh', [scriptPath], {
       detached: true,
       stdio: 'ignore',
     });
-    child.unref();
+    child?.unref?.();
     return;
   }
 
@@ -2161,11 +2587,11 @@ export async function applyStagedDesktopUpdate(params: {
           launchArgs: params.launchArgs,
         }),
       );
-      const child = spawn('/bin/sh', [scriptPath], {
+      const child = spawnFn('/bin/sh', [scriptPath], {
         detached: true,
         stdio: 'ignore',
       });
-      child.unref();
+      child?.unref?.();
       return;
     }
 
@@ -2185,11 +2611,11 @@ export async function applyStagedDesktopUpdate(params: {
           launchArgs: params.launchArgs,
         }),
       );
-      const child = spawn('/bin/sh', [scriptPath], {
+      const child = spawnFn('/bin/sh', [scriptPath], {
         detached: true,
         stdio: 'ignore',
       });
-      child.unref();
+      child?.unref?.();
       return;
     }
 
@@ -2313,6 +2739,8 @@ async function fetchUpdateManifestResult(options: {
   arch?: string;
   appImagePath?: string;
   hasDpkg?: boolean;
+  expectedTeamId?: string;
+  installedAppPath?: string;
 }): Promise<{
   info: DesktopUpdateInfo;
   manifest: UpdateManifest | null;
@@ -2327,7 +2755,7 @@ async function fetchUpdateManifestResult(options: {
   let allowLocalhostHttp = false;
   const f = options.fetchImpl ?? globalThis.fetch;
   const cfOrigin = new URL(DEFAULT_CF_UPDATES_BASE).origin;
-  const trustedOrigins = new Set<string>([cfOrigin]);
+  const trustedOrigins = new Set<string>([cfOrigin, ...TRUSTED_GITHUB_RELEASE_ORIGINS]);
   const trustedHostOrigins = new Set<string>([cfOrigin]);
   if (options.trustedHostOrigins) {
     for (const originCandidate of options.trustedHostOrigins) {
@@ -2412,16 +2840,16 @@ async function fetchUpdateManifestResult(options: {
         });
         if (resp.status >= 200 && resp.status < 300 && resp.body && typeof resp.body === 'object') {
           const parsed = resp.body as UpdateManifest;
-          if (parsed.disabled === true) {
-            explicitlyDisabled = true;
-            manifest = parsed;
-            break;
-          }
-          // Only accept non-disabled manifests from explicitly trusted HTTPS Hosts;
-          // arbitrary paired gateways cannot hijack stable/beta update manifests or trustedOrigins.
+          // Only accept manifests (including `disabled: true`) from explicitly trusted HTTPS Hosts;
+          // arbitrary paired gateways cannot suppress Cloudflare updates or hijack manifests/trustedOrigins.
           if (isHostTrustedForManifest) {
-            manifest = parsed;
-            manifestFromHost = true;
+            if (parsed.disabled === true) {
+              explicitlyDisabled = true;
+              manifest = parsed;
+            } else {
+              manifest = parsed;
+              manifestFromHost = true;
+            }
           }
           break;
         }
@@ -2431,9 +2859,6 @@ async function fetchUpdateManifestResult(options: {
     }
 
     if (manifestFromHost) {
-      for (const ghOrigin of TRUSTED_GITHUB_RELEASE_ORIGINS) {
-        trustedOrigins.add(ghOrigin);
-      }
       for (const trustedHost of trustedHostOrigins) {
         trustedOrigins.add(trustedHost);
       }
@@ -2452,6 +2877,22 @@ async function fetchUpdateManifestResult(options: {
       trustedOrigins,
       allowLocalhostHttp,
     };
+  }
+
+  if (
+    options.platform === 'darwin' &&
+    typeof manifest.teamId === 'string' &&
+    manifest.teamId.trim()
+  ) {
+    const expectedTeamId = await resolveExpectedMacTeamId({
+      expectedTeamId: options.expectedTeamId,
+      installedAppPath: options.installedAppPath,
+    });
+    if (manifest.teamId.trim() !== expectedTeamId) {
+      throw new Error(
+        `Untrusted macOS update manifest teamId: ${manifest.teamId.trim()} (expected ${expectedTeamId})`,
+      );
+    }
   }
 
   let linuxArtifact: LinuxUpdateArtifact | null = null;
@@ -2484,9 +2925,11 @@ async function fetchUpdateManifestResult(options: {
   let resolvedDownloadUrl: string | undefined;
   if (rawDownloadUrl) {
     try {
-      resolvedDownloadUrl = validateUpdateDownloadUrl(rawDownloadUrl, undefined, {
-        allowLocalhostHttp,
-      }).toString();
+      resolvedDownloadUrl = validateUpdateDownloadUrl(
+        rawDownloadUrl,
+        trustedOrigins.size > 0 ? trustedOrigins : undefined,
+        { allowLocalhostHttp },
+      ).toString();
     } catch {
       resolvedDownloadUrl = undefined;
     }
@@ -2527,6 +2970,8 @@ export async function checkUpdateManifest(options: {
   arch?: string;
   appImagePath?: string;
   hasDpkg?: boolean;
+  expectedTeamId?: string;
+  installedAppPath?: string;
 }): Promise<DesktopUpdateInfo> {
   const { info } = await fetchUpdateManifestResult(options);
   return info;
@@ -2585,7 +3030,10 @@ export class UpdaterController {
   private inFlightCheck: Promise<DesktopUpdateInfo> | null = null;
   private inFlightDownload: Promise<DesktopUpdateInfo> | null = null;
   private inFlightInstall: Promise<void> | null = null;
+  private downloadAbortController: AbortController | null = null;
+  private readonly trackedStagedPaths = new Set<string>();
   private installTriggered = false;
+  private trackEpoch = 0;
   private periodicTimer: ReturnType<typeof setInterval> | null = null;
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -2692,9 +3140,61 @@ export class UpdaterController {
     return this.prefsStore.load();
   }
 
+  private async cleanupStagedPath(targetPath?: string): Promise<void> {
+    if (!targetPath) return;
+    this.trackedStagedPaths.delete(targetPath);
+    if (this.status === 'installing' && this.lastInfo.stagedPath === targetPath) {
+      return;
+    }
+    await fs.rm(targetPath, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  private async cleanupAllTrackedStagedArtifacts(exceptPath?: string): Promise<void> {
+    for (const p of [...this.trackedStagedPaths]) {
+      if (exceptPath && p === exceptPath) continue;
+      await this.cleanupStagedPath(p);
+    }
+  }
+
   async setPreferences(patch: Partial<DesktopUpdatePreferences>): Promise<DesktopUpdatePreferences> {
+    const prev = await this.prefsStore.load();
     const next = await this.prefsStore.update(patch);
-    this.lastInfo = { ...this.lastInfo, track: next.track };
+    if (patch.track && next.track !== prev.track) {
+      this.trackEpoch += 1;
+      const prevStagedPath = this.lastInfo.stagedPath;
+      this.downloadAbortController?.abort();
+      this.downloadAbortController = null;
+      this.lastManifest = null;
+      this.lastTrustedOrigins = undefined;
+      this.lastAllowLocalhostHttp = false;
+      this.restartDismissed = false;
+      this.inFlightCheck = null;
+      if (this.status !== 'installing') {
+        this.inFlightDownload = null;
+        this.status = 'idle';
+        this.lastInfo = {
+          available: false,
+          currentVersion: this.currentVersion,
+          track: next.track,
+          status: 'idle',
+        };
+        if (prevStagedPath) {
+          await this.cleanupStagedPath(prevStagedPath);
+        }
+        await this.cleanupAllTrackedStagedArtifacts();
+      } else {
+        this.lastInfo = {
+          ...this.lastInfo,
+          track: next.track,
+          stagedPath: undefined,
+          updateKind: undefined,
+          usedDelta: undefined,
+        };
+        await this.cleanupAllTrackedStagedArtifacts(prevStagedPath);
+      }
+    } else {
+      this.lastInfo = { ...this.lastInfo, track: next.track };
+    }
     this.emitState();
     return next;
   }
@@ -2718,11 +3218,16 @@ export class UpdaterController {
       return this.inFlightCheck;
     }
 
+    const capturedEpoch = this.trackEpoch;
     const prevStatus = this.status;
     const prevInfo = { ...this.lastInfo };
 
-    this.inFlightCheck = (async () => {
+    let checkPromise!: Promise<DesktopUpdateInfo>;
+    checkPromise = (async () => {
       const prefs = await this.prefsStore.load();
+      if (capturedEpoch !== this.trackEpoch) {
+        return this.getState();
+      }
       if (prevStatus !== 'downloaded') {
         this.status = 'checking';
         this.lastInfo = { ...this.lastInfo, track: prefs.track, status: 'checking', error: undefined };
@@ -2740,16 +3245,27 @@ export class UpdaterController {
           arch: this.arch,
           appImagePath: this.appImagePath,
           hasDpkg: this.hasDpkg,
+          installedAppPath:
+            this.platform === 'darwin'
+              ? this.installedAppPath ?? resolveMacInstalledAppPath(this.execPath)
+              : undefined,
         });
+        if (capturedEpoch !== this.trackEpoch) {
+          return this.getState();
+        }
         this.lastManifest = manifest;
         this.lastTrustedOrigins = trustedOrigins;
         this.lastAllowLocalhostHttp = allowLocalhostHttp;
         const preserveDownloaded =
           prevStatus === 'downloaded' &&
+          prevInfo.track === prefs.track &&
           info.available &&
           Boolean(info.latestVersion) &&
           info.latestVersion === prevInfo.latestVersion &&
           (await pathExistsOnDisk(prevInfo.stagedPath));
+        if (capturedEpoch !== this.trackEpoch) {
+          return this.getState();
+        }
         if (preserveDownloaded) {
           this.status = 'downloaded';
           this.lastInfo = {
@@ -2779,11 +3295,24 @@ export class UpdaterController {
           if (info.available) {
             this.restartDismissed = false;
           }
+          if (prevInfo.stagedPath) {
+            await this.cleanupStagedPath(prevInfo.stagedPath);
+          }
         }
         this.emitState();
         return this.getState();
       } catch (err) {
-        if (prevStatus === 'downloaded' && (await pathExistsOnDisk(prevInfo.stagedPath))) {
+        if (capturedEpoch !== this.trackEpoch) {
+          return this.getState();
+        }
+        if (
+          prevStatus === 'downloaded' &&
+          prevInfo.track === prefs.track &&
+          (await pathExistsOnDisk(prevInfo.stagedPath))
+        ) {
+          if (capturedEpoch !== this.trackEpoch) {
+            return this.getState();
+          }
           this.status = 'downloaded';
           this.lastInfo = {
             ...prevInfo,
@@ -2792,6 +3321,12 @@ export class UpdaterController {
           };
           this.emitState();
           return this.getState();
+        }
+        if (capturedEpoch !== this.trackEpoch) {
+          return this.getState();
+        }
+        if (prevInfo.stagedPath) {
+          await this.cleanupStagedPath(prevInfo.stagedPath);
         }
         this.status = 'error';
         this.lastInfo = {
@@ -2804,11 +3339,14 @@ export class UpdaterController {
         this.emitState();
         return this.getState();
       } finally {
-        this.inFlightCheck = null;
+        if (this.inFlightCheck === checkPromise) {
+          this.inFlightCheck = null;
+        }
       }
     })();
 
-    return this.inFlightCheck;
+    this.inFlightCheck = checkPromise;
+    return checkPromise;
   }
 
   async downloadUpdate(opts?: { autoInstall?: boolean }): Promise<DesktopUpdateInfo> {
@@ -2816,14 +3354,22 @@ export class UpdaterController {
       return this.inFlightDownload;
     }
 
-    this.inFlightDownload = (async () => {
+    const capturedEpoch = this.trackEpoch;
+    let downloadPromise!: Promise<DesktopUpdateInfo>;
+    downloadPromise = (async () => {
       const info =
         this.lastInfo.available && this.lastManifest ? this.lastInfo : await this.runCheckForUpdates();
+      if (capturedEpoch !== this.trackEpoch) {
+        return this.getState();
+      }
       if (!info.available) {
         return this.getState();
       }
 
       if (this.stagingDir && this.lastManifest) {
+        const manifest = this.lastManifest;
+        const trustedOrigins = this.lastTrustedOrigins;
+        const allowLocalhostHttp = this.lastAllowLocalhostHttp;
         this.status = 'downloading';
         this.lastInfo = {
           ...info,
@@ -2835,7 +3381,7 @@ export class UpdaterController {
         this.emitState();
         try {
           const isWinAsarCandidate =
-            this.platform === 'win32' && Boolean(this.lastManifest.asar?.sha256);
+            this.platform === 'win32' && Boolean(manifest.asar?.sha256);
           const linuxAppImage =
             this.platform === 'linux'
               ? this.appImagePath ?? (process.platform === 'linux' ? process.env.APPIMAGE : undefined)
@@ -2844,9 +3390,12 @@ export class UpdaterController {
             this.platform === 'linux'
               ? this.hasDpkg ?? (process.platform === 'linux' ? await detectLinuxHasDpkg() : false)
               : false;
+          if (capturedEpoch !== this.trackEpoch) {
+            return this.getState();
+          }
           const linuxArtifact =
             this.platform === 'linux'
-              ? resolveLinuxUpdateArtifact(this.lastManifest, {
+              ? resolveLinuxUpdateArtifact(manifest, {
                   arch: this.arch ?? process.arch,
                   appImagePath: linuxAppImage,
                   hasDpkg: linuxHasDpkg,
@@ -2887,38 +3436,64 @@ export class UpdaterController {
                 ? installedAppPath
                 : '/Applications/RokBot.app'
               : undefined;
-          const staged = await stageDesktopUpdatePackage({
-            manifest: this.lastManifest,
-            baselinePath,
-            outPath,
-            platform: this.platform,
-            arch: this.arch,
-            appImagePath: linuxAppImage,
-            hasDpkg: linuxHasDpkg,
-            currentElectronVersion: this.currentElectronVersion,
-            installedAsarPath: this.installedAsarPath,
-            installedAppPath,
-            targetAppPath,
-            verifyBundleSignature: this.verifyBundleSignature,
-            verifyWindowsSignature: this.verifyWindowsSignature,
-            verifyWindowsSignatureImpl: this.verifyWindowsSignatureImpl,
-            allowLocalhostHttp: this.lastAllowLocalhostHttp,
-            trustedOrigins: this.lastTrustedOrigins,
-            fetchImpl: this.fetchImpl,
-            onProgress: (p) => {
-              this.status = p.phase;
-              this.lastInfo = {
-                ...this.lastInfo,
-                status: p.phase,
-                progressPercent: p.percent,
-                downloadedBytes: p.downloadedBytes,
-                totalBytes: p.totalBytes,
-                usedDelta: p.usedDelta,
-                updateKind: p.updateKind,
-              };
-              this.emitState();
-            },
-          });
+          const abortCtrl = new AbortController();
+          this.downloadAbortController = abortCtrl;
+          this.trackedStagedPaths.add(resolvedOutPath);
+          let staged: Awaited<ReturnType<typeof stageDesktopUpdatePackage>>;
+          try {
+            staged = await stageDesktopUpdatePackage({
+              manifest,
+              baselinePath,
+              outPath,
+              platform: this.platform,
+              arch: this.arch,
+              appImagePath: linuxAppImage,
+              hasDpkg: linuxHasDpkg,
+              currentElectronVersion: this.currentElectronVersion,
+              installedAsarPath: this.installedAsarPath,
+              installedAppPath,
+              targetAppPath,
+              execPath: this.execPath,
+              verifyBundleSignature: this.verifyBundleSignature,
+              verifyWindowsSignature: this.verifyWindowsSignature,
+              verifyWindowsSignatureImpl: this.verifyWindowsSignatureImpl,
+              allowLocalhostHttp,
+              trustedOrigins,
+              fetchImpl: this.fetchImpl,
+              signal: abortCtrl.signal,
+              onProgress: (p) => {
+                if (capturedEpoch !== this.trackEpoch || abortCtrl.signal.aborted) return;
+                this.status = p.phase;
+                this.lastInfo = {
+                  ...this.lastInfo,
+                  status: p.phase,
+                  progressPercent: p.percent,
+                  downloadedBytes: p.downloadedBytes,
+                  totalBytes: p.totalBytes,
+                  usedDelta: p.usedDelta,
+                  updateKind: p.updateKind,
+                };
+                this.emitState();
+              },
+            });
+          } finally {
+            if (this.downloadAbortController === abortCtrl) {
+              this.downloadAbortController = null;
+            }
+          }
+          this.trackedStagedPaths.add(staged.outPath);
+          if (capturedEpoch !== this.trackEpoch || abortCtrl.signal.aborted) {
+            await this.cleanupStagedPath(staged.outPath);
+            await this.cleanupStagedPath(resolvedOutPath);
+            return this.getState();
+          }
+          const supersededStagedPath = this.lastInfo.stagedPath;
+          if (supersededStagedPath && supersededStagedPath !== staged.outPath) {
+            await this.cleanupStagedPath(supersededStagedPath);
+          }
+          if (resolvedOutPath !== staged.outPath) {
+            await this.cleanupStagedPath(resolvedOutPath);
+          }
           this.status = 'downloaded';
           this.lastInfo = {
             ...this.lastInfo,
@@ -2931,6 +3506,10 @@ export class UpdaterController {
           };
           this.emitState();
         } catch (err) {
+          if (capturedEpoch !== this.trackEpoch) {
+            await this.cleanupAllTrackedStagedArtifacts();
+            return this.getState();
+          }
           this.status = 'error';
           this.lastInfo = {
             ...info,
@@ -2940,7 +3519,7 @@ export class UpdaterController {
           this.emitState();
           throw err;
         }
-        if (opts?.autoInstall) {
+        if (opts?.autoInstall && capturedEpoch === this.trackEpoch) {
           await this.quitAndInstall();
         }
         return this.getState();
@@ -2956,10 +3535,16 @@ export class UpdaterController {
             allowLocalhostHttp: this.lastAllowLocalhostHttp,
           });
           await this.onOpenDownload?.(validatedUrl.toString());
+          if (capturedEpoch !== this.trackEpoch) {
+            return this.getState();
+          }
           this.status = 'downloaded';
           this.lastInfo = { ...info, status: 'downloaded' };
           this.emitState();
         } catch (err) {
+          if (capturedEpoch !== this.trackEpoch) {
+            return this.getState();
+          }
           this.status = 'error';
           this.lastInfo = {
             ...info,
@@ -2973,10 +3558,13 @@ export class UpdaterController {
       return this.getState();
     })();
 
+    this.inFlightDownload = downloadPromise;
     try {
-      return await this.inFlightDownload;
+      return await downloadPromise;
     } finally {
-      this.inFlightDownload = null;
+      if (this.inFlightDownload === downloadPromise) {
+        this.inFlightDownload = null;
+      }
     }
   }
 

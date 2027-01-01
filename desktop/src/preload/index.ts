@@ -66,7 +66,7 @@ const streamListeners: Record<StreamKind, Set<(e: HostEvent) => void>> = {
 };
 const connListeners = new Set<(s: HostConnectionState) => void>();
 const lastConnectionState: Partial<Record<StreamKind, HostConnectionState>> = {};
-const authInvalidListeners = new Set<(accountId: string) => void>();
+const authInvalidListeners = new Set<(info: { accountId: string; status: number }) => void>();
 const focusListeners = new Set<(focused: boolean) => void>();
 const windowStateListeners = new Set<(state: WindowStateSnapshot) => void>();
 const updateStateListeners = new Set<(state: DesktopUpdateInfo) => void>();
@@ -153,8 +153,16 @@ ipcRenderer.on(IPC.HOST_CONNECTION_STATE, (_event, state: HostConnectionState) =
   for (const cb of connListeners) cb(state);
 });
 
-ipcRenderer.on(IPC.HOST_AUTH_INVALID, (_event, accountId: string) => {
-  for (const cb of authInvalidListeners) cb(accountId);
+ipcRenderer.on(IPC.HOST_AUTH_INVALID, (_event, payload: string | { accountId?: unknown; status?: unknown }) => {
+  const info =
+    typeof payload === 'string'
+      ? { accountId: payload, status: 401 }
+      : {
+          accountId: typeof payload?.accountId === 'string' ? payload.accountId : '',
+          status:
+            typeof payload?.status === 'number' && Number.isFinite(payload.status) ? payload.status : 401,
+        };
+  for (const cb of authInvalidListeners) cb(info);
 });
 
 ipcRenderer.on(IPC.WINDOW_FOCUS_CHANGED, (_event, focused: boolean) => {
@@ -789,7 +797,12 @@ const bridge: RokBotDesktopBridge = {
     discardFile: (threadId, filePath) =>
       ipcRenderer.invoke(IPC.WORKBENCH_DISCARD_FILE, { threadId, filePath }),
     commit: (threadId, message) => ipcRenderer.invoke(IPC.WORKBENCH_COMMIT, { threadId, message }),
-    runCommand: (threadId, command) => ipcRenderer.invoke(IPC.WORKBENCH_RUN_COMMAND, { threadId, command }),
+    runCommand: (threadId, command, options) =>
+      ipcRenderer.invoke(IPC.WORKBENCH_RUN_COMMAND, {
+        threadId,
+        command,
+        ...(options?.approvalId ? { approvalId: options.approvalId } : {}),
+      }),
     onEvent: (cb) => addListener(workbenchEventListeners, cb),
   },
 

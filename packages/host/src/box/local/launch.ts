@@ -6,8 +6,9 @@ import {
   resolveHostSandboxMode,
   sandboxRuntimePath,
   wrapCommandWithOsSandbox,
+  wrapCommandWithOsSandboxAsync,
 } from '../os-sandbox.js';
-import { resolveLongestExistingRealPath } from './paths.js';
+import { resolveLongestExistingRealPath, resolveLongestExistingRealPathAsync } from './paths.js';
 import type { HostLocalBoxConfig } from './types.js';
 
 const SCRUBBED_HOST_ENV_KEYS = [
@@ -35,6 +36,26 @@ export function buildChildEnv(
   extra: Record<string, string> | undefined,
   confined: boolean,
 ): NodeJS.ProcessEnv {
+  const confinedHome = confined ? resolvePath('/home/box') : undefined;
+  return assembleChildEnv(cfg, extra, confined, confinedHome);
+}
+
+export async function buildChildEnvAsync(
+  cfg: HostLocalBoxConfig,
+  resolvePathAsync: (input: string) => Promise<string>,
+  extra: Record<string, string> | undefined,
+  confined: boolean,
+): Promise<NodeJS.ProcessEnv> {
+  const confinedHome = confined ? await resolvePathAsync('/home/box') : undefined;
+  return assembleChildEnv(cfg, extra, confined, confinedHome);
+}
+
+function assembleChildEnv(
+  cfg: HostLocalBoxConfig,
+  extra: Record<string, string> | undefined,
+  confined: boolean,
+  confinedHome: string | undefined,
+): NodeJS.ProcessEnv {
   // A scoped child should not inherit Host credentials or a user-level startup script.
   const env: NodeJS.ProcessEnv = confined
     ? { PATH: process.env.PATH, LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, TZ: process.env.TZ }
@@ -51,7 +72,7 @@ export function buildChildEnv(
   if (confined) {
     // Keep temporary files private to this agent. Ignore session overrides of these
     // paths and dynamic loader variables that could affect the sandbox launcher.
-    const home = resolvePath('/home/box');
+    const home = confinedHome ?? cfg.agentHomeDir;
     env.PATH = sandboxRuntimePath(env.PATH);
     env.HOME = home;
     env.TMPDIR = env.TMP = env.TEMP = home;
@@ -72,13 +93,20 @@ interface LaunchContext {
   buildChildEnv(extra: Record<string, string> | undefined, confined: boolean): NodeJS.ProcessEnv;
 }
 
-export function prepareExec(ctx: LaunchContext, req: BoxdExecRequest, opts: { managed?: boolean }) {
+interface LaunchContextAsync {
+  cfg: HostLocalBoxConfig;
+  allowedRoots: readonly string[];
+  blockedPaths: readonly string[];
+  resolvePathAsync(input: string): Promise<string>;
+  buildChildEnvAsync(extra: Record<string, string> | undefined, confined: boolean): Promise<NodeJS.ProcessEnv>;
+}
+
+function resolveExecCommandSpecs(req: BoxdExecRequest): { argv: string[]; mode: ReturnType<typeof resolveHostSandboxMode> | 'read-only' | undefined } {
   const rawCmd = Array.isArray(req.cmd) ? req.cmd.join(' ') : String(req.cmd ?? '');
   const tccCheck = detectMacosTccShellAccess(rawCmd);
   if (tccCheck.blocked) {
     throw new BoxdError(403, 'path_forbidden', tccCheck.reason ?? 'Blocked macOS TCC-protected path access');
   }
-  const cwd = ctx.resolvePath(req.cwd?.trim() || ctx.cfg.workspaceRoot);
   const argv = Array.isArray(req.cmd)
     ? req.cmd.map(String)
     : process.platform === 'win32'
@@ -91,20 +119,55 @@ export function prepareExec(ctx: LaunchContext, req: BoxdExecRequest, opts: { ma
      typeof req.cmd === 'string' && classifyShellCommandSafety(req.cmd).readOnly
       ? 'read-only'
       : undefined);
+  return { argv, mode };
+}
+
+export function prepareExec(ctx: LaunchContext, req: BoxdExecRequest, opts: { managed?: boolean }) {
+  const { argv, mode } = resolveExecCommandSpecs(req);
+  const cwd = ctx.resolvePath(req.cwd?.trim() || ctx.cfg.workspaceRoot);
   // Roots were canonicalized when the client was created. Never follow a root
   // replaced with a symlink between launches into a newly granted directory.
   if (!ctx.cfg.fullFs && ctx.allowedRoots.some((r) => resolveLongestExistingRealPath(r) !== r)) {
     throw new BoxdError(403, 'path_forbidden', 'Workspace access denied: allowed root changed');
   }
-  const wrapped = wrapCommandWithOsSandbox(argv[0], argv.slice(1), {
+  const workspaceRoot = ctx.resolvePath(ctx.cfg.workspaceRoot);
+  const wrapped = wrapCommandWithOsSandbox(argv[0]!, argv.slice(1), {
     mode,
-    workspaceRoot: ctx.resolvePath(ctx.cfg.workspaceRoot),
+    workspaceRoot,
     allowedRoots: ctx.allowedRoots,
     blockedPaths: ctx.blockedPaths,
     fullFs: ctx.cfg.fullFs,
   });
   const env = ctx.buildChildEnv(req.env, wrapped.applied);
   // Managed jobs report spawn failure for an explicit nonexistent cwd.
-  if (!opts.managed || !req.cwd || cwd === ctx.resolvePath(ctx.cfg.workspaceRoot)) fs.mkdirSync(cwd, { recursive: true });
+  if (!opts.managed || !req.cwd || cwd === workspaceRoot) fs.mkdirSync(cwd, { recursive: true });
+  return { cmd: wrapped.cmd, args: wrapped.args, cwd, env };
+}
+
+export async function prepareExecAsync(ctx: LaunchContextAsync, req: BoxdExecRequest, opts: { managed?: boolean }) {
+  const { argv, mode } = resolveExecCommandSpecs(req);
+  const [cwd, workspaceRoot, rootsChanged] = await Promise.all([
+    ctx.resolvePathAsync(req.cwd?.trim() || ctx.cfg.workspaceRoot),
+    ctx.resolvePathAsync(ctx.cfg.workspaceRoot),
+    ctx.cfg.fullFs
+      ? Promise.resolve(false)
+      : Promise.all(ctx.allowedRoots.map((r) => resolveLongestExistingRealPathAsync(r))).then((resolved) =>
+          resolved.some((real, idx) => real !== ctx.allowedRoots[idx]),
+        ),
+  ]);
+  if (rootsChanged) {
+    throw new BoxdError(403, 'path_forbidden', 'Workspace access denied: allowed root changed');
+  }
+  const wrapped = await wrapCommandWithOsSandboxAsync(argv[0]!, argv.slice(1), {
+    mode,
+    workspaceRoot,
+    allowedRoots: ctx.allowedRoots,
+    blockedPaths: ctx.blockedPaths,
+    fullFs: ctx.cfg.fullFs,
+  });
+  const env = await ctx.buildChildEnvAsync(req.env, wrapped.applied);
+  if (!opts.managed || !req.cwd || cwd === workspaceRoot) {
+    await fs.promises.mkdir(cwd, { recursive: true });
+  }
   return { cmd: wrapped.cmd, args: wrapped.args, cwd, env };
 }

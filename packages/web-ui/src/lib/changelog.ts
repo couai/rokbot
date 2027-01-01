@@ -19,6 +19,32 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.14',
+    date: '2027-01-01',
+    highlightsZh: [
+      'Routine 无人值守策略、Owner 级 allow-all 与 MCP 按 Bot 隔离（#751、#753、#754）：Web、Android 与 iOS 开放 Routine unattendedPolicy 配置（含管理员门控与风险提示），支持 Bot 拥有者按运行时角色边界开启 allow-all 及三档 extraAllowedTools；MCP 请求透传 X-RokBot-Agent-Id 并按 (connector, account, agent) 隔离有状态会话。',
+      'Hindsight 与外部记忆可靠性全面修复（#759、#765、#768、#773、#774）：关闭 Hindsight bank enable_observations 并增加召回去重兜底，写路径新增独立 retainTimeoutMs（默认 60000 ms），修复 retain/recall schema 与 document_id 删除，按操作隔离熔断器与每 bank 超时，在 Dream 整合与抽取期间同步传播 forget/retain，并支持删除拥有者清理 bank 与内网访问开关。',
+      'VNC 结构化状态页、agent-notes 插件与全端安全加固（#750、#752、#755、#762、#766）：修复 agent-notes 插件与 VNC 兜底状态/重试界面；全面加固多租户 RBAC、KV 前缀稳定性、沙箱 CSP/Origin 隔离、local-exec 解析、CUA 边界、WebView/链接策略、语音生命周期与 Tailcat 恢复。',
+    ],
+    highlightsEn: [
+      'Routine unattendedPolicy, Owner allow-all & Per-Bot MCP Isolation (#751, #753, #754): Exposes routine unattendedPolicy configuration with admin gating and risk warnings across Web, Android, and iOS, enables owner-level allow-all with runtime role scoping and 3-tier extraAllowedTools, and isolates stateful MCP sessions per bot with X-RokBot-Agent-Id.',
+      'Hindsight & External Memory Reliability Overhaul (#759, #765, #768, #773, #774): Disables Hindsight bank enable_observations with recall dedup, separates write-path retainTimeoutMs (default 60000 ms), fixes retain/recall schemas and document_id forget, isolates breakers by operation and per-bank timeouts, propagates forget/retain during dream consolidation and extraction, cleans banks on owner deletion, and adds allowPrivateNetworks.',
+      'Structured VNC Fallback, agent-notes Plugin & Cross-Platform Hardening (#750, #752, #755, #762, #766): Makes the bundled agent-notes plugin work and upgrades VNC fallback to structured status/retry UX; hardens multi-tenant RBAC, KV prefix stability, sandbox CSP/origin isolation, local-exec parsing, CUA bounds, WebView/link policies, voice lifecycle, and Tailcat recovery.',
+    ],
+    items: [
+      {
+        zh: '开放 Routine unattendedPolicy 配置与 Owner 级 allow-all 权限控制，修复 VNC 结构化状态/重试界面与 agent-notes 插件（#750、#752–#754）。',
+        en: 'Exposes routine unattendedPolicy and owner-level allow-all controls, upgrades VNC fallback to structured status/retry UX, and fixes the bundled agent-notes plugin (#750, #752-#754).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '加固插件 iframe 沙箱 CSP/Origin 隔离、local-exec 命令解析、CUA 边界、语音停止生命周期、输入框听写竞态与切换账号彻底清理（#755、#762）。',
+        en: 'Hardens plugin iframe sandbox CSP/origin isolation, local-exec parsing, CUA bounds, audio stop lifecycle, composer dictation races, and account-switch cleanup (#755, #762).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
     version: '0.3.13',
     date: '2027-01-01',
     highlightsZh: [

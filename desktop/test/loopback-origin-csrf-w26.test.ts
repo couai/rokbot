@@ -34,6 +34,7 @@ vi.mock('electron', () => ({
 import { DesktopAgyEmbeddedProxy } from '../src/main/agy-remote.js';
 import { CodingWorkbenchService } from '../src/main/coding-workbench/index.js';
 import { EmbeddedWorkbenchHttpServer } from '../src/main/coding-workbench/remote-server.js';
+import { LocalPermissionStore } from '../src/main/local-permissions.js';
 import {
   isAllowedLoopbackOriginHeader,
   StableLoopbackProxy,
@@ -164,7 +165,11 @@ describe('Wave 26D: Loopback Origin & Local CSRF Security', () => {
   it('EmbeddedWorkbenchHttpServer blocks cross-port loopback Origins on mutating HTTP & WS and blocks bodyless/non-JSON mutating requests', async () => {
     const dataDir = await makeTempDir('rokbot-w26d-wb-data-');
     const projDir = await makeTempDir('rokbot-w26d-wb-proj-');
-    const service = new CodingWorkbenchService(dataDir, () => {});
+    const permStore = new LocalPermissionStore({
+      baseDir: path.join(dataDir, 'local-exec'),
+      defaultPermission: 'always',
+    });
+    const service = new CodingWorkbenchService(dataDir, () => {}, { permissionStore: permStore });
     const srv = new EmbeddedWorkbenchHttpServer({ service, port: 0 });
     cleanups.push(async () => {
       await srv.stop();

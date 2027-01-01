@@ -12,6 +12,7 @@ export function systemPromptMessage(assembled: AssembledPrompt, content = assemb
 }
 
 export const RUNTIME_CONTEXT_SECTION_KEYS = new Set([
+  'remote_box',
   'timezone',
   'memory',
   'automations',

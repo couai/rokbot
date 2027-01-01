@@ -15,6 +15,43 @@ import {
 } from '../util/ssrf.js';
 
 const NATIVE_FETCH = globalThis.fetch;
+const FEDERATION_WINDOW_MS = 5 * 60 * 1000;
+const FEDERATION_REPLAY_MAX_ENTRIES = 4096;
+
+const seenFederationReplays = new Map<string, number>();
+
+/** Clears the in-memory federation replay cache (intended for tests). */
+export function clearFederationReplayCache(): void {
+  seenFederationReplays.clear();
+}
+
+function pruneFederationReplays(nowMs: number): void {
+  for (const [key, expiresAtMs] of seenFederationReplays) {
+    if (expiresAtMs <= nowMs) {
+      seenFederationReplays.delete(key);
+    } else if (seenFederationReplays.size <= FEDERATION_REPLAY_MAX_ENTRIES) {
+      break;
+    } else {
+      seenFederationReplays.delete(key);
+    }
+  }
+}
+
+function markFederationRequestFresh(replayKey: string, nowMs = Date.now()): boolean {
+  pruneFederationReplays(nowMs);
+  const existingExp = seenFederationReplays.get(replayKey);
+  if (existingExp !== undefined && existingExp > nowMs) {
+    return false;
+  }
+  if (seenFederationReplays.size >= FEDERATION_REPLAY_MAX_ENTRIES) {
+    const oldestKey = seenFederationReplays.keys().next().value;
+    if (oldestKey !== undefined) {
+      seenFederationReplays.delete(oldestKey);
+    }
+  }
+  seenFederationReplays.set(replayKey, nowMs + FEDERATION_WINDOW_MS);
+  return true;
+}
 
 /**
  * Cleanroom Multi-Host Federation Registry & HMAC-SHA256 Signed Relay.
@@ -37,7 +74,7 @@ export function signFederationPayload(secret: string, ts: string, bodyText: stri
 
 export function verifyFederationSignature(secret: string, ts: string, bodyText: string, sig: string): boolean {
   const tsNum = Number(ts);
-  if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum) > 5 * 60 * 1000) {
+  if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum) > FEDERATION_WINDOW_MS) {
     return false;
   }
   const expected = signFederationPayload(secret, ts, bodyText);
@@ -54,6 +91,8 @@ export async function handlePublicFederationIncoming(
   const peerId = String(req.headers['x-rokbot-fed-peer'] ?? '').trim();
   const ts = String(req.headers['x-rokbot-fed-ts'] ?? '').trim();
   const sig = String(req.headers['x-rokbot-fed-sig'] ?? '').trim();
+  const rawNonce = req.headers['x-rokbot-fed-nonce'];
+  const nonce = (Array.isArray(rawNonce) ? rawNonce[0] ?? '' : rawNonce ?? '').trim();
   const peers = db.getJsonScope<FederationPeer[]>('federation_peers', []);
   const peer = peers.find((p) => p.id === peerId && p.enabled);
   if (!peer) throw notFound('federation peer not registered');
@@ -62,6 +101,10 @@ export async function handlePublicFederationIncoming(
   const rawText = rawBuf.toString('utf8');
   if (!verifyFederationSignature(peer.sharedSecret, ts, rawText, sig)) {
     throw forbidden('invalid or expired federation HMAC signature');
+  }
+  const replayKey = nonce ? `${peer.id}:${nonce}:${ts}:${sig}` : `${peer.id}:${ts}:${sig}`;
+  if (!markFederationRequestFresh(replayKey)) {
+    throw forbidden('replayed federation request');
   }
 
   let body: Record<string, unknown> = {};
@@ -178,6 +221,7 @@ export async function handleFederationLocalRoutes(
         ? (createPinnedFetch(addresses, { defaultMethod: 'POST' }) as FetchLike)
         : fetchImpl;
     const ts = String(Date.now());
+    const nonce = uuid();
     const payload = JSON.stringify({ kind: 'ping', fromPeerId: peer.id, sentAtMs: Number(ts) });
     const sig = signFederationPayload(peer.sharedSecret, ts, payload);
     const resp = await safeFetch(`${peer.baseUrl}/api/federation/incoming`, {
@@ -186,6 +230,7 @@ export async function handleFederationLocalRoutes(
         'Content-Type': 'application/json',
         'x-rokbot-fed-peer': peer.id,
         'x-rokbot-fed-ts': ts,
+        'x-rokbot-fed-nonce': nonce,
         'x-rokbot-fed-sig': sig,
       },
       body: payload,

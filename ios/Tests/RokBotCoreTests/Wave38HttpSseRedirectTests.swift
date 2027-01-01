@@ -297,11 +297,8 @@ struct Wave38HttpSseRedirectTests {
         #expect(crossOrigin.allHTTPHeaderFields?.keys.contains(where: { $0.lowercased() == "x-rokbot-admin-password" }) == false)
         #expect(crossOrigin.value(forHTTPHeaderField: "Accept") == "text/event-stream")
 
-        // 2. https -> http downgrade redirect strips Authorization and x-rokbot-admin-password
-        let downgrade = try #require(invokeRedirect(from: source, to: URL(string: "http://paired.example.com/events")!))
-        #expect(downgrade.allHTTPHeaderFields?.keys.contains(where: { $0.lowercased() == "authorization" }) == false)
-        #expect(downgrade.allHTTPHeaderFields?.keys.contains(where: { $0.lowercased() == "x-rokbot-admin-password" }) == false)
-        #expect(downgrade.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+        // 2. https -> http downgrade redirect is blocked unconditionally (even same-host)
+        #expect(invokeRedirect(from: source, to: URL(string: "http://paired.example.com/events")!) == nil)
 
         // 3. Port change redirect strips Authorization and x-rokbot-admin-password
         let portChange = try #require(invokeRedirect(from: source, to: URL(string: "https://paired.example.com:8443/events")!))

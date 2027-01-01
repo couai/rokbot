@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthContext, AuthService } from '../auth/service.js';
+import { getEventBusForDb, type EventBus } from '../events/bus.js';
 import { normalizeAvatarStyle, type HostDatabase } from '../storage/db.js';
 import { badRequest, notFound, readBody, readJson, sendJson } from '../util/http.js';
 import { uuid } from '../util/ids.js';
@@ -19,6 +20,11 @@ const MAX_SHARE_IMPORT_MESSAGES = 2000;
 const MAX_SHARE_IMPORT_MESSAGE_BYTES = 256 * 1024;
 const MAX_SHARE_IMPORT_MEMORY_BYTES = 1024 * 1024;
 
+const MAX_SHARE_IMPORT_NAME_CHARS = 120;
+const MAX_SHARE_IMPORT_TITLE_CHARS = 200;
+const MAX_SHARE_IMPORT_DESCRIPTION_CHARS = 1000;
+const MAX_SHARE_IMPORT_INSTRUCTIONS_CHARS = 32_000;
+
 export async function handleShareRoutes(
   req: IncomingMessage,
   res: ServerResponse,
@@ -26,6 +32,7 @@ export async function handleShareRoutes(
   auth: AuthContext,
   db: HostDatabase,
   authService: AuthService,
+  bus?: EventBus,
 ): Promise<boolean> {
   const pathname = url.pathname;
   const method = (req.method ?? 'GET').toUpperCase();
@@ -57,7 +64,7 @@ export async function handleShareRoutes(
       },
       {
         name: 'memory.md',
-        data: db.getAgentMemory(agentId).content,
+        data: (await db.getAgentMemoryAsync(agentId)).content,
       },
     ];
 
@@ -83,12 +90,14 @@ export async function handleShareRoutes(
     }
 
     const zipBuf = buildZipBuffer(entries);
+    const safeFileId = rec.id.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80) || 'bot';
+    const exportFileName = `${safeFileId}-bundle.zip`;
     const wantBinary = url.searchParams.get('format') === 'zip' || req.headers.accept === 'application/zip';
     if (wantBinary) {
       res.writeHead(200, {
         'Content-Type': 'application/zip',
         'Content-Length': zipBuf.length,
-        'Content-Disposition': `attachment; filename="${rec.id}-bundle.zip"`,
+        'Content-Disposition': `attachment; filename="${exportFileName}"`,
       });
       res.end(zipBuf);
       return true;
@@ -97,7 +106,7 @@ export async function handleShareRoutes(
     sendJson(res, 200, {
       ok: true,
       agentId: rec.id,
-      fileName: `${rec.id}-bundle.zip`,
+      fileName: exportFileName,
       sizeBytes: zipBuf.length,
       zipBase64: zipBuf.toString('base64'),
     });
@@ -185,19 +194,27 @@ export async function handleShareRoutes(
 
     const newId = `shr-${uuid().slice(0, 10)}`;
     const now = Date.now();
+    const clampedName =
+      (typeof meta.name === 'string' ? meta.name.trim().slice(0, MAX_SHARE_IMPORT_NAME_CHARS).trim() : '') ||
+      'Shared Bot';
+    const clampedTitle = typeof meta.title === 'string' ? meta.title.slice(0, MAX_SHARE_IMPORT_TITLE_CHARS) : '';
+    const clampedDescription =
+      typeof meta.description === 'string' ? meta.description.slice(0, MAX_SHARE_IMPORT_DESCRIPTION_CHARS) : '';
+    const clampedInstructions =
+      typeof meta.instructions === 'string' ? meta.instructions.slice(0, MAX_SHARE_IMPORT_INSTRUCTIONS_CHARS) : '';
     const runImportTx = db.db.transaction(() => {
       db.insertAgent({
         id: newId,
         ownerUserId: auth.user.id,
-        name: typeof meta.name === 'string' && meta.name.trim() ? meta.name.trim() : 'Shared Bot',
-        title: typeof meta.title === 'string' ? meta.title : '',
-        description: typeof meta.description === 'string' ? meta.description : '',
-        instructions: typeof meta.instructions === 'string' ? meta.instructions : '',
+        name: clampedName,
+        title: clampedTitle,
+        description: clampedDescription,
+        instructions: clampedInstructions,
         role: 'assistant',
         avatarPath: null,
         avatarVersion: 1,
-        avatarShape: typeof meta.avatarShape === 'string' ? meta.avatarShape : 'circle',
-        avatarColor: typeof meta.avatarColor === 'string' ? meta.avatarColor : 'blue',
+        avatarShape: typeof meta.avatarShape === 'string' ? meta.avatarShape.slice(0, 40) : 'circle',
+        avatarColor: typeof meta.avatarColor === 'string' ? meta.avatarColor.slice(0, 40) : 'blue',
         avatarStyle: normalizeAvatarStyle(typeof meta.avatarStyle === 'string' ? meta.avatarStyle : undefined),
         isActive: false,
         isRunning: false,
@@ -240,6 +257,17 @@ export async function handleShareRoutes(
       }
     });
     runImportTx();
+
+    const importedRecord = db.getAgentRecord(newId);
+    const eventBus = bus ?? getEventBusForDb(db);
+    if (importedRecord && eventBus) {
+      const summary = await db.toAgentSummaryAsync(importedRecord, false);
+      eventBus.publish(
+        'agent-upserted',
+        { activeAgentId: newId, agent: summary },
+        { ownerUserId: auth.user.id, agentId: newId },
+      );
+    }
 
     sendJson(res, 201, {
       ok: true,

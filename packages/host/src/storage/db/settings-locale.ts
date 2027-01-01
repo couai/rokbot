@@ -36,16 +36,32 @@ export const settingsLocaleMethods = {
     return settingsLocale.getAgentMemory(this, agentId);
   },
 
+  getAgentMemoryAsync(agentId: string): Promise<{ agentId: string; content: string; updatedAtMs: number }> {
+    return settingsLocale.getAgentMemoryAsync(this, agentId);
+  },
+
   setAgentMemory(agentId: string, content: string): { agentId: string; content: string; updatedAtMs: number } {
     return settingsLocale.setAgentMemory(this, agentId, content);
+  },
+
+  setAgentMemoryAsync(agentId: string, content: string): Promise<{ agentId: string; content: string; updatedAtMs: number }> {
+    return settingsLocale.setAgentMemoryAsync(this, agentId, content);
   },
 
   getUserMemory(userId: string): { userId: string; content: string; updatedAtMs: number } {
     return settingsLocale.getUserMemory(this, userId);
   },
 
+  getUserMemoryAsync(userId: string): Promise<{ userId: string; content: string; updatedAtMs: number }> {
+    return settingsLocale.getUserMemoryAsync(this, userId);
+  },
+
   setUserMemory(userId: string, content: string): { userId: string; content: string; updatedAtMs: number } {
     return settingsLocale.setUserMemory(this, userId, content);
+  },
+
+  setUserMemoryAsync(userId: string, content: string): Promise<{ userId: string; content: string; updatedAtMs: number }> {
+    return settingsLocale.setUserMemoryAsync(this, userId, content);
   },
 
   setJsonScope(scope: string, val: unknown, opts?: { requireWrite?: boolean }): void {

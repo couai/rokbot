@@ -2,6 +2,7 @@ import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { PluginSandboxedDrawer, resolvePluginPanelUrl } from '@/components/plugins/PluginSlotRenderer';
+import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { TransportError } from '@/transport/transport';
@@ -9,6 +10,7 @@ import { TransportError } from '@/transport/transport';
 afterEach(() => {
   cleanup();
   useUiStore.setState({ pluginDrawer: null });
+  useSessionStore.setState({ activeAccount: null });
   vi.restoreAllMocks();
 });
 
@@ -30,6 +32,16 @@ describe('AGY Remote plugin drawer & searchMessages fallback', () => {
   });
 
   it('PluginSandboxedDrawer renders loading overlay for agy-remote until iframe loads and exposes reload + external link', () => {
+    useSessionStore.setState({
+      activeAccount: {
+        id: 'acc-r73',
+        label: 'Test Host',
+        gatewayUrl: 'https://host.rokbot.example',
+        token: 'tok-r73',
+        deviceId: 'dev-r73',
+        pairedAt: 1,
+      },
+    });
     useUiStore.setState({
       pluginDrawer: {
         pluginId: 'agy-remote',

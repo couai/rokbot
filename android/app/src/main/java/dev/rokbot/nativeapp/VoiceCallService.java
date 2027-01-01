@@ -1,10 +1,13 @@
 package dev.rokbot.nativeapp;
 
+import android.Manifest;
 import android.app.Notification;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.os.Build;
@@ -12,6 +15,7 @@ import android.os.IBinder;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.Person;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.drawable.IconCompat;
 import dev.rokbot.app.R;
 import dev.rokbot.app.live.LiveActivityManager;
@@ -37,6 +41,11 @@ public class VoiceCallService extends Service {
     private String lastCaption = null;
     private long callStartedAtMs = 0L;
     private boolean lastMuted = false;
+    private boolean channelsEnsured = false;
+    private String cachedAvatarKey = null;
+    private IconCompat cachedAvatarIcon = null;
+    private int avatarRenderCount = 0;
+    private int channelEnsureCount = 0;
 
     public static void setActionListener(ActionListener listener) {
         actionListener = listener;
@@ -79,14 +88,27 @@ public class VoiceCallService extends Service {
         startCompat(context, intent);
     }
 
+    static boolean hasMicrophonePermission(Context context) {
+        return context != null
+                && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
     private static void startCompat(Context context, Intent intent) {
+        if (context == null || intent == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasMicrophonePermission(context)) {
+            Log.w(TAG, "Skipping VoiceCallService foreground start: RECORD_AUDIO not granted");
+            return;
+        }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent);
             } else {
                 context.startService(intent);
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            Log.w(TAG, "startCompat failed", t);
+        }
     }
 
     public static void stop(Context context) {
@@ -104,20 +126,17 @@ public class VoiceCallService extends Service {
             if (listener != null) {
                 try { listener.onEndCall(); } catch (Throwable ignored) {}
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE);
-            } else {
-                stopForeground(true);
-            }
-            stopSelf();
+            clearForegroundNotificationAndStop();
             return START_NOT_STICKY;
         }
         if (ACTION_TOGGLE_MUTE.equals(action)) {
-            lastMuted = !lastMuted;
             ActionListener listener = actionListener;
-            if (listener != null) {
-                try { listener.onToggleMute(); } catch (Throwable ignored) {}
+            if (listener == null) {
+                clearForegroundNotificationAndStop();
+                return START_NOT_STICKY;
             }
+            lastMuted = !lastMuted;
+            try { listener.onToggleMute(); } catch (Throwable ignored) {}
             postForegroundNotification();
             return START_NOT_STICKY;
         }
@@ -148,8 +167,25 @@ public class VoiceCallService extends Service {
         return START_NOT_STICKY;
     }
 
+    private void clearForegroundNotificationAndStop() {
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(NOTIFICATION_ID);
+        } catch (Throwable ignored) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } else {
+            stopForeground(true);
+        }
+        stopSelf();
+    }
+
     private void postForegroundNotification() {
-        NotificationService.createChannels(this);
+        if (!channelsEnsured) {
+            NotificationService.createChannels(this);
+            channelsEnsured = true;
+            channelEnsureCount++;
+        }
         Intent openIntent = AppContextHolder.buildLauncherIntent(this);
         openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent openPi = PendingIntent.getActivity(
@@ -230,26 +266,69 @@ public class VoiceCallService extends Service {
                 + " canPostPromoted=" + LiveActivityManager.INSTANCE.canPostPromotedNotifications(this));
         }
         try {
-            if (Build.VERSION.SDK_INT >= 30) {
-                startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!hasMicrophonePermission(this)) {
+                    Log.w(TAG, "Stopping VoiceCallService: RECORD_AUDIO permission not granted");
+                    clearForegroundNotificationAndStop();
+                    return;
+                }
+                startForegroundWithType(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
             } else {
-                startForeground(NOTIFICATION_ID, notif);
+                startForegroundLegacy(NOTIFICATION_ID, notif);
             }
         } catch (SecurityException se) {
-            try {
-                startForeground(NOTIFICATION_ID, notif);
-            } catch (Throwable ignored) {}
-        } catch (Throwable ignored) {}
+            Log.w(TAG, "VoiceCallService startForeground SecurityException", se);
+            clearForegroundNotificationAndStop();
+        } catch (Throwable t) {
+            Log.w(TAG, "VoiceCallService startForeground failed", t);
+            clearForegroundNotificationAndStop();
+        }
+    }
+
+    protected void startForegroundWithType(int id, Notification notification, int foregroundServiceType) {
+        startForeground(id, notification, foregroundServiceType);
+    }
+
+    protected void startForegroundLegacy(int id, Notification notification) {
+        startForeground(id, notification);
     }
 
     private IconCompat buildBotAvatarIcon() {
+        String agentId = lastAgentId != null ? lastAgentId : "";
+        String agentName = lastAgentName != null ? lastAgentName : "";
+        String key = agentId + "\u0000" + agentName;
+        if (key.equals(cachedAvatarKey) && cachedAvatarIcon != null) {
+            return cachedAvatarIcon;
+        }
         try {
             int size = Math.max(96, getResources().getDimensionPixelSize(android.R.dimen.notification_large_icon_width));
-            Bitmap bmp = RokBotAvatars.renderForAgent(this, lastAgentId, "blob", "blue", lastAgentName, size);
-            return bmp != null ? IconCompat.createWithBitmap(bmp) : null;
+            Bitmap bmp = RokBotAvatars.renderForAgent(this, agentId, "blob", "blue", agentName, size);
+            avatarRenderCount++;
+            IconCompat icon = bmp != null ? IconCompat.createWithBitmap(bmp) : null;
+            if (icon != null) {
+                cachedAvatarKey = key;
+                cachedAvatarIcon = icon;
+            }
+            return icon;
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    public int getAvatarRenderCountForTest() {
+        return avatarRenderCount;
+    }
+
+    public int getChannelEnsureCountForTest() {
+        return channelEnsureCount;
+    }
+
+    @Override
+    public void onDestroy() {
+        channelsEnsured = false;
+        cachedAvatarKey = null;
+        cachedAvatarIcon = null;
+        super.onDestroy();
     }
 
     @Override

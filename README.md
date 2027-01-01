@@ -150,7 +150,7 @@ Objective comparison based on public documentation and product positioning (as o
 
 ## Benchmarks
 
-Objective, reproducible measurements from `@rokbot/host`'s built-in benchmark harnesses (`origin/main` `3fee98d6`, `2026-12-31`; `pnpm bench:host`, `pnpm bench:arch` & `pnpm bench:competitor`):
+Objective, reproducible measurements from `@rokbot/host`'s built-in benchmark harnesses (`origin/main` `26e53b5e`, `2027-01-01`; `pnpm bench:host`, `pnpm bench:arch` & `pnpm bench:competitor`):
 
 ### Deterministic Host Protocol & Invariant Regression Gate (`bench:host`, 63 Cases)
 
@@ -158,11 +158,11 @@ Objective, reproducible measurements from `@rokbot/host`'s built-in benchmark ha
 
 | Metric | Result | Highlights |
 | :--- | :---: | :--- |
-| **Overall Score & Pass Rate** | **`86.67 / 100`** · **`63 / 63`** | `100.0%` pass rate · **`P0 = 0, P1 = 0`** across all 5 dimensions |
-| **Cross-Turn KV Continuity** | **`96.9%` `warmAppendRatio`** | `247/255` warm appends · **`95.9%` estimated avg KV hit** (`long-context-100k-cache-cliff` at `maxPromptTokens=23,789`: `93.0`, `99.5%` follow-up hit, `0/0/0` breaks; `memory-retrieval-quality-recall`: `91.2`, `11` paired tool calls) |
-| **TTFT & Host Overhead (Mock Loopback)** | **`81 ms` P50 TTFT** · **`12 ms` / `27 ms` P50/P95** | Host overhead measured over deterministic loopback mock |
-| **5-Dimension Breakdown** | Task `88.64` (`13/13`) · Resp `82.19` (`10/10`) · KV `82.88` (`13/13`) | Product Polish `93.33` (`8/8`) · Reliability & Security `89.53` (`19/19`) |
-| **Architecture & Memory Check (`bench:arch`)** | **`1` / `0` cyclic SCCs** | `1` static / `0` dynamic cyclic SCCs · 5-connection WAL contention `p50=0.017ms` · 100-turn long-lived memory `Δ 1.06 MiB` |
+| **Overall Score & Pass Rate** | **`86.39 / 100`** · **`63 / 63`** | `100.0%` pass rate · **`P0 = 0, P1 = 0`** across all 5 dimensions |
+| **Cross-Turn KV Continuity** | **`94.5%` `warmAppendRatio`** | `241/255` warm appends · **`95.8%` estimated avg KV hit** (`long-context-100k-cache-cliff` at `maxPromptTokens=24,819`: `93.1`, `99.5%` follow-up hit, `0/0/0` breaks; `memory-retrieval-quality-recall`: `91.5`, `11` paired tool calls) |
+| **TTFT & Host Overhead (Mock Loopback)** | **`50 ms` P50 TTFT** · **`9 ms` / `36 ms` P50/P95** | Host overhead measured over deterministic loopback mock |
+| **5-Dimension Breakdown** | Task `88.71` (`13/13`) · Resp `80.54` (`10/10`) · KV `83.06` (`13/13`) | Product Polish `93.57` (`8/8`) · Reliability & Security `89.99` (`19/19`) |
+| **Architecture & Memory Check (`bench:arch`)** | **`6` / `0` cyclic SCCs** | `6` static / `0` dynamic cyclic SCCs · 5-connection WAL contention `p50=0.0138ms` · 100-turn long-lived memory `Δ 0.0227 MiB` |
 
 ### 5-Way Multi-Run Competitor Comparison (`bench:competitor`, `full11`, `--runs 3`, `PARITY=MATCH`)
 
@@ -193,7 +193,7 @@ Head-to-head across 11 coding, refactoring, search, safety & multi-turn tasks (`
 | **Oh My Pi (`omp`)** | `openai` | 4/12 *(33.3%, 8 TO)* | 76.7s *(754.7s)* | 515,490 | $2.497 *($0.6242/pass)* | **0** |
 
 - All 5 runners scored `0/2` on `rw-noisy-stacktrace-recovery` (`TRIAGE_MISMATCH` on unseen stacktrace parsing formats). On the remaining 5 multi-language tasks, RokBot passed **`10/10`**, ranked fastest and lowest-input on all 5, and cost **46.8% less** than Claude (`Ref. USD`).
-- **DeepSeek parity (`auto/deepseek-v4.1-flash`, `full11`, `--runs 3`, `PARITY=MATCH`, `9583c871`, `2026-12-31`):** RokBot & OpenCode led on reliability at **`33/33`** (`100.0%`, vs `32/33` for Claude, Codex, and `omp`); RokBot also led E2E First (**`1,411 ms`** vs `1,751–4,045 ms`), Chat TTFT (**`4,741 ms`** vs `7,582–31,582 ms`), and Step-0 cold KV hit (**`88.16%`**). Claude led Pass Med. Wall (**`9.6s`** vs Codex `11.7s`, RokBot `13.2s`, `omp` `13.6s`, OpenCode `51.0s`), while `omp` led pooled KV hit (**`91.07%`** vs RokBot `85.32%`) and uniform `Ref. USD` (**`$0.0916`** / `$0.00286/pass` vs Claude `$0.0989` / `$0.00309/pass`, RokBot `$0.1208` / `$0.00366/pass`, OpenCode `$0.1435` / `$0.00435/pass`, Codex `$0.1778` / `$0.00556/pass`).
+- **DeepSeek parity (`auto/deepseek-v4.1-flash`, `full11`, `--runs 3`, `PARITY=MATCH`, `2027-01-01`):** RokBot tied #1 on reliability at **`33/33`** (`100.0%`, tied with Claude, Codex, and OpenCode vs `32/33` for `omp`), while leading E2E First (**`1,111 ms`** vs `1,452–4,899 ms`), Chat TTFT (**`3,128 ms`** vs `6,013–26,922 ms`), lowest total Input (**`712,104`** vs `853,147–2,232,795`, Uncached `58,920`), and lowest uniform `Ref. USD` cost (**`$0.0635`** / **`$0.00192/pass`** vs `omp` `$0.0716` / `$0.00224/pass`, Claude `$0.0959` / `$0.00291/pass`, OpenCode `$0.1288` / `$0.00390/pass`, Codex `$0.1749` / `$0.00530/pass`), with **`91.73%`** pooled KV hit and `0` duplicates. Claude led Pass Med. Wall (**`7.3s`** vs RokBot `8.5s`, `omp` `9.7s`, Codex `10.2s`, OpenCode `29.5s`), and `omp` led pooled KV hit (**`95.93%`**).
 
 ---
 

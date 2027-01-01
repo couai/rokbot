@@ -19,6 +19,7 @@ export const FloatingApprovalShell: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
   const [state, setState] = useState<FloatingApprovalState>({ visible: false });
   const [busy, setBusy] = useState<'deny' | 'allow-once' | 'always' | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -35,6 +36,7 @@ export const FloatingApprovalShell: React.FC = () => {
     return bridge.floatingApproval.onStateChanged((next) => {
       setState(next);
       setBusy(null);
+      setErrorMsg(null);
     });
   }, []);
 
@@ -42,12 +44,51 @@ export const FloatingApprovalShell: React.FC = () => {
     return null;
   }
 
+  const isAlreadyResolvedError = (err: unknown): boolean => {
+    const status =
+      typeof err === 'object' && err !== null && 'status' in err
+        ? Number((err as { status?: unknown }).status)
+        : typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: unknown }).statusCode)
+          : NaN;
+    if (status === 404) return true;
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /already[-_\s]?resolved|not[-_\s]?found|404/i.test(`${code} ${msg}`);
+  };
+
   const handleDecision = async (decision: 'deny' | 'allow-once' | 'always') => {
     if (!state.agentId || !state.entryId || busy) return;
     setBusy(decision);
+    setErrorMsg(null);
     const bridge = getDesktopBridge();
     try {
-      if (decision === 'always' && bridge?.exec?.recordLocalToolApproval) {
+      let alreadyResolved = false;
+      try {
+        await api.resolveApproval({
+          agentId: state.agentId,
+          entryId: state.entryId,
+          approvalType: (state.approvalType || 'local-tool-permission') as ApprovalType,
+          decision,
+          ...(state.requestId ? { requestId: state.requestId } : {}),
+        });
+      } catch (err) {
+        if (isAlreadyResolvedError(err)) {
+          alreadyResolved = true;
+        } else {
+          const detail = err instanceof Error && err.message ? err.message : '';
+          setErrorMsg(
+            detail
+              ? `${bi('审批提交失败，请重试', 'Approval failed, please try again', lang)}: ${detail}`
+              : bi('审批提交失败，请重试', 'Approval failed, please try again', lang),
+          );
+          return;
+        }
+      }
+      if (!alreadyResolved && decision === 'always' && bridge?.exec?.recordLocalToolApproval) {
         await bridge.exec
           .recordLocalToolApproval({
             tool: state.tool || state.approvalType || 'cua',
@@ -56,15 +97,6 @@ export const FloatingApprovalShell: React.FC = () => {
           })
           .catch(() => undefined);
       }
-      await api
-        .resolveApproval({
-          agentId: state.agentId,
-          entryId: state.entryId,
-          approvalType: (state.approvalType || 'local-tool-permission') as ApprovalType,
-          decision,
-          ...(state.requestId ? { requestId: state.requestId } : {}),
-        })
-        .catch(() => undefined);
       await bridge?.floatingApproval?.resolve({
         agentId: state.agentId,
         entryId: state.entryId,
@@ -74,6 +106,13 @@ export const FloatingApprovalShell: React.FC = () => {
         ...(state.appName ? { appName: state.appName } : {}),
         ...(state.tool ? { tool: state.tool } : {}),
       });
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : '';
+      setErrorMsg(
+        detail
+          ? `${bi('审批提交失败，请重试', 'Approval failed, please try again', lang)}: ${detail}`
+          : bi('审批提交失败，请重试', 'Approval failed, please try again', lang),
+      );
     } finally {
       setBusy(null);
     }
@@ -135,6 +174,17 @@ export const FloatingApprovalShell: React.FC = () => {
           <div className="px-2.5 py-1.5 rounded-[10px] bg-amber-500/12 border border-amber-500/25 text-amber-600 dark:text-amber-400 text-[11.5px] flex items-center gap-1.5">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{state.caution}</span>
+          </div>
+        )}
+
+        {errorMsg && (
+          <div
+            role="alert"
+            data-testid="floating-approval-error"
+            className="px-2.5 py-1.5 rounded-[10px] bg-red-500/12 border border-red-500/25 text-red-600 dark:text-red-400 text-[11.5px] flex items-center gap-1.5"
+          >
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span className="break-words">{errorMsg}</span>
           </div>
         )}
 

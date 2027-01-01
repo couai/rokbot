@@ -304,7 +304,9 @@ describe('r76 strict plugin gating, workbench recovery & titlebar clearance', ()
   });
 
   it('workbench-external-btn preserves selected machineId and ticket when opening externally', async () => {
-    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const replaceSpy = vi.fn();
+    const fakeWin = { opener: window, location: { href: '', replace: replaceSpy }, close: vi.fn() } as unknown as Window;
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => fakeWin);
     vi.spyOn(api, 'getPluginRuntime').mockResolvedValue(
       makeEmptyRuntime({
         workbenchTabs: [
@@ -335,8 +337,11 @@ describe('r76 strict plugin gating, workbench recovery & titlebar clearance', ()
       render(<PluginWorkbenchHub />);
       await waitFor(() => expect(screen.getByTitle('Antigravity 远程')).toBeInTheDocument());
       fireEvent.click(screen.getByTestId('workbench-external-btn'));
-      await waitFor(() => expect(openSpy).toHaveBeenCalledTimes(1));
-      const openedUrl = String(openSpy.mock.calls[0]?.[0] ?? '');
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
+      expect(fakeWin.opener).toBeNull();
+      await waitFor(() => expect(replaceSpy).toHaveBeenCalledTimes(1));
+      const openedUrl = replaceSpy.mock.calls[0]?.[0] as string;
       expect(openedUrl).toContain('http://127.0.0.1:18996/plugins/agy-remote/');
       expect(openedUrl).toContain('machine=mbp-1');
       expect(openedUrl).toContain('ticket=ext-ticket-1');
@@ -373,6 +378,7 @@ describe('r76 strict plugin gating, workbench recovery & titlebar clearance', ()
     render(<PluginWorkbenchHub />);
     await waitFor(() => expect(ticketSpy).toHaveBeenCalledTimes(1));
     const iframe = screen.getByTitle('Antigravity 远程') as HTMLIFrameElement;
+    expect(iframe.getAttribute('sandbox')).toContain('allow-same-origin');
     expect(iframe.getAttribute('sandbox')).toContain('allow-storage-access-by-user-activation');
     expect(iframe.getAttribute('sandbox')).toContain('allow-popups-to-escape-sandbox');
     expect(iframe.getAttribute('allow')).toContain('clipboard-write');
@@ -384,7 +390,9 @@ describe('r76 strict plugin gating, workbench recovery & titlebar clearance', ()
   });
 
   it('WorkbenchPortsGridPane onOpenPort builds /plugins/agy-remote/__lan/127.0.0.1:<port>/ with machine and ticket', async () => {
-    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const replaceSpy = vi.fn();
+    const fakeWin = { opener: window, location: { href: '', replace: replaceSpy }, close: vi.fn() } as unknown as Window;
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => fakeWin);
     vi.spyOn(api, 'getPluginRuntime').mockResolvedValue(
       makeEmptyRuntime({
         workbenchTabs: [
@@ -415,9 +423,14 @@ describe('r76 strict plugin gating, workbench recovery & titlebar clearance', ()
       render(<PluginWorkbenchHub />);
       await waitFor(() => expect(screen.getByText(':3000')).toBeInTheDocument());
       fireEvent.click(screen.getByText(':3000'));
-      await waitFor(() => expect(openSpy).toHaveBeenCalledTimes(1));
-      const openedUrl = String(openSpy.mock.calls[0]?.[0] ?? '');
-      expect(openedUrl).toBe('http://127.0.0.1:18996/plugins/agy-remote/__lan/127.0.0.1:3000/?machine=mbp-p&ticket=port-t1');
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
+      expect(fakeWin.opener).toBeNull();
+      await waitFor(() =>
+        expect(replaceSpy).toHaveBeenCalledWith(
+          'http://127.0.0.1:18996/plugins/agy-remote/__lan/127.0.0.1:3000/?machine=mbp-p&ticket=port-t1',
+        ),
+      );
     } finally {
       api.transport.resolvePluginUiUrl = origResolve;
     }

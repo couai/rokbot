@@ -3,6 +3,48 @@ import type { Readable, Writable } from 'node:stream';
 
 type WorkerChild = ChildProcessByStdio<Writable, Readable, null>;
 
+const DEFAULT_KILL_GRACE_MS = 1_500;
+
+function terminateWorkerChild(child: WorkerChild, graceMs = DEFAULT_KILL_GRACE_MS): void {
+  try {
+    if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+  } catch {
+    // ignore
+  }
+  let exited = child.exitCode != null || child.signalCode != null;
+  if (exited) return;
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  const onExit = () => {
+    exited = true;
+    if (killTimer) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+  };
+  child.once('exit', onExit);
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  if (!exited && child.exitCode == null && child.signalCode == null) {
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      child.removeListener?.('exit', onExit);
+      if (!exited && child.exitCode == null && child.signalCode == null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, graceMs);
+    killTimer.unref?.();
+  } else {
+    child.removeListener?.('exit', onExit);
+  }
+}
+
 interface PendingCall {
   resolve: (value: Record<string, unknown>) => void;
   reject: (err: Error) => void;
@@ -245,8 +287,10 @@ while ($true) {
  * Compiles Win32 SendInput/User32 C# wrapper once per session (~2-4s -> <20ms/action).
  */
 export class WindowsCuaWorkerClient {
+  private static readonly MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
   private child: WorkerChild | null = null;
   private stdoutBuf = '';
+  private stdoutBufBytes = 0;
   private nextId = 1;
   private readyPromise: Promise<void> | null = null;
   private readonly pending = new Map<number, PendingCall>();
@@ -267,17 +311,37 @@ export class WindowsCuaWorkerClient {
   }
 
   private async ensureStarted(): Promise<WorkerChild> {
-    if (this.child && !this.child.killed && this.child.exitCode === null && this.readyPromise) {
+    if (
+      this.child &&
+      !this.child.killed &&
+      this.child.exitCode === null &&
+      this.child.stdin &&
+      this.child.stdin.writable &&
+      !this.child.stdin.destroyed &&
+      this.readyPromise
+    ) {
       await this.readyPromise;
+      if (
+        !this.child ||
+        this.child.killed ||
+        this.child.exitCode !== null ||
+        !this.child.stdin ||
+        !this.child.stdin.writable ||
+        this.child.stdin.destroyed
+      ) {
+        throw new Error('Windows CUA worker is not running');
+      }
       return this.child;
     }
     const child = spawn(this.psBin, ['-NoProfile', '-NonInteractive', '-Command', '-'], {
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
     });
-    child.stdin.on('error', () => {});
+    let onStdinError: (err: Error) => void = () => {};
+    child.stdin?.on('error', (err) => onStdinError(err));
     child.unref?.();
     this.stdoutBuf = '';
+    this.stdoutBufBytes = 0;
     this.child = child;
 
     let markReady!: () => void;
@@ -296,10 +360,42 @@ export class WindowsCuaWorkerClient {
     }, 20_000);
     bootTimer.unref?.();
 
+    const teardown = (reason: string) => {
+      clearTimeout(bootTimer);
+      if (!readySettled) {
+        readySettled = true;
+        markReadyFail(new Error(reason));
+      }
+      if (this.child !== child) {
+        return;
+      }
+      this.child = null;
+      this.readyPromise = null;
+      this.stdoutBuf = '';
+      this.stdoutBufBytes = 0;
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+      }
+      for (const [id, entry] of this.pending.entries()) {
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(new Error(reason));
+      }
+    };
+
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
+      if (this.child !== child) return;
+      this.stdoutBufBytes += Buffer.byteLength(chunk, 'utf8');
+      if (this.stdoutBufBytes > WindowsCuaWorkerClient.MAX_STDOUT_BUFFER_BYTES) {
+        teardown('Windows CUA worker stdout buffer exceeded 16MB limit');
+        terminateWorkerChild(child);
+        return;
+      }
       this.stdoutBuf += chunk;
       let nl = this.stdoutBuf.indexOf('\n');
+      const hadNewline = nl !== -1;
       while (nl !== -1) {
         const line = this.stdoutBuf.slice(0, nl).replace(/^\uFEFF/, '').trim();
         this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
@@ -324,30 +420,28 @@ export class WindowsCuaWorkerClient {
           // ignore non-JSON lines
         }
       }
+      if (hadNewline) {
+        this.stdoutBufBytes = this.stdoutBuf.length === 0 ? 0 : Buffer.byteLength(this.stdoutBuf, 'utf8');
+      }
       if (this.pending.size === 0) this.resetIdleTimer();
     });
 
-    const teardown = (reason: string) => {
-      clearTimeout(bootTimer);
-      if (!readySettled) {
-        readySettled = true;
-        markReadyFail(new Error(reason));
-      }
-      if (this.child === child) {
-        this.child = null;
-        this.readyPromise = null;
-      }
-      for (const [id, entry] of this.pending.entries()) {
-        clearTimeout(entry.timer);
-        this.pending.delete(id);
-        entry.reject(new Error(reason));
-      }
+    onStdinError = (err) => {
+      if (this.child !== child) return;
+      teardown(`Windows CUA worker stdin error: ${err.message}`);
     };
-
     child.once('error', (err) => teardown(`Windows CUA worker error: ${err.message}`));
     child.once('close', (code) => teardown(`Windows CUA worker exited (${code ?? 'null'})`));
 
-    child.stdin.write(WINDOWS_WORKER_BOOTSTRAP + '\n', 'utf8');
+    if (!child.stdin || !child.stdin.writable || child.stdin.destroyed) {
+      teardown('Windows CUA worker stdin is not writable');
+    } else {
+      try {
+        child.stdin.write(WINDOWS_WORKER_BOOTSTRAP + '\n', 'utf8');
+      } catch (err) {
+        teardown(`Windows CUA worker bootstrap write failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     await this.readyPromise;
     this.resetIdleTimer();
     return child;
@@ -370,11 +464,19 @@ export class WindowsCuaWorkerClient {
       timer.unref?.();
 
       this.pending.set(id, { resolve, reject, timer });
+      if (!child || !child.stdin || !child.stdin.writable || child.stdin.destroyed) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        if (this.pending.size === 0) this.resetIdleTimer();
+        reject(new Error('Windows CUA worker stdin is not writable'));
+        return;
+      }
       try {
         child.stdin.write(line, 'utf8');
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
+        if (this.pending.size === 0) this.resetIdleTimer();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -388,17 +490,10 @@ export class WindowsCuaWorkerClient {
     const child = this.child;
     this.child = null;
     this.readyPromise = null;
+    this.stdoutBuf = '';
+    this.stdoutBufBytes = 0;
     if (child) {
-      try {
-        child.stdin.end();
-      } catch {
-        // ignore
-      }
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      terminateWorkerChild(child);
     }
     for (const [id, entry] of this.pending.entries()) {
       clearTimeout(entry.timer);

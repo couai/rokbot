@@ -892,25 +892,29 @@ fun SoundPreviewSubpage(
                     val dir = java.io.File(context.filesDir, "notification_sounds").apply { mkdirs() }
                     val outFile = java.io.File(dir, "custom_${System.currentTimeMillis()}.$ext")
                     var total = 0L
-                    cr.openInputStream(uri)?.use { input ->
-                        java.io.FileOutputStream(outFile).use { output ->
-                            val buf = ByteArray(16 * 1024)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                total += read
-                                if (total > maxBytes) {
-                                    throw IllegalArgumentException(
-                                        if (isZh) "音频文件不能超过 5MB" else "Audio file must be under 5 MB"
-                                    )
+                    try {
+                        cr.openInputStream(uri)?.use { input ->
+                            java.io.FileOutputStream(outFile).use { output ->
+                                val buf = ByteArray(16 * 1024)
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    total += read
+                                    if (total > maxBytes) {
+                                        throw IllegalArgumentException(
+                                            if (isZh) "音频文件不能超过 5MB" else "Audio file must be under 5 MB"
+                                        )
+                                    }
+                                    output.write(buf, 0, read)
                                 }
-                                output.write(buf, 0, read)
                             }
+                        } ?: error(if (isZh) "无法读取音频文件" else "Could not read audio file")
+                        if (total <= 0L) {
+                            error(if (isZh) "音频文件为空" else "Audio file is empty")
                         }
-                    } ?: error(if (isZh) "无法读取音频文件" else "Could not read audio file")
-                    if (total <= 0L) {
-                        outFile.delete()
-                        error(if (isZh) "音频文件为空" else "Audio file is empty")
+                    } catch (err: Throwable) {
+                        runCatching { outFile.delete() }
+                        throw err
                     }
                     // Delete previous custom sound file(s)
                     dir.listFiles()?.forEach { f ->
@@ -1078,6 +1082,12 @@ fun SoundPreviewSubpage(
                     checked = state.playNotificationSound,
                     leadingIcon = if (state.playNotificationSound) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
                     onCheckedChange = { enabled ->
+                        if (!enabled) {
+                            runCatching { activePlayer?.stop() }
+                            runCatching { activePlayer?.release() }
+                            activePlayer = null
+                            playingSoundKey = null
+                        }
                         repository.setPlayNotificationSound(enabled)
                         runCatching { NotificationService.createChannels(context) }
                         scope.launch {
@@ -1570,6 +1580,100 @@ private fun RuleDeletableRow(
     }
 }
 
+internal data class QuickPhraseDragResult(
+    val updatedSettings: SuggestionSettings? = null,
+    val swapped: Boolean = false
+)
+
+internal data class QuickPhraseCommitPlan(
+    val reordered: List<QuickPhrase>,
+    val rollbackSnapshot: SuggestionSettings
+)
+
+internal class QuickPhraseReorderController {
+    var draggingPhraseId: String? = null
+        private set
+    var dragOffsetY: Float = 0f
+        private set
+    var dragStartSnapshot: SuggestionSettings? = null
+        private set
+    private var workingPhrases: List<QuickPhrase>? = null
+
+    fun onDragStart(phraseId: String, currentSettings: SuggestionSettings) {
+        draggingPhraseId = phraseId
+        dragOffsetY = 0f
+        dragStartSnapshot = currentSettings
+        workingPhrases = currentSettings.quickPhrases
+    }
+
+    fun onVerticalDrag(
+        phraseId: String,
+        liveSettings: SuggestionSettings,
+        dragAmount: Float,
+        rowStepPx: Float
+    ): QuickPhraseDragResult {
+        if (draggingPhraseId != phraseId || rowStepPx <= 0f) {
+            return QuickPhraseDragResult()
+        }
+        dragOffsetY += dragAmount
+        val threshold = rowStepPx * 0.65f
+        val curList = (workingPhrases ?: liveSettings.quickPhrases).toMutableList()
+        var curIdx = curList.indexOfFirst { it.id == phraseId }
+        if (curIdx < 0) return QuickPhraseDragResult()
+
+        var swapped = false
+        while (dragOffsetY > threshold && curIdx < curList.lastIndex) {
+            val item = curList.removeAt(curIdx)
+            curList.add(curIdx + 1, item)
+            curIdx += 1
+            dragOffsetY -= rowStepPx
+            swapped = true
+        }
+        while (dragOffsetY < -threshold && curIdx > 0) {
+            val item = curList.removeAt(curIdx)
+            curList.add(curIdx - 1, item)
+            curIdx -= 1
+            dragOffsetY += rowStepPx
+            swapped = true
+        }
+        if (!swapped) return QuickPhraseDragResult()
+
+        val immutable = curList.toList()
+        workingPhrases = immutable
+        return QuickPhraseDragResult(
+            updatedSettings = liveSettings.copy(quickPhrases = immutable),
+            swapped = true
+        )
+    }
+
+    fun onDragEnd(liveSettings: SuggestionSettings): QuickPhraseCommitPlan? {
+        val snap = dragStartSnapshot
+        val finalPhrases = workingPhrases ?: liveSettings.quickPhrases
+        reset()
+        if (snap == null) return null
+        if (finalPhrases.map { it.id } == snap.quickPhrases.map { it.id }) {
+            return null
+        }
+        return QuickPhraseCommitPlan(
+            reordered = finalPhrases,
+            rollbackSnapshot = snap
+        )
+    }
+
+    fun onDragCancel(): SuggestionSettings? {
+        val snap = dragStartSnapshot
+        reset()
+        return snap
+    }
+
+    fun reset() {
+        draggingPhraseId = null
+        dragOffsetY = 0f
+        dragStartSnapshot = null
+        workingPhrases = null
+    }
+}
+
 /**
  * Native Compose Input Suggestions subpage (`SettingsSubpageRoute.INPUT_SUGGESTIONS`),
  * matching `ref-12-input-suggestions.png` 1:1 with unified monochrome [InsetToggleRow] / [RokBotSwitch].
@@ -1587,6 +1691,7 @@ fun InputSuggestionsSubpage(
     val scope = rememberCoroutineScope()
 
     val settings = state.suggestionSettings
+    val latestSettings by rememberUpdatedState(settings)
     var isSyncing by remember { mutableStateOf(false) }
     var isMutating by remember { mutableStateOf(false) }
     var offlineError by remember { mutableStateOf<String?>(null) }
@@ -1596,6 +1701,7 @@ fun InputSuggestionsSubpage(
     var editDraft by remember { mutableStateOf("") }
     var showClearHabitsConfirm by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val reorderController = remember { QuickPhraseReorderController() }
     var draggingPhraseId by remember { mutableStateOf<String?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var pendingDeleteIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -1619,6 +1725,7 @@ fun InputSuggestionsSubpage(
     LaunchedEffect(Unit) { loadSettings() }
 
     val writesEnabled = offlineError == null && !isMutating
+    val latestWritesEnabled by rememberUpdatedState(writesEnabled)
 
     fun mutateSettings(
         optimistic: SuggestionSettings,
@@ -1790,7 +1897,7 @@ fun InputSuggestionsSubpage(
                 .onSuccess { res ->
                     if (res.quickPhrases.isNotEmpty()) {
                         repository.updateSuggestionSettingsLocal(
-                            settings.copy(quickPhrases = res.quickPhrases, updatedAt = res.updatedAt)
+                            latestSettings.copy(quickPhrases = res.quickPhrases, updatedAt = res.updatedAt)
                         )
                     }
                     repository.invalidateSuggestionsAndRefresh()
@@ -2143,9 +2250,9 @@ fun InputSuggestionsSubpage(
                 } else {
                     val density = LocalDensity.current
                     val rowStepPx = with(density) { 56.dp.toPx() }
-                    var dragStartSnapshot by remember { mutableStateOf<SuggestionSettings?>(null) }
 
                     settings.quickPhrases.forEachIndexed { idx, phrase ->
+                        key(phrase.id) {
                         if (idx > 0) InsetDivider()
                         val isDragging = draggingPhraseId == phrase.id
                         val isInlineEditing = inlineEditingId == phrase.id
@@ -2198,55 +2305,42 @@ fun InputSuggestionsSubpage(
                                         .size(32.dp)
                                         .padding(6.dp)
                                         .pointerInput(phrase.id, settings.quickPhrases.size, writesEnabled) {
-                                            if (!writesEnabled) return@pointerInput
+                                            if (!latestWritesEnabled) return@pointerInput
                                             detectVerticalDragGestures(
                                                 onDragStart = {
+                                                    reorderController.onDragStart(phrase.id, latestSettings)
                                                     draggingPhraseId = phrase.id
                                                     dragOffsetY = 0f
-                                                    dragStartSnapshot = settings
                                                     haptics.tick()
                                                 },
                                                 onDragEnd = {
-                                                    val snap = dragStartSnapshot
+                                                    val plan = reorderController.onDragEnd(latestSettings)
                                                     draggingPhraseId = null
                                                     dragOffsetY = 0f
-                                                    dragStartSnapshot = null
-                                                    if (snap != null) {
-                                                        commitReorderedList(settings.quickPhrases, snap)
+                                                    if (plan != null) {
+                                                        commitReorderedList(plan.reordered, plan.rollbackSnapshot)
                                                     }
                                                 },
                                                 onDragCancel = {
-                                                    val snap = dragStartSnapshot
+                                                    val snap = reorderController.onDragCancel()
                                                     draggingPhraseId = null
                                                     dragOffsetY = 0f
-                                                    dragStartSnapshot = null
                                                     if (snap != null) {
                                                         repository.updateSuggestionSettingsLocal(snap)
                                                     }
                                                 },
                                                 onVerticalDrag = { change, dragAmount ->
                                                     change.consume()
-                                                    dragOffsetY += dragAmount
-                                                    val curList = settings.quickPhrases
-                                                    val curIdx = curList.indexOfFirst { it.id == phrase.id }
-                                                    if (curIdx >= 0) {
-                                                        if (dragOffsetY > rowStepPx * 0.65f && curIdx < curList.lastIndex) {
-                                                            val swapped = curList.toMutableList().apply {
-                                                                val item = removeAt(curIdx)
-                                                                add(curIdx + 1, item)
-                                                            }
-                                                            repository.updateSuggestionSettingsLocal(settings.copy(quickPhrases = swapped))
-                                                            dragOffsetY -= rowStepPx
-                                                            haptics.tick()
-                                                        } else if (dragOffsetY < -rowStepPx * 0.65f && curIdx > 0) {
-                                                            val swapped = curList.toMutableList().apply {
-                                                                val item = removeAt(curIdx)
-                                                                add(curIdx - 1, item)
-                                                            }
-                                                            repository.updateSuggestionSettingsLocal(settings.copy(quickPhrases = swapped))
-                                                            dragOffsetY += rowStepPx
-                                                            haptics.tick()
-                                                        }
+                                                    val result = reorderController.onVerticalDrag(
+                                                        phraseId = phrase.id,
+                                                        liveSettings = latestSettings,
+                                                        dragAmount = dragAmount,
+                                                        rowStepPx = rowStepPx
+                                                    )
+                                                    dragOffsetY = reorderController.dragOffsetY
+                                                    if (result.swapped && result.updatedSettings != null) {
+                                                        repository.updateSuggestionSettingsLocal(result.updatedSettings)
+                                                        haptics.tick()
                                                     }
                                                 }
                                             )
@@ -2333,6 +2427,7 @@ fun InputSuggestionsSubpage(
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }

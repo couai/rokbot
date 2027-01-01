@@ -150,9 +150,14 @@ class RokBotStatusWidgetProvider : AppWidgetProvider() {
         ) {
             val isPaired = runCatching { Storage.isPaired(context) }.getOrDefault(false)
             val agents = if (isPaired) {
+                val userKey = runCatching {
+                    Storage.getAccountUserId(context)?.takeIf { it.isNotBlank() }
+                        ?: Storage.getAccountUsername(context)?.takeIf { it.isNotBlank() }
+                }.getOrNull()
                 val hostId = HostKeyHelper.hostId(
                     runCatching { Storage.getGatewayUrl(context) }.getOrNull(),
-                    runCatching { Storage.getDeviceId(context) }.getOrNull()
+                    runCatching { Storage.getDeviceId(context) }.getOrNull(),
+                    userKey
                 )
                 ColdStartRosterCache.readSync(context, hostId)?.agents.orEmpty()
             } else {

@@ -150,6 +150,22 @@ const ROUTINE_UNATTENDED_POLICY_META: Record<
   },
 };
 
+function getRoutineUnattendedPolicyMeta(policy: RoutineUnattendedPolicy, isAdmin: boolean) {
+  if (isAdmin || policy !== 'allow-all') {
+    return ROUTINE_UNATTENDED_POLICY_META[policy];
+  }
+  return {
+    labelZh: 'allow-all — 自动放行（仅个人与常规工具）',
+    labelEn: 'allow-all — Auto-allow (personal & standard tools)',
+    shortZh: 'allow-all · 自动放行（个人工具）',
+    shortEn: 'allow-all · Auto-allow (personal)',
+    descZh:
+      '自动放行你个人的非特权连接器/MCP 与常规内置工具；Bot 电脑/桌面自动化（box_*/await_shell/send_file/computer_*/cua_*/acp_*/oasis_*）、管理员共享连接器、Host 级插件写操作及角色禁用工具仍需审批。',
+    descEn:
+      'Auto-allows your personal non-privileged connectors/MCP and standard built-in tools; Bot computer/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host plugin write actions, and role-denied tools still require approval.',
+  };
+}
+
 function normalizeRoutineUnattendedPolicy(raw: unknown): RoutineUnattendedPolicy {
   if (raw === 'allow-read-only' || raw === 'allow-all' || raw === 'skip') return raw;
   return 'ask';
@@ -1145,26 +1161,22 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
               value: 'skip',
               label: bi(ROUTINE_UNATTENDED_POLICY_META.skip.labelZh, ROUTINE_UNATTENDED_POLICY_META.skip.labelEn, lang),
             },
-            ...(isAdmin || unattendedPolicy === 'allow-all'
-              ? [
-                  {
-                    value: 'allow-all',
-                    label: bi(
-                      ROUTINE_UNATTENDED_POLICY_META['allow-all'].labelZh,
-                      ROUTINE_UNATTENDED_POLICY_META['allow-all'].labelEn,
-                      lang,
-                    ),
-                  },
-                ]
-              : []),
+            {
+              value: 'allow-all',
+              label: bi(
+                getRoutineUnattendedPolicyMeta('allow-all', isAdmin).labelZh,
+                getRoutineUnattendedPolicyMeta('allow-all', isAdmin).labelEn,
+                lang,
+              ),
+            },
           ]}
           onChange={(val) => setUnattendedPolicy(normalizeRoutineUnattendedPolicy(val))}
           className="w-full h-9 bg-[var(--rok-bg-card)]"
         />
         <p className="text-[11px] text-[var(--rok-text-muted)] m-0">
           {bi(
-            ROUTINE_UNATTENDED_POLICY_META[unattendedPolicy].descZh,
-            ROUTINE_UNATTENDED_POLICY_META[unattendedPolicy].descEn,
+            getRoutineUnattendedPolicyMeta(unattendedPolicy, isAdmin).descZh,
+            getRoutineUnattendedPolicyMeta(unattendedPolicy, isAdmin).descEn,
             lang,
           )}
         </p>
@@ -1177,8 +1189,8 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
             <span>
               {!isAdmin
                 ? bi(
-                    '当前策略为 allow-all（仅管理员可保存此策略，普通成员请改选其他档位）。',
-                    'This routine uses allow-all (admin permission required to save; choose another policy if you are not an admin).',
+                    '提示：无人值守期间将自动放行你个人的非特权连接器/MCP 与常规内置工具。以下排除项仍需人工审批（不会自动放行）：Bot 电脑/沙盒/桌面自动化（box_*、await_shell、send_file、computer_*、cua_*、acp_*、oasis_*）、管理员共享连接器、Host 级全局插件写操作，以及角色禁用工具（如 message_agent）。',
+                    'Note: Your personal non-privileged connectors/MCP and standard built-in tools will run without manual approval during unattended runs. Exclusions still requiring approval: Bot computer/sandbox/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host global plugin write actions, and role-denied tools (e.g. message_agent).',
                     lang,
                   )
                 : bi(
@@ -1361,7 +1373,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         {/* 无人值守审批策略 */}
         {(() => {
           const detailPolicy = normalizeRoutineUnattendedPolicy(selectedRoutine.unattendedPolicy);
-          const policyMeta = ROUTINE_UNATTENDED_POLICY_META[detailPolicy];
+          const policyMeta = getRoutineUnattendedPolicyMeta(detailPolicy, isAdmin);
           return (
             <div
               data-testid="routine-detail-policy-card"
@@ -1390,11 +1402,17 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
                 <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/12 border border-amber-500/35 text-amber-800 dark:text-amber-200 flex items-start gap-2 text-[11px]">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                   <span>
-                    {bi(
-                      '高危选项：运行期间将自动放行全部需审批操作。',
-                      'High risk: automatically approves all gated actions during unattended runs.',
-                      lang,
-                    )}
+                    {isAdmin
+                      ? bi(
+                          '高危选项：运行期间将自动放行全部需审批操作。',
+                          'High risk: automatically approves all gated actions during unattended runs.',
+                          lang,
+                        )
+                      : bi(
+                          '仅自动放行你个人的非特权连接器/MCP 与常规工具；Bot 电脑/桌面自动化、管理员共享连接器与 Host 级插件写操作仍需人工审批。',
+                          'Auto-allows your personal non-privileged connectors/MCP and standard tools only; Bot computer/desktop automation, admin-shared connectors, and Host plugin write actions still require approval.',
+                          lang,
+                        )}
                   </span>
                 </div>
               )}

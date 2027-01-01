@@ -1,6 +1,68 @@
 import { useEffect, type RefObject } from 'react';
 import { api } from '@/transport';
 
+const DEFAULT_LOCAL_HOST_ORIGIN = 'http://127.0.0.1:18990';
+
+function isTrustedPluginUiPathname(pathname: string): boolean {
+  return pathname.startsWith('/plugins/') || pathname.startsWith('/plugin-ui/');
+}
+
+export function isTrustedPluginBridgeUrl(
+  rawUrl: string | null | undefined,
+  hostGatewayUrl?: string | null,
+): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F\\]/.test(trimmed)) return false;
+
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//')) return false;
+    try {
+      const parsed = new URL(trimmed, 'https://rokbot.local');
+      const hasTraversal = parsed.pathname.split('/').some((seg) => seg === '..');
+      return !hasTraversal && isTrustedPluginUiPathname(parsed.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:') return false;
+  const hasTraversal = parsed.pathname.split('/').some((seg) => seg === '..');
+  if (hasTraversal || !isTrustedPluginUiPathname(parsed.pathname)) return false;
+
+  const trustedOrigins = new Set<string>();
+  if (typeof window !== 'undefined' && window.location?.href) {
+    try {
+      const pageOrigin = new URL(window.location.href).origin;
+      if (pageOrigin && pageOrigin !== 'null') trustedOrigins.add(pageOrigin);
+    } catch {
+      // ignore invalid window.location
+    }
+  }
+  if (typeof hostGatewayUrl === 'string' && hostGatewayUrl.trim()) {
+    try {
+      const gw = new URL(hostGatewayUrl.trim());
+      const gwProto = gw.protocol.toLowerCase();
+      if (gwProto === 'http:' || gwProto === 'https:') {
+        trustedOrigins.add(gw.origin);
+      }
+    } catch {
+      // ignore invalid gatewayUrl
+    }
+  } else {
+    trustedOrigins.add(DEFAULT_LOCAL_HOST_ORIGIN);
+  }
+
+  return trustedOrigins.has(parsed.origin);
+}
+
 export interface PluginBridgeRequestMessage {
   type: 'rokbot:plugin:request';
   id: string;
@@ -15,11 +77,23 @@ export function usePluginIframeBridge(opts: {
   theme?: 'light' | 'dark';
   lang?: string;
   enabled?: boolean;
+  iframeUrl?: string | null;
+  hostGatewayUrl?: string | null;
 }): void {
-  const { iframeRef, pluginId, agentId, theme = 'light', lang = 'zh', enabled = true } = opts;
+  const {
+    iframeRef,
+    pluginId,
+    agentId,
+    theme = 'light',
+    lang = 'zh',
+    enabled = true,
+    iframeUrl,
+    hostGatewayUrl,
+  } = opts;
+  const urlTrusted = iframeUrl === undefined ? true : isTrustedPluginBridgeUrl(iframeUrl, hostGatewayUrl);
 
   useEffect(() => {
-    if (!enabled || !pluginId) return;
+    if (!enabled || !urlTrusted || !pluginId) return;
 
     const handleMessage = (event: MessageEvent) => {
       const iframeWin = iframeRef.current?.contentWindow;
@@ -115,5 +189,5 @@ export function usePluginIframeBridge(opts: {
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [agentId, enabled, iframeRef, lang, pluginId, theme]);
+  }, [agentId, enabled, iframeRef, lang, pluginId, theme, urlTrusted]);
 }

@@ -32,9 +32,18 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
     private(set) var playSound: Bool
     private(set) var customSoundName: String?
     private(set) var customSoundFileName: String?
+    private enum PendingNavigation {
+        case deepLink(url: String, verifiedIncomingCallToken: String?)
+        case agent(agentId: String)
+    }
+
     private var deliveredIds = Set<String>()
     private var deliveredOrder: [String] = []
     private var weakSession: AppSessionViewModel?
+    private var pendingNavigations: [PendingNavigation] = []
+    private var pendingIncomingCallRefresh = false
+    private var isViewReadyForNotifications = false
+    private var apnsSyncTask: Task<Void, Never>?
 
     private override init() {
         let defaults = UserDefaults.standard
@@ -243,8 +252,59 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
     func bindSession(_ session: AppSessionViewModel) {
         weakSession = session
         if let hex = apnsDeviceTokenHex {
-            Task { await syncApnsTokenToHost(hex, session: session) }
+            scheduleApnsTokenSync(hex, session: session)
         }
+        drainPendingNavigationsIfReady()
+    }
+
+    func markViewReady() {
+        isViewReadyForNotifications = true
+        drainPendingNavigationsIfReady()
+    }
+
+    func markPendingIncomingCallRefresh() {
+        pendingIncomingCallRefresh = true
+        drainPendingNavigationsIfReady()
+    }
+
+    private func drainPendingNavigationsIfReady() {
+        guard isViewReadyForNotifications, let session = weakSession, session.isPaired else { return }
+        if pendingIncomingCallRefresh {
+            pendingIncomingCallRefresh = false
+            Task { @MainActor in
+                await session.refreshActiveIncomingCall()
+            }
+        }
+        guard !pendingNavigations.isEmpty else { return }
+        let queued = pendingNavigations
+        pendingNavigations.removeAll()
+        for item in queued {
+            switch item {
+            case .deepLink(let raw, let verifiedToken):
+                if let url = URL(string: raw) {
+                    session.handleDeepLink(url, verifiedNotificationActionToken: verifiedToken)
+                }
+            case .agent(let agentId):
+                session.activeChatAgentId = agentId
+            }
+        }
+    }
+
+    private func dispatchOrBufferDeepLink(_ deepLink: String, verifiedIncomingCallToken: String? = nil) {
+        if isViewReadyForNotifications, let session = weakSession, session.isPaired,
+           let url = URL(string: deepLink) {
+            session.handleDeepLink(url, verifiedNotificationActionToken: verifiedIncomingCallToken)
+            return
+        }
+        pendingNavigations.append(.deepLink(url: deepLink, verifiedIncomingCallToken: verifiedIncomingCallToken))
+    }
+
+    private func dispatchOrBufferAgent(_ agentId: String) {
+        if isViewReadyForNotifications, let session = weakSession, session.isPaired {
+            session.activeChatAgentId = agentId
+            return
+        }
+        pendingNavigations.append(.agent(agentId: agentId))
     }
 
     func registerNotificationCategories() {
@@ -312,12 +372,19 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         let hex = tokenData.map { String(format: "%02x", $0) }.joined()
         apnsDeviceTokenHex = hex
         if let session = weakSession {
-            Task { await syncApnsTokenToHost(hex, session: session) }
+            scheduleApnsTokenSync(hex, session: session)
+        }
+    }
+
+    private func scheduleApnsTokenSync(_ hex: String, session: AppSessionViewModel) {
+        apnsSyncTask?.cancel()
+        apnsSyncTask = Task { [weak self] in
+            await self?.syncApnsTokenToHost(hex, session: session)
         }
     }
 
     private func syncApnsTokenToHost(_ hex: String, session: AppSessionViewModel) async {
-        guard session.isPaired else { return }
+        guard !Task.isCancelled, session.isPaired else { return }
         let topic = Bundle.main.bundleIdentifier ?? "dev.rokbot.app"
         #if DEBUG
         let sandbox = true
@@ -394,18 +461,27 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         let info = notification.request.content.userInfo
-        let type = (info["type"] as? String)?.lowercased()
-        if type == "incoming-call" {
-            let isActive = UIApplication.shared.applicationState == .active
-            if isActive {
-                completionHandler([])
-                return
-            }
+        let isIncomingCall = (info["type"] as? String)?.lowercased() == "incoming-call"
+        let options: UNNotificationPresentationOptions = notification.request.content.sound == nil
+            ? [.banner, .list, .badge]
+            : [.banner, .list, .sound, .badge]
+        guard isIncomingCall else {
+            completionHandler(options)
+            return
         }
-        if notification.request.content.sound == nil {
-            completionHandler([.banner, .list, .badge])
+        nonisolated(unsafe) let finish = completionHandler
+        if Thread.isMainThread {
+            let isActive = MainActor.assumeIsolated {
+                UIApplication.shared.applicationState == .active
+            }
+            finish(isActive ? [] : options)
         } else {
-            completionHandler([.banner, .list, .sound, .badge])
+            DispatchQueue.main.async {
+                let isActive = MainActor.assumeIsolated {
+                    UIApplication.shared.applicationState == .active
+                }
+                finish(isActive ? [] : options)
+            }
         }
     }
 
@@ -422,32 +498,46 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         let callIdFromLink = deepLink.flatMap { URLComponents(string: $0)?.queryItems?.first(where: { $0.name.lowercased() == "incomingcallid" })?.value }
         let callId = (callIdFromInfo?.isEmpty == false ? callIdFromInfo : nil) ?? callIdFromLink
 
+        nonisolated(unsafe) let finish = completionHandler
+
         if response.actionIdentifier == Self.incomingCallDeclineActionId, let callId, !callId.isEmpty {
             Task { @MainActor in
                 self.cancelIncomingCallNotification(callId: callId)
-                _ = try? await self.weakSession?.http.respondIncomingCall(callId: callId, action: "decline")
+                if let session = self.weakSession, await session.http.currentBaseURL() != nil {
+                    _ = try? await session.http.respondIncomingCall(callId: callId, action: "decline")
+                } else {
+                    _ = await StandaloneHostClientRunner.withClient { client in
+                        try await client.respondIncomingCall(callId: callId, action: "decline")
+                    }
+                }
+                finish()
             }
-            completionHandler()
             return
         }
 
         if response.actionIdentifier == Self.incomingCallAcceptActionId,
            let agentId, !agentId.isEmpty,
            let callId, !callId.isEmpty {
-            let acceptLink = "rokbot-local://agent/\(agentId)?voice=1&incomingCallId=\(callId)"
+            var components = URLComponents()
+            components.scheme = "rokbot-local"
+            components.host = "agent"
+            let pathSegmentAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+            let encodedAgentId = agentId.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? agentId
+            components.percentEncodedPath = "/" + encodedAgentId
+            components.queryItems = [
+                URLQueryItem(name: "voice", value: "1"),
+                URLQueryItem(name: "incomingCallId", value: callId),
+            ]
+            guard let acceptLink = components.string else {
+                finish()
+                return
+            }
             Task { @MainActor in
                 let verifiedToken = AppSessionViewModel.issueVerifiedIncomingCallAcceptToken(agentId: agentId, callId: callId)
                 self.cancelIncomingCallNotification(callId: callId)
-                NotificationCenter.default.post(
-                    name: .rokBotOpenDeepLinkFromNotification,
-                    object: nil,
-                    userInfo: [
-                        "deepLink": acceptLink,
-                        "verifiedIncomingCallToken": verifiedToken,
-                    ]
-                )
+                self.dispatchOrBufferDeepLink(acceptLink, verifiedIncomingCallToken: verifiedToken)
+                finish()
             }
-            completionHandler()
             return
         }
 
@@ -463,31 +553,25 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
                 if let callId, !callId.isEmpty {
                     self.cancelIncomingCallNotification(callId: callId)
                 }
-                NotificationCenter.default.post(
-                    name: .rokBotOpenDeepLinkFromNotification,
-                    object: nil,
-                    userInfo: ["deepLink": deepLink]
-                )
+                self.dispatchOrBufferDeepLink(deepLink)
+                finish()
             }
+            return
         } else if isPluginLink {
             let fallbackPlugin = agentId?.lowercased() == "coding-workbench" ? "coding-workbench" : "agy-remote"
             let targetLink = (deepLink?.isEmpty == false) ? deepLink! : "rokbot://plugins/\(fallbackPlugin)"
             Task { @MainActor in
-                NotificationCenter.default.post(
-                    name: .rokBotOpenDeepLinkFromNotification,
-                    object: nil,
-                    userInfo: ["deepLink": targetLink]
-                )
+                self.dispatchOrBufferDeepLink(targetLink)
+                finish()
             }
+            return
         } else if let agentId, !agentId.isEmpty {
             Task { @MainActor in
-                NotificationCenter.default.post(
-                    name: .rokBotOpenAgentFromNotification,
-                    object: nil,
-                    userInfo: ["agentId": agentId]
-                )
+                self.dispatchOrBufferAgent(agentId)
+                finish()
             }
+            return
         }
-        completionHandler()
+        finish()
     }
 }

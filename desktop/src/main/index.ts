@@ -18,6 +18,7 @@ import {
   shell,
   systemPreferences,
   type WebContents,
+  type WindowOpenHandlerResponse,
 } from 'electron';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -100,7 +101,7 @@ import {
   uninstallLocalMcpClient,
 } from './mcp-installer.js';
 import { createClientDeviceId, HostBridge } from './host-bridge.js';
-import { serveAttachmentViaRpcChunks } from './legacy-media-stream.js';
+import { clearLegacyMediaMetaCache, serveAttachmentViaRpcChunks } from './legacy-media-stream.js';
 import { fetchDesktopLinkPreview } from './link-preview.js';
 import {
   buildRokbotAppCspHeader,
@@ -494,6 +495,210 @@ export function attachSharedBrowserWindowGuards(
   });
 }
 
+export interface WindowOpenInitiatorDetails {
+  frame?: { url?: string | null } | null;
+  referrer?: { url?: string | null } | string | null;
+}
+
+export interface MainWindowOpenHandlerDetails extends WindowOpenInitiatorDetails {
+  url: string;
+  frameName: string;
+  disposition: string;
+}
+
+/**
+ * Validates that a `setWindowOpenHandler` request originated from the trusted main-app frame
+ * (`rokbot-app://app/...` or configured `allowedDevUrl`), never an embedded subframe
+ * (e.g. `rokbot-canvas://`, `about:srcdoc`, or a third-party `https://` iframe with `allow-popups`).
+ */
+export function isTrustedWindowOpenInitiator(
+  details: WindowOpenInitiatorDetails | null | undefined,
+  allowedDevUrl?: string | null,
+): boolean {
+  const frameUrl = typeof details?.frame?.url === 'string' ? details.frame.url.trim() : '';
+  if (frameUrl.length > 0) {
+    return isAllowedMainAppNavigationUrl(frameUrl, allowedDevUrl);
+  }
+  const rawReferrer = details?.referrer;
+  const referrerUrl =
+    typeof rawReferrer === 'string'
+      ? rawReferrer.trim()
+      : typeof rawReferrer?.url === 'string'
+        ? rawReferrer.url.trim()
+        : '';
+  if (referrerUrl.length > 0) {
+    return isAllowedMainAppNavigationUrl(referrerUrl, allowedDevUrl);
+  }
+  return false;
+}
+
+/**
+ * Builds the `setWindowOpenHandler` callback for preload-equipped main/popout windows.
+ * Only trusted main-app initiators may mint local proxy bootstrap tokens or open `rokbot-oauth` popups.
+ */
+export function createMainWindowOpenHandler(deps: {
+  getAllowedDevUrl: () => string | null;
+  isHostOrAppOrigin?: (parsed: URL) => boolean;
+  openCanvasWindow: (canvasId: string) => void;
+  downloadUrl: (url: string) => void;
+  isAuthorizedDownloadUrl: (parsed: URL, rawUrl: string) => boolean;
+  withLocalProxyBootstrapToken: (url: string) => string;
+  openExternal: (url: string) => unknown;
+}): (details: MainWindowOpenHandlerDetails) => WindowOpenHandlerResponse {
+  return (details) => {
+    const { url, frameName, disposition } = details;
+    const trustedInitiator = isTrustedWindowOpenInitiator(details, deps.getAllowedDevUrl());
+    let parsed: URL | null = null;
+    try {
+      parsed = new URL(url);
+      const canvasMatch = /^\/canvas\/app\/([^/?#]+)/i.exec(parsed.pathname);
+      const isTrustedCanvasOrigin = deps.isHostOrAppOrigin
+        ? deps.isHostOrAppOrigin(parsed)
+        : isAllowedMainAppNavigationUrl(parsed.href, deps.getAllowedDevUrl()) ||
+          ((parsed.protocol === 'rokbot-host:' || parsed.protocol === 'rokbot:') &&
+            !parsed.username &&
+            !parsed.password);
+      if (trustedInitiator && canvasMatch?.[1] && isTrustedCanvasOrigin) {
+        deps.openCanvasWindow(decodeURIComponent(canvasMatch[1]));
+        return { action: 'deny' };
+      }
+    } catch {
+      // ignore URL parse errors and fall through
+    }
+    if (trustedInitiator) {
+      if (url.startsWith('rokbot-host://')) {
+        deps.downloadUrl(url);
+        return { action: 'deny' };
+      }
+      if (url.startsWith('blob:') && isAllowedSubframeNavigation(url)) {
+        deps.downloadUrl(url);
+        return { action: 'deny' };
+      }
+      if (disposition === 'save-to-disk' && isAllowedExternalUrl(url)) {
+        deps.downloadUrl(url);
+        return { action: 'deny' };
+      }
+      if (parsed && isAllowedExternalUrl(url) && deps.isAuthorizedDownloadUrl(parsed, url)) {
+        deps.downloadUrl(url);
+        return { action: 'deny' };
+      }
+    }
+    if (trustedInitiator && frameName === 'rokbot-oauth' && isAllowedExternalUrl(url)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 560,
+          height: 720,
+          autoHideMenuBar: true,
+          webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+            partition: 'ephemeral-oauth',
+          },
+        },
+      };
+    }
+    if (isAllowedExternalUrl(url)) {
+      const targetUrl = trustedInitiator ? deps.withLocalProxyBootstrapToken(url) : url;
+      void deps.openExternal(targetUrl);
+    }
+    return { action: 'deny' };
+  };
+}
+
+export interface HeadersReceivedHandlerDetails {
+  url: string;
+  responseHeaders?: Record<string, string[]>;
+  webContents?: { isDestroyed?: () => boolean; getURL?: () => string } | null;
+  frame?: {
+    url?: string | null;
+    parent?: { url?: string | null } | null;
+    top?: { url?: string | null } | null;
+  } | null;
+  resourceType?: string;
+  initiatorOrigin?: string;
+  initiator?: string;
+}
+
+/**
+ * Strips `X-Frame-Options` / `CSP frame-ancestors`, captures `pluginCookieJar` cookies,
+ * and rewrites `SameSite` only when the request originates from a trusted RokBot renderer
+ * or paired Host/proxy context.
+ */
+export function createMainHeadersReceivedHandler(deps: {
+  isLocalAgyUrl: (url: string) => boolean;
+  isTrustedContext: (details: HeadersReceivedHandlerDetails) => boolean;
+  getVncRequestAuthHeaders: (url: string) => { cookie?: string; authorization?: string; hasTicket?: boolean } | null;
+  getPluginUiRequestAuthHeaders: (url: string) => { cookie?: string; authorization?: string } | null;
+  capturePluginSetCookieHeaders: (url: string, setCookieHeaders: string[]) => void;
+  rewritePluginSetCookieHeader: (cookie: string, url: string) => string;
+}): (
+  details: HeadersReceivedHandlerDetails,
+  callback: (resp: { responseHeaders?: Record<string, string[]> }) => void,
+) => void {
+  return (details, callback) => {
+    const responseHeaders = details.responseHeaders;
+    const isVnc = details.url.includes('/vnc/');
+    const isPluginUi =
+      details.url.includes('/plugins/') ||
+      details.url.includes('/plugin-ui/') ||
+      details.url.includes('/local/plugins/');
+    const isLocalAgy = deps.isLocalAgyUrl(details.url);
+    if (!responseHeaders || (!isVnc && !isPluginUi && !isLocalAgy)) {
+      callback({ responseHeaders });
+      return;
+    }
+    if (!deps.isTrustedContext(details)) {
+      callback({ responseHeaders });
+      return;
+    }
+    const vncAuth = isVnc ? deps.getVncRequestAuthHeaders(details.url) : null;
+    const pluginAuth = !vncAuth && isPluginUi ? deps.getPluginUiRequestAuthHeaders(details.url) : null;
+    if (!vncAuth && !pluginAuth && !isLocalAgy) {
+      callback({ responseHeaders });
+      return;
+    }
+    const filtered: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(responseHeaders)) {
+      const lower = k.toLowerCase();
+      if (lower === 'x-frame-options') continue;
+      if (lower === 'content-security-policy' && Array.isArray(v)) {
+        filtered[k] = v
+          .map((policy) =>
+            policy
+              .split(';')
+              .map((dir) => dir.trim())
+              .filter((dir) => dir && !/^frame-ancestors\b/i.test(dir))
+              .join('; '),
+          )
+          .filter(Boolean);
+        continue;
+      }
+      if (lower === 'set-cookie' && Array.isArray(v)) {
+        if (vncAuth) {
+          const isHttps = details.url.startsWith('https://');
+          filtered[k] = v.map((cookie) => {
+            if (!/rokbot_vnc_/i.test(cookie)) return cookie;
+            const stripped = cookie.replace(/;\s*SameSite=[^;]*/gi, '');
+            if (isHttps) {
+              const withSameSite = `${stripped}; SameSite=None`;
+              return /;\s*Secure\b/i.test(withSameSite) ? withSameSite : `${withSameSite}; Secure`;
+            }
+            return stripped.replace(/;\s*Secure\b/gi, '');
+          });
+        } else {
+          deps.capturePluginSetCookieHeaders(details.url, v);
+          filtered[k] = v.map((cookie) => deps.rewritePluginSetCookieHeader(cookie, details.url));
+        }
+        continue;
+      }
+      filtered[k] = v;
+    }
+    callback({ responseHeaders: filtered });
+  };
+}
+
 export const MAX_CACHEABLE_IMAGE_BYTES = 32 * 1024 * 1024;
 
 /**
@@ -555,6 +760,249 @@ export async function readBoundedResponseOrStream(
   }
 }
 
+function parseContentRangeStartAndTotal(headers: Headers): { start: number; totalSize: number } | null {
+  const cr = headers.get('content-range');
+  if (cr) {
+    const m = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(cr.trim());
+    if (m) {
+      return { start: Number(m[1]), totalSize: Number(m[3]) };
+    }
+  }
+  const cl = Number(headers.get('content-length') || 0);
+  if (Number.isFinite(cl) && cl > 0) {
+    return { start: 0, totalSize: cl };
+  }
+  return null;
+}
+
+export function isAllowedRokbotHostMethod(method?: string): boolean {
+  const upper = (method || 'GET').toUpperCase();
+  return upper === 'GET' || upper === 'HEAD';
+}
+
+export function createRokbotHostProtocolHandler(deps: {
+  hostBridge: Pick<HostBridge, 'resolveAssetRequest' | 'rpc'>;
+  assetCache: DiskAssetCache;
+  mediaRangeCache: DiskMediaRangeCache;
+  fetchImpl?: typeof fetch;
+}): (request: Request) => Promise<Response> {
+  const { hostBridge, assetCache, mediaRangeCache } = deps;
+  const fetchFn = deps.fetchImpl ?? fetch;
+
+  return async (request: Request): Promise<Response> => {
+    const method = (request.method || 'GET').toUpperCase();
+    if (!isAllowedRokbotHostMethod(method)) {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+    const resolved = await hostBridge.resolveAssetRequest(request.url);
+    if (!resolved) {
+      return new Response('Unauthorized', { status: 401 });
+    }
+    let targetParsed: URL | null = null;
+    try {
+      targetParsed = new URL(resolved.targetUrl);
+    } catch {
+      targetParsed = null;
+    }
+    let accountKey = 'active';
+    try {
+      accountKey = new URL(request.url).hostname || 'active';
+    } catch {
+      accountKey = 'active';
+    }
+    const headers = new Headers();
+    headers.set('Authorization', `Bearer ${resolved.token}`);
+    headers.set('x-sand-slim-avatars', '1');
+    for (const reqHeader of [
+      'accept',
+      'range',
+      'if-range',
+      'if-none-match',
+      'if-modified-since',
+    ]) {
+      const val = request.headers.get(reqHeader);
+      if (val) headers.set(reqHeader, val);
+    }
+
+    const canCache = Boolean(targetParsed && isCacheableAssetUrl(targetParsed, method));
+    const isMediaStream = Boolean(targetParsed && isImmutableAttachmentStreamUrl(targetParsed));
+    const immutable = Boolean(
+      targetParsed && (isImmutableVersionedAvatarUrl(targetParsed) || isMediaStream),
+    );
+    const reqRange = request.headers.get('range');
+
+    if (canCache && targetParsed && !reqRange) {
+      const hit = await assetCache.get(accountKey, targetParsed);
+      if (hit) {
+        if (!immutable && assetCache.shouldRevalidate(accountKey, targetParsed)) {
+          const bgHeaders = new Headers(headers);
+          if (hit.meta.etag) bgHeaders.set('If-None-Match', hit.meta.etag);
+          if (hit.meta.lastModified) bgHeaders.set('If-Modified-Since', hit.meta.lastModified);
+          void fetchFn(resolved.targetUrl, { method: 'GET', headers: bgHeaders })
+            .then(async (bgRes) => {
+              if (bgRes.status !== 200) return;
+              const ct = bgRes.headers.get('content-type') || '';
+              if (!ct.toLowerCase().startsWith('image/')) return;
+              const bgLen = Number(bgRes.headers.get('content-length') || 0);
+              if (bgLen > MAX_CACHEABLE_IMAGE_BYTES) return;
+              const result = await readBoundedResponseOrStream(bgRes, MAX_CACHEABLE_IMAGE_BYTES);
+              if (result.kind !== 'buffered') {
+                await result.stream.cancel().catch(() => undefined);
+                return;
+              }
+              await assetCache.put(accountKey, targetParsed!, result.buffer, {
+                contentType: ct,
+                etag: bgRes.headers.get('etag') || undefined,
+                lastModified: bgRes.headers.get('last-modified') || undefined,
+                immutable: false,
+              });
+            })
+            .catch(() => undefined);
+        }
+        return assetCache.toResponse(hit, immutable);
+      }
+    }
+
+    if (isMediaStream && targetParsed) {
+      const rangeHit = await mediaRangeCache.serveCachedRange(
+        accountKey,
+        targetParsed,
+        method,
+        reqRange,
+      );
+      if (rangeHit) return rangeHit;
+    }
+
+    const upstream = await fetchFn(resolved.targetUrl, {
+      method,
+      headers,
+    });
+
+    // Legacy Host fallback: older Hosts lack /local/attachments/stream (404/405/501)
+    // and only expose readAttachmentChunk RPC. Translate Range/HEAD/GET transparently.
+    if (upstream.status === 404 || upstream.status === 405 || upstream.status === 501) {
+      try {
+        if (targetParsed && targetParsed.pathname.endsWith('/local/attachments/stream')) {
+          const agentId = targetParsed.searchParams.get('agentId') ?? '';
+          const rawPath = targetParsed.searchParams.get('path') ?? '';
+          if (agentId && rawPath) {
+            const chunkResp = await serveAttachmentViaRpcChunks({
+              rpc: (m, a) => hostBridge.rpc(m, a),
+              cacheKey: targetParsed.origin,
+              agentId,
+              rawPath,
+              method,
+              rangeHeader: reqRange,
+            });
+            if ((chunkResp.status === 200 || chunkResp.status === 206) && chunkResp.body) {
+              const rangeInfo = parseContentRangeStartAndTotal(chunkResp.headers);
+              const ct = chunkResp.headers.get('content-type') || 'application/octet-stream';
+              if (rangeInfo) {
+                const teed = mediaRangeCache.teeStreamToCache(
+                  accountKey,
+                  targetParsed,
+                  { totalSize: rangeInfo.totalSize, contentType: ct },
+                  rangeInfo.start,
+                  chunkResp.body,
+                );
+                return new Response(teed, {
+                  status: chunkResp.status,
+                  statusText: chunkResp.statusText,
+                  headers: chunkResp.headers,
+                });
+              }
+            }
+            return chunkResp;
+          }
+        }
+      } catch {
+        // fall through to original upstream response
+      }
+    }
+
+    const respHeaders = new Headers();
+    for (const resHeader of [
+      'content-type',
+      'content-length',
+      'content-range',
+      'accept-ranges',
+      'content-disposition',
+      'cache-control',
+      'etag',
+      'last-modified',
+    ]) {
+      const val = upstream.headers.get(resHeader);
+      if (val) respHeaders.set(resHeader, val);
+    }
+
+    const resCt = (upstream.headers.get('content-type') || '').toLowerCase();
+    const resLen = Number(upstream.headers.get('content-length') || 0);
+    if (
+      canCache &&
+      targetParsed &&
+      upstream.status === 200 &&
+      !reqRange &&
+      resCt.startsWith('image/') &&
+      (resLen === 0 || resLen <= MAX_CACHEABLE_IMAGE_BYTES)
+    ) {
+      const readResult = await readBoundedResponseOrStream(upstream, MAX_CACHEABLE_IMAGE_BYTES);
+      if (readResult.kind === 'stream') {
+        return new Response(readResult.stream, {
+          status: upstream.status,
+          statusText: upstream.statusText,
+          headers: respHeaders,
+        });
+      }
+      const buf = readResult.buffer;
+      void assetCache.put(accountKey, targetParsed, buf, {
+        contentType: upstream.headers.get('content-type') || 'image/png',
+        etag: upstream.headers.get('etag') || undefined,
+        lastModified: upstream.headers.get('last-modified') || undefined,
+        immutable,
+      });
+      if (immutable) {
+        respHeaders.set('cache-control', 'public, max-age=31536000, immutable');
+      }
+      respHeaders.set('content-length', String(buf.length));
+      return new Response(new Uint8Array(buf), {
+        status: 200,
+        statusText: upstream.statusText,
+        headers: respHeaders,
+      });
+    }
+
+    if (
+      isMediaStream &&
+      targetParsed &&
+      upstream.body &&
+      (upstream.status === 200 || upstream.status === 206) &&
+      (resCt.startsWith('video/') || resCt.startsWith('audio/') || reqRange)
+    ) {
+      const rangeInfo = parseContentRangeStartAndTotal(upstream.headers);
+      if (rangeInfo) {
+        const teed = mediaRangeCache.teeStreamToCache(
+          accountKey,
+          targetParsed,
+          { totalSize: rangeInfo.totalSize, contentType: resCt || 'application/octet-stream' },
+          rangeInfo.start,
+          upstream.body,
+        );
+        return new Response(teed, {
+          status: upstream.status,
+          statusText: upstream.statusText,
+          headers: respHeaders,
+        });
+      }
+    }
+
+    return new Response(upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: respHeaders,
+    });
+  };
+}
+
 /**
  * Creates a one-time `before-quit` handler that prevents immediate exit, awaits async
  * shutdown hooks with a bounded timeout, and then re-invokes `quitApp()`.
@@ -601,6 +1049,82 @@ export function createBeforeQuitCleanupHandler(opts: {
         state = 'done';
         opts.quitApp();
       });
+  };
+}
+
+export interface WorkbenchPopoutWindowLike {
+  isDestroyed(): boolean;
+  isMinimized(): boolean;
+  restore(): void;
+  show(): void;
+  focus(): void;
+  setTitle(title: string): void;
+  loadURL(url: string): Promise<void>;
+}
+
+export interface WorkbenchPopoutEntry<TWin extends WorkbenchPopoutWindowLike = WorkbenchPopoutWindowLike> {
+  win: TWin;
+  title?: string;
+  machineId?: string;
+}
+
+/**
+ * Creates a workbench popout window opener that tracks `{ win, title, machineId }` per `tabId`
+ * and reloads an existing popout window whenever `opts.machineId` changes.
+ */
+export function createWorkbenchPopoutOpener<TWin extends WorkbenchPopoutWindowLike>(deps: {
+  windows: Map<string, WorkbenchPopoutEntry<TWin>>;
+  resolveBaseAppUrl: () => string;
+  applyAlwaysOnTop: (win: TWin, onTop: boolean) => void;
+  createWindow: (params: { tabId: string; title: string; alwaysOnTop: boolean }) => TWin;
+}): (
+  tabId: string,
+  opts?: { title?: string; alwaysOnTop?: boolean; machineId?: string },
+) => Promise<boolean> {
+  return async (tabId, opts) => {
+    const cleanTabId = String(tabId || '').trim().slice(0, 80);
+    if (!cleanTabId) return false;
+    const desiredTitle =
+      typeof opts?.title === 'string' && opts.title.trim()
+        ? opts.title.trim().slice(0, 80)
+        : cleanTabId === 'coding-workbench'
+          ? '编码工作台'
+          : cleanTabId === 'agy-remote'
+            ? 'Antigravity 远程'
+            : cleanTabId;
+    const desiredMachineId =
+      typeof opts?.machineId === 'string' && opts.machineId.trim() ? opts.machineId.trim() : undefined;
+
+    const buildPopoutUrl = (title: string, machineId?: string): string =>
+      buildRendererAppUrl(deps.resolveBaseAppUrl(), {
+        workbenchPopout: '1',
+        tabId: cleanTabId,
+        title,
+        ...(machineId ? { machineId } : {}),
+      });
+
+    const existing = deps.windows.get(cleanTabId);
+    if (existing && !existing.win.isDestroyed()) {
+      if (typeof opts?.alwaysOnTop === 'boolean') {
+        deps.applyAlwaysOnTop(existing.win, opts.alwaysOnTop);
+      }
+      if (desiredMachineId !== existing.machineId) {
+        existing.machineId = desiredMachineId;
+        existing.title = desiredTitle;
+        existing.win.setTitle(`RokBot — ${desiredTitle}`);
+        await existing.win.loadURL(buildPopoutUrl(desiredTitle, desiredMachineId));
+      }
+      if (existing.win.isMinimized()) existing.win.restore();
+      existing.win.show();
+      existing.win.focus();
+      return true;
+    }
+
+    const shouldPin = opts?.alwaysOnTop !== false;
+    const win = deps.createWindow({ tabId: cleanTabId, title: desiredTitle, alwaysOnTop: shouldPin });
+    deps.windows.set(cleanTabId, { win, title: desiredTitle, machineId: desiredMachineId });
+    await win.loadURL(buildPopoutUrl(desiredTitle, desiredMachineId));
+    return true;
   };
 }
 
@@ -753,6 +1277,7 @@ async function main(): Promise<void> {
 
   let mainWindow: BrowserWindow | null = null;
   let spotlightWindow: BrowserWindow | null = null;
+  let spotlightCreating: Promise<BrowserWindow> | null = null;
   let spotlightWidth = 640;
   let spotlightHeight = 172;
   let spotlightDragSession: {
@@ -764,6 +1289,7 @@ async function main(): Promise<void> {
     height: number;
   } | null = null;
   let desktopMountWindow: BrowserWindow | null = null;
+  let desktopMountCreating: Promise<BrowserWindow> | null = null;
   let desktopMountMenuOpen = false;
   let desktopMountOrbAnchor: { x: number; y: number } | null = null;
   let desktopMountDragSession: {
@@ -773,6 +1299,7 @@ async function main(): Promise<void> {
     startOrbY: number;
   } | null = null;
   let callBarWindow: BrowserWindow | null = null;
+  let callBarCreating: Promise<BrowserWindow> | null = null;
   let teachBarWindow: BrowserWindow | null = null;
   let teachAnnotateWindow: BrowserWindow | null = null;
   let teachBarCreating: Promise<BrowserWindow> | null = null;
@@ -789,7 +1316,9 @@ async function main(): Promise<void> {
   let currentTeachBarState: import('../shared/desktop-bridge.js').DesktopTeachBarState = { visible: false };
   let currentTeachAnnotateState: import('../shared/desktop-bridge.js').DesktopTeachAnnotateState = { visible: false };
   let cuaIndicatorWindow: BrowserWindow | null = null;
+  let cuaIndicatorCreating: Promise<BrowserWindow> | null = null;
   let floatingApprovalWindow: BrowserWindow | null = null;
+  let floatingApprovalCreating: Promise<BrowserWindow> | null = null;
   let desktopMountSuspendedBySpotlight = false;
   let spotlightHiddenForScreenPick = false;
   let spotlightShouldRestoreOnPickCancel = false;
@@ -868,7 +1397,7 @@ async function main(): Promise<void> {
     baseDir: path.join(preReadyUserDataDir, 'staged-attachments'),
   });
   const popoutWindows = new Map<string, BrowserWindow>();
-  const workbenchPopoutWindows = new Map<string, { win: BrowserWindow; title?: string }>();
+  const workbenchPopoutWindows = new Map<string, WorkbenchPopoutEntry<BrowserWindow>>();
   let trayController: TrayController | null = null;
   let isQuitting = false;
   let pendingDeepLink: DesktopDeepLink | null = null;
@@ -1394,12 +1923,19 @@ async function main(): Promise<void> {
     return null;
   };
 
+  const issueLocalProxyBootstrapNonce = (rawUrl: string): string | null => {
+    if (isLocalAgyUrl(rawUrl)) return agyRemoteServiceRef?.proxy.issueBootstrapNonce() ?? null;
+    if (isStableProxyUrl(rawUrl)) return stablePluginProxy.issueBootstrapNonce();
+    if (isLocalWorkbenchUrl(rawUrl)) return workbenchRemoteServiceRef?.server.issueBootstrapNonce() ?? null;
+    return null;
+  };
+
   const withLocalProxyBootstrapToken = (rawUrl: string): string => {
-    const tok = resolveLocalProxyAuthToken(rawUrl);
-    if (!tok) return rawUrl;
+    const nonce = issueLocalProxyBootstrapNonce(rawUrl);
+    if (!nonce) return rawUrl;
     try {
       const u = new URL(rawUrl);
-      u.searchParams.set(LOCAL_PROXY_BOOTSTRAP_PARAM, tok);
+      u.searchParams.set(LOCAL_PROXY_BOOTSTRAP_PARAM, nonce);
       return u.toString();
     } catch {
       return rawUrl;
@@ -1649,7 +2185,7 @@ async function main(): Promise<void> {
     onTailcatTransportFailure: (reason) => tailcat.reportTransportFailure(reason),
     onAuthInvalid: (accountId) => {
       latestHostStreamOpen = false;
-      broadcastToAllRenderers(IPC.HOST_AUTH_INVALID, accountId);
+      broadcastToAllRenderers(IPC.HOST_AUTH_INVALID, { accountId, status: 401 });
       syncTrayStatus();
     },
   });
@@ -1973,10 +2509,16 @@ async function main(): Promise<void> {
 
   let forwardRemoteUpdateProgressRef: ((info: import('../shared/desktop-bridge.js').DesktopUpdateInfo) => void) | null = null;
   let remoteUpdateInFlightId: string | null = null;
+  const MAX_HANDLED_REMOTE_UPDATE_IDS = 500;
   const handledRemoteUpdateIds = new Set<string>();
   const handleRemoteDesktopUpdateCommand = async (cmd: Record<string, unknown>) => {
     const cmdId = typeof cmd.commandId === 'string' && cmd.commandId.trim() ? cmd.commandId.trim() : `cmd-${Date.now()}`;
     if (handledRemoteUpdateIds.has(cmdId) || remoteUpdateInFlightId === cmdId) return;
+    while (handledRemoteUpdateIds.size >= MAX_HANDLED_REMOTE_UPDATE_IDS) {
+      const oldest = handledRemoteUpdateIds.values().next().value;
+      if (oldest === undefined) break;
+      handledRemoteUpdateIds.delete(oldest);
+    }
     handledRemoteUpdateIds.add(cmdId);
     remoteUpdateInFlightId = cmdId;
     try {
@@ -2040,7 +2582,7 @@ async function main(): Promise<void> {
     userDataDir,
     onUnauthorized: (accountId) => {
       latestHostStreamOpen = false;
-      broadcastToAllRenderers(IPC.HOST_AUTH_INVALID, accountId);
+      broadcastToAllRenderers(IPC.HOST_AUTH_INVALID, { accountId, status: 401 });
       syncTrayStatus();
     },
     getDesktopMeta: () => {
@@ -2154,238 +2696,11 @@ async function main(): Promise<void> {
   const assetCache = new DiskAssetCache(path.join(userDataDir, 'asset-cache'));
   const mediaRangeCache = new DiskMediaRangeCache(path.join(userDataDir, 'media-range-cache'));
 
-  const parseContentRangeStartAndTotal = (headers: Headers): { start: number; totalSize: number } | null => {
-    const cr = headers.get('content-range');
-    if (cr) {
-      const m = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(cr.trim());
-      if (m) {
-        return { start: Number(m[1]), totalSize: Number(m[3]) };
-      }
-    }
-    const cl = Number(headers.get('content-length') || 0);
-    if (Number.isFinite(cl) && cl > 0) {
-      return { start: 0, totalSize: cl };
-    }
-    return null;
-  };
-
   // Register rokbot-host:// to stream authenticated Host media/avatars/VNC without exposing Bearer tokens.
-  protocol.handle('rokbot-host', async (request) => {
-    const resolved = await hostBridge.resolveAssetRequest(request.url);
-    if (!resolved) {
-      return new Response('Unauthorized', { status: 401 });
-    }
-    let targetParsed: URL | null = null;
-    try {
-      targetParsed = new URL(resolved.targetUrl);
-    } catch {
-      targetParsed = null;
-    }
-    let accountKey = 'active';
-    try {
-      accountKey = new URL(request.url).hostname || 'active';
-    } catch {
-      accountKey = 'active';
-    }
-    const headers = new Headers();
-    headers.set('Authorization', `Bearer ${resolved.token}`);
-    headers.set('x-sand-slim-avatars', '1');
-    for (const reqHeader of [
-      'accept',
-      'range',
-      'if-range',
-      'if-none-match',
-      'if-modified-since',
-      'content-type',
-      'x-codeium-csrf-token',
-      'cookie',
-    ]) {
-      const val = request.headers.get(reqHeader);
-      if (val) headers.set(reqHeader, val);
-    }
-
-    const canCache = Boolean(targetParsed && isCacheableAssetUrl(targetParsed, request.method));
-    const isMediaStream = Boolean(targetParsed && isImmutableAttachmentStreamUrl(targetParsed));
-    const immutable = Boolean(
-      targetParsed && (isImmutableVersionedAvatarUrl(targetParsed) || isMediaStream),
-    );
-    const reqRange = request.headers.get('range');
-
-    if (canCache && targetParsed && !reqRange) {
-      const hit = await assetCache.get(accountKey, targetParsed);
-      if (hit) {
-        if (!immutable && assetCache.shouldRevalidate(accountKey, targetParsed)) {
-          const bgHeaders = new Headers(headers);
-          if (hit.meta.etag) bgHeaders.set('If-None-Match', hit.meta.etag);
-          if (hit.meta.lastModified) bgHeaders.set('If-Modified-Since', hit.meta.lastModified);
-          void fetch(resolved.targetUrl, { method: 'GET', headers: bgHeaders })
-            .then(async (bgRes) => {
-              if (bgRes.status !== 200) return;
-              const ct = bgRes.headers.get('content-type') || '';
-              if (!ct.toLowerCase().startsWith('image/')) return;
-              const bgLen = Number(bgRes.headers.get('content-length') || 0);
-              if (bgLen > MAX_CACHEABLE_IMAGE_BYTES) return;
-              const result = await readBoundedResponseOrStream(bgRes, MAX_CACHEABLE_IMAGE_BYTES);
-              if (result.kind !== 'buffered') {
-                await result.stream.cancel().catch(() => undefined);
-                return;
-              }
-              await assetCache.put(accountKey, targetParsed!, result.buffer, {
-                contentType: ct,
-                etag: bgRes.headers.get('etag') || undefined,
-                lastModified: bgRes.headers.get('last-modified') || undefined,
-                immutable: false,
-              });
-            })
-            .catch(() => undefined);
-        }
-        return assetCache.toResponse(hit, immutable);
-      }
-    }
-
-    if (isMediaStream && targetParsed && (request.method === 'GET' || request.method === 'HEAD')) {
-      const rangeHit = await mediaRangeCache.serveCachedRange(
-        accountKey,
-        targetParsed,
-        request.method,
-        reqRange,
-      );
-      if (rangeHit) return rangeHit;
-    }
-
-    const fetchInit: RequestInit & { duplex?: 'half' } = {
-      method: request.method,
-      headers,
-    };
-    if (request.method !== 'GET' && request.method !== 'HEAD' && request.body) {
-      fetchInit.body = request.body;
-      fetchInit.duplex = 'half';
-    }
-    const upstream = await fetch(resolved.targetUrl, fetchInit);
-
-    // Legacy Host fallback: older Hosts lack /local/attachments/stream (404/405/501)
-    // and only expose readAttachmentChunk RPC. Translate Range/HEAD/GET transparently.
-    if (upstream.status === 404 || upstream.status === 405 || upstream.status === 501) {
-      try {
-        if (targetParsed && targetParsed.pathname.endsWith('/local/attachments/stream')) {
-          const agentId = targetParsed.searchParams.get('agentId') ?? '';
-          const rawPath = targetParsed.searchParams.get('path') ?? '';
-          if (agentId && rawPath) {
-            const chunkResp = await serveAttachmentViaRpcChunks({
-              rpc: (m, a) => hostBridge.rpc(m, a),
-              cacheKey: targetParsed.origin,
-              agentId,
-              rawPath,
-              method: request.method,
-              rangeHeader: reqRange,
-            });
-            if ((chunkResp.status === 200 || chunkResp.status === 206) && chunkResp.body) {
-              const rangeInfo = parseContentRangeStartAndTotal(chunkResp.headers);
-              const ct = chunkResp.headers.get('content-type') || 'application/octet-stream';
-              if (rangeInfo) {
-                const teed = mediaRangeCache.teeStreamToCache(
-                  accountKey,
-                  targetParsed,
-                  { totalSize: rangeInfo.totalSize, contentType: ct },
-                  rangeInfo.start,
-                  chunkResp.body,
-                );
-                return new Response(teed, {
-                  status: chunkResp.status,
-                  statusText: chunkResp.statusText,
-                  headers: chunkResp.headers,
-                });
-              }
-            }
-            return chunkResp;
-          }
-        }
-      } catch {
-        // fall through to original upstream response
-      }
-    }
-
-    const respHeaders = new Headers();
-    for (const resHeader of [
-      'content-type',
-      'content-length',
-      'content-range',
-      'accept-ranges',
-      'content-disposition',
-      'cache-control',
-      'etag',
-      'last-modified',
-    ]) {
-      const val = upstream.headers.get(resHeader);
-      if (val) respHeaders.set(resHeader, val);
-    }
-
-    const resCt = (upstream.headers.get('content-type') || '').toLowerCase();
-    const resLen = Number(upstream.headers.get('content-length') || 0);
-    if (
-      canCache &&
-      targetParsed &&
-      upstream.status === 200 &&
-      !reqRange &&
-      resCt.startsWith('image/') &&
-      (resLen === 0 || resLen <= MAX_CACHEABLE_IMAGE_BYTES)
-    ) {
-      const readResult = await readBoundedResponseOrStream(upstream, MAX_CACHEABLE_IMAGE_BYTES);
-      if (readResult.kind === 'stream') {
-        return new Response(readResult.stream, {
-          status: upstream.status,
-          statusText: upstream.statusText,
-          headers: respHeaders,
-        });
-      }
-      const buf = readResult.buffer;
-      void assetCache.put(accountKey, targetParsed, buf, {
-        contentType: upstream.headers.get('content-type') || 'image/png',
-        etag: upstream.headers.get('etag') || undefined,
-        lastModified: upstream.headers.get('last-modified') || undefined,
-        immutable,
-      });
-      if (immutable) {
-        respHeaders.set('cache-control', 'public, max-age=31536000, immutable');
-      }
-      respHeaders.set('content-length', String(buf.length));
-      return new Response(new Uint8Array(buf), {
-        status: 200,
-        statusText: upstream.statusText,
-        headers: respHeaders,
-      });
-    }
-
-    if (
-      isMediaStream &&
-      targetParsed &&
-      upstream.body &&
-      (upstream.status === 200 || upstream.status === 206) &&
-      (resCt.startsWith('video/') || resCt.startsWith('audio/') || reqRange)
-    ) {
-      const rangeInfo = parseContentRangeStartAndTotal(upstream.headers);
-      if (rangeInfo) {
-        const teed = mediaRangeCache.teeStreamToCache(
-          accountKey,
-          targetParsed,
-          { totalSize: rangeInfo.totalSize, contentType: resCt || 'application/octet-stream' },
-          rangeInfo.start,
-          upstream.body,
-        );
-        return new Response(teed, {
-          status: upstream.status,
-          statusText: upstream.statusText,
-          headers: respHeaders,
-        });
-      }
-    }
-
-    return new Response(upstream.body, {
-      status: upstream.status,
-      statusText: upstream.statusText,
-      headers: respHeaders,
-    });
-  });
+  protocol.handle(
+    'rokbot-host',
+    createRokbotHostProtocolHandler({ hostBridge, assetCache, mediaRangeCache }),
+  );
 
   // Register rokbot-canvas:// sandboxed canvas handler.
   protocol.handle('rokbot-canvas', async (request) =>
@@ -2442,7 +2757,7 @@ async function main(): Promise<void> {
       if (isAllowedMainAppNavigation(url)) return;
       event.preventDefault();
       if (isAllowedExternalUrl(url)) {
-        void shell.openExternal(withLocalProxyBootstrapToken(url));
+        void shell.openExternal(url);
       }
     });
 
@@ -2461,16 +2776,43 @@ async function main(): Promise<void> {
       }
     });
 
-    win.webContents.setWindowOpenHandler(({ url, frameName, disposition }) => {
-      let parsed: URL | null = null;
-      try {
-        parsed = new URL(url);
-        const canvasMatch = /^\/canvas\/app\/([^/?#]+)/i.exec(parsed.pathname);
-        if (canvasMatch?.[1]) {
+    win.webContents.setWindowOpenHandler(
+      createMainWindowOpenHandler({
+        getAllowedDevUrl: () => {
+          const devUrl = process.env.ROKBOT_WEB_URL?.trim();
+          return devUrl && isAllowedExternalUrl(devUrl) ? devUrl : null;
+        },
+        isHostOrAppOrigin: (parsed) => {
+          if (isAllowedMainAppNavigation(parsed.href)) return true;
+          if (parsed.username || parsed.password) return false;
+          if (parsed.protocol === 'rokbot-host:' || parsed.protocol === 'rokbot:') {
+            return true;
+          }
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return false;
+          }
+          const activeAcc = credentialStore.getActiveAccountSync?.();
+          const candidateHosts = [
+            activeAcc?.gatewayUrl,
+            activeAcc?.publicServer,
+            tailcat.getLocalBaseUrl(),
+            stablePluginProxy.url,
+          ];
+          for (const raw of candidateHosts) {
+            if (!raw) continue;
+            try {
+              if (new URL(raw).origin === parsed.origin) return true;
+            } catch {
+              // ignore
+            }
+          }
+          return false;
+        },
+        openCanvasWindow: (canvasId) => {
           const canvasWin = new BrowserWindow({
             width: 960,
             height: 720,
-            title: `RokBot Canvas — ${decodeURIComponent(canvasMatch[1])}`,
+            title: `RokBot Canvas — ${canvasId}`,
             icon: windowIcon.isEmpty() ? undefined : windowIcon,
             backgroundColor: getSurfaceBackgroundColor(nativeTheme.shouldUseDarkColors),
             webPreferences: {
@@ -2482,55 +2824,21 @@ async function main(): Promise<void> {
           attachCanvasWindowGuards(canvasWin.webContents as unknown as GuardableWebContentsLike);
           const canvasTheme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
           void canvasWin.loadURL(
-            `rokbot-canvas://app/${encodeURIComponent(canvasMatch[1])}/frame?theme=${canvasTheme}`,
+            `rokbot-canvas://app/${encodeURIComponent(canvasId)}/frame?theme=${canvasTheme}`,
           );
-          return { action: 'deny' };
-        }
-      } catch {
-        // ignore URL parse errors and fall through
-      }
-      if (url.startsWith('rokbot-host://')) {
-        win.webContents.downloadURL(url);
-        return { action: 'deny' };
-      }
-      if (url.startsWith('blob:') && isAllowedSubframeNavigation(url)) {
-        win.webContents.downloadURL(url);
-        return { action: 'deny' };
-      }
-      if ((disposition as string) === 'save-to-disk' && isAllowedExternalUrl(url)) {
-        win.webContents.downloadURL(url);
-        return { action: 'deny' };
-      }
-      if (
-        parsed &&
-        isAllowedExternalUrl(url) &&
-        (hostBridge.getPluginUiRequestAuthHeaders(url) || isLocalAgyUrl(url)) &&
-        (parsed.pathname.includes('/__agy_brain/') || parsed.searchParams.has('download'))
-      ) {
-        win.webContents.downloadURL(url);
-        return { action: 'deny' };
-      }
-      if (frameName === 'rokbot-oauth' && isAllowedExternalUrl(url)) {
-        return {
-          action: 'allow',
-          overrideBrowserWindowOptions: {
-            width: 560,
-            height: 720,
-            autoHideMenuBar: true,
-            webPreferences: {
-              nodeIntegration: false,
-              contextIsolation: true,
-              sandbox: true,
-              partition: 'ephemeral-oauth',
-            },
-          },
-        };
-      }
-      if (isAllowedExternalUrl(url)) {
-        void shell.openExternal(withLocalProxyBootstrapToken(url));
-      }
-      return { action: 'deny' };
-    });
+        },
+        downloadUrl: (url) => {
+          win.webContents.downloadURL(url);
+        },
+        isAuthorizedDownloadUrl: (parsed, url) =>
+          Boolean(
+            (hostBridge.getPluginUiRequestAuthHeaders(url) || isLocalAgyUrl(url)) &&
+              (parsed.pathname.includes('/__agy_brain/') || parsed.searchParams.has('download')),
+          ),
+        withLocalProxyBootstrapToken,
+        openExternal: (url) => shell.openExternal(url),
+      }),
+    );
 
     win.webContents.on('did-create-window', (childWin, details) => {
       if (details.frameName === 'rokbot-oauth') {
@@ -2601,143 +2909,164 @@ async function main(): Promise<void> {
     }
   };
 
-  const openWorkbenchPopoutWindow = async (
-    tabId: string,
-    opts?: { title?: string; alwaysOnTop?: boolean; machineId?: string },
-  ): Promise<boolean> => {
-    const cleanTabId = String(tabId || '').trim().slice(0, 80);
-    if (!cleanTabId) return false;
-    const desiredTitle =
-      typeof opts?.title === 'string' && opts.title.trim()
-        ? opts.title.trim().slice(0, 80)
-        : cleanTabId === 'coding-workbench'
-          ? '编码工作台'
-          : cleanTabId === 'agy-remote'
-            ? 'Antigravity 远程'
-            : cleanTabId;
-
-    const existing = workbenchPopoutWindows.get(cleanTabId);
-    if (existing && !existing.win.isDestroyed()) {
-      if (typeof opts?.alwaysOnTop === 'boolean') {
-        applyWindowAlwaysOnTop(existing.win, opts.alwaysOnTop);
+  const openWorkbenchPopoutWindow = createWorkbenchPopoutOpener<BrowserWindow>({
+    windows: workbenchPopoutWindows,
+    resolveBaseAppUrl,
+    applyAlwaysOnTop: applyWindowAlwaysOnTop,
+    createWindow: ({ tabId: cleanTabId, title: desiredTitle, alwaysOnTop: shouldPin }) => {
+      const baseOpts = buildPopoutWindowOptions(
+        desktopPlatform(),
+        nativeTheme.shouldUseDarkColors,
+        getActiveDisplayWorkArea(),
+      );
+      const win = new BrowserWindow({
+        ...baseOpts,
+        width: 1080,
+        height: 740,
+        minWidth: 520,
+        minHeight: 400,
+        title: `RokBot — ${desiredTitle}`,
+        icon: windowIcon.isEmpty() ? undefined : windowIcon,
+        webPreferences: {
+          preload: preloadPath,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          spellcheck: runtimeSettingsStore.get().spellCheckEnabled,
+        },
+      });
+      if (shouldPin) {
+        applyWindowAlwaysOnTop(win, true);
       }
-      if (existing.win.isMinimized()) existing.win.restore();
-      existing.win.show();
-      existing.win.focus();
-      return true;
-    }
+      win.webContents.session.setSpellCheckerEnabled(runtimeSettingsStore.get().spellCheckEnabled);
+      attachWindowNavigationAndState(win);
 
-    const baseOpts = buildPopoutWindowOptions(
-      desktopPlatform(),
-      nativeTheme.shouldUseDarkColors,
-      getActiveDisplayWorkArea(),
-    );
-    const shouldPin = opts?.alwaysOnTop !== false;
-    const win = new BrowserWindow({
-      ...baseOpts,
-      width: 1080,
-      height: 740,
-      minWidth: 520,
-      minHeight: 400,
-      title: `RokBot — ${desiredTitle}`,
-      icon: windowIcon.isEmpty() ? undefined : windowIcon,
-      webPreferences: {
-        preload: preloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        spellcheck: runtimeSettingsStore.get().spellCheckEnabled,
-      },
-    });
-    if (shouldPin) {
-      applyWindowAlwaysOnTop(win, true);
-    }
-    workbenchPopoutWindows.set(cleanTabId, { win, title: desiredTitle });
-    win.webContents.session.setSpellCheckerEnabled(runtimeSettingsStore.get().spellCheckEnabled);
-    attachWindowNavigationAndState(win);
+      win.once('ready-to-show', () => {
+        if (!win.isDestroyed() && !isHeadlessSmoke) {
+          win.show();
+          win.focus();
+        }
+      });
+      win.on('closed', () => {
+        workbenchPopoutWindows.delete(cleanTabId);
+      });
+      return win;
+    },
+  });
 
-    win.once('ready-to-show', () => {
-      if (!win.isDestroyed() && !isHeadlessSmoke) {
-        win.show();
-        win.focus();
+  const ensureSingleFlightWindow = async (opts: {
+    getWindow: () => BrowserWindow | null;
+    getCreating: () => Promise<BrowserWindow> | null;
+    setCreating: (p: Promise<BrowserWindow> | null) => void;
+    createAndLoad: () => Promise<BrowserWindow>;
+  }): Promise<BrowserWindow> => {
+    const inflight = opts.getCreating();
+    if (inflight) {
+      return inflight;
+    }
+    const existing = opts.getWindow();
+    if (existing && !existing.isDestroyed()) {
+      return existing;
+    }
+    const task = (async (): Promise<BrowserWindow> => {
+      const current = opts.getWindow();
+      if (current && !current.isDestroyed()) {
+        return current;
       }
-    });
-    win.on('closed', () => {
-      workbenchPopoutWindows.delete(cleanTabId);
-    });
-
-    const url = buildRendererAppUrl(resolveBaseAppUrl(), {
-      workbenchPopout: '1',
-      tabId: cleanTabId,
-      title: desiredTitle,
-      ...(opts?.machineId ? { machineId: String(opts.machineId) } : {}),
-    });
-    await win.loadURL(url);
-    return true;
+      return await opts.createAndLoad();
+    })();
+    opts.setCreating(task);
+    try {
+      return await task;
+    } finally {
+      if (opts.getCreating() === task) {
+        opts.setCreating(null);
+      }
+    }
   };
 
-  const ensureSpotlightWindow = async (): Promise<BrowserWindow> => {
-    if (spotlightWindow && !spotlightWindow.isDestroyed()) {
-      return spotlightWindow;
+  const loadAuxiliaryWindowUrl = async (
+    win: BrowserWindow,
+    url: string,
+    clearRef: (w: BrowserWindow) => void,
+  ): Promise<BrowserWindow> => {
+    try {
+      await win.loadURL(url);
+      return win;
+    } catch (err) {
+      clearRef(win);
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
+      throw err;
     }
+  };
 
-    const opts = buildSpotlightWindowOptions(nativeTheme.shouldUseDarkColors, getActiveDisplayWorkArea());
-    const win = new BrowserWindow({
-      ...opts,
-      width: spotlightWidth,
-      height: spotlightHeight,
-      ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
-      title: 'RokBot Spotlight',
-      icon: windowIcon.isEmpty() ? undefined : windowIcon,
-      webPreferences: {
-        preload: preloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        spellcheck: runtimeSettingsStore.get().spellCheckEnabled,
+  const ensureSpotlightWindow = async (): Promise<BrowserWindow> =>
+    ensureSingleFlightWindow({
+      getWindow: () => spotlightWindow,
+      getCreating: () => spotlightCreating,
+      setCreating: (p) => { spotlightCreating = p; },
+      createAndLoad: async () => {
+        const opts = buildSpotlightWindowOptions(nativeTheme.shouldUseDarkColors, getActiveDisplayWorkArea());
+        const win = new BrowserWindow({
+          ...opts,
+          width: spotlightWidth,
+          height: spotlightHeight,
+          ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
+          title: 'RokBot Spotlight',
+          icon: windowIcon.isEmpty() ? undefined : windowIcon,
+          webPreferences: {
+            preload: preloadPath,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            spellcheck: runtimeSettingsStore.get().spellCheckEnabled,
+          },
+        });
+
+        if (process.platform === 'darwin') {
+          win.setAlwaysOnTop(true, 'pop-up-menu', 2);
+          win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+        }
+        win.setIgnoreMouseEvents(true, { forward: true });
+
+        spotlightWindow = win;
+        attachWindowNavigationAndState(win);
+
+        win.on('show', () => {
+          enforceAuxiliaryWindowSkipTaskbar(win);
+          suspendDesktopMountForSpotlight();
+        });
+
+        win.on('hide', () => {
+          restoreDesktopMountAfterSpotlight();
+        });
+
+        win.on('close', (event) => {
+          if (!isQuitting) {
+            event.preventDefault();
+            spotlightDragSession = null;
+            screenPickController.stop();
+            win.hide();
+          }
+        });
+
+        win.on('closed', () => {
+          if (spotlightWindow === win) {
+            spotlightWindow = null;
+            spotlightDragSession = null;
+            screenPickController.stop();
+            restoreDesktopMountAfterSpotlight();
+          }
+        });
+
+        const url = buildRendererAppUrl(resolveBaseAppUrl(), { spotlight: '1' });
+        return loadAuxiliaryWindowUrl(win, url, (w) => {
+          if (spotlightWindow === w) spotlightWindow = null;
+        });
       },
     });
-
-    if (process.platform === 'darwin') {
-      win.setAlwaysOnTop(true, 'pop-up-menu', 2);
-      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    }
-    win.setIgnoreMouseEvents(true, { forward: true });
-
-    spotlightWindow = win;
-    attachWindowNavigationAndState(win);
-
-    win.on('show', () => {
-      enforceAuxiliaryWindowSkipTaskbar(win);
-      suspendDesktopMountForSpotlight();
-    });
-
-    win.on('hide', () => {
-      restoreDesktopMountAfterSpotlight();
-    });
-
-    win.on('close', (event) => {
-      if (!isQuitting) {
-        event.preventDefault();
-        spotlightDragSession = null;
-        screenPickController.stop();
-        win.hide();
-      }
-    });
-
-    win.on('closed', () => {
-      if (spotlightWindow === win) {
-        spotlightWindow = null;
-        spotlightDragSession = null;
-        screenPickController.stop();
-        restoreDesktopMountAfterSpotlight();
-      }
-    });
-
-    const url = buildRendererAppUrl(resolveBaseAppUrl(), { spotlight: '1' });
-    await win.loadURL(url);
-    return win;
-  };
 
   const broadcastScreenPickState = (state: import('../shared/desktop-bridge.js').ScreenPickOverlayState) => {
     for (const overlay of screenPickOverlays.values()) {
@@ -2794,6 +3123,7 @@ async function main(): Promise<void> {
           },
         });
         attachAuxiliarySkipTaskbarGuards(win);
+        attachWindowNavigationAndState(win);
         if (process.platform === 'darwin') {
           win.setAlwaysOnTop(true, 'pop-up-menu', 1);
           win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -3067,57 +3397,61 @@ async function main(): Promise<void> {
     return openSpotlight({ trigger: 'shortcut' });
   };
 
-  const ensureFloatingApprovalWindow = async (): Promise<BrowserWindow> => {
-    if (floatingApprovalWindow && !floatingApprovalWindow.isDestroyed()) {
-      return floatingApprovalWindow;
-    }
-    const area = getActiveDisplayWorkArea();
-    const width = 420;
-    const height = 276;
-    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
-    const win = new BrowserWindow({
-      x: Math.round(area.x + area.width - width - 20),
-      y: Math.round(area.y + 20),
-      width,
-      height,
-      frame: false,
-      transparent: true,
-      alwaysOnTop: true,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      skipTaskbar: true,
-      hasShadow: false,
-      roundedCorners: false,
-      acceptFirstMouse: true,
-      show: false,
-      backgroundColor: '#00000000',
-      ...(overlayWindowType ? { type: overlayWindowType } : {}),
-      webPreferences: {
-        preload: preloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
+  const ensureFloatingApprovalWindow = async (): Promise<BrowserWindow> =>
+    ensureSingleFlightWindow({
+      getWindow: () => floatingApprovalWindow,
+      getCreating: () => floatingApprovalCreating,
+      setCreating: (p) => { floatingApprovalCreating = p; },
+      createAndLoad: async () => {
+        const area = getActiveDisplayWorkArea();
+        const width = 420;
+        const height = 276;
+        const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
+        const win = new BrowserWindow({
+          x: Math.round(area.x + area.width - width - 20),
+          y: Math.round(area.y + 20),
+          width,
+          height,
+          frame: false,
+          transparent: true,
+          alwaysOnTop: true,
+          resizable: false,
+          minimizable: false,
+          maximizable: false,
+          fullscreenable: false,
+          skipTaskbar: true,
+          hasShadow: false,
+          roundedCorners: false,
+          acceptFirstMouse: true,
+          show: false,
+          backgroundColor: '#00000000',
+          ...(overlayWindowType ? { type: overlayWindowType } : {}),
+          webPreferences: {
+            preload: preloadPath,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        });
+        attachAuxiliarySkipTaskbarGuards(win);
+        if (process.platform === 'darwin') {
+          win.setAlwaysOnTop(true, 'pop-up-menu', 3);
+          win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+        }
+        win.setIgnoreMouseEvents(true, { forward: true });
+        floatingApprovalWindow = win;
+        attachWindowNavigationAndState(win);
+        win.on('closed', () => {
+          if (floatingApprovalWindow === win) {
+            floatingApprovalWindow = null;
+          }
+        });
+        const url = buildRendererAppUrl(resolveBaseAppUrl(), { floatingApproval: '1' });
+        return loadAuxiliaryWindowUrl(win, url, (w) => {
+          if (floatingApprovalWindow === w) floatingApprovalWindow = null;
+        });
       },
     });
-    attachAuxiliarySkipTaskbarGuards(win);
-    if (process.platform === 'darwin') {
-      win.setAlwaysOnTop(true, 'pop-up-menu', 3);
-      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    }
-    win.setIgnoreMouseEvents(true, { forward: true });
-    floatingApprovalWindow = win;
-    attachWindowNavigationAndState(win);
-    win.on('closed', () => {
-      if (floatingApprovalWindow === win) {
-        floatingApprovalWindow = null;
-      }
-    });
-    const url = buildRendererAppUrl(resolveBaseAppUrl(), { floatingApproval: '1' });
-    await win.loadURL(url);
-    return win;
-  };
 
   const broadcastFloatingApprovalState = () => {
     const payload = { ...currentFloatingApprovalState };
@@ -3148,76 +3482,80 @@ async function main(): Promise<void> {
     }
   };
 
-  const ensureDesktopMountWindow = async (): Promise<BrowserWindow> => {
-    if (desktopMountWindow && !desktopMountWindow.isDestroyed()) {
-      return desktopMountWindow;
-    }
-    const saved = runtimeSettingsStore.getDesktopMount();
-    let area = getActiveDisplayWorkArea();
-    if (typeof saved.x === 'number' && typeof saved.y === 'number') {
-      try {
-        area = screen.getDisplayNearestPoint({ x: saved.x, y: saved.y }).workArea;
-      } catch {
-        area = getActiveDisplayWorkArea();
-      }
-    }
-    const moveFloatingWindow = (win: BrowserWindow, x: number, y: number, width: number, height: number) => {
-      if (process.platform === 'win32') {
-        win.setBounds({ x, y, width, height });
-      } else {
-        win.setPosition(x, y, false);
-      }
-    };
-    const anchor = clampOrbPosition(saved.x, saved.y, area, DESKTOP_MOUNT_COMPACT_SIZE);
-    desktopMountOrbAnchor = anchor;
-    const width = DESKTOP_MOUNT_COMPACT_SIZE;
-    const height = DESKTOP_MOUNT_COMPACT_SIZE;
-    const win = new BrowserWindow({
-      ...buildDesktopMountWindowOptions(process.platform, {
-        x: anchor.x,
-        y: anchor.y,
-        width,
-        height,
-      }),
-      webPreferences: {
-        preload: preloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
+  const ensureDesktopMountWindow = async (): Promise<BrowserWindow> =>
+    ensureSingleFlightWindow({
+      getWindow: () => desktopMountWindow,
+      getCreating: () => desktopMountCreating,
+      setCreating: (p) => { desktopMountCreating = p; },
+      createAndLoad: async () => {
+        const saved = runtimeSettingsStore.getDesktopMount();
+        let area = getActiveDisplayWorkArea();
+        if (typeof saved.x === 'number' && typeof saved.y === 'number') {
+          try {
+            area = screen.getDisplayNearestPoint({ x: saved.x, y: saved.y }).workArea;
+          } catch {
+            area = getActiveDisplayWorkArea();
+          }
+        }
+        const moveFloatingWindow = (win: BrowserWindow, x: number, y: number, width: number, height: number) => {
+          if (process.platform === 'win32') {
+            win.setBounds({ x, y, width, height });
+          } else {
+            win.setPosition(x, y, false);
+          }
+        };
+        const anchor = clampOrbPosition(saved.x, saved.y, area, DESKTOP_MOUNT_COMPACT_SIZE);
+        desktopMountOrbAnchor = anchor;
+        const width = DESKTOP_MOUNT_COMPACT_SIZE;
+        const height = DESKTOP_MOUNT_COMPACT_SIZE;
+        const win = new BrowserWindow({
+          ...buildDesktopMountWindowOptions(process.platform, {
+            x: anchor.x,
+            y: anchor.y,
+            width,
+            height,
+          }),
+          webPreferences: {
+            preload: preloadPath,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        });
+        attachAuxiliarySkipTaskbarGuards(win);
+        if (process.platform === 'darwin') {
+          win.setAlwaysOnTop(true, 'floating');
+          win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+        }
+        // Pass transparent outer margins through to apps beneath; orb/pill/menu opt in on hover.
+        win.setIgnoreMouseEvents(true, { forward: true });
+        void moveFloatingWindow;
+        desktopMountWindow = win;
+        attachWindowNavigationAndState(win);
+        win.on('blur', () => {
+          if (desktopMountDragSession) return;
+          if (desktopMountMenuOpen && !win.isDestroyed()) {
+            desktopMountMenuOpen = false;
+            win.webContents.send(IPC.DESKTOP_MOUNT_DISMISS_MENU);
+          }
+        });
+        win.on('closed', () => {
+          if (desktopMountWindow === win) {
+            desktopMountWindow = null;
+            desktopMountMenuOpen = false;
+            desktopMountDragSession = null;
+            if (currentDesktopMountState.visible) {
+              currentDesktopMountState = { ...currentDesktopMountState, visible: false };
+              broadcastDesktopMountState();
+            }
+          }
+        });
+        const url = buildRendererAppUrl(resolveBaseAppUrl(), { desktopMount: '1' });
+        return loadAuxiliaryWindowUrl(win, url, (w) => {
+          if (desktopMountWindow === w) desktopMountWindow = null;
+        });
       },
     });
-    attachAuxiliarySkipTaskbarGuards(win);
-    if (process.platform === 'darwin') {
-      win.setAlwaysOnTop(true, 'floating');
-      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    }
-    // Pass transparent outer margins through to apps beneath; orb/pill/menu opt in on hover.
-    win.setIgnoreMouseEvents(true, { forward: true });
-    void moveFloatingWindow;
-    desktopMountWindow = win;
-    attachWindowNavigationAndState(win);
-    win.on('blur', () => {
-      if (desktopMountDragSession) return;
-      if (desktopMountMenuOpen && !win.isDestroyed()) {
-        desktopMountMenuOpen = false;
-        win.webContents.send(IPC.DESKTOP_MOUNT_DISMISS_MENU);
-      }
-    });
-    win.on('closed', () => {
-      if (desktopMountWindow === win) {
-        desktopMountWindow = null;
-        desktopMountMenuOpen = false;
-        desktopMountDragSession = null;
-        if (currentDesktopMountState.visible) {
-          currentDesktopMountState = { ...currentDesktopMountState, visible: false };
-          broadcastDesktopMountState();
-        }
-      }
-    });
-    const url = buildRendererAppUrl(resolveBaseAppUrl(), { desktopMount: '1' });
-    await win.loadURL(url);
-    return win;
-  };
 
   const showDesktopMount = async (agentId?: string) => {
     const win = await ensureDesktopMountWindow();
@@ -3276,121 +3614,129 @@ async function main(): Promise<void> {
     return { ...currentDesktopMountState };
   };
 
-  const ensureCallBarWindow = async (): Promise<BrowserWindow> => {
-    if (callBarWindow && !callBarWindow.isDestroyed()) {
-      return callBarWindow;
-    }
-    const area = getActiveDisplayWorkArea();
-    const initialPos = clampCallBarPosition(
-      callBarAnchor?.x,
-      callBarAnchor?.y,
-      area,
-      CALL_BAR_WIDTH,
-      CALL_BAR_COMPACT_HEIGHT,
-    );
-    callBarAnchor = initialPos;
-    callBarVerticalAlign = 'top';
-    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
-    const win = new BrowserWindow({
-      x: initialPos.x,
-      y: initialPos.y,
-      width: CALL_BAR_WIDTH,
-      height: CALL_BAR_COMPACT_HEIGHT,
-      frame: false,
-      transparent: true,
-      alwaysOnTop: true,
-      focusable: false,
-      ...(overlayWindowType ? { type: overlayWindowType } : {}),
-      skipTaskbar: true,
-      hasShadow: false,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      roundedCorners: false,
-      acceptFirstMouse: true,
-      show: false,
-      backgroundColor: '#00000000',
-      webPreferences: {
-        preload: preloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
+  const ensureCallBarWindow = async (): Promise<BrowserWindow> =>
+    ensureSingleFlightWindow({
+      getWindow: () => callBarWindow,
+      getCreating: () => callBarCreating,
+      setCreating: (p) => { callBarCreating = p; },
+      createAndLoad: async () => {
+        const area = getActiveDisplayWorkArea();
+        const initialPos = clampCallBarPosition(
+          callBarAnchor?.x,
+          callBarAnchor?.y,
+          area,
+          CALL_BAR_WIDTH,
+          CALL_BAR_COMPACT_HEIGHT,
+        );
+        callBarAnchor = initialPos;
+        callBarVerticalAlign = 'top';
+        const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
+        const win = new BrowserWindow({
+          x: initialPos.x,
+          y: initialPos.y,
+          width: CALL_BAR_WIDTH,
+          height: CALL_BAR_COMPACT_HEIGHT,
+          frame: false,
+          transparent: true,
+          alwaysOnTop: true,
+          focusable: false,
+          ...(overlayWindowType ? { type: overlayWindowType } : {}),
+          skipTaskbar: true,
+          hasShadow: false,
+          resizable: false,
+          minimizable: false,
+          maximizable: false,
+          fullscreenable: false,
+          roundedCorners: false,
+          acceptFirstMouse: true,
+          show: false,
+          backgroundColor: '#00000000',
+          webPreferences: {
+            preload: preloadPath,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        });
+        attachAuxiliarySkipTaskbarGuards(win);
+        if (process.platform === 'darwin') {
+          win.setAlwaysOnTop(true, 'floating');
+          win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+        }
+        win.setIgnoreMouseEvents(true, { forward: true });
+        callBarWindow = win;
+        attachWindowNavigationAndState(win);
+        win.on('closed', () => {
+          if (callBarWindow === win) {
+            callBarWindow = null;
+            callBarDragSession = null;
+          }
+        });
+        const url = buildRendererAppUrl(resolveBaseAppUrl(), { callBar: '1' });
+        return loadAuxiliaryWindowUrl(win, url, (w) => {
+          if (callBarWindow === w) callBarWindow = null;
+        });
       },
     });
-    attachAuxiliarySkipTaskbarGuards(win);
-    if (process.platform === 'darwin') {
-      win.setAlwaysOnTop(true, 'floating');
-      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    }
-    win.setIgnoreMouseEvents(true, { forward: true });
-    callBarWindow = win;
-    attachWindowNavigationAndState(win);
-    win.on('closed', () => {
-      if (callBarWindow === win) {
-        callBarWindow = null;
-        callBarDragSession = null;
-      }
-    });
-    const url = buildRendererAppUrl(resolveBaseAppUrl(), { callBar: '1' });
-    await win.loadURL(url);
-    return win;
-  };
 
-  const ensureCuaIndicatorWindow = async (): Promise<BrowserWindow> => {
-    if (cuaIndicatorWindow && !cuaIndicatorWindow.isDestroyed()) {
-      return cuaIndicatorWindow;
-    }
-    const area = getActiveDisplayWorkArea();
-    const width = 380;
-    const height = 58;
-    const x = Math.round(area.x + (area.width - width) / 2);
-    const y = Math.round(area.y + area.height - height - 22);
-    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
-    const win = new BrowserWindow({
-      x,
-      y,
-      width,
-      height,
-      frame: false,
-      transparent: true,
-      alwaysOnTop: true,
-      focusable: false,
-      ...(overlayWindowType ? { type: overlayWindowType } : {}),
-      skipTaskbar: true,
-      hasShadow: false,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      roundedCorners: false,
-      acceptFirstMouse: true,
-      show: false,
-      backgroundColor: '#00000000',
-      webPreferences: {
-        preload: preloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
+  const ensureCuaIndicatorWindow = async (): Promise<BrowserWindow> =>
+    ensureSingleFlightWindow({
+      getWindow: () => cuaIndicatorWindow,
+      getCreating: () => cuaIndicatorCreating,
+      setCreating: (p) => { cuaIndicatorCreating = p; },
+      createAndLoad: async () => {
+        const area = getActiveDisplayWorkArea();
+        const width = 380;
+        const height = 58;
+        const x = Math.round(area.x + (area.width - width) / 2);
+        const y = Math.round(area.y + area.height - height - 22);
+        const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
+        const win = new BrowserWindow({
+          x,
+          y,
+          width,
+          height,
+          frame: false,
+          transparent: true,
+          alwaysOnTop: true,
+          focusable: false,
+          ...(overlayWindowType ? { type: overlayWindowType } : {}),
+          skipTaskbar: true,
+          hasShadow: false,
+          resizable: false,
+          minimizable: false,
+          maximizable: false,
+          fullscreenable: false,
+          roundedCorners: false,
+          acceptFirstMouse: true,
+          show: false,
+          backgroundColor: '#00000000',
+          webPreferences: {
+            preload: preloadPath,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        });
+        attachAuxiliarySkipTaskbarGuards(win);
+        if (process.platform === 'darwin') {
+          win.setAlwaysOnTop(true, 'floating');
+          win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+        }
+        win.setIgnoreMouseEvents(true, { forward: true });
+        cuaIndicatorWindow = win;
+        attachWindowNavigationAndState(win);
+        win.on('closed', () => {
+          if (cuaIndicatorWindow === win) {
+            cuaIndicatorWindow = null;
+          }
+        });
+        const url = buildRendererAppUrl(resolveBaseAppUrl(), { cuaIndicator: '1' });
+        return loadAuxiliaryWindowUrl(win, url, (w) => {
+          if (cuaIndicatorWindow === w) cuaIndicatorWindow = null;
+        });
       },
     });
-    attachAuxiliarySkipTaskbarGuards(win);
-    if (process.platform === 'darwin') {
-      win.setAlwaysOnTop(true, 'floating');
-      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    }
-    win.setIgnoreMouseEvents(true, { forward: true });
-    cuaIndicatorWindow = win;
-    attachWindowNavigationAndState(win);
-    win.on('closed', () => {
-      if (cuaIndicatorWindow === win) {
-        cuaIndicatorWindow = null;
-      }
-    });
-    const url = buildRendererAppUrl(resolveBaseAppUrl(), { cuaIndicator: '1' });
-    await win.loadURL(url);
-    return win;
-  };
 
   const captureCappedDesktopScreenshot = async (): Promise<{
     base64: string;
@@ -4026,12 +4372,23 @@ async function main(): Promise<void> {
   secureIpc.handle(IPC.ACCOUNTS_LIST, () => credentialStore.listAccounts());
   secureIpc.handle(IPC.ACCOUNTS_ACTIVE, () => credentialStore.getActiveAccount());
 
+  const resetCrossAccountSessionState = async () => {
+    attachmentStaging.resetForAccountSwitch();
+    hostBridge.clearVncTicketCache();
+    hostBridge.resetVoiceProxyForAccountSwitch();
+    codingWorkbenchRef?.resetForAccountSwitch();
+    workbenchRemoteServiceRef?.resetForAccountSwitch();
+    clearLegacyMediaMetaCache();
+    await clearStableProxyCookies();
+  };
+
   secureIpc.handleValidated(
     IPC.ACCOUNTS_PAIR,
     IPC_ARG_SCHEMAS[IPC.ACCOUNTS_PAIR],
     async (_event, req) => {
       try {
         const account = await hostBridge.pair(req);
+        await resetCrossAccountSessionState();
         if (!account.tailcatLink && account.preferTailcat !== false) {
           void hostBridge
             .discoverTailcatLink()
@@ -4063,9 +4420,7 @@ async function main(): Promise<void> {
     IPC_ARG_SCHEMAS[IPC.ACCOUNTS_SWITCH],
     async (_event, id) => {
       const account = await credentialStore.switchActive(id);
-      attachmentStaging.resetForAccountSwitch();
-      hostBridge.clearVncTicketCache();
-      await clearStableProxyCookies();
+      await resetCrossAccountSessionState();
       await tailcat.syncAccount(account).catch(() => undefined);
       if (account && account.preferTailcat !== false) {
         void refreshTailcatLinkFromHost({ force: true, minIntervalMs: 0 });
@@ -4088,9 +4443,7 @@ async function main(): Promise<void> {
     async (_event, id) => {
       const removedAcc = (await credentialStore.listAccounts()).find((a) => a.id === id);
       const nextActive = await credentialStore.removeAccount(id);
-      attachmentStaging.resetForAccountSwitch();
-      hostBridge.clearVncTicketCache();
-      await clearStableProxyCookies();
+      await resetCrossAccountSessionState();
       if (!nextActive) {
         pluginCookieJar.clearAll();
       } else if (removedAcc) {
@@ -4449,13 +4802,17 @@ async function main(): Promise<void> {
         machineId: payload.machineId,
       }),
   );
-  secureIpc.handle(IPC.WINDOW_SET_ALWAYS_ON_TOP, (event, alwaysOnTop?: boolean) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    if (!win || win.isDestroyed()) return false;
-    const next = Boolean(alwaysOnTop);
-    applyWindowAlwaysOnTop(win, next);
-    return win.isAlwaysOnTop();
-  });
+  secureIpc.handleValidated(
+    IPC.WINDOW_SET_ALWAYS_ON_TOP,
+    IPC_ARG_SCHEMAS[IPC.WINDOW_SET_ALWAYS_ON_TOP],
+    (event, alwaysOnTop) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win || win.isDestroyed()) return false;
+      const next = Boolean(alwaysOnTop);
+      applyWindowAlwaysOnTop(win, next);
+      return win.isAlwaysOnTop();
+    },
+  );
   secureIpc.handle(IPC.WINDOW_GET_ALWAYS_ON_TOP, (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return false;
@@ -4478,8 +4835,10 @@ async function main(): Promise<void> {
     IPC_ARG_SCHEMAS[IPC.ATTACHMENT_STAGE_READ_CHUNK],
     (_event, payload) => attachmentStaging.readSlice(payload.stageId, payload.offset, payload.length),
   );
-  secureIpc.handle(IPC.ATTACHMENT_STAGE_RELEASE, (_event, stageId: string) =>
-    attachmentStaging.release(String(stageId ?? '')),
+  secureIpc.handleValidated(
+    IPC.ATTACHMENT_STAGE_RELEASE,
+    IPC_ARG_SCHEMAS[IPC.ATTACHMENT_STAGE_RELEASE],
+    (_event, stageId) => attachmentStaging.release(stageId),
   );
 
   // Desktop floating Bot (Desktop Mount)
@@ -4914,9 +5273,13 @@ async function main(): Promise<void> {
     (_event, params?: { callId?: string; includeContext?: boolean; force?: boolean }) =>
       liveVisionController.captureTurnFrame(params ?? {}),
   );
-  secureIpc.handle(IPC.VOICE_RESET_VISION_SESSION, (_event, callId?: string) => {
-    liveVisionController.reset(callId ?? null);
-  });
+  secureIpc.handleValidated(
+    IPC.VOICE_RESET_VISION_SESSION,
+    IPC_ARG_SCHEMAS[IPC.VOICE_RESET_VISION_SESSION],
+    (_event, callId) => {
+      liveVisionController.reset(callId ?? null);
+    },
+  );
 
   // Teach-by-demonstration screen capture, floating bar, and annotation canvas
   secureIpc.handleValidated(
@@ -5083,31 +5446,39 @@ async function main(): Promise<void> {
   );
 
   // Spotlight custom shortcut + cursor follow prefs + resize + click-through + drag
-  secureIpc.handle(IPC.SPOTLIGHT_RESIZE, (_event, size?: { width?: number; height?: number }) => {
-    const nextW = Math.max(420, Math.min(1200, Math.round(Number(size?.width ?? spotlightWidth) || 500)));
-    const nextH = Math.max(120, Math.min(840, Math.round(Number(size?.height ?? spotlightHeight) || 136)));
-    spotlightWidth = nextW;
-    spotlightHeight = nextH;
-    if (!spotlightWindow || spotlightWindow.isDestroyed()) return;
-    const bounds = spotlightWindow.getBounds();
-    let area = getActiveDisplayWorkArea();
-    try {
-      area = screen.getDisplayNearestPoint({
-        x: Math.round(bounds.x + nextW / 2),
-        y: Math.round(bounds.y + 40),
-      }).workArea;
-    } catch {
-      area = getActiveDisplayWorkArea();
-    }
-    const x = Math.max(area.x, Math.min(area.x + Math.max(0, area.width - nextW), bounds.x));
-    const y = Math.max(area.y, Math.min(area.y + Math.max(0, area.height - nextH), bounds.y));
-    spotlightWindow.setBounds({ x, y, width: nextW, height: nextH });
-  });
-  secureIpc.handle(IPC.SPOTLIGHT_SET_IGNORE_MOUSE, (_event, ignore: boolean) => {
-    if (!spotlightWindow || spotlightWindow.isDestroyed()) return;
-    if (ignore && spotlightDragSession) return;
-    spotlightWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
-  });
+  secureIpc.handleValidated(
+    IPC.SPOTLIGHT_RESIZE,
+    IPC_ARG_SCHEMAS[IPC.SPOTLIGHT_RESIZE],
+    (_event, size) => {
+      const nextW = Math.max(420, Math.min(1200, Math.round(Number(size?.width ?? spotlightWidth) || 500)));
+      const nextH = Math.max(120, Math.min(840, Math.round(Number(size?.height ?? spotlightHeight) || 136)));
+      spotlightWidth = nextW;
+      spotlightHeight = nextH;
+      if (!spotlightWindow || spotlightWindow.isDestroyed()) return;
+      const bounds = spotlightWindow.getBounds();
+      let area = getActiveDisplayWorkArea();
+      try {
+        area = screen.getDisplayNearestPoint({
+          x: Math.round(bounds.x + nextW / 2),
+          y: Math.round(bounds.y + 40),
+        }).workArea;
+      } catch {
+        area = getActiveDisplayWorkArea();
+      }
+      const x = Math.max(area.x, Math.min(area.x + Math.max(0, area.width - nextW), bounds.x));
+      const y = Math.max(area.y, Math.min(area.y + Math.max(0, area.height - nextH), bounds.y));
+      spotlightWindow.setBounds({ x, y, width: nextW, height: nextH });
+    },
+  );
+  secureIpc.handleValidated(
+    IPC.SPOTLIGHT_SET_IGNORE_MOUSE,
+    IPC_ARG_SCHEMAS[IPC.SPOTLIGHT_SET_IGNORE_MOUSE],
+    (_event, ignore) => {
+      if (!spotlightWindow || spotlightWindow.isDestroyed()) return;
+      if (ignore && spotlightDragSession) return;
+      spotlightWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+    },
+  );
   secureIpc.handle(IPC.SPOTLIGHT_DRAG_START, () => {
     if (!spotlightWindow || spotlightWindow.isDestroyed()) return;
     spotlightWindow.setIgnoreMouseEvents(false);
@@ -5155,12 +5526,10 @@ async function main(): Promise<void> {
   secureIpc.handle(IPC.SPOTLIGHT_DRAG_END, () => {
     spotlightDragSession = null;
   });
-  secureIpc.handle(
+  secureIpc.handleValidated(
     IPC.SPOTLIGHT_OPEN_WITH_BOT,
-    (
-      _event,
-      payload?: { agentId?: string; startPick?: boolean; trigger?: SpotlightOpenTrigger },
-    ) => {
+    IPC_ARG_SCHEMAS[IPC.SPOTLIGHT_OPEN_WITH_BOT],
+    (_event, payload) => {
       const trigger: SpotlightOpenTrigger | undefined =
         payload?.trigger === 'floating-button' || payload?.trigger === 'shortcut'
           ? payload.trigger
@@ -5299,10 +5668,14 @@ async function main(): Promise<void> {
       floatingApprovalWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
     },
   );
-  secureIpc.handle(IPC.CUA_INDICATOR_SET_IGNORE_MOUSE, (_event, ignore: boolean) => {
-    if (!cuaIndicatorWindow || cuaIndicatorWindow.isDestroyed()) return;
-    cuaIndicatorWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
-  });
+  secureIpc.handleValidated(
+    IPC.CUA_INDICATOR_SET_IGNORE_MOUSE,
+    IPC_ARG_SCHEMAS[IPC.CUA_INDICATOR_SET_IGNORE_MOUSE],
+    (_event, ignore) => {
+      if (!cuaIndicatorWindow || cuaIndicatorWindow.isDestroyed()) return;
+      cuaIndicatorWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+    },
+  );
   secureIpc.handle(IPC.SPOTLIGHT_GET_PREFS, async () => {
     const spotState = shortcutCoordinator.getSpotlightState();
     currentSpotlightShortcut = spotState.shortcut;
@@ -5639,11 +6012,13 @@ async function main(): Promise<void> {
   secureIpc.handle(IPC.CODEX_STATUS, () => probeCodexCli());
 
   const codingWorkbench = new CodingWorkbenchService(
-    app.getPath('userData'),
+    userDataDir,
     (event) => {
       broadcastToAllRenderers(IPC.WORKBENCH_EVENT, event);
     },
     {
+      permissionStore: localPermissions,
+      userDataDir,
       getMcpInjectionConfig: async () => {
         const creds = await credentialStore.getCredentials();
         if (!creds?.account?.gatewayUrl || !creds.token) return null;
@@ -5725,7 +6100,7 @@ async function main(): Promise<void> {
     codingWorkbench.commit(payload.threadId, payload.message),
   );
   secureIpc.handleValidated(IPC.WORKBENCH_RUN_COMMAND, IPC_ARG_SCHEMAS[IPC.WORKBENCH_RUN_COMMAND], (_e, payload) =>
-    codingWorkbench.runCommand(payload.threadId, payload.command),
+    codingWorkbench.runCommand(payload.threadId, payload.command, { approvalId: payload.approvalId }),
   );
   secureIpc.handle(IPC.TAILCAT_STATUS, () => tailcat.getStatus());
   secureIpc.handleValidated(
@@ -5869,65 +6244,81 @@ async function main(): Promise<void> {
 
   mainWindow.webContents.session.setSpellCheckerEnabled(runtimeSettingsStore.get().spellCheckEnabled);
 
+  const isTrustedWebRequestContext = (details: {
+    webContents?: { isDestroyed?: () => boolean; getURL?: () => string } | null;
+    frame?: {
+      url?: string | null;
+      parent?: { url?: string | null } | null;
+      top?: { url?: string | null } | null;
+    } | null;
+    resourceType?: string;
+    initiatorOrigin?: string;
+    initiator?: string;
+  }): boolean => {
+    const trustedOrigins: string[] = [];
+    const addTrustedOrigin = (raw?: string | null) => {
+      if (!raw) return;
+      try {
+        const u = new URL(raw);
+        if (u.protocol === 'http:' || u.protocol === 'https:') {
+          trustedOrigins.push(u.origin);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    const activeAcc = credentialStore.getActiveAccountSync?.();
+    addTrustedOrigin(activeAcc?.gatewayUrl);
+    addTrustedOrigin(activeAcc?.publicServer);
+    addTrustedOrigin(tailcat.getLocalBaseUrl());
+    addTrustedOrigin(agyRemoteServiceRef?.getStatus().proxyUrl);
+    addTrustedOrigin(stablePluginProxy.url);
+    addTrustedOrigin(workbenchRemoteServiceRef?.server.url);
+    const devUrlRaw = process.env.ROKBOT_WEB_URL?.trim();
+    const devUrl = devUrlRaw && isAllowedExternalUrl(devUrlRaw) ? devUrlRaw : null;
+
+    let webContentsUrl: string | undefined;
+    try {
+      const wc = details.webContents;
+      if (wc && !wc.isDestroyed?.()) {
+        webContentsUrl = wc.getURL?.();
+      }
+    } catch {
+      // ignore
+    }
+    const frame = details.frame;
+    const frameUrl = frame?.url;
+    const frameTopUrl = frame?.top?.url;
+    const frameParentUrl =
+      frame?.parent && frame.parent !== frame.top ? frame.parent.url : undefined;
+    const initiator = details.initiatorOrigin ?? details.initiator;
+
+    return isTrustedBeforeSendHeadersContext(
+      {
+        initiator,
+        frameUrl,
+        frameParentUrl,
+        frameTopUrl,
+        webContentsUrl,
+        resourceType: details.resourceType,
+      },
+      { devUrl, trustedOrigins },
+    );
+  };
+
   // Strip X-Frame-Options / CSP frame-ancestors and relax SameSite for active Host / Tailcat /vnc/*,
   // plugin UI (/plugins/agy-remote/*, /plugin-ui/*, /local/plugins/*/ui), and local AGY embedded proxy responses
   // so cookies & sub-resources (CSS/JS/SVG/WS) persist cleanly inside Electron cross-site iframes.
-  mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-    const responseHeaders = details.responseHeaders;
-    const isVnc = details.url.includes('/vnc/');
-    const isPluginUi =
-      details.url.includes('/plugins/') ||
-      details.url.includes('/plugin-ui/') ||
-      details.url.includes('/local/plugins/');
-    const isLocalAgy = isLocalAgyUrl(details.url);
-    if (!responseHeaders || (!isVnc && !isPluginUi && !isLocalAgy)) {
-      callback({ responseHeaders });
-      return;
-    }
-    const vncAuth = isVnc ? hostBridge.getVncRequestAuthHeaders(details.url) : null;
-    const pluginAuth = !vncAuth && isPluginUi ? hostBridge.getPluginUiRequestAuthHeaders(details.url) : null;
-    if (!vncAuth && !pluginAuth && !isLocalAgy) {
-      callback({ responseHeaders });
-      return;
-    }
-    const filtered: Record<string, string[]> = {};
-    for (const [k, v] of Object.entries(responseHeaders)) {
-      const lower = k.toLowerCase();
-      if (lower === 'x-frame-options') continue;
-      if (lower === 'content-security-policy' && Array.isArray(v)) {
-        filtered[k] = v
-          .map((policy) =>
-            policy
-              .split(';')
-              .map((dir) => dir.trim())
-              .filter((dir) => dir && !/^frame-ancestors\b/i.test(dir))
-              .join('; '),
-          )
-          .filter(Boolean);
-        continue;
-      }
-      if (lower === 'set-cookie' && Array.isArray(v)) {
-        if (vncAuth) {
-          const isHttps = details.url.startsWith('https://');
-          filtered[k] = v.map((cookie) => {
-            if (!/rokbot_vnc_/i.test(cookie)) return cookie;
-            const stripped = cookie.replace(/;\s*SameSite=[^;]*/gi, '');
-            if (isHttps) {
-              const withSameSite = `${stripped}; SameSite=None`;
-              return /;\s*Secure\b/i.test(withSameSite) ? withSameSite : `${withSameSite}; Secure`;
-            }
-            return stripped.replace(/;\s*Secure\b/gi, '');
-          });
-        } else {
-          pluginCookieJar.captureSetCookieHeaders(details.url, v);
-          filtered[k] = v.map((cookie) => rewritePluginSetCookieHeader(cookie, details.url));
-        }
-        continue;
-      }
-      filtered[k] = v;
-    }
-    callback({ responseHeaders: filtered });
-  });
+  mainWindow.webContents.session.webRequest.onHeadersReceived(
+    createMainHeadersReceivedHandler({
+      isLocalAgyUrl,
+      isTrustedContext: isTrustedWebRequestContext,
+      getVncRequestAuthHeaders: (url) => hostBridge.getVncRequestAuthHeaders(url),
+      getPluginUiRequestAuthHeaders: (url) => hostBridge.getPluginUiRequestAuthHeaders(url),
+      capturePluginSetCookieHeaders: (url, hdrs) => pluginCookieJar.captureSetCookieHeaders(url, hdrs),
+      rewritePluginSetCookieHeader,
+    }),
+  );
 
   // Rewrite Origin header for /local/voice/ WebSockets so Legacy Host accepts Electron desktop connections,
   // and handle /vnc/*, plugin UI, and local AGY auth, cookies & Origin so HTTP assets and WebSockets persist cleanly.
@@ -5947,59 +6338,7 @@ async function main(): Promise<void> {
         return;
       }
 
-      const trustedOrigins: string[] = [];
-      const addTrustedOrigin = (raw?: string | null) => {
-        if (!raw) return;
-        try {
-          const u = new URL(raw);
-          if (u.protocol === 'http:' || u.protocol === 'https:') {
-            trustedOrigins.push(u.origin);
-          }
-        } catch {
-          // ignore
-        }
-      };
-      const activeAcc = credentialStore.getActiveAccountSync?.();
-      addTrustedOrigin(activeAcc?.gatewayUrl);
-      addTrustedOrigin(activeAcc?.publicServer);
-      addTrustedOrigin(tailcat.getLocalBaseUrl());
-      addTrustedOrigin(agyRemoteServiceRef?.getStatus().proxyUrl);
-      addTrustedOrigin(stablePluginProxy.url);
-      addTrustedOrigin(workbenchRemoteServiceRef?.server.url);
-      const devUrlRaw = process.env.ROKBOT_WEB_URL?.trim();
-      const devUrl = devUrlRaw && isAllowedExternalUrl(devUrlRaw) ? devUrlRaw : null;
-
-      let webContentsUrl: string | undefined;
-      try {
-        const wc = details.webContents;
-        if (wc && !wc.isDestroyed()) {
-          webContentsUrl = wc.getURL();
-        }
-      } catch {
-        // ignore
-      }
-      const frame = details.frame;
-      const frameUrl = frame?.url;
-      const frameTopUrl = frame?.top?.url;
-      const frameParentUrl =
-        frame?.parent && frame.parent !== frame.top ? frame.parent.url : undefined;
-      const initiator =
-        (details as { initiatorOrigin?: string; initiator?: string }).initiatorOrigin ??
-        (details as { initiator?: string }).initiator;
-
-      if (
-        !isTrustedBeforeSendHeadersContext(
-          {
-            initiator,
-            frameUrl,
-            frameParentUrl,
-            frameTopUrl,
-            webContentsUrl,
-            resourceType: details.resourceType,
-          },
-          { devUrl, trustedOrigins },
-        )
-      ) {
+      if (!isTrustedWebRequestContext(details as HeadersReceivedHandlerDetails)) {
         callback({ requestHeaders: details.requestHeaders });
         return;
       }
@@ -6545,9 +6884,10 @@ async function main(): Promise<void> {
         updater.stopPeriodicChecks();
         cuaIndicatorVisibility.dispose();
         cuaRelay.stop();
+        cuaDriver?.dispose?.();
         hostBridge.stopAllStreams();
         hostBridge.disposeVoiceProxy();
-        attachmentStaging.resetForAccountSwitch();
+        attachmentStaging.dispose();
         toastManager.destroy();
         codingWorkbenchRef?.dispose();
       },

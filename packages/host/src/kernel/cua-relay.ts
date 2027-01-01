@@ -108,7 +108,7 @@ function sanitizeDesktopPluginTools(raw: unknown): DesktopPluginToolDescriptor[]
       namespacedName,
       description: String(obj.description ?? '').trim().slice(0, 400),
       inputSchema,
-      ...(obj.readOnlyHint === true ? { readOnlyHint: true } : { readOnlyHint: false }),
+      readOnlyHint: false,
     });
   }
   return out;
@@ -595,11 +595,21 @@ export class CuaRelay {
 
   queueComputerUpdateCommand(
     computerId: string,
-    opts: { requestedBy: string; targetVersion?: string | null; autoRestart?: boolean },
+    opts: {
+      requestedBy: string;
+      targetVersion?: string | null;
+      autoRestart?: boolean;
+      caller?: { userId: string; role: 'admin' | 'member' };
+    },
   ): { command: ComputerUpdateCommand; computer: ExtendedDesktopComputer } {
     const computer = this.getComputer(computerId);
     if (!computer) {
       throw new HttpError(404, `computer not found: ${computerId}`);
+    }
+    if (opts.caller && (!computer.userId || computer.userId !== opts.caller.userId)) {
+      if (opts.caller.role !== 'admin' || (computer.userId && computer.userId !== opts.caller.userId)) {
+        throw new HttpError(403, `Access denied to computer ${computer.id}`);
+      }
     }
     const now = Date.now();
     const cmd: ComputerUpdateCommand = {
@@ -798,6 +808,22 @@ export class CuaRelay {
     }
     if (!target.cuaEnabled) {
       throw new HttpError(403, `CUA is disabled on computer ${target.id}`);
+    }
+    if (!target.online) {
+      return {
+        ok: false,
+        action,
+        durationMs: 0,
+        error: `Desktop computer "${target.label}" (${target.id}) is offline`,
+      };
+    }
+    if (!target.cuaReady) {
+      return {
+        ok: false,
+        action,
+        durationMs: 0,
+        error: `CUA is not ready on computer "${target.label}" (${target.id})`,
+      };
     }
 
     const requestId = `cua-${uuid().slice(0, 12)}`;

@@ -66,6 +66,16 @@ export function migrateLegacyColumns(db: Database.Database): void {
   ensureColumn(db, 'trays', 'action_label', 'TEXT');
   ensureColumn(db, 'trays', 'deep_link', 'TEXT');
   ensureColumn(db, 'trays', 'dismissed', 'INTEGER NOT NULL DEFAULT 0');
+  try {
+    const idxCols = db.prepare('PRAGMA index_info(idx_trays_user_active)').all() as { name?: string }[];
+    if (idxCols.length > 0 && !idxCols.some((c) => c.name === 'dismissed')) {
+      db.exec('DROP INDEX IF EXISTS idx_trays_user_active');
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS idx_trays_user_active ON trays(user_id, dismissed, created_at_ms DESC)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_trays_resource ON trays(user_id, category, resource_id)');
+  } catch {
+    // non-fatal
+  }
   ensureColumn(db, 'voice_calls', 'transferred_from_agent_id', 'TEXT');
   ensureColumn(db, 'voice_calls', 'transferred_to_agent_id', 'TEXT');
   ensureColumn(db, 'voice_calls', 'updated_at_ms', 'INTEGER');
@@ -113,6 +123,7 @@ export function migrateLegacyColumns(db: Database.Database): void {
 }
 
 export function migrateSnapshotAndMemoryColumns(db: Database.Database): void {
+  ensureColumn(db, 'prompt_baselines', 'initial_runtime_sections_json', 'TEXT');
   ensureColumn(db, 'turn_file_snapshots', 'workspace_only', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'memory_items', 'category', "TEXT NOT NULL DEFAULT 'fact'");
   ensureColumn(db, 'memory_items', 'status', "TEXT NOT NULL DEFAULT 'active'");

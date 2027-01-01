@@ -107,6 +107,7 @@ describe('Wave 42A: MCP, Admin routes, Updates, and CLI hardening', () => {
     const tarBuf = buildTarGz([
       { name: 'package.json', content: JSON.stringify({ name: '@rokbot/host', version: '2.0.0', dependencies: { chalk: '^5.0.0' } }) },
       { name: 'dist/cli.standalone.mjs', content: 'console.log("ok");\n' },
+      { name: 'dist/doc-extract-worker.mjs', content: '// worker\n' },
     ]);
     const validSha = createHash('sha256').update(tarBuf).digest('hex');
 

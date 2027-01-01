@@ -154,8 +154,10 @@ export class McpTransport {
     return createPinnedFetch(addresses) as FetchLike;
   }
 
-  private getMcpSessionKey(connectorId: string, accountId?: string): string {
-    return accountId ? `${connectorId}::${accountId}` : connectorId;
+  private getMcpSessionKey(connectorId: string, accountId?: string, agentId?: string): string {
+    const base = accountId ? `${connectorId}::${accountId}` : connectorId;
+    // A stateful MCP server keeps per-bot state; one session per bot keeps bots apart.
+    return agentId ? `${base}::agent:${agentId}` : base;
   }
 
   private abortLegacySseHandshakes(sessionKey: string): void {
@@ -226,12 +228,18 @@ export class McpTransport {
       sessionKey?: string;
       suppressConnectorAuth?: boolean;
       disableUnscopedAccountFallback?: boolean;
+      agentId?: string;
     },
   ): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
     };
+    if (opts?.agentId) {
+      // Which bot is calling: lets an MCP server (or a gateway in front of it)
+      // apply per-bot access rules, quotas and audit.
+      headers['X-RokBot-Agent-Id'] = opts.agentId;
+    }
     const sessionId = this.mcpSessions.get(opts?.sessionKey ?? connectorId);
     if (sessionId) {
       headers['Mcp-Session-Id'] = sessionId;
@@ -531,6 +539,8 @@ export class McpTransport {
       signal?: AbortSignal;
       timeoutMs?: number;
       isPerAccountEndpoint?: boolean;
+      /** Calling bot (agent) id; enables per-bot MCP sessions and the identity header. */
+      agentId?: string;
     },
   ): Promise<unknown> {
     if (opts?.signal?.aborted) {
@@ -554,7 +564,7 @@ export class McpTransport {
       throw new HttpError(403, err instanceof Error ? err.message : 'MCP endpoint blocked by SSRF guard');
     }
 
-    const sessionKey = this.getMcpSessionKey(connectorId, opts?.accountId);
+    const sessionKey = this.getMcpSessionKey(connectorId, opts?.accountId, opts?.agentId);
 
     let tokenOverride = opts?.overrideToken;
     if (opts?.accountId && opts?.userId && this.oauth && !opts.retriedAuth) {
@@ -632,6 +642,7 @@ export class McpTransport {
       sessionKey,
       suppressConnectorAuth: opts?.suppressConnectorAuth,
       disableUnscopedAccountFallback: opts?.disableUnscopedAccountFallback,
+      agentId: opts?.agentId,
     });
     const rpcId = uuid();
     const body = JSON.stringify({
@@ -901,6 +912,7 @@ export class McpTransport {
       disableUnscopedAccountFallback?: boolean;
       signal?: AbortSignal;
       timeoutMs?: number;
+      agentId?: string;
     },
   ): Promise<unknown> {
     if (conn.kind === 'stdio') {
@@ -924,6 +936,7 @@ export class McpTransport {
       disableUnscopedAccountFallback: opts?.disableUnscopedAccountFallback,
       signal: opts?.signal,
       timeoutMs: opts?.timeoutMs,
+      agentId: opts?.agentId,
     });
   }
 }

@@ -31,7 +31,7 @@ struct ReplyToOutboxTests {
     ) throws -> (AppSessionViewModel, RokBotHTTPClient) {
         let transport = MockTransport(handler: handler)
         let client = RokBotHTTPClient(
-            baseURL: URL(string: "http://127.0.0.1:18990"),
+            baseURL: URL(string: "http://rokbot-unit-test.invalid"),
             token: String(repeating: "7", count: 32),
             transport: transport
         )
@@ -49,7 +49,7 @@ struct ReplyToOutboxTests {
         let (session, _) = try makeSession { req in
             switch (req.httpMethod, req.url?.path) {
             case ("POST", "/connect/login"):
-                return (200, [:], Data(#"{"deviceId":"dev-1","token":"tok-1","gatewayUrl":"http://127.0.0.1:18990","notificationUrl":"http://127.0.0.1:18990/notifications/events"}"#.utf8))
+                return (200, [:], Data(#"{"deviceId":"dev-1","token":"tok-1","gatewayUrl":"http://rokbot-unit-test.invalid","notificationUrl":"http://rokbot-unit-test.invalid/notifications/events"}"#.utf8))
             case ("POST", "/api/promptAcceptanceStatus"):
                 return (404, [:], Data(#"{"error":"not found"}"#.utf8))
             case ("POST", "/api/sendPrompt"):
@@ -63,7 +63,7 @@ struct ReplyToOutboxTests {
                 return (200, [:], Data("{}".utf8))
             }
         }
-        try await session.login(hostURLString: "http://127.0.0.1:18990", username: "admin", password: "pw", preferTailcat: false)
+        try await session.login(hostURLString: "http://rokbot-unit-test.invalid", username: "admin", password: "pw", preferTailcat: false)
 
         let item = OutboxItem(
             agentId: "bot-r",

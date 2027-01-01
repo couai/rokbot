@@ -120,11 +120,11 @@ export type LocalStatusResponse = z.infer<typeof LocalStatusResponseSchema>;
 export const PushConfigSchema = z.object({
   provider: PushProviderSchema,
   apnsToken: z.string().optional(),
-  barkUrl: z.string().url().optional(),
+  barkUrl: httpUrlSchema.optional(),
   fcmToken: z.string().optional(),
-  ntfyUrl: z.string().url().optional(),
-  endpoint: z.string().url().optional(),
-  webhookUrl: z.string().url().optional(),
+  ntfyUrl: httpUrlSchema.optional(),
+  endpoint: httpUrlSchema.optional(),
+  webhookUrl: httpUrlSchema.optional(),
 }).passthrough();
 export type PushConfig = z.infer<typeof PushConfigSchema>;
 
@@ -208,7 +208,7 @@ export const UserDevicesListResponseSchema = z.object({
 export type UserDevicesListResponse = z.infer<typeof UserDevicesListResponseSchema>;
 
 export const ChangePasswordRequestSchema = z.object({
-  currentPassword: z.string().min(1),
+  currentPassword: z.string().min(1).max(128),
   newPassword: z.string().min(4).max(128),
   revokeOtherDevices: z.boolean().optional(),
 });

@@ -29,6 +29,7 @@ export function observeToolPolicyRevision(db: Database.Database): () => string {
     'users', 'agents', 'group_members', 'proactive_configs', 'host_settings',
     'bot_tool_permissions', 'model_config', 'model_oauth_accounts', 'skills',
     'skill_revisions', 'connectors', 'connector_accounts', 'plugins', 'boxes',
+    'agent_goals', 'agent_plans',
   ];
   // updateAgentFields writes the entire record, even for progress heartbeats.
   const agentFields = [

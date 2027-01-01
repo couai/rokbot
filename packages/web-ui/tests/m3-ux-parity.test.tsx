@@ -635,7 +635,7 @@ describe('Milestone M3c — Deep R3 UX Alignment', () => {
       await userEvent.click(screen.getByTestId('computer-key-enter'));
       expect(postMessageMock).toHaveBeenCalledWith(
         expect.objectContaining({ rokbotVncCmd: 'sendKey', key: 'Enter' }),
-        '*',
+        'http://127.0.0.1:18990',
       );
     } finally {
       api.transport.resolveVncUrl = origResolve;

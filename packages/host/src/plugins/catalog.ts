@@ -833,7 +833,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       zh: '零服务端代码的声明式插件示例：基于 plugin_state 持久化每个 Bot 的私有便签。',
       en: 'Zero-code declarative plugin example storing per-Bot notes in isolated plugin_state.',
     },
-    version: '1.0.0',
+    version: '1.1.0',
     author: 'RokBot',
     category: 'productivity',
     icon: 'sticky-note',
@@ -861,14 +861,14 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
     ],
     tools: [
       {
-        name: 'notes_list',
+        name: 'agent_notes_list',
         description: 'List saved notes for the current Bot.',
         readOnlyHint: true,
         parameters: { type: 'object', properties: {} },
         handler: { op: 'state.get', key: 'notes', scope: 'agent' },
       },
       {
-        name: 'notes_add',
+        name: 'agent_notes_add',
         description: "Append a note to the current Bot's persistent notes list.",
         readOnlyHint: false,
         parameters: {
@@ -882,7 +882,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
         handler: { op: 'state.append', key: 'notes', scope: 'agent', maxItems: 200 },
       },
       {
-        name: 'notes_remove',
+        name: 'agent_notes_remove',
         description: "Remove a note by id or index from the current Bot's notes list.",
         readOnlyHint: false,
         parameters: {

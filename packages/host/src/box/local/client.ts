@@ -15,7 +15,7 @@ import {
   startExecStream,
 } from './exec.js';
 import * as files from './files.js';
-import { buildChildEnv, prepareExec } from './launch.js';
+import { buildChildEnv, buildChildEnvAsync, prepareExec, prepareExecAsync } from './launch.js';
 import {
   assertNotProtectedHostPath,
   assertWithinAllowedRoots,
@@ -23,6 +23,7 @@ import {
   initializeHostPaths,
   probePathAccess,
   resolveCandidatePath,
+  resolveCandidatePathAsync,
   resolveLongestExistingRealPath,
   resolveLongestExistingRealPathAsync,
   resolveWorkspaceFile,
@@ -33,6 +34,7 @@ import { keySequence, mouseAction } from './window-actions.js';
 
 export class HostLocalBoxClient implements BoxClientLike {
   private readonly runningExecs = new Map<string, ChildProcess>();
+  private readonly pendingLaunches = new Map<string, { cancelled: boolean }>();
   readonly workspaceRealRoot: string;
   private readonly allowedRoots: string[];
   private readonly blockedPaths: string[];
@@ -158,7 +160,7 @@ export class HostLocalBoxClient implements BoxClientLike {
   }
 
   async resolvePathAsync(inputPath: string): Promise<string> {
-    const candidate = resolveCandidatePath(this.cfg, this.allowedRoots, inputPath);
+    const candidate = await resolveCandidatePathAsync(this.cfg, this.allowedRoots, inputPath);
     return this.checkPathAsync(candidate, inputPath.trim());
   }
 
@@ -193,6 +195,10 @@ export class HostLocalBoxClient implements BoxClientLike {
     return buildChildEnv(this.cfg, (p) => this.resolvePath(p), extra, confined);
   }
 
+  private buildChildEnvAsync(extra: Record<string, string> | undefined, confined: boolean): Promise<NodeJS.ProcessEnv> {
+    return buildChildEnvAsync(this.cfg, (p) => this.resolvePathAsync(p), extra, confined);
+  }
+
   /** All local launches, including managed jobs, use the same roots, environment and OS policy. */
   prepareExec(req: BoxdExecRequest, opts: { managed?: boolean } = {}) {
     return prepareExec({
@@ -201,6 +207,16 @@ export class HostLocalBoxClient implements BoxClientLike {
       blockedPaths: this.blockedPaths,
       resolvePath: (p) => this.resolvePath(p),
       buildChildEnv: (extra, confined) => this.buildChildEnv(extra, confined),
+    }, req, opts);
+  }
+
+  prepareExecAsync(req: BoxdExecRequest, opts: { managed?: boolean } = {}) {
+    return prepareExecAsync({
+      cfg: this.cfg,
+      allowedRoots: this.allowedRoots,
+      blockedPaths: this.blockedPaths,
+      resolvePathAsync: (p) => this.resolvePathAsync(p),
+      buildChildEnvAsync: (extra, confined) => this.buildChildEnvAsync(extra, confined),
     }, req, opts);
   }
 
@@ -236,75 +252,146 @@ export class HostLocalBoxClient implements BoxClientLike {
   async exec(req: BoxdExecRequest, signal?: AbortSignal): Promise<BoxdExecResult> {
     this.assertAvailable();
     const id = req.id?.trim() || `hexec-${uuid().slice(0, 12)}`;
+    if (this.pendingLaunches.has(id) || this.runningExecs.has(id)) {
+      throw new BoxdError(409, 'conflict', `Exec ID already active: ${id}`);
+    }
     const started = Date.now();
     const timeoutMs = clampExecTimeoutMs(req.timeoutMs);
     const maxOutputBytes = clampExecMaxOutputBytes(req.maxOutputBytes);
 
-    const earlyResult = preflightExec(req, signal, id, started);
-    if (earlyResult) return earlyResult;
-    return await runExec(req, signal, {
-      id,
-      started,
-      timeoutMs,
-      maxOutputBytes,
-      command: this.prepareExec(req),
-      runningExecs: this.runningExecs,
-      notifyIdle: () => this.notifyIdle(),
-    });
+    this.pendingOperations += 1;
+    const launch = { cancelled: false };
+    this.pendingLaunches.set(id, launch);
+    try {
+      const earlyResult = preflightExec(req, signal, id, started);
+      if (earlyResult) return earlyResult;
+      const command = await this.prepareExecAsync(req);
+      if (launch.cancelled || signal?.aborted) {
+        return {
+          id,
+          stdout: '',
+          stderr: 'Cancelled',
+          stdoutBase64: false,
+          stderrBase64: false,
+          exitCode: -1,
+          signal: null,
+          timedOut: false,
+          cancelled: true,
+          truncated: false,
+          durationMs: Date.now() - started,
+        };
+      }
+      if (this.pendingLaunches.get(id) === launch) {
+        this.pendingLaunches.delete(id);
+      }
+      return await runExec(req, signal, {
+        id,
+        started,
+        timeoutMs,
+        maxOutputBytes,
+        command,
+        runningExecs: this.runningExecs,
+        notifyIdle: () => this.notifyIdle(),
+      });
+    } finally {
+      if (this.pendingLaunches.get(id) === launch) {
+        this.pendingLaunches.delete(id);
+      }
+      this.pendingOperations -= 1;
+      this.notifyIdle();
+    }
   }
 
   execStream(req: BoxdExecRequest, signal?: AbortSignal): AsyncIterable<Record<string, unknown>> {
     this.assertAvailable();
     const self = this;
     return (async function* () {
+      self.assertAvailable();
       const id = req.id?.trim() || `hexec-${uuid().slice(0, 12)}`;
-      const started = Date.now();
-      const timeoutMs = clampExecTimeoutMs(req.timeoutMs);
-      const maxOutputBytes = clampExecMaxOutputBytes(req.maxOutputBytes);
-
-      const earlyResult = preflightExec(req, signal, id, started);
-      if (earlyResult) {
-        yield { type: 'start', id, pid: 0 };
-        if (earlyResult.stderr) {
-          yield { type: 'stderr', data: Buffer.from(earlyResult.stderr, 'utf8').toString('base64') };
-        }
-        yield {
-          type: 'exit',
-          exitCode: earlyResult.exitCode,
-          signal: earlyResult.signal,
-          timedOut: earlyResult.timedOut,
-          cancelled: earlyResult.cancelled,
-          truncated: earlyResult.truncated,
-          durationMs: earlyResult.durationMs,
-        };
-        return;
+      if (self.pendingLaunches.has(id) || self.runningExecs.has(id)) {
+        throw new BoxdError(409, 'conflict', `Exec ID already active: ${id}`);
       }
-
-      const stream = startExecStream(req, signal, {
-        id,
-        started,
-        timeoutMs,
-        maxOutputBytes,
-        command: self.prepareExec(req),
-        runningExecs: self.runningExecs,
-        notifyIdle: () => self.notifyIdle(),
-      });
-
+      self.pendingOperations += 1;
+      const launch = { cancelled: false };
+      self.pendingLaunches.set(id, launch);
       try {
-        while (!stream.done || stream.queue.length > 0) {
-          if (stream.queue.length > 0) {
-            yield stream.queue.shift()!;
-          } else {
-            await stream.waitForEvent();
+        const started = Date.now();
+        const timeoutMs = clampExecTimeoutMs(req.timeoutMs);
+        const maxOutputBytes = clampExecMaxOutputBytes(req.maxOutputBytes);
+
+        const earlyResult = preflightExec(req, signal, id, started);
+        if (earlyResult) {
+          yield { type: 'start', id, pid: 0 };
+          if (earlyResult.stderr) {
+            yield { type: 'stderr', data: Buffer.from(earlyResult.stderr, 'utf8').toString('base64') };
           }
+          yield {
+            type: 'exit',
+            exitCode: earlyResult.exitCode,
+            signal: earlyResult.signal,
+            timedOut: earlyResult.timedOut,
+            cancelled: earlyResult.cancelled,
+            truncated: earlyResult.truncated,
+            durationMs: earlyResult.durationMs,
+          };
+          return;
+        }
+
+        const command = await self.prepareExecAsync(req);
+        if (launch.cancelled || signal?.aborted) {
+          yield { type: 'start', id, pid: 0 };
+          yield {
+            type: 'exit',
+            exitCode: -1,
+            signal: null,
+            timedOut: false,
+            cancelled: true,
+            truncated: false,
+            durationMs: Date.now() - started,
+          };
+          return;
+        }
+        if (self.pendingLaunches.get(id) === launch) {
+          self.pendingLaunches.delete(id);
+        }
+
+        const stream = startExecStream(req, signal, {
+          id,
+          started,
+          timeoutMs,
+          maxOutputBytes,
+          command,
+          runningExecs: self.runningExecs,
+          notifyIdle: () => self.notifyIdle(),
+        });
+
+        try {
+          while (!stream.done || stream.queue.length > 0) {
+            if (stream.queue.length > 0) {
+              yield stream.queue.shift()!;
+            } else {
+              await stream.waitForEvent();
+            }
+          }
+        } finally {
+          stream.close();
         }
       } finally {
-        stream.close();
+        if (self.pendingLaunches.get(id) === launch) {
+          self.pendingLaunches.delete(id);
+        }
+        self.pendingOperations -= 1;
+        self.notifyIdle();
       }
     })();
   }
 
   async cancelExec(id: string, signal: 'TERM' | 'KILL' = 'TERM'): Promise<{ ok: boolean }> {
+    const pending = this.pendingLaunches.get(id);
+    if (pending && !this.runningExecs.has(id)) {
+      pending.cancelled = true;
+      return { ok: true };
+    }
     return cancelExec(this.runningExecs, id, signal);
   }
 

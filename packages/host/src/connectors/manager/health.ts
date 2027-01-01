@@ -175,12 +175,15 @@ export async function checkConnectorHealth(
     ) {
       // Remote HTTP/SSE/Streamable-HTTP MCP discovery
       // Direct servers must use the same saved credentials for tests and calls.
+      const callerRole: 'admin' | 'member' = caller?.userId ? (caller.role === 'admin' ? 'admin' : 'member') : 'admin';
+      const suppressConnectorAuth = Boolean(caller?.userId && callerRole !== 'admin' && !conn.ownerUserId);
       const testAuth = isHttpMcp(conn.kind)
         ? caller?.userId
           ? {
               accountId: activeAcctForTest?.id,
               userId: caller.userId,
               overrideToken: testToken || undefined,
+              suppressConnectorAuth,
               disableUnscopedAccountFallback: true,
             }
           : undefined
@@ -189,7 +192,7 @@ export async function checkConnectorHealth(
             userId: caller?.userId,
             overrideToken: testToken || undefined,
             disableUnscopedAccountFallback: Boolean(caller?.userId || caller?.accountId),
-            suppressConnectorAuth: Boolean(caller?.userId && (caller.role ?? 'member') !== 'admin'),
+            suppressConnectorAuth,
           };
       try {
         await deps.mcp.jsonRpc(
@@ -341,7 +344,8 @@ export async function checkConnectorHealth(
       const active = accounts.find((a) => a.status === 'active');
       const hasCred = Boolean(
         active ||
-          ((!caller?.userId || caller.role === 'admin') && deps.accounts.hasDirectConnectorAuth(id)),
+          ((!caller?.userId || caller.role === 'admin' || conn.ownerUserId === caller.userId) &&
+            deps.accounts.hasDirectConnectorAuth(id)),
       );
       const now = Date.now();
       if (!hasCred) {

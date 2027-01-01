@@ -4,6 +4,7 @@ import { CODING_WORKBENCH_MOUNT_PREFIX, CODING_WORKBENCH_PLUGIN_ID } from '../co
 import { sanitizePanelHtml, type InstalledPluginRecord, type UiTicketEntry } from '../types.js';
 
 const UI_TICKET_TTL_MS = 5 * 60_000;
+export const MAX_UI_TICKETS = 1024;
 
 function escapeHtml(text: string): string {
   return text.replace(/[<>&"']/g, (ch) =>
@@ -15,6 +16,11 @@ export function issueUiTicket(tickets: Map<string, UiTicketEntry>, cleanId: stri
   const now = Date.now();
   for (const [k, v] of tickets.entries()) {
     if (v.expiresAtMs <= now) tickets.delete(k);
+  }
+  while (tickets.size >= MAX_UI_TICKETS) {
+    const oldestKey = tickets.keys().next().value;
+    if (oldestKey === undefined) break;
+    tickets.delete(oldestKey);
   }
 
   const ticket = newToken();

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import type { HostDatabase } from '../storage/db.js';
-import { extractDocumentText, isRichDocumentExtension } from '../util/doc-extract.js';
+import { extractDocumentText, extractDocumentTextAsync, isRichDocumentExtension } from '../util/doc-extract.js';
 import { HttpError, badRequest, forbidden, notFound } from '../util/http.js';
 import { sha256Hex, uuid } from '../util/ids.js';
 
@@ -894,6 +894,12 @@ export class AttachmentService {
   private invalidateResolvedCaches(resolved: string, safePathKey?: string, agentId?: string): void {
     if (safePathKey !== undefined) {
       this.safePathCache.delete(safePathKey);
+    } else {
+      for (const [k, v] of this.safePathCache) {
+        if (v.resolved === resolved) {
+          this.safePathCache.delete(k);
+        }
+      }
     }
     this.deleteCachedImageData(resolved);
     this.plainTextCache.delete(resolved);
@@ -1187,11 +1193,12 @@ export class AttachmentService {
       const entrySet = new Set(entries);
       for (const name of entries) {
         if (name.endsWith('.meta.json')) {
+          const stem = name.slice(0, -'.meta.json'.length);
+          if (this.isUploadStemActive(stem)) continue;
           const metaPath = path.join(this.stagingRoot, name);
           try {
             const st = fs.statSync(metaPath);
-            if (st.mtimeMs < cutoff) {
-              const stem = name.slice(0, -'.meta.json'.length);
+            if (st.mtimeMs < cutoff && !this.isUploadStemActive(stem)) {
               fs.rmSync(metaPath, { force: true });
               fs.rmSync(path.join(this.stagingRoot, `${stem}.part`), { force: true });
             }
@@ -1201,10 +1208,11 @@ export class AttachmentService {
         } else if (name.endsWith('.part')) {
           const stem = name.slice(0, -'.part'.length);
           if (entrySet.has(`${stem}.meta.json`)) continue;
+          if (this.isUploadStemActive(stem)) continue;
           const partPath = path.join(this.stagingRoot, name);
           try {
             const st = fs.statSync(partPath);
-            if (st.mtimeMs < cutoff) {
+            if (st.mtimeMs < cutoff && !this.isUploadStemActive(stem)) {
               fs.rmSync(partPath, { force: true });
             }
           } catch {
@@ -1217,7 +1225,15 @@ export class AttachmentService {
     }
   }
 
-  private async gcStaleUploadsAsync(): Promise<void> {
+  private isUploadStemActive(stem: string, excludeStem?: string): boolean {
+    if (excludeStem && stem === excludeStem) return true;
+    for (const key of this.uploadLocks.keys()) {
+      if (sha256Hex(Buffer.from(key, 'utf8')) === stem) return true;
+    }
+    return false;
+  }
+
+  private async gcStaleUploadsAsync(excludeStem?: string): Promise<void> {
     const now = Date.now();
     if (now - this.lastUploadGcMs < 60_000) return;
     this.lastUploadGcMs = now;
@@ -1228,11 +1244,12 @@ export class AttachmentService {
       const entrySet = new Set(entries);
       for (const name of entries) {
         if (name.endsWith('.meta.json')) {
+          const stem = name.slice(0, -'.meta.json'.length);
+          if (this.isUploadStemActive(stem, excludeStem)) continue;
           const metaPath = path.join(this.stagingRoot, name);
           try {
             const st = await fs.promises.stat(metaPath);
-            if (st.mtimeMs < cutoff) {
-              const stem = name.slice(0, -'.meta.json'.length);
+            if (st.mtimeMs < cutoff && !this.isUploadStemActive(stem, excludeStem)) {
               await fs.promises.rm(metaPath, { force: true });
               await fs.promises.rm(path.join(this.stagingRoot, `${stem}.part`), { force: true });
             }
@@ -1242,10 +1259,11 @@ export class AttachmentService {
         } else if (name.endsWith('.part')) {
           const stem = name.slice(0, -'.part'.length);
           if (entrySet.has(`${stem}.meta.json`)) continue;
+          if (this.isUploadStemActive(stem, excludeStem)) continue;
           const partPath = path.join(this.stagingRoot, name);
           try {
             const st = await fs.promises.stat(partPath);
-            if (st.mtimeMs < cutoff) {
+            if (st.mtimeMs < cutoff && !this.isUploadStemActive(stem, excludeStem)) {
               await fs.promises.rm(partPath, { force: true });
             }
           } catch {
@@ -1619,8 +1637,9 @@ export class AttachmentService {
   }): Promise<{ committedPath?: string }> {
     const { filename, doneKey } = this.validateChunkUploadParams(params);
     const { chunk } = params;
+    const callerStem = sha256Hex(Buffer.from(doneKey, 'utf8'));
 
-    await this.gcStaleUploadsAsync();
+    await this.gcStaleUploadsAsync(callerStem);
 
     return this.withUploadLock(doneKey, async () => {
       const completed = this.completedUploads.get(doneKey);
@@ -2121,7 +2140,7 @@ export class AttachmentService {
     if (process.platform !== 'darwin') return;
     try {
       const cleaned = rawPath.startsWith('file://') ? rawPath.slice(7) : rawPath;
-      const resolved = this.resolveSafeAgentPath(cleaned, expectedAgentId);
+      const resolved = await this.resolveSafeAgentPathAsync(cleaned, expectedAgentId);
       const ext = path.extname(resolved).toLowerCase().replace(/^\./, '');
       const mime = IMAGE_MIME[ext];
       if (mime !== 'image/heic' && mime !== 'image/heif') return;
@@ -2221,14 +2240,12 @@ export class AttachmentService {
     };
   }
 
-  private storeDocExtractCache(
+  private commitDocExtractCache(
     resolved: string,
     stat: fs.Stats,
-    fullBuf: Buffer,
-    isPdfMagic: boolean,
+    doc: { kind: 'text' | 'empty'; text: string; truncated: boolean } | null,
     maxBytes: number,
   ): { kind: 'text' | 'binary'; text: string; truncated: boolean; bytes: number } {
-    const doc = extractDocumentText(fullBuf, isPdfMagic ? 'magic-header.pdf' : resolved);
     const detachedText =
       doc && doc.kind === 'text' ? Buffer.from(doc.text, 'utf8').toString('utf8') : '';
     const entry =
@@ -2265,6 +2282,17 @@ export class AttachmentService {
     };
   }
 
+  private storeDocExtractCache(
+    resolved: string,
+    stat: fs.Stats,
+    fullBuf: Buffer,
+    isPdfMagic: boolean,
+    maxBytes: number,
+  ): { kind: 'text' | 'binary'; text: string; truncated: boolean; bytes: number } {
+    const doc = extractDocumentText(fullBuf, isPdfMagic ? 'magic-header.pdf' : resolved);
+    return this.commitDocExtractCache(resolved, stat, doc, maxBytes);
+  }
+
   private getCachedPlainText(
     resolved: string,
     stat: fs.Stats,
@@ -2283,8 +2311,8 @@ export class AttachmentService {
     }
     const probeEquivalent =
       (!cached.truncated && safeMaxBytes >= stat.size) ||
-      safeMaxBytes === cached.capBytes ||
-      (safeMaxBytes >= 8192 && cached.capBytes >= 8192);
+      safeMaxBytes <= cached.capBytes ||
+      (cached.capBytes >= 8192 && safeMaxBytes >= 8192);
     const withinCachedCap = !cached.truncated || safeMaxBytes <= cached.capBytes;
     if (!probeEquivalent || !withinCachedCap) {
       return null;
@@ -2512,9 +2540,15 @@ export class AttachmentService {
       if (cachedPlainBeforeOpen) return cachedPlainBeforeOpen;
     }
 
+    let stat: fs.Stats;
+    let isPdfMagic = false;
+    let docBuf: Buffer | null = null;
+    let plainBuf: Buffer | null = null;
+    let plainCap = 0;
+
     const handle = await openNoFollowReadAsync(resolved, 'attachment not found');
     try {
-      const stat = await handle.stat();
+      stat = await handle.stat();
       if (!stat.isFile()) {
         throw notFound('attachment not found');
       }
@@ -2524,7 +2558,6 @@ export class AttachmentService {
         const cachedPlain = this.getCachedPlainText(resolved, stat, maxBytes);
         if (cachedPlain) return cachedPlain;
       }
-      let isPdfMagic = false;
       if (stat.size >= 5) {
         const head = Buffer.alloc(5);
         const { bytesRead } = await handle.read(head, 0, 5, 0);
@@ -2534,32 +2567,40 @@ export class AttachmentService {
       }
       if (isRichDocumentExtension(resolved) || isPdfMagic) {
         if (stat.size <= MAX_DOC_EXTRACT_BYTES) {
-          const fullBuf = await readBoundedFromHandle(handle, MAX_DOC_EXTRACT_BYTES + 1);
-          if (fullBuf.length > MAX_DOC_EXTRACT_BYTES) {
-            return {
-              kind: 'binary',
-              text: '',
-              truncated: false,
-              bytes: fullBuf.length,
-            };
-          }
-          return this.storeDocExtractCache(resolved, stat, fullBuf, isPdfMagic, maxBytes);
+          docBuf = await readBoundedFromHandle(handle, MAX_DOC_EXTRACT_BYTES + 1);
         }
-        return {
-          kind: 'binary',
-          text: '',
-          truncated: false,
-          bytes: stat.size,
-        };
+      } else {
+        plainCap = Math.max(0, Math.min(stat.size, maxBytes));
+        plainBuf = plainCap > 0 ? await readBoundedFromHandle(handle, plainCap) : Buffer.alloc(0);
       }
-      const cap = Math.max(0, Math.min(stat.size, maxBytes));
-      const buf = cap > 0 ? await readBoundedFromHandle(handle, cap) : Buffer.alloc(0);
-      const decoded = decodePlainTextAttachment(buf, stat.size, maxBytes);
-      this.setCachedPlainText(resolved, stat, cap, decoded);
-      return decoded;
     } finally {
       await handle.close().catch(() => undefined);
     }
+
+    if (isRichDocumentExtension(resolved) || isPdfMagic) {
+      if (docBuf !== null) {
+        if (docBuf.length > MAX_DOC_EXTRACT_BYTES) {
+          return {
+            kind: 'binary',
+            text: '',
+            truncated: false,
+            bytes: docBuf.length,
+          };
+        }
+        const doc = await extractDocumentTextAsync(docBuf, isPdfMagic ? 'magic-header.pdf' : resolved);
+        return this.commitDocExtractCache(resolved, stat, doc, maxBytes);
+      }
+      return {
+        kind: 'binary',
+        text: '',
+        truncated: false,
+        bytes: stat.size,
+      };
+    }
+
+    const decoded = decodePlainTextAttachment(plainBuf ?? Buffer.alloc(0), stat.size, maxBytes);
+    this.setCachedPlainText(resolved, stat, plainCap, decoded);
+    return decoded;
   }
 
   readText(agentId: string, rawPath: string, maxBytes = 256 * 1024): {
@@ -2733,6 +2774,7 @@ export class AttachmentService {
     );
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(absPath, buf);
+    this.invalidateResolvedCaches(absPath, undefined, agentId);
     return this.recordLibraryFileRow(agentId, name, buf.length, ct, etag, now);
   }
 
@@ -2773,6 +2815,7 @@ export class AttachmentService {
     } finally {
       await handle.close().catch(() => undefined);
     }
+    this.invalidateResolvedCaches(absPath, undefined, agentId);
     return this.recordLibraryFileRow(agentId, name, buf.length, ct, etag, now);
   }
 
@@ -2999,6 +3042,7 @@ export class AttachmentService {
       }
       fs.unlinkSync(targetPath);
     }
+    this.invalidateResolvedCaches(absPath, undefined, agentId);
     this.db.db.prepare('DELETE FROM library_files WHERE agent_id = ? AND name = ?').run(agentId, name);
   }
 
@@ -3022,6 +3066,7 @@ export class AttachmentService {
       }
       await fs.promises.unlink(targetPath);
     }
+    this.invalidateResolvedCaches(absPath, undefined, agentId);
     this.db.db.prepare('DELETE FROM library_files WHERE agent_id = ? AND name = ?').run(agentId, name);
   }
 }

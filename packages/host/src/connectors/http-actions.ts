@@ -6,6 +6,54 @@ export const VALID_HTTP_ACTION_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH',
 export const VALID_AUTH_PLACEMENTS = new Set(['bearer', 'header', 'query', 'none']);
 export const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 export const LEADING_URL_OR_CONFIG_RE = /^(?:https?:\/\/|\{\{\s*config\.[a-zA-Z0-9_.-]+\s*\}\})/i;
+const TEMPLATE_PLACEHOLDER_RE = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
+
+function validateUrlTemplateStructure(urlTemplate: string, errorLabel: string): void {
+  if (!urlTemplate || urlTemplate.length > 1024 || !LEADING_URL_OR_CONFIG_RE.test(urlTemplate)) {
+    throw badRequest(`${errorLabel} must start with http(s):// or {{config.<key>}}`);
+  }
+  const configMatch = /^\{\{\s*config\.([a-zA-Z0-9_.-]+)\s*\}\}(.*)$/s.exec(urlTemplate);
+  if (configMatch) {
+    const rest = configMatch[2] ?? '';
+    if (!rest) return;
+    const placeholders = [...rest.matchAll(TEMPLATE_PLACEHOLDER_RE)];
+    const hasArgPlaceholder = placeholders.some((m) => !(m[1] ?? '').startsWith('config.'));
+    if (hasArgPlaceholder && !rest.startsWith('/')) {
+      throw badRequest(
+        `${errorLabel} must include a literal "/" after {{config.<key>}} before any {{args.*}} placeholder`,
+      );
+    }
+    if (!rest.startsWith('/') && !rest.startsWith('?') && !rest.startsWith('#')) {
+      throw badRequest(
+        `${errorLabel} must separate {{config.<key>}} from suffixes with "/" or "?"`,
+      );
+    }
+    return;
+  }
+
+  const schemeEnd = urlTemplate.indexOf('://') + 3;
+  const afterScheme = urlTemplate.slice(schemeEnd);
+  const sepMatch = /[/?#]/.exec(afterScheme);
+  const authority = sepMatch ? afterScheme.slice(0, sepMatch.index) : afterScheme;
+  if (!authority || authority.includes('\\') || authority.includes('{{') || authority.includes('}}')) {
+    throw badRequest(
+      `${errorLabel} must not contain template placeholders before the path/query separator`,
+    );
+  }
+  let parsedPrefix: URL;
+  try {
+    parsedPrefix = new URL(urlTemplate.slice(0, schemeEnd + authority.length));
+  } catch {
+    throw badRequest(`${errorLabel} has an invalid URL authority prefix`);
+  }
+  if (
+    (parsedPrefix.protocol !== 'http:' && parsedPrefix.protocol !== 'https:') ||
+    parsedPrefix.username ||
+    parsedPrefix.password
+  ) {
+    throw badRequest(`${errorLabel} must be a valid http(s) URL without embedded credentials`);
+  }
+}
 export const MAX_HTTP_ACTION_DESCRIPTION_LEN = 1000;
 export const MAX_HTTP_ACTION_PARAMETERS_BYTES = 32 * 1024;
 const TEMPLATE_EXPR_RE = /\{\{([^}]*)\}\}/g;
@@ -138,15 +186,16 @@ export function validateHttpRequestFields(
     throw badRequest(`${label}.method invalid: ${method}`);
   }
   const urlTemplate = typeof aObj.urlTemplate === 'string' ? aObj.urlTemplate.trim() : '';
-  if (!urlTemplate || urlTemplate.length > 1024 || !LEADING_URL_OR_CONFIG_RE.test(urlTemplate)) {
-    throw badRequest(`${label}.urlTemplate must start with http(s):// or {{config.<key>}}`);
-  }
+  validateUrlTemplateStructure(urlTemplate, `${label}.urlTemplate`);
   validateHttpTemplatePlaceholders(urlTemplate, `${label}.urlTemplate`);
 
   let readOnlyHint: boolean | undefined;
   if (aObj.readOnlyHint !== undefined) {
     if (typeof aObj.readOnlyHint !== 'boolean') {
       throw badRequest(`${label}.readOnlyHint must be a boolean`);
+    }
+    if (aObj.readOnlyHint === true && method !== 'GET') {
+      throw badRequest(`${label}.readOnlyHint=true is only allowed for GET actions`);
     }
     readOnlyHint = aObj.readOnlyHint;
   }
@@ -324,7 +373,7 @@ export function synthesizeHttpActionTools(
     name: toolName,
     connectorId,
     description: act.description ?? `Declarative ${act.method} HTTP action`,
-    readOnlyHint: act.readOnlyHint ?? act.method === 'GET',
+    readOnlyHint: act.method === 'GET' ? (act.readOnlyHint ?? true) : false,
     enabled: true,
     inputSchema: act.parameters ?? { type: 'object', properties: {} },
   }));

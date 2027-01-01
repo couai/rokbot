@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { Copy, Download, Loader2, Share2, Sparkles, Upload } from 'lucide-react';
 import type { BotTemplate } from '@rokbot/protocol';
@@ -10,9 +10,36 @@ import { useUiStore } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { Modal } from '@/components/common/Modal';
 
+const MAX_TEMPLATE_SHARE_URI_LENGTH = 2048;
+
+export function buildTemplateShareUri(tmpl: BotTemplate): string {
+  const idParam = tmpl.id ? `id=${encodeURIComponent(tmpl.id)}` : '';
+  const sharePayload = JSON.stringify(tmpl);
+  const dataParam = `data=${encodeURIComponent(sharePayload)}`;
+  const fullUri = idParam
+    ? `rokbot://template/import?${idParam}&${dataParam}`
+    : `rokbot://template/import?${dataParam}`;
+  if (fullUri.length <= MAX_TEMPLATE_SHARE_URI_LENGTH) {
+    return fullUri;
+  }
+  if (idParam) {
+    return `rokbot://template/import?${idParam}`;
+  }
+  const compact = {
+    name: tmpl.name,
+    title: tmpl.title,
+    description: tmpl.description,
+    instructions: tmpl.instructions,
+    systemPrompt: tmpl.systemPrompt,
+  };
+  return `rokbot://template/import?data=${encodeURIComponent(JSON.stringify(compact))}`;
+}
+
 export const TemplatesModal: React.FC = () => {
   const open = useUiStore((s) => s.templatesOpen);
   const setOpen = useUiStore((s) => s.setTemplatesOpen);
+  const pendingTemplateImport = useUiStore((s) => s.pendingTemplateImport);
+  const setPendingTemplateImport = useUiStore((s) => s.setPendingTemplateImport);
   const pushToast = useUiStore((s) => s.pushToast);
   const lang = useSessionStore((s) => s.lang);
   const agents = useRosterStore((s) => s.agents);
@@ -22,20 +49,40 @@ export const TemplatesModal: React.FC = () => {
 
   const [templates, setTemplates] = useState<BotTemplate[]>([]);
   const [loading, setLoading] = useState(false);
+  const [listLoaded, setListLoaded] = useState(false);
   const [exportAgentId, setExportAgentId] = useState('');
   const [exportName, setExportName] = useState('');
   const [importJsonText, setImportJsonText] = useState('');
+  const [importUrl, setImportUrl] = useState('');
+  const [fetchingUrl, setFetchingUrl] = useState(false);
+  const [pendingImportId, setPendingImportId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const importTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const urlFetchSeqRef = useRef(0);
+  const listSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      urlFetchSeqRef.current += 1;
+      listSeqRef.current += 1;
+    };
+  }, []);
 
   const loadList = async () => {
+    const seq = ++listSeqRef.current;
     setLoading(true);
     try {
       const res = await api.listTemplates();
+      if (listSeqRef.current !== seq) return;
       setTemplates(Array.isArray(res?.templates) ? res.templates : []);
     } catch {
+      if (listSeqRef.current !== seq) return;
       setTemplates([]);
     } finally {
-      setLoading(false);
+      if (listSeqRef.current === seq) {
+        setLoading(false);
+        setListLoaded(true);
+      }
     }
   };
 
@@ -43,13 +90,72 @@ export const TemplatesModal: React.FC = () => {
 
   useEffect(() => {
     if (!open) return;
-    setExportAgentId((prev) => prev || selectedAgentId || firstAgentId);
-  }, [open, selectedAgentId, firstAgentId]);
+    const validSelectedAgentId =
+      selectedAgentId && agents.some((a) => a.id === selectedAgentId) ? selectedAgentId : '';
+    setExportAgentId((prev) =>
+      prev && agents.some((a) => a.id === prev) ? prev : validSelectedAgentId || firstAgentId,
+    );
+  }, [open, agents, selectedAgentId, firstAgentId]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      listSeqRef.current += 1;
+      setLoading(false);
+      setListLoaded(false);
+      setPendingImportId(null);
+      setImportUrl('');
+      setFetchingUrl(false);
+      urlFetchSeqRef.current += 1;
+      return;
+    }
     void loadList();
   }, [open, selectedAgentId]);
+
+  useEffect(() => {
+    if (!open || !pendingTemplateImport) return;
+    const pending = pendingTemplateImport;
+
+    if (pending.data && pending.data.trim()) {
+      setImportJsonText(pending.data);
+      setImportUrl('');
+      setPendingImportId(pending.id ?? null);
+      setPendingTemplateImport(null);
+      importTextareaRef.current?.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
+
+    if (pending.url) {
+      setPendingTemplateImport(null);
+      try {
+        const parsedUrl = new URL(pending.url);
+        if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+          setImportUrl(pending.url.trim());
+        } else {
+          pushToast(bi('无效的模板链接', 'Invalid template URL', lang), 'danger');
+        }
+      } catch {
+        pushToast(bi('无效的模板链接', 'Invalid template URL', lang), 'danger');
+      }
+      return;
+    }
+
+    if (pending.id) {
+      if (!listLoaded) return;
+      const match = templates.find((t) => t.id === pending.id || t.shareId === pending.id);
+      if (match) {
+        setImportJsonText(JSON.stringify(match, null, 2));
+        setPendingImportId(match.id);
+      } else {
+        setPendingImportId(pending.id);
+        setImportJsonText(JSON.stringify({ templateId: pending.id }, null, 2));
+      }
+      setPendingTemplateImport(null);
+      importTextareaRef.current?.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
+
+    setPendingTemplateImport(null);
+  }, [open, pendingTemplateImport, listLoaded, templates, setPendingTemplateImport, pushToast, lang]);
 
   const handleExport = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -80,6 +186,7 @@ export const TemplatesModal: React.FC = () => {
       await loadAgents();
       const createdId = (res as { agent?: { id?: string } })?.agent?.id;
       if (createdId) selectAgent(createdId);
+      setPendingImportId(null);
       pushToast(bi('已从模板创建 Bot', 'Imported Bot from template', lang), 'success');
       setOpen(false);
     } catch (err) {
@@ -89,16 +196,63 @@ export const TemplatesModal: React.FC = () => {
     }
   };
 
+  const handleFetchImportUrl = async () => {
+    const target = importUrl.trim();
+    if (!target || busy || fetchingUrl) return;
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(target);
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new Error('Invalid protocol');
+      }
+    } catch {
+      pushToast(bi('无效的模板链接', 'Invalid template URL', lang), 'danger');
+      return;
+    }
+    const seq = ++urlFetchSeqRef.current;
+    setFetchingUrl(true);
+    try {
+      const res = await fetch(parsedUrl.toString());
+      if (seq !== urlFetchSeqRef.current) return;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      if (seq !== urlFetchSeqRef.current) return;
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Invalid template JSON');
+      }
+      setImportJsonText(JSON.stringify(parsed, null, 2));
+      setImportUrl('');
+      importTextareaRef.current?.scrollIntoView?.({ block: 'nearest' });
+    } catch (err) {
+      if (seq !== urlFetchSeqRef.current) return;
+      pushToast(err instanceof Error ? err.message : 'Failed to load template URL', 'danger');
+    } finally {
+      if (seq === urlFetchSeqRef.current) {
+        setFetchingUrl(false);
+      }
+    }
+  };
+
   const handleImportJson = async () => {
     if (!importJsonText.trim() || busy) return;
     setBusy(true);
     try {
-      const parsed = JSON.parse(importJsonText) as BotTemplate;
-      const res = await api.importTemplate({ template: parsed });
+      const parsed = JSON.parse(importJsonText) as Record<string, unknown>;
+      const hasInlineTemplateFields =
+        typeof parsed.name === 'string' ||
+        typeof parsed.instructions === 'string' ||
+        typeof parsed.systemPrompt === 'string' ||
+        Array.isArray(parsed.skills);
+      const res =
+        typeof parsed.templateId === 'string' && parsed.templateId.trim() && !hasInlineTemplateFields
+          ? await api.importTemplate({ templateId: parsed.templateId.trim() })
+          : await api.importTemplate({ template: parsed as BotTemplate });
       await loadAgents();
       const createdId = (res as { agent?: { id?: string } })?.agent?.id;
       if (createdId) selectAgent(createdId);
       setImportJsonText('');
+      setPendingImportId(null);
       pushToast(bi('已导入模板 JSON', 'Imported template JSON', lang), 'success');
       setOpen(false);
     } catch (err) {
@@ -109,8 +263,7 @@ export const TemplatesModal: React.FC = () => {
   };
 
   const copyShareLink = (tmpl: BotTemplate) => {
-    const sharePayload = JSON.stringify(tmpl);
-    const shareUrl = `rokbot://template/import?data=${encodeURIComponent(sharePayload)}`;
+    const shareUrl = buildTemplateShareUri(tmpl);
     void copyTextToClipboard(shareUrl)
       .then(() => pushToast(bi('已复制分享链接', 'Copied share link', lang), 'success'))
       .catch(() => pushToast(bi('复制失败', 'Copy failed', lang), 'danger'));
@@ -220,10 +373,73 @@ export const TemplatesModal: React.FC = () => {
         </div>
 
         <div className="space-y-2 pt-2 border-t border-[var(--rok-border-subtle)]">
+          {importUrl && (
+            <div
+              data-testid="template-import-url-banner"
+              className="p-2.5 rounded-[10px] border border-[var(--rok-blue-accent)]/30 bg-[var(--rok-blue-accent)]/8 space-y-2 text-[12px]"
+            >
+              <div className="text-[var(--rok-text-primary)] font-medium">
+                {bi(
+                  '外部模板链接需确认后才会拉取内容，请核对来源：',
+                  'External template URL requires confirmation before fetching:',
+                  lang,
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="url"
+                  data-testid="template-import-url-input"
+                  value={importUrl}
+                  onChange={(e) => setImportUrl(e.target.value)}
+                  className="flex-1 min-w-0 h-7 px-2.5 rounded-[8px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] font-mono text-[11.5px] outline-none"
+                />
+                <button
+                  type="button"
+                  data-testid="template-import-url-fetch-btn"
+                  disabled={busy || fetchingUrl || !importUrl.trim()}
+                  onClick={() => void handleFetchImportUrl()}
+                  className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold shrink-0 cursor-pointer disabled:opacity-40"
+                >
+                  {fetchingUrl
+                    ? bi('拉取中…', 'Fetching…', lang)
+                    : bi('确认拉取', 'Fetch & Preview', lang)}
+                </button>
+                <button
+                  type="button"
+                  data-testid="template-import-url-dismiss-btn"
+                  disabled={fetchingUrl}
+                  onClick={() => setImportUrl('')}
+                  className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11.5px] shrink-0 cursor-pointer disabled:opacity-40"
+                >
+                  {bi('取消', 'Dismiss', lang)}
+                </button>
+              </div>
+            </div>
+          )}
+          {pendingImportId && (
+            <div
+              data-testid="template-import-deeplink-banner"
+              className="p-2.5 rounded-[10px] border border-[var(--rok-blue-accent)]/30 bg-[var(--rok-blue-accent)]/8 flex items-center justify-between gap-2 text-[12px]"
+            >
+              <span className="truncate text-[var(--rok-text-primary)]">
+                {bi(`待导入模板 ID: ${pendingImportId}`, `Pending template ID: ${pendingImportId}`, lang)}
+              </span>
+              <button
+                type="button"
+                data-testid="template-import-pending-id-btn"
+                disabled={busy}
+                onClick={() => void handleImportTemplateId(pendingImportId)}
+                className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold shrink-0 cursor-pointer disabled:opacity-40"
+              >
+                {bi('按 ID 导入', 'Import by ID', lang)}
+              </button>
+            </div>
+          )}
           <div className="text-[12px] font-medium text-[var(--rok-text-secondary)]">
             {bi('或粘贴模板 JSON 直接导入', 'Or paste template JSON to import', lang)}
           </div>
           <textarea
+            ref={importTextareaRef}
             data-testid="template-import-json-input"
             value={importJsonText}
             onChange={(e) => setImportJsonText(e.target.value)}

@@ -149,6 +149,18 @@ function nextLocalMonthStart(tsMs: number, p: CronDateParts, fmt: Intl.DateTimeF
   return nextLocalBoundary(tsMs, p, Date.UTC(p.year, p.month, 1, 0, 0, 0), fmt);
 }
 
+const MAX_DAYS_IN_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+function hasSchedulableCalendarDate(dom: Set<number>, months: Set<number>): boolean {
+  for (const month of months) {
+    const maxDay = MAX_DAYS_IN_MONTH[month] ?? 0;
+    for (const day of dom) {
+      if (day <= maxDay) return true;
+    }
+  }
+  return false;
+}
+
 export function computeNextCronRunMs(expr: string, fromMs = Date.now(), timeZone?: string | null): number | null {
   const fields = expr.trim().split(/\s+/);
   if (fields.length !== 5) return null;
@@ -158,6 +170,7 @@ export function computeNextCronRunMs(expr: string, fromMs = Date.now(), timeZone
   const months = parseCronField(fields[3]!, 1, 12);
   const dow = parseCronField(fields[4]!, 0, 7, true);
   if (!mins || !hours || !dom || !months || !dow) return null;
+  if (!hasSchedulableCalendarDate(dom, months)) return null;
 
   const sortedMinutes = Array.from(mins).sort((a, b) => a - b);
   const fmt = buildCronFormatter(timeZone);

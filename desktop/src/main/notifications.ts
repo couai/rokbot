@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -134,6 +135,8 @@ export class NotificationPreferencesStore {
   private readonly filePath: string;
   private prefs: DesktopNotificationPreferences = { ...DEFAULT_NOTIFICATION_PREFS };
   private loaded = false;
+  private loadPromise: Promise<DesktopNotificationPreferences> | null = null;
+  private persistChain: Promise<void> = Promise.resolve();
 
   constructor(filePath: string) {
     this.filePath = filePath;
@@ -141,20 +144,28 @@ export class NotificationPreferencesStore {
 
   async load(): Promise<DesktopNotificationPreferences> {
     if (this.loaded) return { ...this.prefs };
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async () => {
+      try {
+        const raw = await fs.readFile(this.filePath, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<DesktopNotificationPreferences>;
+        if (parsed && typeof parsed === 'object') {
+          this.prefs = normalizeNotificationPrefs(DEFAULT_NOTIFICATION_PREFS, parsed);
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT') {
+          // Ignore corrupt file and fall back to defaults.
+        }
+      }
+      this.loaded = true;
+      return { ...this.prefs };
+    })();
     try {
-      const raw = await fs.readFile(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<DesktopNotificationPreferences>;
-      if (parsed && typeof parsed === 'object') {
-        this.prefs = normalizeNotificationPrefs(DEFAULT_NOTIFICATION_PREFS, parsed);
-      }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'ENOENT') {
-        // Ignore corrupt file and fall back to defaults.
-      }
+      return await this.loadPromise;
+    } finally {
+      this.loadPromise = null;
     }
-    this.loaded = true;
-    return { ...this.prefs };
   }
 
   getSync(): DesktopNotificationPreferences {
@@ -164,15 +175,27 @@ export class NotificationPreferencesStore {
   async update(patch: Partial<DesktopNotificationPreferences>): Promise<DesktopNotificationPreferences> {
     await this.load();
     this.prefs = normalizeNotificationPrefs(this.prefs, patch);
+    const snapshot = { ...this.prefs };
     await this.persist();
-    return { ...this.prefs };
+    return snapshot;
   }
 
-  private async persist(): Promise<void> {
+  private persist(): Promise<void> {
+    const run = this.persistChain.then(() => this.persistOnce());
+    this.persistChain = run.catch(() => {});
+    return run;
+  }
+
+  private async persistOnce(): Promise<void> {
     await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
-    await fs.writeFile(tmp, JSON.stringify(this.prefs, null, 2), { encoding: 'utf8', mode: 0o600 });
-    await fs.rename(tmp, this.filePath);
+    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      await fs.writeFile(tmp, JSON.stringify(this.prefs, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      await fs.rename(tmp, this.filePath);
+    } catch (err) {
+      await fs.unlink(tmp).catch(() => {});
+      throw err;
+    }
   }
 }
 

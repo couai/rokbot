@@ -242,8 +242,8 @@ export function parseTolerantAgentSummary(raw: unknown): AgentSummary | null {
 
 export const AutoReviewInstructionsSchema = z.object({
   isEnabled: z.boolean(),
-  allowInstructions: z.array(z.string()),
-  blockInstructions: z.array(z.string()),
+  allowInstructions: z.array(z.string().max(2000)).max(200),
+  blockInstructions: z.array(z.string().max(2000)).max(200),
 });
 
 export const LocalToolPermissionSchema = z.enum(['always', 'ask', 'never']);
@@ -253,7 +253,7 @@ export const SidebarSectionSchema = z.object({
   id: z.string().min(1).max(80),
   name: z.string().min(1).max(32).optional(),
   title: z.string().min(1).max(32).optional(),
-  agentIds: z.array(z.string()),
+  agentIds: z.array(z.string().max(256)).max(1000),
   collapsed: z.boolean().optional(),
 }).passthrough();
 export type SidebarSection = z.infer<typeof SidebarSectionSchema>;
@@ -265,25 +265,28 @@ export const HostSettingsSchema = z.object({
     })
     .optional(),
   selectedTeamId: z.number().int().positive().optional(),
-  mcpCustomInstructionsAccountScope: z.string().optional(),
-  mcpCustomInstructions: z.record(z.string(), z.string()).optional(),
-  mcpCustomInstructionsByServerId: z.record(z.string(), z.string()).optional(),
-  mcpDisabledToolsByServerId: z.record(z.string(), z.array(z.string())).optional(),
-  mcpHeldAccountScopes: z.array(z.string()).optional(),
-  mcpBoxServers: z.array(z.string()).optional(),
-  userTimeZone: z.string().optional(),
-  userTimeZoneOverride: z.union([z.boolean(), z.string()]).optional(),
-  osLocale: z.string().optional(),
+  mcpCustomInstructionsAccountScope: z.string().max(256).optional(),
+  mcpCustomInstructions: z.record(z.string().max(256), z.string().max(32 * 1024)).optional(),
+  mcpCustomInstructionsByServerId: z.record(z.string().max(256), z.string().max(32 * 1024)).optional(),
+  mcpDisabledToolsByServerId: z.record(z.string().max(256), z.array(z.string().max(256)).max(500)).optional(),
+  mcpHeldAccountScopes: z.array(z.string().max(256)).max(500).optional(),
+  mcpBoxServers: z.array(z.string().max(256)).max(500).optional(),
+  userTimeZone: z.string().max(128).optional(),
+  userTimeZoneOverride: z.union([z.boolean(), z.string().max(128)]).optional(),
+  osLocale: z.string().max(32).optional(),
   agentDefaultModel: z.record(z.string(), z.unknown()).optional(),
   computerUseModel: z.record(z.string(), z.unknown()).optional(),
   autoReviewInstructions: AutoReviewInstructionsSchema.optional(),
   localToolPermission: LocalToolPermissionSchema.optional(),
-  localToolPermissionByMachineId: z.record(z.string(), LocalToolPermissionSchema).optional(),
+  localToolPermissionByMachineId: z
+    .record(z.string().min(1).max(128), LocalToolPermissionSchema)
+    .refine((m) => Object.keys(m).length <= 500, 'localToolPermissionByMachineId must have at most 500 entries')
+    .optional(),
   highRiskCommandApprovalEnabled: z.boolean().optional(),
   webauthnProxyEnabled: z.boolean().optional(),
-  pinnedAgentIds: z.array(z.string()).optional(),
-  sidebarSections: z.array(SidebarSectionSchema).optional(),
-  collapsedSectionIds: z.array(z.string()).optional(),
+  pinnedAgentIds: z.array(z.string().max(256)).max(1000).optional(),
+  sidebarSections: z.array(SidebarSectionSchema).max(64).optional(),
+  collapsedSectionIds: z.array(z.string().max(80)).max(128).optional(),
   hapticFeedbackEnabled: z.boolean().optional(),
   botColorInChatEnabled: z.boolean().optional(),
   streamingReplies: z.boolean().optional(),
@@ -291,45 +294,45 @@ export const HostSettingsSchema = z.object({
   playNotificationSound: z.boolean().optional(),
   publicCanvasSharingEnabled: z.boolean().optional(),
   hasSeenOnboarding: z.boolean().optional(),
-  mainAgentId: z.string().nullable().optional(),
-  defaultBotAvatarStyle: nullToUndef(z.string()),
+  mainAgentId: z.string().max(256).nullable().optional(),
+  defaultBotAvatarStyle: nullToUndef(z.string().max(64)),
 }).passthrough();
 export type HostSettings = z.infer<typeof HostSettingsSchema>;
 
 export const CreateAgentRequestSchema = z.object({
-  name: z.string().trim().min(1),
-  title: z.string().optional(),
-  description: z.string().optional(),
-  avatarShape: z.string().optional(),
-  avatarColor: z.string().optional(),
+  name: z.string().trim().min(1).max(120),
+  title: z.string().max(200).optional(),
+  description: z.string().max(1000).optional(),
+  avatarShape: z.string().min(1).max(40).optional(),
+  avatarColor: z.string().min(1).max(40).optional(),
   avatarStyle: BotAvatarStyleEnum.optional(),
-  clientNonce: z.string().optional(),
+  clientNonce: z.string().max(256).optional(),
 });
 export type CreateAgentRequest = z.infer<typeof CreateAgentRequestSchema>;
 
 export const CreateGroupRequestSchema = z.object({
-  name: z.string().optional(),
-  description: z.string().optional(),
-  memberAgentIds: z.array(z.string().min(1)).min(1).max(6),
+  name: z.string().max(120).optional(),
+  description: z.string().max(1000).optional(),
+  memberAgentIds: z.array(z.string().min(1).max(256)).min(1).max(6),
 });
 export type CreateGroupRequest = z.infer<typeof CreateGroupRequestSchema>;
 
 export const SetGroupMembersRequestSchema = z.object({
-  id: z.string().min(1),
-  memberAgentIds: z.array(z.string().min(1)).min(1).max(6),
-  requesterAgentId: z.string().optional(),
+  id: z.string().min(1).max(256),
+  memberAgentIds: z.array(z.string().min(1).max(256)).min(1).max(6),
+  requesterAgentId: z.string().max(256).optional(),
 });
 export type SetGroupMembersRequest = z.infer<typeof SetGroupMembersRequestSchema>;
 
 export const UpdateAgentRequestSchema = z.object({
-  id: z.string().min(1),
+  id: z.string().min(1).max(256),
   profile: z
     .object({
-      name: z.string().optional(),
-      title: z.string().optional(),
-      description: z.string().optional(),
-      avatarShape: z.string().optional(),
-      avatarColor: z.string().optional(),
+      name: z.string().trim().min(1).max(120).optional(),
+      title: z.string().max(200).optional(),
+      description: z.string().max(1000).optional(),
+      avatarShape: z.string().min(1).max(40).optional(),
+      avatarColor: z.string().min(1).max(40).optional(),
       avatarStyle: BotAvatarStyleEnum.optional(),
     })
     .optional(),
@@ -338,7 +341,7 @@ export const UpdateAgentRequestSchema = z.object({
 export type UpdateAgentRequest = z.infer<typeof UpdateAgentRequestSchema>;
 
 export const DeleteAgentsRequestSchema = z.object({
-  ids: z.array(z.string().min(1)).min(1),
+  ids: z.array(z.string().min(1).max(256)).min(1).max(500),
 });
 export type DeleteAgentsRequest = z.infer<typeof DeleteAgentsRequestSchema>;
 
@@ -385,10 +388,10 @@ export const SearchCoverageSchema = z.object({
 export type SearchCoverage = z.infer<typeof SearchCoverageSchema>;
 
 export const SearchMessagesRequestSchema = z.object({
-  query: z.string(),
-  agentId: z.string().min(1).optional(),
+  query: z.string().max(1024),
+  agentId: z.string().min(1).max(256).optional(),
   limit: z.number().int().positive().max(200).optional(),
-  cursor: z.string().optional(),
+  cursor: z.string().max(256).optional(),
   includeBots: z.boolean().optional(),
 });
 export type SearchMessagesRequest = z.infer<typeof SearchMessagesRequestSchema>;

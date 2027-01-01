@@ -6,7 +6,7 @@ import { handleAdminApi } from '../admin-routes.js';
 import { handlePublicFederationIncoming } from '../federation.js';
 import { handlePublicMigrationInbox } from '../migrate.js';
 import { HOST_BOOT_ID, HOST_VERSION } from '../rpc.js';
-import { handleAuthRoutes, optionalDeviceAuth } from './auth.js';
+import { handleAuthRoutes, optionalDeviceAuthAsync } from './auth.js';
 import type { HttpContext, HttpServices, RequestContext } from './context.js';
 import { handleDeviceRoutes } from './device-routes.js';
 import { handleInviteRoutes } from './invites.js';
@@ -183,7 +183,7 @@ export async function handleRequest(http: HttpContext, req: IncomingMessage, res
     }
 
     if (pathname.startsWith('/web/') && (method === 'GET' || method === 'HEAD')) {
-      serveWebUi(ctx);
+      await serveWebUi(ctx);
       return;
     }
 
@@ -230,7 +230,7 @@ export async function handleRequest(http: HttpContext, req: IncomingMessage, res
 
     // Plugin proxies and UI routes can accept a ticket in place of device auth.
     if (pathname.startsWith('/plugins/')) {
-      const optionalAuth = optionalDeviceAuth(services.auth, req);
+      const optionalAuth = await optionalDeviceAuthAsync(services.auth, req);
       const handledProxy = await services.pluginProxyRegistry.handleHttp(req, res, url, {
         db: services.db,
         engine: getPluginEngine(services.db, { bus: services.bus }),
@@ -243,7 +243,7 @@ export async function handleRequest(http: HttpContext, req: IncomingMessage, res
     }
 
     if (pathname.startsWith('/plugin-ui/')) {
-      const optionalAuth = optionalDeviceAuth(services.auth, req);
+      const optionalAuth = await optionalDeviceAuthAsync(services.auth, req);
       const handledPluginUi = await handlePluginRoutes(req, res, url, optionalAuth, {
         db: services.db,
         bus: services.bus,

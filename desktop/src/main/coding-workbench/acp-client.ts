@@ -8,6 +8,7 @@ import {
   type SharedAcpPermissionOption,
 } from '@rokbot/protocol/acp';
 import { probeCliBinary, resolveWindowsCommandSpawn } from '../codex-bridge.js';
+import { splitEnvSplitString } from '../local-exec.js';
 import { stripParentAgentEnv } from './codex-app-server.js';
 import type {
   WorkbenchApprovalDecision,
@@ -53,29 +54,10 @@ export interface AcpAgentClientOptions {
   callbacks: AcpAgentClientCallbacks;
 }
 
-function parseCommandString(raw: string): { command: string; args: string[] } | null {
+export function parseCommandString(raw: string): { command: string; args: string[] } | null {
   const s = raw.trim();
   if (!s) return null;
-  const parts: string[] = [];
-  let cur = '';
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (quote) {
-      if (ch === quote) quote = null;
-      else cur += ch;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (/\s/.test(ch)) {
-      if (cur) {
-        parts.push(cur);
-        cur = '';
-      }
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur) parts.push(cur);
+  const parts = splitEnvSplitString(s);
   if (parts.length === 0) return null;
   return { command: parts[0]!, args: parts.slice(1) };
 }

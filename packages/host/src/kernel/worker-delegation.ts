@@ -207,7 +207,11 @@ export class WorkerDelegation {
     acceptanceCriteria?: string;
     maxRounds?: number;
     maxTokenBudget?: number;
+    signal?: AbortSignal;
   }): Promise<Record<string, unknown>> {
+    if (this.deps.pendingWorkLedger.shuttingDown || params.signal?.aborted) {
+      return { ok: false, status: 'aborted', roundsCompleted: 0, tokensUsed: 0 };
+    }
     const maxRounds = Math.max(1, Math.min(64, Math.floor(params.maxRounds ?? 8)));
     const now = Date.now();
     let goal = this.deps.db.upsertAgentGoal({
@@ -236,8 +240,33 @@ export class WorkerDelegation {
         ? params.agentId
         : undefined;
     for (let roundIdx = 1; roundIdx <= maxRounds; roundIdx++) {
-      if (this.deps.pendingWorkLedger.shuttingDown) {
+      if (this.deps.pendingWorkLedger.shuttingDown || params.signal?.aborted) {
         return { ok: false, status: 'aborted', roundsCompleted: goal.roundsCompleted, tokensUsed: goal.tokensUsed };
+      }
+      const latestBeforeRound = this.deps.db.getAgentGoal(params.conversationAgentId);
+      if (
+        !latestBeforeRound ||
+        latestBeforeRound.version !== goal.version ||
+        latestBeforeRound.status !== 'active'
+      ) {
+        if (!latestBeforeRound) {
+          return {
+            ok: false,
+            status: 'aborted',
+            roundsCompleted: goal.roundsCompleted,
+            tokensUsed: goal.tokensUsed,
+            error: 'Goal was cleared concurrently',
+          };
+        }
+        return {
+          ok: latestBeforeRound.status === 'completed',
+          status: latestBeforeRound.status,
+          roundsCompleted: latestBeforeRound.roundsCompleted,
+          tokensUsed: latestBeforeRound.tokensUsed,
+          ...(latestBeforeRound.blockCode ? { blockCode: latestBeforeRound.blockCode } : {}),
+          ...(latestBeforeRound.blockReason ? { blockReason: latestBeforeRound.blockReason } : {}),
+          lastHandoff: latestBeforeRound.lastHandoff,
+        };
       }
       const workerPrompt = buildRalphWorkerPrompt({
         objective: goal.objective,
@@ -262,7 +291,12 @@ export class WorkerDelegation {
         wakeParent: false,
         bubbleApprovals: false,
         attachSourceUserContext: false,
+        ...(params.signal ? { signal: params.signal } : {}),
       }).promise;
+
+      if (this.deps.pendingWorkLedger.shuttingDown || params.signal?.aborted) {
+        return { ok: false, status: 'aborted', roundsCompleted: goal.roundsCompleted, tokensUsed: goal.tokensUsed };
+      }
 
       const marker = parseGoalStatusMarker(workerRes.result);
       const fp = this.deps.workingState.computeProgressFingerprint(params.conversationAgentId);
@@ -275,7 +309,7 @@ export class WorkerDelegation {
         progressFingerprint: fp,
         handoff: workerRes.result.slice(0, 4000),
       });
-      goal = this.deps.db.upsertAgentGoal({
+      const updatedGoal = this.deps.db.upsertAgentGoal({
         ...goal,
         status:
           decision.action === 'complete'
@@ -293,7 +327,30 @@ export class WorkerDelegation {
         blockReason: decision.blockReason ?? null,
         version: goal.version + 1,
         updatedAtMs: Date.now(),
+        expectedVersion: goal.version,
       });
+      if (!updatedGoal) {
+        const current = this.deps.db.getAgentGoal(params.conversationAgentId);
+        if (!current) {
+          return {
+            ok: false,
+            status: 'aborted',
+            roundsCompleted: goal.roundsCompleted,
+            tokensUsed: goal.tokensUsed,
+            error: 'Goal was cleared concurrently',
+          };
+        }
+        return {
+          ok: current.status === 'completed',
+          status: current.status,
+          roundsCompleted: current.roundsCompleted,
+          tokensUsed: current.tokensUsed,
+          ...(current.blockCode ? { blockCode: current.blockCode } : {}),
+          ...(current.blockReason ? { blockReason: current.blockReason } : {}),
+          lastHandoff: current.lastHandoff,
+        };
+      }
+      goal = updatedGoal;
       if (decision.action === 'complete') {
         return {
           ok: true,

@@ -64,6 +64,10 @@ interface RecentWatchEntry {
 
 const META_TTL_MS = 60_000;
 const HIERARCHY_TTL_MS = 10 * 60_000;
+const MAX_PROJECTS_CACHE_ENTRIES = 64;
+const MAX_CONV_META_CACHE_ENTRIES = 512;
+const MAX_WARN_LAST_AT_ENTRIES = 256;
+const WARN_STALE_TTL_MS = 10 * 60_000;
 const DEFAULT_SUBTASK_SETTLE_MS = 8_000;
 const DEFAULT_OPTIMISTIC_START_GRACE_MS = 20_000;
 export const MAX_AGY_SSE_BUFFER_CHARS = 1024 * 1024;
@@ -375,10 +379,68 @@ export class AgyRemoteEventBridge {
     });
   }
 
+  private pruneCaches(now: number): void {
+    for (const [k, v] of this.projectsCache) {
+      if (now - v.ts >= META_TTL_MS) this.projectsCache.delete(k);
+    }
+    for (const [k, v] of this.convMetaCache) {
+      const metaExpired = now - v.ts >= META_TTL_MS;
+      const hierarchyExpired = !v.hierarchyTs || now - v.hierarchyTs >= HIERARCHY_TTL_MS;
+      if (metaExpired && hierarchyExpired) this.convMetaCache.delete(k);
+    }
+    for (const [k, ts] of this.warnLastAt) {
+      if (now - ts >= WARN_STALE_TTL_MS) this.warnLastAt.delete(k);
+    }
+  }
+
+  private setProjectsCache(key: string, projects: AgyProjectInfo[], now: number): void {
+    this.projectsCache.delete(key);
+    if (this.projectsCache.size >= MAX_PROJECTS_CACHE_ENTRIES) {
+      for (const [k, v] of this.projectsCache) {
+        if (now - v.ts >= META_TTL_MS) this.projectsCache.delete(k);
+      }
+      while (this.projectsCache.size >= MAX_PROJECTS_CACHE_ENTRIES) {
+        const oldest = this.projectsCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.projectsCache.delete(oldest);
+      }
+    }
+    this.projectsCache.set(key, { ts: now, projects });
+  }
+
+  private setConvMetaCache(key: string, entry: ConvMetaCacheEntry, now: number): void {
+    this.convMetaCache.delete(key);
+    if (this.convMetaCache.size >= MAX_CONV_META_CACHE_ENTRIES) {
+      for (const [k, v] of this.convMetaCache) {
+        const metaExpired = now - v.ts >= META_TTL_MS;
+        const hierarchyExpired = !v.hierarchyTs || now - v.hierarchyTs >= HIERARCHY_TTL_MS;
+        if (metaExpired && hierarchyExpired) this.convMetaCache.delete(k);
+      }
+      while (this.convMetaCache.size >= MAX_CONV_META_CACHE_ENTRIES) {
+        const oldest = this.convMetaCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.convMetaCache.delete(oldest);
+      }
+    }
+    this.convMetaCache.set(key, entry);
+  }
+
   private warnThrottled(key: string, message: string, err?: unknown, intervalMs = 60_000): void {
     const now = this.now();
     const prev = this.warnLastAt.get(key) ?? 0;
     if (now - prev < intervalMs) return;
+    this.warnLastAt.delete(key);
+    if (this.warnLastAt.size >= MAX_WARN_LAST_AT_ENTRIES) {
+      const staleCutoff = Math.max(intervalMs, WARN_STALE_TTL_MS);
+      for (const [k, ts] of this.warnLastAt) {
+        if (now - ts >= staleCutoff) this.warnLastAt.delete(k);
+      }
+      while (this.warnLastAt.size >= MAX_WARN_LAST_AT_ENTRIES) {
+        const oldest = this.warnLastAt.keys().next().value;
+        if (oldest === undefined) break;
+        this.warnLastAt.delete(oldest);
+      }
+    }
     this.warnLastAt.set(key, now);
     const detail = err ? `: ${err instanceof Error ? err.message : String(err)}` : '';
     console.warn(`[agy-remote] ${message}${detail}`);
@@ -541,7 +603,7 @@ export class AgyRemoteEventBridge {
             mountPrefix: AGY_REMOTE_MOUNT_PREFIX,
           });
           if (resolved.projects) {
-            this.projectsCache.set(target.key, { ts: now, projects: resolved.projects });
+            this.setProjectsCache(target.key, resolved.projects, now);
           }
           projectId = resolved.projectId || projectId;
           projectName = resolved.projectName || projectName;
@@ -561,7 +623,7 @@ export class AgyRemoteEventBridge {
               ? { hierarchyChecked: true, hierarchyTs: now }
               : {}),
           };
-          this.convMetaCache.set(cacheKey, nextEntry);
+          this.setConvMetaCache(cacheKey, nextEntry, now);
         } catch (err) {
           this.warnThrottled(
             `meta:${target.key}:${conversationId}`,
@@ -817,6 +879,7 @@ export class AgyRemoteEventBridge {
     }
 
     const now = this.now();
+    this.pruneCaches(now);
     for (const [wk, watch] of this.recentWatches) {
       if (now >= watch.optimisticUntilMs) {
         this.recentWatches.delete(wk);
@@ -1396,44 +1459,54 @@ export class AgyRemoteEventBridge {
     const users = ownerUserId
       ? ([{ id: ownerUserId }] as Array<{ id: string }>)
       : (this.db.db.prepare("SELECT id FROM users WHERE role = 'admin'").all() as Array<{ id: string }>);
-    for (const u of users) {
-      const id = `agy-done-${crypto.randomUUID()}`;
-      try {
-        this.db.db
-          .prepare(
-            `INSERT INTO notifications (id, user_id, agent_id, type, title, body, deep_link, read, created_at_ms)
-             VALUES (?, ?, ?, 'plugin', ?, ?, ?, 0, ?)`,
-          )
-          .run(id, u.id, 'agy-remote', title, body, deepLink, now);
-      } catch {
-        // tolerate schema variations in older DBs
+    const createdAtIso = new Date(now).toISOString();
+    const activityPayloadJson = JSON.stringify({
+      pluginId: 'agy-remote',
+      conversationId: info.id,
+      machineId,
+      deepLink,
+    });
+    const insertNotifStmt = this.db.db.prepare(
+      `INSERT INTO notifications (id, user_id, agent_id, type, title, body, deep_link, created_at_iso, created_at_ms)
+       VALUES (?, ?, ?, 'plugin', ?, ?, ?, ?, ?)`,
+    );
+    let insertActivityStmt: { run: (...params: unknown[]) => unknown } | null = null;
+    try {
+      insertActivityStmt = this.db.db.prepare<unknown[]>(
+        `INSERT INTO activity_inbox (id, user_id, agent_id, kind, title, body, status, payload_json, created_at_ms, updated_at_ms)
+         VALUES (?, ?, 'agy-remote', 'plugin-task', ?, ?, 'unread', ?, ?, ?)`,
+      );
+    } catch {
+      // tolerate schema variations if activity_inbox table is absent
+    }
+
+    const entries = users.map((u) => ({ userId: u.id, id: `agy-done-${crypto.randomUUID()}` }));
+    this.db.db.transaction(() => {
+      for (const item of entries) {
+        try {
+          insertNotifStmt.run(item.id, item.userId, 'agy-remote', title, body, deepLink, createdAtIso, now);
+        } catch (err) {
+          this.warnThrottled('notif:insert', 'Failed to persist agy-remote notification', err);
+        }
+        if (insertActivityStmt) {
+          try {
+            insertActivityStmt.run(`act-${item.id}`, item.userId, title, body, activityPayloadJson, now, now);
+          } catch {
+            // tolerate schema variations if activity_inbox table is absent
+          }
+        }
       }
-      try {
-        this.db.db
-          .prepare(
-            `INSERT INTO activity_inbox (id, user_id, agent_id, kind, title, body, status, payload_json, created_at_ms, updated_at_ms)
-             VALUES (?, ?, 'agy-remote', 'plugin-task', ?, ?, 'unread', ?, ?, ?)`,
-          )
-          .run(
-            `act-${id}`,
-            u.id,
-            title,
-            body,
-            JSON.stringify({ pluginId: 'agy-remote', conversationId: info.id, machineId, deepLink }),
-            now,
-            now,
-          );
-      } catch {
-        // tolerate schema variations if activity_inbox table is absent
-      }
-      this.bus.publishNotification(u.id, {
-        id,
+    })();
+
+    for (const item of entries) {
+      this.bus.publishNotification(item.userId, {
+        id: item.id,
         type: 'plugin',
         agentId: 'agy-remote',
         title,
         body,
         deepLink,
-        createdAt: new Date(now).toISOString(),
+        createdAt: createdAtIso,
         read: false,
       });
     }

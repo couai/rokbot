@@ -232,8 +232,14 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
 
       // Switch Watch -> Control ("取得控制权")
       await userEvent.click(screen.getByTestId('computer-take-control-btn'));
-      expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'setViewOnly', value: false }, '*');
-      expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'focus' }, '*');
+      expect(postMessageMock).toHaveBeenCalledWith(
+        { rokbotVncCmd: 'setViewOnly', value: false },
+        'http://127.0.0.1:18990',
+      );
+      expect(postMessageMock).toHaveBeenCalledWith(
+        { rokbotVncCmd: 'focus' },
+        'http://127.0.0.1:18990',
+      );
       expect(modal.dataset.state).toBe('control');
       expect(screen.getByTestId('computer-control-status')).toHaveTextContent('你正在控制');
       expect(screen.getByTestId('computer-stop-control-btn')).toHaveTextContent('停止');
@@ -251,7 +257,7 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       await userEvent.click(screen.getByTestId('computer-clipboard-send-btn'));
       expect(postMessageMock).toHaveBeenCalledWith(
         { rokbotVncCmd: 'sendClipboard', text: 'hello rokbot' },
-        '*',
+        'http://127.0.0.1:18990',
       );
 
       await userEvent.click(screen.getByTestId('computer-more-btn'));
@@ -259,7 +265,7 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       await userEvent.click(screen.getByTestId('computer-key-ctrl-c'));
       expect(postMessageMock).toHaveBeenCalledWith(
         expect.objectContaining({ rokbotVncCmd: 'sendKey', key: 'Ctrl+C' }),
-        '*',
+        'http://127.0.0.1:18990',
       );
 
       await userEvent.click(screen.getByTestId('computer-more-btn'));
@@ -271,7 +277,10 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
 
       // Stop Control ("停止") -> returns to Watch mode
       await userEvent.click(screen.getByTestId('computer-stop-control-btn'));
-      expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'setViewOnly', value: true }, '*');
+      expect(postMessageMock).toHaveBeenCalledWith(
+        { rokbotVncCmd: 'setViewOnly', value: true },
+        'http://127.0.0.1:18990',
+      );
       expect(screen.getByTestId('computer-take-control-btn')).toBeInTheDocument();
       expect(screen.queryByTestId('computer-more-btn')).not.toBeInTheDocument();
 
@@ -759,6 +768,77 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
       expect(screen.getByTestId('shared-browser-sync-pill')).toHaveTextContent('已同步 42 条');
     } finally {
       delete (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop;
+    }
+  });
+
+  it('CloudComputerModal and BotScreenPreviewCard surface machine-readable VNC fallback errors with actionable retry UI', async () => {
+    vi.spyOn(api, 'getForeverBoxStatus').mockResolvedValue({
+      agentId: 'bot-1',
+      state: 'running',
+      vncUrl: '/vnc/desktop/vnc.html?ticket=err-1',
+    });
+    const origResolve = api.transport.resolveVncUrl;
+    api.transport.resolveVncUrl = vi.fn(async (p: string) => `http://127.0.0.1:18990${p}`);
+
+    try {
+      const { unmount } = render(<BotScreenPreviewCard agentId="bot-1" agentName="luna" compact />);
+      const previewIframe = (await screen.findByTestId('computer-preview-iframe')) as HTMLIFrameElement;
+
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: previewIframe.contentWindow,
+            data: {
+              rokbotVnc: 1,
+              event: 'error',
+              phase: 'error',
+              connected: false,
+              errorCode: 'vnc_upstream_unreachable',
+              messageZh: '电脑还在启动中，或桌面服务（noVNC）暂未连上。',
+              messageEn: 'Desktop stream service is temporarily unreachable.',
+            },
+          }),
+        );
+      });
+
+      const previewErr = await screen.findByTestId('computer-preview-error');
+      expect(previewErr).toHaveTextContent('桌面画面暂时连不上');
+      expect(previewErr).toHaveTextContent('电脑还在启动中');
+      expect(screen.getByTestId('computer-preview-retry-btn')).toBeInTheDocument();
+
+      await userEvent.click(screen.getByTestId('computer-preview-retry-btn'));
+      await waitFor(() => expect(screen.queryByTestId('computer-preview-error')).not.toBeInTheDocument());
+      unmount();
+
+      useUiStore.getState().openComputerModal('bot-1', { initialInteractive: false });
+      render(<CloudComputerModal />);
+
+      const modalIframe = (await screen.findByTestId('novnc-iframe')) as HTMLIFrameElement;
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: modalIframe.contentWindow,
+            data: {
+              rokbotVnc: 1,
+              event: 'error',
+              phase: 'error',
+              connected: false,
+              errorCode: 'vnc_not_configured',
+              messageZh: '这台电脑还没有开启或配置桌面画面。',
+              messageEn: 'Desktop streaming is not configured for this computer.',
+              hintZh: '请在管理后台「执行环境」中检查 VNC / 桌面地址配置。',
+              hintEn: 'Configure VNC URL in Admin Console.',
+            },
+          }),
+        );
+      });
+
+      const overlay = await screen.findByTestId('computer-hold-frame-overlay');
+      expect(overlay).toHaveTextContent('未配置电脑桌面画面');
+      expect(screen.getByTestId('computer-vnc-error-detail')).toHaveTextContent('执行环境');
+      expect(screen.getByTestId('computer-recover-btn')).toBeInTheDocument();
+    } finally {
+      api.transport.resolveVncUrl = origResolve;
     }
   });
 });

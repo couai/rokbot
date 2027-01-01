@@ -17,6 +17,7 @@ import {
 import { normalizeCacheText } from './playback-turns.js';
 
 const VOICE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const VOICE_CACHE_TMP_TTL_MS = 60 * 60 * 1000;
 const VOICE_CACHE_MAX_BYTES = 100 * 1024 * 1024;
 const HEADER_PROBE_BYTES = 64 * 1024;
 const PRUNE_DEBOUNCE_MS = 50;
@@ -140,9 +141,22 @@ export class VoiceReplay {
     private readonly fetchImpl?: FetchLike,
   ) {}
 
-  private turnCachePath(agentId: string, speaker: 'user' | 'assistant', text: string, ext: 'mp3' | 'wav' = 'wav'): string {
+  private turnCachePath(
+    agentId: string,
+    speaker: 'user' | 'assistant',
+    text: string,
+    ext: 'mp3' | 'wav' = 'wav',
+    voice?: unknown,
+  ): string {
     const safeAgent = agentId.replace(/[^A-Za-z0-9_.-]/g, '_');
-    const hash = sha256Hex(`${speaker}\0${normalizeCacheText(text)}`);
+    const normText = normalizeCacheText(text);
+    let hashInput = `${speaker}\0${normText}`;
+    if (speaker === 'assistant') {
+      const agent = this.db.getAgentRecord(agentId);
+      const resolved = normalizeVoicePreference(voice, normalizeVoicePreference(agent?.voice));
+      hashInput = `${speaker}\0${resolved.voiceId}\0${resolved.speed}\0${normText}`;
+    }
+    const hash = sha256Hex(hashInput);
     return path.join(this.db.voiceCacheDir, safeAgent, `${hash}.${ext}`);
   }
 
@@ -206,6 +220,22 @@ export class VoiceReplay {
     }
   }
 
+  private async readFileHeaderBytesAsync(filePath: string, maxBytes = HEADER_PROBE_BYTES): Promise<Buffer> {
+    const fh = await fs.promises.open(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(maxBytes);
+      let totalRead = 0;
+      while (totalRead < maxBytes) {
+        const { bytesRead } = await fh.read(buf, totalRead, maxBytes - totalRead, totalRead);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
+      }
+      return totalRead === maxBytes ? buf : buf.subarray(0, totalRead);
+    } finally {
+      await fh.close();
+    }
+  }
+
   private schedulePrune(): void {
     if (this.pruneTimer) return;
     this.pruneTimer = setTimeout(() => {
@@ -221,20 +251,21 @@ export class VoiceReplay {
     text: string,
     buf: Buffer,
     mimeType = 'audio/mpeg',
+    voice?: unknown,
   ): boolean {
     if (!text.trim() || buf.length === 0) return false;
     const isMp3 = mimeType.toLowerCase().includes('mpeg') || mimeType.toLowerCase().includes('mp3');
     if (isMp3 && isValidMp3Buffer(buf)) {
-      const filePath = this.turnCachePath(agentId, speaker, text, 'mp3');
+      const filePath = this.turnCachePath(agentId, speaker, text, 'mp3', voice);
       this.enqueueCacheWrite(filePath, buf, 'audio/mpeg');
       return true;
     }
-    return this.cacheTurnWav(agentId, speaker, text, buf);
+    return this.cacheTurnWav(agentId, speaker, text, buf, voice);
   }
 
-  cacheTurnWav(agentId: string, speaker: 'user' | 'assistant', text: string, wav: Buffer): boolean {
+  cacheTurnWav(agentId: string, speaker: 'user' | 'assistant', text: string, wav: Buffer, voice?: unknown): boolean {
     if (!text.trim() || !isValidWavBuffer(wav)) return false;
-    const filePath = this.turnCachePath(agentId, speaker, text, 'wav');
+    const filePath = this.turnCachePath(agentId, speaker, text, 'wav', voice);
     this.enqueueCacheWrite(filePath, wav, 'audio/wav');
     return true;
   }
@@ -243,9 +274,10 @@ export class VoiceReplay {
     agentId: string,
     speaker: 'user' | 'assistant',
     text: string,
+    voice?: unknown,
   ): { buffer: Buffer; mimeType: 'audio/mpeg' | 'audio/wav' } | null {
     for (const ext of ['mp3', 'wav'] as const) {
-      const filePath = this.turnCachePath(agentId, speaker, text, ext);
+      const filePath = this.turnCachePath(agentId, speaker, text, ext, voice);
       const pending = this.pendingWrites.get(filePath);
       if (pending) {
         return { buffer: pending.buf, mimeType: pending.mimeType };
@@ -270,13 +302,46 @@ export class VoiceReplay {
     return null;
   }
 
+  async readCachedTurnAudioAsync(
+    agentId: string,
+    speaker: 'user' | 'assistant',
+    text: string,
+    voice?: unknown,
+  ): Promise<{ buffer: Buffer; mimeType: 'audio/mpeg' | 'audio/wav' } | null> {
+    for (const ext of ['mp3', 'wav'] as const) {
+      const filePath = this.turnCachePath(agentId, speaker, text, ext, voice);
+      const pending = this.pendingWrites.get(filePath);
+      if (pending) {
+        return { buffer: pending.buf, mimeType: pending.mimeType };
+      }
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (Date.now() - stat.mtimeMs > VOICE_CACHE_TTL_MS) {
+          void fs.promises.unlink(filePath).catch(() => {});
+          continue;
+        }
+        const buf = await fs.promises.readFile(filePath);
+        if (ext === 'mp3' && isValidMp3Buffer(buf)) {
+          return { buffer: buf, mimeType: 'audio/mpeg' };
+        }
+        if (ext === 'wav' && isValidWavBuffer(buf)) {
+          return { buffer: buf, mimeType: 'audio/wav' };
+        }
+      } catch {
+        // try next format
+      }
+    }
+    return null;
+  }
+
   resolveCachedTurnAudioFile(
     agentId: string,
     speaker: 'user' | 'assistant',
     text: string,
+    voice?: unknown,
   ): { filePath: string; mimeType: 'audio/mpeg' | 'audio/wav'; size: number; durationMs: number; pendingPromise?: Promise<void> } | null {
     for (const ext of ['mp3', 'wav'] as const) {
-      const filePath = this.turnCachePath(agentId, speaker, text, ext);
+      const filePath = this.turnCachePath(agentId, speaker, text, ext, voice);
       const pending = this.pendingWrites.get(filePath);
       if (pending) {
         if (ext === 'mp3' && pending.mimeType === 'audio/mpeg') {
@@ -330,8 +395,69 @@ export class VoiceReplay {
     return null;
   }
 
-  readCachedTurnWav(agentId: string, speaker: 'user' | 'assistant', text: string): Buffer | null {
-    const filePath = this.turnCachePath(agentId, speaker, text, 'wav');
+  async resolveCachedTurnAudioFileAsync(
+    agentId: string,
+    speaker: 'user' | 'assistant',
+    text: string,
+    voice?: unknown,
+  ): Promise<{ filePath: string; mimeType: 'audio/mpeg' | 'audio/wav'; size: number; durationMs: number; pendingPromise?: Promise<void> } | null> {
+    for (const ext of ['mp3', 'wav'] as const) {
+      const filePath = this.turnCachePath(agentId, speaker, text, ext, voice);
+      const pending = this.pendingWrites.get(filePath);
+      if (pending) {
+        if (ext === 'mp3' && pending.mimeType === 'audio/mpeg') {
+          return {
+            filePath,
+            mimeType: 'audio/mpeg',
+            size: pending.buf.length,
+            durationMs: estimateMp3DurationMs(pending.buf, text),
+            pendingPromise: pending.promise,
+          };
+        }
+        if (ext === 'wav' && pending.mimeType === 'audio/wav') {
+          return {
+            filePath,
+            mimeType: 'audio/wav',
+            size: pending.buf.length,
+            durationMs: estimateWavDurationMs(pending.buf),
+            pendingPromise: pending.promise,
+          };
+        }
+      }
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (Date.now() - stat.mtimeMs > VOICE_CACHE_TTL_MS) {
+          void fs.promises.unlink(filePath).catch(() => {});
+          continue;
+        }
+        const headerBuf = await this.readFileHeaderBytesAsync(filePath);
+        if (ext === 'mp3' && isValidMp3Buffer(headerBuf)) {
+          return {
+            filePath,
+            mimeType: 'audio/mpeg',
+            size: stat.size,
+            durationMs: estimateMp3DurationFromProbe(headerBuf, stat.size, text),
+          };
+        }
+        if (ext === 'wav' && isValidWavBuffer(headerBuf)) {
+          const byteRate = headerBuf.readUInt32LE(28);
+          const dataBytes = Math.max(0, stat.size - 44);
+          return {
+            filePath,
+            mimeType: 'audio/wav',
+            size: stat.size,
+            durationMs: byteRate > 0 ? Math.max(1, Math.round((dataBytes / byteRate) * 1000)) : 0,
+          };
+        }
+      } catch {
+        // try next format
+      }
+    }
+    return null;
+  }
+
+  readCachedTurnWav(agentId: string, speaker: 'user' | 'assistant', text: string, voice?: unknown): Buffer | null {
+    const filePath = this.turnCachePath(agentId, speaker, text, 'wav', voice);
     const pending = this.pendingWrites.get(filePath);
     if (pending && pending.mimeType === 'audio/wav') {
       return pending.buf;
@@ -343,6 +469,25 @@ export class VoiceReplay {
         return null;
       }
       const buf = fs.readFileSync(filePath);
+      return isValidWavBuffer(buf) ? buf : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async readCachedTurnWavAsync(agentId: string, speaker: 'user' | 'assistant', text: string, voice?: unknown): Promise<Buffer | null> {
+    const filePath = this.turnCachePath(agentId, speaker, text, 'wav', voice);
+    const pending = this.pendingWrites.get(filePath);
+    if (pending && pending.mimeType === 'audio/wav') {
+      return pending.buf;
+    }
+    try {
+      const stat = await fs.promises.stat(filePath);
+      if (Date.now() - stat.mtimeMs > VOICE_CACHE_TTL_MS) {
+        void fs.promises.unlink(filePath).catch(() => {});
+        return null;
+      }
+      const buf = await fs.promises.readFile(filePath);
       return isValidWavBuffer(buf) ? buf : null;
     } catch {
       return null;
@@ -398,7 +543,6 @@ export class VoiceReplay {
       }
 
       for (const fn of entries) {
-        if (fn.endsWith('.tmp')) continue;
         const full = path.join(subDir, fn);
         let st: fs.Stats;
         try {
@@ -407,6 +551,16 @@ export class VoiceReplay {
           continue;
         }
         if (!st.isFile()) continue;
+        if (fn.endsWith('.tmp')) {
+          if (now - st.mtimeMs > VOICE_CACHE_TMP_TTL_MS) {
+            try {
+              await fs.promises.unlink(full);
+            } catch {
+              // ignore ENOENT or concurrent removal
+            }
+          }
+          continue;
+        }
         if (now - st.mtimeMs > VOICE_CACHE_TTL_MS) {
           try {
             await fs.promises.unlink(full);
@@ -439,7 +593,44 @@ export class VoiceReplay {
     if (!trimmed) {
       throw new HttpError(400, 'text is required');
     }
-    const cached = this.readCachedTurnAudio(params.agentId, params.speaker, trimmed);
+    const cached = this.readCachedTurnAudio(params.agentId, params.speaker, trimmed, params.voice);
+    if (cached) {
+      const b64 = cached.buffer.toString('base64');
+      const durationMs =
+        cached.mimeType === 'audio/mpeg'
+          ? estimateMp3DurationMs(cached.buffer, trimmed)
+          : estimateWavDurationMs(cached.buffer);
+      return {
+        ok: true,
+        audioBase64: b64,
+        audio: b64,
+        mimeType: cached.mimeType,
+        source: 'cache',
+        durationMs,
+      };
+    }
+
+    if (params.speaker === 'user') {
+      throw new HttpError(404, 'Audio cache expired', undefined, {
+        ok: false,
+        error: 'Audio cache expired',
+        code: 'cache_expired',
+      });
+    }
+
+    const agent = this.db.getAgentRecord(params.agentId);
+    const resolvedVoice = normalizeVoicePreference(params.voice, normalizeVoicePreference(agent?.voice));
+    return { trimmed, resolvedVoice };
+  }
+
+  private async prepareReplayAsync(
+    params: ReplayTurnParams,
+  ): Promise<ReplayedTurn | { trimmed: string; resolvedVoice: NormalizedVoicePreference }> {
+    const trimmed = params.text.trim();
+    if (!trimmed) {
+      throw new HttpError(400, 'text is required');
+    }
+    const cached = await this.readCachedTurnAudioAsync(params.agentId, params.speaker, trimmed, params.voice);
     if (cached) {
       const b64 = cached.buffer.toString('base64');
       const durationMs =
@@ -474,7 +665,7 @@ export class VoiceReplay {
     if ('ok' in prepared) return prepared;
     const { trimmed, resolvedVoice } = prepared;
     const { wav, durationMs } = synthesizeDemoWav(trimmed, resolvedVoice);
-    this.cacheTurnWav(params.agentId, 'assistant', trimmed, wav);
+    this.cacheTurnWav(params.agentId, 'assistant', trimmed, wav, resolvedVoice);
     const b64 = wav.toString('base64');
     return {
       ok: true,
@@ -487,7 +678,7 @@ export class VoiceReplay {
   }
 
   async replayTurnAsync(params: ReplayTurnParams): Promise<ReplayedTurn> {
-    const prepared = this.prepareReplay(params);
+    const prepared = await this.prepareReplayAsync(params);
     if ('ok' in prepared) return prepared;
     const { trimmed, resolvedVoice } = prepared;
     const synth = await synthesizeSpeechAudio({
@@ -499,7 +690,7 @@ export class VoiceReplay {
     });
     const mimeType: 'audio/mpeg' | 'audio/wav' =
       synth.contentType.includes('mpeg') || synth.contentType.includes('mp3') ? 'audio/mpeg' : 'audio/wav';
-    this.cacheTurnAudio(params.agentId, 'assistant', trimmed, synth.buffer, mimeType);
+    this.cacheTurnAudio(params.agentId, 'assistant', trimmed, synth.buffer, mimeType, resolvedVoice);
     const durationMs =
       mimeType === 'audio/mpeg'
         ? estimateMp3DurationMs(synth.buffer, trimmed, resolvedVoice.speed)

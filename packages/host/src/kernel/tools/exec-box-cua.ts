@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { HOST_LOCAL_COMPUTER_ID } from '../../box/host-cua-driver.js';
 import type { HostScreenshotOutput } from '../../box/host-os-drivers.js';
 import { assertNotProtectedHostPath, isSubPathOrSame } from '../../box/local/paths.js';
@@ -33,6 +34,36 @@ export function hasForbiddenHiddenSegment(targetPath: string): boolean {
     normalized.split('/').some((seg) => FORBIDDEN_HIDDEN_SEG_RE.test(seg)) ||
     detectHostSecretScanCommand(`cat ${normalized}`).blocked
   );
+}
+
+function forbiddenHiddenPathResult(toolLabel: string): ToolExecutionResult {
+  return {
+    output: { error: `access to credential or forbidden path is blocked in ${toolLabel}` },
+    isError: true,
+  };
+}
+
+function isForbiddenBoxPath(rawPath: string, resolvedPath?: string): boolean {
+  if (hasForbiddenHiddenSegment(rawPath)) return true;
+  const lexical = path.posix.normalize(rawPath.replace(/\\/g, '/'));
+  if (lexical !== rawPath && hasForbiddenHiddenSegment(lexical)) return true;
+  if (resolvedPath && hasForbiddenHiddenSegment(resolvedPath)) return true;
+  return false;
+}
+
+async function resolveAndCheckForbiddenBoxPath(
+  rawPath: string,
+  toolLabel: string,
+  resolvePath?: (targetPath: string) => Promise<string>,
+): Promise<{ ok: true; key: string } | { ok: false; result: ToolExecutionResult }> {
+  if (isForbiddenBoxPath(rawPath)) {
+    return { ok: false, result: forbiddenHiddenPathResult(toolLabel) };
+  }
+  const resolved = resolvePath ? await resolvePath(rawPath) : rawPath;
+  if (isForbiddenBoxPath(rawPath, resolved)) {
+    return { ok: false, result: forbiddenHiddenPathResult(toolLabel) };
+  }
+  return { ok: true, key: resolved };
 }
 
 function isForbiddenGrepGlob(glob: string): boolean {
@@ -77,7 +108,7 @@ export async function execBoxCuaTool(
         const sessionState = sessionId ? hooks.shellSessions?.get(convId, sessionId) : undefined;
         let prepared;
         try {
-          prepared = hostClient.prepareExec({
+          prepared = await hostClient.prepareExecAsync({
             cmd,
             cwd: typeof args.cwd === 'string' ? args.cwd : sessionState?.cwd,
             env: { ...sessionState?.env, ...env },
@@ -188,6 +219,9 @@ export async function execBoxCuaTool(
     if (!rawPath) {
       return { output: { error: 'path is required' }, isError: true };
     }
+    if (isForbiddenBoxPath(rawPath)) {
+      return forbiddenHiddenPathResult(toolName);
+    }
     const caption = typeof args.caption === 'string' ? args.caption.trim() : undefined;
     const requestedName =
       typeof args.fileName === 'string' && args.fileName.trim()
@@ -209,6 +243,9 @@ export async function execBoxCuaTool(
       const agentsRoot = path.resolve(runner.db.agentsDir);
       const realAgentsRoot = await fs.promises.realpath(agentsRoot).catch(() => agentsRoot);
       const resolvedLocal = path.resolve(rawPath);
+      if (isForbiddenBoxPath(rawPath, resolvedLocal)) {
+        return forbiddenHiddenPathResult(toolName);
+      }
       const inCurrentAgentStorage =
         resolvedLocal.startsWith(agentStorageRoot + path.sep) ||
         resolvedLocal.startsWith(realAgentStorageRoot + path.sep);
@@ -231,6 +268,9 @@ export async function execBoxCuaTool(
         const realLocal = await fs.promises.realpath(resolvedLocal);
         if (!realLocal.startsWith(realAgentStorageRoot + path.sep)) {
           return { output: { error: 'resolved path escapes current agent storage' }, isError: true };
+        }
+        if (isForbiddenBoxPath(rawPath, realLocal)) {
+          return forbiddenHiddenPathResult(toolName);
         }
         opts?.signal?.throwIfAborted();
         const stat = await fs.promises.lstat(resolvedLocal);
@@ -284,6 +324,11 @@ export async function execBoxCuaTool(
           return { output: { error: `${resolvedForSend.errorCode}: ${resolvedForSend.reason ?? 'Bound box is unavailable'}`, code: resolvedForSend.errorCode }, isError: true };
         }
         const readForSend = await runner.withBoxClientRetry(boxAgentId, userId, async (client) => {
+          const resolvedBoxPath =
+            client instanceof HostLocalBoxClient ? await client.resolvePathAsync(rawPath) : rawPath;
+          if (isForbiddenBoxPath(rawPath, resolvedBoxPath)) {
+            throw new Error(`access to credential or forbidden path is blocked in ${toolName}`);
+          }
           const hash = createHash('sha256');
           const fh = await fs.promises.open(absPath, 'w');
           let offset = 0;
@@ -296,6 +341,9 @@ export async function execBoxCuaTool(
                 throw new Error(`Box file exceeds maximum send_file page limit (${MAX_SEND_FILE_PAGES} pages)`);
               }
               const res = await client.readFileChunk(rawPath, offset, 1048576);
+              if (res.path && isForbiddenBoxPath(rawPath, res.path)) {
+                throw new Error(`access to credential or forbidden path is blocked in ${toolName}`);
+              }
               pages += 1;
               opts?.signal?.throwIfAborted();
               if (typeof res.size === 'number' && res.size > MAX_SEND_FILE_BYTES) {
@@ -453,13 +501,22 @@ export async function execBoxCuaTool(
         }
         // Single-file and batch tools must share the same Host observation
         // across relative, /workspace and real paths.
-        const fileKey = (name: string) => client instanceof HostLocalBoxClient ? client.resolvePath(name) : name;
+        const resolveLocalMemo =
+          client instanceof HostLocalBoxClient ? createMemoizedResolvePath(client) : null;
+        const fileKey = async (name: string) =>
+          resolveLocalMemo ? await resolveLocalMemo(name) : name;
         if (toolName === 'box_read_file') {
+          opts?.signal?.throwIfAborted();
           const filePath = String(args.path ?? '');
+          const pathCheck = await resolveAndCheckForbiddenBoxPath(filePath, 'box_read_file', fileKey);
+          if (!pathCheck.ok) return pathCheck.result;
           const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? Math.max(0, Math.floor(args.offset)) : 0;
           const rawLength = typeof args.length === 'number' && !Number.isNaN(args.length) ? Math.floor(args.length) : 1048576;
           const length = Math.max(1, Math.min(MAX_BOX_READ_CHUNK_BYTES, rawLength));
           const res = await client.readFileChunk(filePath, offset, length);
+          if (res.path && isForbiddenBoxPath(filePath, res.path)) {
+            return forbiddenHiddenPathResult('box_read_file');
+          }
           const ext = path.extname(filePath).toLowerCase();
           const isImageExt = isBoxVisionImageExtension(ext);
           if (isImageExt && offset === 0 && res.size > 0 && res.size <= 20 * 1024 * 1024) {
@@ -467,7 +524,11 @@ export async function execBoxCuaTool(
             let curOffset = res.offset + chunks[0]!.length;
             let eof = res.eof;
             while (!eof && curOffset < res.size && curOffset < 20 * 1024 * 1024) {
+              opts?.signal?.throwIfAborted();
               const next = await client.readFileChunk(filePath, curOffset, 1024 * 1024);
+              if (next.path && isForbiddenBoxPath(filePath, next.path)) {
+                return forbiddenHiddenPathResult('box_read_file');
+              }
               const nb = Buffer.from(next.data, 'base64');
               if (nb.length === 0) break;
               chunks.push(nb);
@@ -517,9 +578,11 @@ export async function execBoxCuaTool(
               };
             }
           }
-          const content = Buffer.from(res.data, 'base64').toString('utf8');
+          const rawContent = Buffer.from(res.data, 'base64').toString('utf8');
+          const { plaintexts } = getDecryptedEnvForAgent(runner.db, userId, boxAgentId);
+          const content = scrubSecrets(rawContent, plaintexts);
           const partial = res.offset !== 0 || !res.eof;
-          for (const key of new Set([fileKey(filePath), res.path])) {
+          for (const key of new Set([pathCheck.key, res.path])) {
             hooks.fsGuard?.observe(boxAgentId, key, {
               sha256: res.sha256, size: res.size, partial,
             });
@@ -543,7 +606,9 @@ export async function execBoxCuaTool(
           const content = String(args.content ?? '');
           const mkdirs = args.mkdirs !== false;
           const force = args.force === true;
-          const key = fileKey(filePath);
+          const pathCheck = await resolveAndCheckForbiddenBoxPath(filePath, 'box_write_file', fileKey);
+          if (!pathCheck.ok) return pathCheck.result;
+          const key = pathCheck.key;
           return withPathMutationLock(`canon:${key}`, async (): Promise<ToolExecutionResult> => {
             const preState = await readCurrentFileState(client, filePath, 2 * 1024 * 1024);
             const check = (hooks.fsGuard ?? new FileObservationGuard()).checkWriteAllowed(
@@ -582,10 +647,15 @@ export async function execBoxCuaTool(
           const newString = String(args.newString ?? '');
           const replaceAll = args.replaceAll === true;
           const force = args.force === true;
+          if (filePath && isForbiddenBoxPath(filePath)) {
+            return forbiddenHiddenPathResult('box_edit_file');
+          }
           if (!filePath || !oldString) {
             return { output: { error: 'path and non-empty oldString are required' }, isError: true };
           }
-          const key = fileKey(filePath);
+          const pathCheck = await resolveAndCheckForbiddenBoxPath(filePath, 'box_edit_file', fileKey);
+          if (!pathCheck.ok) return pathCheck.result;
+          const key = pathCheck.key;
           return withPathMutationLock(`canon:${key}`, async (): Promise<ToolExecutionResult> => {
             const readRes = await client.readFileChunk(filePath, 0, 4 * 1024 * 1024);
             if (!readRes.eof) {
@@ -658,7 +728,9 @@ export async function execBoxCuaTool(
             if (!p) {
               return { output: { ok: false, error: `edits[${i}].path is required` }, isError: true };
             }
-            lockKeys.push(`canon:${fileKey(p)}`);
+            const pathCheck = await resolveAndCheckForbiddenBoxPath(p, 'box_apply_patch', fileKey);
+            if (!pathCheck.ok) return pathCheck.result;
+            lockKeys.push(`canon:${pathCheck.key}`);
           }
           return withPathMutationLocks(lockKeys, async (): Promise<ToolExecutionResult> => {
           // Validate each ordered edit against the staged text. Check every
@@ -681,7 +753,7 @@ export async function execBoxCuaTool(
             if (!filePath) {
               return { output: { ok: false, error: `edits[${i}].path is required` }, isError: true };
             }
-            const key = fileKey(filePath);
+            const key = await fileKey(filePath);
             const previous = byFile.get(key);
             const before = previous?.before ?? await readCurrentFileState(client, filePath, 4 * 1024 * 1024);
             if (before.existed && before.eof === false) {
@@ -802,13 +874,22 @@ export async function execBoxCuaTool(
         }
 
         if (toolName === 'box_glob') {
+          opts?.signal?.throwIfAborted();
           const pattern = String(args.pattern ?? '').trim();
           const rawBasePath = String(args.path ?? '/workspace').trim() || '/workspace';
           if (pattern.split(/[\\/]+/).includes('..') || rawBasePath.split(/[\\/]+/).includes('..')) {
             return { output: { error: 'path traversal forbidden in box_glob' }, isError: true };
           }
+          if (isForbiddenBoxPath(rawBasePath) || hasForbiddenHiddenSegment(pattern)) {
+            return forbiddenHiddenPathResult('box_glob');
+          }
           const isLocal = client instanceof HostLocalBoxClient;
-          const basePath = isLocal ? client.resolvePath(rawBasePath) : rawBasePath;
+          const basePath = isLocal
+            ? await (resolveLocalMemo ? resolveLocalMemo(rawBasePath) : client.resolvePathAsync(rawBasePath))
+            : rawBasePath;
+          if (isForbiddenBoxPath(rawBasePath, basePath)) {
+            return forbiddenHiddenPathResult('box_glob');
+          }
           const maxResults =
             typeof args.maxResults === 'number' ? Math.max(1, Math.min(500, Math.floor(args.maxResults))) : 100;
           if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
@@ -821,19 +902,23 @@ export async function execBoxCuaTool(
               maxResults,
               opts?.signal,
             );
+            opts?.signal?.throwIfAborted();
             return {
               output: { ok: true, path: basePath, pattern, matches, truncated },
             };
           }
 
           const py =
-            'import sys, pathlib, json; r = pathlib.Path(sys.argv[1]).resolve(); pat = sys.argv[2]; lim = int(sys.argv[3]); ' +
-            'skip = {".git", "node_modules", "dist", ".next"}; out = [];\n' +
+            'import sys, pathlib, json, re; r = pathlib.Path(sys.argv[1]).resolve(); pat = sys.argv[2]; lim = int(sys.argv[3]); ' +
+            'skip = {".git", "node_modules", "dist", ".next"}; ' +
+            'forb = re.compile(r"^(?:\\.env(?:\\..*)?|\\.ssh|\\.aws|\\.npmrc|\\.vault-key|\\.netrc|vault\\.key|host\\.db.*|host\\.sqlite.*)$", re.I); ' +
+            'out = [];\n' +
             'for p in sorted(r.glob(pat)):\n' +
-            '    if any(part in skip for part in p.relative_to(r).parts[:-1]):\n' +
+            '    rel_parts = p.relative_to(r).parts\n' +
+            '    if any(part in skip for part in rel_parts[:-1]) or any(forb.match(part) for part in rel_parts):\n' +
             '        continue\n' +
             '    rp = p.resolve()\n' +
-            '    if rp == r or str(rp).startswith(str(r) + "/"):\n' +
+            '    if (rp == r or str(rp).startswith(str(r) + "/")) and not any(forb.match(part) for part in rp.parts):\n' +
             '        out.append(str(p))\n' +
             '    if len(out) >= lim:\n' +
             '        break\n' +
@@ -842,7 +927,8 @@ export async function execBoxCuaTool(
             // A full page can still be complete. Probe for one extra match.
             cmd: ['python3', '-c', py, basePath, pattern, String(maxResults + 1)],
             timeoutMs: 15_000,
-          });
+          }, opts?.signal);
+          opts?.signal?.throwIfAborted();
           if (res.exitCode !== 0) {
             return { output: { error: res.stderr || res.stdout || 'box_glob failed' }, isError: true };
           }
@@ -852,13 +938,15 @@ export async function execBoxCuaTool(
           } catch {
             matches = res.stdout.split('\n').filter(Boolean).slice(0, maxResults + 1);
           }
+          const filteredMatches = matches.filter((m) => !hasForbiddenHiddenSegment(m));
           return { output: {
-            ok: true, path: basePath, pattern, matches: matches.slice(0, maxResults),
-            truncated: matches.length > maxResults || res.truncated === true,
+            ok: true, path: basePath, pattern, matches: filteredMatches.slice(0, maxResults),
+            truncated: filteredMatches.length > maxResults || res.truncated === true,
           } };
         }
 
         if (toolName === 'box_grep') {
+          opts?.signal?.throwIfAborted();
           const pattern = String(args.pattern ?? '');
           const rawSearchPath = String(args.path ?? '/workspace').trim() || '/workspace';
           const glob = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : '';
@@ -869,7 +957,9 @@ export async function execBoxCuaTool(
             return { output: { error: 'access to credential or forbidden path is blocked in box_grep' }, isError: true };
           }
           const isLocal = client instanceof HostLocalBoxClient;
-          const searchPath = isLocal ? client.resolvePath(rawSearchPath) : rawSearchPath;
+          const searchPath = isLocal
+            ? await (resolveLocalMemo ? resolveLocalMemo(rawSearchPath) : client.resolvePathAsync(rawSearchPath))
+            : rawSearchPath;
           if (hasForbiddenHiddenSegment(searchPath)) {
             return { output: { error: 'access to credential or forbidden path is blocked in box_grep' }, isError: true };
           }
@@ -910,6 +1000,7 @@ export async function execBoxCuaTool(
             };
           }
           const { plaintexts } = getDecryptedEnvForAgent(runner.db, userId, boxAgentId);
+          const safety = isLocal ? analyzeLocalGrepRegexSafety(pattern) : null;
           if (isLocal) {
             const localOutcome = await grepLocalWorkspace(client, {
               pattern,
@@ -936,17 +1027,39 @@ export async function execBoxCuaTool(
                 },
               };
             }
-            // localOutcome.status === 'fallback': fall through to client.exec for unsupported regex/glob syntax.
+            // localOutcome.status === 'fallback': fall through to client.exec for unsupported regex/glob syntax
+            // or worker unavailability. Non-safeLinear regexes must never fall back to main-thread JS evaluation.
           }
+          opts?.signal?.throwIfAborted();
           let usedNullSep = filesOnly;
-          let res = await client.exec({ cmd: buildCmd(usedNullSep), timeoutMs: 15_000 });
-          if (filesOnly && res.exitCode >= 2) {
-            usedNullSep = false;
-            res = await client.exec({ cmd: buildCmd(false), timeoutMs: 15_000 });
+          let res: Awaited<ReturnType<typeof client.exec>> | null = null;
+          let execErr: unknown = null;
+          try {
+            res = await client.exec({ cmd: buildCmd(usedNullSep), timeoutMs: 15_000 }, opts?.signal);
+            if (filesOnly && res.exitCode >= 2) {
+              opts?.signal?.throwIfAborted();
+              usedNullSep = false;
+              res = await client.exec({ cmd: buildCmd(false), timeoutMs: 15_000 }, opts?.signal);
+            }
+          } catch (err) {
+            execErr = err;
           }
-          if (res.exitCode !== 0 && res.exitCode !== 1) {
-            const rawStderr = res.stderrBase64 ? Buffer.from(res.stderr, 'base64').toString('utf8') : res.stderr;
-            const rawStdout = res.stdoutBase64 ? Buffer.from(res.stdout, 'base64').toString('utf8') : res.stdout;
+          if (execErr !== null) {
+            if (opts?.signal?.aborted || (execErr instanceof Error && execErr.name === 'AbortError')) {
+              throw execErr;
+            }
+            if (isLocal) {
+              const errMsg = execErr instanceof Error ? execErr.message : String(execErr);
+              const detail = safety && !safety.safeLinear
+                ? `box_grep refused unsafe main-thread regex fallback after worker/grep failure: ${errMsg}`
+                : errMsg;
+              return { output: { error: scrubSecrets(detail, plaintexts) }, isError: true };
+            }
+            throw execErr;
+          }
+          if (!res || (res.exitCode !== 0 && res.exitCode !== 1)) {
+            const rawStderr = res?.stderrBase64 ? Buffer.from(res.stderr, 'base64').toString('utf8') : (res?.stderr ?? '');
+            const rawStdout = res?.stdoutBase64 ? Buffer.from(res.stdout, 'base64').toString('utf8') : (res?.stdout ?? '');
             return { output: { error: scrubSecrets(rawStderr || rawStdout || 'box_grep failed', plaintexts) }, isError: true };
           }
           let lines: string[];
@@ -993,13 +1106,33 @@ export async function execBoxCuaTool(
         }
 
         if (toolName === 'box_list_files') {
+          opts?.signal?.throwIfAborted();
           const dirPath = String(args.path ?? '/workspace');
+          const pathCheck = await resolveAndCheckForbiddenBoxPath(dirPath, 'box_list_files', fileKey);
+          if (!pathCheck.ok) return pathCheck.result;
           const hidden = Boolean(args.hidden);
-          return { output: await client.listFiles(dirPath, hidden) };
+          const listed = await client.listFiles(dirPath, hidden);
+          opts?.signal?.throwIfAborted();
+          const returnedPath = typeof listed?.path === 'string' ? listed.path : undefined;
+          if (returnedPath && isForbiddenBoxPath(dirPath, returnedPath)) {
+            return forbiddenHiddenPathResult('box_list_files');
+          }
+          if (listed && Array.isArray(listed.entries)) {
+            const filteredEntries = listed.entries.filter((entry) => {
+              if (!entry || typeof entry !== 'object') return true;
+              const name = (entry as { name?: unknown }).name;
+              return typeof name !== 'string' || !hasForbiddenHiddenSegment(name);
+            });
+            return { output: { ...listed, entries: filteredEntries } };
+          }
+          return { output: listed };
         }
 
         if (toolName === 'box_mkdir') {
+          opts?.signal?.throwIfAborted();
           const dirPath = String(args.path ?? '');
+          const pathCheck = await resolveAndCheckForbiddenBoxPath(dirPath, 'box_mkdir', fileKey);
+          if (!pathCheck.ok) return pathCheck.result;
           return { output: await client.mkdir(dirPath) };
         }
 
@@ -1100,6 +1233,9 @@ export async function execBoxCuaTool(
       }
       return outcome.value;
     } catch (err) {
+      if (opts?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw err;
+      }
       return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
     }
   }
@@ -1294,6 +1430,22 @@ export async function execBoxCuaTool(
   return null;
 }
 
+function createMemoizedResolvePath(client: HostLocalBoxClient): (targetPath: string) => Promise<string> {
+  const cache = new Map<string, Promise<string>>();
+  return (targetPath: string) => {
+    let pending = cache.get(targetPath);
+    if (!pending) {
+      pending =
+        typeof client.resolvePathAsync === 'function'
+          ? client.resolvePathAsync(targetPath)
+          : Promise.resolve().then(() => client.resolvePath(targetPath));
+      pending.catch(() => {});
+      cache.set(targetPath, pending);
+    }
+    return pending;
+  };
+}
+
 const BOX_GLOB_SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', '.next']);
 
 function globPatternToRegExp(glob: string): RegExp {
@@ -1363,14 +1515,17 @@ async function globLocalWorkspace(
 
   const matches: string[] = [];
   const visitedRealDirs = new Set<string>([baseReal]);
+  const resolvePathMemo = createMemoizedResolvePath(client);
   let visitedDirs = 0;
 
   const walk = async (dirAbs: string, dirReal: string, dirRel: string, depth: number): Promise<void> => {
-    if (signal?.aborted || matches.length > maxResults) return;
+    signal?.throwIfAborted();
+    if (matches.length > maxResults) return;
     visitedDirs += 1;
     if (visitedDirs % 32 === 0) {
       await new Promise<void>((r) => setImmediate(r));
-      if (signal?.aborted || matches.length > maxResults) return;
+      signal?.throwIfAborted();
+      if (matches.length > maxResults) return;
     }
 
     let entries: fs.Dirent[];
@@ -1382,7 +1537,9 @@ async function globLocalWorkspace(
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
     for (const entry of entries) {
-      if (signal?.aborted || matches.length > maxResults) break;
+      signal?.throwIfAborted();
+      if (matches.length > maxResults) break;
+      if (FORBIDDEN_HIDDEN_SEG_RE.test(entry.name)) continue;
       const fullAbs = path.join(dirAbs, entry.name);
       const childRel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
 
@@ -1398,11 +1555,11 @@ async function globLocalWorkspace(
         } catch {
           continue;
         }
-        if (!isSubPathOrSame(realTarget, baseReal)) {
+        if (!isSubPathOrSame(realTarget, baseReal) || hasForbiddenHiddenSegment(realTarget)) {
           continue;
         }
         try {
-          client.resolvePath(fullAbs);
+          await resolvePathMemo(fullAbs);
         } catch {
           continue;
         }
@@ -1425,7 +1582,7 @@ async function globLocalWorkspace(
         }
         if (re.test(childRel) && (!dirsOnly || isDir)) {
           try {
-            client.resolvePath(fullAbs);
+            await resolvePathMemo(fullAbs);
             matches.push(fullAbs);
             if (matches.length > maxResults) break;
           } catch {
@@ -1443,7 +1600,7 @@ async function globLocalWorkspace(
         }
         if (!entry.isSymbolicLink()) {
           try {
-            client.resolvePath(fullAbs);
+            await resolvePathMemo(fullAbs);
           } catch {
             continue;
           }
@@ -1455,8 +1612,9 @@ async function globLocalWorkspace(
   };
 
   await walk(basePath, baseReal, '', 0);
-  const truncated = matches.length > maxResults;
-  const sliced = matches.slice(0, maxResults).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const filteredMatches = matches.filter((m) => !hasForbiddenHiddenSegment(m));
+  const truncated = filteredMatches.length > maxResults;
+  const sliced = filteredMatches.slice(0, maxResults).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return { matches: sliced, truncated };
 }
 
@@ -1505,6 +1663,666 @@ function compileGrepGlobFilter(
     return (relPath: string, fileName: string) => re.test(matchPath ? relPath : fileName);
   });
   return (relPath: string, fileName: string) => matchers.some((fn) => fn(relPath, fileName));
+}
+
+const LOCAL_GREP_WORKER_TIMEOUT_MS = 2_000;
+
+const LOCAL_GREP_WORKER_CODE = `'use strict';
+const fs = require('node:fs');
+const { parentPort, workerData } = require('node:worker_threads');
+const regex = new RegExp(workerData.pattern, workerData.flags);
+const filesOnly = workerData.filesOnly === true;
+const ctx = Number(workerData.contextLines) || 0;
+const maxFileBytes = Number(workerData.maxFileBytes) || (8 * 1024 * 1024);
+const noFollow = fs.constants.O_NOFOLLOW || 0;
+
+async function grepOne(filePath, remainingBudget) {
+  if (remainingBudget <= 0) return [];
+  let fh;
+  try {
+    fh = await fs.promises.open(filePath, fs.constants.O_RDONLY | noFollow);
+    const st = await fh.stat();
+    if (!st.isFile() || st.size === 0 || st.size > maxFileBytes) return [];
+    const buf = await fh.readFile();
+    const probeLen = Math.min(buf.length, 8192);
+    if (buf.subarray(0, probeLen).includes(0)) return [];
+    const text = buf.toString('utf8');
+    const lines = text.split('\\n');
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    if (filesOnly) {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].endsWith('\\r') ? lines[i].slice(0, -1) : lines[i];
+        if (regex.test(line)) return [filePath];
+      }
+      return [];
+    }
+    const out = [];
+    if (ctx === 0) {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].endsWith('\\r') ? lines[i].slice(0, -1) : lines[i];
+        if (regex.test(line)) {
+          out.push(filePath + ':' + (i + 1) + ':' + line);
+          if (out.length >= remainingBudget) break;
+        }
+      }
+      return out;
+    }
+    let lastEmitted = -1;
+    let pendingAfterUntil = -1;
+    for (let i = 0; i < lines.length && out.length < remainingBudget; i++) {
+      const line = lines[i].endsWith('\\r') ? lines[i].slice(0, -1) : lines[i];
+      if (regex.test(line)) {
+        const beforeStart = Math.max(lastEmitted + 1, i - ctx);
+        for (let b = beforeStart; b < i && out.length < remainingBudget; b++) {
+          const bLine = lines[b].endsWith('\\r') ? lines[b].slice(0, -1) : lines[b];
+          out.push(filePath + '-' + (b + 1) + '-' + bLine);
+          lastEmitted = b;
+        }
+        if (out.length < remainingBudget) {
+          out.push(filePath + ':' + (i + 1) + ':' + line);
+          lastEmitted = i;
+        }
+        pendingAfterUntil = Math.min(lines.length - 1, i + ctx);
+      } else if (i <= pendingAfterUntil) {
+        if (i > lastEmitted) {
+          out.push(filePath + '-' + (i + 1) + '-' + line);
+          lastEmitted = i;
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
+parentPort.on('message', async (msg) => {
+  try {
+    const results = [];
+    let budget = msg.remainingBudget;
+    for (const filePath of msg.filePaths) {
+      if (budget <= 0) {
+        results.push([]);
+        continue;
+      }
+      const fileMatches = await grepOne(filePath, budget);
+      results.push(fileMatches);
+      budget -= fileMatches.length;
+    }
+    parentPort.postMessage({ id: msg.id, ok: true, results });
+  } catch (err) {
+    parentPort.postMessage({ id: msg.id, ok: false, error: err && err.message ? err.message : String(err) });
+  }
+});
+`;
+
+/**
+ * Classifies whether a JS regex pattern is trivially safe to evaluate on the main thread
+ * without catastrophic backtracking risk. Patterns with nested quantifiers, quantified
+ * alternations, multiple unbounded quantifiers, backreferences, or lookarounds are
+ * isolated in a time-bounded worker thread.
+ */
+interface FirstCharMask {
+  words: [number, number, number, number];
+  nonAscii: Set<string>;
+  hasNonAsciiWs: boolean;
+}
+
+function createFirstCharMask(): FirstCharMask {
+  return { words: [0, 0, 0, 0], nonAscii: new Set<string>(), hasNonAsciiWs: false };
+}
+
+function addCharToMask(mask: FirstCharMask, ch: string): void {
+  const code = ch.charCodeAt(0);
+  if (code < 128) {
+    mask.words[code >>> 5]! |= 1 << (code & 31);
+    const lower = ch.toLowerCase();
+    const upper = ch.toUpperCase();
+    if (lower !== ch) {
+      const lc = lower.charCodeAt(0);
+      if (lc < 128) mask.words[lc >>> 5]! |= 1 << (lc & 31);
+    }
+    if (upper !== ch) {
+      const uc = upper.charCodeAt(0);
+      if (uc < 128) mask.words[uc >>> 5]! |= 1 << (uc & 31);
+    }
+    return;
+  }
+  mask.nonAscii.add(ch.toLowerCase());
+}
+
+function addAsciiRangeToMask(mask: FirstCharMask, startCode: number, endCode: number): void {
+  for (let c = startCode; c <= endCode; c++) {
+    addCharToMask(mask, String.fromCharCode(c));
+  }
+}
+
+function addEscapeClassToMask(mask: FirstCharMask, esc: string): boolean {
+  if (esc === 'd') {
+    addAsciiRangeToMask(mask, 48, 57);
+    return true;
+  }
+  if (esc === 'w') {
+    addAsciiRangeToMask(mask, 48, 57);
+    addAsciiRangeToMask(mask, 65, 90);
+    addAsciiRangeToMask(mask, 97, 122);
+    addCharToMask(mask, '_');
+    return true;
+  }
+  if (esc === 's') {
+    for (const ws of [' ', '\t', '\n', '\r', '\f', '\v']) addCharToMask(mask, ws);
+    mask.hasNonAsciiWs = true;
+    return true;
+  }
+  if (
+    esc === 'D' ||
+    esc === 'W' ||
+    esc === 'S' ||
+    esc === 'b' ||
+    esc === 'B' ||
+    esc === 'x' ||
+    esc === 'u' ||
+    esc === 'c' ||
+    esc === 'p' ||
+    esc === 'P' ||
+    /^[1-9k]$/.test(esc)
+  ) {
+    return false;
+  }
+  if (esc === 't') addCharToMask(mask, '\t');
+  else if (esc === 'n') addCharToMask(mask, '\n');
+  else if (esc === 'r') addCharToMask(mask, '\r');
+  else if (esc === 'f') addCharToMask(mask, '\f');
+  else if (esc === 'v') addCharToMask(mask, '\v');
+  else if (esc === '0') addCharToMask(mask, '\0');
+  else addCharToMask(mask, esc);
+  return true;
+}
+
+function parseCharClassFirstMask(inner: string): FirstCharMask | null {
+  if (!inner || inner.startsWith('^')) return null;
+  const mask = createFirstCharMask();
+  const tokens: Array<{ code: number | null; esc?: string }> = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (ch === '\\') {
+      i += 1;
+      if (i >= inner.length) return null;
+      const esc = inner[i]!;
+      if (esc === 'd' || esc === 'w' || esc === 's') {
+        tokens.push({ code: null, esc });
+      } else if (
+        esc === 'D' ||
+        esc === 'W' ||
+        esc === 'S' ||
+        esc === 'x' ||
+        esc === 'u' ||
+        esc === 'c' ||
+        esc === 'p' ||
+        esc === 'P'
+      ) {
+        return null;
+      } else {
+        const mapped =
+          esc === 't'
+            ? '\t'
+            : esc === 'n'
+              ? '\n'
+              : esc === 'r'
+                ? '\r'
+                : esc === 'f'
+                  ? '\f'
+                  : esc === 'v'
+                    ? '\v'
+                    : esc === '0'
+                      ? '\0'
+                      : esc;
+        tokens.push({ code: mapped.charCodeAt(0) });
+      }
+    } else {
+      tokens.push({ code: ch.charCodeAt(0) });
+    }
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const cur = tokens[i]!;
+    if (cur.esc) {
+      if (!addEscapeClassToMask(mask, cur.esc)) return null;
+      continue;
+    }
+    if (
+      i + 2 < tokens.length &&
+      tokens[i + 1]!.code === 45 &&
+      !tokens[i + 1]!.esc &&
+      tokens[i + 2]!.code !== null
+    ) {
+      const startCode = cur.code!;
+      const endCode = tokens[i + 2]!.code!;
+      if (startCode > endCode || endCode >= 128) return null;
+      addAsciiRangeToMask(mask, startCode, endCode);
+      i += 2;
+      continue;
+    }
+    if (cur.code !== null) {
+      addCharToMask(mask, String.fromCharCode(cur.code));
+    }
+  }
+  return mask;
+}
+
+function masksOverlap(a: FirstCharMask, b: FirstCharMask): boolean {
+  for (let w = 0; w < 4; w++) {
+    if ((a.words[w]! & b.words[w]!) !== 0) return true;
+  }
+  if (a.hasNonAsciiWs && b.hasNonAsciiWs) return true;
+  if ((a.hasNonAsciiWs && b.nonAscii.size > 0) || (b.hasNonAsciiWs && a.nonAscii.size > 0)) return true;
+  for (const ch of a.nonAscii) {
+    if (b.nonAscii.has(ch)) return true;
+  }
+  return false;
+}
+
+function mergeMaskInto(target: FirstCharMask, src: FirstCharMask): void {
+  for (let w = 0; w < 4; w++) {
+    target.words[w]! |= src.words[w]!;
+  }
+  if (src.hasNonAsciiWs) target.hasNonAsciiWs = true;
+  for (const ch of src.nonAscii) {
+    target.nonAscii.add(ch);
+  }
+}
+
+interface GrepGroupState {
+  hasQuantifier: boolean;
+  hasAlternation: boolean;
+  hasNestedGroup: boolean;
+  hasEmptyBranch: boolean;
+  hasAmbiguousAlternation: boolean;
+  currentBranchNonEmpty: boolean;
+  currentBranchFirstSet: boolean;
+  accumulatedFirstMask: FirstCharMask;
+}
+
+export function analyzeLocalGrepRegexSafety(pattern: string): {
+  safeLinear: boolean;
+  catastrophicNested: boolean;
+} {
+  let safeLinear = true;
+  let catastrophicNested = false;
+  let inCharClass = false;
+  let charClassStart = -1;
+  let escaped = false;
+  let unboundedCount = 0;
+  const groupStack: GrepGroupState[] = [];
+  let lastClosedGroup: GrepGroupState | null = null;
+  let lastWasGroupClose = false;
+
+  const recordBranchFirstAtom = (group: GrepGroupState, mask: FirstCharMask | null) => {
+    if (group.currentBranchFirstSet) return;
+    group.currentBranchFirstSet = true;
+    if (!mask) {
+      group.hasAmbiguousAlternation = true;
+      return;
+    }
+    if (masksOverlap(group.accumulatedFirstMask, mask)) {
+      group.hasAmbiguousAlternation = true;
+      return;
+    }
+    mergeMaskInto(group.accumulatedFirstMask, mask);
+  };
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    const top = groupStack.length > 0 ? groupStack[groupStack.length - 1]! : null;
+    if (escaped) {
+      if (!inCharClass) {
+        if (/^[1-9k]$/.test(ch)) {
+          safeLinear = false;
+        }
+        if (top) {
+          if (ch !== 'b' && ch !== 'B') {
+            top.currentBranchNonEmpty = true;
+          }
+          if (!top.currentBranchFirstSet) {
+            const mask = createFirstCharMask();
+            recordBranchFirstAtom(top, addEscapeClassToMask(mask, ch) ? mask : null);
+          }
+        }
+      }
+      escaped = false;
+      lastWasGroupClose = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      lastWasGroupClose = false;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') {
+        inCharClass = false;
+        if (top) {
+          top.currentBranchNonEmpty = true;
+          if (!top.currentBranchFirstSet) {
+            const inner = pattern.slice(charClassStart + 1, i);
+            recordBranchFirstAtom(top, parseCharClassFirstMask(inner));
+          }
+        }
+      }
+      lastWasGroupClose = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      charClassStart = i;
+      lastWasGroupClose = false;
+      continue;
+    }
+    if (ch === '(') {
+      const group: GrepGroupState = {
+        hasQuantifier: false,
+        hasAlternation: false,
+        hasNestedGroup: false,
+        hasEmptyBranch: false,
+        hasAmbiguousAlternation: false,
+        currentBranchNonEmpty: false,
+        currentBranchFirstSet: false,
+        accumulatedFirstMask: createFirstCharMask(),
+      };
+      groupStack.push(group);
+      if (pattern[i + 1] === '?') {
+        const next = pattern[i + 2];
+        const next2 = pattern[i + 3];
+        if (next === '=' || next === '!' || (next === '<' && (next2 === '=' || next2 === '!'))) {
+          safeLinear = false;
+          group.hasAmbiguousAlternation = true;
+          i += next === '<' ? 3 : 2;
+        } else if (next === ':') {
+          i += 2;
+        } else if (next === '<') {
+          const gtIdx = pattern.indexOf('>', i + 3);
+          if (gtIdx > i + 3 && !/[()[\]\\]/.test(pattern.slice(i + 3, gtIdx))) {
+            i = gtIdx;
+          } else {
+            group.hasAmbiguousAlternation = true;
+            i += 1;
+          }
+        } else {
+          group.hasAmbiguousAlternation = true;
+          i += 1;
+        }
+      }
+      lastWasGroupClose = false;
+      continue;
+    }
+    if (ch === ')') {
+      lastClosedGroup = groupStack.pop() ?? null;
+      if (lastClosedGroup) {
+        if (lastClosedGroup.hasAlternation && !lastClosedGroup.currentBranchNonEmpty) {
+          lastClosedGroup.hasEmptyBranch = true;
+        }
+        if (groupStack.length > 0) {
+          const parent = groupStack[groupStack.length - 1]!;
+          parent.hasNestedGroup = true;
+          parent.currentBranchNonEmpty = true;
+          if (!parent.currentBranchFirstSet) {
+            recordBranchFirstAtom(parent, null);
+          }
+          if (lastClosedGroup.hasQuantifier) parent.hasQuantifier = true;
+          if (lastClosedGroup.hasAlternation) parent.hasAlternation = true;
+          if (lastClosedGroup.hasEmptyBranch) parent.hasEmptyBranch = true;
+          if (lastClosedGroup.hasAmbiguousAlternation) parent.hasAmbiguousAlternation = true;
+        }
+      }
+      lastWasGroupClose = true;
+      continue;
+    }
+    if (ch === '|') {
+      if (top) {
+        top.hasAlternation = true;
+        if (!top.currentBranchNonEmpty) {
+          top.hasEmptyBranch = true;
+        }
+        top.currentBranchNonEmpty = false;
+        top.currentBranchFirstSet = false;
+      }
+      lastWasGroupClose = false;
+      continue;
+    }
+
+    let isQuantifier = false;
+    let isUnbounded = false;
+    let isMulti = false;
+    if (ch === '+' || ch === '*' || ch === '?') {
+      isQuantifier = true;
+      isUnbounded = ch === '+' || ch === '*';
+      isMulti = ch !== '?';
+    } else if (ch === '{') {
+      const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i));
+      if (m) {
+        isQuantifier = true;
+        const min = Number(m[1]);
+        const hasComma = m[2] !== undefined;
+        const maxStr = m[2] ?? '';
+        isUnbounded = hasComma && maxStr === '';
+        isMulti = isUnbounded || (hasComma ? Number(maxStr) > 1 : min > 1);
+        i += m[0].length - 1;
+      }
+    }
+
+    if (isQuantifier) {
+      if (pattern[i + 1] === '?' || pattern[i + 1] === '+') {
+        i += 1;
+      }
+      if (lastWasGroupClose && lastClosedGroup) {
+        const riskyGroup =
+          lastClosedGroup.hasQuantifier ||
+          lastClosedGroup.hasNestedGroup ||
+          (lastClosedGroup.hasAlternation &&
+            (lastClosedGroup.hasEmptyBranch || lastClosedGroup.hasAmbiguousAlternation));
+        if (riskyGroup && isMulti) {
+          catastrophicNested = true;
+          safeLinear = false;
+        }
+        if (top) {
+          top.hasQuantifier = true;
+        }
+      } else if (top) {
+        top.hasQuantifier = true;
+      }
+      if (isUnbounded) {
+        unboundedCount += 1;
+        if (unboundedCount >= 2) {
+          safeLinear = false;
+        }
+      }
+      lastWasGroupClose = false;
+      continue;
+    }
+    if (top) {
+      if (ch === '^' || ch === '$') {
+        if (!top.currentBranchFirstSet) {
+          recordBranchFirstAtom(top, null);
+        }
+      } else if (ch === '.') {
+        top.currentBranchNonEmpty = true;
+        if (!top.currentBranchFirstSet) {
+          recordBranchFirstAtom(top, null);
+        }
+      } else {
+        top.currentBranchNonEmpty = true;
+        if (!top.currentBranchFirstSet) {
+          const mask = createFirstCharMask();
+          addCharToMask(mask, ch);
+          recordBranchFirstAtom(top, mask);
+        }
+      }
+    }
+    lastWasGroupClose = false;
+  }
+
+  return { safeLinear, catastrophicNested };
+}
+
+class LocalGrepWorkerError extends Error {
+  constructor(
+    message: string,
+    readonly kind: 'timeout' | 'aborted' | 'runtime',
+  ) {
+    super(message);
+    this.name = 'LocalGrepWorkerError';
+  }
+}
+
+interface LocalGrepWorkerMatcher {
+  grepBatch(filePaths: readonly string[], remainingBudget: number): Promise<string[][]>;
+  close(): Promise<void>;
+}
+
+function createLocalGrepWorkerMatcher(opts: {
+  pattern: string;
+  flags: string;
+  filesOnly: boolean;
+  contextLines: number;
+  signal?: AbortSignal;
+}): LocalGrepWorkerMatcher | null {
+  let worker: Worker;
+  try {
+    worker = new Worker(LOCAL_GREP_WORKER_CODE, {
+      eval: true,
+      workerData: {
+        pattern: opts.pattern,
+        flags: opts.flags,
+        filesOnly: opts.filesOnly,
+        contextLines: opts.contextLines,
+        maxFileBytes: MAX_LOCAL_GREP_FILE_BYTES,
+      },
+    });
+  } catch {
+    return null;
+  }
+
+  let nextId = 1;
+  let closed = false;
+  let fatalError: LocalGrepWorkerError | null = null;
+  const pending = new Map<
+    number,
+    { resolve: (results: string[][]) => void; reject: (err: Error) => void }
+  >();
+
+  let timer: NodeJS.Timeout | null = null;
+  const clearBatchTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const armBatchTimer = () => {
+    clearBatchTimer();
+    timer = setTimeout(() => {
+      failAll(
+        new LocalGrepWorkerError(
+          'box_grep regex search timed out (possible catastrophic backtracking)',
+          'timeout',
+        ),
+      );
+      void worker.terminate().catch(() => undefined);
+    }, LOCAL_GREP_WORKER_TIMEOUT_MS);
+    timer.unref?.();
+  };
+
+  const failAll = (err: LocalGrepWorkerError) => {
+    if (!fatalError) fatalError = err;
+    clearBatchTimer();
+    for (const entry of pending.values()) {
+      entry.reject(err);
+    }
+    pending.clear();
+  };
+
+  const onAbort = () => {
+    failAll(new LocalGrepWorkerError('box_grep aborted', 'aborted'));
+    void worker.terminate().catch(() => undefined);
+  };
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+  worker.on('message', (msg: { id: number; ok: boolean; results?: string[][]; error?: string }) => {
+    const entry = pending.get(msg.id);
+    if (!entry) return;
+    pending.delete(msg.id);
+    if (pending.size === 0) {
+      clearBatchTimer();
+    } else {
+      armBatchTimer();
+    }
+    if (msg.ok) {
+      entry.resolve(msg.results ?? []);
+    } else {
+      entry.reject(new LocalGrepWorkerError(msg.error || 'box_grep worker error', 'runtime'));
+    }
+  });
+  worker.on('error', (err) => {
+    failAll(
+      new LocalGrepWorkerError(
+        err instanceof Error ? err.message : String(err),
+        'runtime',
+      ),
+    );
+  });
+  worker.on('exit', (code) => {
+    if (!closed && pending.size > 0) {
+      failAll(
+        new LocalGrepWorkerError(
+          `box_grep worker exited unexpectedly (${code})`,
+          'runtime',
+        ),
+      );
+    }
+  });
+
+  return {
+    grepBatch(filePaths: readonly string[], remainingBudget: number): Promise<string[][]> {
+      if (opts.signal?.aborted) {
+        return Promise.reject(new LocalGrepWorkerError('box_grep aborted', 'aborted'));
+      }
+      if (fatalError) {
+        return Promise.reject(fatalError);
+      }
+      if (filePaths.length === 0 || remainingBudget <= 0) {
+        return Promise.resolve(filePaths.map(() => []));
+      }
+      const id = nextId++;
+      return new Promise<string[][]>((resolve, reject) => {
+        const wasEmpty = pending.size === 0;
+        pending.set(id, { resolve, reject });
+        if (wasEmpty) {
+          armBatchTimer();
+        }
+        try {
+          worker.postMessage({ id, filePaths, remainingBudget });
+        } catch (err) {
+          pending.delete(id);
+          if (pending.size === 0) {
+            clearBatchTimer();
+          }
+          reject(
+            new LocalGrepWorkerError(
+              err instanceof Error ? err.message : String(err),
+              'runtime',
+            ),
+          );
+        }
+      });
+    },
+    async close(): Promise<void> {
+      if (closed) return;
+      closed = true;
+      clearBatchTimer();
+      opts.signal?.removeEventListener('abort', onAbort);
+      await worker.terminate().catch(() => undefined);
+    },
+  };
 }
 
 function compileLocalGrepRegex(
@@ -1707,178 +2525,212 @@ async function grepLocalWorkspace(
     return { status: 'error', error: scrubSecrets(compiled.error || 'Invalid regex pattern', opts.plaintexts) };
   }
   const regex = compiled.regex;
-
-  let rootLstat: fs.Stats;
-  try {
-    rootLstat = await fs.promises.lstat(opts.searchPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    const msg =
-      code === 'ENOENT' || code === 'ENOTDIR'
-        ? `grep: ${opts.searchPath}: No such file or directory`
-        : err instanceof Error
-          ? err.message
-          : String(err);
-    return { status: 'error', error: scrubSecrets(msg, opts.plaintexts) };
+  const safety = analyzeLocalGrepRegexSafety(opts.pattern);
+  if (opts.signal?.aborted) {
+    return { status: 'error', error: 'box_grep aborted' };
   }
-  if (rootLstat.isSymbolicLink()) {
-    return { status: 'error', error: 'symlinks are forbidden in box_grep' };
-  }
-
-  if (rootLstat.isFile()) {
-    const baseName = path.basename(opts.searchPath);
-    if (isExcludedSecretFile(baseName, opts.searchPath) || !globFilter(baseName, baseName)) {
-      return { status: 'ok', matches: [], truncated: false };
+  const workerMatcher = safety.safeLinear
+    ? null
+    : createLocalGrepWorkerMatcher({
+        pattern: opts.pattern,
+        flags: regex.flags,
+        filesOnly: opts.filesOnly,
+        contextLines: opts.contextLines,
+        signal: opts.signal,
+      });
+  if (!safety.safeLinear && !workerMatcher) {
+    if (safety.catastrophicNested) {
+      return { status: 'error', error: 'box_grep pattern rejected due to catastrophic backtracking risk' };
     }
-    const rawMatches = await grepLocalFile(opts.searchPath, regex, {
-      filesOnly: opts.filesOnly,
-      contextLines: opts.contextLines,
-      remainingBudget: opts.maxResults + 1,
-      signal: opts.signal,
-    });
-    const truncated = rawMatches.length > opts.maxResults;
-    return {
-      status: 'ok',
-      matches: rawMatches.slice(0, opts.maxResults).map((line) => scrubSecrets(line, opts.plaintexts)),
-      truncated,
-    };
+    return { status: 'fallback' };
   }
 
-  if (!rootLstat.isDirectory()) {
-    return { status: 'ok', matches: [], truncated: false };
-  }
-
-  const baseReal = await fs.promises.realpath(opts.searchPath).catch(() => opts.searchPath);
-  try {
-    client.resolvePath(baseReal);
-    assertNotProtectedHostPath(baseReal);
-  } catch (err) {
-    return { status: 'error', error: scrubSecrets(err instanceof Error ? err.message : String(err), opts.plaintexts) };
-  }
-
-  // Load ancestor .gitignore rules between workspaceRealRoot and baseReal if searching a subdirectory.
-  const initialRules: GitIgnoreRule[] = [];
-  if (isSubPathOrSame(baseReal, client.workspaceRealRoot) && baseReal !== client.workspaceRealRoot) {
-    const relFromWs = path.relative(client.workspaceRealRoot, baseReal);
-    const segments = relFromWs.split(path.sep).filter(Boolean);
-    let curDir = client.workspaceRealRoot;
-    for (let i = 0; i < segments.length; i++) {
-      const content = await readGitIgnoreFileNoFollow(path.join(curDir, '.gitignore'));
-      if (content) {
-        const ancestorPrefix = segments.slice(i).join('/');
-        for (const r of parseGitIgnoreContent(content, '')) {
-          initialRules.push(r.matchFullRel ? { ...r, ancestorPrefix } : r);
-        }
-      }
-      curDir = path.join(curDir, segments[i]!);
+  const grepBatchFiles = async (filePaths: readonly string[], remainingBudget: number): Promise<string[][]> => {
+    if (workerMatcher) {
+      return workerMatcher.grepBatch(filePaths, remainingBudget);
     }
-  }
-
-  const matches: string[] = [];
-  const visitedRealDirs = new Set<string>([baseReal]);
-  let visitedDirs = 0;
-
-  const walk = async (
-    dirAbs: string,
-    dirReal: string,
-    dirRel: string,
-    parentRules: readonly GitIgnoreRule[],
-  ): Promise<void> => {
-    if (opts.signal?.aborted || matches.length > opts.maxResults) return;
-    visitedDirs += 1;
-    if (visitedDirs % 32 === 0) {
-      await new Promise<void>((r) => setImmediate(r));
-      if (opts.signal?.aborted || matches.length > opts.maxResults) return;
-    }
-
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(dirAbs, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-
-    let activeRules = parentRules;
-    const giEntry = entries.find((e) => e.name === '.gitignore' && !e.isSymbolicLink() && e.isFile());
-    if (giEntry) {
-      const giContent = await readGitIgnoreFileNoFollow(path.join(dirAbs, '.gitignore'));
-      if (giContent) {
-        const parsed = parseGitIgnoreContent(giContent, dirRel);
-        if (parsed.length > 0) {
-          activeRules = [...parentRules, ...parsed];
-        }
-      }
-    }
-
-    const subdirs: Array<{ fullAbs: string; childReal: string; childRel: string }> = [];
-    const candidateFiles: string[] = [];
-
-    for (const entry of entries) {
-      if (opts.signal?.aborted || matches.length > opts.maxResults) break;
-      // Mirror `grep -r`: never traverse symlinks during recursive walk.
-      if (entry.isSymbolicLink()) continue;
-      const fullAbs = path.join(dirAbs, entry.name);
-      const childRel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
-
-      if (entry.isDirectory()) {
-        if (BOX_GREP_SKIP_DIRS.has(entry.name) || hasForbiddenHiddenSegment(entry.name)) continue;
-        if (isExcludedByGitIgnore(childRel, entry.name, true, activeRules)) continue;
-        try {
-          const resolvedDir = client.resolvePath(fullAbs);
-          if (!isSubPathOrSame(resolvedDir, baseReal) || visitedRealDirs.has(resolvedDir)) continue;
-          visitedRealDirs.add(resolvedDir);
-          subdirs.push({ fullAbs, childReal: resolvedDir, childRel });
-        } catch {
-          // Skip protected or out-of-jail directory
-        }
-      } else if (entry.isFile()) {
-        if (isExcludedSecretFile(entry.name, fullAbs)) continue;
-        if (isExcludedByGitIgnore(childRel, entry.name, false, activeRules)) continue;
-        if (!globFilter(childRel, entry.name)) continue;
-        try {
-          const resolvedFile = client.resolvePath(fullAbs);
-          if (!isSubPathOrSame(resolvedFile, baseReal)) continue;
-          candidateFiles.push(fullAbs);
-        } catch {
-          // Skip protected or out-of-jail file
-        }
-      }
-    }
-
-    for (let i = 0; i < candidateFiles.length && matches.length <= opts.maxResults; i += LOCAL_GREP_FILE_BATCH_SIZE) {
-      if (opts.signal?.aborted) break;
-      const batch = candidateFiles.slice(i, i + LOCAL_GREP_FILE_BATCH_SIZE);
-      const remainingBudget = opts.maxResults + 1 - matches.length;
-      const batchResults = await Promise.all(
-        batch.map((filePath) =>
-          grepLocalFile(filePath, regex, {
-            filesOnly: opts.filesOnly,
-            contextLines: opts.contextLines,
-            remainingBudget,
-            signal: opts.signal,
-          }),
-        ),
-      );
-      for (const fileMatches of batchResults) {
-        for (const m of fileMatches) {
-          matches.push(m);
-          if (matches.length > opts.maxResults) break;
-        }
-        if (matches.length > opts.maxResults) break;
-      }
-    }
-
-    for (const sub of subdirs) {
-      if (opts.signal?.aborted || matches.length > opts.maxResults) break;
-      await walk(sub.fullAbs, sub.childReal, sub.childRel, activeRules);
-    }
+    return Promise.all(
+      filePaths.map((filePath) =>
+        grepLocalFile(filePath, regex, {
+          filesOnly: opts.filesOnly,
+          contextLines: opts.contextLines,
+          remainingBudget,
+          signal: opts.signal,
+        }),
+      ),
+    );
   };
 
-  await walk(opts.searchPath, baseReal, '', initialRules);
-  const truncated = matches.length > opts.maxResults;
-  const sliced = matches
-    .slice(0, opts.maxResults)
-    .map((line) => scrubSecrets(line, opts.plaintexts));
-  return { status: 'ok', matches: sliced, truncated };
+  try {
+    let rootLstat: fs.Stats;
+    try {
+      rootLstat = await fs.promises.lstat(opts.searchPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const msg =
+        code === 'ENOENT' || code === 'ENOTDIR'
+          ? `grep: ${opts.searchPath}: No such file or directory`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      return { status: 'error', error: scrubSecrets(msg, opts.plaintexts) };
+    }
+    if (rootLstat.isSymbolicLink()) {
+      return { status: 'error', error: 'symlinks are forbidden in box_grep' };
+    }
+
+    if (rootLstat.isFile()) {
+      const baseName = path.basename(opts.searchPath);
+      if (isExcludedSecretFile(baseName, opts.searchPath) || !globFilter(baseName, baseName)) {
+        return { status: 'ok', matches: [], truncated: false };
+      }
+      const [rawMatches = []] = await grepBatchFiles([opts.searchPath], opts.maxResults + 1);
+      const truncated = rawMatches.length > opts.maxResults;
+      return {
+        status: 'ok',
+        matches: rawMatches.slice(0, opts.maxResults).map((line) => scrubSecrets(line, opts.plaintexts)),
+        truncated,
+      };
+    }
+
+    if (!rootLstat.isDirectory()) {
+      return { status: 'ok', matches: [], truncated: false };
+    }
+
+    const resolvePathMemo = createMemoizedResolvePath(client);
+    const baseReal = await fs.promises.realpath(opts.searchPath).catch(() => opts.searchPath);
+    try {
+      await resolvePathMemo(baseReal);
+      assertNotProtectedHostPath(baseReal);
+    } catch (err) {
+      return { status: 'error', error: scrubSecrets(err instanceof Error ? err.message : String(err), opts.plaintexts) };
+    }
+
+    // Load ancestor .gitignore rules between workspaceRealRoot and baseReal if searching a subdirectory.
+    const initialRules: GitIgnoreRule[] = [];
+    if (isSubPathOrSame(baseReal, client.workspaceRealRoot) && baseReal !== client.workspaceRealRoot) {
+      const relFromWs = path.relative(client.workspaceRealRoot, baseReal);
+      const segments = relFromWs.split(path.sep).filter(Boolean);
+      let curDir = client.workspaceRealRoot;
+      for (let i = 0; i < segments.length; i++) {
+        const content = await readGitIgnoreFileNoFollow(path.join(curDir, '.gitignore'));
+        if (content) {
+          const ancestorPrefix = segments.slice(i).join('/');
+          for (const r of parseGitIgnoreContent(content, '')) {
+            initialRules.push(r.matchFullRel ? { ...r, ancestorPrefix } : r);
+          }
+        }
+        curDir = path.join(curDir, segments[i]!);
+      }
+    }
+
+    const matches: string[] = [];
+    const visitedRealDirs = new Set<string>([baseReal]);
+    let visitedDirs = 0;
+
+    const walk = async (
+      dirAbs: string,
+      dirReal: string,
+      dirRel: string,
+      parentRules: readonly GitIgnoreRule[],
+    ): Promise<void> => {
+      if (opts.signal?.aborted || matches.length > opts.maxResults) return;
+      visitedDirs += 1;
+      if (visitedDirs % 32 === 0) {
+        await new Promise<void>((r) => setImmediate(r));
+        if (opts.signal?.aborted || matches.length > opts.maxResults) return;
+      }
+
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(dirAbs, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+      let activeRules = parentRules;
+      const giEntry = entries.find((e) => e.name === '.gitignore' && !e.isSymbolicLink() && e.isFile());
+      if (giEntry) {
+        const giContent = await readGitIgnoreFileNoFollow(path.join(dirAbs, '.gitignore'));
+        if (giContent) {
+          const parsed = parseGitIgnoreContent(giContent, dirRel);
+          if (parsed.length > 0) {
+            activeRules = [...parentRules, ...parsed];
+          }
+        }
+      }
+
+      const subdirs: Array<{ fullAbs: string; childReal: string; childRel: string }> = [];
+      const candidateFiles: string[] = [];
+
+      for (const entry of entries) {
+        if (opts.signal?.aborted || matches.length > opts.maxResults) break;
+        // Mirror `grep -r`: never traverse symlinks during recursive walk.
+        if (entry.isSymbolicLink()) continue;
+        const fullAbs = path.join(dirAbs, entry.name);
+        const childRel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
+
+        if (entry.isDirectory()) {
+          if (BOX_GREP_SKIP_DIRS.has(entry.name) || hasForbiddenHiddenSegment(entry.name)) continue;
+          if (isExcludedByGitIgnore(childRel, entry.name, true, activeRules)) continue;
+          try {
+            const resolvedDir = await resolvePathMemo(fullAbs);
+            if (!isSubPathOrSame(resolvedDir, baseReal) || visitedRealDirs.has(resolvedDir)) continue;
+            visitedRealDirs.add(resolvedDir);
+            subdirs.push({ fullAbs, childReal: resolvedDir, childRel });
+          } catch {
+            // Skip protected or out-of-jail directory
+          }
+        } else if (entry.isFile()) {
+          if (isExcludedSecretFile(entry.name, fullAbs)) continue;
+          if (isExcludedByGitIgnore(childRel, entry.name, false, activeRules)) continue;
+          if (!globFilter(childRel, entry.name)) continue;
+          try {
+            const resolvedFile = await resolvePathMemo(fullAbs);
+            if (!isSubPathOrSame(resolvedFile, baseReal)) continue;
+            candidateFiles.push(fullAbs);
+          } catch {
+            // Skip protected or out-of-jail file
+          }
+        }
+      }
+
+      for (let i = 0; i < candidateFiles.length && matches.length <= opts.maxResults; i += LOCAL_GREP_FILE_BATCH_SIZE) {
+        if (opts.signal?.aborted) break;
+        const batch = candidateFiles.slice(i, i + LOCAL_GREP_FILE_BATCH_SIZE);
+        const remainingBudget = opts.maxResults + 1 - matches.length;
+        const batchResults = await grepBatchFiles(batch, remainingBudget);
+        for (const fileMatches of batchResults) {
+          for (const m of fileMatches) {
+            matches.push(m);
+            if (matches.length > opts.maxResults) break;
+          }
+          if (matches.length > opts.maxResults) break;
+        }
+      }
+
+      for (const sub of subdirs) {
+        if (opts.signal?.aborted || matches.length > opts.maxResults) break;
+        await walk(sub.fullAbs, sub.childReal, sub.childRel, activeRules);
+      }
+    };
+
+    await walk(opts.searchPath, baseReal, '', initialRules);
+    const truncated = matches.length > opts.maxResults;
+    const sliced = matches
+      .slice(0, opts.maxResults)
+      .map((line) => scrubSecrets(line, opts.plaintexts));
+    return { status: 'ok', matches: sliced, truncated };
+  } catch (err) {
+    if (err instanceof LocalGrepWorkerError) {
+      if (err.kind === 'runtime' && !safety.catastrophicNested) {
+        return { status: 'fallback' };
+      }
+      return { status: 'error', error: scrubSecrets(err.message, opts.plaintexts) };
+    }
+    return { status: 'error', error: scrubSecrets(err instanceof Error ? err.message : String(err), opts.plaintexts) };
+  } finally {
+    await workerMatcher?.close();
+  }
 }

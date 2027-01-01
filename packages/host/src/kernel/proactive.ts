@@ -364,6 +364,81 @@ export async function evaluateProactiveDecisionGate(
   }
 }
 
+function getTimeZoneDateTimeParts(tsMs: number, timeZone: string): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(tsMs));
+    const map: Record<string, number> = {};
+    for (const p of parts) {
+      if (p.type !== 'literal') map[p.type] = Number(p.value);
+    }
+    if (
+      Number.isFinite(map.year) &&
+      Number.isFinite(map.month) &&
+      Number.isFinite(map.day) &&
+      Number.isFinite(map.hour) &&
+      Number.isFinite(map.minute) &&
+      Number.isFinite(map.second)
+    ) {
+      return {
+        year: map.year!,
+        month: map.month!,
+        day: map.day!,
+        hour: map.hour! % 24,
+        minute: map.minute!,
+        second: map.second!,
+      };
+    }
+  } catch {
+    // invalid timeZone falls through to null
+  }
+  return null;
+}
+
+function getStartOfDayInTimeZoneMs(nowMs: number, timeZone: string): number {
+  const parts = getTimeZoneDateTimeParts(nowMs, timeZone);
+  if (parts) {
+    const nowSecMs = Math.floor(nowMs / 1000) * 1000;
+    const localAsUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+    const offsetNow = localAsUtc - nowSecMs;
+    const guessMidnight = Date.UTC(parts.year, parts.month - 1, parts.day, 0, 0, 0) - offsetNow;
+    // Refine once across midnight in case a DST transition occurred between midnight and nowMs.
+    const midnightParts = getTimeZoneDateTimeParts(guessMidnight, timeZone);
+    if (midnightParts) {
+      const midnightLocalAsUtc = Date.UTC(
+        midnightParts.year,
+        midnightParts.month - 1,
+        midnightParts.day,
+        midnightParts.hour,
+        midnightParts.minute,
+        midnightParts.second,
+      );
+      const offsetAtMidnight = midnightLocalAsUtc - guessMidnight;
+      return Date.UTC(parts.year, parts.month - 1, parts.day, 0, 0, 0) - offsetAtMidnight;
+    }
+    return guessMidnight;
+  }
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+const MAX_PROACTIVE_HISTORY = 100;
+
 export class ProactiveEngine {
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
@@ -616,8 +691,40 @@ export class ProactiveEngine {
     const recordOwnerHistory = (
       ownerUserId: string,
       entry: { agentId: string; decision: string; archetype: string; atMs: number; unansweredCount?: number },
+      dedupeCooldownMs = 0,
     ) => {
-      const next = [...getOwnerHistory(ownerUserId), entry].slice(-100);
+      const current = getOwnerHistory(ownerUserId);
+      if (entry.decision.startsWith('skipped_') && dedupeCooldownMs > 0) {
+        let lastForAgent: { decision?: string; atMs?: number } | undefined;
+        for (let i = current.length - 1; i >= 0; i--) {
+          if (current[i]?.agentId === entry.agentId) {
+            lastForAgent = current[i];
+            break;
+          }
+        }
+        if (
+          lastForAgent &&
+          lastForAgent.decision === entry.decision &&
+          entry.atMs - Number(lastForAgent.atMs ?? 0) < dedupeCooldownMs
+        ) {
+          return;
+        }
+      }
+      const combined = [...current, entry];
+      let next = combined;
+      if (combined.length > MAX_PROACTIVE_HISTORY) {
+        let excess = combined.length - MAX_PROACTIVE_HISTORY;
+        // Prune oldest non-'sent' entries first so skipped_* storms never evict 'sent' decisions.
+        const pruned: typeof combined = [];
+        for (const item of combined) {
+          if (excess > 0 && item.decision !== 'sent') {
+            excess -= 1;
+            continue;
+          }
+          pruned.push(item);
+        }
+        next = pruned.slice(-MAX_PROACTIVE_HISTORY);
+      }
       historyByOwner.set(ownerUserId, next);
       this.db.setJsonScope(`proactive_history:${ownerUserId}`, next);
     };
@@ -691,6 +798,8 @@ export class ProactiveEngine {
               },
             );
 
+      const skipDedupeCooldownMs = degradation.effectiveCooldownMin * 60_000;
+
       if (degradation.tier === 'dormant') {
         const recentDormant = [...ownerHistory]
           .reverse()
@@ -702,7 +811,7 @@ export class ProactiveEngine {
             archetype: persona.archetype,
             atMs: nowMs,
             unansweredCount: degradation.unansweredCount,
-          });
+          }, 24 * 60 * 60_000);
         }
         continue;
       }
@@ -710,23 +819,28 @@ export class ProactiveEngine {
       const lastSent = Number(r.last_sent_at_ms ?? 0);
       if (nowMs - lastSent < degradation.effectiveCooldownMin * 60_000) continue;
 
+      const hostSettings = this.db.getHostSettings(ag.ownerUserId) as Record<string, unknown>;
+      const tz = String(hostSettings.userTimeZone ?? hostSettings.timeZone ?? 'UTC');
+
       const maxDaily = Number(r.max_daily_messages ?? defaults.maxDailyPerBot ?? 0);
       if (maxDaily > 0) {
-        const startOfDay = new Date(nowMs);
-        startOfDay.setHours(0, 0, 0, 0);
+        const startOfDayMs = getStartOfDayInTimeZoneMs(nowMs, tz);
         const todaySent = ownerHistory.filter(
-          (h) => h.agentId === agentId && h.decision === 'sent' && Number(h.atMs ?? 0) >= startOfDay.getTime(),
+          (h) => h.agentId === agentId && h.decision === 'sent' && Number(h.atMs ?? 0) >= startOfDayMs,
         ).length;
         if (todaySent >= maxDaily) {
-          recordOwnerHistory(ag.ownerUserId, { agentId, decision: 'skipped_daily_cap', archetype: persona.archetype, atMs: nowMs });
+          recordOwnerHistory(ag.ownerUserId, {
+            agentId,
+            decision: 'skipped_daily_cap',
+            archetype: persona.archetype,
+            atMs: nowMs,
+          }, skipDedupeCooldownMs);
           continue;
         }
       }
 
       const quietMode = String(r.quiet_hours_mode ?? 'inherit');
       if (quietMode !== 'ignore' && quietMode !== 'off') {
-        const hostSettings = this.db.getHostSettings(ag.ownerUserId) as Record<string, unknown>;
-        const tz = String(hostSettings.userTimeZone ?? hostSettings.timeZone ?? 'UTC');
         const overrideWindow =
           quietMode === 'custom'
             ? {
@@ -735,7 +849,12 @@ export class ProactiveEngine {
               }
             : undefined;
         if (this.isInQuietHours(ag.ownerUserId, nowMs, tz, overrideWindow)) {
-          recordOwnerHistory(ag.ownerUserId, { agentId, decision: 'skipped_quiet', archetype: persona.archetype, atMs: nowMs });
+          recordOwnerHistory(ag.ownerUserId, {
+            agentId,
+            decision: 'skipped_quiet',
+            archetype: persona.archetype,
+            atMs: nowMs,
+          }, skipDedupeCooldownMs);
           continue;
         }
       }
@@ -786,7 +905,7 @@ export class ProactiveEngine {
             archetype: persona.archetype,
             atMs: nowMs,
             unansweredCount: degradation.unansweredCount,
-          });
+          }, skipDedupeCooldownMs);
           continue;
         }
       }

@@ -92,6 +92,8 @@ export interface WorkerParams {
   targetUserSeq?: number;
   targetUserPrompt?: string;
   originRequestIds?: string[];
+  /** Cooperative abort signal propagated from caller (e.g. RunRalphLoop / parent turn). */
+  signal?: AbortSignal;
   /** Seamless main-turn hand-off state (preserves messages, tools, route, and warm KV cache prefix). */
   handoff?: {
     messages: ChatMessage[];

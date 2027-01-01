@@ -10,6 +10,16 @@ import type { ApplyWebUpdateResult } from './types.js';
 export const WEB_DIST_ACTIVE_DIRNAME = 'web-dist-active';
 export const WEB_DIST_VERSION_FILE = '.rokbot-web-version.json';
 
+let webDistActivationEpoch = 0;
+
+export function getWebDistActivationEpoch(): number {
+  return webDistActivationEpoch;
+}
+
+export function bumpWebDistActivationEpoch(): void {
+  webDistActivationEpoch += 1;
+}
+
 export function readWebVersion(activeDir: string): string | null {
   const metaPath = path.join(activeDir, WEB_DIST_VERSION_FILE);
   if (!fs.existsSync(metaPath)) return null;
@@ -51,6 +61,7 @@ export function applyWebBundle(dataDir: string, bundle: VerifiedUpdateBundle): A
       sha256: actualSha,
     };
   } finally {
+    bumpWebDistActivationEpoch();
     fs.rmSync(stagingDir, { recursive: true, force: true });
     fs.rmSync(prevDir, { recursive: true, force: true });
   }

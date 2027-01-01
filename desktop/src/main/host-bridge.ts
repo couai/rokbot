@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import type {
   DesktopAccount,
   DesktopPairRequest,
@@ -15,6 +16,8 @@ import {
   generateAccountClientDeviceId,
   type CredentialStore,
 } from './credential-store.js';
+
+export const MAX_SSE_BUFFER_BYTES = 16 * 1024 * 1024;
 
 export interface HostSseFrame {
   id?: string;
@@ -59,10 +62,32 @@ export interface HostBridgeOptions {
   getStablePluginUiBaseUrl?: () => string | null;
 }
 
-function isLoopbackOrigin(rawUrl: string): boolean {
+function extractIpv4FromHost(h: string): [number, number, number, number] | null {
+  const direct = parseIpv4Octets(h);
+  if (direct) return direct;
+  if (h.startsWith('::ffff:')) {
+    const tail = h.slice('::ffff:'.length);
+    const mapped = parseIpv4Octets(tail);
+    if (mapped) return mapped;
+    const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hexPair) {
+      const hi = parseInt(hexPair[1]!, 16);
+      const lo = parseInt(hexPair[2]!, 16);
+      return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+    }
+  }
+  return null;
+}
+
+export function isLoopbackOrigin(rawUrl: string): boolean {
   try {
-    const u = new URL(rawUrl);
-    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1' || u.hostname === '[::1]';
+    const h = unwrapHost(new URL(rawUrl).hostname);
+    if (!h) return false;
+    if (h === 'localhost' || h.endsWith('.localhost') || h === '::1') {
+      return true;
+    }
+    const ipv4 = extractIpv4FromHost(h);
+    return Boolean(ipv4 && ipv4[0] === 127);
   } catch {
     return false;
   }
@@ -113,19 +138,8 @@ export function isPrivateOrLoopbackOrigin(rawUrl: string): boolean {
     ) {
       return true;
     }
-    const ipv4 = parseIpv4Octets(h);
+    const ipv4 = extractIpv4FromHost(h);
     if (ipv4) return isPrivateOrLoopbackIpv4(ipv4);
-    if (h.startsWith('::ffff:')) {
-      const tail = h.slice('::ffff:'.length);
-      const mappedV4 = parseIpv4Octets(tail);
-      if (mappedV4) return isPrivateOrLoopbackIpv4(mappedV4);
-      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-      if (hexPair) {
-        const hi = parseInt(hexPair[1]!, 16);
-        const lo = parseInt(hexPair[2]!, 16);
-        return isPrivateOrLoopbackIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
-      }
-    }
     if (h.includes(':')) {
       if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return true;
       if (/^fe[89ab][0-9a-f]?:/.test(h)) return true;
@@ -244,14 +258,23 @@ function defaultClientKind(platform: DesktopPlatform): string {
   return 'linux';
 }
 
+interface SseTarget {
+  url: string;
+  baseUrl: string;
+  fallbackUrl?: string;
+  fallbackBaseUrl?: string;
+  token: string;
+  accountId: string;
+}
+
 class ManagedSseStream {
   readonly stream: 'events' | 'notifications';
-  private readonly getTarget: () => Promise<{ url: string; fallbackUrl?: string; token: string; accountId: string } | null>;
+  private readonly getTarget: () => Promise<SseTarget | null>;
   private readonly fetchImpl: typeof fetch;
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
   private readonly onEvent: (e: HostEvent) => void;
   private readonly onState: (s: HostConnectionState) => void;
-  private readonly onUnauthorized: (accountId: string) => void;
+  private readonly onUnauthorized: (accountId: string, baseUrl: string, token: string) => Promise<boolean> | boolean;
   private readonly extraHeaders: Record<string, string>;
   private lastEventId: string | undefined;
   private lastAccountId: string | undefined;
@@ -264,6 +287,7 @@ class ManagedSseStream {
   private attemptController: AbortController | null = null;
   private sleepController: AbortController | null = null;
   private restartRequested = false;
+  private restartGeneration = 0;
   private open = false;
   private lastActivityAt = 0;
   private running = false;
@@ -273,12 +297,12 @@ class ManagedSseStream {
     extraHeaders?: Record<string, string>;
     getHeaders?: () => Record<string, string>;
     headerTimeoutMs?: number;
-    getTarget: () => Promise<{ url: string; fallbackUrl?: string; token: string; accountId: string } | null>;
+    getTarget: () => Promise<SseTarget | null>;
     fetchImpl: typeof fetch;
     sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
     onEvent: (e: HostEvent) => void;
     onState: (s: HostConnectionState) => void;
-    onUnauthorized: (accountId: string) => void;
+    onUnauthorized: (accountId: string, baseUrl: string, token: string) => Promise<boolean> | boolean;
   }) {
     this.stream = opts.stream;
     this.extraHeaders = opts.extraHeaders ?? {};
@@ -314,6 +338,7 @@ class ManagedSseStream {
   }
 
   restart(): void {
+    this.restartGeneration += 1;
     if (!this.running) {
       this.start();
       return;
@@ -389,10 +414,33 @@ class ManagedSseStream {
     let attempt = 0;
     try {
       while (!outerSignal.aborted) {
+      this.restartRequested = false;
+      const gen = this.restartGeneration;
       const target = await this.getTarget();
+      if (outerSignal.aborted) break;
+      if (this.restartRequested || gen !== this.restartGeneration) {
+        this.restartRequested = false;
+        attempt = 0;
+        continue;
+      }
       if (!target) {
         this.onState({ stream: this.stream, state: 'closed' });
-        await this.sleepFn(1500, outerSignal);
+        const sleepCtrl = new AbortController();
+        this.sleepController = sleepCtrl;
+        const onOuterSleepAbort = () => sleepCtrl.abort();
+        outerSignal.addEventListener('abort', onOuterSleepAbort, { once: true });
+        try {
+          await this.sleepFn(1500, sleepCtrl.signal);
+        } finally {
+          outerSignal.removeEventListener('abort', onOuterSleepAbort);
+          if (this.sleepController === sleepCtrl) {
+            this.sleepController = null;
+          }
+        }
+        if (this.restartRequested && !outerSignal.aborted) {
+          this.restartRequested = false;
+          attempt = 0;
+        }
         continue;
       }
       if (this.lastAccountId && this.lastAccountId !== target.accountId) {
@@ -429,6 +477,7 @@ class ManagedSseStream {
         }
 
         let res: Response;
+        let usedBaseUrl = target.baseUrl;
         const primaryTimeoutMs = target.fallbackUrl
           ? Math.min(this.headerTimeoutMs, 5_000)
           : this.headerTimeoutMs;
@@ -438,6 +487,7 @@ class ManagedSseStream {
           fetchCleanup = opened.cleanup;
         } catch (primaryErr) {
           if (target.fallbackUrl && !attemptSignal.aborted) {
+            usedBaseUrl = target.fallbackBaseUrl ?? target.baseUrl;
             const opened = await this.fetchWithHeaderTimeout(target.fallbackUrl, headers, attemptSignal, this.headerTimeoutMs);
             res = opened.res;
             fetchCleanup = opened.cleanup;
@@ -447,9 +497,12 @@ class ManagedSseStream {
         }
 
         if (res.status === 401) {
-          this.onUnauthorized(target.accountId);
-          this.onState({ stream: this.stream, state: 'closed' });
-          break;
+          const confirmed = await this.onUnauthorized(target.accountId, usedBaseUrl, target.token);
+          if (confirmed) {
+            this.onState({ stream: this.stream, state: 'closed' });
+            break;
+          }
+          throw new Error('SSE HTTP 401 (unconfirmed)');
         }
         if (!res.ok || !res.body) {
           throw new Error(`SSE HTTP ${res.status}`);
@@ -466,6 +519,15 @@ class ManagedSseStream {
         let curId: string | undefined;
         let curEvent: string | undefined;
         let curData: string[] = [];
+        let curDataBytes = 0;
+
+        const resetFrameBuffers = () => {
+          buffer = '';
+          curId = undefined;
+          curEvent = undefined;
+          curData = [];
+          curDataBytes = 0;
+        };
 
         const dispatchFrame = () => {
           if (curData.length === 0 && curId === undefined && curEvent === undefined) return;
@@ -498,6 +560,7 @@ class ManagedSseStream {
           curId = undefined;
           curEvent = undefined;
           curData = [];
+          curDataBytes = 0;
         };
 
         while (!attemptSignal.aborted) {
@@ -509,9 +572,16 @@ class ManagedSseStream {
             attempt = 0;
           }
           buffer += decoder.decode(value, { stream: true });
+          if (buffer.length + curDataBytes > MAX_SSE_BUFFER_BYTES) {
+            resetFrameBuffers();
+            this.attemptController?.abort();
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
           const lines = buffer.split(/\r?\n/);
           buffer = lines.pop() ?? '';
 
+          let overflowed = false;
           for (const line of lines) {
             if (line === '') {
               dispatchFrame();
@@ -531,6 +601,13 @@ class ManagedSseStream {
             } else if (field === 'event') {
               curEvent = val;
             } else if (field === 'data') {
+              curDataBytes += val.length + (curData.length > 0 ? 1 : 0);
+              if (buffer.length + curDataBytes > MAX_SSE_BUFFER_BYTES) {
+                resetFrameBuffers();
+                this.attemptController?.abort();
+                overflowed = true;
+                break;
+              }
               curData.push(val);
             } else if (field === 'retry') {
               const ms = Number(val);
@@ -538,6 +615,10 @@ class ManagedSseStream {
                 this.baseRetryMs = ms;
               }
             }
+          }
+          if (overflowed) {
+            await reader.cancel().catch(() => undefined);
+            break;
           }
         }
       } catch {
@@ -637,6 +718,10 @@ export class HostBridge {
     return ticket;
   }
 
+  private vncTicketCacheKey(accountId: string, normalizedOrigin: string, slot: string): string {
+    return `${accountId}|${normalizedOrigin}|${slot}`;
+  }
+
   clearVncTicketCache(): void {
     this.vncTicketCache.clear();
   }
@@ -645,6 +730,7 @@ export class HostBridge {
   private foreground = true;
   private backgroundedAtMs = 0;
   private verifyingAuthAccountId: string | null = null;
+  private verifyingAuthPromise: Promise<boolean> | null = null;
 
   constructor(options: HostBridgeOptions) {
     this.store = options.store;
@@ -668,32 +754,42 @@ export class HostBridge {
     this.getStablePluginUiBaseUrl = options.getStablePluginUiBaseUrl;
   }
 
-  private async confirmAuthInvalid(accountId: string, baseUrl: string, token: string): Promise<void> {
-    if (!this.onAuthInvalid || this.verifyingAuthAccountId === accountId) return;
-    this.verifyingAuthAccountId = accountId;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10_000);
-    timer.unref?.();
-    try {
-      const checkRes = await this.fetchImpl(`${baseUrl.replace(/\/+$/, '')}/connect/status`, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'x-rokbot-client': `rokbot-desktop/${this.clientVersion}`,
-        },
-        signal: ctrl.signal,
-      });
-      if (checkRes.status === 401) {
-        this.onAuthInvalid(accountId);
-      }
-    } catch {
-      // Network error or timeout while verifying 401 -> do not falsely force-logout user.
-    } finally {
-      clearTimeout(timer);
-      if (this.verifyingAuthAccountId === accountId) {
-        this.verifyingAuthAccountId = null;
-      }
+  private async confirmAuthInvalid(accountId: string, baseUrl: string, token: string): Promise<boolean> {
+    if (this.verifyingAuthAccountId === accountId && this.verifyingAuthPromise) {
+      return this.verifyingAuthPromise;
     }
+    this.verifyingAuthAccountId = accountId;
+    const run = (async (): Promise<boolean> => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10_000);
+      timer.unref?.();
+      try {
+        const checkRes = await this.fetchImpl(`${baseUrl.replace(/\/+$/, '')}/connect/status`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'x-rokbot-client': `rokbot-desktop/${this.clientVersion}`,
+          },
+          signal: ctrl.signal,
+        });
+        if (checkRes.status === 401) {
+          this.onAuthInvalid?.(accountId);
+          return true;
+        }
+        return false;
+      } catch {
+        // Network error or timeout while verifying 401 -> do not falsely force-logout user.
+        return false;
+      } finally {
+        clearTimeout(timer);
+        if (this.verifyingAuthAccountId === accountId) {
+          this.verifyingAuthAccountId = null;
+          this.verifyingAuthPromise = null;
+        }
+      }
+    })();
+    this.verifyingAuthPromise = run;
+    return run;
   }
 
   private resolveEffectiveBaseUrl(account: DesktopAccount): { url: string; viaTailcat: boolean } {
@@ -880,6 +976,8 @@ export class HostBridge {
       makeActive: true,
     });
 
+    this.clearVncTicketCache();
+    this.voiceWsProxy.resetForAccountSwitch();
     this.restartStreams();
     return account;
   }
@@ -1455,7 +1553,8 @@ export class HostBridge {
           if (stream === 'notifications') {
             return {
               url: `${effective.url}/notifications/events`,
-              ...(fallbackBase ? { fallbackUrl: `${fallbackBase}/notifications/events` } : {}),
+              baseUrl: effective.url,
+              ...(fallbackBase ? { fallbackUrl: `${fallbackBase}/notifications/events`, fallbackBaseUrl: fallbackBase } : {}),
               token: creds.token,
               accountId: creds.account.id,
             };
@@ -1466,7 +1565,8 @@ export class HostBridge {
               : '';
           return {
             url: `${effective.url}/events${q}`,
-            ...(fallbackBase ? { fallbackUrl: `${fallbackBase}/events${q}` } : {}),
+            baseUrl: effective.url,
+            ...(fallbackBase ? { fallbackUrl: `${fallbackBase}/events${q}`, fallbackBaseUrl: fallbackBase } : {}),
             token: creds.token,
             accountId: creds.account.id,
           };
@@ -1478,7 +1578,7 @@ export class HostBridge {
           this.streamStates.set(stream, st);
           this.onConnectionChange?.(st);
         },
-        onUnauthorized: (accountId) => this.onAuthInvalid?.(accountId),
+        onUnauthorized: (accountId, baseUrl, token) => this.confirmAuthInvalid(accountId, baseUrl, token),
       });
       this.streams.set(stream, existing);
       existing.start();
@@ -1515,11 +1615,64 @@ export class HostBridge {
     this.streams.clear();
   }
 
+  /** Validates a `rokbot-host://` asset/media pathname against expected read-only prefixes. */
+  isAllowedAssetPathname(pathname: string): boolean {
+    if (
+      pathname.startsWith('/avatars/') ||
+      pathname.startsWith('/local/avatars/') ||
+      pathname === '/local/user/avatar' ||
+      pathname.startsWith('/local/user/avatar/') ||
+      pathname === '/local/profile/avatar' ||
+      pathname.startsWith('/local/profile/avatar/') ||
+      pathname === '/api/avatar' ||
+      pathname.startsWith('/api/avatar/') ||
+      pathname.startsWith('/local/attachments/') ||
+      pathname === '/local/files/content' ||
+      pathname === '/local/voice/memo/stream' ||
+      pathname === '/local/voice/replay/stream' ||
+      pathname.startsWith('/local/audio/') ||
+      pathname.startsWith('/canvas/') ||
+      pathname.startsWith('/vnc/')
+    ) {
+      return true;
+    }
+    return this.isAllowedPluginUiPathname(pathname);
+  }
+
   /** Resolves `rokbot-host://<accountId>/<path>` into an upstream Host URL + Bearer token. */
   async resolveAssetRequest(rawUrl: string): Promise<{ targetUrl: string; token: string } | null> {
+    if (typeof rawUrl !== 'string' || rawUrl.includes('\0') || rawUrl.includes('\\')) {
+      return null;
+    }
+    // Reject raw traversal segments before `new URL()` dot-normalizes them away.
+    const schemeEnd = rawUrl.indexOf('://');
+    if (schemeEnd > 0) {
+      const afterScheme = rawUrl.slice(schemeEnd + 3);
+      const pathStart = afterScheme.indexOf('/');
+      if (pathStart >= 0) {
+        const rawPathPart = afterScheme.slice(pathStart).split(/[?#]/, 1)[0] ?? '';
+        if (rawPathPart.includes('..') || rawPathPart.includes('\\') || rawPathPart.includes('\0')) {
+          return null;
+        }
+        try {
+          const decodedRawPathPart = decodeURIComponent(rawPathPart);
+          if (
+            decodedRawPathPart.includes('..') ||
+            decodedRawPathPart.includes('\\') ||
+            decodedRawPathPart.includes('\0')
+          ) {
+            return null;
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
     let parsed: URL;
+    let decodedPathname: string;
     try {
       parsed = new URL(rawUrl);
+      decodedPathname = decodeURIComponent(parsed.pathname);
     } catch {
       return null;
     }
@@ -1531,12 +1684,28 @@ export class HostBridge {
     if (
       upstreamPath.startsWith('//') ||
       upstreamPath.includes('\\') ||
+      upstreamPath.includes('\0') ||
+      parsed.pathname.includes('..') ||
+      decodedPathname.includes('..') ||
+      decodedPathname.includes('\\') ||
+      decodedPathname.includes('\0') ||
       /^\/[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(upstreamPath)
     ) {
       return null;
     }
+    const normalizedPathname = path.posix.normalize(decodedPathname);
+    if (
+      !this.isAllowedAssetPathname(parsed.pathname) ||
+      !this.isAllowedAssetPathname(decodedPathname) ||
+      !this.isAllowedAssetPathname(normalizedPathname)
+    ) {
+      return null;
+    }
     const resolved = new URL(upstreamPath || '/', creds.account.gatewayUrl);
-    if (resolved.origin !== new URL(creds.account.gatewayUrl).origin) {
+    if (
+      resolved.origin !== new URL(creds.account.gatewayUrl).origin ||
+      !this.isAllowedAssetPathname(resolved.pathname)
+    ) {
       return null;
     }
     const effective = this.resolveEffectiveBaseUrl(creds.account);
@@ -1682,7 +1851,7 @@ export class HostBridge {
       }
     }
     if (slotMatch?.[1] && ticket) {
-      this.setCachedVncTicket(`${finalUrl.origin}|${slotMatch[1]}`, ticket);
+      this.setCachedVncTicket(this.vncTicketCacheKey(creds.account.id, finalUrl.origin, slotMatch[1]), ticket);
     }
 
     return finalUrl.toString();
@@ -1696,14 +1865,30 @@ export class HostBridge {
    * Returns `null` for non-matching origins or non-VNC paths.
    */
   getVncRequestAuthHeaders(rawUrl: string): { cookie?: string; authorization?: string; hasTicket?: boolean } | null {
+    if (typeof rawUrl !== 'string' || rawUrl.includes('\0') || rawUrl.includes('\\')) {
+      return null;
+    }
     let target: URL;
+    let decodedPathname: string;
     try {
       target = new URL(rawUrl);
+      decodedPathname = decodeURIComponent(target.pathname);
     } catch {
       return null;
     }
+    if (
+      target.pathname.includes('..') ||
+      decodedPathname.includes('..') ||
+      decodedPathname.includes('\\') ||
+      decodedPathname.includes('\0')
+    ) {
+      return null;
+    }
+    const normalizedPathname = path.posix.normalize(decodedPathname);
     const slotMatch = /^\/vnc\/([^/]+)(?:\/|$)/.exec(target.pathname);
-    if (!slotMatch?.[1]) return null;
+    const decodedSlotMatch = /^\/vnc\/([^/]+)(?:\/|$)/.exec(decodedPathname);
+    const normSlotMatch = /^\/vnc\/([^/]+)(?:\/|$)/.exec(normalizedPathname);
+    if (!slotMatch?.[1] || !decodedSlotMatch?.[1] || !normSlotMatch?.[1]) return null;
     const slot = slotMatch[1];
 
     const creds = this.store.getActiveCredentialsSync?.() ?? null;
@@ -1738,8 +1923,9 @@ export class HostBridge {
     const normalizedOrigin = `${httpProto}//${target.host}`;
     if (!allowedOrigins.has(normalizedOrigin)) return null;
 
+    const accountId = creds?.account?.id ?? active?.id ?? '';
     const urlTicket = target.searchParams.get('ticket');
-    const cacheKey = `${normalizedOrigin}|${slot}`;
+    const cacheKey = this.vncTicketCacheKey(accountId, normalizedOrigin, slot);
     if (urlTicket) {
       this.setCachedVncTicket(cacheKey, urlTicket);
     }
@@ -1910,13 +2096,35 @@ export class HostBridge {
    * Returns `null` for non-plugin paths or foreign origins.
    */
   getPluginUiRequestAuthHeaders(rawUrl: string): { authorization?: string; allowedOrigin: true } | null {
+    if (typeof rawUrl !== 'string' || rawUrl.includes('\0') || rawUrl.includes('\\')) {
+      return null;
+    }
     let target: URL;
+    let decodedPathname: string;
     try {
       target = new URL(rawUrl);
+      decodedPathname = decodeURIComponent(target.pathname);
     } catch {
       return null;
     }
-    if (!this.isAllowedPluginUiPathname(target.pathname)) return null;
+    if (
+      target.pathname.includes('..') ||
+      target.pathname.includes('\\') ||
+      target.pathname.includes('\0') ||
+      decodedPathname.includes('..') ||
+      decodedPathname.includes('\\') ||
+      decodedPathname.includes('\0')
+    ) {
+      return null;
+    }
+    const normalizedPathname = path.posix.normalize(decodedPathname);
+    if (
+      !this.isAllowedPluginUiPathname(target.pathname) ||
+      !this.isAllowedPluginUiPathname(decodedPathname) ||
+      !this.isAllowedPluginUiPathname(normalizedPathname)
+    ) {
+      return null;
+    }
 
     const creds = this.store.getActiveCredentialsSync?.() ?? null;
     const active = this.store.getActiveAccountSync?.() ?? null;
@@ -2025,6 +2233,10 @@ export class HostBridge {
     }
 
     return await this.voiceWsProxy.registerTarget({ primaryUrl, fallbackUrl });
+  }
+
+  resetVoiceProxyForAccountSwitch(): void {
+    this.voiceWsProxy.resetForAccountSwitch();
   }
 
   disposeVoiceProxy(): void {

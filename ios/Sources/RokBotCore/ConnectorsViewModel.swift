@@ -208,6 +208,26 @@ public final class ConnectorsViewModel {
         }
     }
 
+    public func importRokBotApp(json: JSONValue) async throws {
+        isMutating = true
+        errorMessage = nil
+        defer { isMutating = false }
+        do {
+            _ = try await http.importRokBotApp(json: json)
+            await loadAll()
+            let appName = json["name"]?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let appName, !appName.isEmpty {
+                session.showToast(L10n.t("已导入 \(appName)", "Imported \(appName)"))
+            } else {
+                session.showToast(L10n.t("已导入应用", "App imported"))
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            session.showToast(error.localizedDescription)
+            throw error
+        }
+    }
+
     public func toggleConnector(_ connector: InstalledConnector, enabled: Bool) async {
         if let idx = installed.firstIndex(where: { $0.id == connector.id }) {
             installed[idx].enabled = enabled

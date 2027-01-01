@@ -92,9 +92,11 @@ export function runAgentWorkflow({ deps, method, args, auth }: RpcCall): unknown
     | { id: string; agent_id: string | null; name: string; content: string; published: number }
     | undefined;
   if (!wf) throw notFound(`workflow not found: ${wfId}`);
-  if (wf.agent_id && wf.agent_id !== id && !wf.published) {
-    deps.auth.assertAgentAccess(auth, wf.agent_id);
-  } else if (!wf.agent_id && !wf.published && auth.user.role !== 'admin') {
+  if (wf.agent_id) {
+    if (wf.agent_id !== id) {
+      deps.auth.assertAgentAccess(auth, wf.agent_id);
+    }
+  } else if (!wf.published && auth.user.role !== 'admin') {
     throw forbidden('access denied to unpublished global workflow');
   }
   const inputText = optStr(args, 'input', method, { max: 32000 }) ?? '';
@@ -133,7 +135,7 @@ export function skillsCatalog({ deps, auth }: RpcCall): unknown {
             `SELECT s.id, s.name, s.description, s.published
                      FROM skills s
                      LEFT JOIN agents a ON a.id = s.agent_id
-                     WHERE s.published = 1 OR a.owner_user_id = ? OR (s.agent_id IS NULL AND s.published_by_user_id = ?)`,
+                     WHERE (s.agent_id IS NULL AND s.published = 1) OR a.owner_user_id = ? OR (s.agent_id IS NULL AND s.published_by_user_id = ?)`,
           )
           .all(auth.user.id, auth.user.id);
   return { items: rows };

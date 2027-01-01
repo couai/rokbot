@@ -960,6 +960,54 @@ class BotActivityPacingStateMachine {
         )
     }
 
+    /**
+     * Returns the millisecond delay until the next time-driven state transition (pending 800ms
+     * tool dwell expiry, onset grace, or next 60_000ms minute boundary), or `null` when idle.
+     */
+    fun nextUpdateDelayMs(nowMs: Long, input: Input): Long? {
+        if (input.tailUserFailed || (input.hasTurnErrorTail && !input.isRunning) || (input.hasPendingAction && !input.isRunning)) {
+            return null
+        }
+        val active = input.isRunning ||
+            input.isComposing ||
+            input.hasStreamingEntry ||
+            input.activeSubagentSpawning ||
+            input.activeBackgroundWorkers > 0 ||
+            !input.activeToolName.isNullOrBlank()
+        if (!active || runStartMs <= 0L) return null
+
+        val elapsedMs = (nowMs - runStartMs).coerceAtLeast(0L)
+        var nextDelay = (60_000L - (elapsedMs % 60_000L)).coerceAtLeast(1L)
+
+        if (!input.isComposing && !input.activeSubagentSpawning) {
+            val toolResolved = resolveSemanticActivity(input.activeToolName, null)
+            val isSpecificTool = toolResolved != null && toolResolved.isSpecificTool
+            if (lastSpecificToolLabel != null && (nowMs - lastSpecificToolAtMs) < TOOL_MIN_DWELL_MS) {
+                val switchingTool = isSpecificTool && toolResolved!!.key != lastSpecificToolLabel!!.key
+                val revertingToGeneric = !isSpecificTool
+                if (switchingTool || revertingToGeneric) {
+                    val dwellRemaining = (TOOL_MIN_DWELL_MS - (nowMs - lastSpecificToolAtMs)).coerceAtLeast(1L)
+                    nextDelay = minOf(nextDelay, dwellRemaining)
+                }
+            } else if (!isSpecificTool) {
+                val stepResolved = resolveSemanticActivity(null, input.activeProgressStep)
+                if (stepResolved == null || !stepResolved.isSpecificTool) {
+                    val isThinkingPhase = input.activeProgressPhase.equals("thinking", true) ||
+                        input.activeProgressStep.equals("thinking", true) ||
+                        input.activeProgressStep.equals("reasoning", true)
+                    if (isThinkingPhase && THINKING_GRACE_MS > 0L && thinkingStartMs > 0L) {
+                        val rem = THINKING_GRACE_MS - (nowMs - thinkingStartMs)
+                        if (rem > 0L) nextDelay = minOf(nextDelay, rem)
+                    } else if (!isThinkingPhase && !input.hasStreamingEntry && GENERIC_WORKING_GRACE_MS > 0L && genericStartMs > 0L) {
+                        val rem = GENERIC_WORKING_GRACE_MS - (nowMs - genericStartMs)
+                        if (rem > 0L) nextDelay = minOf(nextDelay, rem)
+                    }
+                }
+            }
+        }
+        return nextDelay
+    }
+
     private fun reset() {
         runStartMs = 0L
         lastSpecificToolAtMs = 0L
@@ -1390,6 +1438,181 @@ internal fun buildUnreadRestoreSignature(
     "$unreadAnchorEntryId:$initialLastViewedAt"
 } else null
 
+private val VOICE_MEMO_AUDIO_EXTENSIONS = setOf("mp3", "wav", "m4a", "ogg", "aac", "flac", "opus")
+
+internal fun isVoiceMemoAudioAttachment(ref: AttachmentRef): Boolean =
+    ref.kind == "audio" ||
+        ref.resolvedMime?.startsWith("audio/", ignoreCase = true) == true ||
+        ref.resolvedName.substringAfterLast('.', "").lowercase() in VOICE_MEMO_AUDIO_EXTENSIONS
+
+@Immutable
+internal data class VoiceMemoPlaylistSignatureEntry(
+    val entryId: String,
+    val isUser: Boolean,
+    val isTextOnly: Boolean,
+    val ref: AttachmentRef?,
+    val filePath: String? = null,
+    val fileName: String? = null,
+    val mimeType: String? = null,
+    val durationMs: Long? = null,
+    val peaks: List<Float>? = null,
+    val tileTranscript: String? = null,
+    val resolvedTranscript: String? = null,
+    val attachmentIndex: Int = 0
+)
+
+internal fun extractVoiceMemoPlaylistSignature(
+    items: List<NormalizedChatItem>
+): List<VoiceMemoPlaylistSignatureEntry> {
+    var result: MutableList<VoiceMemoPlaylistSignatureEntry>? = null
+    for (item in items) {
+        when (item) {
+            is NormalizedChatItem.MessageBubble -> {
+                if (!item.voiceMemo) continue
+                var hasAudioRef = false
+                var audioIndex = 0
+                for (ref in item.attachments) {
+                    if (!isImageAttachment(ref) && isVoiceMemoAudioAttachment(ref)) {
+                        hasAudioRef = true
+                        val out = result ?: ArrayList<VoiceMemoPlaylistSignatureEntry>().also { result = it }
+                        val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
+                            ?: item.content.takeIf { it.isNotBlank() }
+                        out.add(
+                            VoiceMemoPlaylistSignatureEntry(
+                                entryId = item.entryId,
+                                isUser = item.isUser,
+                                isTextOnly = false,
+                                ref = ref,
+                                resolvedTranscript = resolvedTranscript,
+                                attachmentIndex = audioIndex++
+                            )
+                        )
+                    }
+                }
+                if (!hasAudioRef && !item.isUser && item.content.isNotBlank()) {
+                    val out = result ?: ArrayList<VoiceMemoPlaylistSignatureEntry>().also { result = it }
+                    out.add(
+                        VoiceMemoPlaylistSignatureEntry(
+                            entryId = item.entryId,
+                            isUser = false,
+                            isTextOnly = true,
+                            ref = null,
+                            resolvedTranscript = item.content,
+                            attachmentIndex = -1
+                        )
+                    )
+                }
+            }
+            is NormalizedChatItem.UserAttachmentTile -> {
+                if (!item.voiceMemo) continue
+                val out = result ?: ArrayList<VoiceMemoPlaylistSignatureEntry>().also { result = it }
+                if (item.attachments.isNotEmpty()) {
+                    var audioIndex = 0
+                    for (ref in item.attachments) {
+                        val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
+                            ?: item.transcript?.takeIf { it.isNotBlank() }
+                        val idx = if (!isImageAttachment(ref) && isVoiceMemoAudioAttachment(ref)) audioIndex++ else 0
+                        out.add(
+                            VoiceMemoPlaylistSignatureEntry(
+                                entryId = item.entryId,
+                                isUser = true,
+                                isTextOnly = false,
+                                ref = ref,
+                                resolvedTranscript = resolvedTranscript,
+                                attachmentIndex = idx
+                            )
+                        )
+                    }
+                } else {
+                    val resolvedTranscript = item.transcript?.takeIf { it.isNotBlank() }
+                    out.add(
+                        VoiceMemoPlaylistSignatureEntry(
+                            entryId = item.entryId,
+                            isUser = true,
+                            isTextOnly = false,
+                            ref = null,
+                            filePath = item.filePath,
+                            fileName = item.fileName,
+                            mimeType = item.mimeType,
+                            durationMs = item.durationMs,
+                            peaks = item.peaks,
+                            tileTranscript = item.transcript,
+                            resolvedTranscript = resolvedTranscript,
+                            attachmentIndex = 0
+                        )
+                    )
+                }
+            }
+            else -> Unit
+        }
+    }
+    return result ?: emptyList()
+}
+
+internal fun buildOrderedVoiceMemoSources(
+    signature: List<VoiceMemoPlaylistSignatureEntry>,
+    agentId: String,
+    isZh: Boolean,
+    repository: ChatRepository
+): List<VoiceMemoSource> {
+    if (signature.isEmpty()) return emptyList()
+    return buildList(signature.size) {
+        for (entry in signature) {
+            if (entry.isTextOnly) {
+                val content = entry.resolvedTranscript.orEmpty()
+                val textOnlyRef = AttachmentRef(
+                    kind = "audio",
+                    fileName = "voice_memo.mp3",
+                    transcript = content,
+                    durationMs = estimateSpokenDurationMs(content)
+                )
+                val fallbackMs = textOnlyRef.durationMs ?: 0L
+                val memoKey = buildVoiceMemoKey(agentId, textOnlyRef, content, fallbackMs, entryId = entry.entryId)
+                add(
+                    VoiceMemoSource(
+                        memoKey = memoKey,
+                        agentId = agentId,
+                        entryId = entry.entryId,
+                        ref = textOnlyRef,
+                        isUser = false,
+                        transcript = content,
+                        estimatedFallbackMs = fallbackMs,
+                        isZh = isZh,
+                        repository = repository,
+                        attachmentIndex = entry.attachmentIndex
+                    )
+                )
+            } else {
+                val ref = entry.ref ?: AttachmentRef(
+                    path = entry.filePath,
+                    fileName = entry.fileName,
+                    mimeType = entry.mimeType,
+                    durationMs = entry.durationMs,
+                    peaks = entry.peaks,
+                    transcript = entry.tileTranscript
+                )
+                val fallbackMs = ref.resolvedDurationMs?.takeIf { it > 0L }
+                    ?: estimateSpokenDurationMs(entry.resolvedTranscript)
+                val memoKey = buildVoiceMemoKey(agentId, ref, entry.resolvedTranscript, fallbackMs, entryId = entry.entryId)
+                add(
+                    VoiceMemoSource(
+                        memoKey = memoKey,
+                        agentId = agentId,
+                        entryId = entry.entryId,
+                        ref = ref,
+                        isUser = entry.isUser,
+                        transcript = entry.resolvedTranscript,
+                        estimatedFallbackMs = fallbackMs,
+                        isZh = isZh,
+                        repository = repository,
+                        attachmentIndex = entry.attachmentIndex
+                    )
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ImePinToBottomEffect(
     scrollModeState: State<ChatScrollMode>,
@@ -1556,6 +1779,23 @@ private fun countActiveBackgroundWorkers(prog: ActiveProgress?): Int {
     return maxOf(explicit, previewCount, laneFallback)
 }
 
+internal fun shouldContinueProjectionPolling(
+    isRunning: Boolean,
+    activeBgWorkers: Int,
+    proj: SessionProjection?
+): Boolean {
+    if (isRunning || activeBgWorkers > 0) return true
+    if (proj == null) return true
+    if (proj.status.isRunning) return true
+    if (proj.activeSubagents.isNotEmpty()) return true
+    if (proj.backgroundJobs.any { it.status.equals("running", ignoreCase = true) }) return true
+    val planStatus = proj.plan?.status?.lowercase(java.util.Locale.US)
+    if (planStatus == "planning" || planStatus == "awaiting_approval") return true
+    val goalStatus = proj.goal?.status?.lowercase(java.util.Locale.US)
+    if (goalStatus == "active" || goalStatus == "paused" || goalStatus == "blocked") return true
+    return false
+}
+
 @Composable
 private fun ChatLivingActivityFooterSlot(
     agent: AgentSummary,
@@ -1577,27 +1817,9 @@ private fun ChatLivingActivityFooterSlot(
 ) {
     val pacingStateMachine = remember(agent.id) { BotActivityPacingStateMachine() }
     var pacingTickMs by remember(agent.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    var syncedInputSignature by remember(agent.id) { mutableStateOf<Any?>(null) }
     val activeBgWorkers = countActiveBackgroundWorkers(agent.activeProgress)
-    LaunchedEffect(
-        agent.id,
-        isRunning,
-        agent.isComposingMessage,
-        hasStreamingEntry,
-        tailUserFailed,
-        hasPendingAction,
-        hasTurnErrorTail,
-        activeSubagentSpawning,
-        activeToolName,
-        activeBgWorkers,
-        agent.activeProgress
-    ) {
-        pacingTickMs = System.currentTimeMillis()
-        while (isActive && (isRunning || agent.isComposingMessage || hasStreamingEntry || activeSubagentSpawning || activeBgWorkers > 0 || activeToolName != null)) {
-            delay(250L)
-            pacingTickMs = System.currentTimeMillis()
-        }
-    }
-    val pacingOutput = remember(
+    val pacingInput = remember(
         pacingTickMs,
         isRunning,
         agent.isComposingMessage,
@@ -1610,22 +1832,64 @@ private fun ChatLivingActivityFooterSlot(
         activeBgWorkers,
         agent.activeProgress
     ) {
-        pacingStateMachine.step(
-            BotActivityPacingStateMachine.Input(
-                nowMs = pacingTickMs,
-                isRunning = isRunning,
-                isComposing = agent.isComposingMessage,
-                hasStreamingEntry = hasStreamingEntry,
-                tailUserFailed = tailUserFailed,
-                hasPendingAction = hasPendingAction,
-                hasTurnErrorTail = hasTurnErrorTail,
-                activeSubagentSpawning = activeSubagentSpawning,
-                activeToolName = activeToolName,
-                activeProgressStep = agent.activeProgress?.currentStep,
-                activeProgressPhase = agent.activeProgress?.phase,
-                activeBackgroundWorkers = activeBgWorkers
-            )
+        BotActivityPacingStateMachine.Input(
+            nowMs = pacingTickMs,
+            isRunning = isRunning,
+            isComposing = agent.isComposingMessage,
+            hasStreamingEntry = hasStreamingEntry,
+            tailUserFailed = tailUserFailed,
+            hasPendingAction = hasPendingAction,
+            hasTurnErrorTail = hasTurnErrorTail,
+            activeSubagentSpawning = activeSubagentSpawning,
+            activeToolName = activeToolName,
+            activeProgressStep = agent.activeProgress?.currentStep,
+            activeProgressPhase = agent.activeProgress?.phase,
+            activeBackgroundWorkers = activeBgWorkers
         )
+    }
+    val pacingOutput = remember(pacingInput) {
+        pacingStateMachine.step(pacingInput)
+    }
+    val inputSignature = remember(
+        isRunning,
+        agent.isComposingMessage,
+        hasStreamingEntry,
+        tailUserFailed,
+        hasPendingAction,
+        hasTurnErrorTail,
+        activeSubagentSpawning,
+        activeToolName,
+        activeBgWorkers,
+        agent.activeProgress,
+        isCovered
+    ) {
+        listOf(
+            isRunning,
+            agent.isComposingMessage,
+            hasStreamingEntry,
+            tailUserFailed,
+            hasPendingAction,
+            hasTurnErrorTail,
+            activeSubagentSpawning,
+            activeToolName,
+            activeBgWorkers,
+            agent.activeProgress,
+            isCovered
+        )
+    }
+    LaunchedEffect(agent.id, pacingTickMs, inputSignature) {
+        if (isCovered) {
+            syncedInputSignature = null
+            return@LaunchedEffect
+        }
+        if (syncedInputSignature != inputSignature) {
+            syncedInputSignature = inputSignature
+            pacingTickMs = System.currentTimeMillis()
+            return@LaunchedEffect
+        }
+        val waitMs = pacingStateMachine.nextUpdateDelayMs(pacingTickMs, pacingInput) ?: return@LaunchedEffect
+        delay(waitMs)
+        pacingTickMs = System.currentTimeMillis()
     }
     val showActivityIndicator = pacingOutput.visible && !isMultiSelect
     val reducedMotion = LocalReducedMotion.current
@@ -2100,14 +2364,82 @@ fun ChatScreen(
             sessionProjection = null
         }
     }
-    LaunchedEffect(shouldPollProjection, agentId, isRunning, agent.activeProgress != null) {
+    LaunchedEffect(shouldPollProjection, agentId, isRunning, agent.activeProgress) {
         if (!shouldPollProjection) return@LaunchedEffect
+        var consecutiveNulls = 0
         while (isActive) {
             val proj = repository.api.getSessionProjection(agentId)
-            if (proj != null) sessionProjection = proj
+            if (proj != null) {
+                sessionProjection = proj
+                consecutiveNulls = 0
+            } else {
+                consecutiveNulls = (consecutiveNulls + 1).coerceAtMost(4)
+            }
             val bgCount = countActiveBackgroundWorkers(agent.activeProgress)
-            if (!isRunning && bgCount == 0 && proj?.status?.isRunning != true) break
-            delay(3000L)
+            if (!shouldContinueProjectionPolling(isRunning, bgCount, proj)) break
+            val delayMs = if (proj == null) {
+                (3_000L * (1L shl (consecutiveNulls - 1).coerceAtLeast(0))).coerceAtMost(15_000L)
+            } else {
+                3_000L
+            }
+            delay(delayMs)
+        }
+    }
+
+    val handlePlanDecision: (String) -> Unit = { decision ->
+        if (activityActionBusy == null) {
+            activityActionBusy = "plan-$decision"
+            scope.launch {
+                try {
+                    val ok = repository.api.resolvePlanMode(agentId, decision)
+                    if (!ok) {
+                        Toast.makeText(
+                            context,
+                            trZh(isZh, "操作失败，请稍后重试", "Plan action failed, please try again"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
+                } catch (t: Throwable) {
+                    if (t !is kotlinx.coroutines.CancellationException) {
+                        Toast.makeText(
+                            context,
+                            t.message?.takeIf { it.isNotBlank() } ?: trZh(isZh, "操作失败", "Action failed"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } finally {
+                    activityActionBusy = null
+                }
+            }
+        }
+    }
+    val handleGoalAction: (String) -> Unit = { action ->
+        if (activityActionBusy == null) {
+            activityActionBusy = "goal-$action"
+            scope.launch {
+                try {
+                    val ok = repository.api.controlAgentGoal(agentId, action)
+                    if (!ok) {
+                        Toast.makeText(
+                            context,
+                            trZh(isZh, "目标操作失败，请稍后重试", "Goal action failed, please try again"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
+                } catch (t: Throwable) {
+                    if (t !is kotlinx.coroutines.CancellationException) {
+                        Toast.makeText(
+                            context,
+                            t.message?.takeIf { it.isNotBlank() } ?: trZh(isZh, "操作失败", "Action failed"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } finally {
+                    activityActionBusy = null
+                }
+            }
         }
     }
 
@@ -2260,9 +2592,6 @@ fun ChatScreen(
             )
             uploadJobs.values.forEach { it.cancel() }
             uploadJobs.clear()
-            ttsPlayer?.release()
-            ttsTempFile?.delete()
-            ttsTempFile = null
             AppContextHolder.setViewingAgentId(null)
             repository.closeChat(agentId)
             AudioBubbleCoordinator.clearPlaylist(agentId)
@@ -3143,29 +3472,42 @@ fun ChatScreen(
             optimisticBaselineCount = chatState.normalizedItems.size
             optimisticPendingSinceMs = System.currentTimeMillis()
         }
-        scope.launch {
-            val sentOverVoice = isVoiceSheetOpenHere && sentAtts.isEmpty() && (
-                (voiceCallController?.isCallActiveFor(agentId) == true && voiceCallController.sendTextTurn(trimmed)) ||
+        if (isVoiceSheetOpenHere && sentAtts.isEmpty()) {
+            scope.launch {
+                val sentOverVoice = (voiceCallController?.isCallActiveFor(agentId) == true && voiceCallController.sendTextTurn(trimmed)) ||
                     (voiceTurnSender?.invoke(trimmed) == true)
-                )
-            if (!sentOverVoice) {
-                repository.sendMessage(
-                    agentId = agentId,
-                    promptText = trimmed,
-                    attachments = sentAtts,
-                    replyTo = replyToEntryId,
-                    onOptimisticInserted = {
-                        scope.launch {
-                            if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
-                                listState.scrollToItem(0, 0)
+                if (!sentOverVoice) {
+                    repository.launchSendMessage(
+                        agentId = agentId,
+                        promptText = trimmed,
+                        attachments = sentAtts,
+                        replyTo = replyToEntryId,
+                        onOptimisticInserted = {
+                            scope.launch {
+                                if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                                    listState.scrollToItem(0, 0)
+                                }
                             }
                         }
+                    )
+                } else if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                    listState.scrollToItem(0, 0)
+                }
+            }
+        } else {
+            repository.launchSendMessage(
+                agentId = agentId,
+                promptText = trimmed,
+                attachments = sentAtts,
+                replyTo = replyToEntryId,
+                onOptimisticInserted = {
+                    scope.launch {
+                        if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                            listState.scrollToItem(0, 0)
+                        }
                     }
-                )
-            }
-            if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
-                listState.scrollToItem(0, 0)
-            }
+                }
+            )
         }
     }
 
@@ -3195,6 +3537,10 @@ fun ChatScreen(
         ttsFallbackDurationMs = 0L
         ttsState = null
         ttsProgress = 0f
+    }
+
+    DisposableEffect(agentId) {
+        onDispose { stopTts() }
     }
 
     fun pauseOrResumeTts() {
@@ -3573,103 +3919,16 @@ fun ChatScreen(
 
     // Register chronological voice-memo order with AudioBubbleCoordinator so auto-advance
     // always moves forward to the next voice memo regardless of LazyColumn composition order.
-    val orderedVoiceMemoSources = remember(chatState.normalizedItems, agentId, isZh, repository) {
-        buildList {
-            chatState.normalizedItems.forEach { item ->
-                when (item) {
-                    is NormalizedChatItem.MessageBubble -> {
-                        if (!item.voiceMemo) return@forEach
-                        val audioRefs = item.attachments.filterNot { isImageAttachment(it) }.filter { ref ->
-                            ref.kind == "audio" ||
-                                ref.resolvedMime?.startsWith("audio/", ignoreCase = true) == true ||
-                                ref.resolvedName.substringAfterLast('.', "").lowercase() in setOf(
-                                    "mp3", "wav", "m4a", "ogg", "aac", "flac", "opus"
-                                )
-                        }
-                        if (audioRefs.isNotEmpty()) {
-                            audioRefs.forEach { ref ->
-                                val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
-                                    ?: item.content.takeIf { it.isNotBlank() }
-                                val fallbackMs = ref.resolvedDurationMs?.takeIf { it > 0L }
-                                    ?: estimateSpokenDurationMs(resolvedTranscript)
-                                val memoKey = buildVoiceMemoKey(agentId, ref, resolvedTranscript, fallbackMs, entryId = item.entryId)
-                                add(
-                                    VoiceMemoSource(
-                                        memoKey = memoKey,
-                                        agentId = agentId,
-                                        entryId = item.entryId,
-                                        ref = ref,
-                                        isUser = item.isUser,
-                                        transcript = resolvedTranscript,
-                                        estimatedFallbackMs = fallbackMs,
-                                        isZh = isZh,
-                                        repository = repository
-                                    )
-                                )
-                            }
-                        } else if (!item.isUser && item.content.isNotBlank()) {
-                            val textOnlyRef = AttachmentRef(
-                                kind = "audio",
-                                fileName = "voice_memo.mp3",
-                                transcript = item.content,
-                                durationMs = estimateSpokenDurationMs(item.content)
-                            )
-                            val fallbackMs = textOnlyRef.durationMs ?: 0L
-                            val memoKey = buildVoiceMemoKey(agentId, textOnlyRef, item.content, fallbackMs, entryId = item.entryId)
-                            add(
-                                VoiceMemoSource(
-                                    memoKey = memoKey,
-                                    agentId = agentId,
-                                    entryId = item.entryId,
-                                    ref = textOnlyRef,
-                                    isUser = false,
-                                    transcript = item.content,
-                                    estimatedFallbackMs = fallbackMs,
-                                    isZh = isZh,
-                                    repository = repository
-                                )
-                            )
-                        }
-                    }
-                    is NormalizedChatItem.UserAttachmentTile -> {
-                        if (!item.voiceMemo) return@forEach
-                        val refs = item.attachments.ifEmpty {
-                            listOf(
-                                AttachmentRef(
-                                    path = item.filePath,
-                                    fileName = item.fileName,
-                                    mimeType = item.mimeType,
-                                    durationMs = item.durationMs,
-                                    peaks = item.peaks,
-                                    transcript = item.transcript
-                                )
-                            )
-                        }
-                        refs.forEach { ref ->
-                            val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
-                                ?: item.transcript?.takeIf { it.isNotBlank() }
-                            val fallbackMs = ref.resolvedDurationMs?.takeIf { it > 0L }
-                                ?: estimateSpokenDurationMs(resolvedTranscript)
-                            val memoKey = buildVoiceMemoKey(agentId, ref, resolvedTranscript, fallbackMs, entryId = item.entryId)
-                            add(
-                                VoiceMemoSource(
-                                    memoKey = memoKey,
-                                    agentId = agentId,
-                                    entryId = item.entryId,
-                                    ref = ref,
-                                    isUser = true,
-                                    transcript = resolvedTranscript,
-                                    estimatedFallbackMs = fallbackMs,
-                                    isZh = isZh,
-                                    repository = repository
-                                )
-                            )
-                        }
-                    }
-                    else -> Unit
-                }
-            }
-        }
+    val voiceMemoPlaylistSignature = remember(chatState.normalizedItems) {
+        extractVoiceMemoPlaylistSignature(chatState.normalizedItems)
+    }
+    val orderedVoiceMemoSources = remember(voiceMemoPlaylistSignature, agentId, isZh, repository) {
+        buildOrderedVoiceMemoSources(
+            signature = voiceMemoPlaylistSignature,
+            agentId = agentId,
+            isZh = isZh,
+            repository = repository
+        )
     }
     val orderedVoiceMemos = remember(orderedVoiceMemoSources) {
         orderedVoiceMemoSources.map { it.memoKey to (it.entryId ?: "") }
@@ -5279,22 +5538,8 @@ fun ChatScreen(
                                         projection = sessionProjection,
                                         activeToolName = activeToolName,
                                         actionBusy = activityActionBusy,
-                                        onPlanDecision = { decision ->
-                                            activityActionBusy = "plan-$decision"
-                                            scope.launch {
-                                                repository.api.resolvePlanMode(agentId, decision)
-                                                repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
-                                                activityActionBusy = null
-                                            }
-                                        },
-                                        onGoalAction = { action ->
-                                            activityActionBusy = "goal-$action"
-                                            scope.launch {
-                                                repository.api.controlAgentGoal(agentId, action)
-                                                repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
-                                                activityActionBusy = null
-                                            }
-                                        },
+                                        onPlanDecision = handlePlanDecision,
+                                        onGoalAction = handleGoalAction,
                                         onClose = { showTaskProgressPopover = false },
                                         onNudge = { kind ->
                                             RokBotHaptics.tick(hostView)
@@ -5342,22 +5587,8 @@ fun ChatScreen(
                                     actionBusy = activityActionBusy,
                                     hapticsEnabled = homeState.hapticsEnabled,
                                     dockBottomClearanceDp = measuredDockHeightDp.value.dp + 8.dp,
-                                    onPlanDecision = { decision ->
-                                        activityActionBusy = "plan-$decision"
-                                        scope.launch {
-                                            repository.api.resolvePlanMode(agentId, decision)
-                                            repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
-                                            activityActionBusy = null
-                                        }
-                                    },
-                                    onGoalAction = { action ->
-                                        activityActionBusy = "goal-$action"
-                                        scope.launch {
-                                            repository.api.controlAgentGoal(agentId, action)
-                                            repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
-                                            activityActionBusy = null
-                                        }
-                                    },
+                                    onPlanDecision = handlePlanDecision,
+                                    onGoalAction = handleGoalAction,
                                     onDismiss = { showActivityPopover = false }
                                 )
 

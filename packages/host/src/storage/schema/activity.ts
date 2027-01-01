@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS trays (
   title TEXT NOT NULL,
   body TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL DEFAULT 'info',
+  category TEXT NOT NULL DEFAULT 'system',
+  severity TEXT NOT NULL DEFAULT 'warning',
+  resource_id TEXT,
+  action_label TEXT,
+  deep_link TEXT,
+  dismissed INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL
 );`;
 

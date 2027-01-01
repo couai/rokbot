@@ -3,7 +3,8 @@ import path from 'node:path';
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { HostDatabase, type DeviceRow, type UserRole, type UserRow } from '../storage/db.js';
-import { hashPassword, verifyPassword, verifyPasswordAsync } from './passwords.js';
+import { getEventBusForDb } from '../events/bus.js';
+import { hashPassword, hashPasswordAsync, verifyPassword, verifyPasswordAsync } from './passwords.js';
 import {
   AGENT_ID_RE,
   TOKEN_RE,
@@ -163,7 +164,22 @@ export class AuthService {
     }
   }
 
-  resetAdminPassword(newPassword: string, username?: string): { username: string; clearedSessions: number } {
+  private revokeCredentialsAfterPasswordChange(
+    userId: string,
+    opts: { currentSessionId?: string; currentDeviceId?: string } = {},
+  ): { clearedSessions: number; revokedDevices: number } {
+    const exceptSessionHash = opts.currentSessionId ? sha256Hex(opts.currentSessionId) : null;
+    const clearedSessions = this.db.deleteAdminSessionsForUser(userId, exceptSessionHash);
+    const keepDeviceId = opts.currentDeviceId ?? null;
+    const revokedDevices = this.db.revokeOtherDevices(userId, keepDeviceId);
+    getEventBusForDb(this.db)?.disconnectOtherUserDevices(userId, keepDeviceId);
+    return { clearedSessions, revokedDevices };
+  }
+
+  resetAdminPassword(
+    newPassword: string,
+    username?: string,
+  ): { username: string; clearedSessions: number; revokedDevices: number } {
     if (!newPassword || newPassword.length < MIN_PASSWORD_LEN || newPassword.length > 128) {
       throw new HttpError(400, `password must be ${MIN_PASSWORD_LEN}..128 characters`);
     }
@@ -179,14 +195,14 @@ export class AuthService {
     this.db.db
       .prepare('UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?')
       .run(hashPassword(newPassword), now, target.id);
-    const del = this.db.db.prepare('DELETE FROM admin_sessions WHERE user_id = ?').run(target.id);
-    return { username: target.username, clearedSessions: del.changes };
+    const { clearedSessions, revokedDevices } = this.revokeCredentialsAfterPasswordChange(target.id);
+    return { username: target.username, clearedSessions, revokedDevices };
   }
 
   updateAdminProfile(
     userId: string,
     patch: { displayName?: string; currentPassword?: string; newPassword?: string },
-    opts: { currentSessionId?: string } = {},
+    opts: { currentSessionId?: string; currentDeviceId?: string } = {},
   ): UserRow {
     const user = this.db.getUserById(userId);
     if (!user) {
@@ -204,11 +220,43 @@ export class AuthService {
       this.db.db
         .prepare('UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?')
         .run(hashPassword(patch.newPassword), now, user.id);
-      if (opts.currentSessionId) {
-        this.db.db
-          .prepare('DELETE FROM admin_sessions WHERE user_id = ? AND id != ?')
-          .run(user.id, sha256Hex(opts.currentSessionId));
+      this.revokeCredentialsAfterPasswordChange(user.id, opts);
+    }
+    if (patch.displayName !== undefined) {
+      const nextDisplay = patch.displayName.trim();
+      if (!nextDisplay || nextDisplay.length > 80) {
+        throw new HttpError(400, 'displayName must be 1..80 characters');
       }
+      this.db.db
+        .prepare('UPDATE users SET display_name = ?, updated_at_ms = ? WHERE id = ?')
+        .run(nextDisplay, now, user.id);
+    }
+    return this.db.getUserById(user.id)!;
+  }
+
+  async updateAdminProfileAsync(
+    userId: string,
+    patch: { displayName?: string; currentPassword?: string; newPassword?: string },
+    opts: { currentSessionId?: string; currentDeviceId?: string } = {},
+  ): Promise<UserRow> {
+    const user = this.db.getUserById(userId);
+    if (!user) {
+      throw new HttpError(404, `user not found: ${userId}`);
+    }
+    const now = Date.now();
+    if (patch.newPassword !== undefined && patch.newPassword !== '') {
+      const currentPw = typeof patch.currentPassword === 'string' ? patch.currentPassword : '';
+      if (!currentPw || !(await verifyPasswordAsync(currentPw, user.passwordHash))) {
+        throw new HttpError(401, 'current password is incorrect');
+      }
+      if (patch.newPassword.length < MIN_PASSWORD_LEN || patch.newPassword.length > 128) {
+        throw new HttpError(400, `password must be ${MIN_PASSWORD_LEN}..128 characters`);
+      }
+      const nextHash = await hashPasswordAsync(patch.newPassword);
+      this.db.db
+        .prepare('UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?')
+        .run(nextHash, now, user.id);
+      this.revokeCredentialsAfterPasswordChange(user.id, opts);
     }
     if (patch.displayName !== undefined) {
       const nextDisplay = patch.displayName.trim();
@@ -309,6 +357,22 @@ export class AuthService {
     });
   }
 
+  async createUserAsync(params: {
+    username: string;
+    displayName?: string;
+    password: string;
+    role?: UserRole;
+  }): Promise<UserRow> {
+    const { username } = this.validateNewUserCredentials(params.username, params.password);
+    const passwordHash = await hashPasswordAsync(params.password);
+    return this.createUserWithHash({
+      username,
+      displayName: params.displayName,
+      passwordHash,
+      role: params.role,
+    });
+  }
+
   ensureDefaultAgentForUser(userId: string): void {
     const existing = this.db.listAgentRecordsForUser(userId, 'member');
     if (existing.length > 0) return;
@@ -382,7 +446,7 @@ export class AuthService {
     }
   }
 
-  private recordPairFailure(ip: string): void {
+  private recordPairFailure(ip: string): { resetAt: number } {
     const now = Date.now();
     this.maybeSweepPairFailures(now);
     const rec = this.pairFailures.get(ip);
@@ -403,6 +467,16 @@ export class AuthService {
         this.pairFailures.delete(oldestKey);
       }
     }
+    return { resetAt: next.resetAt };
+  }
+
+  private releasePairAttempt(ip: string, reservation: { resetAt: number }): void {
+    const rec = this.pairFailures.get(ip);
+    if (!rec || rec.resetAt !== reservation.resetAt) return;
+    rec.count = Math.max(0, rec.count - 1);
+    if (rec.count === 0) {
+      this.pairFailures.delete(ip);
+    }
   }
 
   pair(req: PairRequest, origin: string, remoteIp = '127.0.0.1'): PairResult {
@@ -412,7 +486,7 @@ export class AuthService {
   private prepareLoginLookup(
     req: PairRequest,
     remoteIp: string,
-  ): { user: UserRow | null; password: string; deviceName: string } {
+  ): { user: UserRow | null; password: string; deviceName: string; reservation: { resetAt: number } } {
     this.checkPairRateLimit(remoteIp);
 
     if (!this.isInitialized()) {
@@ -441,7 +515,10 @@ export class AuthService {
     const user = usernameTrimmed.length > 0
       ? this.db.getUserByUsername(usernameTrimmed)
       : this.db.getFirstAdminUser();
-    return { user: user ?? null, password, deviceName };
+    // Reserve the attempt before async password verification so concurrent bursts
+    // cannot multiply guesses beyond pairRateLimit while scrypt is in flight.
+    const reservation = this.recordPairFailure(remoteIp);
+    return { user: user ?? null, password, deviceName, reservation };
   }
 
   private completeLoginForUser(user: UserRow, req: PairRequest, deviceName: string, origin: string): PairResult {
@@ -523,28 +600,40 @@ export class AuthService {
   }
 
   login(req: PairRequest, origin: string, remoteIp = '127.0.0.1'): PairResult {
-    const { user, password, deviceName } = this.prepareLoginLookup(req, remoteIp);
+    const { user, password, deviceName, reservation } = this.prepareLoginLookup(req, remoteIp);
     if (!user || !verifyPassword(password, user.passwordHash)) {
-      this.recordPairFailure(remoteIp);
       throw new HttpError(401, 'invalid credentials');
     }
+    this.releasePairAttempt(remoteIp, reservation);
     return this.completeLoginForUser(user, req, deviceName, origin);
   }
 
   async loginAsync(req: PairRequest, origin: string, remoteIp = '127.0.0.1'): Promise<PairResult> {
-    const { user, password, deviceName } = this.prepareLoginLookup(req, remoteIp);
+    const { user, password, deviceName, reservation } = this.prepareLoginLookup(req, remoteIp);
     if (!user || !(await verifyPasswordAsync(password, user.passwordHash))) {
-      this.recordPairFailure(remoteIp);
       throw new HttpError(401, 'invalid credentials');
     }
+    this.releasePairAttempt(remoteIp, reservation);
     return this.completeLoginForUser(user, req, deviceName, origin);
   }
 
   /* -------------------------- Request Auth Checks ------------------------- */
 
   private readonly stepUpLimiter = new RateLimiter();
+  private readonly stepUpInFlight = new Map<string, number>();
   private readonly stepUpCacheSecret = randomBytes(32);
   private readonly stepUpCache = new Map<string, { adminHashesDigest: string; expiresAtMs: number }>();
+
+  private releaseStepUpInFlight(keys: string[]): void {
+    for (const key of keys) {
+      const cur = this.stepUpInFlight.get(key) ?? 0;
+      if (cur <= 1) {
+        this.stepUpInFlight.delete(key);
+      } else {
+        this.stepUpInFlight.set(key, cur - 1);
+      }
+    }
+  }
 
   private prepareStepUpCheck(
     req: IncomingMessage,
@@ -577,7 +666,8 @@ export class AuthService {
     }
     for (const key of keys) {
       const peek = this.stepUpLimiter.peek(key, 5, 15 * 60_000);
-      if (!peek.ok) {
+      const inFlight = this.stepUpInFlight.get(key) ?? 0;
+      if (!peek.ok || inFlight >= peek.remaining) {
         this.db.recordSecurityAudit({
           eventType: 'admin_stepup_rate_limited',
           remoteIp,
@@ -598,6 +688,9 @@ export class AuthService {
     }
     if (cached) {
       this.stepUpCache.delete(cacheKey);
+    }
+    for (const key of keys) {
+      this.stepUpInFlight.set(key, (this.stepUpInFlight.get(key) ?? 0) + 1);
     }
     return { status: 'verify', pw, keys, admins, cacheKey, adminHashesDigest };
   }
@@ -633,21 +726,29 @@ export class AuthService {
   hasValidAdminStepUp(req: IncomingMessage, principalKey?: string): boolean {
     const prep = this.prepareStepUpCheck(req, principalKey);
     if (prep.status !== 'verify') return prep.status === 'cached';
-    const ok = prep.admins.some((a) => verifyPassword(prep.pw, a.passwordHash));
-    return this.finalizeStepUpCheck(ok, prep.keys, prep.cacheKey, prep.adminHashesDigest);
+    try {
+      const ok = prep.admins.some((a) => verifyPassword(prep.pw, a.passwordHash));
+      return this.finalizeStepUpCheck(ok, prep.keys, prep.cacheKey, prep.adminHashesDigest);
+    } finally {
+      this.releaseStepUpInFlight(prep.keys);
+    }
   }
 
   async hasValidAdminStepUpAsync(req: IncomingMessage, principalKey?: string): Promise<boolean> {
     const prep = this.prepareStepUpCheck(req, principalKey);
     if (prep.status !== 'verify') return prep.status === 'cached';
-    let ok = false;
-    for (const admin of prep.admins) {
-      if (await verifyPasswordAsync(prep.pw, admin.passwordHash)) {
-        ok = true;
-        break;
+    try {
+      let ok = false;
+      for (const admin of prep.admins) {
+        if (await verifyPasswordAsync(prep.pw, admin.passwordHash)) {
+          ok = true;
+          break;
+        }
       }
+      return this.finalizeStepUpCheck(ok, prep.keys, prep.cacheKey, prep.adminHashesDigest);
+    } finally {
+      this.releaseStepUpInFlight(prep.keys);
     }
-    return this.finalizeStepUpCheck(ok, prep.keys, prep.cacheKey, prep.adminHashesDigest);
   }
 
   private resolveDeviceAuthBase(req: IncomingMessage): {

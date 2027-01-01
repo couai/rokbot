@@ -9,18 +9,19 @@ import java.util.Objects;
  * foreground returns, periodic foreground health watchdogs, request I/O failures, and capped exponential
  * backoff retries (1s -> 2s -> 5s -> 10s -> 20s -> 30s) without ever permanently stalling.
  */
-final class TailcatReconnectStateMachine {
+public final class TailcatReconnectStateMachine {
     static final long[] BACKOFF_DELAYS_MS = new long[] {
             500L, 1_000L, 2_500L, 5_000L, 10_000L, 20_000L
     };
     static final long LONG_BACKGROUND_THRESHOLD_MS = 30_000L;
-    static final long FOREGROUND_WATCHDOG_MS = 15_000L;
+    public static final long FOREGROUND_WATCHDOG_MS = 15_000L;
+    public static final long HEALTHY_TRAFFIC_SKIP_WINDOW_MS = 20_000L;
     static final long FOREGROUND_RESUME_THROTTLE_MS = 10_000L;
     static final long NETWORK_LOST_RECHECK_MS = 2_000L;
     static final long DUPLICATE_AVAILABLE_GUARD_MS = 500L;
     static final long REQUEST_FAILURE_COOLDOWN_MS = 1_000L;
 
-    enum State {
+    public enum State {
         IDLE,
         HEALTHY,
         PROBING,
@@ -65,13 +66,13 @@ final class TailcatReconnectStateMachine {
         }
     }
 
-    static final class ProbeOutcome {
+    public static final class ProbeOutcome {
         final boolean reachable;
         final boolean restarted;
         final String localUrl;
         final boolean portChanged;
 
-        ProbeOutcome(boolean reachable, boolean restarted, String localUrl, boolean portChanged) {
+        public ProbeOutcome(boolean reachable, boolean restarted, String localUrl, boolean portChanged) {
             this.reachable = reachable;
             this.restarted = restarted;
             this.localUrl = localUrl != null ? localUrl : "";
@@ -79,19 +80,19 @@ final class TailcatReconnectStateMachine {
         }
     }
 
-    interface Clock {
+    public interface Clock {
         long nowMs();
     }
 
-    interface Cancellable {
+    public interface Cancellable {
         void cancel();
     }
 
-    interface Scheduler {
+    public interface Scheduler {
         Cancellable schedule(long delayMs, Runnable task);
     }
 
-    interface Actions {
+    public interface Actions {
         boolean isPaired();
         boolean isTailcatEnabled();
         boolean hasActiveInternet();
@@ -113,6 +114,7 @@ final class TailcatReconnectStateMachine {
     private int mBackoffAttempt = 0;
     private long mGeneration = 0L;
     private long mLastProbeSuccessMs = -1L;
+    private long mLastTrafficHealthyMs = -1L;
     private long mLastAttemptCompletedMs = -1L;
     private long mLastBackgroundAtMs = -1L;
     private boolean mProbing = false;
@@ -122,7 +124,7 @@ final class TailcatReconnectStateMachine {
     private Cancellable mForegroundWatchdog;
     private Cancellable mLostRecheck;
 
-    TailcatReconnectStateMachine(Clock clock, Scheduler scheduler, Actions actions) {
+    public TailcatReconnectStateMachine(Clock clock, Scheduler scheduler, Actions actions) {
         mClock = Objects.requireNonNull(clock, "clock");
         mScheduler = Objects.requireNonNull(scheduler, "scheduler");
         mActions = Objects.requireNonNull(actions, "actions");
@@ -134,7 +136,7 @@ final class TailcatReconnectStateMachine {
         return BACKOFF_DELAYS_MS[idx];
     }
 
-    State getState() {
+    public State getState() {
         synchronized (mLock) {
             return mState;
         }
@@ -281,6 +283,7 @@ final class TailcatReconnectStateMachine {
             mState = State.OFFLINE;
             mLastSignature = "none";
             mHadUnhealthyState = true;
+            mLastTrafficHealthyMs = -1L;
             mBackoffAttempt = 0;
             cancelPendingRetryLocked();
             cancelLostRecheckLocked();
@@ -311,7 +314,7 @@ final class TailcatReconnectStateMachine {
         }
     }
 
-    void onAppForeground() {
+    public void onAppForeground() {
         synchronized (mLock) {
             long now = mClock.nowMs();
             if (mLastBackgroundAtMs >= 0L && (now - mLastBackgroundAtMs) >= LONG_BACKGROUND_THRESHOLD_MS) {
@@ -350,18 +353,28 @@ final class TailcatReconnectStateMachine {
         }
     }
 
-    void onAppBackground() {
+    public void onAppBackground() {
         synchronized (mLock) {
             mForeground = false;
             mLastBackgroundAtMs = mClock.nowMs();
+            mLastTrafficHealthyMs = -1L;
             cancelForegroundWatchdogLocked();
         }
     }
 
-    void onRequestFailure() {
+    public void onTrafficHealthy() {
+        synchronized (mLock) {
+            if (mState == State.HEALTHY) {
+                mLastTrafficHealthyMs = mClock.nowMs();
+            }
+        }
+    }
+
+    public void onRequestFailure() {
         boolean shouldTrigger = false;
         synchronized (mLock) {
             mHadUnhealthyState = true;
+            mLastTrafficHealthyMs = -1L;
             if (mProbing) {
                 mReprobeQueued = true;
                 mResetBackoffOnReprobe = true;
@@ -391,7 +404,7 @@ final class TailcatReconnectStateMachine {
         }
     }
 
-    void onClear() {
+    public void onClear() {
         synchronized (mLock) {
             mGeneration++;
             mState = State.IDLE;
@@ -401,6 +414,7 @@ final class TailcatReconnectStateMachine {
             mReprobeQueued = false;
             mResetBackoffOnReprobe = false;
             mLastProbeSuccessMs = -1L;
+            mLastTrafficHealthyMs = -1L;
             mLastAttemptCompletedMs = -1L;
             cancelPendingRetryLocked();
             cancelForegroundWatchdogLocked();
@@ -462,7 +476,11 @@ final class TailcatReconnectStateMachine {
                 return;
             }
             scheduleForegroundWatchdogLocked();
-            if (!mProbing && mState != State.BACKOFF_WAIT) {
+            long now = mClock.nowMs();
+            boolean trafficRecentlyHealthy = mState == State.HEALTHY
+                    && mLastTrafficHealthyMs >= 0L
+                    && (now - mLastTrafficHealthyMs) < HEALTHY_TRAFFIC_SKIP_WINDOW_MS;
+            if (!mProbing && mState != State.BACKOFF_WAIT && !trafficRecentlyHealthy) {
                 shouldProbe = true;
             }
         }

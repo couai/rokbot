@@ -1,6 +1,12 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
+
+const openModalStack: symbol[] = [];
+
+export function hasOpenModal(): boolean {
+  return openModalStack.length > 0;
+}
 
 interface ModalProps {
   open: boolean;
@@ -21,17 +27,30 @@ export const Modal: React.FC<ModalProps> = ({
   testId,
   children,
 }) => {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const closeDisabledRef = useRef(closeDisabled);
+  closeDisabledRef.current = closeDisabled;
+
   useEffect(() => {
     if (!open) return;
+    const token = Symbol('modal');
+    openModalStack.push(token);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (openModalStack[openModalStack.length - 1] !== token) return;
         e.stopPropagation();
-        if (!closeDisabled) onClose();
+        e.stopImmediatePropagation();
+        if (!closeDisabledRef.current) onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose, closeDisabled]);
+    return () => {
+      const idx = openModalStack.lastIndexOf(token);
+      if (idx >= 0) openModalStack.splice(idx, 1);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
 
   if (!open) return null;
 

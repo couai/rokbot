@@ -208,6 +208,12 @@ export function assertNotProtectedHostPath(
   ) {
     throw new BoxdError(403, 'path_forbidden', `Access denied to protected Host credential/database file: ${base}`);
   }
+  const credSeg = abs
+    .split(/[\\/]+/)
+    .find((seg) => /^(?:\.env(?:\..*)?|\.ssh|\.aws|\.npmrc|\.netrc)$/i.test(seg));
+  if (credSeg) {
+    throw new BoxdError(403, 'path_forbidden', `Access denied to protected credential path segment: ${credSeg}`);
+  }
 }
 
 export function initializeHostPaths(cfg: HostLocalBoxConfig) {
@@ -357,14 +363,74 @@ export function resolveCandidatePath(
   const normPosix = trimmed.replace(/\\/g, '/');
 
   if (normPosix === '/workspace' || normPosix.startsWith('/workspace/')) {
-    if (path.resolve(cfg.workspaceRoot) === '/workspace' || (fs.existsSync(trimmed) && allowedRoots.some((r) => isSubPathOrSame(trimmed, r)))) {
+    if (
+      path.resolve(cfg.workspaceRoot) === '/workspace' ||
+      (allowedRoots.some((r) => isSubPathOrSame(trimmed, r)) && fs.existsSync(trimmed))
+    ) {
       candidate = path.resolve(trimmed);
     } else {
       const rel = normPosix === '/workspace' ? '' : normPosix.slice('/workspace/'.length);
       candidate = path.resolve(cfg.workspaceRoot, rel);
     }
   } else if (normPosix === '/home/box' || normPosix.startsWith('/home/box/')) {
-    if (path.resolve(cfg.agentHomeDir) === '/home/box' || (fs.existsSync(trimmed) && allowedRoots.some((r) => isSubPathOrSame(trimmed, r)))) {
+    if (
+      path.resolve(cfg.agentHomeDir) === '/home/box' ||
+      (allowedRoots.some((r) => isSubPathOrSame(trimmed, r)) && fs.existsSync(trimmed))
+    ) {
+      candidate = path.resolve(trimmed);
+    } else {
+      const rel = normPosix === '/home/box' ? '' : normPosix.slice('/home/box/'.length);
+      candidate = path.resolve(cfg.agentHomeDir, rel);
+    }
+  } else if (path.isAbsolute(trimmed)) {
+    candidate = path.resolve(trimmed);
+  } else {
+    candidate = path.resolve(cfg.workspaceRoot, trimmed);
+  }
+
+  return candidate;
+}
+
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveCandidatePathAsync(
+  cfg: HostLocalBoxConfig,
+  allowedRoots: readonly string[],
+  inputPath: string,
+): Promise<string> {
+  if (!inputPath || typeof inputPath !== 'string' || inputPath.includes('\0')) {
+    throw new BoxdError(400, 'bad_request', 'Invalid path');
+  }
+  const trimmed = inputPath.trim();
+  if (!trimmed) {
+    throw new BoxdError(400, 'bad_request', 'Empty path');
+  }
+
+  let candidate: string;
+  const normPosix = trimmed.replace(/\\/g, '/');
+
+  if (normPosix === '/workspace' || normPosix.startsWith('/workspace/')) {
+    if (
+      path.resolve(cfg.workspaceRoot) === '/workspace' ||
+      (allowedRoots.some((r) => isSubPathOrSame(trimmed, r)) && (await pathExistsAsync(trimmed)))
+    ) {
+      candidate = path.resolve(trimmed);
+    } else {
+      const rel = normPosix === '/workspace' ? '' : normPosix.slice('/workspace/'.length);
+      candidate = path.resolve(cfg.workspaceRoot, rel);
+    }
+  } else if (normPosix === '/home/box' || normPosix.startsWith('/home/box/')) {
+    if (
+      path.resolve(cfg.agentHomeDir) === '/home/box' ||
+      (allowedRoots.some((r) => isSubPathOrSame(trimmed, r)) && (await pathExistsAsync(trimmed)))
+    ) {
       candidate = path.resolve(trimmed);
     } else {
       const rel = normPosix === '/home/box' ? '' : normPosix.slice('/home/box/'.length);

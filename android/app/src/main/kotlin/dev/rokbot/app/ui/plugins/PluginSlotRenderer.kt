@@ -937,8 +937,9 @@ fun PluginWebPanelDialog(
                     IconButton(onClick = {
                         val candidate = currentUrl.ifBlank { url }
                         if (isValidHttpOrHttpsPanelUrl(candidate)) {
+                            val safeCandidate = stripTicketQueryParam(candidate)
                             runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(candidate)).apply {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeCandidate)).apply {
                                     putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
                                     if (context !is Activity) {
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1030,7 +1031,8 @@ fun PluginWebPanelDialog(
                                                 isValidHttpOrHttpsPanelUrl(urlStr)
                                             ) {
                                                 runCatching {
-                                                    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                                    val safeUri = Uri.parse(stripTicketQueryParam(urlStr))
+                                                    val intent = Intent(Intent.ACTION_VIEW, safeUri).apply {
                                                         putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
                                                         if (ctx !is Activity) {
                                                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

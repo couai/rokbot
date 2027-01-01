@@ -38,6 +38,9 @@ const NON_DELETABLE_KINDS = new Set([
 const CHAT_ENTRY_KINDS = new Set(['message', 'send-message', 'user-attachment', 'approval', 'form', 'render-card']);
 const QUESTION_SUPERSEDED_MS = 120_000;
 
+const canonicalEntries = new WeakSet<object>();
+const canonicalTranscripts = new WeakSet<readonly TolerantTranscriptEntry[]>();
+
 function readRecord(val: unknown): Record<string, unknown> | undefined {
   return val !== null && typeof val === 'object' && !Array.isArray(val)
     ? (val as Record<string, unknown>)
@@ -93,6 +96,55 @@ function mapApprovalStatus(
   return 'pending';
 }
 
+function resolveWireApprovalStatus(
+  send: SendMessageTranscriptEntry,
+  approvalType: ApprovalType,
+  now: number,
+  box = approvalContainer(send, approvalType),
+): ApprovalStatus {
+  const expiresAtMs = readNumber(box, 'expiresAtMs') ?? readNumber(box, 'expiresAt');
+  return mapApprovalStatus(readString(box, 'status'), expiresAtMs, now, send.credentialResolution);
+}
+
+function isWireFormResolved(
+  send: SendMessageTranscriptEntry,
+  formType: 'widget' | 'user-form',
+): boolean {
+  return formType === 'widget'
+    ? send.respondedValue != null || send.widgetDismissed === true
+    : send.formResolution != null;
+}
+
+function getWidgetContainer(
+  send: SendMessageTranscriptEntry,
+  formType: 'widget' | 'user-form',
+): Record<string, unknown> | undefined {
+  return formType === 'widget'
+    ? (readRecord(send.message.widget) ?? readRecord(send.message))
+    : (readRecord(send.message.form) ?? readRecord(send.message));
+}
+
+function extractFormPrompt(
+  send: SendMessageTranscriptEntry,
+  container: Record<string, unknown> | undefined,
+): string {
+  return (
+    readString(container, 'prompt') ??
+    readString(send.message, 'title') ??
+    readString(send.message, 'content') ??
+    ''
+  );
+}
+
+function hasValidWidgetSteps(steps: unknown): boolean {
+  if (!Array.isArray(steps)) return false;
+  for (let i = 0; i < steps.length; i += 1) {
+    const rec = readRecord(steps[i]);
+    if (rec && readString(rec, 'prompt')) return true;
+  }
+  return false;
+}
+
 /**
  * Normalises a wire transcript entry into the canonical 14-kind view per API_CONTRACT §6.2.
  * - Converts approval `send-message` cards into `{ kind: 'approval', ... }`
@@ -105,6 +157,14 @@ export function normaliseTranscriptEntry(
   now = Date.now(),
 ): TolerantTranscriptEntry {
   if (!entry || typeof entry !== 'object') return entry;
+
+  if (entry.kind !== 'thinking' && entry.kind !== 'send-message') {
+    return entry;
+  }
+
+  if (canonicalEntries.has(entry)) {
+    return entry;
+  }
 
   if (entry.kind === 'thinking') {
     const rec = entry as Record<string, unknown>;
@@ -122,10 +182,6 @@ export function normaliseTranscriptEntry(
     } as TolerantTranscriptEntry;
   }
 
-  if (entry.kind !== 'send-message') {
-    return entry;
-  }
-
   const send = entry as SendMessageTranscriptEntry;
   const msgType = send.message?.type;
 
@@ -134,12 +190,7 @@ export function normaliseTranscriptEntry(
     const box = approvalContainer(send, approvalType);
     const expiresAtMs = readNumber(box, 'expiresAtMs') ?? readNumber(box, 'expiresAt');
     const requestId = readString(box, 'requestId') ?? readString(send.message, 'requestId') ?? send.requestId ?? send.id;
-    const status = mapApprovalStatus(
-      readString(box, 'status'),
-      expiresAtMs,
-      now,
-      send.credentialResolution,
-    );
+    const status = resolveWireApprovalStatus(send, approvalType, now, box);
     const title =
       readString(box, 'title') ??
       readString(box, 'summary') ??
@@ -154,6 +205,7 @@ export function normaliseTranscriptEntry(
       timestampMs: send.timestampMs,
       ...(send.batchId !== undefined ? { batchId: send.batchId } : {}),
       ...(send.clientNonce !== undefined ? { clientNonce: send.clientNonce } : {}),
+      ...(send.branched !== undefined ? { branched: send.branched } : {}),
       kind: 'approval',
       requestId,
       approvalType,
@@ -190,15 +242,8 @@ export function normaliseTranscriptEntry(
   }
 
   if (msgType === 'widget' || msgType === 'user-form') {
-    const container =
-      msgType === 'widget'
-        ? (readRecord(send.message.widget) ?? readRecord(send.message))
-        : (readRecord(send.message.form) ?? readRecord(send.message));
-    const prompt =
-      readString(container, 'prompt') ??
-      readString(send.message, 'title') ??
-      readString(send.message, 'content') ??
-      '';
+    const container = getWidgetContainer(send, msgType);
+    const prompt = extractFormPrompt(send, container);
     const rawFields = Array.isArray(container?.fields) ? (container.fields as FormField[]) : [];
     const rawOptions = Array.isArray(container?.options) ? container.options : undefined;
     const rawSteps = Array.isArray(container?.steps)
@@ -219,10 +264,7 @@ export function normaliseTranscriptEntry(
       : undefined;
     const multiSelect = container?.multiSelect === true;
     const allowCustom = container?.allowCustom === true;
-    const resolved =
-      msgType === 'widget'
-        ? send.respondedValue != null || send.widgetDismissed === true
-        : send.formResolution != null;
+    const resolved = isWireFormResolved(send, msgType);
 
     const normalised: FormTranscriptEntry = {
       id: send.id,
@@ -230,6 +272,7 @@ export function normaliseTranscriptEntry(
       timestampMs: send.timestampMs,
       ...(send.batchId !== undefined ? { batchId: send.batchId } : {}),
       ...(send.clientNonce !== undefined ? { clientNonce: send.clientNonce } : {}),
+      ...(send.branched !== undefined ? { branched: send.branched } : {}),
       kind: 'form',
       requestId: readString(container, 'requestId') ?? send.requestId ?? send.id,
       formType: msgType,
@@ -262,6 +305,7 @@ export function normaliseTranscriptEntry(
       timestampMs: send.timestampMs,
       ...(send.batchId !== undefined ? { batchId: send.batchId } : {}),
       ...(send.clientNonce !== undefined ? { clientNonce: send.clientNonce } : {}),
+      ...(send.branched !== undefined ? { branched: send.branched } : {}),
       kind: 'render-card',
       cardType,
       ...(readString(card, 'title') ?? readString(send.message, 'title')
@@ -274,6 +318,7 @@ export function normaliseTranscriptEntry(
     return normalised;
   }
 
+  canonicalEntries.add(entry);
   return entry;
 }
 
@@ -281,7 +326,37 @@ export function normaliseTranscript(
   entries: readonly TolerantTranscriptEntry[],
   now = Date.now(),
 ): TolerantTranscriptEntry[] {
-  return entries.map((e) => normaliseTranscriptEntry(e, now));
+  if (entries.length === 0) {
+    return entries as TolerantTranscriptEntry[];
+  }
+  if (canonicalTranscripts.has(entries)) {
+    return entries as TolerantTranscriptEntry[];
+  }
+
+  let out: TolerantTranscriptEntry[] | null = null;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    const norm = normaliseTranscriptEntry(entry, now);
+    if (out !== null) {
+      out.push(norm);
+    } else if (norm !== entry) {
+      out = entries.slice(0, i);
+      out.push(norm);
+    }
+  }
+
+  if (out !== null) {
+    Object.freeze(out);
+    canonicalTranscripts.add(out);
+    return out;
+  }
+
+  // Only memoize caller-provided arrays that are already frozen so in-place
+  // mutations or same-length ring shifts on mutable arrays are never skipped.
+  if (Object.isFrozen(entries)) {
+    canonicalTranscripts.add(entries);
+  }
+  return entries as TolerantTranscriptEntry[];
 }
 
 /**
@@ -321,24 +396,25 @@ export function derivePendingAction(
     if (!raw || typeof raw !== 'object' || !CHAT_ENTRY_KINDS.has(raw.kind)) continue;
     if ((raw as { branched?: boolean }).branched === true) continue;
 
-    const entry = normaliseTranscriptEntry(raw, now);
-    const ts = typeof entry.timestampMs === 'number' ? entry.timestampMs : 0;
-    const isUser =
-      entry.kind === 'user-attachment' ||
-      (entry.kind === 'message' && (entry as { role?: string }).role === 'user');
+    const ts = typeof raw.timestampMs === 'number' ? raw.timestampMs : 0;
 
-    if (isUser) {
+    if (raw.kind === 'user-attachment') {
       settledQuestions = true;
       continue;
     }
 
-    if (entry.kind === 'approval') {
-      const apr = entry as ApprovalTranscriptEntry;
+    if (raw.kind === 'message') {
+      if ((raw as { role?: string }).role === 'user') {
+        settledQuestions = true;
+        continue;
+      }
+    } else if (raw.kind === 'approval') {
+      const apr = raw as ApprovalTranscriptEntry;
       if (apr.status === 'pending') {
         return { kind: 'approval', since: ts, entryId: apr.id };
       }
-    } else if (entry.kind === 'form') {
-      const form = entry as FormTranscriptEntry;
+    } else if (raw.kind === 'form') {
+      const form = raw as FormTranscriptEntry;
       if (form.resolved) {
         settledQuestions = true;
       } else {
@@ -349,6 +425,32 @@ export function derivePendingAction(
           (form.steps?.length ?? 0) > 0;
         if (!settledQuestions && !superseded && hasPrompt) {
           return { kind: 'question', since: ts, entryId: form.id };
+        }
+      }
+    } else if (raw.kind === 'send-message') {
+      const send = raw as SendMessageTranscriptEntry;
+      const msgType = send.message?.type;
+      if (typeof msgType === 'string') {
+        if (APPROVAL_TYPE_SET.has(msgType)) {
+          if (resolveWireApprovalStatus(send, msgType as ApprovalType, now) === 'pending') {
+            return { kind: 'approval', since: ts, entryId: send.id };
+          }
+        } else if (msgType === 'widget' || msgType === 'user-form') {
+          if (isWireFormResolved(send, msgType)) {
+            settledQuestions = true;
+          } else {
+            const superseded = latestBotAt !== null && latestBotAt - ts > QUESTION_SUPERSEDED_MS;
+            let hasPrompt = msgType === 'user-form';
+            if (!hasPrompt) {
+              const container = getWidgetContainer(send, 'widget');
+              hasPrompt =
+                extractFormPrompt(send, container).trim().length > 0 ||
+                hasValidWidgetSteps(container?.steps);
+            }
+            if (!settledQuestions && !superseded && hasPrompt) {
+              return { kind: 'question', since: ts, entryId: send.id };
+            }
+          }
         }
       }
     }

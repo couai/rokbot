@@ -12,6 +12,7 @@ const CREDENTIAL_PATTERNS = [
 ];
 
 const CONTROL_CHARS_RE = /[\u0000\u200B-\u200F\u202A-\u202E\u2066-\u2069]/;
+const CONTROL_CHARS_GLOBAL_RE = new RegExp(CONTROL_CHARS_RE.source, 'g');
 
 const TAG_ESCAPE_RE =
   /<\/?\s*(?:durable-memory-data|external-memory-data|system[-_]reminder|system|developer|tool_call|function_calls?)(?=[\s/>])/i;
@@ -53,7 +54,7 @@ export function containsSensitiveCredential(text: string): boolean {
 
 export function scrubMemoryText(text: string, vaultPlaintexts: readonly string[] = []): string {
   const scrubbed = scrubSecrets(String(text ?? ''), [...vaultPlaintexts]);
-  return scrubbed.replace(CONTROL_CHARS_RE, '').trim();
+  return scrubbed.replace(CONTROL_CHARS_GLOBAL_RE, '').trim();
 }
 
 export function stripMemoryFenceTags(text: string): string {

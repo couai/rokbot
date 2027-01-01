@@ -344,7 +344,7 @@ struct VaultSecretsView: View {
 
                 if let revealed {
                     Button {
-                        UIPasteboard.general.string = revealed
+                        RokBotSensitiveClipboard.copySecret(revealed)
                         RokBotHaptics.confirm()
                         showToast(L10n.t("已复制密钥", "Copied secret"))
                     } label: {

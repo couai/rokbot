@@ -3,6 +3,7 @@ package execsvc_test
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -228,5 +229,48 @@ func TestExecStreamInteractiveAndCancel(t *testing.T) {
 	last := <-cancelDone
 	if last["type"] != "exit" || last["cancelled"] != true {
 		t.Fatalf("expected cancelled exit frame, got %v", last)
+	}
+}
+
+func TestHandleExecStopsContextHookSynchronouslyBeforeReturn(t *testing.T) {
+	root := t.TempDir()
+	g, err := pathguard.New([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := execsvc.New(g, root, nil)
+	t.Cleanup(es.KillAll)
+
+	for i := 0; i < 20; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		body, err := json.Marshal(map[string]any{
+			"cmd":       []string{"/bin/sh", "-c", "printf ok"},
+			"timeoutMs": 5000,
+		})
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/exec", bytes.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		if err := es.HandleExec(rec, req); err != nil {
+			cancel()
+			t.Fatalf("HandleExec failed: %v", err)
+		}
+		// Immediately cancel the request context on return; stopCtx must already be stopped.
+		cancel()
+
+		var res execsvc.ExecResponse
+		if err := json.NewDecoder(rec.Body).Decode(&res); err != nil {
+			t.Fatal(err)
+		}
+		if res.ExitCode != 0 || res.Stdout != "ok" {
+			t.Fatalf("unexpected exec response: %+v", res)
+		}
+		if res.Cancelled || res.TimedOut {
+			t.Fatalf("expected clean completion without post-return cancellation/timeout, got %+v", res)
+		}
 	}
 }

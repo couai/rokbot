@@ -4,7 +4,7 @@ import { DEFAULT_MAX_RESUME_ATTEMPTS, recoverInterruptedRuns } from '../../kerne
 import type { AgyRemoteEventBridge } from '../../plugins/agy-remote.js';
 import type { CodingWorkbenchEventBridge } from '../../plugins/coding-workbench-remote.js';
 import type { CompactionArchiveRestoreReport } from '../../storage/db.js';
-import { runCheckpointAndVacuum, runIntegrityCheck } from '../../storage/maintenance.js';
+import { pruneRetentionDataAsync, runCheckpointAndVacuum, runIntegrityCheck } from '../../storage/maintenance.js';
 import { buildExternalAdminMediaResolver } from '../admin-media-config.js';
 import {
   registerExternalAdminMediaResolver,
@@ -188,12 +188,23 @@ export class HostLifecycle {
     }
     await this.services.tailcat.start(`127.0.0.1:${this.actualPort}`).catch(() => {});
     if (!this.maintenanceTimer) {
+      let maintenanceRunning = false;
       this.maintenanceTimer = setInterval(() => {
-        try {
-          runCheckpointAndVacuum(db.db);
-        } catch {
-          // ignore periodic maintenance failure
-        }
+        if (maintenanceRunning) return;
+        maintenanceRunning = true;
+        void (async () => {
+          try {
+            if (!db.db.open) return;
+            await pruneRetentionDataAsync(db.db);
+            if (db.db.open) {
+              runCheckpointAndVacuum(db.db, 256, 'PASSIVE');
+            }
+          } catch {
+            // ignore periodic maintenance failure
+          } finally {
+            maintenanceRunning = false;
+          }
+        })();
       }, 30 * 60 * 1000);
       this.maintenanceTimer.unref?.();
     }

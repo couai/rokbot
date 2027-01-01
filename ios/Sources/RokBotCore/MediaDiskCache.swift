@@ -36,6 +36,7 @@ public final class MediaDiskCache: @unchecked Sendable {
     private let lock = NSLock()
     private var writeCount = 0
     private var pruning = false
+    package var onPruneDirectoryScanForTesting: (@Sendable () -> Void)?
 
     private let imageHighWaterBytes: Int64
     private let imageLowWaterBytes: Int64
@@ -108,6 +109,61 @@ public final class MediaDiskCache: @unchecked Sendable {
     public static func sha256Hex(_ input: String) -> String {
         let digest = SHA256.hash(data: Data(input.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func normalizedHostKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "default" : trimmed
+    }
+
+    public static func canonicalImageKey(
+        hostKey: String,
+        agentId: String,
+        path: String?,
+        name: String,
+        sizeBytes: Int?,
+        dataUrlLength: Int?
+    ) -> String {
+        let cleanHost = normalizedHostKey(hostKey)
+        let sizePart = sizeBytes.map(String.init) ?? ""
+        if let path, !path.isEmpty {
+            return "\(cleanHost)|\(agentId)|\(path)|\(sizePart)"
+        }
+        return "\(cleanHost)|inline|\(agentId)|\(name)|\(dataUrlLength ?? 0)"
+    }
+
+    public static func videoThumbnailCacheKey(
+        hostKey: String,
+        agentId: String,
+        pathOrId: String,
+        name: String
+    ) -> String {
+        let cleanHost = normalizedHostKey(hostKey)
+        return "\(cleanHost)|\(agentId)|\(pathOrId)|\(name)"
+    }
+
+    public static func voiceMemoTranscriptCacheKey(
+        hostKey: String,
+        agentId: String,
+        path: String?,
+        name: String?,
+        memoId: String
+    ) -> String {
+        let cleanHost = normalizedHostKey(hostKey)
+        return "\(cleanHost)|\(agentId):\(path ?? name ?? memoId)"
+    }
+
+    public func clearAll() {
+        lock.lock()
+        for dir in [imagesDir, postersDir, videosDir] {
+            if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for item in items {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
+        writeCount = 0
+        lock.unlock()
     }
 
     public static func stableKey(hostKey: String, agentId: String, path: String, variant: String) -> String {
@@ -368,21 +424,35 @@ public final class MediaDiskCache: @unchecked Sendable {
     private func schedulePrune(kind: PruneKind) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            defer {
-                self.pruning = false
-                self.lock.unlock()
-            }
+            let dirs: [URL]
+            let highWater: Int64
+            let lowWater: Int64
             switch kind {
             case .images:
-                self.pruneDirectoriesLocked([self.imagesDir, self.postersDir], highWater: self.imageHighWaterBytes, lowWater: self.imageLowWaterBytes)
+                dirs = [self.imagesDir, self.postersDir]
+                highWater = self.imageHighWaterBytes
+                lowWater = self.imageLowWaterBytes
             case .videos:
-                self.pruneDirectoriesLocked([self.videosDir], highWater: self.videoHighWaterBytes, lowWater: self.videoLowWaterBytes)
+                dirs = [self.videosDir]
+                highWater = self.videoHighWaterBytes
+                lowWater = self.videoLowWaterBytes
             }
+            self.pruneDirectories(dirs, highWater: highWater, lowWater: lowWater)
         }
     }
 
-    private func pruneDirectoriesLocked(_ dirs: [URL], highWater: Int64, lowWater: Int64) {
+    package func pruneImagesNowForTesting() {
+        lock.lock()
+        let shouldProceed = !pruning
+        if shouldProceed { pruning = true }
+        lock.unlock()
+        guard shouldProceed else { return }
+        pruneDirectories([imagesDir, postersDir], highWater: imageHighWaterBytes, lowWater: imageLowWaterBytes)
+    }
+
+    private func pruneDirectories(_ dirs: [URL], highWater: Int64, lowWater: Int64) {
+        // Perform directory enumeration and stat collection outside `self.lock`
+        // so concurrent reads and writes are never stalled behind disk scans.
         var entries: [(url: URL, size: Int64, mtime: Date)] = []
         var total: Int64 = 0
         for dir in dirs {
@@ -399,10 +469,28 @@ public final class MediaDiskCache: @unchecked Sendable {
                 entries.append((url, size, mtime))
             }
         }
-        guard total > highWater else { return }
+        onPruneDirectoryScanForTesting?()
+
+        guard total > highWater else {
+            lock.lock()
+            pruning = false
+            lock.unlock()
+            return
+        }
         entries.sort { $0.mtime < $1.mtime }
+
+        lock.lock()
+        defer {
+            pruning = false
+            lock.unlock()
+        }
         for item in entries {
             if total <= lowWater { break }
+            if let freshVals = try? item.url.resourceValues(forKeys: [.contentModificationDateKey]),
+               let freshMtime = freshVals.contentModificationDate,
+               freshMtime > item.mtime {
+                continue
+            }
             if (try? fm.removeItem(at: item.url)) != nil {
                 total -= item.size
                 if item.url.deletingLastPathComponent().standardizedFileURL == videosDir.standardizedFileURL {

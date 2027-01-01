@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import dev.rokbot.app.PublicUrlValidator
 import dev.rokbot.app.data.model.LinkPreviewData
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.ShimmerBox
@@ -120,14 +121,11 @@ private val SELF_MD_URL_LINE_REGEX = Regex("""^\[(https?://[^\s\]<>]+)\]\((https
 private val LONE_MD_LINK_REGEX = Regex("""^\[[^\]\n]+\]\((https?://[^\s<>()]+)\)[.,;:!?。，！？]?$""", RegexOption.IGNORE_CASE)
 private val MEDIA_EXT_REGEX = Regex("""\.(png|jpe?g|gif|webp|svg|mp4|mov|webm|mp3|wav)(\?.*)?$""", RegexOption.IGNORE_CASE)
 
-private fun isPreviewableExternalUrl(raw: String): Boolean {
+internal fun isPreviewableExternalUrl(raw: String): Boolean {
     if (raw.length < 10) return false
     if (MEDIA_EXT_REGEX.containsMatchIn(raw)) return false
     if (raw.contains("/canvas/", ignoreCase = true) || raw.contains("/canvases/", ignoreCase = true)) return false
-    val host = runCatching { Uri.parse(raw).host.orEmpty().lowercase() }.getOrDefault("")
-    if (host.isBlank() || host == "localhost" || host == "127.0.0.1" || host == "::1") return false
-    if (host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.")) return false
-    return true
+    return PublicUrlValidator.isSafePublicHttpUrlLexical(raw)
 }
 
 /**

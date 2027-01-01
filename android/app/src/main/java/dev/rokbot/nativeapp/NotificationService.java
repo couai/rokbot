@@ -46,6 +46,11 @@ import java.security.SecureRandom;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -370,6 +375,9 @@ public class NotificationService extends Service {
         }
     }
 
+    private static final Object sChannelsLock = new Object();
+    private static volatile String sLastChannelConfigSignature = null;
+
     public static void createChannels(Context context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationManager nm = context.getSystemService(NotificationManager.class);
@@ -377,15 +385,31 @@ public class NotificationService extends Service {
 
             boolean playSound = isNotificationSoundEnabled(context);
             String soundKey = normalizeSoundKey(Storage.getStringPref(context, PREF_SOUND_KEY, DEFAULT_SOUND_KEY));
-            Uri soundUri = playSound ? resolveSoundUri(context, soundKey) : null;
-            AudioAttributes audioAttrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build();
-
             String msgChannelId = activeChannelId(context, false);
             String attChannelId = activeChannelId(context, true);
-            deleteLegacyChannels(nm, msgChannelId, attChannelId);
+            String customPath = SOUND_KEY_CUSTOM.equals(soundKey)
+                    ? Storage.getStringPref(context, PREF_CUSTOM_SOUND_PATH, "")
+                    : "";
+            String configSig = msgChannelId + "|" + attChannelId + "|" + playSound + "|" + soundKey
+                    + "|" + customPath + "|" + Localize.getEffectiveLocaleCode(context);
+
+            synchronized (sChannelsLock) {
+                if (configSig.equals(sLastChannelConfigSignature)
+                        && nm.getNotificationChannel(msgChannelId) != null
+                        && nm.getNotificationChannel(attChannelId) != null
+                        && nm.getNotificationChannel(CHANNEL_CONNECTION) != null
+                        && nm.getNotificationChannel(CHANNEL_VOICE_CALL) != null
+                        && nm.getNotificationChannel(CHANNEL_INCOMING_CALL) != null) {
+                    return;
+                }
+
+                Uri soundUri = playSound ? resolveSoundUri(context, soundKey) : null;
+                AudioAttributes audioAttrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+
+                deleteLegacyChannels(nm, msgChannelId, attChannelId);
 
             NotificationChannel msgChannel = new NotificationChannel(
                 msgChannelId,
@@ -453,6 +477,8 @@ public class NotificationService extends Service {
             nm.createNotificationChannel(svcChannel);
             nm.createNotificationChannel(voiceCallChannel);
             nm.createNotificationChannel(incomingCallChannel);
+            sLastChannelConfigSignature = configSig;
+            }
         }
     }
 
@@ -465,25 +491,118 @@ public class NotificationService extends Service {
     }
 
     public static class IncomingCallActionReceiver extends BroadcastReceiver {
+        private static final ExecutorService DECLINE_EXECUTOR = createDeclineExecutor();
+
+        private static final class FinishOnce {
+            private final PendingResult pending;
+            private final AtomicBoolean finished = new AtomicBoolean(false);
+
+            FinishOnce(PendingResult pending) {
+                this.pending = pending;
+            }
+
+            void finish() {
+                if (pending != null && finished.compareAndSet(false, true)) {
+                    try {
+                        pending.finish();
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+
+        public static final class PendingFinishRunnable implements Runnable {
+            private final FinishOnce finishOnce;
+            private final Runnable delegate;
+
+            public PendingFinishRunnable(PendingResult pending, Runnable delegate) {
+                this.finishOnce = new FinishOnce(pending);
+                this.delegate = delegate;
+            }
+
+            public void finishPending() {
+                finishOnce.finish();
+            }
+
+            @Override
+            public void run() {
+                try {
+                    delegate.run();
+                } finally {
+                    finishOnce.finish();
+                }
+            }
+        }
+
+        static RejectedExecutionHandler newDiscardOldestFinishingHandler() {
+            final ThreadLocal<Boolean> reentering = new ThreadLocal<>();
+            return (r, executor) -> {
+                if (executor.isShutdown() || Boolean.TRUE.equals(reentering.get())) {
+                    if (r instanceof PendingFinishRunnable) {
+                        ((PendingFinishRunnable) r).finishPending();
+                    }
+                    return;
+                }
+                Runnable discarded = executor.getQueue().poll();
+                if (discarded instanceof PendingFinishRunnable) {
+                    ((PendingFinishRunnable) discarded).finishPending();
+                }
+                reentering.set(Boolean.TRUE);
+                try {
+                    executor.execute(r);
+                } catch (Throwable t) {
+                    if (r instanceof PendingFinishRunnable) {
+                        ((PendingFinishRunnable) r).finishPending();
+                    }
+                } finally {
+                    reentering.remove();
+                }
+            };
+        }
+
+        public static ThreadPoolExecutor createDeclineExecutor(int corePoolSize, int maxPoolSize, int queueCapacity) {
+            ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                    corePoolSize,
+                    maxPoolSize,
+                    30L,
+                    TimeUnit.SECONDS,
+                    new LinkedBlockingQueue<>(queueCapacity),
+                    r -> {
+                        Thread t = new Thread(r, "rokbot-call-decline");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    newDiscardOldestFinishingHandler()
+            );
+            exec.allowCoreThreadTimeOut(true);
+            return exec;
+        }
+
+        private static ExecutorService createDeclineExecutor() {
+            return createDeclineExecutor(1, 2, 16);
+        }
+
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent == null || !ACTION_DECLINE_INCOMING_CALL.equals(intent.getAction())) return;
+            if (context == null || intent == null || !ACTION_DECLINE_INCOMING_CALL.equals(intent.getAction())) return;
             final String callId = intent.getStringExtra(EXTRA_CALL_ID);
-            final Context appCtx = context.getApplicationContext();
+            final Context appCtx = context.getApplicationContext() != null
+                    ? context.getApplicationContext()
+                    : context;
             cancelIncomingCallNotification(appCtx);
             if (callId == null || callId.trim().isEmpty()) return;
             final PendingResult pending = goAsync();
-            ExecutorService exec = Executors.newSingleThreadExecutor();
-            exec.execute(() -> {
+            PendingFinishRunnable task = new PendingFinishRunnable(pending, () -> {
                 try {
                     HostApiClient.respondIncomingCall(appCtx, callId.trim(), "decline");
                 } catch (Throwable t) {
                     Log.w(TAG, "Failed to decline incoming call " + callId + ": " + t.getMessage());
-                } finally {
-                    pending.finish();
-                    exec.shutdown();
                 }
             });
+            try {
+                DECLINE_EXECUTOR.execute(task);
+            } catch (Throwable t) {
+                task.finishPending();
+            }
         }
     }
 

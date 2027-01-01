@@ -262,8 +262,7 @@ describe('memory engine hardening & performance', () => {
     }
     expect(mockFetch).toHaveBeenCalledTimes(3);
 
-    // Breaker is open -> subsequent recall & retain skip fetch
-    expect(await mgr.recall({ scope: 'agent', agentId: agent.id, userId: admin.id, query: 'fact' })).toEqual([]);
+    // Retain breaker is open -> subsequent retainBestEffort skips fetch, while recall (separate op key) still hits fetch
     await mgr.retainBestEffort({
       agentId: agent.id,
       userId: admin.id,
@@ -272,8 +271,12 @@ describe('memory engine hardening & performance', () => {
     });
     expect(mockFetch).toHaveBeenCalledTimes(3);
 
-    // Updating config via saveMemoryConfig (even with same breakerKey/baseUrl) resets breakers
     shouldFail = false;
+    const isolatedHits = await mgr.recall({ scope: 'agent', agentId: agent.id, userId: admin.id, query: 'fact' });
+    expect(isolatedHits).toHaveLength(1);
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+
+    // Updating config via saveMemoryConfig (even with same breakerKey/baseUrl) resets the retain breaker too
     db.saveMemoryConfig({
       externalProvider: {
         provider: 'http_custom',
@@ -283,10 +286,13 @@ describe('memory engine hardening & performance', () => {
         allowLocalhost: false,
       },
     });
-    const hits = await mgr.recall({ scope: 'agent', agentId: agent.id, userId: admin.id, query: 'fact' });
-    expect(hits).toHaveLength(1);
-    expect(hits[0]!.content).toBe('Recovered remote fact');
-    expect(mockFetch).toHaveBeenCalledTimes(4);
+    await mgr.retainBestEffort({
+      agentId: agent.id,
+      userId: admin.id,
+      scope: 'agent',
+      items: [{ content: 'Recovered retain after config save', category: 'fact' }],
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(5);
   });
 
   it('rejects re-adding a previously rejected memory item before materializing Markdown', () => {

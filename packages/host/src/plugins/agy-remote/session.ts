@@ -14,6 +14,7 @@ export interface AgyRemoteHttpDeps {
   engine: RemotePluginHost;
   bus: EventBus;
   runtime?: AgyRuntimeContext;
+  upstreamTimeoutMs?: number;
 }
 
 function getSessionSecret(db: HostDatabase): string {

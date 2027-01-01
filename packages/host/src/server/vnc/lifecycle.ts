@@ -183,6 +183,27 @@ export const LIFECYCLE_JS: string = `
   }
 
   function onReady() {
+    var vncErr = typeof getVncErrorMeta === 'function' ? getVncErrorMeta() : null;
+    if (vncErr) {
+      currentPhase = 'error';
+      postBridgeEvent({
+        rokbotVnc: 1,
+        event: 'error',
+        phase: 'error',
+        connected: false,
+        errorCode: vncErr.code || 'vnc_upstream_unreachable',
+        errorReason: vncErr.reason || '',
+        error: vncErr.messageZh || vncErr.message || vncErr.reason || 'Desktop stream unavailable',
+        messageZh: vncErr.messageZh || vncErr.message || '',
+        messageEn: vncErr.messageEn || '',
+        hintZh: vncErr.hintZh || '',
+        hintEn: vncErr.hintEn || '',
+        httpStatus: vncErr.status || 502,
+        retryable: vncErr.retryable !== false,
+      }, 'onState');
+      emitState();
+      return;
+    }
     installGestureHandlers();
     syncControls();
     ensureCanvasObserved();

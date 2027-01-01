@@ -4,7 +4,7 @@ import { getPluginEngine } from '../../plugins/engine.js';
 import { sendJson, validateSameOriginCookieRequest } from '../../util/http.js';
 import { RateLimiter } from '../../util/rate-limit.js';
 import { normalizeVncUpgradeUrl } from '../vnc.js';
-import { optionalDeviceAuth } from './auth.js';
+import { optionalDeviceAuthAsync } from './auth.js';
 import type { HttpContext, HttpServices } from './context.js';
 import { handleRequest } from './routes.js';
 
@@ -54,20 +54,29 @@ export function createHostHttpServer(services: HttpServices, webDistDir: string,
       normPath === '/local/plugins/coding-workbench/tunnel' ||
       normPath === '/local/plugins/coding-workbench/proxy-tunnel'
     ) {
-      const authCtx = optionalDeviceAuth(services.auth, req);
-      if (!authCtx) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      const csrfErr = validateSameOriginCookieRequest(req, { isBearerAuth: authCtx.via === 'bearer' });
-      if (csrfErr) {
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      const runtime = agyTunnel ? services.agyRuntime : services.workbenchRuntime;
-      runtime.tunnelHub.handleDesktopUpgrade(req, socket, head, url, authCtx);
+      void optionalDeviceAuthAsync(services.auth, req)
+        .then((authCtx) => {
+          if (!authCtx) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          const csrfErr = validateSameOriginCookieRequest(req, { isBearerAuth: authCtx.via === 'bearer' });
+          if (csrfErr) {
+            socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          const runtime = agyTunnel ? services.agyRuntime : services.workbenchRuntime;
+          runtime.tunnelHub.handleDesktopUpgrade(req, socket, head, url, authCtx);
+        })
+        .catch(() => {
+          try {
+            socket.destroy();
+          } catch {
+            // ignore
+          }
+        });
       return;
     }
     if (normPath.startsWith('/plugins/')) {
@@ -78,7 +87,7 @@ export function createHostHttpServer(services: HttpServices, webDistDir: string,
           bus: services.bus,
           runtime: services.agyRuntime,
           workbenchRuntime: services.workbenchRuntime,
-          authenticate: (r) => optionalDeviceAuth(services.auth, r),
+          authenticate: (r) => optionalDeviceAuthAsync(services.auth, r),
         })
         .then((handled) => {
           if (!handled) {

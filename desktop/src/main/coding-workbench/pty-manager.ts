@@ -11,7 +11,7 @@ const KILL_GRACE_MS = 1_500;
 //   r:<cols>:<rows>\n  -> resize PTY via TIOCSWINSZ
 //   k\n                -> terminate child process
 // Supervisor stdout emits raw PTY output bytes.
-const PYTHON_PTY_SCRIPT = `
+export const PYTHON_PTY_SCRIPT = `
 import base64, errno, fcntl, os, pty, select, signal, struct, sys, termios, time
 
 shell = sys.argv[1]
@@ -100,7 +100,10 @@ try:
                     except OSError:
                         pass
                     break
-        wpid, _ = os.waitpid(pid, os.WNOHANG)
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            wpid = pid
         if wpid == pid:
             # drain remaining output
             while True:
@@ -185,6 +188,7 @@ function canWriteStdin(proc: ChildProcessWithoutNullStreams): boolean {
 
 export class WorkbenchPtyManager {
   private readonly sessions = new Map<string, PtySession>();
+  private readonly pendingForceKills = new Set<() => void>();
 
   private appendRing(session: PtySession, chunk: Buffer): void {
     const next = session.ring.length > 0 ? Buffer.concat([session.ring, chunk]) : Buffer.from(chunk);
@@ -400,10 +404,10 @@ export class WorkbenchPtyManager {
     };
   }
 
-  private terminateProcess(session: PtySession): void {
+  private terminateProcess(session: PtySession, immediateKill = false): void {
     const { proc, mode } = session;
     if (proc.exitCode !== null || proc.signalCode !== null) return;
-    if (mode === 'pty' && canWriteStdin(proc)) {
+    if (!immediateKill && mode === 'pty' && canWriteStdin(proc)) {
       try {
         proc.stdin.write('k\n');
       } catch {
@@ -444,30 +448,50 @@ export class WorkbenchPtyManager {
         // ignore
       }
     };
+    if (immediateKill) {
+      // Escalate straight to SIGKILL during shutdown so detached interactive shells (zsh -i / bash -i) cannot survive quit.
+      signalTarget('SIGKILL');
+      return;
+    }
     signalTarget('SIGTERM');
-    const forceTimer = setTimeout(() => {
+    let forceTimer: ReturnType<typeof setTimeout> | null = null;
+    const forceKillNow = () => {
+      if (forceTimer) {
+        clearTimeout(forceTimer);
+        forceTimer = null;
+      }
+      this.pendingForceKills.delete(forceKillNow);
       if (proc.exitCode === null && proc.signalCode === null) {
         signalTarget('SIGKILL');
       }
-    }, KILL_GRACE_MS);
+    };
+    this.pendingForceKills.add(forceKillNow);
+    forceTimer = setTimeout(forceKillNow, KILL_GRACE_MS);
     forceTimer.unref?.();
     proc.once('exit', () => {
-      clearTimeout(forceTimer);
+      if (forceTimer) {
+        clearTimeout(forceTimer);
+        forceTimer = null;
+      }
+      this.pendingForceKills.delete(forceKillNow);
     });
   }
 
-  closeThread(threadId: string): void {
+  closeThread(threadId: string, immediateKill = false): void {
     const s = this.sessions.get(threadId);
     if (!s) return;
     this.sessions.delete(threadId);
     s.exited = true;
     s.listeners.clear();
-    this.terminateProcess(s);
+    this.terminateProcess(s, immediateKill);
   }
 
   dispose(): void {
+    for (const forceKillNow of [...this.pendingForceKills]) {
+      forceKillNow();
+    }
     for (const id of [...this.sessions.keys()]) {
-      this.closeThread(id);
+      this.closeThread(id, true);
     }
   }
 }

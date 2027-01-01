@@ -437,7 +437,10 @@ struct MarkdownRenderer: View {
                 onOpenDeepLink(url)
                 return .handled
             }
-            return .systemAction
+            if let safe = ChatViewModel.safeExternalOpenURL(url) {
+                return .systemAction(safe)
+            }
+            return .discarded
         })
     }
 
@@ -714,7 +717,20 @@ final class InlineLinkFaviconStore {
     private var inflightTasks: [String: Task<UIImage?, Never>] = [:]
     private var activeHostFetches = 0
     private let maxHostFetches = 3
+    private var generation: UInt64 = 0
     var hostFaviconFetcher: (@Sendable (String) async -> String?)? = nil
+
+    func clearAll() {
+        generation &+= 1
+        cache.removeAllObjects()
+        failedOrigins.removeAll()
+        for (_, task) in inflightTasks {
+            task.cancel()
+        }
+        inflightTasks.removeAll()
+        activeHostFetches = 0
+        hostFaviconFetcher = nil
+    }
 
     func cachedIcon(for url: URL) -> UIImage? {
         guard let origin = Self.originKey(for: url) else { return nil }
@@ -733,12 +749,14 @@ final class InlineLinkFaviconStore {
               let origin = Self.originKey(for: url),
               cache.object(forKey: origin as NSString) == nil else { return }
         failedOrigins.removeValue(forKey: origin)
-        Task.detached(priority: .utility) { [origin, rawFavicon, scale] in
+        let expectedGen = generation
+        Task.detached(priority: .utility) { [origin, rawFavicon, scale, expectedGen] in
             guard let decoded = DataURLImageDecoder.decode(rawFavicon),
                   decoded.size.width > 0, decoded.size.height > 0 else { return }
             let icon = Self.renderRoundedIcon(decoded, scale: scale)
             await MainActor.run {
                 let store = InlineLinkFaviconStore.shared
+                guard store.generation == expectedGen else { return }
                 if store.cache.object(forKey: origin as NSString) == nil {
                     store.cache.setObject(icon, forKey: origin as NSString)
                     store.failedOrigins.removeValue(forKey: origin)
@@ -749,7 +767,9 @@ final class InlineLinkFaviconStore {
 
     func prefetchAndNotify(urls: [URL]) async -> Bool {
         var didFetchAny = false
+        let expectedGen = generation
         for url in urls {
+            guard generation == expectedGen else { break }
             guard let origin = Self.originKey(for: url) else { continue }
             if cache.object(forKey: origin as NSString) != nil {
                 continue
@@ -761,7 +781,7 @@ final class InlineLinkFaviconStore {
                 failedOrigins.removeValue(forKey: origin)
             }
             if let existing = inflightTasks[origin] {
-                if await existing.value != nil {
+                if await existing.value != nil, generation == expectedGen {
                     didFetchAny = true
                 }
                 continue
@@ -777,6 +797,7 @@ final class InlineLinkFaviconStore {
             }
             inflightTasks[origin] = task
             let icon = await task.value
+            guard generation == expectedGen else { break }
             inflightTasks.removeValue(forKey: origin)
             if allowHostFallback != nil {
                 activeHostFetches = max(0, activeHostFetches - 1)
@@ -793,11 +814,9 @@ final class InlineLinkFaviconStore {
     }
 
     nonisolated static func originKey(for url: URL) -> String? {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+        guard ChatViewModel.isAllowedLinkPreviewURL(url),
+              let scheme = url.scheme?.lowercased(),
               let host = url.host?.lowercased(), !host.isEmpty else { return nil }
-        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasPrefix("10.") || host.hasPrefix("192.168.") {
-            return nil
-        }
         let port = url.port.map { ":\($0)" } ?? ""
         return "\(scheme)://\(host)\(port)"
     }
@@ -849,8 +868,7 @@ final class InlineLinkFaviconStore {
                     return renderRoundedIcon(decoded, scale: scale)
                 }
             } else if let remoteUrl = URL(string: fallbackRaw),
-                      let scheme = remoteUrl.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https",
+                      ChatViewModel.isAllowedLinkPreviewURL(remoteUrl),
                       let img = await downloadIcon(from: remoteUrl, scale: scale) {
                 return img
             }
@@ -872,13 +890,16 @@ final class InlineLinkFaviconStore {
     }
 
     nonisolated private static func downloadIcon(from url: URL, scale: CGFloat) async -> UIImage? {
-        var req = URLRequest(url: url, timeoutInterval: 6.0)
-        req.setValue(safariUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("image/png,image/webp,image/jpeg,image/gif,image/x-icon,image/vnd.microsoft.icon,*/*;q=0.5", forHTTPHeaderField: "Accept")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              !data.isEmpty, data.count <= 128 * 1024 else { return nil }
+        let headers = [
+            "User-Agent": safariUserAgent,
+            "Accept": "image/png,image/webp,image/jpeg,image/gif,image/x-icon,image/vnd.microsoft.icon,*/*;q=0.5",
+        ]
+        guard let (data, http, _) = await ChatViewModel.fetchLinkPreviewImageData(
+            url: url,
+            maxBytes: ChatViewModel.linkPreviewIconMaxBytes,
+            extraHeaders: headers
+        ),
+              !data.isEmpty else { return nil }
         let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         if ct.contains("svg") || ct.contains("text/html") || ct.contains("application/xhtml") {
             return nil
@@ -891,20 +912,18 @@ final class InlineLinkFaviconStore {
     }
 
     nonisolated private static func extractIconUrlsFromHead(pageUrl: URL) async -> [URL] {
-        var req = URLRequest(url: pageUrl, timeoutInterval: 6.0)
-        req.setValue(safariUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("text/html,application/xhtml+xml;q=0.9,*/*;q=0.1", forHTTPHeaderField: "Accept")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else { return [] }
-        let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        if !ct.isEmpty && !ct.contains("html") && !ct.contains("xhtml") {
-            return []
-        }
-        let html = String(data: data.prefix(128 * 1024), encoding: .utf8)
-            ?? String(data: data.prefix(128 * 1024), encoding: .isoLatin1)
+        let headers = [
+            "User-Agent": safariUserAgent,
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        ]
+        guard let (data, baseUrl) = await ChatViewModel.fetchLinkPreviewHTML(
+            url: pageUrl,
+            maxBytes: ChatViewModel.linkPreviewMaxBytes,
+            extraHeaders: headers
+        ) else { return [] }
+        let html = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .isoLatin1)
             ?? ""
-        let baseUrl = http.url ?? pageUrl
         return LinkFaviconExtractor.extractCandidates(html: html, baseUrl: baseUrl)
     }
 }

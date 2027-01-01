@@ -485,7 +485,7 @@ export class ConnectorAccounts {
           authRequired: { connectorId: string; connectorName: string; reason: string };
         };
       } {
-    const callerRole: 'admin' | 'member' = caller?.role ?? 'admin';
+    const callerRole: 'admin' | 'member' = caller?.userId ? (caller.role === 'admin' ? 'admin' : 'member') : 'admin';
     const scopedAccounts = caller?.userId
       ? this.listAccountsForUser(conn.id, caller.userId, callerRole)
       : conn.accounts;

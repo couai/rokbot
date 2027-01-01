@@ -110,6 +110,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
           code: err instanceof ProviderError ? err.code : undefined,
           message,
         })) return;
+    if (signal.aborted) return;
     inlineCompactionRetries++;
     // Reuse the retained transcript slice across repeated overflows in this turn so
     // prompts or attachments admitted during an earlier summary are never swept into
@@ -137,6 +138,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       attempt: inlineCompactionRetries,
       summarizer: deps.summarizer,
       useLlm: !deps.isDemoLlmMode(),
+      signal,
       ...(previousCmp?.summary?.trim() ? { priorSummary: previousCmp.summary.trim() } : {}),
       ...(priorAnchored ? { priorAnchored } : {}),
       streamSummaryFn: (p) => deps.summaries.streamSummaryText({

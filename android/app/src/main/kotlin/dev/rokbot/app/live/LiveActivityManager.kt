@@ -189,6 +189,19 @@ object LiveActivityManager {
         if (approvalFromRoster != null) {
             activeApproval = approvalFromRoster
             postApprovalNotification(appCtx, approvalFromRoster)
+        } else {
+            val currentApproval = activeApproval
+            val matchingAgent = currentApproval?.let { cur -> agents.firstOrNull { it.id == cur.agentId } }
+            val matchingNeedsAttention = matchingAgent?.let { ag ->
+                val prog = ag.activeProgress
+                ag.pendingAction != null ||
+                    prog?.planStatus == "awaiting_approval" ||
+                    (prog?.pendingApprovals ?: 0) > 0 ||
+                    prog?.goalStatus == "blocked"
+            } ?: false
+            if (currentApproval != null && (matchingAgent == null || !matchingNeedsAttention)) {
+                cancelApproval(appCtx)
+            }
         }
     }
 
@@ -330,7 +343,10 @@ object LiveActivityManager {
         dismissTasks.clear()
         activeRuns.clear()
         runStartedAtMs.clear()
+        agentNames.clear()
+        agentLooks.clear()
         lastUserTaskHints.clear()
+        postedAgents.clear()
         activeApproval = null
         runCatching {
             val nm = context.getSystemService(NotificationManager::class.java)
@@ -338,6 +354,14 @@ object LiveActivityManager {
             nm?.cancel(ID_LIVE_APPROVAL)
         }
     }
+
+    internal fun activeApprovalAgentIdForTest(): String? = activeApproval?.agentId
+
+    internal fun activeRunIdsForTest(): Set<String> = activeRuns.keys.toSet()
+
+    internal fun cachedAgentNamesForTest(): Map<String, String> = agentNames.toMap()
+
+    internal fun pendingTaskCountForTest(): Int = pendingShowTasks.size + dismissTasks.size
 
     private fun handleRunSnapshot(appCtx: Context, snapshot: LiveActivitySnapshot) {
         dismissTasks.remove(snapshot.agentId)?.cancel(false)

@@ -37,9 +37,14 @@ export const SkillsPanel: React.FC<{ agentId: string }> = ({ agentId }) => {
   );
   const loadSeqRef = useRef(0);
   const diffSeqRef = useRef(0);
+  const activeAgentIdRef = useRef(agentId);
+  activeAgentIdRef.current = agentId;
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       loadSeqRef.current += 1;
       diffSeqRef.current += 1;
     };
@@ -67,27 +72,34 @@ export const SkillsPanel: React.FC<{ agentId: string }> = ({ agentId }) => {
     }
   }, [highlightedSkillId, skills]);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (): Promise<boolean> => {
     const seq = ++loadSeqRef.current;
+    const targetAgentId = agentId;
     setLoading(true);
     try {
       const [sRes, rRes] = await Promise.all([
-        api.listAgentSkills(agentId).catch(() => ({ ok: true, skills: [] })),
-        api.listSkillReviews({ agentId }).catch(() => ({ ok: true, reviews: [] })),
+        api.listAgentSkills(targetAgentId).catch(() => ({ ok: true, skills: [] })),
+        api.listSkillReviews({ agentId: targetAgentId }).catch(() => ({ ok: true, reviews: [] })),
       ]);
-      if (seq !== loadSeqRef.current) return;
+      if (!mountedRef.current || seq !== loadSeqRef.current || activeAgentIdRef.current !== targetAgentId) {
+        return false;
+      }
       setSkills(Array.isArray(sRes?.skills) ? sRes.skills : []);
       setReviews(Array.isArray(rRes?.reviews) ? rRes.reviews : []);
+      return true;
     } finally {
-      if (seq === loadSeqRef.current) {
+      if (mountedRef.current && seq === loadSeqRef.current) {
         setLoading(false);
       }
     }
   }, [agentId]);
 
   useEffect(() => {
+    diffSeqRef.current += 1;
     setActiveDiff(null);
     setConflictBanner(null);
+    setBusyReviewId(null);
+    setBusyDraftId(null);
     void loadAll();
   }, [loadAll, skillsReviewRevision]);
 
@@ -96,91 +108,117 @@ export const SkillsPanel: React.FC<{ agentId: string }> = ({ agentId }) => {
     const targetAgentId = agentId;
     try {
       const diff = await api.getSkillDiff(skill.id);
-      if (seq !== diffSeqRef.current || targetAgentId !== agentId) return;
+      if (!mountedRef.current || seq !== diffSeqRef.current || activeAgentIdRef.current !== targetAgentId) return;
       setActiveDiff({ skill, diff });
     } catch (err) {
-      if (seq !== diffSeqRef.current) return;
+      if (!mountedRef.current || seq !== diffSeqRef.current || activeAgentIdRef.current !== targetAgentId) return;
       pushToast(err instanceof Error ? err.message : 'Diff load failed', 'danger');
     }
   };
 
-  const handleApproveReview = async (review: SkillReviewItem) => {
-    setBusyReviewId(review.id);
-    setConflictBanner(null);
+  const runSkillMutation = async (opts: {
+    setBusy: React.Dispatch<React.SetStateAction<string | null>>;
+    itemId: string;
+    clearConflict?: boolean;
+    action: () => Promise<unknown>;
+    successToast: string;
+    successType: 'success' | 'info';
+    errorFallback: string;
+    onError?: (err: unknown) => boolean;
+  }) => {
+    const seq = loadSeqRef.current;
+    const targetAgentId = agentId;
+    opts.setBusy(opts.itemId);
+    if (opts.clearConflict) setConflictBanner(null);
     try {
-      await api.approveSkillReview(review.id);
-      await loadAll();
-      pushToast(bi(`已批准技能变更: ${review.skillName}`, `Approved ${review.skillName}`, lang), 'success');
+      await opts.action();
+      if (!mountedRef.current || seq !== loadSeqRef.current || activeAgentIdRef.current !== targetAgentId) {
+        return;
+      }
+      const loaded = await loadAll();
+      if (!loaded || !mountedRef.current || activeAgentIdRef.current !== targetAgentId) {
+        return;
+      }
+      pushToast(opts.successToast, opts.successType);
     } catch (err) {
-      const status = err instanceof TransportError ? err.status : (err as { status?: number })?.status;
-      if (status === 409) {
-        setConflictBanner(
-          bi(
-            `审核冲突 (409)：技能 ${review.skillName} 已被修改，请刷新后对比 Diff。`,
-            `Conflict (409): ${review.skillName} was modified concurrently. Refresh and inspect diff.`,
-            lang,
-          ),
-        );
-      } else {
-        pushToast(err instanceof Error ? err.message : 'Approve failed', 'danger');
+      if (!mountedRef.current || seq !== loadSeqRef.current || activeAgentIdRef.current !== targetAgentId) {
+        return;
+      }
+      if (!opts.onError?.(err)) {
+        pushToast(err instanceof Error ? err.message : opts.errorFallback, 'danger');
       }
     } finally {
-      setBusyReviewId(null);
+      if (mountedRef.current && activeAgentIdRef.current === targetAgentId) {
+        opts.setBusy((prev) => (prev === opts.itemId ? null : prev));
+      }
     }
   };
 
-  const handleRejectReview = async (review: SkillReviewItem) => {
-    setBusyReviewId(review.id);
-    setConflictBanner(null);
-    try {
-      await api.rejectSkillReview(review.id);
-      await loadAll();
-      pushToast(bi(`已拒绝变更: ${review.skillName}`, `Rejected ${review.skillName}`, lang), 'info');
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Reject failed', 'danger');
-    } finally {
-      setBusyReviewId(null);
-    }
-  };
+  const handleApproveReview = (review: SkillReviewItem) =>
+    runSkillMutation({
+      setBusy: setBusyReviewId,
+      itemId: review.id,
+      clearConflict: true,
+      action: () => api.approveSkillReview(review.id),
+      successToast: bi(`已批准技能变更: ${review.skillName}`, `Approved ${review.skillName}`, lang),
+      successType: 'success',
+      errorFallback: 'Approve failed',
+      onError: (err) => {
+        const status = err instanceof TransportError ? err.status : (err as { status?: number })?.status;
+        if (status === 409) {
+          setConflictBanner(
+            bi(
+              `审核冲突 (409)：技能 ${review.skillName} 已被修改，请刷新后对比 Diff。`,
+              `Conflict (409): ${review.skillName} was modified concurrently. Refresh and inspect diff.`,
+              lang,
+            ),
+          );
+          return true;
+        }
+        return false;
+      },
+    });
 
-  const handlePublishDraft = async (skill: SkillSummary) => {
-    setBusyDraftId(skill.id);
-    try {
-      await api.publishSkill(skill.id);
-      await loadAll();
-      pushToast(bi(`已发布技能: ${skill.name}`, `Published ${skill.name}`, lang), 'success');
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Publish failed', 'danger');
-    } finally {
-      setBusyDraftId(null);
-    }
-  };
+  const handleRejectReview = (review: SkillReviewItem) =>
+    runSkillMutation({
+      setBusy: setBusyReviewId,
+      itemId: review.id,
+      clearConflict: true,
+      action: () => api.rejectSkillReview(review.id),
+      successToast: bi(`已拒绝变更: ${review.skillName}`, `Rejected ${review.skillName}`, lang),
+      successType: 'info',
+      errorFallback: 'Reject failed',
+    });
 
-  const handleRerunEval = async (skill: SkillSummary) => {
-    setBusyDraftId(skill.id);
-    try {
-      await api.runSkillEval(skill.id);
-      await loadAll();
-      pushToast(bi(`已完成评估: ${skill.name}`, `Evaluated ${skill.name}`, lang), 'info');
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Eval failed', 'danger');
-    } finally {
-      setBusyDraftId(null);
-    }
-  };
+  const handlePublishDraft = (skill: SkillSummary) =>
+    runSkillMutation({
+      setBusy: setBusyDraftId,
+      itemId: skill.id,
+      action: () => api.publishSkill(skill.id),
+      successToast: bi(`已发布技能: ${skill.name}`, `Published ${skill.name}`, lang),
+      successType: 'success',
+      errorFallback: 'Publish failed',
+    });
 
-  const handleDiscardDraft = async (skill: SkillSummary) => {
-    setBusyDraftId(skill.id);
-    try {
-      await api.deleteSkill(skill.id);
-      await loadAll();
-      pushToast(bi(`已丢弃草稿: ${skill.name}`, `Discarded ${skill.name}`, lang), 'info');
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Discard failed', 'danger');
-    } finally {
-      setBusyDraftId(null);
-    }
-  };
+  const handleRerunEval = (skill: SkillSummary) =>
+    runSkillMutation({
+      setBusy: setBusyDraftId,
+      itemId: skill.id,
+      action: () => api.runSkillEval(skill.id),
+      successToast: bi(`已完成评估: ${skill.name}`, `Evaluated ${skill.name}`, lang),
+      successType: 'info',
+      errorFallback: 'Eval failed',
+    });
+
+  const handleDiscardDraft = (skill: SkillSummary) =>
+    runSkillMutation({
+      setBusy: setBusyDraftId,
+      itemId: skill.id,
+      action: () => api.deleteSkill(skill.id),
+      successToast: bi(`已丢弃草稿: ${skill.name}`, `Discarded ${skill.name}`, lang),
+      successType: 'info',
+      errorFallback: 'Discard failed',
+    });
 
   const pendingReviews = reviews.filter((r) => r.status === 'pending');
   const draftSkills = skills.filter((s) => s.status === 'draft');

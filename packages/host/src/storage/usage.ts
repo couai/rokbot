@@ -360,13 +360,15 @@ function computeTokenSpeeds(
   visibleOutput: number,
   totalTokens: number,
   genMs: number | null,
+  outputGenMs: number | null = genMs,
 ): { outputTokensPerSec: number | null; totalTokensPerSec: number | null } {
-  const genSec = genMs !== null && genMs > 0 ? genMs / 1000 : 0;
+  const outSec = outputGenMs !== null && outputGenMs > 0 ? outputGenMs / 1000 : 0;
+  const totalSec = genMs !== null && genMs > 0 ? genMs / 1000 : 0;
   return {
     outputTokensPerSec:
-      genSec > 0 && visibleOutput > 0 ? Math.round((visibleOutput / genSec) * 10) / 10 : null,
+      outSec > 0 && visibleOutput > 0 ? Math.round((visibleOutput / outSec) * 10) / 10 : null,
     totalTokensPerSec:
-      genSec > 0 && totalTokens > 0 ? Math.round((totalTokens / genSec) * 10) / 10 : null,
+      totalSec > 0 && totalTokens > 0 ? Math.round((totalTokens / totalSec) * 10) / 10 : null,
   };
 }
 
@@ -410,10 +412,16 @@ class CountsAccumulator {
   cost = 0;
   costRecorded = 0;
   genMsTotal = 0;
+  outputGenMsTotal = 0;
   timedVisibleOutput = 0;
   timedTotalTokens = 0;
-  durations: number[] = [];
-  ttfts: number[] = [];
+  durations: number[] | null;
+  ttfts: number[] | null;
+
+  constructor(private readonly trackPercentiles = true) {
+    this.durations = trackPercentiles ? [] : null;
+    this.ttfts = trackPercentiles ? [] : null;
+  }
 
   add(
     r: Pick<
@@ -441,17 +449,21 @@ class CountsAccumulator {
     if (r.latencyMs !== null && r.latencyMs >= 0) {
       this.durationRecorded++;
       this.durationSum += r.latencyMs;
-      this.durations.push(r.latencyMs);
+      if (this.durations) this.durations.push(r.latencyMs);
     }
     if (r.ttftMs !== null && r.ttftMs >= 0) {
       this.ttftRecorded++;
       this.ttftSum += r.ttftMs;
-      this.ttfts.push(r.ttftMs);
+      if (this.ttfts) this.ttfts.push(r.ttftMs);
     }
     const effGenMs = effectiveGenerationMs(r);
     if (effGenMs !== null) {
       this.genMsTotal += effGenMs;
-      this.timedVisibleOutput += effectiveOutputTokens(r);
+      const visibleOutput = effectiveOutputTokens(r);
+      if (visibleOutput > 0) {
+        this.outputGenMsTotal += effGenMs;
+        this.timedVisibleOutput += visibleOutput;
+      }
       this.timedTotalTokens += r.input + r.output;
     }
     if (r.costUsd !== null) {
@@ -461,22 +473,27 @@ class CountsAccumulator {
   }
 
   summarize() {
-    this.durations.sort((a, b) => a - b);
-    this.ttfts.sort((a, b) => a - b);
     const avgDurationMs =
-      this.durations.length > 0 ? Math.round(this.durationSum / this.durations.length) : null;
-    const p50DurationMs = this.durations.length > 0 ? this.durations[Math.floor(this.durations.length * 0.5)]! : null;
-    const p95DurationMs =
-      this.durations.length > 0
-        ? this.durations[Math.min(this.durations.length - 1, Math.floor(this.durations.length * 0.95))]!
-        : null;
-    const avgTtftMs = this.ttfts.length > 0 ? Math.round(this.ttftSum / this.ttfts.length) : null;
-    const p50TtftMs = this.ttfts.length > 0 ? this.ttfts[Math.floor(this.ttfts.length * 0.5)]! : null;
+      this.durationRecorded > 0 ? Math.round(this.durationSum / this.durationRecorded) : null;
+    let p50DurationMs: number | null = null;
+    let p95DurationMs: number | null = null;
+    if (this.durations && this.durations.length > 0) {
+      this.durations.sort((a, b) => a - b);
+      p50DurationMs = this.durations[Math.floor(this.durations.length * 0.5)]!;
+      p95DurationMs = this.durations[Math.min(this.durations.length - 1, Math.floor(this.durations.length * 0.95))]!;
+    }
+    const avgTtftMs = this.ttftRecorded > 0 ? Math.round(this.ttftSum / this.ttftRecorded) : null;
+    let p50TtftMs: number | null = null;
+    if (this.ttfts && this.ttfts.length > 0) {
+      this.ttfts.sort((a, b) => a - b);
+      p50TtftMs = this.ttfts[Math.floor(this.ttfts.length * 0.5)]!;
+    }
     const total = this.input + this.output;
     const { outputTokensPerSec, totalTokensPerSec } = computeTokenSpeeds(
       this.timedVisibleOutput,
       this.timedTotalTokens,
       this.genMsTotal > 0 ? this.genMsTotal : null,
+      this.outputGenMsTotal > 0 ? this.outputGenMsTotal : null,
     );
 
     return {
@@ -514,7 +531,7 @@ class CountsAccumulator {
 function addModelCounts(map: Map<string, CountsAccumulator>, r: UsageRow): void {
   let acc = map.get(r.model);
   if (!acc) {
-    acc = new CountsAccumulator();
+    acc = new CountsAccumulator(false);
     map.set(r.model, acc);
   }
   acc.add(r);
@@ -554,14 +571,14 @@ function createOverviewPeriodCollector(id: 'today' | '7d' | '30d', tz: string, n
   if (unit === 'hour') {
     for (let h = 0; h < 24; h++) {
       buckets.set(`${todayStr}T${String(h).padStart(2, '0')}`, {
-        totals: new CountsAccumulator(),
+        totals: new CountsAccumulator(false),
         models: new Map(),
       });
     }
   } else {
     for (let d = days - 1; d >= 0; d--) {
       buckets.set(formatInTz(nowMs - d * 86_400_000, tz, 'date'), {
-        totals: new CountsAccumulator(),
+        totals: new CountsAccumulator(false),
         models: new Map(),
       });
     }
@@ -607,7 +624,7 @@ export function buildUsageOverview(
       addModelCounts(col.models, r);
       let bucket = col.buckets.get(key);
       if (!bucket) {
-        bucket = { totals: new CountsAccumulator(), models: new Map() };
+        bucket = { totals: new CountsAccumulator(false), models: new Map() };
         col.buckets.set(key, bucket);
       }
       bucket.totals.add(r);
@@ -719,8 +736,15 @@ export function buildUsageReport(
   };
 
   const userNames = new Map<string, string>();
-  for (const u of db.listUsers()) {
-    userNames.set(u.id, u.displayName || u.username);
+  if (scope === 'all') {
+    for (const u of db.listUsers()) {
+      userNames.set(u.id, u.displayName || u.username);
+    }
+  } else {
+    const selfUser = db.getUserById(userId);
+    if (selfUser) {
+      userNames.set(selfUser.id, selfUser.displayName || selfUser.username);
+    }
   }
 
   const unit: 'hour' | 'day' | 'month' =
@@ -735,7 +759,7 @@ export function buildUsageReport(
   const ensureBucket = (key: string) => {
     let b = bucketMap.get(key);
     if (!b) {
-      b = { counts: new CountsAccumulator(), models: new Map() };
+      b = { counts: new CountsAccumulator(false), models: new Map() };
       bucketMap.set(key, b);
     }
     return b;
@@ -786,7 +810,7 @@ export function buildUsageReport(
     const k = rawKey || '(none)';
     let acc = map.get(k);
     if (!acc) {
-      acc = new CountsAccumulator();
+      acc = new CountsAccumulator(false);
       map.set(k, acc);
     }
     acc.add(r);
@@ -993,7 +1017,7 @@ export function buildUsageReport(
   const roleBreakdown = roleOrder
     .filter((roleKey) => roleKey !== 'other' || dimMaps.role.has('other'))
     .map((roleKey) => {
-      const c = (dimMaps.role.get(roleKey) ?? new CountsAccumulator()).summarize();
+      const c = (dimMaps.role.get(roleKey) ?? new CountsAccumulator(false)).summarize();
       return {
         role: roleKey,
         labelZh: USAGE_ROLE_META[roleKey].zh,

@@ -115,6 +115,7 @@ const OAUTH_DEFAULT_TIMEOUT_MS = 30_000;
 const OAUTH_MAX_RESPONSE_BYTES = 512 * 1024;
 const OAUTH_APPS_SCOPE = 'connector_oauth_apps';
 const DCR_CLIENTS_SCOPE = 'connector_dcr_clients';
+const MAX_DCR_CLIENT_ENTRIES = 128;
 
 const BLOCKED_REDIRECT_SCHEMES = new Set([
   'javascript:',
@@ -247,6 +248,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
   private readonly states = new Map<string, PendingOAuthState>();
   private readonly completedStates = new Map<string, CompletedOAuthState>();
   private readonly inflightRefreshes = new Map<string, Promise<{ ok: true; expiresAtMs: number }>>();
+  private readonly dcrLru = new Set<string>();
   private composio?: ComposioGatewayManager;
 
   constructor(
@@ -255,6 +257,25 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     private readonly fetchImpl: FetchLike = globalThis.fetch as FetchLike,
     private readonly lookupFn?: DnsLookupFn,
   ) {}
+
+  private syncDcrLru(dcrMap: Record<string, StoredDcrClientRecord>): void {
+    for (const k of this.dcrLru) {
+      if (!Object.prototype.hasOwnProperty.call(dcrMap, k)) {
+        this.dcrLru.delete(k);
+      }
+    }
+    for (const k of Object.keys(dcrMap)) {
+      if (!this.dcrLru.has(k)) {
+        this.dcrLru.add(k);
+      }
+    }
+  }
+
+  private touchDcrLru(dcrMap: Record<string, StoredDcrClientRecord>, cacheKey: string): void {
+    this.syncDcrLru(dcrMap);
+    this.dcrLru.delete(cacheKey);
+    this.dcrLru.add(cacheKey);
+  }
 
   setComposioGateway(composio: ComposioGatewayManager): void {
     this.composio = composio;
@@ -557,6 +578,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     const dcrMap = this.db.getJsonScope<Record<string, StoredDcrClientRecord>>(DCR_CLIENTS_SCOPE, {});
     const cachedDcr = dcrMap[cacheKey];
     if (cachedDcr && cachedDcr.clientId && cachedDcr.registrationUrl === registrationUrl) {
+      this.touchDcrLru(dcrMap, cacheKey);
       let cachedSecret: string | undefined;
       if (cachedDcr.sealedClientSecret) {
         try {
@@ -645,16 +667,33 @@ export class OAuthPkceManager implements AccountTokenRefresher {
           reason: 'DCR response did not include client_id',
         };
       }
-      this.db.setJsonScope(DCR_CLIENTS_SCOPE, {
-        ...dcrMap,
-        [cacheKey]: {
-          clientId,
-          ...(clientSecret ? { sealedClientSecret: encryptVaultSecret(this.db.dataDir, clientSecret) } : {}),
-          tokenEndpointAuthMethod,
-          registrationUrl,
-          createdAtMs: Date.now(),
-        },
-      });
+      this.syncDcrLru(dcrMap);
+      const orderedKeys: string[] = [];
+      for (const k of this.dcrLru) {
+        if (k !== cacheKey && Object.prototype.hasOwnProperty.call(dcrMap, k)) {
+          orderedKeys.push(k);
+        }
+      }
+      const excess = orderedKeys.length >= MAX_DCR_CLIENT_ENTRIES
+        ? orderedKeys.length - MAX_DCR_CLIENT_ENTRIES + 1
+        : 0;
+      const keptKeys = excess > 0 ? orderedKeys.slice(excess) : orderedKeys;
+      const nextDcrMap: Record<string, StoredDcrClientRecord> = {};
+      for (const k of keptKeys) {
+        nextDcrMap[k] = dcrMap[k]!;
+      }
+      nextDcrMap[cacheKey] = {
+        clientId,
+        ...(clientSecret ? { sealedClientSecret: encryptVaultSecret(this.db.dataDir, clientSecret) } : {}),
+        tokenEndpointAuthMethod,
+        registrationUrl,
+        createdAtMs: Date.now(),
+      };
+      this.dcrLru.clear();
+      for (const k of Object.keys(nextDcrMap)) {
+        this.dcrLru.add(k);
+      }
+      this.db.setJsonScope(DCR_CLIENTS_SCOPE, nextDcrMap);
       return {
         ok: true,
         authorizeUrl,
@@ -835,12 +874,16 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     code: string;
     label?: string;
     connectedAccountId?: string;
+    expectedUserId?: string;
   }): Promise<{ ok: true; connectorId: string; accountId: string; returnTo?: string }> {
     this.pruneExpired();
     const entry = this.states.get(params.state);
     if (!entry || entry.expiresAtMs <= Date.now()) {
       this.states.delete(params.state);
       throw notFound('invalid or expired OAuth state');
+    }
+    if (params.expectedUserId !== undefined && entry.userId !== params.expectedUserId) {
+      throw forbidden('OAuth state does not belong to current user');
     }
     this.states.delete(params.state);
 
@@ -1019,17 +1062,32 @@ export class OAuthPkceManager implements AccountTokenRefresher {
       form.set('client_secret', entry.clientSecret);
     }
 
-    const resp = await tokenFetchFn(safeTokenUrl.toString(), {
-      method: 'POST',
-      headers,
-      body: form.toString(),
-      redirect: 'error',
-      signal: AbortSignal.timeout(OAUTH_DEFAULT_TIMEOUT_MS),
-    });
-    const { text: rawText } = await readBoundedResponseText(resp, OAUTH_MAX_RESPONSE_BYTES, {
-      throwOnExceed: true,
-      label: 'OAuth token response',
-    });
+    let resp: Response;
+    let rawText: string;
+    try {
+      resp = await tokenFetchFn(safeTokenUrl.toString(), {
+        method: 'POST',
+        headers,
+        body: form.toString(),
+        redirect: 'error',
+        signal: AbortSignal.timeout(OAUTH_DEFAULT_TIMEOUT_MS),
+      });
+      ({ text: rawText } = await readBoundedResponseText(resp, OAUTH_MAX_RESPONSE_BYTES, {
+        throwOnExceed: true,
+        label: 'OAuth token response',
+      }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setCompletedState({
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'error',
+        error: msg,
+        completedAtMs: Date.now(),
+      });
+      throw err;
+    }
     if (!resp.ok) {
       const msg = `OAuth token exchange failed (${resp.status}): ${rawText.slice(0, 200)}`;
       this.setCompletedState({
@@ -1042,7 +1100,33 @@ export class OAuthPkceManager implements AccountTokenRefresher {
       });
       throw badRequest(msg);
     }
-    const tokJson = parseTokenResponseText(rawText, resp.headers.get('content-type') ?? '');
+    let tokJson: Record<string, unknown>;
+    try {
+      tokJson = parseTokenResponseText(rawText, resp.headers.get('content-type') ?? '');
+    } catch {
+      const msg = 'OAuth token exchange returned invalid response';
+      this.setCompletedState({
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'error',
+        error: msg,
+        completedAtMs: Date.now(),
+      });
+      throw badRequest(msg);
+    }
+    if (!tokJson || typeof tokJson !== 'object' || Array.isArray(tokJson)) {
+      const msg = 'OAuth token exchange returned invalid response';
+      this.setCompletedState({
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'error',
+        error: msg,
+        completedAtMs: Date.now(),
+      });
+      throw badRequest(msg);
+    }
     if (tokJson.ok === false || (typeof tokJson.error === 'string' && tokJson.error.trim())) {
       const errCode = typeof tokJson.error === 'string' && tokJson.error.trim() ? tokJson.error.trim() : 'provider_error';
       const msg = `OAuth token exchange failed: ${errCode}`;
@@ -1074,7 +1158,9 @@ export class OAuthPkceManager implements AccountTokenRefresher {
       ...(typeof tokJson.refresh_token === 'string' ? { refreshToken: tokJson.refresh_token } : {}),
       tokenType: String(tokJson.token_type ?? 'Bearer'),
       expiresAtMs:
-        typeof tokJson.expires_in === 'number' ? Date.now() + tokJson.expires_in * 1000 : Date.now() + 3600_000,
+        typeof tokJson.expires_in === 'number' && Number.isFinite(tokJson.expires_in) && tokJson.expires_in > 0
+          ? Date.now() + tokJson.expires_in * 1000
+          : Date.now() + 3600_000,
       tokenUrl: entry.tokenUrl,
       clientId: entry.clientId,
       ...(entry.clientSecret ? { clientSecret: entry.clientSecret } : {}),
@@ -1208,6 +1294,13 @@ export class OAuthPkceManager implements AccountTokenRefresher {
       ) as TokenEndpointAuthMethod;
       if (!refreshToken) {
         throw badRequest('account has no refreshToken');
+      }
+      const isDemoAccount =
+        Boolean(creds.demo) ||
+        creds.authProvider === 'demo' ||
+        (typeof creds.accessToken === 'string' && creds.accessToken.startsWith('demo-oauth-'));
+      if ((!tokenUrl || !clientId) && !isDemoAccount) {
+        throw badRequest('OAuth tokenUrl and clientId are required to refresh account token');
       }
 
       let nextAccess = `oauth2-refreshed-${newToken().slice(0, 16)}`;

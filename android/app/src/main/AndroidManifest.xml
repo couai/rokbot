@@ -48,6 +48,7 @@
 
         <activity
             android:name="dev.rokbot.app.MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
@@ -253,7 +254,7 @@
 
         <provider
             android:name="dev.rokbot.nativeapp.ApkUpdateProvider"
-            android:authorities="dev.rokbot.app.rokbot.updateprovider"
+            android:authorities="${applicationId}.rokbot.updateprovider"
             android:exported="false"
             android:grantUriPermissions="true" />
 

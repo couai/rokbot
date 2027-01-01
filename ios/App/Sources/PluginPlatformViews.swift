@@ -73,6 +73,13 @@ struct PluginPresentedWebPanel: Identifiable {
     let id = UUID().uuidString
     let title: String
     let url: URL
+    let pairedOrigins: [URL]
+
+    init(title: String, url: URL, pairedOrigins: [URL] = []) {
+        self.title = title
+        self.url = url
+        self.pairedOrigins = pairedOrigins
+    }
 }
 
 // MARK: - Declarative Native Plugin Slot Renderer
@@ -165,7 +172,7 @@ struct PluginSlotRenderer: View {
                 )
             }
             .sheet(item: $presentedWebPanel) { panel in
-                PluginSandboxedPanelSheet(title: panel.title, url: panel.url)
+                PluginSandboxedPanelSheet(title: panel.title, url: panel.url, pairedOrigins: panel.pairedOrigins)
             }
         }
     }
@@ -401,11 +408,15 @@ struct PluginSlotRenderer: View {
                 )
             }
             if let panelUrlStr = res.openPanelUrl, !panelUrlStr.isEmpty {
+                let pairedOrigins = await session.http.currentPairedOrigins()
+                let baseURL = await session.http.currentBaseURL()
                 if let ticketInfo = try? await session.http.issuePluginUiTicket(pluginId: pluginId),
-                   let fullUrl = await session.http.resolveAbsoluteURL(pathOrUrl: ticketInfo.url) {
-                    presentedWebPanel = PluginPresentedWebPanel(title: pluginId, url: fullUrl)
-                } else if let fullUrl = await session.http.resolveAbsoluteURL(pathOrUrl: panelUrlStr) {
-                    presentedWebPanel = PluginPresentedWebPanel(title: pluginId, url: fullUrl)
+                   let fullUrl = RokBotHTTPClient.resolvePairedHostURL(ticketInfo.url, pairedOrigins: pairedOrigins, relativeTo: baseURL) {
+                    presentedWebPanel = PluginPresentedWebPanel(title: pluginId, url: fullUrl, pairedOrigins: pairedOrigins)
+                } else if let fullUrl = RokBotHTTPClient.resolvePairedHostURL(panelUrlStr, pairedOrigins: pairedOrigins, relativeTo: baseURL) {
+                    presentedWebPanel = PluginPresentedWebPanel(title: pluginId, url: fullUrl, pairedOrigins: pairedOrigins)
+                } else {
+                    session.showToast(L10n.t("插件面板地址未通过安全校验", "Plugin panel URL blocked by origin policy"))
                 }
             }
         } catch {
@@ -848,6 +859,7 @@ struct PluginDeepLinkPanelLoaderView: View {
 
     @Environment(\.colorScheme) private var scheme
     @State private var resolvedURL: URL? = nil
+    @State private var pairedOrigins: [URL] = []
     @State private var errorText: String? = nil
 
     var body: some View {
@@ -858,7 +870,7 @@ struct PluginDeepLinkPanelLoaderView: View {
                 : target.pluginId
         Group {
             if let url = resolvedURL {
-                PluginSandboxedPanelSheet(title: title, url: url)
+                PluginSandboxedPanelSheet(title: title, url: url, pairedOrigins: pairedOrigins)
             } else {
                 NavigationStack {
                     VStack(spacing: 12) {
@@ -896,19 +908,25 @@ struct PluginDeepLinkPanelLoaderView: View {
     @MainActor
     private func load() async {
         errorText = nil
+        let origins = await session.http.currentPairedOrigins()
+        let baseURL = await session.http.currentBaseURL()
+        pairedOrigins = origins
         let isDark = (session.appearance == .dark) || (session.appearance == .system && scheme == .dark)
         let themeParam = isDark ? "dark" : "light"
         let basePath: String
         if target.pluginId == "agy-remote" || target.pluginId == "coding-workbench" {
             let prefix = target.pluginId == "coding-workbench" ? "/plugins/coding-workbench" : "/plugins/agy-remote"
+            let segAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
             if let conv = target.conversationId, !conv.isEmpty,
-               let enc = conv.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
+               let enc = conv.addingPercentEncoding(withAllowedCharacters: segAllowed) {
                 basePath = "\(prefix)/c/\(enc)"
             } else {
                 basePath = "\(prefix)/"
             }
         } else {
-            basePath = "/plugin-ui/\(target.pluginId)/"
+            let segAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
+            let encPlugin = target.pluginId.addingPercentEncoding(withAllowedCharacters: segAllowed) ?? target.pluginId
+            basePath = "/plugin-ui/\(encPlugin)/"
         }
 
         let ticketInfo = try? await session.http.issuePluginUiTicket(pluginId: target.pluginId)
@@ -918,7 +936,7 @@ struct PluginDeepLinkPanelLoaderView: View {
         } else {
             rawPath = basePath
         }
-        guard let abs = await session.http.resolveAbsoluteURL(pathOrUrl: rawPath),
+        guard let abs = RokBotHTTPClient.resolvePairedHostURL(rawPath, pairedOrigins: origins, relativeTo: baseURL),
               var comps = URLComponents(url: abs, resolvingAgainstBaseURL: false) else {
             errorText = L10n.t("无法解析插件面板地址", "Unable to resolve plugin panel URL")
             return
@@ -927,25 +945,33 @@ struct PluginDeepLinkPanelLoaderView: View {
         if !items.contains(where: { $0.name == "theme" }) {
             items.append(URLQueryItem(name: "theme", value: themeParam))
         }
-        if let ticket = ticketInfo?.ticket, !ticket.isEmpty, !items.contains(where: { $0.name == "ticket" }) {
+        if let ticket = ticketInfo?.ticket, !ticket.isEmpty,
+           RokBotHTTPClient.isPairedOriginURL(abs, pairedOrigins: origins),
+           !items.contains(where: { $0.name == "ticket" }) {
             items.append(URLQueryItem(name: "ticket", value: ticket))
         }
         if let machine = target.machineId, !machine.isEmpty, !items.contains(where: { $0.name == "machine" }) {
             items.append(URLQueryItem(name: "machine", value: machine))
         }
         comps.queryItems = items.isEmpty ? nil : items
-        resolvedURL = comps.url ?? abs
+        let built = comps.url ?? abs
+        guard RokBotHTTPClient.isPairedOriginURL(built, pairedOrigins: origins) else {
+            errorText = L10n.t("插件面板地址未通过安全校验", "Plugin panel URL failed origin verification")
+            return
+        }
+        resolvedURL = built
     }
 }
 
 struct PluginSandboxedPanelSheet: View {
     let title: String
     let url: URL
+    var pairedOrigins: [URL] = []
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            PluginSandboxedWebView(url: url)
+            PluginSandboxedWebView(url: url, pairedOrigins: pairedOrigins)
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
@@ -965,14 +991,15 @@ struct PluginSandboxedPanelSheet: View {
 
 private struct PluginSandboxedWebView: UIViewRepresentable {
     let url: URL
+    let pairedOrigins: [URL]
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(allowedOriginURL: url)
+        Coordinator(pairedOrigins: pairedOrigins)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        if url.path.contains("/plugins/agy-remote") || url.path.contains("/plugins/coding-workbench") {
+        if RokBotHTTPClient.shouldUsePersistentPluginDataStore(url: url, pairedOrigins: pairedOrigins) {
             cfg.websiteDataStore = .default()
             cfg.allowsInlineMediaPlayback = true
         } else {
@@ -981,25 +1008,30 @@ private struct PluginSandboxedWebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: cfg)
         webView.navigationDelegate = context.coordinator
         context.coordinator.loadedURL = url
-        webView.load(URLRequest(url: url))
+        if RokBotHTTPClient.isAllowedWebViewNavigation(url: url, pairedOrigins: pairedOrigins) {
+            webView.load(URLRequest(url: url))
+        }
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        context.coordinator.allowedOriginURL = url
-        if context.coordinator.loadedURL != url {
+        let originsChanged = context.coordinator.pairedOrigins != pairedOrigins
+        context.coordinator.pairedOrigins = pairedOrigins
+        if context.coordinator.loadedURL != url || originsChanged {
             context.coordinator.loadedURL = url
-            uiView.load(URLRequest(url: url))
+            if RokBotHTTPClient.isAllowedWebViewNavigation(url: url, pairedOrigins: pairedOrigins) {
+                uiView.load(URLRequest(url: url))
+            }
         }
     }
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
-        var allowedOriginURL: URL
+        var pairedOrigins: [URL]
         var loadedURL: URL?
 
-        init(allowedOriginURL: URL) {
-            self.allowedOriginURL = allowedOriginURL
+        init(pairedOrigins: [URL]) {
+            self.pairedOrigins = pairedOrigins
         }
 
         func webView(
@@ -1007,9 +1039,9 @@ private struct PluginSandboxedWebView: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
-            let allowed = WebViewURLPolicy.isAllowedNavigation(
+            let allowed = RokBotHTTPClient.isAllowedWebViewNavigation(
                 url: navigationAction.request.url,
-                pairedOrigin: loadedURL ?? allowedOriginURL
+                pairedOrigins: pairedOrigins
             )
             decisionHandler(allowed ? .allow : .cancel)
         }

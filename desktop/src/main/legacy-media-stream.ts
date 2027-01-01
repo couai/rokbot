@@ -26,9 +26,11 @@ interface CachedAttachmentMeta {
   resolvedPath: string;
   totalSize: number;
   mime: string;
+  cachedAtMs: number;
 }
 
 const MAX_CACHE_ENTRIES = 128;
+export const LEGACY_MEDIA_META_TTL_MS = 60_000;
 const DEFAULT_CHUNK_SIZE = 512 * 1024;
 const PROBE_CHUNK_SIZE = 64 * 1024;
 
@@ -132,6 +134,7 @@ export function parseHttpRange(
 }
 
 function rememberMeta(cacheKey: string, meta: CachedAttachmentMeta): void {
+  metaCache.delete(cacheKey);
   if (metaCache.size >= MAX_CACHE_ENTRIES) {
     const oldest = metaCache.keys().next().value;
     if (oldest !== undefined) metaCache.delete(oldest);
@@ -150,7 +153,12 @@ export async function serveAttachmentViaRpcChunks(
   const chunkSize = Math.max(16 * 1024, params.chunkSize ?? DEFAULT_CHUNK_SIZE);
   const fullKey = `${cacheKey}|${agentId}|${rawPath}`;
 
+  const nowMs = Date.now();
   let meta = metaCache.get(fullKey);
+  if (meta && nowMs - meta.cachedAtMs >= LEGACY_MEDIA_META_TTL_MS) {
+    metaCache.delete(fullKey);
+    meta = undefined;
+  }
   let prefetchedBytes: Uint8Array | null = null;
   let prefetchedOffset = -1;
 
@@ -174,7 +182,7 @@ export async function serveAttachmentViaRpcChunks(
             ? Math.floor(probe.totalSize)
             : decoded.byteLength;
         const mime = inferMediaMimeFromPath(candidate, probe?.mime);
-        meta = { resolvedPath: candidate, totalSize, mime };
+        meta = { resolvedPath: candidate, totalSize, mime, cachedAtMs: Date.now() };
         rememberMeta(fullKey, meta);
         prefetchedBytes = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
         prefetchedOffset = 0;
@@ -258,6 +266,15 @@ export async function serveAttachmentViaRpcChunks(
           length: want,
         });
         if (cancelled) return;
+        const observedTotalSize =
+          typeof chunk?.totalSize === 'number' && Number.isFinite(chunk.totalSize) && chunk.totalSize >= 0
+            ? Math.floor(chunk.totalSize)
+            : null;
+        if (observedTotalSize !== null && observedTotalSize !== totalSize) {
+          if (metaCache.get(fullKey) === meta) {
+            metaCache.delete(fullKey);
+          }
+        }
         const decoded = chunk?.bytesBase64
           ? Buffer.from(chunk.bytesBase64, 'base64')
           : Buffer.alloc(0);

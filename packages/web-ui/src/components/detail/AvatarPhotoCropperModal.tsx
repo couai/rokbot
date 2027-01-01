@@ -140,9 +140,33 @@ export const AvatarPhotoCropperModal: React.FC<{
   const pinchRef = useRef<{ dist: number; startZoom: number; focal: CropPoint } | null>(null);
   const remoteBlobUrlRef = useRef<string | null>(null);
   const remoteFetchAttemptedRef = useRef(false);
+  const remoteFetchAbortRef = useRef<AbortController | null>(null);
+  const srcLifecycleEpochRef = useRef(0);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
-    if (!open) return;
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      srcLifecycleEpochRef.current += 1;
+      remoteFetchAbortRef.current?.abort();
+      remoteFetchAbortRef.current = null;
+      if (remoteBlobUrlRef.current && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(remoteBlobUrlRef.current);
+        remoteBlobUrlRef.current = null;
+      }
+      return;
+    }
+
+    srcLifecycleEpochRef.current += 1;
+    remoteFetchAbortRef.current?.abort();
+    remoteFetchAbortRef.current = null;
+
     setZoom(1);
     setOffset({ x: 0, y: 0 });
     setNaturalSize({ w: 256, h: 256 });
@@ -153,30 +177,34 @@ export const AvatarPhotoCropperModal: React.FC<{
       remoteBlobUrlRef.current = null;
     }
 
+    let cancelled = false;
+    let fileObjUrl: string | null = null;
+
     if (initialSrc) {
       setSrc(initialSrc);
-      return () => {
-        if (remoteBlobUrlRef.current && typeof URL.revokeObjectURL === 'function') {
-          URL.revokeObjectURL(remoteBlobUrlRef.current);
-          remoteBlobUrlRef.current = null;
-        }
-      };
-    }
-    if (!file) {
+    } else if (!file) {
       setSrc('');
-      return;
+    } else if (typeof URL.createObjectURL === 'function') {
+      fileObjUrl = URL.createObjectURL(file);
+      setSrc(fileObjUrl);
+    } else {
+      void readFileAsDataUrl(file).then((url) => {
+        if (!cancelled) setSrc(url);
+      });
     }
-    if (typeof URL.createObjectURL === 'function') {
-      const objUrl = URL.createObjectURL(file);
-      setSrc(objUrl);
-      return () => URL.revokeObjectURL(objUrl);
-    }
-    let cancelled = false;
-    void readFileAsDataUrl(file).then((url) => {
-      if (!cancelled) setSrc(url);
-    });
+
     return () => {
       cancelled = true;
+      srcLifecycleEpochRef.current += 1;
+      remoteFetchAbortRef.current?.abort();
+      remoteFetchAbortRef.current = null;
+      if (fileObjUrl && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(fileObjUrl);
+      }
+      if (remoteBlobUrlRef.current && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(remoteBlobUrlRef.current);
+        remoteBlobUrlRef.current = null;
+      }
     };
   }, [file, initialSrc, open]);
 
@@ -464,20 +492,43 @@ export const AvatarPhotoCropperModal: React.FC<{
                     typeof URL.createObjectURL === 'function'
                   ) {
                     remoteFetchAttemptedRef.current = true;
-                    void fetch(src)
+                    remoteFetchAbortRef.current?.abort();
+                    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+                    remoteFetchAbortRef.current = controller;
+                    const epoch = srcLifecycleEpochRef.current;
+
+                    void fetch(src, controller ? { signal: controller.signal } : undefined)
                       .then((resp) => {
                         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                         return resp.blob();
                       })
                       .then((blob) => {
                         const objUrl = URL.createObjectURL(blob);
+                        if (
+                          !isMountedRef.current ||
+                          controller?.signal.aborted ||
+                          srcLifecycleEpochRef.current !== epoch
+                        ) {
+                          if (typeof URL.revokeObjectURL === 'function') {
+                            URL.revokeObjectURL(objUrl);
+                          }
+                          return;
+                        }
                         if (remoteBlobUrlRef.current && typeof URL.revokeObjectURL === 'function') {
                           URL.revokeObjectURL(remoteBlobUrlRef.current);
                         }
                         remoteBlobUrlRef.current = objUrl;
                         setSrc(objUrl);
                       })
-                      .catch(() => {
+                      .catch((err: unknown) => {
+                        if (
+                          !isMountedRef.current ||
+                          controller?.signal.aborted ||
+                          srcLifecycleEpochRef.current !== epoch ||
+                          (err instanceof DOMException && err.name === 'AbortError')
+                        ) {
+                          return;
+                        }
                         setSaveError(
                           bi(
                             '无法加载该远程图片（跨域或网络受限）',

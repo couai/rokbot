@@ -20,7 +20,7 @@ export interface PluginProxyContext {
   runtime: RouteServices['agyRuntime'];
   workbenchRuntime: RouteServices['workbenchRuntime'];
   optionalAuth?: AuthContext | null;
-  authenticate?: (req: IncomingMessage) => AuthContext | null;
+  authenticate?: (req: IncomingMessage) => Promise<AuthContext | null> | AuthContext | null;
 }
 
 export interface HttpServices extends RouteServices {

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { stripThinkTagBlocks } from '../../kernel/providers/think-tag-filter.js';
-import { extractDocumentText, isRichDocumentExtension, MAX_DOC_EXTRACT_BYTES } from '../../util/doc-extract.js';
+import { extractDocumentTextAsync, isRichDocumentExtension, MAX_DOC_EXTRACT_BYTES } from '../../util/doc-extract.js';
 import { uuid } from '../../util/ids.js';
 import {
   assertMcpAgentAccess,
@@ -56,7 +56,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             includeHidden: { type: 'boolean', default: false },
           },
         },
-        handler: async (args, auth) => {
+        handler: async (args, auth, ctx) => {
           const agents = listAccessibleMcpAgents(auth, deps.db, Boolean(args.includeHidden)).map((ag) => ({
             id: ag.id,
             name: ag.name,
@@ -87,7 +87,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             includeTools: { type: 'boolean', default: false },
           },
         },
-        handler: async (args, auth) => {
+        handler: async (args, auth, ctx) => {
           const agent = assertMcpAgentAccess(auth, deps.db, String(args.agentId ?? ''));
           const limit = Math.max(1, Math.min(80, Math.floor(Number(args.limit ?? 20))));
           const beforeSeq = typeof args.beforeSeq === 'number' && Number.isFinite(args.beforeSeq) ? args.beforeSeq : undefined;
@@ -166,7 +166,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             includeArchived: { type: 'boolean', default: false },
           },
         },
-        handler: async (args, auth) => {
+        handler: async (args, auth, ctx) => {
           const query = String(args.query ?? '').trim();
           if (!query) return errorTextResult('query is required');
           const singleAgentId = typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : undefined;
@@ -202,7 +202,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             handoffId: { type: 'string' },
           },
         },
-        handler: async (args, auth) => {
+        handler: async (args, auth, ctx) => {
           const agent = assertMcpAgentAccess(auth, deps.db, String(args.agentId ?? ''));
           const content = String(args.content ?? '').trim();
           if (!content) return errorTextResult('content is required');
@@ -244,7 +244,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
           },
         },
-        handler: async (args, auth) => {
+        handler: async (args, auth, ctx) => {
           const agent = assertMcpAgentAccess(auth, deps.db, String(args.agentId ?? ''));
           const limit = Math.max(1, Math.min(50, Math.floor(Number(args.limit ?? 20))));
           const rows = deps.db.db
@@ -283,7 +283,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             maxBytes: { type: 'integer', minimum: 256, maximum: 65536, default: 65536 },
           },
         },
-        handler: async (args, auth) => {
+        handler: async (args, auth, ctx) => {
           const agent = assertMcpAgentAccess(auth, deps.db, String(args.agentId ?? ''));
           let rawPath = typeof args.path === 'string' ? args.path.trim() : '';
           if (!rawPath && typeof args.attachmentId === 'string' && args.attachmentId.trim()) {
@@ -322,7 +322,7 @@ export function createConversationsModule(deps: BuiltinMcpToolDeps): McpModule {
             if (file.size <= MAX_DOC_EXTRACT_BYTES) {
               const buf = await readBoundedAsync(file.absPath, MAX_DOC_EXTRACT_BYTES + 1);
               if (buf.length <= MAX_DOC_EXTRACT_BYTES) {
-                const extracted = extractDocumentText(buf, file.name);
+                const extracted = await extractDocumentTextAsync(buf, file.name, { signal: ctx?.signal });
                 if (extracted?.kind === 'text') {
                   meta.returnedAs = 'extracted-text';
                   meta.truncated = extracted.truncated;

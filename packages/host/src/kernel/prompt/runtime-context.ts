@@ -148,7 +148,9 @@ export function buildRuntimeSections(
   }
 
   const autoRows = db.db
-    .prepare('SELECT id, name, trigger_type, cron, enabled FROM automations WHERE agent_id = ? AND enabled = 1 ORDER BY created_at_ms ASC')
+    .prepare(
+      "SELECT id, name, trigger_type, cron, enabled FROM automations WHERE agent_id = ? AND enabled = 1 AND (trigger_type IS NULL OR trigger_type <> 'plugin') ORDER BY created_at_ms ASC",
+    )
     .all(speaker.id) as Array<{ id: string; name: string; trigger_type: string; cron: string }>;
   if (autoRows.length > 0) {
     const autoLines = autoRows.map(
@@ -212,9 +214,13 @@ export function buildRuntimeSections(
     Boolean(params.isGroup) ||
     permitsBuiltin(params, 'message_agent') ||
     permitsBuiltin(params, 'ListAgents');
+  const directoryEntries = canCoordinateTeammates
+    ? typeof db.listAgentDirectoryEntries === 'function'
+      ? db.listAgentDirectoryEntries(speaker.ownerUserId)
+      : db.listAgentRecordsForUser(speaker.ownerUserId, 'member')
+    : [];
   const userAgents = canCoordinateTeammates
-    ? db
-        .listAgentRecordsForUser(speaker.ownerUserId, 'member')
+    ? directoryEntries
         .filter((a) => !a.isGroup && a.id !== speaker.id)
         .sort((a, b) => b.createdAtMs - a.createdAtMs || a.id.localeCompare(b.id))
     : [];
@@ -226,10 +232,14 @@ export function buildRuntimeSections(
     );
   }
   if (params.isGroup) {
+    const entryById = new Map<string, { id: string; name: string }>();
+    for (const entry of directoryEntries) {
+      entryById.set(entry.id, entry);
+    }
     const memberIds = db.getGroupMemberIds(conversation.id);
     const rosterNames = memberIds
-      .map((id) => db.getAgentRecord(id))
-      .filter((m): m is AgentRecord => m !== null)
+      .map((id) => entryById.get(id) ?? db.getAgentRecord(id))
+      .filter((m): m is { id: string; name: string } | AgentRecord => m !== null)
       .map((m) => `${m.name} (\`${m.id}\`)`);
     if (rosterNames.length > 0) {
       dirLines.push(`Current group chat "${conversation.name}" members: ${rosterNames.join(', ')}`);

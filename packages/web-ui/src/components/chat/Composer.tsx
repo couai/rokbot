@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   ArrowUp,
@@ -381,6 +382,7 @@ interface ComposerProps {
 
 const EMPTY_DRAFT: AgentDraft = { text: '', attachments: [], updatedAt: 0 };
 const EMPTY_OPTIMISTIC: never[] = [];
+const EMPTY_ROSTER_AGENTS: AgentSummary[] = [];
 
 export function mergeDictationDraft(base: string, spoken: string): string {
   const cleanSpoken = spoken.trim();
@@ -402,10 +404,12 @@ const ComposerInner: React.FC<ComposerProps> = ({
 }) => {
   const lang = useSessionStore((s) => s.lang);
   const hostId = useSessionStore((s) => s.hostId);
-  const hostSettings = useSessionStore((s) => s.hostSettings);
+  const hostBotColorFlag = useSessionStore(
+    (s) =>
+      (s.hostSettings as { botColorInChatEnabled?: boolean } | null | undefined)
+        ?.botColorInChatEnabled,
+  );
   const botColorInChatEnabled = useUiStore((s) => s.botColorInChatEnabled);
-  const hostBotColorFlag = (hostSettings as { botColorInChatEnabled?: boolean } | null | undefined)
-    ?.botColorInChatEnabled;
   const effectiveBotColorInChat =
     hostBotColorFlag !== undefined ? hostBotColorFlag : botColorInChatEnabled;
   const composerQuoteAccent =
@@ -426,44 +430,101 @@ const ComposerInner: React.FC<ComposerProps> = ({
   const flushDraftSave = useChatStore((s) => s.flushDraftSave);
   const sendMessage = useChatStore((s) => s.sendMessage);
   const interruptRun = useChatStore((s) => s.interruptRun);
-  const agents = useRosterStore((s) => s.agents);
-  const hasEntries = useChatStore((s) => (s.entriesByAgent[agent.id]?.length ?? 0) > 0);
-  const lastEntryId = useChatStore((s) => {
-    const list = s.entriesByAgent[agent.id];
-    return list && list.length > 0 ? list[list.length - 1]?.id : undefined;
+  const [caretPos, setCaretPos] = useState(draft.text.length);
+  const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
+  const activeTrigger = useMemo(() => {
+    const effectiveCaret = Math.min(caretPos, draft.text.length);
+    const trig = scanComposerTrigger(draft.text, effectiveCaret);
+    if (!trig) return null;
+    const key = `${trig.kind}:${trig.startIndex}:${trig.query}`;
+    if (dismissedTriggerKey === key) return null;
+    return trig;
+  }, [caretPos, draft.text, dismissedTriggerKey]);
+  const mentionQuery = activeTrigger?.kind === 'mention' ? activeTrigger.query : null;
+  const slashQuery = activeTrigger?.kind === 'slash' ? activeTrigger.query : null;
+  const emojiQuery = activeTrigger?.kind === 'emoji' ? activeTrigger.query : null;
+  const mentionPopoverOpen = mentionQuery !== null;
+  const hasStandaloneAt = /(?:^|[\s(\[【"'「（])@/.test(draft.text);
+  const mentionAgentsKey = useRosterStore((s) => {
+    if (!mentionPopoverOpen) return '';
+    return s.agents
+      .map((a) => {
+        const raw = a as { avatarStyle?: string; avatarShape?: string; avatarColor?: string };
+        return `${a.id}\0${a.name}\0${a.isGroup ? 1 : 0}\0${raw.avatarStyle ?? ''}\0${raw.avatarShape ?? ''}\0${raw.avatarColor ?? ''}\0${a.avatarUrl ?? ''}\0${a.avatarDataUrl ?? ''}`;
+      })
+      .join('\x01');
   });
-  const lastEntryTs = useChatStore((s) => {
-    const list = s.entriesByAgent[agent.id];
-    return list && list.length > 0 ? (list[list.length - 1]?.timestampMs ?? 0) : 0;
+  const mentionHighlightNamesKey = useRosterStore((s) => {
+    if (!hasStandaloneAt) return '';
+    if (agent.isGroup) {
+      const memberSet = agent.memberIds?.length ? new Set(agent.memberIds) : null;
+      if (!memberSet) return '';
+      return s.agents
+        .filter((a) => memberSet.has(a.id) && a.name)
+        .map((a) => a.name)
+        .join('\0');
+    }
+    return s.agents
+      .filter((a) => !a.isGroup && a.id !== agent.id && a.name)
+      .map((a) => a.name)
+      .join('\0');
   });
-  const lastEntryStreaming = useChatStore((s) => {
-    const list = s.entriesByAgent[agent.id];
-    const rec = list && list.length > 0
-      ? (list[list.length - 1] as { isStreaming?: unknown; streaming?: unknown } | undefined)
-      : undefined;
-    return Boolean(rec?.isStreaming || rec?.streaming);
-  });
-  const settledEntrySignature = useChatStore((s) => {
-    const list = s.entriesByAgent[agent.id];
-    const last = list && list.length > 0 ? list[list.length - 1] : undefined;
-    if (!last?.id) return '';
-    const rec = last as {
-      content?: unknown;
-      editedAtMs?: unknown;
-      isStreaming?: unknown;
-      streaming?: unknown;
-      message?: { content?: unknown };
-    };
-    if (rec.isStreaming || rec.streaming) return `${last.id}|streaming`;
-    const content =
-      typeof rec.content === 'string'
-        ? rec.content
-        : typeof rec.message?.content === 'string'
-          ? rec.message.content
-          : '';
-    const editedAt = Number(rec.editedAtMs ?? 0);
-    return `${last.id}|idle|${editedAt}|${content.length}:${content.slice(-64)}`;
-  });
+  const agents = useMemo(
+    () => (mentionPopoverOpen ? useRosterStore.getState().agents : EMPTY_ROSTER_AGENTS),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [mentionPopoverOpen, mentionAgentsKey],
+  );
+  const {
+    hasEntries,
+    lastEntryId,
+    lastEntryTs,
+    lastEntryStreaming,
+    settledEntrySignature,
+  } = useChatStore(
+    useShallow((s) => {
+      const list = s.entriesByAgent[agent.id];
+      if (!list || list.length === 0) {
+        return {
+          hasEntries: false,
+          lastEntryId: undefined,
+          lastEntryTs: 0,
+          lastEntryStreaming: false,
+          settledEntrySignature: '',
+        };
+      }
+      const last = list[list.length - 1]!;
+      const rec = last as {
+        content?: unknown;
+        editedAtMs?: unknown;
+        isStreaming?: unknown;
+        streaming?: unknown;
+        message?: { content?: unknown };
+      };
+      const streaming = Boolean(rec.isStreaming || rec.streaming);
+      let sig = '';
+      if (last.id) {
+        if (streaming) {
+          sig = `${last.id}|streaming`;
+        } else {
+          const content =
+            typeof rec.content === 'string'
+              ? rec.content
+              : typeof rec.message?.content === 'string'
+                ? rec.message.content
+                : '';
+          const editedAt = Number(rec.editedAtMs ?? 0);
+          sig = `${last.id}|idle|${editedAt}|${content.length}:${content.slice(-64)}`;
+        }
+      }
+      return {
+        hasEntries: true,
+        lastEntryId: last.id,
+        lastEntryTs: last.timestampMs ?? 0,
+        lastEntryStreaming: streaming,
+        settledEntrySignature: sig,
+      };
+    }),
+  );
   const hasSendingOptimistic = useChatStore((s) =>
     (s.optimisticByAgent[agent.id] ?? EMPTY_OPTIMISTIC).some((o) => o.status === 'sending'),
   );
@@ -514,6 +575,7 @@ const ComposerInner: React.FC<ComposerProps> = ({
   const dictationBoostCleanupRef = useRef<(() => void) | null>(null);
   const dictationBoostPausedRef = useRef<{ current: boolean } | null>(null);
   const dictationCancelledRef = useRef(false);
+  const dictationStoppedRef = useRef(false);
   const dictationAutoSendRef = useRef(false);
   const dictationSessionIdRef = useRef(0);
   const dictationBaseDraftRef = useRef('');
@@ -552,9 +614,7 @@ const ComposerInner: React.FC<ComposerProps> = ({
   useEffect(() => {
     onAttachOpenChange?.(attachOpen);
   }, [attachOpen, onAttachOpenChange]);
-  const [caretPos, setCaretPos] = useState(draft.text.length);
   const [activeMenuIndex, setActiveMenuIndex] = useState(0);
-  const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
   const [showExpandToggle, setShowExpandToggle] = useState(false);
   const [fullscreenEditorOpen, setFullscreenEditorOpen] = useState(false);
   const [stagedDocPreview, setStagedDocPreview] = useState<{
@@ -631,7 +691,7 @@ const ComposerInner: React.FC<ComposerProps> = ({
   const steerAckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressNextFocusRestoreRef = useRef(false);
   const [dragOverComposer, setDragOverComposer] = useState(false);
-  const { runtime: pluginRuntime } = usePluginRuntime(agent.id);
+  const { runtime: pluginRuntime } = usePluginRuntime(agent.id, { trackLoading: false });
   const [legacyPluginCommands, setLegacyPluginCommands] = useState<
     Array<{ cmd: string; desc: string; pluginId?: string; actionId?: string; insertText?: string }>
   >([]);
@@ -698,6 +758,7 @@ const ComposerInner: React.FC<ComposerProps> = ({
 
   const stopActiveDictationResources = useCallback(() => {
     dictationCancelledRef.current = true;
+    dictationStoppedRef.current = true;
     dictationAutoSendRef.current = false;
     dictationSessionIdRef.current += 1;
     dictationPausedRef.current = false;
@@ -1313,20 +1374,6 @@ const ComposerInner: React.FC<ComposerProps> = ({
     };
   }, [agent.id, draft.text, lang, isComposing, caretAtEnd, dismissedGhostForText, suggestionsEnabled]);
 
-  // Caret-aware `@` mention, `/` slash, and `:` emoji triggers
-  const activeTrigger = useMemo(() => {
-    const effectiveCaret = Math.min(caretPos, draft.text.length);
-    const trig = scanComposerTrigger(draft.text, effectiveCaret);
-    if (!trig) return null;
-    const key = `${trig.kind}:${trig.startIndex}:${trig.query}`;
-    if (dismissedTriggerKey === key) return null;
-    return trig;
-  }, [caretPos, draft.text, dismissedTriggerKey]);
-
-  const mentionQuery = activeTrigger?.kind === 'mention' ? activeTrigger.query : null;
-  const slashQuery = activeTrigger?.kind === 'slash' ? activeTrigger.query : null;
-  const emojiQuery = activeTrigger?.kind === 'emoji' ? activeTrigger.query : null;
-
   const groupMembers = useMemo(() => {
     if (!agent.isGroup || !agent.memberIds?.length) return [];
     const byId = new Map(agents.map((a) => [a.id, a]));
@@ -1839,6 +1886,7 @@ const ComposerInner: React.FC<ComposerProps> = ({
 
   const cancelDictation = () => {
     dictationCancelledRef.current = true;
+    dictationStoppedRef.current = true;
     dictationAutoSendRef.current = false;
     dictationSessionIdRef.current += 1;
     dictationPausedRef.current = false;
@@ -1905,6 +1953,7 @@ const ComposerInner: React.FC<ComposerProps> = ({
     setDictationElapsedSec(0);
     setDictationPaused(false);
     dictationCancelledRef.current = false;
+    dictationStoppedRef.current = false;
     dictationPausedRef.current = false;
     dictationBaseDraftRef.current = draftTextRef.current;
     const sessionId = ++dictationSessionIdRef.current;
@@ -1977,6 +2026,7 @@ const ComposerInner: React.FC<ComposerProps> = ({
           unmountedRef.current ||
           sessionId !== dictationSessionIdRef.current ||
           dictationCancelledRef.current ||
+          dictationStoppedRef.current ||
           dictationPausedRef.current ||
           dictationPartialInFlightRef.current
         ) {
@@ -1998,7 +2048,8 @@ const ComposerInner: React.FC<ComposerProps> = ({
             if (
               unmountedRef.current ||
               sessionId !== dictationSessionIdRef.current ||
-              dictationCancelledRef.current
+              dictationCancelledRef.current ||
+              dictationStoppedRef.current
             ) {
               return;
             }
@@ -2007,6 +2058,7 @@ const ComposerInner: React.FC<ComposerProps> = ({
               !unmountedRef.current &&
               sessionId === dictationSessionIdRef.current &&
               !dictationCancelledRef.current &&
+              !dictationStoppedRef.current &&
               res.text?.trim()
             ) {
               const clean = res.text.trim();
@@ -2080,6 +2132,7 @@ const ComposerInner: React.FC<ComposerProps> = ({
   };
 
   const stopDictation = (autoSend = false) => {
+    dictationStoppedRef.current = true;
     dictationCancelledRef.current = false;
     dictationAutoSendRef.current = autoSend;
     setDictating(false);
@@ -2416,9 +2469,12 @@ const ComposerInner: React.FC<ComposerProps> = ({
   }, [setComposerSuggestionsVisible]);
 
   const validMentionNames = useMemo(() => {
-    const list = agent.isGroup ? groupMembers : agents.filter((a) => !a.isGroup && a.id !== agent.id);
-    return list.map((a) => a.name).filter(Boolean).sort((a, b) => b.length - a.length);
-  }, [agent.isGroup, agent.id, groupMembers, agents]);
+    if (!hasStandaloneAt || !mentionHighlightNamesKey) return [];
+    return mentionHighlightNamesKey
+      .split('\0')
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+  }, [hasStandaloneAt, mentionHighlightNamesKey]);
 
   const validCommandNames = useMemo(
     () => pluginCommands.map((c) => c.cmd).sort((a, b) => b.length - a.length),

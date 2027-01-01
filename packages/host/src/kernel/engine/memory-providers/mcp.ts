@@ -2,7 +2,7 @@ import type { ExternalMemoryProviderConfig, ExternalMemoryProviderKind } from '@
 import type { ConnectorsManager } from '../../../connectors/manager.js';
 import { scopeAllowedForWrite } from './persistence.js';
 import { effectiveScopeForQuery, extractHitsFromArray } from './recall.js';
-import { combinedSignal } from './transport.js';
+import { combinedSignal, errorTagFromException } from './transport.js';
 import type { ExternalMemoryHit, ExternalMemoryProviderAdapter } from './types.js';
 
 function parseMcpToolOutputHits(
@@ -224,13 +224,13 @@ export class McpMemoryAdapter implements ExternalMemoryProviderAdapter {
           tool.name,
           args,
           this.caller,
-          combinedSignal(this.config.timeoutMs, params.signal),
+          combinedSignal(this.config.retainTimeoutMs ?? 60_000, params.signal),
         );
         if (!res.isError) written += 1;
       }
       return { ok: written > 0, written };
-    } catch {
-      return { ok: false, written: 0 };
+    } catch (err) {
+      return { ok: false, written: 0, error: errorTagFromException(err) };
     }
   }
 

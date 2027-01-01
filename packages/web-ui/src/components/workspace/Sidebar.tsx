@@ -49,6 +49,7 @@ import type { AgentSummary, SidebarSection } from '@rokbot/protocol';
 import { getDesktopBridge, isMacDesktopFrameless } from '@/transport/desktop-bridge';
 import {
   bi,
+  type Lang,
   parseRichPreviewDisplaySegments,
   parseSidebarRichPreview,
   type PreviewMediaBadge,
@@ -750,6 +751,110 @@ const SidebarAgentRow: React.FC<SidebarAgentRowProps> = React.memo(({
 });
 SidebarAgentRow.displayName = 'SidebarAgentRow';
 
+const SidebarCuaReadyDot = React.memo<{ isAdmin: boolean }>(({ isAdmin }) => {
+  const cuaReady = useUiStore((s) => Boolean(s.cuaStatus?.enabled && !s.cuaStatus.emergencyStopped));
+  if (!isAdmin || !cuaReady) return null;
+  return (
+    <span
+      title="CUA Ready"
+      className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[var(--rok-success)]"
+    />
+  );
+});
+SidebarCuaReadyDot.displayName = 'SidebarCuaReadyDot';
+
+const SidebarTraysButton = React.memo<{
+  variant: 'rail' | 'header';
+  lang: Lang;
+  onOpen: () => void;
+}>(({ variant, lang, onOpen }) => {
+  const trayCount = useSessionStore((s) => s.trays.length);
+  if (trayCount === 0) return null;
+  if (variant === 'rail') {
+    return (
+      <button
+        type="button"
+        data-testid="sidebar-trays-btn"
+        onClick={onOpen}
+        title={bi('异常托盘中心', 'Failures & Trays', lang)}
+        className="w-9 h-9 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 flex items-center justify-center cursor-pointer"
+      >
+        <AlertTriangle className="w-4 h-4" />
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      data-testid="sidebar-trays-btn"
+      onClick={onOpen}
+      aria-label={bi('异常与托盘通知', 'Failures & Trays', lang)}
+      title={bi('异常与托盘通知', 'Failures & Trays', lang)}
+      className="rok-titlebar-no-drag h-7 px-2 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 flex items-center gap-1 text-[11px] font-semibold transition cursor-pointer"
+    >
+      <AlertTriangle className="w-3.5 h-3.5" />
+      <span>{trayCount}</span>
+    </button>
+  );
+});
+SidebarTraysButton.displayName = 'SidebarTraysButton';
+
+const SidebarUpdateAccountRow = React.memo<{
+  lang: Lang;
+  onClick: () => void;
+}>(({ lang, onClick }) => {
+  const visible = useUiStore((s) => Boolean(s.appUpdateNotice && !s.appUpdateNotice.dismissed));
+  const isWebPlatform = useUiStore((s) => s.appUpdateNotice?.platform === 'web');
+  if (!visible) return null;
+  return (
+    <button
+      type="button"
+      data-testid="sidebar-account-update-row"
+      onClick={onClick}
+      className="mx-1.5 my-1 px-2.5 py-2 w-[calc(100%-12px)] rounded-[10px] bg-[#E8F3FF] dark:bg-[#1084FE]/20 flex items-center justify-between gap-2 text-left cursor-pointer hover:opacity-95 transition"
+    >
+      <span className="text-[12.5px] font-semibold text-[#1084FE]">
+        {bi('发现新版本', 'Update available', lang)}
+      </span>
+      <span className="h-6 px-2.5 rounded-full bg-[#1084FE] text-white text-[11px] font-semibold inline-flex items-center shrink-0">
+        {!getDesktopBridge() && isWebPlatform
+          ? bi('更新', 'Update', lang)
+          : bi('安装', 'Install', lang)}
+      </span>
+    </button>
+  );
+});
+SidebarUpdateAccountRow.displayName = 'SidebarUpdateAccountRow';
+
+const SidebarUpdateDownloadButton = React.memo<{
+  lang: Lang;
+  onOpenUpdates: () => void;
+}>(({ lang, onOpenUpdates }) => {
+  const appUpdateNotice = useUiStore((s) => s.appUpdateNotice);
+  if (!appUpdateNotice || appUpdateNotice.dismissed) return null;
+  return (
+    <button
+      type="button"
+      data-testid="sidebar-update-download-btn"
+      onClick={onOpenUpdates}
+      aria-label={bi(
+        `发现新版本 v${appUpdateNotice.versionName}`,
+        `Update v${appUpdateNotice.versionName} available`,
+        lang,
+      )}
+      title={bi(
+        `发现新版本 v${appUpdateNotice.versionName} · 点击下载更新`,
+        `Update v${appUpdateNotice.versionName} available · Click to update`,
+        lang,
+      )}
+      className="w-7 h-7 rounded-full bg-[#1084FE] hover:bg-[#0B73E0] text-white flex items-center justify-center shadow-sm transition cursor-pointer shrink-0"
+    >
+      <ArrowDownToLine className="w-3.5 h-3.5" />
+    </button>
+  );
+});
+SidebarUpdateDownloadButton.displayName = 'SidebarUpdateDownloadButton';
+
 const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
   const lang = useSessionStore((s) => s.lang);
   const profile = useSessionStore((s) => s.profile);
@@ -792,7 +897,6 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
   const openWorkbenchTab = useUiStore((s) => s.openWorkbenchTab);
   const closeWorkbench = useUiStore((s) => s.closeWorkbench);
   const setAccountSwitcherOpen = useUiStore((s) => s.setAccountSwitcherOpen);
-  const cuaStatus = useUiStore((s) => s.cuaStatus);
   const setNewBotOpen = useUiStore((s) => s.setNewBotOpen);
   const setNewGroupOpen = useUiStore((s) => s.setNewGroupOpen);
   const setSearchOpen = useUiStore((s) => s.setSearchOpen);
@@ -803,11 +907,15 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
   const setHiddenDrawerOpen = useUiStore((s) => s.setHiddenDrawerOpen);
   const setTraysOpen = useUiStore((s) => s.setTraysOpen);
   const setTasksHubOpen = useUiStore((s) => s.setTasksHubOpen);
-  const appUpdateNotice = useUiStore((s) => s.appUpdateNotice);
-  const { runtime: pluginRuntime } = usePluginRuntime();
+  const { runtime: pluginRuntime } = usePluginRuntime(undefined, { trackLoading: false });
   const workbenchTabs = pluginRuntime?.workbenchTabs ?? [];
-  const trays = useSessionStore((s) => s.trays);
   const pushToast = useUiStore((s) => s.pushToast);
+  const handleOpenTrays = useCallback(() => setTraysOpen(true), [setTraysOpen]);
+  const handleOpenUpdates = useCallback(() => openSettings('updates'), [openSettings]);
+  const handleOpenUpdateFromMenu = useCallback(() => {
+    setAccountMenuOpen(false);
+    openSettings('updates');
+  }, [openSettings]);
 
   // Collapsed-rail gaze: only the nearest avatar's eyes track the pointer.
   const railAvatarElsRef = useRef<Record<string, HTMLDivElement | null>>({});
@@ -2451,17 +2559,7 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
           </div>
 
           <div className="w-full py-2.5 flex flex-col items-center gap-1.5 border-t border-[var(--rok-border-subtle)] shrink-0">
-            {trays.length > 0 && (
-              <button
-                type="button"
-                data-testid="sidebar-trays-btn"
-                onClick={() => setTraysOpen(true)}
-                title={bi('异常托盘中心', 'Failures & Trays', lang)}
-                className="w-9 h-9 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 flex items-center justify-center cursor-pointer"
-              >
-                <AlertTriangle className="w-4 h-4" />
-              </button>
-            )}
+            <SidebarTraysButton variant="rail" lang={lang} onOpen={handleOpenTrays} />
             <button
               type="button"
               data-testid="sidebar-new-bot-btn"
@@ -2535,19 +2633,7 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
           >
             <PanelLeft className="w-4 h-4 text-[var(--rok-text-secondary)]" />
           </button>
-          {trays.length > 0 && (
-            <button
-              type="button"
-              data-testid="sidebar-trays-btn"
-              onClick={() => setTraysOpen(true)}
-              aria-label={bi('异常与托盘通知', 'Failures & Trays', lang)}
-              title={bi('异常与托盘通知', 'Failures & Trays', lang)}
-              className="rok-titlebar-no-drag h-7 px-2 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 flex items-center gap-1 text-[11px] font-semibold transition cursor-pointer"
-            >
-              <AlertTriangle className="w-3.5 h-3.5" />
-              <span>{trays.length}</span>
-            </button>
-          )}
+          <SidebarTraysButton variant="header" lang={lang} onOpen={handleOpenTrays} />
           {failedOutboxItems.length > 0 && (
             <div ref={outboxContainerRef} className="relative">
               <button
@@ -3439,26 +3525,7 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
               data-testid="sidebar-account-popover"
               className="rok-menu-opaque absolute left-3 bottom-14 z-50 w-56 rounded-[14px] overflow-hidden text-[13px] py-1"
             >
-              {appUpdateNotice && !appUpdateNotice.dismissed && (
-                <button
-                  type="button"
-                  data-testid="sidebar-account-update-row"
-                  onClick={() => {
-                    setAccountMenuOpen(false);
-                    openSettings('updates');
-                  }}
-                  className="mx-1.5 my-1 px-2.5 py-2 w-[calc(100%-12px)] rounded-[10px] bg-[#E8F3FF] dark:bg-[#1084FE]/20 flex items-center justify-between gap-2 text-left cursor-pointer hover:opacity-95 transition"
-                >
-                  <span className="text-[12.5px] font-semibold text-[#1084FE]">
-                    {bi('发现新版本', 'Update available', lang)}
-                  </span>
-                  <span className="h-6 px-2.5 rounded-full bg-[#1084FE] text-white text-[11px] font-semibold inline-flex items-center shrink-0">
-                    {!getDesktopBridge() && appUpdateNotice.platform === 'web'
-                      ? bi('更新', 'Update', lang)
-                      : bi('安装', 'Install', lang)}
-                  </span>
-                </button>
-              )}
+              <SidebarUpdateAccountRow lang={lang} onClick={handleOpenUpdateFromMenu} />
 
               <button
                 type="button"
@@ -3590,34 +3657,10 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
             className="w-8 h-8 rounded-[10px] flex items-center justify-center text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] hover:bg-[#1c1c1c0d] dark:hover:bg-white/10 transition cursor-pointer relative shrink-0"
           >
             <LayoutGrid className="w-4 h-4" />
-            {isAdmin && cuaStatus?.enabled && !cuaStatus.emergencyStopped && (
-              <span
-                title="CUA Ready"
-                className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[var(--rok-success)]"
-              />
-            )}
+            <SidebarCuaReadyDot isAdmin={isAdmin} />
           </button>
 
-          {appUpdateNotice && !appUpdateNotice.dismissed && (
-            <button
-              type="button"
-              data-testid="sidebar-update-download-btn"
-              onClick={() => openSettings('updates')}
-              aria-label={bi(
-                `发现新版本 v${appUpdateNotice.versionName}`,
-                `Update v${appUpdateNotice.versionName} available`,
-                lang,
-              )}
-              title={bi(
-                `发现新版本 v${appUpdateNotice.versionName} · 点击下载更新`,
-                `Update v${appUpdateNotice.versionName} available · Click to update`,
-                lang,
-              )}
-              className="w-7 h-7 rounded-full bg-[#1084FE] hover:bg-[#0B73E0] text-white flex items-center justify-center shadow-sm transition cursor-pointer shrink-0"
-            >
-              <ArrowDownToLine className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <SidebarUpdateDownloadButton lang={lang} onOpenUpdates={handleOpenUpdates} />
         </div>
       </div>
 

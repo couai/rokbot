@@ -262,7 +262,7 @@ const APPROVAL_RPC_MAP: Record<ApprovalType, string> = {
   'cookie-origin-approval': 'resolveAutoReviewApproval',
   'publish-approval': 'resolveAutoReviewApproval',
   'x-money-challenge': 'respondToWidget',
-  'credential-request': 'submitSecret',
+  'credential-request': 'resolveCredentialRequest',
 };
 
 function extractErrorMessage(parsed: unknown, status: number): {
@@ -323,7 +323,11 @@ export class HostHttpClient {
   }
 
   private buildUrl(path: string, query?: Record<string, string | number | undefined>): string {
-    const url = new URL(path.startsWith('/') ? path : `/${path}`, `${this.baseUrl}/`);
+    const base = new URL(`${this.baseUrl}/`);
+    const url = new URL(path.startsWith('/') ? path : `/${path}`, base);
+    if (url.origin !== base.origin) {
+      throw new Error(`Refusing cross-origin request path: ${path}`);
+    }
     if (query) {
       for (const [k, v] of Object.entries(query)) {
         if (v !== undefined && v !== '') {
@@ -336,7 +340,7 @@ export class HostHttpClient {
 
   private composeSignal(options?: RequestOptions): AbortSignal | undefined {
     const timeout = options?.timeoutMs ?? this.timeoutMs;
-    const timeoutSignal = timeout > 0 ? AbortSignal.timeout(timeout) : undefined;
+    const timeoutSignal = Number.isFinite(timeout) && timeout > 0 ? AbortSignal.timeout(timeout) : undefined;
     if (options?.signal && timeoutSignal) {
       return AbortSignal.any([options.signal, timeoutSignal]);
     }
@@ -793,8 +797,6 @@ export class HostHttpClient {
             : 'allowed';
     } else if (rpcMethod === 'resolveVirtualCardApproval') {
       if (decision === 'allow') decision = 'allow-once';
-      resolution = rawDecision === 'deny' ? 'denied' : 'approved';
-    } else if (rpcMethod === 'resolveCredentialRequest') {
       resolution = rawDecision === 'deny' ? 'denied' : 'approved';
     } else {
       resolution = rawDecision === 'deny' ? 'denied' : 'approved';

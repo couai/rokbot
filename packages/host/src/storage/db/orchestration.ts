@@ -3,7 +3,7 @@ import * as orchestration from '../repos/orchestration.js';
 import type { RepositoryContext } from './repository-context.js';
 
 export const orchestrationMethods = {
-  upsertSubagentSession(row: Omit<SubagentSessionRow, 'updatedAtMs'> & { updatedAtMs?: number }): SubagentSessionRow {
+  upsertSubagentSession(row: Omit<SubagentSessionRow, 'updatedAtMs'> & { updatedAtMs?: number; clearWorktree?: boolean }): SubagentSessionRow {
     return orchestration.upsertSubagentSession(this, row);
   },
 
@@ -21,6 +21,14 @@ export const orchestrationMethods = {
 
   deleteSubagentSession(id: string): boolean {
     return orchestration.deleteSubagentSession(this, id);
+  },
+
+  listSubagentWorktreesForAgents(agentIds: string[]) {
+    return orchestration.listSubagentWorktreesForAgents(this, agentIds);
+  },
+
+  pruneOldSubagentSessionsWithWorktrees(parentAgentId: string, keep = 50) {
+    return orchestration.pruneOldSubagentSessionsWithWorktrees(this, parentAgentId, keep);
   },
 
   pruneOldSubagentSessions(parentAgentId: string, keep = 50): number {
@@ -44,12 +52,22 @@ export const orchestrationMethods = {
     return orchestration.claimTeamTask(this, conversationAgentId, taskId, ownerId, expectedVersion);
   },
 
-  completeTeamTask(conversationAgentId: string, taskId: string, result?: string): { ok: boolean; task?: TeamTaskRow; error?: string } {
-    return orchestration.completeTeamTask(this, conversationAgentId, taskId, result);
+  completeTeamTask(
+    conversationAgentId: string,
+    taskId: string,
+    result?: string,
+    opts?: { ownerId?: string; expectedVersion?: number },
+  ): { ok: boolean; task?: TeamTaskRow; error?: string } {
+    return orchestration.completeTeamTask(this, conversationAgentId, taskId, result, opts);
   },
 
-  blockTeamTask(conversationAgentId: string, taskId: string, reason?: string): { ok: boolean; task?: TeamTaskRow; error?: string } {
-    return orchestration.blockTeamTask(this, conversationAgentId, taskId, reason);
+  blockTeamTask(
+    conversationAgentId: string,
+    taskId: string,
+    reason?: string,
+    opts?: { ownerId?: string; expectedVersion?: number },
+  ): { ok: boolean; task?: TeamTaskRow; error?: string } {
+    return orchestration.blockTeamTask(this, conversationAgentId, taskId, reason, opts);
   },
 
   getAgentPlan(agentId: string): {
@@ -117,26 +135,24 @@ export const orchestrationMethods = {
     return orchestration.getAgentGoal(this, agentId);
   },
 
-  upsertAgentGoal(goal: {
-    agentId: string;
-    objective: string;
-    acceptanceCriteria: string;
-    status: 'active' | 'paused' | 'completed' | 'blocked';
-    mode: 'same_session' | 'ralph_fresh';
-    roundsCompleted: number;
-    maxRounds: number;
-    tokensUsed: number;
-    maxTokenBudget: number | null;
-    consecutiveNoProgress: number;
-    consecutiveErrors: number;
-    lastProgressFingerprint: string;
-    lastHandoff: string;
-    blockCode: string | null;
-    blockReason: string | null;
-    version: number;
-    updatedAtMs: number;
-  }) {
+  upsertAgentGoal: (function upsertAgentGoal(
+    this: RepositoryContext,
+    goal: orchestration.AgentGoalRecordInput & { expectedVersion?: number },
+  ) {
     return orchestration.upsertAgentGoal(this, goal);
+  }) as {
+    (
+      this: RepositoryContext,
+      goal: orchestration.AgentGoalRecordInput & { expectedVersion: number },
+    ): orchestration.AgentGoalRecordInput | null;
+    (
+      this: RepositoryContext,
+      goal: orchestration.AgentGoalRecordInput & { expectedVersion?: undefined },
+    ): orchestration.AgentGoalRecordInput;
+    (
+      this: RepositoryContext,
+      goal: orchestration.AgentGoalRecordInput & { expectedVersion?: number },
+    ): orchestration.AgentGoalRecordInput | null;
   },
 
   clearAgentGoal(agentId: string): void {

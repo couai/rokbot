@@ -1,4 +1,5 @@
 import type { ExternalMemoryScopePolicy } from '@rokbot/protocol';
+import { errorTagFromException } from './transport.js';
 import type { ExternalMemoryProviderAdapter } from './types.js';
 
 export function scopeAllowedForWrite(scope: 'agent' | 'user', policy?: ExternalMemoryScopePolicy): boolean {
@@ -14,8 +15,8 @@ export function scopeAllowedForWrite(scope: 'agent' | 'user', policy?: ExternalM
 export async function forgetByIdOrContent(
   adapter: Pick<ExternalMemoryProviderAdapter, 'recall'>,
   params: Parameters<NonNullable<ExternalMemoryProviderAdapter['forget']>>[0],
-  deleteById: (id: string) => Promise<{ ok: boolean }>,
-): Promise<{ ok: boolean; deleted: number }> {
+  deleteById: (id: string) => Promise<{ ok: boolean; status?: number }>,
+): Promise<{ ok: boolean; deleted: number; statusCode?: number; error?: string }> {
   try {
     const ids: string[] = [];
     if (params.itemId && !params.itemId.startsWith('mem-')) {
@@ -35,12 +36,18 @@ export async function forgetByIdOrContent(
       }
     }
     let deleted = 0;
+    let failedStatus: number | undefined;
     for (const id of ids) {
       const res = await deleteById(id);
       if (res.ok) deleted += 1;
+      else if (res.status !== 404) failedStatus = res.status ?? 0;
     }
-    return { ok: true, deleted };
-  } catch {
-    return { ok: false, deleted: 0 };
+    return {
+      ok: failedStatus === undefined,
+      deleted,
+      ...(failedStatus !== undefined && failedStatus > 0 ? { statusCode: failedStatus } : {}),
+    };
+  } catch (err) {
+    return { ok: false, deleted: 0, error: errorTagFromException(err) };
   }
 }

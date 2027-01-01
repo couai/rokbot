@@ -64,11 +64,11 @@ describe('Security hardening regressions (SSRF, proxy, federation, hot-plug, std
     const cookie = (setupRes.headers.get('set-cookie') ?? '').split(';')[0]!;
     const hdrs = { 'Content-Type': 'application/json', 'x-rokbot-csrf': '1', Cookie: cookie };
 
-    // 1. detect-protocol blocks private/loopback/metadata IPs without calling fetch
+    // 1. detect-protocol blocks metadata/restricted SSRF targets without calling fetch
     for (const badBase of [
-      'http://127.0.0.1:8080/v1',
       'http://169.254.169.254/latest',
       'http://metadata.google.internal/v1',
+      'http://[::ffff:169.254.169.254]/latest',
     ]) {
       const res = await fetch(`${server.url}/admin/api/model/providers/detect-protocol`, {
         method: 'POST',
@@ -77,15 +77,32 @@ describe('Security hardening regressions (SSRF, proxy, federation, hot-plug, std
       });
       expect(res.status).toBe(403);
     }
+    const badSchemeRes = await fetch(`${server.url}/admin/api/model/providers/detect-protocol`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({ baseUrl: 'file:///etc/passwd' }),
+    });
+    expect(badSchemeRes.status).toBe(400);
     expect(fetchCalls).toHaveLength(0);
 
-    // 2. test-models blocks private baseUrl and private extraEndpoints.decision
+    // 2. test-models blocks metadata baseUrl and private/loopback extraEndpoints.decision
     const badTestBase = await fetch(`${server.url}/admin/api/model/providers/test-models`, {
       method: 'POST',
       headers: hdrs,
-      body: JSON.stringify({ baseUrl: 'http://127.0.0.1:11434/v1', models: ['gpt-4o'] }),
+      body: JSON.stringify({ baseUrl: 'http://169.254.169.254/latest/v1', models: ['gpt-4o'] }),
     });
     expect(badTestBase.status).toBe(403);
+
+    const badLoopbackDecision = await fetch(`${server.url}/admin/api/model/providers/test-models`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({
+        baseUrl: 'https://relay.example.com/v1',
+        models: ['rerank-v3.5'],
+        extraEndpoints: { decision: 'http://127.0.0.1:11434/v1' },
+      }),
+    });
+    expect(badLoopbackDecision.status).toBe(403);
 
     const badExtraEp = await fetch(`${server.url}/admin/api/model/providers/test-models`, {
       method: 'POST',

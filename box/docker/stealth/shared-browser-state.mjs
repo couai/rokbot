@@ -21,10 +21,137 @@ export const PAYLOAD_BOUNDS = Object.freeze({
   maxStorageTotalBytes: 512 * 1024,
 });
 
-function isPrivateOrLoopbackHost(host) {
-  const h = String(host || "").toLowerCase();
-  if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]") return true;
-  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+function parseIPv4Octets(raw) {
+  const parts = String(raw || "").split(".");
+  if (parts.length < 1 || parts.length > 4) return null;
+  const nums = [];
+  for (const part of parts) {
+    if (!part) return null;
+    let val;
+    if (/^0x[0-9a-f]+$/i.test(part)) {
+      val = Number.parseInt(part.slice(2), 16);
+    } else if (/^0[0-7]+$/.test(part)) {
+      val = Number.parseInt(part.slice(1), 8);
+    } else if (/^(?:0|[1-9]\d*)$/.test(part)) {
+      val = Number.parseInt(part, 10);
+    } else {
+      return null;
+    }
+    if (!Number.isFinite(val) || val < 0) return null;
+    nums.push(val);
+  }
+  if (nums.length === 1) {
+    const v = nums[0];
+    if (v > 0xffffffff) return null;
+    return [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff];
+  }
+  if (nums.length === 2) {
+    if (nums[0] > 0xff || nums[1] > 0xffffff) return null;
+    return [nums[0], (nums[1] >>> 16) & 0xff, (nums[1] >>> 8) & 0xff, nums[1] & 0xff];
+  }
+  if (nums.length === 3) {
+    if (nums[0] > 0xff || nums[1] > 0xff || nums[2] > 0xffff) return null;
+    return [nums[0], nums[1], (nums[2] >>> 8) & 0xff, nums[2] & 0xff];
+  }
+  if (nums.some((n) => n > 0xff)) return null;
+  return nums;
+}
+
+function isPrivateIPv4Octets(octets) {
+  if (!octets || octets.length !== 4) return false;
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  return false;
+}
+
+function parseIPv6Words(raw) {
+  const halves = String(raw || "").split("::");
+  if (halves.length > 2) return null;
+
+  const parseSide = (side, allowEmbeddedV4) => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const words = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (tok.includes(".")) {
+        if (!allowEmbeddedV4 || i !== tokens.length - 1) return null;
+        const v4 = parseIPv4Octets(tok);
+        if (!v4) return null;
+        words.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        words.push(Number.parseInt(tok, 16));
+      }
+    }
+    return words;
+  };
+
+  if (halves.length === 1) {
+    const words = parseSide(halves[0], true);
+    return words && words.length === 8 ? words : null;
+  }
+
+  const left = parseSide(halves[0], false);
+  const right = parseSide(halves[1], true);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+export function isPrivateOrLoopbackHost(host) {
+  let h = String(host || "").trim().toLowerCase().replace(/^\.+/, "").replace(/\.+$/, "");
+  if (!h) return false;
+  if (h.startsWith("[") && h.endsWith("]")) {
+    h = h.slice(1, -1);
+  }
+  const zoneIdx = h.indexOf("%");
+  if (zoneIdx >= 0) {
+    h = h.slice(0, zoneIdx);
+  }
+  if (!h) return false;
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+
+  const v4 = parseIPv4Octets(h);
+  if (v4) {
+    return isPrivateIPv4Octets(v4);
+  }
+
+  if (h.includes(":")) {
+    const words = parseIPv6Words(h);
+    if (!words) return false;
+    const allZeroPrefix = words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0;
+    // ::1 (loopback) and :: (unspecified)
+    if (allZeroPrefix && words[5] === 0 && words[6] === 0 && (words[7] === 0 || words[7] === 1)) {
+      return true;
+    }
+    // fc00::/7 (unique local IPv6)
+    if ((words[0] & 0xfe00) === 0xfc00) {
+      return true;
+    }
+    // fe80::/10 (link-local IPv6)
+    if ((words[0] & 0xffc0) === 0xfe80) {
+      return true;
+    }
+    // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96)
+    if (allZeroPrefix && (words[5] === 0xffff || words[5] === 0)) {
+      const embeddedV4 = [
+        (words[6] >>> 8) & 0xff,
+        words[6] & 0xff,
+        (words[7] >>> 8) & 0xff,
+        words[7] & 0xff,
+      ];
+      return isPrivateIPv4Octets(embeddedV4);
+    }
+  }
   return false;
 }
 

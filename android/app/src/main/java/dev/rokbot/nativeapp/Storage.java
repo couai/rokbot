@@ -308,8 +308,11 @@ public class Storage {
         if (hasHttp) {
             ed.putString("gatewayUrl", cleanHttp);
             ed.putString("reportedGatewayUrl", cleanHttp);
-        } else if (hasTc) {
-            ed.putString("gatewayUrl", cleanTc);
+        } else {
+            ed.remove("reportedGatewayUrl");
+            if (hasTc) {
+                ed.putString("gatewayUrl", cleanTc);
+            }
         }
         if (hasTc) {
             ed.putString("tailcatLink", cleanTc);
@@ -336,7 +339,7 @@ public class Storage {
     }
 
     public static synchronized void setPreferTailcat(Context context, boolean prefer) {
-        prefs(context).edit().putBoolean("preferTailcat", prefer).commit();
+        prefs(context).edit().putBoolean("preferTailcat", prefer).apply();
     }
 
     public static String getDirectFallbackUrl(Context context) {
@@ -446,7 +449,7 @@ public class Storage {
     }
 
     public static void setThemePreference(Context context, String mode) {
-        prefs(context).edit().putString("theme_mode", mode != null ? mode : "auto").commit();
+        prefs(context).edit().putString("theme_mode", mode != null ? mode : "auto").apply();
     }
 
     public static synchronized void updateGatewayUrl(Context context, String gatewayUrl) {
@@ -520,7 +523,7 @@ public class Storage {
         putOrRemoveTrimmed(ed, "accountDisplayName", displayName);
         putOrRemoveTrimmed(ed, "accountRole", role);
         putOrRemoveTrimmed(ed, "activeClientDeviceId", clientDeviceId);
-        ed.commit();
+        ed.apply();
     }
 
     private static void putOrRemoveTrimmed(SharedPreferences.Editor ed, String key, String value) {
@@ -556,7 +559,7 @@ public class Storage {
         if (!"admin".equals(normalized) && !"member".equals(normalized)) return false;
         String prev = getAccountRole(context);
         if (normalized.equals(prev)) return false;
-        prefs(context).edit().putString("accountRole", normalized).commit();
+        prefs(context).edit().putString("accountRole", normalized).apply();
         return true;
     }
 
@@ -707,7 +710,7 @@ public class Storage {
     }
 
     public static void setBackgroundNotificationsEnabled(Context context, boolean enabled) {
-        prefs(context).edit().putBoolean("backgroundNotifications", enabled).commit();
+        prefs(context).edit().putBoolean("backgroundNotifications", enabled).apply();
     }
 
     public static String getPushProvider(Context context) {
@@ -715,17 +718,17 @@ public class Storage {
     }
 
     public static void setPushProvider(Context context, String provider) {
-        prefs(context).edit().putString("pushProvider", provider != null ? provider : "none").commit();
+        prefs(context).edit().putString("pushProvider", provider != null ? provider : "none").apply();
     }
 
     public static String getNtfyUrl(Context context) { return prefs(context).getString("ntfyUrl", ""); }
-    public static void setNtfyUrl(Context context, String v) { prefs(context).edit().putString("ntfyUrl", v != null ? v : "").commit(); }
+    public static void setNtfyUrl(Context context, String v) { prefs(context).edit().putString("ntfyUrl", v != null ? v : "").apply(); }
 
     public static String getNtfyToken(Context context) { return getSealed(context, "ntfyToken"); }
     public static void setNtfyToken(Context context, String v) { putSealed(context, "ntfyToken", v); }
 
     public static String getWebhookUrl(Context context) { return prefs(context).getString("webhookUrl", ""); }
-    public static void setWebhookUrl(Context context, String v) { prefs(context).edit().putString("webhookUrl", v != null ? v : "").commit(); }
+    public static void setWebhookUrl(Context context, String v) { prefs(context).edit().putString("webhookUrl", v != null ? v : "").apply(); }
 
     public static String getWebhookSecret(Context context) { return getSealed(context, "webhookSecret"); }
     public static void setWebhookSecret(Context context, String v) { putSealed(context, "webhookSecret", v); }
@@ -734,28 +737,28 @@ public class Storage {
     public static void setFcmToken(Context context, String v) { putSealed(context, "fcmToken", v); }
 
     public static String getUnifiedPushDistributor(Context context) { return prefs(context).getString("unifiedPushDistributor", ""); }
-    public static void setUnifiedPushDistributor(Context context, String v) { prefs(context).edit().putString("unifiedPushDistributor", v != null ? v : "").commit(); }
+    public static void setUnifiedPushDistributor(Context context, String v) { prefs(context).edit().putString("unifiedPushDistributor", v != null ? v : "").apply(); }
 
     public static String getUnifiedPushEndpoint(Context context) { return prefs(context).getString("unifiedPushEndpoint", ""); }
-    public static void setUnifiedPushEndpoint(Context context, String v) { prefs(context).edit().putString("unifiedPushEndpoint", v != null ? v : "").commit(); }
+    public static void setUnifiedPushEndpoint(Context context, String v) { prefs(context).edit().putString("unifiedPushEndpoint", v != null ? v : "").apply(); }
 
     public static synchronized String getOrCreateUnifiedPushInstance(Context context) {
         String existing = prefs(context).getString("unifiedPushInstance", null);
         if (existing != null && !existing.isEmpty()) return existing;
         String fresh = UUID.randomUUID().toString();
-        prefs(context).edit().putString("unifiedPushInstance", fresh).commit();
+        prefs(context).edit().putString("unifiedPushInstance", fresh).apply();
         return fresh;
     }
 
     public static synchronized void resetUnifiedPushInstance(Context context) {
-        prefs(context).edit().remove("unifiedPushInstance").commit();
+        prefs(context).edit().remove("unifiedPushInstance").apply();
     }
 
     public static synchronized String getOrCreateClientDeviceId(Context context) {
         String existing = prefs(context).getString("clientDeviceIdFallback", null);
         if (existing != null && !existing.isEmpty()) return existing;
         String fresh = "android-" + UUID.randomUUID().toString().replace("-", "");
-        prefs(context).edit().putString("clientDeviceIdFallback", fresh).commit();
+        prefs(context).edit().putString("clientDeviceIdFallback", fresh).apply();
         return fresh;
     }
 
@@ -764,7 +767,7 @@ public class Storage {
         SharedPreferences.Editor ed = prefs(context).edit();
         if (err == null || err.isEmpty()) ed.remove("registrationError");
         else ed.putString("registrationError", err);
-        ed.commit();
+        ed.apply();
     }
 
     public static boolean wasNotificationPermissionAsked(Context context) {
@@ -772,7 +775,7 @@ public class Storage {
     }
 
     public static void setNotificationPermissionAsked(Context context) {
-        prefs(context).edit().putBoolean("askedNotificationPermission", true).commit();
+        prefs(context).edit().putBoolean("askedNotificationPermission", true).apply();
     }
 
     // ---- Profile cache & preconfig ----
@@ -784,7 +787,7 @@ public class Storage {
     }
 
     public static void setProfileCache(Context context, JSONObject profile) {
-        prefs(context).edit().putString("profileCache", profile != null ? profile.toString() : null).commit();
+        prefs(context).edit().putString("profileCache", profile != null ? profile.toString() : null).apply();
     }
 
     public static String getUpdateFeedUrl(Context context) {
@@ -795,7 +798,7 @@ public class Storage {
         SharedPreferences.Editor ed = prefs(context).edit();
         if (url == null || url.trim().isEmpty()) ed.remove("updateFeedUrl");
         else ed.putString("updateFeedUrl", url.trim());
-        ed.commit();
+        ed.apply();
     }
 
     public static boolean isAutoDownloadUpdatesEnabled(Context context) {
@@ -804,7 +807,7 @@ public class Storage {
 
     public static void setAutoDownloadUpdatesEnabled(Context context, boolean enabled) {
         if (context == null) return;
-        prefs(context).edit().putBoolean("autoDownloadUpdates", enabled).commit();
+        prefs(context).edit().putBoolean("autoDownloadUpdates", enabled).apply();
     }
 
     public static boolean isTaskCapsuleEnabled(Context context) {
@@ -813,7 +816,7 @@ public class Storage {
 
     public static void setTaskCapsuleEnabled(Context context, boolean enabled) {
         if (context == null) return;
-        prefs(context).edit().putBoolean("taskCapsuleEnabled", enabled).commit();
+        prefs(context).edit().putBoolean("taskCapsuleEnabled", enabled).apply();
         for (Runnable listener : sTaskCapsuleListeners) {
             try {
                 listener.run();
@@ -831,12 +834,12 @@ public class Storage {
         SharedPreferences.Editor ed = prefs(context).edit();
         if (metaJson == null || metaJson.trim().isEmpty()) ed.remove("stagedUpdateMeta");
         else ed.putString("stagedUpdateMeta", metaJson.trim());
-        ed.commit();
+        ed.apply();
     }
 
     public static void clearStagedUpdateMeta(Context context) {
         if (context == null) return;
-        prefs(context).edit().remove("stagedUpdateMeta").commit();
+        prefs(context).edit().remove("stagedUpdateMeta").apply();
     }
 
     private static final String KEY_VOICE_PREF_MAP = "voicePreferencesByAgent";
@@ -857,11 +860,11 @@ public class Storage {
         }
     }
 
-    public static String getVoicePreferenceId(Context context) {
+    public static synchronized String getVoicePreferenceId(Context context) {
         return getVoicePreferenceId(context, null);
     }
 
-    public static String getVoicePreferenceId(Context context, String agentId) {
+    public static synchronized String getVoicePreferenceId(Context context, String agentId) {
         if (context == null) return "";
         String cleanAgent = agentId != null ? agentId.trim() : "";
         if (cleanAgent.isEmpty()) {
@@ -875,11 +878,11 @@ public class Storage {
         return id != null ? id.trim() : "";
     }
 
-    public static float getVoicePreferenceSpeed(Context context) {
+    public static synchronized float getVoicePreferenceSpeed(Context context) {
         return getVoicePreferenceSpeed(context, null);
     }
 
-    public static float getVoicePreferenceSpeed(Context context, String agentId) {
+    public static synchronized float getVoicePreferenceSpeed(Context context, String agentId) {
         if (context == null) return 1.0f;
         String cleanAgent = agentId != null ? agentId.trim() : "";
         if (cleanAgent.isEmpty()) {
@@ -894,11 +897,11 @@ public class Storage {
         return clampVoiceSpeed((float) raw);
     }
 
-    public static void saveVoicePreference(Context context, String voiceId, float speed) {
+    public static synchronized void saveVoicePreference(Context context, String voiceId, float speed) {
         saveVoicePreference(context, null, voiceId, speed);
     }
 
-    public static void saveVoicePreference(Context context, String agentId, String voiceId, float speed) {
+    public static synchronized void saveVoicePreference(Context context, String agentId, String voiceId, float speed) {
         if (context == null) return;
         float clamped = Float.isNaN(speed) ? 1.0f : Math.max(0.5f, Math.min(2.0f, Math.round(speed * 20.0f) / 20.0f));
         String cleanId = voiceId != null ? voiceId.trim() : "";
@@ -909,7 +912,7 @@ public class Storage {
             else ed.putString("voicePreferenceId", cleanId);
             if (Math.abs(clamped - 1.0f) < 0.005f) ed.remove("voicePreferenceSpeed");
             else ed.putFloat("voicePreferenceSpeed", clamped);
-            ed.commit();
+            ed.apply();
             return;
         }
         try {
@@ -930,15 +933,15 @@ public class Storage {
             }
             if (map.length() == 0) ed.remove(KEY_VOICE_PREF_MAP);
             else ed.putString(KEY_VOICE_PREF_MAP, map.toString());
-            ed.commit();
+            ed.apply();
         } catch (Throwable ignored) {}
     }
 
-    public static JSONObject getVoicePreferenceObject(Context context) {
+    public static synchronized JSONObject getVoicePreferenceObject(Context context) {
         return getVoicePreferenceObject(context, null);
     }
 
-    public static JSONObject getVoicePreferenceObject(Context context, String agentId) {
+    public static synchronized JSONObject getVoicePreferenceObject(Context context, String agentId) {
         if (context == null) return null;
         String id = getVoicePreferenceId(context, agentId);
         float speed = getVoicePreferenceSpeed(context, agentId);

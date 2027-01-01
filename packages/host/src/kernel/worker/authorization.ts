@@ -204,6 +204,7 @@ export async function authorizeWorkerTool(
       userId: params.userId,
       toolName: tc.name,
       args: effectiveArgs,
+      signal: ctx.signal,
       cache: deps.autoReviewCache,
     });
     if (ctx.signal.aborted) return rejected({ error: 'Subagent aborted', aborted: true, toolName }, 'aborted');

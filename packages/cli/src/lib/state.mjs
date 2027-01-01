@@ -39,6 +39,17 @@ export function readInstanceEnv(home) {
 }
 
 export function updateInstanceEnv(home, updates = {}) {
+  for (const [k, v] of Object.entries(updates)) {
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(k)) {
+      throw new Error(`Invalid env key: ${k}`);
+    }
+    if (v !== null && v !== undefined) {
+      const strVal = String(v);
+      if (/[\u0000-\u001f\u007f]/.test(strVal)) {
+        throw new Error(`Env value for ${k} cannot contain control characters or newlines`);
+      }
+    }
+  }
   const file = envFilePath(home);
   const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   const lines = existing ? existing.replace(/\r/g, '').split('\n') : [];
@@ -49,6 +60,7 @@ export function updateInstanceEnv(home, updates = {}) {
       const m = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(line);
       if (!m || !(m[1] in updates)) return line;
       seen.add(m[1]);
+      if (updates[m[1]] === undefined) return line;
       return updates[m[1]] === null ? null : `${m[1]}=${updates[m[1]]}`;
     })
     .filter((l) => l !== null);
@@ -140,6 +152,29 @@ function yamlDoubleQuote(value) {
   return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
+function assertComposeScalar(name, value) {
+  const s = value === undefined || value === null ? '' : String(value);
+  if (/[\u0000-\u001f\u007f]/.test(s)) {
+    throw new Error(`${name} 不能包含控制字符或换行符`);
+  }
+  return s;
+}
+
+function yamlScalar(value) {
+  const s = String(value);
+  if (
+    /^[A-Za-z0-9._/:@+-]+$/.test(s) &&
+    !s.startsWith('-') &&
+    !s.startsWith('+') &&
+    !s.startsWith('@') &&
+    !/^(?:true|false|null|yes|no|on|off|~)$/i.test(s) &&
+    !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)
+  ) {
+    return s;
+  }
+  return yamlDoubleQuote(s);
+}
+
 export function renderDockerCompose({
   port = DEFAULT_NATIVE_PORT,
   publicUrl = '',
@@ -150,12 +185,16 @@ export function renderDockerCompose({
   tailcatPublicDir = '',
   boxContainer = 'rokbot-box',
 } = {}) {
-  const resolvedPublic = publicUrl || `http://127.0.0.1:${port}`;
-  const safeTailcatPublicDir =
-    tailcatPublicDir === undefined || tailcatPublicDir === null ? '' : String(tailcatPublicDir);
-  if (/[\u0000-\u001f\u007f]/.test(safeTailcatPublicDir)) {
-    throw new Error('tailcatPublicDir 不能包含控制字符或换行符');
+  const safePort = Number(port);
+  if (!Number.isInteger(safePort) || safePort < 1 || safePort > 65535) {
+    throw new Error('port 必须是 1-65535 之间的整数');
   }
+  const safeBoxImage = assertComposeScalar('boxImage', boxImage);
+  const safeHostImage = assertComposeScalar('hostImage', hostImage);
+  const safeBoxContainer = assertComposeScalar('boxContainer', boxContainer);
+  const safeTz = assertComposeScalar('tz', tz);
+  const resolvedPublic = assertComposeScalar('publicUrl', publicUrl || `http://127.0.0.1:${safePort}`);
+  const safeTailcatPublicDir = assertComposeScalar('tailcatPublicDir', tailcatPublicDir);
   const hostVolumes = ['      - host-data:/data'];
   if (withDockerSock) {
     hostVolumes.push('      - /var/run/docker.sock:/var/run/docker.sock');
@@ -167,14 +206,14 @@ export function renderDockerCompose({
 
 services:
   box:
-    image: ${boxImage}
-    container_name: ${boxContainer}
+    image: ${yamlScalar(safeBoxImage)}
+    container_name: ${yamlScalar(safeBoxContainer)}
     environment:
       BOXD_TOKEN: \${BOXD_TOKEN}
       BOXD_SCREEN_GEOMETRY: \${BOXD_SCREEN_GEOMETRY:-1280x800}
       BOXD_FS_ROOTS: /home/box:/workspace:/tmp
       BOXD_FORK_MAX: \${BOXD_FORK_MAX:-8}
-      TZ: ${tz}
+      TZ: ${yamlScalar(safeTz)}
     ports:
       - "127.0.0.1:13370:1337"
       - "127.0.0.1:13390:1339"
@@ -193,7 +232,7 @@ services:
     restart: unless-stopped
 
   host:
-    image: ${hostImage}
+    image: ${yamlScalar(safeHostImage)}
     container_name: rokbot-host
     depends_on:
       box:
@@ -201,25 +240,25 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "\${ROKBOT_BIND_IP:-0.0.0.0}:${port}:18990"
+      - "\${ROKBOT_BIND_IP:-0.0.0.0}:${safePort}:18990"
     environment:
       HOST: "0.0.0.0"
       PORT: "18990"
-      TZ: ${tz}
+      TZ: ${yamlScalar(safeTz)}
       ROKBOT_DATA_DIR: /data
       ROKBOT_WEB_DIST: /app/web-dist
-      ROKBOT_PUBLIC_URL: ${resolvedPublic}
-      ROKBOT_WEB_PUBLIC_URL: ${resolvedPublic}/web/
+      ROKBOT_PUBLIC_URL: ${yamlScalar(resolvedPublic)}
+      ROKBOT_WEB_PUBLIC_URL: ${yamlScalar(`${resolvedPublic}/web/`)}
       ROKBOT_BOX_MODE: local
-      ROKBOT_BOX_CONTAINER: ${boxContainer}
-      ROKBOT_BOX_UPSTREAM_IMAGE: ${boxImage}
+      ROKBOT_BOX_CONTAINER: ${yamlScalar(safeBoxContainer)}
+      ROKBOT_BOX_UPSTREAM_IMAGE: ${yamlScalar(safeBoxImage)}
       ROKBOT_BOX_EXEC_URL: http://box:1337
       ROKBOT_BOX_WINDOW_URL: http://box:1339
       ROKBOT_BOX_DESKTOP_VNC_URL: http://box:6080
       ROKBOT_BOX_VNC_URL: http://box:6081
       ROKBOT_BOX_TOKEN: \${BOXD_TOKEN}
       ROKBOT_DEMO_LLM: "0"
-      ROKBOT_HOST_MEMORY_MOUNTS: "0"${tailcatPublicDir ? '\n      ROKBOT_TAILCAT_EXTERNAL_DIR: /tailcat-public' : ''}
+      ROKBOT_HOST_MEMORY_MOUNTS: "0"${safeTailcatPublicDir ? '\n      ROKBOT_TAILCAT_EXTERNAL_DIR: /tailcat-public' : ''}
     volumes:
 ${hostVolumes.join('\n')}
     restart: unless-stopped

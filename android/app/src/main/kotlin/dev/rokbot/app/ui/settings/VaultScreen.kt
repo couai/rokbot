@@ -1,8 +1,11 @@
 package dev.rokbot.app.ui.settings
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -44,6 +47,16 @@ import kotlinx.coroutines.launch
  * Encrypted Vault Secrets manager (`/local/secrets*`).
  * Revealed plaintext values live ONLY in ephemeral Compose state and are scrubbed on dispose.
  */
+internal fun buildSensitiveSecretClipData(label: String, secretValue: String): ClipData {
+    return ClipData.newPlainText(label, secretValue).apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            description.extras = (description.extras ?: PersistableBundle()).apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+    }
+}
+
 @Composable
 fun VaultScreen(
     repository: ChatRepository,
@@ -270,7 +283,7 @@ fun VaultScreen(
                                                 IconButton(
                                                     onClick = {
                                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                        cm?.setPrimaryClip(ClipData.newPlainText(sec.name, revealed))
+                                                        cm?.setPrimaryClip(buildSensitiveSecretClipData(sec.name, revealed))
                                                         haptics.confirm()
                                                         Toast.makeText(context, if (isZh) "已复制密钥" else "Copied secret", Toast.LENGTH_SHORT).show()
                                                     },

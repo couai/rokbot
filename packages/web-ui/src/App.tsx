@@ -143,6 +143,16 @@ export function applyDesktopDeepLink(
       useUiStore.getState().pushToast('OAuth connected', 'success');
     }
   } else if (link.kind === 'template-import') {
+    const ui = useUiStore.getState();
+    ui.dismissOverlaysForNavigation();
+    ui.setRoute('workspace');
+    ui.setPendingTemplateImport({
+      ...(link.id ? { id: link.id } : {}),
+      ...(link.token ? { token: link.token } : {}),
+      ...(link.url ? { url: link.url } : {}),
+      ...(link.data ? { data: link.data } : {}),
+    });
+    ui.setTemplatesOpen(true);
     window.dispatchEvent(new CustomEvent('rokbot:template-import', { detail: link }));
   }
 }

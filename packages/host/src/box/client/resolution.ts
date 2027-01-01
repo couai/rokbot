@@ -252,7 +252,13 @@ export class BoxResolver {
       // ignore
     }
     if (!ownerUserId && agentOwnerUserId) ownerUserId = agentOwnerUserId;
-    const effectiveOwnerId = agentOwnerUserId ?? ownerUserId;
+    const callerRole = ownerUserId ? this.db.getUserById(ownerUserId)?.role : undefined;
+    // Non-admin callers resolve against their own box policy (never elevated to an admin-owned bot's host/box);
+    // admin callers inspecting a member's bot resolve against the bot owner's isolated box.
+    const resolutionUserId =
+      ownerUserId && callerRole && callerRole !== 'admin'
+        ? ownerUserId
+        : (agentOwnerUserId ?? ownerUserId);
     const botBinding = eff.botBindings[agentId];
     if (botBinding) {
       if (botBinding === 'none') {
@@ -265,12 +271,12 @@ export class BoxResolver {
         };
       }
       if (botBinding === 'host') {
-        return this.guardHostModeForUser({ kind: 'host', source: 'bot', mode: 'host' }, effectiveOwnerId);
+        return this.guardHostModeForUser({ kind: 'host', source: 'bot', mode: 'host' }, resolutionUserId);
       }
       return resolveExplicitBoxId(botBinding, 'bot', eff, cfg);
     }
-    if (ownerUserId) {
-      return this.resolveBoxForUser(ownerUserId);
+    if (resolutionUserId) {
+      return this.resolveBoxForUser(resolutionUserId);
     }
     if (cfg.mode === 'none') return { kind: 'none', source: 'global', mode: 'none' };
     if (cfg.mode === 'host') return { kind: 'host', source: 'global', mode: 'host' };
@@ -307,11 +313,27 @@ export class BoxResolver {
     if (!execUrl) return null;
     const derivedWindow =
       windowUrl ||
-      (/:1337(\/|$)/.test(execUrl) ? execUrl.replace(/:1337(\/|$)/, ':1339$1') : execUrl);
+      (/:1337(\/|$)/.test(execUrl)
+        ? execUrl.replace(/:1337(\/|$)/, ':1339$1')
+        : /:13370(\/|$)/.test(execUrl)
+          ? execUrl.replace(/:13370(\/|$)/, ':13390$1')
+          : execUrl);
     const derivedVnc =
       cfg.remoteVncUrl ||
-      (/:1337(\/|$)/.test(execUrl) ? execUrl.replace(/:1337(\/|$)/, ':6081$1') : '');
-    const derivedDesktopVnc = cfg.remoteDesktopVncUrl || '';
+      (/:1337(\/|$)/.test(execUrl)
+        ? execUrl.replace(/:1337(\/|$)/, ':6081$1')
+        : /:13370(\/|$)/.test(execUrl)
+          ? execUrl.replace(/:13370(\/|$)/, ':16081$1')
+          : '');
+    const derivedDesktopVnc =
+      cfg.remoteDesktopVncUrl ||
+      (cfg.remoteVncUrl
+        ? ''
+        : /:1337(\/|$)/.test(execUrl)
+          ? execUrl.replace(/:1337(\/|$)/, ':6080$1')
+          : /:13370(\/|$)/.test(execUrl)
+            ? execUrl.replace(/:13370(\/|$)/, ':16080$1')
+            : '');
     return {
       execBaseUrl: execUrl,
       windowBaseUrl: derivedWindow,

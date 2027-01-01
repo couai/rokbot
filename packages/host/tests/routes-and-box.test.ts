@@ -262,7 +262,8 @@ describe('Attachments, Model Fallback, Cron/Webhooks, Boxd Client, Voice WS', ()
       expect(boxStatus.vncUrl).toContain('/vnc/desktop/vnc.html');
 
       const vncRes = await fetch(`${boxHost.url}${boxStatus.vncUrl}`);
-      expect(vncRes.status).toBe(200);
+      expect(vncRes.status).toBe(503);
+      expect(vncRes.headers.get('x-rokbot-vnc-error')).toBe('vnc_not_configured');
       await boxHost.stop();
     } finally {
       await new Promise<void>((r) => boxServer.close(() => r()));

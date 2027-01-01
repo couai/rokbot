@@ -5,7 +5,7 @@
 
 export interface CssHighlightMatch {
   range: Range;
-  entryId: string | null;
+  element: HTMLElement | null;
 }
 
 const MATCH_HIGHLIGHT_NAME = 'rok-find-match';
@@ -30,20 +30,65 @@ export function clearChatFindHighlights(): void {
   }
 }
 
-export function applyChatFindHighlights(
-  container: HTMLElement | null,
-  query: string,
-  activeIndex: number,
-): { total: number; activeElement: HTMLElement | null } {
-  clearChatFindHighlights();
-  const trimmed = query.trim();
-  if (!container || !trimmed) {
-    return { total: 0, activeElement: null };
+function buildCaseFoldMap(text: string): {
+  lower: string;
+  toOrigStart: number[];
+  toOrigEnd: number[];
+} | null {
+  if (!/[^\x00-\x7f]/.test(text)) {
+    return null;
+  }
+  const lower = text.toLowerCase();
+  if (lower.length === text.length) {
+    // Verify per-codepoint length preservation before using identity offsets
+    let preserved = true;
+    for (let i = 0; i < text.length; ) {
+      const cp = text.codePointAt(i)!;
+      const origLen = cp > 0xffff ? 2 : 1;
+      if (text.slice(i, i + origLen).toLowerCase().length !== origLen) {
+        preserved = false;
+        break;
+      }
+      i += origLen;
+    }
+    if (preserved) return null;
   }
 
+  let foldedText = '';
+  const toOrigStart: number[] = [];
+  const toOrigEnd: number[] = [];
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    const origLen = cp > 0xffff ? 2 : 1;
+    const folded = text.slice(i, i + origLen).toLowerCase();
+    for (let j = 0; j < folded.length; j += 1) {
+      foldedText += folded[j];
+      toOrigStart.push(i);
+      toOrigEnd.push(i + origLen);
+    }
+    i += origLen;
+  }
+  return { lower: foldedText, toOrigStart, toOrigEnd };
+}
+
+export function collectChatFindMatches(
+  container: HTMLElement | null,
+  query: string,
+): CssHighlightMatch[] {
+  const trimmed = query.trim();
+  if (!container || !trimmed) {
+    return [];
+  }
+
+  const scopedContainer =
+    container.hasAttribute('data-keepalive-active')
+      ? container
+      : (container.querySelector<HTMLElement>('[data-keepalive-active="true"]') ?? container);
+
   const needle = trimmed.toLowerCase();
-  const matches: Array<{ range: Range; element: HTMLElement | null }> = [];
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  if (!needle) return [];
+  const matches: CssHighlightMatch[] = [];
+  const walker = document.createTreeWalker(scopedContainer, NodeFilter.SHOW_TEXT);
   let node: Node | null = walker.nextNode();
   while (node) {
     const text = node.textContent ?? '';
@@ -52,27 +97,72 @@ export function applyChatFindHighlights(
       text &&
       parentEl &&
       !parentEl.closest('[data-testid="chat-find-bar"]') &&
+      !parentEl.closest('[data-keepalive-active="false"]') &&
       !parentEl.closest('style, script')
     ) {
-      const lower = text.toLowerCase();
+      const foldMap = buildCaseFoldMap(text);
+      const lower = foldMap ? foldMap.lower : text.toLowerCase();
       let idx = 0;
       while (idx < lower.length) {
         const hit = lower.indexOf(needle, idx);
         if (hit < 0) break;
-        const range = document.createRange();
-        range.setStart(node, hit);
-        range.setEnd(node, hit + needle.length);
-        matches.push({
-          range,
-          element: parentEl.closest<HTMLElement>('[data-entry-id]') ?? parentEl,
-        });
-        idx = hit + needle.length;
+        const endHit = hit + needle.length;
+        const origStart = foldMap ? foldMap.toOrigStart[hit] : hit;
+        const origEnd = foldMap ? foldMap.toOrigEnd[endHit - 1] : endHit;
+        if (
+          origStart !== undefined &&
+          origEnd !== undefined &&
+          origStart >= 0 &&
+          origEnd >= origStart &&
+          origEnd <= text.length
+        ) {
+          try {
+            const range = document.createRange();
+            range.setStart(node, origStart);
+            range.setEnd(node, origEnd);
+            matches.push({
+              range,
+              element: parentEl.closest<HTMLElement>('[data-entry-id]') ?? parentEl,
+            });
+          } catch {
+            // ignore invalid range offsets
+          }
+        }
+        idx = endHit;
       }
     }
     node = walker.nextNode();
   }
 
+  return matches;
+}
+
+export function setChatFindMatchHighlights(matches: ReadonlyArray<CssHighlightMatch>): void {
+  if (!isCssHighlightSupported()) return;
+  try {
+    if (matches.length === 0) {
+      CSS.highlights.delete(MATCH_HIGHLIGHT_NAME);
+      CSS.highlights.delete(ACTIVE_HIGHLIGHT_NAME);
+      return;
+    }
+    CSS.highlights.set(MATCH_HIGHLIGHT_NAME, new Highlight(...matches.map((m) => m.range)));
+  } catch {
+    // ignore highlight errors
+  }
+}
+
+export function setChatFindActiveHighlight(
+  matches: ReadonlyArray<CssHighlightMatch>,
+  activeIndex: number,
+): { total: number; activeElement: HTMLElement | null } {
   if (matches.length === 0) {
+    if (isCssHighlightSupported()) {
+      try {
+        CSS.highlights.delete(ACTIVE_HIGHLIGHT_NAME);
+      } catch {
+        // ignore
+      }
+    }
     return { total: 0, activeElement: null };
   }
 
@@ -81,10 +171,7 @@ export function applyChatFindHighlights(
 
   if (isCssHighlightSupported()) {
     try {
-      const allHighlight = new Highlight(...matches.map((m) => m.range));
-      const activeHighlight = new Highlight(activeMatch.range);
-      CSS.highlights.set(MATCH_HIGHLIGHT_NAME, allHighlight);
-      CSS.highlights.set(ACTIVE_HIGHLIGHT_NAME, activeHighlight);
+      CSS.highlights.set(ACTIVE_HIGHLIGHT_NAME, new Highlight(activeMatch.range));
     } catch {
       // ignore highlight errors
     }
@@ -94,4 +181,18 @@ export function applyChatFindHighlights(
     total: matches.length,
     activeElement: activeMatch.element,
   };
+}
+
+export function applyChatFindHighlights(
+  container: HTMLElement | null,
+  query: string,
+  activeIndex: number,
+): { total: number; activeElement: HTMLElement | null } {
+  clearChatFindHighlights();
+  const matches = collectChatFindMatches(container, query);
+  if (matches.length === 0) {
+    return { total: 0, activeElement: null };
+  }
+  setChatFindMatchHighlights(matches);
+  return setChatFindActiveHighlight(matches, activeIndex);
 }

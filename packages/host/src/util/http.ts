@@ -18,6 +18,17 @@ export const forbidden = (msg = 'forbidden') => new HttpError(403, msg);
 export const unauthorized = (msg = 'unauthorized') => new HttpError(401, msg);
 export const conflict = (msg = 'conflict') => new HttpError(409, msg);
 
+export function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch (err) {
+    if (err instanceof URIError) {
+      throw badRequest('invalid URL encoding');
+    }
+    throw err;
+  }
+}
+
 export async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   const declared = Number(req.headers['content-length'] ?? '0');
   if (declared > limit) throw new HttpError(413, 'payload too large');

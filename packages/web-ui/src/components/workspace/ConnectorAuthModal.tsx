@@ -141,11 +141,14 @@ export const ConnectorAuthModal: React.FC<ConnectorAuthModalProps> = ({
       );
     setRedirectUri(target.setupInfo?.redirectUri || (fallbackOrigin ? `${fallbackOrigin}/oauth/callback` : ''));
 
+    let cancelled = false;
+
     // Fetch latest saved OAuth App metadata if we don't have setupInfo yet
     if (!target.setupInfo && !target.initialAuthUrl) {
       void api
         .getConnectorOAuthApp(target.id)
         .then((res) => {
+          if (cancelled) return;
           if (res.redirectUri) setRedirectUri(res.redirectUri);
           if (res.oauthApp?.clientId) setClientId(res.oauthApp.clientId);
           setHasSavedSecret(Boolean(res.oauthApp?.hasClientSecret));
@@ -176,6 +179,7 @@ export const ConnectorAuthModal: React.FC<ConnectorAuthModalProps> = ({
     }
 
     return () => {
+      cancelled = true;
       abortRef.current?.abort();
       abortRef.current = null;
     };

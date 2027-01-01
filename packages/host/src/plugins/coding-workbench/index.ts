@@ -27,6 +27,7 @@ import {
   detectGitRepo,
   discardGitFile,
   getGitDiff,
+  removeGitWorktree,
   runOneShotCommand,
 } from './workspace.js';
 
@@ -210,6 +211,8 @@ export class CodingWorkbenchService {
 
   async deleteThread(threadId: string): Promise<void> {
     await this.store.load();
+    const thread = this.store.getThread(threadId);
+    const project = thread ? this.store.getProjects().find((p) => p.id === thread.projectId) : undefined;
     await this.interruptThread(threadId);
     const activeCodex = this.codexSessions.get(threadId);
     if (activeCodex) {
@@ -220,6 +223,17 @@ export class CodingWorkbenchService {
     if (activeAcp) {
       activeAcp.client.close();
       this.acpSessions.delete(threadId);
+    }
+    if (thread?.worktreePath) {
+      const resolvedWt = path.resolve(thread.worktreePath);
+      const resolvedProj = project ? path.resolve(project.path) : '';
+      const isDedicatedWorktree =
+        path.basename(path.dirname(resolvedWt)) === '.rokbot-worktrees' &&
+        (!resolvedProj || resolvedWt !== resolvedProj);
+      if (isDedicatedWorktree) {
+        const repoPath = resolvedProj || path.dirname(path.dirname(resolvedWt));
+        await removeGitWorktree(repoPath, resolvedWt, thread.branch).catch(() => {});
+      }
     }
     this.store.removeThread(threadId);
     await this.store.save();

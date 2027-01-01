@@ -71,7 +71,7 @@ private final class VoiceLiveSpeechPlayer: NSObject, ObservableObject, AVAudioPl
         text: String,
         agentId: String,
         voiceId: String?,
-        speakerOn: Bool,
+        engine: VoiceCallEngine,
         http: RokBotHTTPClient
     ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -87,20 +87,9 @@ private final class VoiceLiveSpeechPlayer: NSObject, ObservableObject, AVAudioPl
                     agentId: agentId,
                     voiceId: voiceId
                 )
-                guard !Task.isCancelled, !data.isEmpty else { return }
-#if os(iOS) && !targetEnvironment(simulator)
-                let avSession = AVAudioSession.sharedInstance()
-#if compiler(>=6.2)
-                let bluetoothHfpOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
-#else
-                let bluetoothHfpOption: AVAudioSession.CategoryOptions = .allowBluetooth
-#endif
-                var options: AVAudioSession.CategoryOptions = [bluetoothHfpOption]
-                if speakerOn { options.insert(.defaultToSpeaker) }
-                try? avSession.setCategory(.playAndRecord, mode: .voiceChat, options: options)
-                try? avSession.setActive(true)
-                try? avSession.overrideOutputAudioPort(speakerOn ? .speaker : .none)
-#endif
+                guard !Task.isCancelled, !data.isEmpty, engine.isCallActive else { return }
+                await engine.prepareAudioSessionForFallbackTTS()
+                guard !Task.isCancelled, engine.isCallActive else { return }
                 let p = try AVAudioPlayer(data: data)
                 p.delegate = self
                 p.prepareToPlay()
@@ -166,6 +155,7 @@ struct VoiceCallView: View {
     @State private var showKeyboardInput: Bool = false
     @State private var isThinkingAfterTurn = false
     @State private var reconnectAttempts = 0
+    @State private var reconnectTask: Task<Void, Never>?
     @StateObject private var liveSpeechPlayer = VoiceLiveSpeechPlayer()
 
     private var accentColor: Color {
@@ -284,6 +274,7 @@ struct VoiceCallView: View {
         }
         .animation(.easeInOut(duration: isExpandedPage ? 0.32 : 0.26), value: isExpandedPage)
         .task(id: agentId) {
+            cancelReconnectTask()
             didEndCall = false
             showInlineOptions = false
             showTranscriptDrawer = false
@@ -313,6 +304,9 @@ struct VoiceCallView: View {
             }
         }
         .onChange(of: engine.state) { oldVal, newVal in
+            if newVal != .error {
+                cancelReconnectTask()
+            }
             if newVal == .userSpeaking {
                 liveSpeechPlayer.stop()
                 isThinkingAfterTurn = false
@@ -330,17 +324,25 @@ struct VoiceCallView: View {
                     session.showToast(L10n.t("\(botName) 已挂断通话", "\(botName) ended the call"))
                 }
                 onEndCall()
-            } else if newVal == .error && !didEndCall && reconnectAttempts < 2 {
-                reconnectAttempts += 1
-                Task {
-                    try? await Task.sleep(nanoseconds: UInt64(reconnectAttempts) * 900_000_000)
-                    guard !didEndCall else { return }
-                    await engine.startCall(
-                        agentId: agentId,
-                        voiceId: selectedVoiceId.isEmpty ? nil : selectedVoiceId,
-                        speed: selectedSpeed,
-                        preserveTurns: true
-                    )
+            } else if newVal == .error {
+                liveSpeechPlayer.stop()
+                cancelReconnectTask()
+                if !didEndCall && reconnectAttempts < 2 {
+                    reconnectAttempts += 1
+                    let delayNs = UInt64(reconnectAttempts) * 900_000_000
+                    reconnectTask = Task {
+                        try? await Task.sleep(nanoseconds: delayNs)
+                        guard !Task.isCancelled, !didEndCall else { return }
+                        await engine.startCall(
+                            agentId: agentId,
+                            voiceId: selectedVoiceId.isEmpty ? nil : selectedVoiceId,
+                            speed: selectedSpeed,
+                            preserveTurns: true
+                        )
+                        if !Task.isCancelled {
+                            reconnectTask = nil
+                        }
+                    }
                 }
             }
         }
@@ -348,13 +350,8 @@ struct VoiceCallView: View {
             isThinkingAfterTurn = false
             triggerFallbackTTSIfNoRealtimeAudio()
         }
-        .onChange(of: engine.isSpeakerOn) { _, speakerOn in
-#if os(iOS) && !targetEnvironment(simulator)
-            let avSession = AVAudioSession.sharedInstance()
-            try? avSession.overrideOutputAudioPort(speakerOn ? .speaker : .none)
-#endif
-        }
         .onDisappear {
+            cancelReconnectTask()
             liveSpeechPlayer.stop()
         }
         .sheet(isPresented: $showTransferSheet) {
@@ -404,7 +401,7 @@ struct VoiceCallView: View {
             text: reply,
             agentId: agentId,
             voiceId: selectedVoiceId.isEmpty ? nil : selectedVoiceId,
-            speakerOn: engine.isSpeakerOn,
+            engine: engine,
             http: session.http
         )
     }
@@ -558,6 +555,7 @@ struct VoiceCallView: View {
                         Spacer()
                         Button {
                             RokBotHaptics.tick()
+                            cancelReconnectTask()
                             reconnectAttempts = 0
                             Task {
                                 await engine.startCall(
@@ -596,8 +594,14 @@ struct VoiceCallView: View {
         .padding(.bottom, 6)
     }
 
+    private func cancelReconnectTask() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+    }
+
     private func triggerHangup() {
         guard !didEndCall else { return }
+        cancelReconnectTask()
         didEndCall = true
         isExpandedPage = false
         liveSpeechPlayer.stop()
@@ -868,6 +872,7 @@ struct VoiceCallView: View {
                                 .lineLimit(2)
                             Button {
                                 RokBotHaptics.tick()
+                                cancelReconnectTask()
                                 reconnectAttempts = 0
                                 Task {
                                     await engine.startCall(
@@ -2102,6 +2107,7 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
     private var streamEndObserver: NSObjectProtocol?
     private var streamFailObserver: NSObjectProtocol?
     private var playTask: Task<Void, Never>?
+    private let audioSessionCoordinator = VoiceReplayAudioSessionCoordinator()
     private var currentTurns: [VoiceCallTurn] = []
     private var currentAgentId: String = ""
     private var currentCallId: String?
@@ -2134,6 +2140,7 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
         activeState = .idle
         if resetFullCall {
             playingFullCall = false
+            audioSessionCoordinator.deactivateIfActive()
         }
     }
 
@@ -2164,6 +2171,7 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
             activeTurnIdx = -1
             activeState = .idle
             playingFullCall = false
+            audioSessionCoordinator.deactivateIfActive()
         }
     }
 
@@ -2224,11 +2232,11 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
                     callId: callIdOpt
                 ) {
                     guard !Task.isCancelled, self.requestSeq == seq else { return }
-#if os(iOS) && !targetEnvironment(simulator)
-                    let avSession = AVAudioSession.sharedInstance()
-                    try? avSession.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-                    try? avSession.setActive(true)
-#endif
+                    guard await self.audioSessionCoordinator.activateForReplay(),
+                          !Task.isCancelled,
+                          self.requestSeq == seq else {
+                        return
+                    }
                     let item = AVPlayerItem(url: stream.url)
                     let avPlayer = AVPlayer(playerItem: item)
                     self.streamEndObserver = NotificationCenter.default.addObserver(
@@ -2259,9 +2267,12 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
                                 try? await Task.sleep(nanoseconds: 350_000_000)
                                 if self.requestSeq == seq && self.playingFullCall {
                                     self.playTurn(idx: idx + 1, sequential: true, agentId: agentId, receipt: receipt, session: session, voiceId: voiceId, speed: speed)
+                                } else if self.requestSeq == seq {
+                                    self.audioSessionCoordinator.deactivateIfActive()
                                 }
                             } else {
                                 self.playingFullCall = false
+                                self.audioSessionCoordinator.deactivateIfActive()
                             }
                             Task { @MainActor [weak self] in
                                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -2304,11 +2315,11 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
                     throw RokBotError.invalidResponse(L10n.t("音频内容为空", "Empty replay audio"))
                 }
 
-#if os(iOS) && !targetEnvironment(simulator)
-                let avSession = AVAudioSession.sharedInstance()
-                try? avSession.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-                try? avSession.setActive(true)
-#endif
+                guard await self.audioSessionCoordinator.activateForReplay(),
+                      !Task.isCancelled,
+                      self.requestSeq == seq else {
+                    return
+                }
                 let audioPlayer = try AVAudioPlayer(data: data)
                 guard self.requestSeq == seq else { return }
                 audioPlayer.delegate = self
@@ -2343,9 +2354,12 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
                     try? await Task.sleep(nanoseconds: 350_000_000)
                     if self.requestSeq == seq && self.playingFullCall {
                         self.playTurn(idx: idx + 1, sequential: true, agentId: agentId, receipt: receipt, session: session, voiceId: voiceId, speed: speed)
+                    } else if self.requestSeq == seq {
+                        self.audioSessionCoordinator.deactivateIfActive()
                     }
                 } else {
                     self.playingFullCall = false
+                    self.audioSessionCoordinator.deactivateIfActive()
                 }
 
                 Task { @MainActor [weak self] in

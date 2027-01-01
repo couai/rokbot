@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import { NOTIFICATION_SOUND_IDS, type NotificationSound } from '@rokbot/protocol';
 
 import { buildWidgetDeck } from '../../../kernel/widget-deck.js';
+import { getMcpServerForBus, getMcpServerForDb } from '../../../mcp/server.js';
 import { badRequest, HttpError, notFound, readBody, readJson, sendJson } from '../../../util/http.js';
 import { newToken, uuid } from '../../../util/ids.js';
 import { generateArtisticAvatarPng } from '../../../util/png.js';
@@ -172,6 +173,9 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
     deps.boxManager.revokeTicketsForDevice(auth.device.id);
     deps.bus.disconnectDevice(auth.device.id);
     deps.voice?.disconnectDevice(auth.device.id);
+    if (auth.device.tokenHash) {
+      (getMcpServerForDb(deps.db) ?? getMcpServerForBus(deps.bus))?.disconnectTokenHashes([auth.device.tokenHash]);
+    }
     sendJson(res, 200, { ok: true, deviceId: auth.device.id });
     return true;
   }
@@ -521,6 +525,7 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
       text: text || ' ',
       voice: requestedVoice,
       speed,
+      userId: auth.user.id,
     });
     sendJson(res, 200, result);
     return true;
@@ -635,11 +640,12 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
     deps.auth.assertAgentAccess(auth, agentId);
     const speaker = body.speaker === 'user' ? 'user' : 'assistant';
     const text = String(body.text ?? '');
-    const result = deps.voice.createReplayStream({
+    const result = await deps.voice.createReplayStreamAsync({
       agentId,
       speaker,
       text,
       voice: body.voice,
+      userId: auth.user.id,
     });
     sendJson(res, 200, result);
     return true;

@@ -52,10 +52,13 @@ async function resolveSafeProviderProbeTarget(
   rawFetchFn: FetchLike,
   hasMockFetch: boolean,
   fieldName = 'baseUrl',
+  opts: { allowLocalhost?: boolean; allowPrivate?: boolean } = {},
 ): Promise<{ url: URL; fetchFn: FetchLike }> {
+  const allowLocalhost = Boolean(opts.allowLocalhost);
+  const allowPrivate = Boolean(opts.allowPrivate);
   let parsed: URL;
   try {
-    parsed = assertSafeEndpointUrlSync(rawUrl, false);
+    parsed = assertSafeEndpointUrlSync(rawUrl, allowLocalhost, allowPrivate);
   } catch (err) {
     const msg = err instanceof Error ? err.message : `Invalid ${fieldName}`;
     if (/SSRF blocked/i.test(msg)) throw forbidden(msg);
@@ -67,7 +70,7 @@ async function resolveSafeProviderProbeTarget(
   let addresses: LookupAddress[] = [];
   if (!hasMockFetch || dns.lookup !== NATIVE_DNS_LOOKUP) {
     try {
-      const checked = await assertSafeFetchAddresses(rawUrl, false);
+      const checked = await assertSafeFetchAddresses(rawUrl, allowLocalhost, undefined, allowPrivate);
       parsed = checked.url;
       addresses = checked.addresses;
     } catch (err) {
@@ -263,7 +266,10 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
     const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
     if (!rawBaseUrl) throw badRequest('baseUrl is required');
     const cleanBase = rawBaseUrl.replace(/\/+$/, '');
-    const { fetchFn } = await resolveSafeProviderProbeTarget(cleanBase, rawFetchFn, hasMockFetch, 'baseUrl');
+    const { fetchFn } = await resolveSafeProviderProbeTarget(cleanBase, rawFetchFn, hasMockFetch, 'baseUrl', {
+      allowLocalhost: true,
+      allowPrivate: true,
+    });
     const baseNoV1 = cleanBase.replace(/\/v1$/i, '');
     const providerId = typeof body.providerId === 'string' ? body.providerId.trim() : '';
     const storedProv = providerId
@@ -403,7 +409,10 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
     const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
     if (!rawBaseUrl) throw badRequest('baseUrl is required');
     const cleanBase = rawBaseUrl.replace(/\/+$/, '');
-    const { fetchFn } = await resolveSafeProviderProbeTarget(cleanBase, rawFetchFn, hasMockFetch, 'baseUrl');
+    const { fetchFn } = await resolveSafeProviderProbeTarget(cleanBase, rawFetchFn, hasMockFetch, 'baseUrl', {
+      allowLocalhost: true,
+      allowPrivate: true,
+    });
     const baseNoV1 = cleanBase.replace(/\/v1$/i, '');
     const rawFmt = String(body.apiFormat ?? 'openai').trim();
     const apiFormat: 'openai' | 'openai-responses' | 'anthropic' =

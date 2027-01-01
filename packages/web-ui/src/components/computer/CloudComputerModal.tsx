@@ -194,6 +194,35 @@ export function sanitizeSafeHoldFrameUrl(rawUrl: unknown): string | null {
   }
 }
 
+function isVncBackedNode(node: ComputerNodeInfo): boolean {
+  return (
+    Boolean(node.capabilities?.includes('vnc')) ||
+    node.id === 'boxd-primary' ||
+    node.id === 'boxd-demo' ||
+    node.id === 'host-local' ||
+    node.id === 'local-virtual'
+  );
+}
+
+export function resolveActiveVncNode(
+  nodes: ComputerNodeInfo[],
+  box: ForeverBoxStatusResponse | null,
+): ComputerNodeInfo | null {
+  if (nodes.length === 0) return null;
+  const boxMeta = box as (ForeverBoxStatusResponse & { boxId?: string | null }) | null;
+  if (boxMeta?.boxId) {
+    const byBoxId = nodes.find((n) => n.id === boxMeta.boxId);
+    if (byBoxId) return byBoxId;
+  }
+  if (box?.mode === 'host') {
+    const hostNode =
+      nodes.find((n) => n.id === 'host-local' || n.id === 'local-virtual') ??
+      (box.hostname ? nodes.find((n) => n.hostname === box.hostname) : undefined);
+    if (hostNode) return hostNode;
+  }
+  return nodes.find((n) => isVncBackedNode(n)) ?? null;
+}
+
 export const CloudComputerModal: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
   const agents = useRosterStore((s) => s.agents);
@@ -221,6 +250,15 @@ export const CloudComputerModal: React.FC = () => {
   const [vncPhase, setVncPhase] = useState<
     'connecting' | 'credentials' | 'connected' | 'reconnecting' | 'reconnected' | 'disconnected' | 'error'
   >('connecting');
+  const [vncError, setVncError] = useState<{
+    code?: string;
+    message?: string;
+    messageZh?: string;
+    messageEn?: string;
+    hintZh?: string;
+    hintEn?: string;
+    reason?: string;
+  } | null>(null);
   const [holdFrameUrl, setHoldFrameUrl] = useState<string | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -241,19 +279,34 @@ export const CloudComputerModal: React.FC = () => {
   const [clipboardText, setClipboardText] = useState('');
   const [remoteClipboard, setRemoteClipboard] = useState('');
   const [computerNodes, setComputerNodes] = useState<ComputerNodeInfo[]>([]);
-  const [selectedNodeId, setSelectedNodeId] = useState('default');
+  const [selectedNodeId, setSelectedNodeId] = useState('');
   const [awayPaused, setAwayPaused] = useState(false);
+
+  const activeVncNode = useMemo(
+    () => resolveActiveVncNode(computerNodes, box),
+    [computerNodes, box],
+  );
+
+  useEffect(() => {
+    setSelectedNodeId(activeVncNode?.id ?? '');
+  }, [activeVncNode?.id]);
 
   useEffect(() => {
     if (!computerModal) return;
+    let cancelled = false;
     void api
       .getComputers()
       .then((r) => {
+        if (cancelled) return;
         const list = Array.isArray(r?.computers) ? r.computers : [];
         setComputerNodes(list);
-        if (list[0]?.id) setSelectedNodeId(list[0].id);
       })
-      .catch(() => setComputerNodes([]));
+      .catch(() => {
+        if (!cancelled) setComputerNodes([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [computerModal]);
   const [zoom, setZoom] = useState(1.0);
   const [pointerMode, setPointerMode] = useState<VncPointerMode>(() => readLocalPointerMode());
@@ -279,6 +332,8 @@ export const CloudComputerModal: React.FC = () => {
   const initialConnectTimedOutRef = useRef(false);
   const unbridgedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialConnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const verifiedVncOriginRef = useRef<string | null>(null);
+  const stageVncOriginRef = useRef<string | null>(null);
   const pointerModeRef = useRef<VncPointerMode>(pointerMode);
   pointerModeRef.current = pointerMode;
   const stageModeRef = useRef<'vnc' | 'shared-browser'>(stageMode);
@@ -305,11 +360,17 @@ export const CloudComputerModal: React.FC = () => {
   }, []);
   const isWinDesktopOverlay = isWindowsDesktopOverlay();
 
-  const postVncCmd = useCallback((payload: Record<string, unknown>) => {
+  const postVncCmd = useCallback((payload: Record<string, unknown>): boolean => {
+    const targetOrigin = stageVncOriginRef.current ?? verifiedVncOriginRef.current;
+    if (!targetOrigin || targetOrigin === 'null') return false;
+    const targetWin = iframeRef.current?.contentWindow;
+    if (!targetWin) return false;
     try {
-      iframeRef.current?.contentWindow?.postMessage(payload, '*');
+      targetWin.postMessage(payload, targetOrigin);
+      return true;
     } catch {
       // ignore cross-origin postMessage errors in restricted contexts
+      return false;
     }
   }, []);
 
@@ -358,8 +419,9 @@ export const CloudComputerModal: React.FC = () => {
     try {
       const text = await navigator.clipboard.readText();
       if (!text || text === lastSyncedClipboardRef.current) return;
-      lastSyncedClipboardRef.current = text;
-      postVncCmd({ rokbotVncCmd: 'sendClipboard', text });
+      if (postVncCmd({ rokbotVncCmd: 'sendClipboard', text })) {
+        lastSyncedClipboardRef.current = text;
+      }
     } catch {
       // Silently ignore when browser denies clipboard read permission
     }
@@ -440,6 +502,7 @@ export const CloudComputerModal: React.FC = () => {
     setInteractive(initInteractive);
     setActiveWindowIndex(computerModal.windowIndex);
     setVncPhase('connecting');
+    setVncError(null);
     hasConnectedOnceRef.current = false;
     initialConnectTimedOutRef.current = false;
     setUnbridgedLoaded(false);
@@ -538,14 +601,32 @@ export const CloudComputerModal: React.FC = () => {
     });
   }, [resolvedBaseUrl, reloadNonce]);
 
+  const stageVncOrigin = useMemo(() => {
+    if (!stageVncSrc) return null;
+    try {
+      const base =
+        typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : undefined;
+      const origin = base ? new URL(stageVncSrc, base).origin : new URL(stageVncSrc).origin;
+      return origin && origin !== 'null' ? origin : null;
+    } catch {
+      return null;
+    }
+  }, [stageVncSrc]);
+  stageVncOriginRef.current = stageVncOrigin;
+
   useEffect(() => {
     bridgeReadyRef.current = false;
     hasConnectedOnceRef.current = false;
     initialConnectTimedOutRef.current = false;
+    verifiedVncOriginRef.current = null;
     setUnbridgedLoaded(false);
+    setVncError(null);
     clearConnectTimers();
     viewOnlyResyncCountRef.current = 0;
     return () => {
+      verifiedVncOriginRef.current = null;
       clearConnectTimers();
     };
   }, [stageVncSrc, clearConnectTimers]);
@@ -582,6 +663,12 @@ export const CloudComputerModal: React.FC = () => {
       if (!targetWin || event.source !== targetWin) return;
       const data = event.data as Record<string, unknown> | null;
       if (!data || typeof data !== 'object' || data.rokbotVnc !== 1) return;
+      if (stageVncOrigin && event.origin && event.origin !== 'null' && event.origin !== stageVncOrigin) {
+        return;
+      }
+      if (event.origin && event.origin !== 'null') {
+        verifiedVncOriginRef.current = event.origin;
+      }
 
       const wasBridgeReady = bridgeReadyRef.current;
       if (!wasBridgeReady) {
@@ -659,6 +746,7 @@ export const CloudComputerModal: React.FC = () => {
         hasConnectedOnceRef.current = true;
         initialConnectTimedOutRef.current = false;
         setVncPhase('connected');
+        setVncError(null);
         setHoldFrameUrl(null);
       } else if (
         rawPhase === 'connecting' ||
@@ -676,7 +764,23 @@ export const CloudComputerModal: React.FC = () => {
           hasConnectedOnceRef.current = true;
           initialConnectTimedOutRef.current = false;
           setVncPhase('connected');
+          setVncError(null);
           setHoldFrameUrl(null);
+        } else if (rawPhase === 'error') {
+          if (initialConnectTimerRef.current) {
+            clearTimeout(initialConnectTimerRef.current);
+            initialConnectTimerRef.current = null;
+          }
+          setVncPhase('error');
+          setVncError({
+            code: typeof data.errorCode === 'string' ? data.errorCode : undefined,
+            message: typeof data.error === 'string' ? data.error : undefined,
+            messageZh: typeof data.messageZh === 'string' ? data.messageZh : undefined,
+            messageEn: typeof data.messageEn === 'string' ? data.messageEn : undefined,
+            hintZh: typeof data.hintZh === 'string' ? data.hintZh : undefined,
+            hintEn: typeof data.hintEn === 'string' ? data.hintEn : undefined,
+            reason: typeof data.errorReason === 'string' ? data.errorReason : undefined,
+          });
         } else if (rawPhase === 'disconnected' && !hasConnectedOnceRef.current && !initialConnectTimedOutRef.current) {
           // Before the first successful connection noVNC already reports
           // `disconnected`; keep the connecting overlay up instead of
@@ -751,7 +855,7 @@ export const CloudComputerModal: React.FC = () => {
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [computerModal, triggerWatchHalo, pushToast, lang, focusRemoteCanvas, postVncCmd, vncExitShortcut, agentId, setVncThumbnail]);
+  }, [computerModal, stageVncOrigin, triggerWatchHalo, pushToast, lang, focusRemoteCanvas, postVncCmd, vncExitShortcut, agentId, setVncThumbnail]);
 
   // Keep VNC exit shortcut synced & capture periodic live thumbnails for BotScreenPreviewCard
   useEffect(() => {
@@ -1003,6 +1107,7 @@ export const CloudComputerModal: React.FC = () => {
     initialConnectTimedOutRef.current = false;
     setUnbridgedLoaded(false);
     setVncPhase('connecting');
+    setVncError(null);
     postVncCmd({ rokbotVncCmd: 'reconnect' });
     setReloadNonce((n) => n + 1);
     void loadStatus(false);
@@ -1374,7 +1479,7 @@ export const CloudComputerModal: React.FC = () => {
                         className="rok-vnc-hold-shimmer absolute inset-0 pointer-events-none"
                       />
                     )}
-                    <div className="relative z-10 flex flex-col items-center gap-3 px-5 py-4 rounded-[18px] bg-[#1c1c1f]/90 border border-white/15 shadow-2xl text-center">
+                    <div className="relative z-10 flex flex-col items-center gap-3 px-5 py-4 rounded-[18px] bg-[#1c1c1f]/90 border border-white/15 shadow-2xl text-center max-w-[380px]">
                       {vncPhase === 'reconnecting' ? (
                         <Loader2 className="w-5 h-5 text-amber-400 animate-spin" />
                       ) : (
@@ -1383,8 +1488,26 @@ export const CloudComputerModal: React.FC = () => {
                       <div className="text-[13.5px] font-semibold text-white">
                         {vncPhase === 'reconnecting'
                           ? bi('正在恢复云电脑连接…', 'Reconnecting to cloud computer…', lang)
-                          : bi('云电脑连接已断开', 'Cloud computer connection lost', lang)}
+                          : vncPhase === 'error' && vncError
+                            ? vncError.code === 'vnc_not_configured'
+                              ? bi('未配置电脑桌面画面', 'Desktop streaming is not configured', lang)
+                              : vncError.code === 'vnc_upstream_timeout'
+                                ? bi('连接电脑桌面服务超时', 'Timed out connecting to desktop service', lang)
+                                : bi('电脑桌面服务暂未连上', 'Desktop service unavailable', lang)
+                            : bi('云电脑连接已断开', 'Cloud computer connection lost', lang)}
                       </div>
+                      {vncPhase === 'error' && vncError && (
+                        <div
+                          data-testid="computer-vnc-error-detail"
+                          className="text-[12px] text-white/70 leading-relaxed"
+                        >
+                          {bi(
+                            vncError.hintZh || vncError.messageZh || '电脑可能还在启动中，或桌面服务暂未就绪，请稍等片刻后重试。',
+                            vncError.hintEn || vncError.messageEn || 'Computer may still be starting or desktop service is not ready yet. Please retry in a moment.',
+                            lang,
+                          )}
+                        </div>
+                      )}
                       <button
                         type="button"
                         data-testid="computer-recover-btn"
@@ -1681,11 +1804,47 @@ export const CloudComputerModal: React.FC = () => {
                             size="pill"
                             testId="cloud-node-switcher"
                             value={selectedNodeId}
-                            options={computerNodes.map((node) => ({
-                              value: node.id,
-                              label: node.label || node.hostname || node.id,
-                            }))}
-                            onChange={(val) => setSelectedNodeId(val)}
+                            placeholder={
+                              box?.hostname || bi('当前云电脑', 'Active Cloud Computer', lang)
+                            }
+                            disabled={computerNodes.length <= 1 || !activeVncNode}
+                            title={
+                              computerNodes.length <= 1 || !activeVncNode
+                                ? bi(
+                                    '当前 Host 不支持多节点 VNC 切换',
+                                    'Multi-node VNC switching is not supported by this Host',
+                                    lang,
+                                  )
+                                : undefined
+                            }
+                            options={computerNodes.map((node) => {
+                              const isActiveVnc = activeVncNode?.id === node.id;
+                              return {
+                                value: node.id,
+                                label: node.label || node.hostname || node.id,
+                                disabled: !isActiveVnc,
+                                ...(!isActiveVnc
+                                  ? {
+                                      subtitle: isVncBackedNode(node)
+                                        ? bi(
+                                            '当前 Host 不支持切换 VNC 节点',
+                                            'VNC node switching unsupported',
+                                            lang,
+                                          )
+                                        : bi(
+                                            '仅 CUA 工具 · 不支持 VNC 画面',
+                                            'CUA only · VNC unsupported',
+                                            lang,
+                                          ),
+                                    }
+                                  : {}),
+                              };
+                            })}
+                            onChange={(val) => {
+                              if (activeVncNode && val === activeVncNode.id) {
+                                setSelectedNodeId(val);
+                              }
+                            }}
                             className="w-full rounded-md bg-white/10 border-white/15 text-white hover:bg-white/15"
                           />
                         </div>

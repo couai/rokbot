@@ -210,68 +210,81 @@ export function applySkillReviewDecision(
   userId: string,
   actorRole: 'admin' | 'member' = 'member',
 ) {
-  const row = deps.db.db.prepare('SELECT * FROM skill_reviews WHERE id = ?').get(reviewId) as Record<string, unknown> | undefined;
-  if (!row) throw notFound(`skill review not found: ${reviewId}`);
-  const now = Date.now();
-  const agentId = String(row.agent_id);
-  const skillName = String(row.skill_name);
-  const proposedContent = String(row.proposed_content);
-  const desc = String(row.description ?? '');
+  const { review, agentId, skillId } = deps.db.db.transaction(() => {
+    const row = deps.db.db.prepare('SELECT * FROM skill_reviews WHERE id = ?').get(reviewId) as Record<string, unknown> | undefined;
+    if (!row) throw notFound(`skill review not found: ${reviewId}`);
+    if (String(row.status) !== 'pending') {
+      throw conflict('skill review already resolved');
+    }
+    const now = Date.now();
+    const rowAgentId = String(row.agent_id);
+    const skillName = String(row.skill_name);
+    const proposedContent = String(row.proposed_content);
+    const desc = String(row.description ?? '');
 
-  let skillId = row.skill_id ? String(row.skill_id) : null;
-  if (decision === 'approved') {
-    if (skillId) {
-      const skillRow = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown> | undefined;
-      if (skillRow) {
-        const skillAgentId = skillRow.agent_id ? String(skillRow.agent_id) : null;
-        if (skillAgentId) {
-          const skAg = deps.db.getAgentRecord(skillAgentId);
-          if (!skAg || (skAg.ownerUserId !== userId && actorRole !== 'admin')) {
-            throw forbidden('access denied to target skill');
+    let resolvedSkillId = row.skill_id ? String(row.skill_id) : null;
+    if (decision === 'approved') {
+      if (resolvedSkillId) {
+        const skillRow = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(resolvedSkillId) as Record<string, unknown> | undefined;
+        if (skillRow) {
+          const skillAgentId = skillRow.agent_id ? String(skillRow.agent_id) : null;
+          if (skillAgentId) {
+            const skAg = deps.db.getAgentRecord(skillAgentId);
+            if (!skAg || (skAg.ownerUserId !== userId && actorRole !== 'admin')) {
+              throw forbidden('access denied to target skill');
+            }
+            if (skillAgentId !== rowAgentId && actorRole !== 'admin') {
+              throw forbidden('skill does not belong to review agent');
+            }
+          } else if (actorRole !== 'admin') {
+            throw forbidden('admin permission required to modify global skill');
           }
-          if (skillAgentId !== agentId && actorRole !== 'admin') {
-            throw forbidden('skill does not belong to review agent');
-          }
-        } else if (actorRole !== 'admin') {
-          throw forbidden('admin permission required to modify global skill');
+          const nextVer = Number(skillRow.version ?? 1) + 1;
+          deps.db.db
+            .prepare('UPDATE skills SET content = ?, description = ?, version = ?, author_type = ?, turn_id = ?, updated_at_ms = ? WHERE id = ?')
+            .run(proposedContent, desc || String(skillRow.description ?? ''), nextVer, String(row.author_type ?? 'agent'), row.turn_id ? String(row.turn_id) : null, now, resolvedSkillId);
+          deps.db.db
+            .prepare('INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            .run(uuid(), resolvedSkillId, nextVer, proposedContent, String(row.reason || 'Approved skill proposal'), userId, Number(skillRow.published ?? 0), now);
+        } else {
+          resolvedSkillId = null;
         }
-        const nextVer = Number(skillRow.version ?? 1) + 1;
+      }
+      if (!resolvedSkillId) {
+        resolvedSkillId = uuid();
         deps.db.db
-          .prepare('UPDATE skills SET content = ?, description = ?, version = ?, author_type = ?, turn_id = ?, updated_at_ms = ? WHERE id = ?')
-          .run(proposedContent, desc || String(skillRow.description ?? ''), nextVer, String(row.author_type ?? 'agent'), row.turn_id ? String(row.turn_id) : null, now, skillId);
+          .prepare(
+            'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, version, author_type, turn_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?)',
+          )
+          .run(resolvedSkillId, rowAgentId, skillName, desc, proposedContent, userId, String(row.author_type ?? 'agent'), row.turn_id ? String(row.turn_id) : null, now, now);
         deps.db.db
-          .prepare('INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(uuid(), skillId, nextVer, proposedContent, String(row.reason || 'Approved skill proposal'), userId, Number(skillRow.published ?? 0), now);
-      } else {
-        skillId = null;
+          .prepare('INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, 1, ?, ?, ?, 0, ?)')
+          .run(uuid(), resolvedSkillId, proposedContent, String(row.reason || 'Approved new skill'), userId, now);
       }
     }
-    if (!skillId) {
-      skillId = uuid();
-      deps.db.db
-        .prepare(
-          'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, version, author_type, turn_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?)',
-        )
-        .run(skillId, agentId, skillName, desc, proposedContent, userId, String(row.author_type ?? 'agent'), row.turn_id ? String(row.turn_id) : null, now, now);
-      deps.db.db
-        .prepare('INSERT INTO skill_revisions (id, skill_id, version, content, summary, author_id, published, created_at_ms) VALUES (?, ?, 1, ?, ?, ?, 0, ?)')
-        .run(uuid(), skillId, proposedContent, String(row.reason || 'Approved new skill'), userId, now);
-    }
-  }
 
-  deps.db.db
-    .prepare('UPDATE skill_reviews SET status = ?, skill_id = COALESCE(?, skill_id), resolved_at_ms = ? WHERE id = ?')
-    .run(decision, skillId, now, reviewId);
-  const updated = deps.db.db
-    .prepare(
-      `SELECT sr.*, CASE WHEN sr.skill_id IS NOT NULL AND s.agent_id IS NULL THEN 1 ELSE 0 END AS is_global_skill, g.name AS agent_name
-       FROM skill_reviews sr
-       LEFT JOIN skills s ON s.id = sr.skill_id
-       LEFT JOIN agents g ON g.id = sr.agent_id
-       WHERE sr.id = ?`,
-    )
-    .get(reviewId) as Record<string, unknown>;
-  const review = mapSkillReviewRow(updated);
+    const updateRes = deps.db.db
+      .prepare("UPDATE skill_reviews SET status = ?, skill_id = COALESCE(?, skill_id), resolved_at_ms = ? WHERE id = ? AND status = 'pending'")
+      .run(decision, resolvedSkillId, now, reviewId);
+    if (updateRes.changes !== 1) {
+      throw conflict('skill review already resolved');
+    }
+    const updated = deps.db.db
+      .prepare(
+        `SELECT sr.*, CASE WHEN sr.skill_id IS NOT NULL AND s.agent_id IS NULL THEN 1 ELSE 0 END AS is_global_skill, g.name AS agent_name
+         FROM skill_reviews sr
+         LEFT JOIN skills s ON s.id = sr.skill_id
+         LEFT JOIN agents g ON g.id = sr.agent_id
+         WHERE sr.id = ?`,
+      )
+      .get(reviewId) as Record<string, unknown>;
+    return {
+      review: mapSkillReviewRow(updated),
+      agentId: rowAgentId,
+      skillId: resolvedSkillId,
+    };
+  })();
+
   const ag = deps.db.getAgentRecord(agentId);
   const ownerUserId = ag?.ownerUserId ?? userId;
   deps.bus.publish(
@@ -1307,6 +1320,7 @@ export async function handleR24ParityRoute(
     if (!callId || !fromAgentId || !toAgentId) throw badRequest('callId, fromAgentId, and toAgentId are required');
     deps.auth.assertAgentAccess(auth, fromAgentId);
     const targetRec = deps.auth.assertAgentAccess(auth, toAgentId);
+    if (targetRec.isGroup) throw badRequest('Cannot transfer voice call to a group chat');
     const result = deps.voice.transferActiveCall({
       callId,
       userId: auth.user.id,

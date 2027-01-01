@@ -55,7 +55,8 @@ describe('capability-aware system prompt', () => {
       expect(a.prompt.split(catalog)[0]).toBe(b.prompt.split(catalog)[0]);
       expect(a.prompt.split(catalog)[1]).toContain('/projects/alpha');
       expect(b.prompt.split(catalog)[1]).toContain('/projects/beta');
-      expect(a.staticDigest).not.toBe(b.staticDigest);
+      expect(a.staticDigest).toBe(b.staticDigest);
+      expect(a.runtimeContext.digest).not.toBe(b.runtimeContext.digest);
     }
   });
 

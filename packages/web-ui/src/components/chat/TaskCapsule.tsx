@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -103,6 +103,10 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
   const [projection, setProjection] = useState<ProjectionPayload | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const projectionEpochRef = useRef(0);
+  const projectionRequestSeqRef = useRef(0);
+  const currentAgentIdRef = useRef(agent.id);
+  currentAgentIdRef.current = agent.id;
 
   const liveStartedAtMs = ap?.liveStep?.startedAtMs;
   useEffect(() => {
@@ -111,10 +115,28 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
     return () => window.clearInterval(id);
   }, [liveStartedAtMs, capsuleOpen]);
 
+  useEffect(() => {
+    projectionEpochRef.current += 1;
+    setProjection(null);
+    return () => {
+      projectionEpochRef.current += 1;
+    };
+  }, [agent.id]);
+
   const loadProjection = useCallback(async () => {
     if (typeof api.getSessionProjection !== 'function') return;
+    const requestAgentId = agent.id;
+    const requestEpoch = projectionEpochRef.current;
+    const requestSeq = ++projectionRequestSeqRef.current;
     try {
-      const res = await api.getSessionProjection(agent.id);
+      const res = await api.getSessionProjection(requestAgentId);
+      if (
+        projectionEpochRef.current !== requestEpoch ||
+        currentAgentIdRef.current !== requestAgentId ||
+        projectionRequestSeqRef.current !== requestSeq
+      ) {
+        return;
+      }
       if (res?.ok && res.projection) {
         setProjection(res.projection);
       }

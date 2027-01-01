@@ -6,12 +6,73 @@ import android.content.Intent;
 import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class UnifiedPushReceiver extends BroadcastReceiver {
     public static final String ACTION_MESSAGE = "org.unifiedpush.android.connector.MESSAGE";
     public static final String ACTION_NEW_ENDPOINT = "org.unifiedpush.android.connector.NEW_ENDPOINT";
     public static final String ACTION_UNREGISTERED = "org.unifiedpush.android.connector.UNREGISTERED";
     public static final String ACTION_REGISTRATION_FAILED = "org.unifiedpush.android.connector.REGISTRATION_FAILED";
+
+    private static final ExecutorService MESSAGE_EXECUTOR = createMessageExecutor(1, 4, 32);
+
+    public static ThreadPoolExecutor createMessageExecutor(int corePoolSize, int maxPoolSize, int queueCapacity) {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                corePoolSize,
+                maxPoolSize,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(queueCapacity),
+                r -> {
+                    Thread t = new Thread(r, "rokbot-unifiedpush");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy()
+        );
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    private static void finishOnce(PendingResult pending, AtomicBoolean finished) {
+        if (pending != null && finished.compareAndSet(false, true)) {
+            try {
+                pending.finish();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void dispatchActionMessage(ExecutorService executor, Context appCtx, String raw, PendingResult pending) {
+        final AtomicBoolean finished = new AtomicBoolean(false);
+        if (executor == null || executor.isShutdown()) {
+            finishOnce(pending, finished);
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                try {
+                    JSONObject parsed = new JSONObject(raw);
+                    String deviceId = Storage.getDeviceId(appCtx);
+                    if (deviceId != null) {
+                        NotificationService.deliverIncoming(appCtx, deviceId, parsed, null, false);
+                    }
+                    try {
+                        dev.rokbot.app.widget.WidgetDeckRefreshScheduler.enqueueImmediateRefresh(appCtx, "push");
+                    } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                    NotificationService.poke(appCtx);
+                } finally {
+                    finishOnce(pending, finished);
+                }
+            });
+        } catch (Throwable rejected) {
+            finishOnce(pending, finished);
+        }
+    }
 
     /**
      * Verifies both that UnifiedPush is the active push provider and that the broadcast's
@@ -49,23 +110,26 @@ public class UnifiedPushReceiver extends BroadcastReceiver {
                 && !ACTION_MESSAGE.equals(action)) {
             return;
         }
+        final Context appCtx = context.getApplicationContext() != null
+                ? context.getApplicationContext()
+                : context;
         String token = intent.getStringExtra("token");
-        if (!isAuthorizedUnifiedPushBroadcast(context, token)) {
+        if (!isAuthorizedUnifiedPushBroadcast(appCtx, token)) {
             return;
         }
-        Storage.init(context);
+        Storage.init(appCtx);
         String cleanToken = token.trim();
 
         if (ACTION_NEW_ENDPOINT.equals(action)) {
             String endpoint = intent.getStringExtra("endpoint");
             if (endpoint != null && !endpoint.trim().isEmpty()) {
-                PushManager.getInstance(context).onUnifiedPushEndpoint(endpoint.trim(), cleanToken);
+                PushManager.getInstance(appCtx).onUnifiedPushEndpoint(endpoint.trim(), cleanToken);
             }
         } else if (ACTION_UNREGISTERED.equals(action)) {
-            PushManager.getInstance(context).onUnifiedPushUnregistered(cleanToken);
+            PushManager.getInstance(appCtx).onUnifiedPushUnregistered(cleanToken);
         } else if (ACTION_REGISTRATION_FAILED.equals(action)) {
             String message = intent.getStringExtra("message");
-            PushManager.getInstance(context).onUnifiedPushFailed(message);
+            PushManager.getInstance(appCtx).onUnifiedPushFailed(message);
         } else if (ACTION_MESSAGE.equals(action)) {
             byte[] bytesMsg = intent.getByteArrayExtra("bytesMessage");
             String raw = (bytesMsg != null && bytesMsg.length > 0)
@@ -73,24 +137,7 @@ public class UnifiedPushReceiver extends BroadcastReceiver {
                 : intent.getStringExtra("message");
             if (raw == null || raw.isEmpty()) return;
             PendingResult pending = goAsync();
-            new Thread(() -> {
-                try {
-                    JSONObject parsed = new JSONObject(raw);
-                    String deviceId = Storage.getDeviceId(context);
-                    if (deviceId != null) {
-                        NotificationService.deliverIncoming(context, deviceId, parsed, null, false);
-                    }
-                    try {
-                        dev.rokbot.app.widget.WidgetDeckRefreshScheduler.enqueueImmediateRefresh(context, "push");
-                    } catch (Throwable ignored) {}
-                } catch (Throwable ignored) {
-                    NotificationService.poke(context);
-                } finally {
-                    if (pending != null) {
-                        pending.finish();
-                    }
-                }
-            }).start();
+            dispatchActionMessage(MESSAGE_EXECUTOR, appCtx, raw, pending);
         }
     }
 }

@@ -38,7 +38,10 @@ import {
 } from '@/transport';
 import type { HostConnectionState, SoundName } from '@/transport/desktop-bridge';
 import { clearBotDetailCache, setActiveDetailCacheScope } from '@/lib/bot-detail-cache';
+import { clearLinkFaviconCache } from '@/lib/link-favicon';
 import { clearMediaCacheForScope, setActiveMediaCacheScope } from '@/lib/media-cache';
+import { useTtsStore } from '@/lib/tts-player';
+import { stopActiveVoiceReplay } from '@/lib/voice-replay';
 import { resetChatRuntime, useChatStore } from './chat-store';
 import { useOutboxStore } from './outbox-store';
 import { resetRosterRuntime, useRosterStore } from './roster-store';
@@ -332,6 +335,7 @@ interface SessionState {
   activeAccount: TransportAccount | null;
   hostId: string | null;
   cache: HostLocalCache | null;
+  sessionGeneration: number;
 
   appearance: AppearanceMode;
   systemTheme: EffectiveTheme;
@@ -428,6 +432,12 @@ const DEFAULT_SETTINGS: HostSettings = {
   highRiskCommandApprovalEnabled: true,
 };
 
+const workspaceCacheCleaners = new Set<() => void>();
+
+export function registerWorkspaceCacheCleaner(cleaner: () => void): void {
+  workspaceCacheCleaners.add(cleaner);
+}
+
 /**
  * Atomic multi-account workspace reset: stops live SSE, clears in-memory chat/roster/notification
  * state so zero messages leak across accounts, rehydrates host-scoped caches (roster sections,
@@ -439,9 +449,16 @@ export function resetWorkspaceForAccountSwitch(opts?: {
 }): void {
   const wasSyncing = isRealtimeSyncActive();
   stopRealtimeSync();
+  useTtsStore.getState().stop();
+  stopActiveVoiceReplay();
   resetRosterRuntime();
   resetChatRuntime();
   clearBotDetailCache();
+  clearLinkFaviconCache();
+  for (const clean of workspaceCacheCleaners) {
+    clean();
+  }
+  inFlightModelSummary = null;
 
   const sessionBefore = useSessionStore.getState();
   const nextScope = sessionBefore.hostId || sessionBefore.activeAccount?.id || 'default';
@@ -451,11 +468,39 @@ export function resetWorkspaceForAccountSwitch(opts?: {
   const ui = useUiStore.getState();
   ui.setVoiceCallAgentId(null);
   ui.closeLightbox();
-  ui.setToolDrawerEntry(null);
-  ui.setSearchOpen(false);
-  ui.setNotificationsOpen(false);
-  ui.setAccountSwitcherOpen(false);
-  ui.setPluginDrawer(null);
+  useUiStore.setState((s) => ({
+    workspaceMode: 'chat',
+    activeWorkbenchTabId: null,
+    mountedWorkbenchTabs: [],
+    workbenchParams: {},
+    stageItem: null,
+    rightPanelTab: s.rightPanelTab === 'stage' ? 'detail' : s.rightPanelTab,
+    computerModal: null,
+    agentExchangeTarget: null,
+    vncThumbnailByAgent: {},
+    foreverBoxRevisionByAgent: {},
+    activeContextEntryId: null,
+    pendingComposerQuote: null,
+    pendingJumpEntryId: null,
+    settingsOpen: false,
+    settingsHighlightId: null,
+    usageFilterAgentId: null,
+    connectorsOpen: false,
+    tasksHubOpen: false,
+    traysOpen: false,
+    templatesOpen: false,
+    pluginStudioOpen: false,
+    newBotOpen: false,
+    newGroupOpen: false,
+    hiddenDrawerOpen: false,
+    pendingIncomingCallId: null,
+    appUpdateNotice: null,
+    toolDrawerEntry: null,
+    searchOpen: false,
+    notificationsOpen: false,
+    accountSwitcherOpen: false,
+    pluginDrawer: null,
+  }));
 
   useRosterStore.setState({
     agents: [],
@@ -489,6 +534,7 @@ export function resetWorkspaceForAccountSwitch(opts?: {
     connectionState: 'closed',
     isInitialConnecting: false,
     modelSummary: null,
+    sessionGeneration: (sessionBefore.sessionGeneration ?? 0) + 1,
   });
 
   syncUnreadBadge(0);
@@ -543,6 +589,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     activeAccount: null,
     hostId: null,
     cache: null,
+    sessionGeneration: 0,
 
     appearance: initialAppearance,
     systemTheme: initialSystemTheme,
@@ -935,9 +982,17 @@ export const useSessionStore = create<SessionState>((set, get) => {
 
     loadModelSummary: async () => {
       if (inFlightModelSummary) return inFlightModelSummary;
-      inFlightModelSummary = api
+      const capturedAccountId = get().activeAccount?.id ?? null;
+      const capturedSessionGen = get().sessionGeneration ?? 0;
+      const req = api
         .getModelSummary()
         .then((summary) => {
+          if (
+            (get().activeAccount?.id ?? null) !== capturedAccountId ||
+            (get().sessionGeneration ?? 0) !== capturedSessionGen
+          ) {
+            return null;
+          }
           if (
             summary &&
             typeof summary === 'object' &&
@@ -954,9 +1009,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
         })
         .catch(() => null)
         .finally(() => {
-          inFlightModelSummary = null;
+          if (inFlightModelSummary === req) {
+            inFlightModelSummary = null;
+          }
         });
-      return inFlightModelSummary;
+      inFlightModelSummary = req;
+      return req;
     },
 
     setModelSummaryLocal: (modelSummary) =>
@@ -966,7 +1024,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
       })),
 
     switchBotModelRoute: async (agentId, body) => {
+      const capturedHostId = get().hostId;
+      const capturedSessionGen = get().sessionGeneration ?? 0;
       const res = await api.setBotModelRoute(agentId, body);
+      if (get().hostId !== capturedHostId || (get().sessionGeneration ?? 0) !== capturedSessionGen) {
+        return res;
+      }
       set((s) => {
         if (!s.modelSummary) return {};
         const nextBotRoutes = { ...(s.modelSummary.botRoutes ?? {}) };
@@ -994,7 +1057,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     switchBotVoiceModelRoute: async (agentId, body) => {
+      const capturedHostId = get().hostId;
+      const capturedSessionGen = get().sessionGeneration ?? 0;
       const res = await api.setBotVoiceModelRoute(agentId, body);
+      if (get().hostId !== capturedHostId || (get().sessionGeneration ?? 0) !== capturedSessionGen) {
+        return res;
+      }
       set((s) => {
         if (!s.modelSummary) return {};
         const nextBotVoiceRoutes = { ...(s.modelSummary.botVoiceRoutes ?? {}) };
@@ -1021,7 +1089,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     switchVoiceCallModelRoute: async (body) => {
+      const capturedHostId = get().hostId;
+      const capturedSessionGen = get().sessionGeneration ?? 0;
       const res = await api.setVoiceCallModelRoute(body);
+      if (get().hostId !== capturedHostId || (get().sessionGeneration ?? 0) !== capturedSessionGen) {
+        return res;
+      }
       set((s) => {
         if (!s.modelSummary) return {};
         return {
@@ -1037,7 +1110,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     switchDefaultModelRoute: async (body) => {
+      const capturedHostId = get().hostId;
+      const capturedSessionGen = get().sessionGeneration ?? 0;
       const res = await api.setDefaultModelRoute(body);
+      if (get().hostId !== capturedHostId || (get().sessionGeneration ?? 0) !== capturedSessionGen) {
+        return res;
+      }
       set((s) => {
         if (!s.modelSummary) return {};
         return {
@@ -1053,11 +1131,13 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     updateHostSettings: async (patch) => {
+      const capturedHostId = get().hostId;
+      const capturedSessionGen = get().sessionGeneration ?? 0;
       const requestedNotifEnabled = patch.notifications?.isEnabled;
       const isPerMachinePermPatch = Boolean(patch.localToolPermissionMachineId);
       const before = get().hostSettings;
       if (requestedNotifEnabled !== undefined && !isPerMachinePermPatch) {
-        writeLocalNotificationsEnabled(get().hostId, requestedNotifEnabled);
+        writeLocalNotificationsEnabled(capturedHostId, requestedNotifEnabled);
         set({
           hostSettings: {
             ...before,
@@ -1067,6 +1147,9 @@ export const useSessionStore = create<SessionState>((set, get) => {
         });
       }
       const updated = await api.setHostSettings(patch);
+      if (get().hostId !== capturedHostId || (get().sessionGeneration ?? 0) !== capturedSessionGen) {
+        return;
+      }
       const nextSettings: HostSettings =
         requestedNotifEnabled !== undefined && updated?.notifications?.isEnabled !== requestedNotifEnabled
           ? {
@@ -1232,11 +1315,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
       writeLocalNotificationsEnabled(get().hostId, isEnabled);
       set({ hostSettings: { ...before, notifications: { ...before.notifications, isEnabled } } });
       try {
-        const bridge =
-          typeof window !== 'undefined'
-            ? (window as unknown as { rokbotDesktop?: { notify?: { setPreferences?: (p: { enabled: boolean }) => Promise<unknown> } } }).rokbotDesktop
-            : undefined;
-        void bridge?.notify?.setPreferences?.({ enabled: isEnabled })?.catch?.(() => undefined);
+        void getDesktopBridge()?.notify?.setPreferences?.({ enabled: isEnabled })?.catch?.(() => undefined);
       } catch {
         // ignore bridge sync error
       }
@@ -1272,7 +1351,18 @@ export const useSessionStore = create<SessionState>((set, get) => {
       }
     },
     loadActivityInbox: async (opts) => {
+      if (!get().authenticated) return [];
+      const capturedSessionGen = get().sessionGeneration ?? 0;
+      const capturedAccountId = get().activeAccount?.id ?? null;
       const items = await api.getActivityInbox(opts);
+      const latest = get();
+      if (
+        !latest.authenticated ||
+        (latest.sessionGeneration ?? 0) !== capturedSessionGen ||
+        (latest.activeAccount?.id ?? null) !== capturedAccountId
+      ) {
+        return latest.activityInbox;
+      }
       set({
         activityInbox: items,
         activityInboxUnreadCount: items.filter((it) => it.status === 'unread').length,

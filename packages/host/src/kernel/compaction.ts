@@ -595,6 +595,7 @@ export async function compactMessagesInPlaceForOverflow(params: {
   attempt: number;
   summarizer: SummarizationOrchestrator;
   useLlm: boolean;
+  signal?: AbortSignal;
   priorSummary?: string;
   priorAnchored?: AnchoredCompactionSummary;
   warmPrefix?: WarmCompactionPrefix;
@@ -614,6 +615,7 @@ export async function compactMessagesInPlaceForOverflow(params: {
   /** Present only when a handoff was inserted, representing the compacted non-system prefix messages. */
   summarizedMessages?: ChatMessage[];
 } | null> {
+  if (params.signal?.aborted) return null;
   const { messages, attempt } = params;
   if (messages.length === 0) return null;
 
@@ -766,20 +768,24 @@ export async function compactMessagesInPlaceForOverflow(params: {
         tokensBefore: approxTokens,
         useLlm: true,
         skipBackgroundCache: true,
+        ...(params.signal ? { signal: params.signal } : {}),
         ...(params.warmPrefix && params.warmPrefix.messages.length > 0 ? { warmPrefix: params.warmPrefix } : {}),
         streamSummaryFn: params.streamSummaryFn,
         fallbackSummary: fallbackResult.summary,
         ...(fallbackResult.anchoredSummary ? { fallbackAnchored: fallbackResult.anchoredSummary } : {}),
       });
+      if (params.signal?.aborted) return null;
       if (res.summary && res.summary.trim().length > 0) {
         summary = res.summary.trim();
         anchoredSummary = res.anchoredSummary;
       }
     } catch {
+      if (params.signal?.aborted) return null;
       summary = fallbackResult.summary;
       anchoredSummary = fallbackResult.anchoredSummary;
     }
   }
+  if (params.signal?.aborted) return null;
   if (attempt >= 2 && entries.length === 0 && summary.length > OVERFLOW_HARD_CAP_CHARS) {
     summary = hardCapMessageContent({ role: 'user', content: summary }).content;
   }

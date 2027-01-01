@@ -703,7 +703,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     }
     deps.bus.publish(
       'agent-upserted',
-      { activeAgentId: agentId, agent: deps.db.toAgentSummary(updatedRec, false) },
+      { activeAgentId: agentId, agent: await deps.db.toAgentSummaryAsync(updatedRec, false) },
       { ownerUserId: updatedRec.ownerUserId, agentId },
     );
     sendJson(res, 200, { ok: true, agentId, deletedIds, remainingCount });

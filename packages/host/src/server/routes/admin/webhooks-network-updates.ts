@@ -55,6 +55,19 @@ function pruneInviteTokens(
   return [...head.slice(0, maxCount - 1), preserved];
 }
 
+function assertAdminWebhookAccess(
+  ctx: Pick<AdminRouteContext, 'auth' | 'deps'>,
+  hook: { agent_id?: unknown; owner_user_id?: unknown },
+): void {
+  if (hook.agent_id != null) {
+    ctx.deps.auth.assertAgentAccess(ctx.auth, String(hook.agent_id));
+    return;
+  }
+  if (hook.owner_user_id != null && String(hook.owner_user_id) !== ctx.auth.user.id) {
+    throw forbidden('access denied to webhook');
+  }
+}
+
 export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteContext): Promise<boolean> {
   const { req, res, url, method, sub, auth, deps } = ctx;
 
@@ -62,12 +75,16 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
     const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
     const rows = (
       deps.db.db
-        .prepare(`SELECT id, agent_id, automation_id, name, direction, target_url, events_json, plugin_id, plugin_event,
+        .prepare(`SELECT id, agent_id, owner_user_id, automation_id, name, direction, target_url, events_json, plugin_id, plugin_event,
           enabled, last_delivery_at_ms, last_status, created_at_ms, inbound_token_header, inbound_signature_header
           FROM webhooks ORDER BY created_at_ms DESC`)
         .all() as Record<string, unknown>[]
-    ).filter((w) => w.agent_id == null || ownedAgentIds.has(String(w.agent_id)));
-    const webhooks = rows.map(({ inbound_token_header, inbound_signature_header, ...row }) => ({
+    ).filter((w) =>
+      w.agent_id == null
+        ? w.owner_user_id == null || String(w.owner_user_id) === auth.user.id
+        : ownedAgentIds.has(String(w.agent_id)),
+    );
+    const webhooks = rows.map(({ inbound_token_header, inbound_signature_header, owner_user_id: _ownerUserId, ...row }) => ({
       ...row,
       ...readInboundWebhookHeaders({ inbound_token_header, inbound_signature_header }),
     }));
@@ -126,11 +143,11 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
   const webhookLogsMatch = /^\/webhooks\/([^/]+)\/logs$/.exec(sub);
   if (webhookLogsMatch && method === 'GET') {
     const webhookId = decodeURIComponent(webhookLogsMatch[1]!);
-    const hook = deps.db.db.prepare('SELECT id, agent_id FROM webhooks WHERE id = ?').get(webhookId) as
-      | { id: string; agent_id?: string | null }
+    const hook = deps.db.db.prepare('SELECT id, agent_id, owner_user_id FROM webhooks WHERE id = ?').get(webhookId) as
+      | { id: string; agent_id?: string | null; owner_user_id?: string | null }
       | undefined;
     if (!hook) throw notFound(`webhook not found: ${webhookId}`);
-    if (hook.agent_id != null) deps.auth.assertAgentAccess(auth, String(hook.agent_id));
+    assertAdminWebhookAccess(ctx, hook);
     const rows = deps.db.db
       .prepare('SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY received_at_ms DESC LIMIT 100')
       .all(webhookId) as Record<string, unknown>[];
@@ -159,7 +176,7 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
       | Record<string, unknown>
       | undefined;
     if (!hook) throw notFound(`webhook not found: ${webhookId}`);
-    if (hook.agent_id != null) deps.auth.assertAgentAccess(auth, String(hook.agent_id));
+    assertAdminWebhookAccess(ctx, hook);
     if (hook.target_url) {
       const hookOwnerId = hook.owner_user_id
         ? String(hook.owner_user_id)
@@ -205,7 +222,7 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
       const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
       const cur = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(webhookId) as Record<string, unknown> | undefined;
       if (!cur) throw notFound(`webhook not found: ${webhookId}`);
-      if (cur.agent_id != null) deps.auth.assertAgentAccess(auth, String(cur.agent_id));
+      assertAdminWebhookAccess(ctx, cur);
       const authHeaders = resolveInboundWebhookHeaders(body, readInboundWebhookHeaders(cur));
       let nextTargetUrl = String(cur.target_url ?? '');
       if (body.targetUrl !== undefined) {
@@ -238,11 +255,11 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
       return true;
     }
     if (method === 'DELETE') {
-      const cur = deps.db.db.prepare('SELECT id, agent_id FROM webhooks WHERE id = ?').get(webhookId) as
-        | { id: string; agent_id?: string | null }
+      const cur = deps.db.db.prepare('SELECT id, agent_id, owner_user_id FROM webhooks WHERE id = ?').get(webhookId) as
+        | { id: string; agent_id?: string | null; owner_user_id?: string | null }
         | undefined;
       if (!cur) throw notFound(`webhook not found: ${webhookId}`);
-      if (cur.agent_id != null) deps.auth.assertAgentAccess(auth, String(cur.agent_id));
+      assertAdminWebhookAccess(ctx, cur);
       deps.db.db.prepare('DELETE FROM webhooks WHERE id = ?').run(webhookId);
       sendJson(res, 200, { ok: true, id: webhookId });
       return true;
@@ -426,7 +443,7 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
 
   if (sub === '/agents' && method === 'GET') {
     const recs = deps.db.listOwnedAgentRecords(auth.user.id);
-    sendJson(res, 200, { ok: true, agents: recs.map((r) => deps.db.toAgentSummary(r, true)) });
+    sendJson(res, 200, { ok: true, agents: await deps.db.toAgentSummariesAsync(recs, true) });
     return true;
   }
 
@@ -642,7 +659,7 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
     }
     const overview = deps.updates.getAdminOverview({
       hostVersion: HOST_VERSION,
-      computers: deps.cuaRelay.listComputers(),
+      computers: deps.cuaRelay.listComputers(auth.user.id, 'admin'),
     });
     const box = deps.boxUpdater ? await deps.boxUpdater.getStatus({ refresh: false }).catch(() => null) : null;
     sendJson(res, 200, {

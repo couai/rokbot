@@ -119,14 +119,23 @@ describe('Round 70: CloudComputerModal legacy unbridged fallback & viewOnly race
       });
 
       await waitFor(() => {
-        expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'setViewOnly', value: true }, '*');
+        expect(postMessageMock).toHaveBeenCalledWith(
+          { rokbotVncCmd: 'setViewOnly', value: true },
+          'http://127.0.0.1:18990',
+        );
       });
       postMessageMock.mockClear();
 
       await userEvent.click(screen.getByTestId('computer-take-control-btn'));
 
-      expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'setViewOnly', value: false }, '*');
-      expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'focus' }, '*');
+      expect(postMessageMock).toHaveBeenCalledWith(
+        { rokbotVncCmd: 'setViewOnly', value: false },
+        'http://127.0.0.1:18990',
+      );
+      expect(postMessageMock).toHaveBeenCalledWith(
+        { rokbotVncCmd: 'focus' },
+        'http://127.0.0.1:18990',
+      );
       expect(screen.getByTestId('novnc-iframe').getAttribute('src')).toBe(initialSrc);
       expect(screen.queryByTestId('computer-watch-overlay')).not.toBeInTheDocument();
     } finally {
@@ -167,7 +176,10 @@ describe('Round 70: CloudComputerModal legacy unbridged fallback & viewOnly race
       });
 
       await waitFor(() => {
-        expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'setViewOnly', value: true }, '*');
+        expect(postMessageMock).toHaveBeenCalledWith(
+          { rokbotVncCmd: 'setViewOnly', value: true },
+          'http://127.0.0.1:18990',
+        );
       });
       await userEvent.click(screen.getByTestId('computer-take-control-btn'));
       expect(modal.dataset.state).toBe('control');
@@ -187,7 +199,10 @@ describe('Round 70: CloudComputerModal legacy unbridged fallback & viewOnly race
 
       expect(modal.dataset.state).toBe('control');
       expect(screen.queryByTestId('computer-watch-overlay')).not.toBeInTheDocument();
-      expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'setViewOnly', value: false }, '*');
+      expect(postMessageMock).toHaveBeenCalledWith(
+        { rokbotVncCmd: 'setViewOnly', value: false },
+        'http://127.0.0.1:18990',
+      );
     } finally {
       api.transport.resolveVncUrl = origResolve;
     }

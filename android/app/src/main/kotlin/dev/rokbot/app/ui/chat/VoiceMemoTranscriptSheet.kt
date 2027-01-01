@@ -62,6 +62,16 @@ object VoiceMemoTranscriptCache {
     fun put(key: String, text: String) {
         if (text.isNotBlank()) synchronized(lock) { map[key] = text }
     }
+    fun clear() = synchronized(lock) { map.clear() }
+}
+
+internal fun buildVoiceMemoTranscriptCacheKey(
+    hostKey: String,
+    agentId: String,
+    ref: AttachmentRef
+): String {
+    val normalizedHost = hostKey.trim().trimEnd('/').ifEmpty { "default" }
+    return "$normalizedHost|$agentId:${ref.resolvedPath ?: ref.resolvedName}"
 }
 
 internal data class KaraokeSegment(
@@ -248,11 +258,12 @@ fun VoiceMemoTranscriptSheet(
     val context = LocalContext.current
     val view = LocalView.current
     val isZh = LocalIsChinese.current
-    val cacheKey = remember(agentId, target.ref) {
-        "$agentId:${target.ref.resolvedPath ?: target.ref.resolvedName}"
+    val hostKey = repository.api.currentHostStorageKey()
+    val cacheKey = remember(hostKey, agentId, target.ref) {
+        buildVoiceMemoTranscriptCacheKey(hostKey, agentId, target.ref)
     }
     var reloadNonce by remember { mutableIntStateOf(0) }
-    var state by remember(target, reloadNonce) {
+    var state by remember(cacheKey, target, reloadNonce) {
         mutableStateOf(
             resolveInitialVoiceMemoTranscriptState(
                 target = target,

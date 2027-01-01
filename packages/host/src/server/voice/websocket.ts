@@ -38,7 +38,15 @@ export class VoiceSockets {
     onConnected: (ws: WebSocket, session: PendingVoiceSession, deviceKey: string, protocol: string) => void,
   ): void {
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (originHeader && !resolveAllowedCorsOrigin(req)) {
+    const extraCors = (() => {
+      try {
+        const g = this.db?.getJsonScope?.<Record<string, unknown>>('global', {}) ?? {};
+        return Array.isArray(g.corsAllowedOrigins) ? g.corsAllowedOrigins.map(String) : [];
+      } catch {
+        return [];
+      }
+    })();
+    if (originHeader && !resolveAllowedCorsOrigin(req, extraCors)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;

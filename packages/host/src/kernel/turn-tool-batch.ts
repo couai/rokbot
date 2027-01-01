@@ -176,9 +176,10 @@ const CONCURRENT_MUTATING_FILE_TOOLS = new Set([
   'box_apply_edits',
 ]);
 
-const AUTO_REVIEW_LLM_FILE_TOOLS = new Set([
+export const AUTO_REVIEW_LLM_FILE_TOOLS = new Set([
   'box_write_file',
   'box_edit_file',
+  'box_apply_patch',
   'box_apply_edits',
 ]);
 
@@ -210,6 +211,65 @@ function normalizePosixLikePath(raw: string): string {
     norm = norm.replace(/\/+$/, '') || '/';
   }
   return norm;
+}
+
+function isMissingFsEntry(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveLongestExistingRealPathCachedAsync(
+  targetPath: string,
+  ctx: PathNormContext,
+): Promise<string> {
+  const abs = path.resolve(targetPath);
+  const parts: string[] = [];
+  let cur = abs;
+  while (true) {
+    if (ctx.realpathCache.has(cur)) {
+      const cached = ctx.realpathCache.get(cur);
+      if (cached === false) {
+        return normalizePosixLikePath(targetPath);
+      }
+      if (typeof cached === 'string') {
+        return parts.length > 0 ? normalizePosixLikePath(path.posix.join(cached, ...parts.reverse())) : cached;
+      }
+    } else {
+      let st: fs.Stats | null = null;
+      try {
+        st = await fs.promises.lstat(cur);
+      } catch (err) {
+        if (!isMissingFsEntry(err)) {
+          ctx.realpathCache.set(cur, false);
+          return normalizePosixLikePath(targetPath);
+        }
+      }
+      if (st) {
+        try {
+          const real = normalizePosixLikePath(await fs.promises.realpath(cur));
+          ctx.realpathCache.set(cur, real);
+          return parts.length > 0 ? normalizePosixLikePath(path.posix.join(real, ...parts.reverse())) : real;
+        } catch {
+          ctx.realpathCache.set(cur, false);
+          return normalizePosixLikePath(targetPath);
+        }
+      }
+      ctx.realpathCache.set(cur, null);
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return normalizePosixLikePath(abs);
+    parts.push(path.basename(cur));
+    cur = parent;
+  }
 }
 
 function resolveLongestExistingRealPathCached(targetPath: string, ctx: PathNormContext): string {
@@ -246,7 +306,11 @@ function resolveLongestExistingRealPathCached(targetPath: string, ctx: PathNormC
   }
 }
 
-function buildPathNormContext(deps: TurnToolBatchDeps, speakerId: string, userId: string): PathNormContext {
+async function buildPathNormContext(
+  deps: TurnToolBatchDeps,
+  speakerId: string,
+  userId: string,
+): Promise<PathNormContext> {
   const workspaceRoots: string[] = [];
   const agentHomeRoots: string[] = [];
   const realpathCache = new Map<string, string | null | false>();
@@ -266,28 +330,26 @@ function buildPathNormContext(deps: TurnToolBatchDeps, speakerId: string, userId
   let hostRootsActive = resolvedBoxKind === 'host';
   try {
     const ws = deps.boxManager?.resolveHostWorkspaceForAgent?.(speakerId);
-    const localExists = (raw: string | undefined): boolean => {
-      if (!raw || !raw.trim()) return false;
-      try {
-        return fs.existsSync(raw);
-      } catch {
-        return false;
+    if (!hostRootsActive && resolvedBoxKind === undefined) {
+      const [wsExists, homeExists] = await Promise.all([
+        ws?.workspaceRoot?.trim() ? pathExistsAsync(ws.workspaceRoot) : Promise.resolve(false),
+        ws?.agentHomeDir?.trim() ? pathExistsAsync(ws.agentHomeDir) : Promise.resolve(false),
+      ]);
+      if (wsExists || homeExists) {
+        hostRootsActive = true;
       }
-    };
-    if (!hostRootsActive && resolvedBoxKind === undefined && (localExists(ws?.workspaceRoot) || localExists(ws?.agentHomeDir))) {
-      hostRootsActive = true;
     }
-    const addVariants = (raw: string | undefined, target: string[]): string | undefined => {
+    const addVariants = async (raw: string | undefined, target: string[]): Promise<string | undefined> => {
       if (!raw || !raw.trim()) return undefined;
       const norm = normalizePosixLikePath(raw);
       if (norm && !target.includes(norm)) target.push(norm);
       try {
-        const real = normalizePosixLikePath(fs.realpathSync(raw));
+        const real = normalizePosixLikePath(await fs.promises.realpath(raw));
         if (real && !target.includes(real)) target.push(real);
         return real || norm;
       } catch {
         if (hostRootsActive) {
-          const longest = resolveLongestExistingRealPathCached(raw, {
+          const longest = await resolveLongestExistingRealPathCachedAsync(raw, {
             workspaceRoots,
             agentHomeRoots,
             hostRootsActive,
@@ -300,8 +362,10 @@ function buildPathNormContext(deps: TurnToolBatchDeps, speakerId: string, userId
         return norm;
       }
     };
-    hostWorkspaceRoot = addVariants(ws?.workspaceRoot, workspaceRoots);
-    hostAgentHomeRoot = addVariants(ws?.agentHomeDir, agentHomeRoots);
+    [hostWorkspaceRoot, hostAgentHomeRoot] = await Promise.all([
+      addVariants(ws?.workspaceRoot, workspaceRoots),
+      addVariants(ws?.agentHomeDir, agentHomeRoots),
+    ]);
   } catch {
     // mocked boxManager in unit tests
   }
@@ -314,6 +378,101 @@ function buildPathNormContext(deps: TurnToolBatchDeps, speakerId: string, userId
     realpathCache,
     caseInsensitive,
   };
+}
+
+function collectHostCandidateForPath(raw: unknown, ctx: PathNormContext, isGlob = false): string | null {
+  if (typeof raw !== 'string') return null;
+  let trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+  if (isGlob) {
+    const slashed = trimmed.replace(/\\/g, '/');
+    if (slashed.split('/').includes('..')) return null;
+    const parts = slashed.split('/');
+    const wildcardIdx = parts.findIndex((seg) => /[*?[\]{}]/.test(seg));
+    if (wildcardIdx >= 0) {
+      const prefix = parts.slice(0, wildcardIdx).join('/');
+      trimmed = prefix || (slashed.startsWith('/') ? '/' : '.');
+    }
+  }
+  const slashed = trimmed.replace(/\\/g, '/');
+  if (/^[A-Za-z]:(?![/])/.test(slashed)) return null;
+  let canonical: string;
+  if (slashed === '.' || slashed === './') {
+    canonical = '/workspace';
+  } else if (slashed.startsWith('/') || /^[A-Za-z]:\//.test(slashed)) {
+    canonical = normalizePosixLikePath(slashed);
+  } else {
+    const joined = path.posix.normalize(slashed);
+    if (joined === '..' || joined.startsWith('../')) return null;
+    canonical = joined === '.' ? '/workspace' : `/workspace/${joined}`;
+  }
+  canonical = mapRootAliases(canonical, ctx);
+  if (canonical === '/workspace' && ctx.hostWorkspaceRoot) return ctx.hostWorkspaceRoot;
+  if (canonical.startsWith('/workspace/') && ctx.hostWorkspaceRoot) {
+    const rel = canonical.slice('/workspace/'.length);
+    return ctx.hostWorkspaceRoot === '/' ? `/${rel}` : `${ctx.hostWorkspaceRoot}/${rel}`;
+  }
+  if (canonical === '/home/box' && ctx.hostAgentHomeRoot) return ctx.hostAgentHomeRoot;
+  if (canonical.startsWith('/home/box/') && ctx.hostAgentHomeRoot) {
+    const rel = canonical.slice('/home/box/'.length);
+    return ctx.hostAgentHomeRoot === '/' ? `/${rel}` : `${ctx.hostAgentHomeRoot}/${rel}`;
+  }
+  if (
+    (canonical.startsWith('/') || /^[A-Za-z]:\//.test(canonical)) &&
+    canonical !== '/workspace' &&
+    !canonical.startsWith('/workspace/') &&
+    canonical !== '/home/box' &&
+    !canonical.startsWith('/home/box/')
+  ) {
+    return canonical;
+  }
+  return null;
+}
+
+async function prewarmPathNormContext(toolCalls: readonly ToolCall[], ctx: PathNormContext): Promise<void> {
+  if (!ctx.hostRootsActive || toolCalls.length === 0) return;
+  const candidates = new Set<string>();
+  const add = (raw: unknown, isGlob = false) => {
+    const cand = collectHostCandidateForPath(raw, ctx, isGlob);
+    if (cand) candidates.add(cand);
+  };
+  for (const tc of toolCalls) {
+    const args = tc.arguments ?? {};
+    switch (tc.name) {
+      case 'box_write_file':
+      case 'box_edit_file':
+      case 'box_mkdir':
+      case 'box_read_file':
+        add(args.path);
+        break;
+      case 'box_apply_patch':
+      case 'box_apply_edits':
+        if (Array.isArray(args.edits)) {
+          for (const edit of args.edits) {
+            if (edit && typeof edit === 'object' && !Array.isArray(edit)) {
+              add((edit as { path?: unknown }).path);
+            }
+          }
+        }
+        break;
+      case 'box_read_files':
+        if (Array.isArray(args.paths)) {
+          for (const entry of args.paths) {
+            add(entry, typeof entry === 'string' && /[*?]/.test(entry));
+          }
+        }
+        break;
+      case 'box_list_files':
+      case 'box_grep':
+        add(typeof args.path === 'string' && args.path.trim() ? args.path : '/workspace');
+        break;
+      case 'box_glob':
+        add(typeof args.path === 'string' && args.path.trim() ? args.path : '/workspace');
+        break;
+    }
+  }
+  if (candidates.size === 0) return;
+  await Promise.all([...candidates].map((c) => resolveLongestExistingRealPathCachedAsync(c, ctx)));
 }
 
 function mapRootAliases(canonical: string, ctx: PathNormContext): string {
@@ -532,7 +691,8 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
 
   const groupBatches = getGroupBatchesForDb(deps.db as object);
   const batchOwnerTag = `batch:${speaker.id}:${requestId}:${turnState.stepIndex}`;
-  const pathNormCtx = buildPathNormContext(deps, speaker.id, userId);
+  const isTrustedReadOnly = (tc: ToolCall) =>
+    stepTools.isTrustedReadOnly ? stepTools.isTrustedReadOnly(tc) : stepTools.isReadOnly(tc);
 
   let batchDisposed = false;
   let anyPublishedToGroup = false;
@@ -865,7 +1025,7 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
       ) {
         if (unattendedPolicy === 'allow-read-only') {
           const isReadOnlyCall =
-            stepTools.isReadOnly(tc) ||
+            isTrustedReadOnly(tc) ||
             ((tc.name === 'box_exec' || tc.name === 'await_shell') &&
               isReadOnlyBoxCommand(String(tc.arguments?.command ?? '')));
           if (isReadOnlyCall) {
@@ -880,15 +1040,52 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
             });
           }
         } else if (unattendedPolicy === 'allow-all') {
-          review = { ...review, required: false };
-          deps.connectors?.recordAudit({
-            agentId: speaker.id,
-            requestId,
-            toolName: tc.name,
-            command: JSON.stringify(tc.arguments),
-            decision: 'allow',
-            reason: `Allowed by routine unattendedPolicy (allow-all: ${automationRun.automationName})`,
-          });
+          const ownerRole: 'admin' | 'member' =
+            automationRun.ownerRole === 'admin' || automationRun.ownerRole === 'member'
+              ? automationRun.ownerRole
+              : deps.db.getUserById(automationRun.ownerUserId ?? userId)?.role === 'admin'
+                ? 'admin'
+                : 'member';
+          if (ownerRole === 'admin') {
+            review = { ...review, required: false };
+            deps.connectors?.recordAudit({
+              agentId: speaker.id,
+              requestId,
+              toolName: tc.name,
+              command: JSON.stringify(tc.arguments),
+              decision: 'allow',
+              reason: `Allowed by admin routine unattendedPolicy (allow-all: ${automationRun.automationName})`,
+            });
+          } else {
+            const exclusion = stepTools.getMemberAllowAllExclusion
+              ? stepTools.getMemberAllowAllExclusion(tc)
+              : 'privileged or shared tool';
+            if (!exclusion) {
+              review = { ...review, required: false };
+              deps.connectors?.recordAudit({
+                agentId: speaker.id,
+                requestId,
+                toolName: tc.name,
+                command: JSON.stringify(tc.arguments),
+                decision: 'allow',
+                reason: `Allowed by owner routine unattendedPolicy (allow-all, personal/standard tools only: ${automationRun.automationName})`,
+              });
+            } else {
+              const baseReason = review.reason ? `${review.reason}. ` : '';
+              review = {
+                ...review,
+                reason: `${baseReason}Routine uses owner allow-all (personal & standard tools only); ${exclusion} still requires manual confirmation.`,
+              };
+              deps.connectors?.recordAudit({
+                agentId: speaker.id,
+                requestId,
+                toolName: tc.name,
+                command: JSON.stringify(tc.arguments),
+                decision: 'ask',
+                reason: `Not auto-allowed by owner routine unattendedPolicy (allow-all, personal/standard tools only; ${exclusion}: ${automationRun.automationName})`,
+              });
+            }
+          }
         }
       }
       const isReadOnlyBoxGui =
@@ -900,8 +1097,7 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
         !review.blocked &&
         (tc.name === 'box_exec' ||
           tc.name === 'await_shell' ||
-          tc.name === 'box_write_file' ||
-          tc.name === 'box_edit_file' || tc.name === 'box_apply_edits' ||
+          AUTO_REVIEW_LLM_FILE_TOOLS.has(tc.name) ||
           (tc.name === 'box_gui_action' && !isReadOnlyBoxGui))
       ) {
         const llmReview = await withToolExecutionTimeoutSuspended(timeoutSuspension, () =>
@@ -913,6 +1109,7 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
             userId,
             toolName: tc.name,
             args: tc.arguments,
+            signal: stepSignal,
             cache: deps.autoReviewCache,
           }),
         );
@@ -994,7 +1191,7 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
             },
           };
         }
-        if (!stepTools.isReadOnly(tc)) {
+        if (!isTrustedReadOnly(tc)) {
           try {
             const prior = await deps.toolJournal.run({
               conversationId: convId,
@@ -1101,7 +1298,7 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
       let execRes: ToolExecutionResult;
       try {
         assertStepLive();
-        if (!stepTools.isReadOnly(tc)) {
+        if (!isTrustedReadOnly(tc)) {
           execRes = await journaledToolResult(deps.toolJournal.run<ToolExecutionResult>({
             conversationId: convId,
             turnId: journalTurnId,
@@ -1370,47 +1567,51 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
 
   return {
     visionFrames, toolOutcomeOkById, toolOutcomeRawById, assertStepLive, interrupt,
-    run: () => turn.waitForTools(stepSignal, () => executeToolBatch<ToolOutcomePayload>(toolCalls, {
-      maxConcurrency: 8,
-      isConcurrentSafe: (tc) => {
-        const readOnly = stepTools.isReadOnly(tc);
-        const disjointMutating = !readOnly && CONCURRENT_MUTATING_FILE_TOOLS.has(tc.name);
-        if (!readOnly && !disjointMutating) return false;
-        if (isToolDeniedByRolePolicy(tc.name, step.role, step.automationRun)) return false;
-        const pre = stepTools.checkAutoReview(tc);
-        if (pre.required || pre.blocked) return false;
-        if (pathAccessApprovalReview(deps, speaker.id, userId, tc.name, tc.arguments)) return false;
-        if (disjointMutating) {
-          if (mightRequireAutoReviewPause(tc)) return false;
-          const access = extractToolPathAccess(tc, false, pathNormCtx);
-          if (!access || access.length === 0) return false;
-        }
-        return true;
-      },
-      canShareConcurrentBatch: (batch, candidate) => {
-        const candReadOnly = stepTools.isReadOnly(candidate);
-        if (candReadOnly && batch.every((existing) => stepTools.isReadOnly(existing))) {
+    run: () => turn.waitForTools(stepSignal, async () => {
+      const pathNormCtx = await buildPathNormContext(deps, speaker.id, userId);
+      await prewarmPathNormContext(toolCalls, pathNormCtx);
+      return executeToolBatch<ToolOutcomePayload>(toolCalls, {
+        maxConcurrency: 8,
+        isConcurrentSafe: (tc) => {
+          const readOnly = isTrustedReadOnly(tc);
+          const disjointMutating = !readOnly && CONCURRENT_MUTATING_FILE_TOOLS.has(tc.name);
+          if (!readOnly && !disjointMutating) return false;
+          if (isToolDeniedByRolePolicy(tc.name, step.role, step.automationRun)) return false;
+          const pre = stepTools.checkAutoReview(tc);
+          if (pre.required || pre.blocked) return false;
+          if (pathAccessApprovalReview(deps, speaker.id, userId, tc.name, tc.arguments)) return false;
+          if (disjointMutating) {
+            if (mightRequireAutoReviewPause(tc)) return false;
+            const access = extractToolPathAccess(tc, false, pathNormCtx);
+            if (!access || access.length === 0) return false;
+          }
           return true;
-        }
-        const candAccess = extractToolPathAccess(candidate, candReadOnly, pathNormCtx);
-        if (candAccess === null) return false;
-        if (!candReadOnly && candAccess.length === 0) return false;
-        for (const existing of batch) {
-          const exReadOnly = stepTools.isReadOnly(existing);
-          const exAccess = extractToolPathAccess(existing, exReadOnly, pathNormCtx);
-          if (exAccess === null) return false;
-          for (const a of exAccess) {
-            for (const b of candAccess) {
-              if (pathAccessesConflict(a, b)) return false;
+        },
+        canShareConcurrentBatch: (batch, candidate) => {
+          const candReadOnly = isTrustedReadOnly(candidate);
+          if (candReadOnly && batch.every((existing) => isTrustedReadOnly(existing))) {
+            return true;
+          }
+          const candAccess = extractToolPathAccess(candidate, candReadOnly, pathNormCtx);
+          if (candAccess === null) return false;
+          if (!candReadOnly && candAccess.length === 0) return false;
+          for (const existing of batch) {
+            const exReadOnly = isTrustedReadOnly(existing);
+            const exAccess = extractToolPathAccess(existing, exReadOnly, pathNormCtx);
+            if (exAccess === null) return false;
+            for (const a of exAccess) {
+              for (const b of candAccess) {
+                if (pathAccessesConflict(a, b)) return false;
+              }
             }
           }
-        }
-        return true;
-      },
-      executeOne,
-      prepareOutcome,
-      onOutcome,
-    })),
+          return true;
+        },
+        executeOne,
+        prepareOutcome,
+        onOutcome,
+      });
+    }),
     dispose() {
       batchDisposed = true;
       if (progressFlushTimer) {

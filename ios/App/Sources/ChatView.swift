@@ -1515,6 +1515,7 @@ private final class ChatScreenController {
 
         var collected: [LightboxImageItem] = []
         var initialIdx = 0
+        let hostKey = session.http.currentHostCacheKeySync()
         for att in scopeAtts {
             let itemId = "\(att.sourceEntryId ?? entryId):\(att.id)"
             let isTapped = (att.id == attachment.id)
@@ -1530,7 +1531,7 @@ private final class ChatScreenController {
                     displayName: captionText.isEmpty ? LightboxImageItem.cleanDisplayName(from: att.name) : captionText,
                     initialImage: isTapped
                         ? tappedImage
-                        : ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att)
+                        : ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att, hostKey: hostKey)
                 )
             )
         }
@@ -1594,10 +1595,8 @@ private final class ChatScreenController {
     func handleFileImporterResult(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result else { return }
         for url in urls {
-            let secured = url.startAccessingSecurityScopedResource()
-            defer { if secured { url.stopAccessingSecurityScopedResource() } }
             let mime = mimeTypeForFilename(url.lastPathComponent)
-            vm.addAttachment(fileURL: url, filename: url.lastPathComponent, mimeType: mime, copyToTemp: true)
+            vm.addAttachment(fileURL: url, filename: url.lastPathComponent, mimeType: mime, copyToTemp: true, securityScoped: true)
         }
     }
 
@@ -1704,6 +1703,7 @@ private final class ChatScreenController {
         Task {
             do {
                 try await vm.audioHelper.requestAndStartDictationRecording()
+                guard vm.audioHelper.isRecording else { return }
                 vm.startDictationStreaming()
                 RokBotHaptics.lightClick()
             } catch DictationError.permissionDenied {
@@ -2905,7 +2905,7 @@ private struct ChatCuaMediaRowView: View {
                     http: controller.session.http,
                     palette: p,
                     gestureCoordinator: ui.gestureCoordinator,
-                    liftedHiddenTargetKey: ui.liftedHiddenTargetKey,
+                    liftedHiddenTargetKey: ui.overlayEntryId == cuaEntry.id ? ui.liftedHiddenTargetKey : nil,
                     onMediaDragActive: { active in
                         ui.isMediaDragActive = active
                     },
@@ -2958,6 +2958,95 @@ private struct ChatApprovalStackRowView: View {
     }
 }
 
+private struct ChatRowHighlightWrapper<Content: View>: View {
+    let ui: ChatUIState
+    let entryId: String
+    let isUserSide: Bool
+    let content: Content
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.botTint) private var botTint
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let isHighlighted = (ui.highlightedEntryId == entryId)
+        content
+            .scaleEffect(isHighlighted ? 1.02 : 1.0, anchor: isUserSide ? .trailing : .leading)
+            .animation(.spring(response: 0.28, dampingFraction: 0.65), value: isHighlighted)
+            .background(
+                RoundedRectangle(cornerRadius: RokBotRadius.bubble, style: .continuous)
+                    .fill((botTint.enabled ? botTint.strong : p.textPrimary).opacity(isHighlighted ? (botTint.enabled ? 0.16 : 0.08) : 0))
+                    .padding(-4)
+            )
+            .animation(.easeInOut(duration: 0.24), value: isHighlighted)
+    }
+}
+
+private struct ChatRowSwipeReplyWrapper<Content: View>: View {
+    let ui: ChatUIState
+    let entryId: String
+    let content: Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let swipeX = (ui.swipeReplyEntryId == entryId) ? ui.swipeReplyOffset : 0
+        ZStack(alignment: .leading) {
+            if swipeX > 2 {
+                let p = RokBotPalette.forScheme(scheme)
+                let progress = min(1.0, max(0.0, (swipeX - 6.0) / 28.0))
+                let reached = swipeX >= 34.0
+                Circle()
+                    .fill(reached ? p.blueAccent : p.bgSurface2)
+                    .frame(width: 28, height: 28)
+                    .overlay(
+                        Image(systemName: "arrowshape.turn.up.left.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(reached ? Color.white : p.textSecondary)
+                    )
+                    .scaleEffect(reached ? 1.08 : (0.45 + 0.55 * progress))
+                    .opacity(progress)
+                    .padding(.leading, 4)
+                    .animation(.spring(response: 0.22, dampingFraction: 0.72), value: reached)
+            }
+            content
+                .offset(x: swipeX)
+        }
+    }
+}
+
+private struct ChatRowTimestampPeekWrapper<Content: View>: View {
+    let ui: ChatUIState
+    let timestampMs: Double
+    let content: Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let peekOffset = ui.timestampPeekOffset
+        ZStack(alignment: .trailing) {
+            if peekOffset < -4 {
+                let p = RokBotPalette.forScheme(scheme)
+                Text(RokBotDateFormatter.exactHourMinute(timestampMs))
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(p.textMuted)
+                    .padding(.trailing, 4)
+            }
+            content
+                .offset(x: peekOffset)
+        }
+    }
+}
+
+private struct ChatRowLiftOpacityWrapper<Content: View>: View {
+    let ui: ChatUIState
+    let entryId: String
+    let content: Content
+
+    var body: some View {
+        content
+            .opacity(ui.liftedHiddenEntryId == entryId ? 0 : 1)
+    }
+}
+
 private struct ChatSingleTranscriptRowView: View {
     let controller: ChatScreenController
     let input: ChatRenderRowInput
@@ -2990,8 +3079,6 @@ private struct ChatSingleTranscriptRowView: View {
             approvalError: entry.kind == "approval" ? vm.approvalErrorByEntryId[entry.id] : nil,
             isMultiSelect: vm.isMultiSelectMode,
             isSelected: vm.isMultiSelectMode ? vm.selectedIds.contains(entry.id) : false,
-            timestampPeekOffset: ui.timestampPeekOffset,
-            swipeReplyOffsetX: ui.swipeReplyEntryId == entry.id ? ui.swipeReplyOffset : 0,
             gestureCoordinator: ui.gestureCoordinator,
             findQuery: ui.showFindBar ? ui.findQuery : "",
             isActiveFindEntry: activeMatch?.entryId == entry.id,
@@ -3000,17 +3087,37 @@ private struct ChatSingleTranscriptRowView: View {
             vm: vm,
             http: controller.session.http,
             myReactorId: vm.myReactorId,
-            isHighlighted: ui.highlightedEntryId == entry.id,
-            liftedHiddenTargetKey: ui.liftedHiddenTargetKey,
+            liftedHiddenTargetKey: ui.overlayEntryId == entry.id ? ui.liftedHiddenTargetKey : nil,
             actions: controller.rowActions
         )
     }
 
     var body: some View {
-        TranscriptRowView(data: makeRowPayload())
-            .equatable()
-            .opacity(controller.ui.liftedHiddenEntryId == input.entryId ? 0 : 1)
-            .id(input.entryId)
+        let entry = input.renderItem.representativeEntry
+        let isUserSide = entry.role == "user" || entry.kind == "user-attachment"
+        let rowContent = TranscriptRowView(data: makeRowPayload()).equatable()
+        let highlighted = ChatRowHighlightWrapper(
+            ui: controller.ui,
+            entryId: input.entryId,
+            isUserSide: isUserSide,
+            content: rowContent
+        )
+        let swiped = ChatRowSwipeReplyWrapper(
+            ui: controller.ui,
+            entryId: input.entryId,
+            content: highlighted
+        )
+        let peeked = ChatRowTimestampPeekWrapper(
+            ui: controller.ui,
+            timestampMs: input.timestampMs,
+            content: swiped
+        )
+        ChatRowLiftOpacityWrapper(
+            ui: controller.ui,
+            entryId: input.entryId,
+            content: peeked
+        )
+        .id(input.entryId)
     }
 }
 
@@ -4402,8 +4509,9 @@ private struct ChatMessageOverlayHostView: View {
                         canReact: isMediaOnly && entry.localSendStatus == nil,
                         onViewImage: {
                             Task {
+                                let hostKey = session.http.currentHostCacheKeySync()
                                 let loaded = await loadLightboxAttachmentImage(att: mediaAtt, agentId: controller.agentId, http: session.http)
-                                if let img = loaded ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt) {
+                                if let img = loaded ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt, hostKey: hostKey) {
                                     let mergedCardAtts: [AttachmentRef] = {
                                         for item in controller.buildRenderItems(from: vm.visibleEntries) {
                                             if case .single(let e) = item,
@@ -4422,8 +4530,9 @@ private struct ChatMessageOverlayHostView: View {
                         },
                         onCopyImage: {
                             Task {
+                                let hostKey = session.http.currentHostCacheKeySync()
                                 if let img = await loadLightboxAttachmentImage(att: mediaAtt, agentId: controller.agentId, http: session.http)
-                                    ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt) {
+                                    ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt, hostKey: hostKey) {
                                     UIPasteboard.general.image = img
                                     RokBotHaptics.confirm()
                                     session.showToast(L10n.t("已复制图片", "Image copied"))
@@ -4456,8 +4565,9 @@ private struct ChatMessageOverlayHostView: View {
                                         session.showToast(L10n.t("保存失败", "Failed to save"))
                                     }
                                 } else {
+                                    let hostKey = session.http.currentHostCacheKeySync()
                                     guard let img = await loadLightboxAttachmentImage(att: mediaAtt, agentId: controller.agentId, http: session.http)
-                                        ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt) else {
+                                        ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt, hostKey: hostKey) else {
                                         session.showToast(L10n.t("保存失败", "Failed to save"))
                                         return
                                     }
@@ -4481,13 +4591,14 @@ private struct ChatMessageOverlayHostView: View {
                         },
                         onShareMedia: {
                             Task {
+                                let hostKey = session.http.currentHostCacheKeySync()
                                 var items: [Any] = []
                                 if isVideo {
                                     if let dest = await downloadAttachmentVideoToFile(att: mediaAtt, agentId: controller.agentId, http: session.http) {
                                         items.append(dest)
                                     }
                                 } else if let img = await loadLightboxAttachmentImage(att: mediaAtt, agentId: controller.agentId, http: session.http)
-                                    ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt) {
+                                    ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt, hostKey: hostKey) {
                                     items.append(img)
                                 }
                                 guard !items.isEmpty else {
@@ -4530,7 +4641,11 @@ private struct ChatMessageOverlayHostView: View {
                 ) {
                     Group {
                         if isVideo {
-                            let cacheKey = "\(controller.agentId)|\(mediaAtt.path ?? mediaAtt.id)|\(mediaAtt.name)"
+                            let cacheKey = VideoThumbnailCache.cacheKey(
+                                hostKey: session.http.currentHostCacheKeySync(),
+                                agentId: controller.agentId,
+                                attachment: mediaAtt
+                            )
                             let thumb = VideoThumbnailCache.shared.memoryImage(for: cacheKey)
                             let ratio: CGFloat = {
                                 if let w = mediaAtt.width, let h = mediaAtt.height, w > 0, h > 0 {
@@ -4705,7 +4820,6 @@ private struct ChatMessageOverlayHostView: View {
                             approvalError: nil,
                             isMultiSelect: false,
                             isSelected: false,
-                            timestampPeekOffset: 0,
                             findQuery: "",
                             isActiveFindEntry: false,
                             activeFindOccurrence: 0,
@@ -4713,7 +4827,6 @@ private struct ChatMessageOverlayHostView: View {
                             vm: vm,
                             http: session.http,
                             myReactorId: vm.myReactorId,
-                            isHighlighted: false,
                             hideMediaInPreview: true,
                             actions: .noop
                         )
@@ -7558,7 +7671,7 @@ private struct ActiveThinkingStatusRow: View {
 // MARK: - Link Preview LRU Cache & CardView (`Rich` / `Compact` / `LoadPrompt`)
 
 @MainActor
-private final class LinkPreviewMemoryCache {
+final class LinkPreviewMemoryCache {
     static let shared = LinkPreviewMemoryCache()
     private struct CacheEntry {
         let data: LinkPreviewData?
@@ -7591,6 +7704,11 @@ private final class LinkPreviewMemoryCache {
     func invalidate(_ url: String) {
         entries.removeValue(forKey: url)
         order.removeAll { $0 == url }
+    }
+
+    func clearAll() {
+        entries.removeAll()
+        order.removeAll()
     }
 
     private func insert(_ url: String, entry: CacheEntry) {
@@ -7736,13 +7854,17 @@ private enum LinkPreviewExtractor {
     }
 }
 
-private enum LinkHeroDataURLCache {
+enum LinkHeroDataURLCache {
     @MainActor private static let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 64
         c.totalCostLimit = 24 * 1024 * 1024
         return c
     }()
+
+    @MainActor static func clearAll() {
+        cache.removeAllObjects()
+    }
 
     @MainActor static func cached(_ raw: String) -> UIImage? {
         cache.object(forKey: "\(raw.count):\(MarkdownBlockParser.fastHash64(raw))" as NSString)
@@ -7884,8 +8006,8 @@ private struct LinkPreviewCardView: View {
     }
 
     private func openTarget(_ raw: String) {
-        if let parsed = URL(string: raw) {
-            openURL(parsed)
+        if let safe = ChatViewModel.safeExternalOpenURL(URL(string: raw)) {
+            openURL(safe)
         }
     }
 
@@ -8040,8 +8162,6 @@ private final class TranscriptRowPayload: @unchecked Sendable {
     let approvalError: String?
     let isMultiSelect: Bool
     let isSelected: Bool
-    let timestampPeekOffset: CGFloat
-    let swipeReplyOffsetX: CGFloat
     let gestureCoordinator: ChatGestureCoordinator?
     let findQuery: String
     let isActiveFindEntry: Bool
@@ -8050,7 +8170,6 @@ private final class TranscriptRowPayload: @unchecked Sendable {
     let vm: ChatViewModel
     let http: RokBotHTTPClient
     let myReactorId: String
-    let isHighlighted: Bool
     let liftedHiddenTargetKey: String?
     let hideMediaInPreview: Bool
     let actions: TranscriptRowActionHandler
@@ -8073,8 +8192,6 @@ private final class TranscriptRowPayload: @unchecked Sendable {
         approvalError: String?,
         isMultiSelect: Bool,
         isSelected: Bool,
-        timestampPeekOffset: CGFloat,
-        swipeReplyOffsetX: CGFloat = 0,
         gestureCoordinator: ChatGestureCoordinator? = nil,
         findQuery: String,
         isActiveFindEntry: Bool,
@@ -8083,7 +8200,6 @@ private final class TranscriptRowPayload: @unchecked Sendable {
         vm: ChatViewModel,
         http: RokBotHTTPClient,
         myReactorId: String,
-        isHighlighted: Bool,
         liftedHiddenTargetKey: String? = nil,
         hideMediaInPreview: Bool = false,
         actions: TranscriptRowActionHandler
@@ -8107,8 +8223,6 @@ private final class TranscriptRowPayload: @unchecked Sendable {
         self.approvalError = approvalError
         self.isMultiSelect = isMultiSelect
         self.isSelected = isSelected
-        self.timestampPeekOffset = timestampPeekOffset
-        self.swipeReplyOffsetX = swipeReplyOffsetX
         self.gestureCoordinator = gestureCoordinator
         self.findQuery = findQuery
         self.isActiveFindEntry = isActiveFindEntry
@@ -8117,7 +8231,6 @@ private final class TranscriptRowPayload: @unchecked Sendable {
         self.vm = vm
         self.http = http
         self.myReactorId = myReactorId
-        self.isHighlighted = isHighlighted
         self.liftedHiddenTargetKey = liftedHiddenTargetKey
         self.hideMediaInPreview = hideMediaInPreview
         self.actions = actions
@@ -8192,14 +8305,11 @@ private struct TranscriptRowView: View, Equatable {
             && lhs.data.approvalError == rhs.data.approvalError
             && lhs.data.isMultiSelect == rhs.data.isMultiSelect
             && lhs.data.isSelected == rhs.data.isSelected
-            && lhs.data.timestampPeekOffset == rhs.data.timestampPeekOffset
-            && lhs.data.swipeReplyOffsetX == rhs.data.swipeReplyOffsetX
             && lhs.data.findQuery == rhs.data.findQuery
             && lhs.data.isActiveFindEntry == rhs.data.isActiveFindEntry
             && lhs.data.activeFindOccurrence == rhs.data.activeFindOccurrence
             && lhs.data.animateEntrance == rhs.data.animateEntrance
             && lhs.data.myReactorId == rhs.data.myReactorId
-            && lhs.data.isHighlighted == rhs.data.isHighlighted
             && lhs.data.liftedHiddenTargetKey == rhs.data.liftedHiddenTargetKey
             && lhs.data.hideMediaInPreview == rhs.data.hideMediaInPreview
             && entryEquals(lhs.data.entry, rhs.data.entry)
@@ -8210,7 +8320,6 @@ private struct TranscriptRowView: View, Equatable {
     let data: TranscriptRowPayload
 
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.botTint) private var botTint
     @State private var entranceAppeared: Bool = true
     @State private var didCheckEntrance = false
 
@@ -8230,100 +8339,61 @@ private struct TranscriptRowView: View, Equatable {
     private var deletable: Bool { TranscriptNormaliser.isDeletable(data.entry) }
 
     var body: some View {
-        let p = RokBotPalette.forScheme(scheme)
-        ZStack(alignment: .trailing) {
-            if data.timestampPeekOffset < -4 {
-                Text(RokBotDateFormatter.exactHourMinute(data.entry.timestampMs))
-                    .font(.system(size: 12))
-                    .monospacedDigit()
-                    .foregroundStyle(p.textMuted)
-                    .padding(.trailing, 4)
+        HStack(spacing: 10) {
+            if data.isMultiSelect {
+                let p = RokBotPalette.forScheme(scheme)
+                Image(systemName: data.isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22))
+                    .foregroundStyle(deletable ? (data.isSelected ? p.blueAccent : p.textMuted) : p.textMuted.opacity(0.3))
+                    .opacity(deletable ? 1.0 : 0.4)
             }
 
-            HStack(spacing: 10) {
-                if data.isMultiSelect {
-                    Image(systemName: data.isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 22))
-                        .foregroundStyle(deletable ? (data.isSelected ? p.blueAccent : p.textMuted) : p.textMuted.opacity(0.3))
-                        .opacity(deletable ? 1.0 : 0.4)
-                }
-
-                ZStack(alignment: .leading) {
-                    if data.swipeReplyOffsetX > 2 {
-                        let progress = min(1.0, max(0.0, (data.swipeReplyOffsetX - 6.0) / 28.0))
-                        let reached = data.swipeReplyOffsetX >= 34.0
-                        Circle()
-                            .fill(reached ? p.blueAccent : p.bgSurface2)
-                            .frame(width: 28, height: 28)
-                            .overlay(
-                                Image(systemName: "arrowshape.turn.up.left.fill")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(reached ? Color.white : p.textSecondary)
-                            )
-                            .scaleEffect(reached ? 1.08 : (0.45 + 0.55 * progress))
-                            .opacity(progress)
-                            .padding(.leading, 4)
-                            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: reached)
-                    }
-
-                    VStack(alignment: isUserSide ? .trailing : .leading, spacing: 4) {
-                        if let peerId = data.entry.fromAgent ?? data.entry.toAgent, !peerId.isEmpty {
-                            AgentCommEventRow(
-                                peerId: peerId,
-                                isIncoming: data.entry.fromAgent != nil,
-                                data: data,
-                                onTap: {
-                                    RokBotHaptics.lightClick()
-                                    data.actions.openExchange(peerId)
-                                }
-                            )
+            VStack(alignment: isUserSide ? .trailing : .leading, spacing: 4) {
+                if let peerId = data.entry.fromAgent ?? data.entry.toAgent, !peerId.isEmpty {
+                    AgentCommEventRow(
+                        peerId: peerId,
+                        isIncoming: data.entry.fromAgent != nil,
+                        data: data,
+                        onTap: {
+                            RokBotHaptics.lightClick()
+                            data.actions.openExchange(peerId)
                         }
-
-                        TranscriptRowContentView(
-                            data: data,
-                            isMessageLike: isMessageLike
-                        )
-
-                        if isMessageLike, !data.entry.reactions.isEmpty {
-                            ReactionPillsRow(
-                                summaries: data.entry.reactionSummaries,
-                                myReactorId: data.myReactorId,
-                                alignTrailing: isUserSide,
-                                onToggle: { emoji in data.actions.toggleReaction(entryId: data.entry.id, emoji: emoji) }
-                            )
-                            .padding(.horizontal, 4)
-                        }
-                    }
-                    .scaleEffect(data.isHighlighted ? 1.02 : 1.0, anchor: isUserSide ? .trailing : .leading)
-                    .animation(.spring(response: 0.28, dampingFraction: 0.65), value: data.isHighlighted)
-                    .background(
-                        RoundedRectangle(cornerRadius: RokBotRadius.bubble, style: .continuous)
-                            .fill((botTint.enabled ? botTint.strong : p.textPrimary).opacity(data.isHighlighted ? (botTint.enabled ? 0.16 : 0.08) : 0))
-                            .padding(-4)
-                    )
-                    .animation(.easeInOut(duration: 0.24), value: data.isHighlighted)
-                    .offset(x: data.swipeReplyOffsetX)
-                }
-            }
-            .offset(x: data.timestampPeekOffset)
-            .background {
-                if let gestureCoordinator = data.gestureCoordinator {
-                    ChatRowAnchorView(
-                        coordinator: gestureCoordinator,
-                        entryId: data.entry.id,
-                        isMessageLike: isMessageLike,
-                        deletable: deletable
                     )
                 }
-            }
-            .overlay {
-                if data.isMultiSelect {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            data.actions.toggleSelect(data.entry)
-                        }
+
+                TranscriptRowContentView(
+                    data: data,
+                    isMessageLike: isMessageLike
+                )
+
+                if isMessageLike, !data.entry.reactions.isEmpty {
+                    ReactionPillsRow(
+                        summaries: data.entry.reactionSummaries,
+                        myReactorId: data.myReactorId,
+                        alignTrailing: isUserSide,
+                        onToggle: { emoji in data.actions.toggleReaction(entryId: data.entry.id, emoji: emoji) }
+                    )
+                    .padding(.horizontal, 4)
                 }
+            }
+        }
+        .background {
+            if let gestureCoordinator = data.gestureCoordinator {
+                ChatRowAnchorView(
+                    coordinator: gestureCoordinator,
+                    entryId: data.entry.id,
+                    isMessageLike: isMessageLike,
+                    deletable: deletable
+                )
+            }
+        }
+        .overlay {
+            if data.isMultiSelect {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        data.actions.toggleSelect(data.entry)
+                    }
             }
         }
         .offset(y: (data.animateEntrance && !didCheckEntrance) ? 12 : (entranceAppeared ? 0 : 12))
@@ -8544,8 +8614,9 @@ private struct TranscriptRowContentView: View {
         }()
         let firstAtt = quotedEntry?.attachments.first
         let attKind = firstAtt.map { attachmentKindResolved($0) }
+        let hostKey = http.currentHostCacheKeySync()
         let cachedThumb: UIImage? = (attKind == "image")
-            ? firstAtt.flatMap { ChatAttachmentImageCache.shared.bestImage(agentId: vm.agentId, attachment: $0) }
+            ? firstAtt.flatMap { ChatAttachmentImageCache.shared.bestImage(agentId: vm.agentId, attachment: $0, hostKey: hostKey) }
             : nil
         let mediaSymbol: String? = {
             guard cachedThumb == nil, cleanedText.isEmpty, let attKind else { return nil }
@@ -8715,7 +8786,16 @@ private struct TranscriptRowContentView: View {
                     NotificationCenter.default.post(name: .rokbotOpenCanvasLink, object: canvasId)
                     return .handled
                 }
-                return .systemAction
+                if let scheme = url.scheme?.lowercased(),
+                   scheme == "rokbot" || scheme == "rokbot-local" {
+                    RokBotHaptics.lightClick()
+                    actions.openDeepLink(url)
+                    return .handled
+                }
+                if let safe = ChatViewModel.safeExternalOpenURL(url) {
+                    return .systemAction(safe)
+                }
+                return .discarded
             })
     }
 
@@ -11828,26 +11908,33 @@ private struct PrivacyNote: View {
 }
 
 @MainActor
-private enum LinkRemoteAssetCache {
+enum LinkRemoteAssetCache {
     static let shared: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 80
         c.totalCostLimit = 24 * 1024 * 1024
         return c
     }()
+
+    static func clearAll() {
+        shared.removeAllObjects()
+    }
 }
 
 private struct LinkRemoteAssetImage<Content: View>: View {
     let raw: String
     @ViewBuilder let content: (UIImage?) -> Content
 
-    @State private var image: UIImage? = nil
+    @State private var loadedAsset: (raw: String, image: UIImage)? = nil
     @State private var settled = false
 
     var body: some View {
-        let display = image ?? LinkHeroDataURLCache.cached(raw) ?? LinkRemoteAssetCache.shared.object(forKey: raw as NSString)
+        let currentImage = loadedAsset?.raw == raw ? loadedAsset?.image : nil
+        let display = currentImage ?? LinkHeroDataURLCache.cached(raw) ?? LinkRemoteAssetCache.shared.object(forKey: raw as NSString)
         content(display)
             .task(id: raw) {
+                loadedAsset = nil
+                settled = false
                 if raw.hasPrefix("data:") {
                     if LinkHeroDataURLCache.cached(raw) != nil {
                         settled = true
@@ -11856,7 +11943,7 @@ private struct LinkRemoteAssetImage<Content: View>: View {
                     await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 120_000_000)
                     guard !Task.isCancelled else { return }
                     if let decoded = await LinkHeroDataURLCache.decodeDownsampledAsync(raw, maxPixelSize: 720) {
-                        image = decoded
+                        loadedAsset = (raw, decoded)
                     }
                     settled = true
                     return
@@ -11868,16 +11955,14 @@ private struct LinkRemoteAssetImage<Content: View>: View {
                 await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 120_000_000)
                 guard !Task.isCancelled else { return }
                 guard let url = URL(string: raw),
-                      let scheme = url.scheme?.lowercased(),
-                      scheme == "https" || scheme == "http" else {
+                      ChatViewModel.isAllowedLinkPreviewURL(url) else {
                     settled = true
                     return
                 }
-                var req = URLRequest(url: url)
-                req.timeoutInterval = 8
-                if let (data, resp) = try? await URLSession.shared.data(for: req),
-                   let http = resp as? HTTPURLResponse,
-                   (200...299).contains(http.statusCode),
+                if let (data, _, _) = await ChatViewModel.fetchLinkPreviewImageData(
+                    url: url,
+                    maxBytes: ChatViewModel.linkPreviewImageMaxBytes
+                ),
                    !Task.isCancelled {
                     let loaded = await Task.detached(priority: .utility) { () -> UIImage? in
                         let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
@@ -11893,10 +11978,10 @@ private struct LinkRemoteAssetImage<Content: View>: View {
                         }
                         return UIImage(data: data)
                     }.value
-                    if let loaded {
+                    if let loaded, !Task.isCancelled {
                         let cost = max(1, Int(loaded.size.width * loaded.size.height * loaded.scale * loaded.scale * 4))
                         LinkRemoteAssetCache.shared.setObject(loaded, forKey: raw as NSString, cost: cost)
-                        image = loaded
+                        loadedAsset = (raw, loaded)
                     }
                 }
                 settled = true
@@ -12087,10 +12172,36 @@ private struct AgentCommChip: View {
     }
 }
 
-private struct PickedMediaTransferable: Transferable {
+struct PickedMediaTransferable: Transferable {
     let fileURL: URL
     let filenameExtension: String
     let mimeType: String
+
+    static func loadBoundedLibraryUpload(from item: PhotosPickerItem) async throws -> (name: String, data: Data) {
+        guard let picked = try? await item.loadTransferable(type: PickedMediaTransferable.self) else {
+            throw LibraryUploadLimit.ReadError.unreadableFile
+        }
+        let resolvedType = item.supportedContentTypes.first(where: {
+            $0.conforms(to: .movie) || $0.conforms(to: .video) || $0.conforms(to: .image)
+        }) ?? item.supportedContentTypes.first
+        let ext = resolvedType?.preferredFilenameExtension ?? picked.filenameExtension
+        let name = "media-\(Int(Date().timeIntervalSince1970)).\(ext)"
+        let data = try await LibraryUploadLimit.readBoundedFileOffMain(
+            at: picked.fileURL,
+            securityScoped: false,
+            deleteTempFileOnFinish: true
+        )
+        return (name, data)
+    }
+
+    static func loadBoundedLibraryUpload(fromSecurityScopedURL url: URL) async throws -> (name: String, data: Data) {
+        let data = try await LibraryUploadLimit.readBoundedFileOffMain(
+            at: url,
+            securityScoped: true,
+            deleteTempFileOnFinish: false
+        )
+        return (url.lastPathComponent, data)
+    }
 
     private static func copyToTempFile(_ received: ReceivedTransferredFile, ext: String) throws -> URL {
         let dest = FileManager.default.temporaryDirectory
@@ -12292,7 +12403,11 @@ private struct QueuedComposerAttachmentThumb: View {
         .task(id: att.localPath) {
             guard !att.localPath.isEmpty else { return }
             if isImage {
-                if let img = UIImage(contentsOfFile: att.localPath) {
+                let path = att.localPath
+                let img = await Task.detached(priority: .userInitiated) {
+                    DataURLImageDecoder.decodeFileDownsampled(path: path, maxPixelSize: 320)
+                }.value
+                if !Task.isCancelled, let img {
                     thumb = img
                 }
             } else if isVideo {
@@ -12317,6 +12432,8 @@ private struct QueuedAttachmentPreviewSheet: View {
     let att: ComposerAttachment
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    @State private var loadedImage: UIImage?
+    @State private var loadFailed = false
 
     var body: some View {
         let url = URL(fileURLWithPath: att.localPath)
@@ -12325,13 +12442,34 @@ private struct QueuedAttachmentPreviewSheet: View {
             NavigationStack {
                 ZStack {
                     Color.black.ignoresSafeArea()
-                    if let img = UIImage(contentsOfFile: att.localPath) {
+                    if let img = loadedImage {
                         Image(uiImage: img)
                             .resizable()
                             .scaledToFit()
                             .padding(12)
+                    } else if loadFailed {
+                        VStack(spacing: 8) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .font(.system(size: 28))
+                                .foregroundStyle(.white.opacity(0.75))
+                            Text(L10n.t("无法解析此图片", "Could not decode image"))
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
                     } else {
                         ProgressView().tint(.white)
+                    }
+                }
+                .task(id: att.localPath) {
+                    loadedImage = nil
+                    loadFailed = false
+                    let path = att.localPath
+                    let img = await Task.detached(priority: .userInitiated) {
+                        DataURLImageDecoder.decodeFileDownsampled(path: path, maxPixelSize: 4096)
+                    }.value
+                    if !Task.isCancelled {
+                        loadedImage = img
+                        loadFailed = (img == nil)
                     }
                 }
                 .navigationTitle(att.name)
@@ -12458,11 +12596,12 @@ private struct ZoomableLightboxView: View {
         _currentIndex = State(initialValue: clamped)
         var initialMap: [String: UIImage] = [:]
         var initialFullIds: Set<String> = []
+        let hostKey = http.currentHostCacheKeySync()
         for item in items {
-            if let full = ChatAttachmentImageCache.shared.fullImage(agentId: sourceAgentId, attachment: item.attachment) {
+            if let full = ChatAttachmentImageCache.shared.fullImage(agentId: sourceAgentId, attachment: item.attachment, hostKey: hostKey) {
                 initialMap[item.id] = full
                 initialFullIds.insert(item.id)
-            } else if let img = item.initialImage ?? ChatAttachmentImageCache.shared.bestImage(agentId: sourceAgentId, attachment: item.attachment) {
+            } else if let img = item.initialImage ?? ChatAttachmentImageCache.shared.bestImage(agentId: sourceAgentId, attachment: item.attachment, hostKey: hostKey) {
                 initialMap[item.id] = img
             }
         }
@@ -13168,11 +13307,12 @@ private struct ZoomableLightboxView: View {
                     let target = pending[nextIdx]
                     nextIdx += 1
                     group.addTask {
-                        if let cachedFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentIdCopy, attachment: target.attachment) {
+                        let hostKey = httpClient.currentHostCacheKeySync()
+                        if let cachedFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentIdCopy, attachment: target.attachment, hostKey: hostKey) {
                             return (target.id, cachedFull, true)
                         }
                         if let decoded = await loadLightboxAttachmentImage(att: target.attachment, agentId: agentIdCopy, http: httpClient) {
-                            let isFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentIdCopy, attachment: target.attachment) != nil
+                            let isFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentIdCopy, attachment: target.attachment, hostKey: hostKey) != nil
                             return (target.id, decoded, isFull)
                         }
                         return nil
@@ -13222,18 +13362,19 @@ private struct ZoomableLightboxView: View {
                 return
             }
             var imagesToSave: [UIImage] = []
+            let hostKey = http.currentHostCacheKeySync()
             for (pos, item) in targets.enumerated() {
                 await MainActor.run {
                     batchProgressText = "\(pos + 1)/\(targets.count)"
                 }
-                if let full = ChatAttachmentImageCache.shared.fullImage(agentId: sourceAgentId, attachment: item.attachment) {
+                if let full = ChatAttachmentImageCache.shared.fullImage(agentId: sourceAgentId, attachment: item.attachment, hostKey: hostKey) {
                     imagesToSave.append(full)
                     await MainActor.run {
                         loadedImages[item.id] = full
                         fullResLoadedIds.insert(item.id)
                     }
                 } else if let decoded = await loadLightboxAttachmentImage(att: item.attachment, agentId: sourceAgentId, http: http) {
-                    let isFull = ChatAttachmentImageCache.shared.fullImage(agentId: sourceAgentId, attachment: item.attachment) != nil
+                    let isFull = ChatAttachmentImageCache.shared.fullImage(agentId: sourceAgentId, attachment: item.attachment, hostKey: hostKey) != nil
                     imagesToSave.append(decoded)
                     await MainActor.run {
                         loadedImages[item.id] = decoded
@@ -13241,7 +13382,7 @@ private struct ZoomableLightboxView: View {
                             fullResLoadedIds.insert(item.id)
                         }
                     }
-                } else if let fallback = loadedImages[item.id] ?? item.initialImage ?? ChatAttachmentImageCache.shared.bestImage(agentId: sourceAgentId, attachment: item.attachment) {
+                } else if let fallback = loadedImages[item.id] ?? item.initialImage ?? ChatAttachmentImageCache.shared.bestImage(agentId: sourceAgentId, attachment: item.attachment, hostKey: hostKey) {
                     imagesToSave.append(fallback)
                 }
             }
@@ -13334,7 +13475,8 @@ private struct LightboxZoomablePage: View {
         .task(id: item.id) {
             if isFullResLoaded && image != nil { return }
             if let decoded = await loadLightboxAttachmentImage(att: item.attachment, agentId: agentId, http: http) {
-                let isFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentId, attachment: item.attachment) != nil
+                let hostKey = http.currentHostCacheKeySync()
+                let isFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentId, attachment: item.attachment, hostKey: hostKey) != nil
                 onLoaded(decoded, isFull)
             }
         }
@@ -13371,7 +13513,8 @@ private struct LightboxThumbnailCell: View {
         .task(id: item.id) {
             if image != nil { return }
             if let decoded = await loadLightboxAttachmentImage(att: item.attachment, agentId: agentId, http: http) {
-                let isFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentId, attachment: item.attachment) != nil
+                let hostKey = http.currentHostCacheKeySync()
+                let isFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentId, attachment: item.attachment, hostKey: hostKey) != nil
                 onLoaded(decoded, isFull)
             }
         }
@@ -13383,10 +13526,11 @@ private func loadLightboxAttachmentImage(
     agentId: String,
     http: RokBotHTTPClient
 ) async -> UIImage? {
-    if let cachedFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentId, attachment: att) {
+    let hostKey = await http.currentHostCacheKey()
+    if let cachedFull = ChatAttachmentImageCache.shared.fullImage(agentId: agentId, attachment: att, hostKey: hostKey) {
         return cachedFull
     }
-    if let diskFull = await ChatAttachmentImageCache.shared.loadFullImage(agentId: agentId, attachment: att) {
+    if let diskFull = await ChatAttachmentImageCache.shared.loadFullImage(agentId: agentId, attachment: att, hostKey: hostKey) {
         return diskFull
     }
     if let urlStr = att.dataUrl {
@@ -13394,11 +13538,10 @@ private func loadLightboxAttachmentImage(
             DataURLImageDecoder.decode(urlStr)
         }.value
         if let img = decoded {
-            ChatAttachmentImageCache.shared.storeFull(img, agentId: agentId, attachment: att)
+            ChatAttachmentImageCache.shared.storeFull(img, agentId: agentId, attachment: att, hostKey: hostKey)
             return img
         }
     }
-    let hostKey = await http.currentHostCacheKey()
     if let path = att.path, !path.isEmpty {
         let fullDiskKey = MediaDiskCache.stableKey(hostKey: hostKey, agentId: agentId, path: path, variant: "full")
         let diskImg = await Task.detached(priority: .utility) { () -> UIImage? in
@@ -13406,14 +13549,14 @@ private func loadLightboxAttachmentImage(
             return ChatAttachmentImageCache.decodeDownsampled(data: diskData, maxPixelSize: 4096)
         }.value
         if let diskImg {
-            ChatAttachmentImageCache.shared.storeFull(diskImg, agentId: agentId, attachment: att)
+            ChatAttachmentImageCache.shared.storeFull(diskImg, agentId: agentId, attachment: att, hostKey: hostKey)
             return diskImg
         }
     }
     if let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http) {
         if let loaded = await ProgressiveImageLoader.load(url: spec.url, headers: spec.headers, maxPixelSize: 4096, http: http) {
             let img = loaded.image
-            ChatAttachmentImageCache.shared.storeFull(img, agentId: agentId, attachment: att, rawData: loaded.rawData)
+            ChatAttachmentImageCache.shared.storeFull(img, agentId: agentId, attachment: att, hostKey: hostKey, rawData: loaded.rawData)
             if let path = att.path, !path.isEmpty {
                 let fullDiskKey = MediaDiskCache.stableKey(hostKey: hostKey, agentId: agentId, path: path, variant: "full")
                 let rawData = loaded.rawData
@@ -13438,7 +13581,7 @@ private func loadLightboxAttachmentImage(
                     DataURLImageDecoder.decode(dataUrl)
                 }.value
                 if let img = decoded {
-                    ChatAttachmentImageCache.shared.storeFull(img, agentId: agentId, attachment: att)
+                    ChatAttachmentImageCache.shared.storeFull(img, agentId: agentId, attachment: att, hostKey: hostKey)
                     let fullDiskKey = MediaDiskCache.stableKey(hostKey: hostKey, agentId: agentId, path: path, variant: "full")
                     DispatchQueue.global(qos: .utility).async {
                         if let jpeg = img.jpegData(compressionQuality: 0.92) {
@@ -13450,10 +13593,10 @@ private func loadLightboxAttachmentImage(
             }
         }
     }
-    if let memBest = ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att) {
+    if let memBest = ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att, hostKey: hostKey) {
         return memBest
     }
-    return await ChatAttachmentImageCache.shared.loadBestImage(agentId: agentId, attachment: att)
+    return await ChatAttachmentImageCache.shared.loadBestImage(agentId: agentId, attachment: att, hostKey: hostKey)
 }
 
 private struct MediaCaptionBelowView: View {
@@ -13783,11 +13926,12 @@ private struct ImageFanPile: View {
                         onTapAt: { _ in
                             let idx = frontIndex % count
                             let att = attachments[idx]
-                            if let cached = ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att) {
+                            let hostKey = http.currentHostCacheKeySync()
+                            if let cached = ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att, hostKey: hostKey) {
                                 onOpenImage(att, cached)
                             } else {
                                 Task {
-                                    if let diskBest = await ChatAttachmentImageCache.shared.loadBestImage(agentId: agentId, attachment: att) {
+                                    if let diskBest = await ChatAttachmentImageCache.shared.loadBestImage(agentId: agentId, attachment: att, hostKey: hostKey) {
                                         onOpenImage(att, diskBest)
                                     } else {
                                         showStackGrid = true
@@ -13900,10 +14044,24 @@ private struct ImageStackGridScreen: View {
 }
 
 @MainActor
-private final class VideoThumbnailCache {
+final class VideoThumbnailCache {
     static let shared = VideoThumbnailCache()
     private let cache = NSCache<NSString, UIImage>()
     private var ratios: [String: CGFloat] = [:]
+
+    static func cacheKey(hostKey: String, agentId: String, attachment: AttachmentRef) -> String {
+        MediaDiskCache.videoThumbnailCacheKey(
+            hostKey: hostKey,
+            agentId: agentId,
+            pathOrId: attachment.path ?? attachment.id,
+            name: attachment.name
+        )
+    }
+
+    func clearAll() {
+        cache.removeAllObjects()
+        ratios.removeAll()
+    }
 
     func memoryImage(for key: String) -> UIImage? {
         cache.object(forKey: key as NSString)
@@ -14019,7 +14177,11 @@ private struct VideoAttachmentBubbleView: View {
     @State private var streamSpec: (url: URL, headers: [String: String])? = nil
 
     private var cacheKey: String {
-        "\(agentId)|\(att.path ?? att.id)|\(att.name)"
+        VideoThumbnailCache.cacheKey(
+            hostKey: http.currentHostCacheKeySync(),
+            agentId: agentId,
+            attachment: att
+        )
     }
 
     private var mediaTargetKey: String? {
@@ -14619,11 +14781,18 @@ private func downloadAttachmentVideoToFile(
             return completed
         }
     }
-    let safeName = att.name.replacingOccurrences(of: "/", with: "_")
+    let rawSafeName = att.name.replacingOccurrences(of: "/", with: "_")
+    let safeName = (rawSafeName.isEmpty || rawSafeName == "." || rawSafeName == "..") ? "video.\(ext)" : rawSafeName
     let sizePart = att.sizeBytes.map(String.init) ?? ""
     let digest = MediaDiskCache.sha256Hex("vid|\(hostKey)|\(agentId)|\(MediaDiskCache.normalizePath(att.path ?? safeName))|\(sizePart)")
-    let dest = FileManager.default.temporaryDirectory.appendingPathComponent("vid_\(digest.prefix(20))_\(safeName)")
-    if FileManager.default.fileExists(atPath: dest.path) {
+    let dest = FileManager.default.temporaryDirectory.appendingPathComponent(
+        TemporaryAttachmentCachePruner.managedVideoTempFilename(digest: digest, name: safeName)
+    )
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+       let size = (attrs[.size] as? NSNumber)?.int64Value,
+       size > 0 {
+        TemporaryAttachmentCachePruner.touch(dest)
+        TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [dest])
         return dest
     }
     let spec: (url: URL, headers: [String: String])?
@@ -14638,16 +14807,19 @@ private func downloadAttachmentVideoToFile(
         }
         if let res = try? await http.downloadURLToTempFile(url: spec.url, headers: spec.headers, destinationURL: dest, timeout: 120),
            (200...299).contains(res.statusCode) {
+            TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [res.url])
             return res.url
         }
     }
-    if let rawPath = att.path, !rawPath.isEmpty {
-        return try? await http.downloadAttachmentToTempFile(
-            agentId: agentId,
-            path: rawPath,
-            filenameHint: safeName,
-            sizeBytes: att.sizeBytes
-        )
+    if let rawPath = att.path, !rawPath.isEmpty,
+       let fallbackURL = try? await http.downloadAttachmentToTempFile(
+           agentId: agentId,
+           path: rawPath,
+           filenameHint: safeName,
+           sizeBytes: att.sizeBytes
+       ) {
+        TemporaryAttachmentCachePruner.schedulePruneIfNeeded(excluding: [fallbackURL])
+        return fallbackURL
     }
     return nil
 }
@@ -14821,7 +14993,7 @@ private struct ViewerVideoControls: View {
     }
 }
 
-private final class ChatAttachmentImageCache: @unchecked Sendable {
+final class ChatAttachmentImageCache: @unchecked Sendable {
     static let shared = ChatAttachmentImageCache()
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -14842,8 +15014,45 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         return c
     }()
     private let dimsLock = NSLock()
-    private var knownDimensions: [String: CGSize] = ChatAttachmentImageCache.loadPersistedDimensions()
+    private var knownDimensions: [String: CGSize] = [:]
     private var dimsPersistScheduled = false
+    private var dimsClearGeneration: UInt64 = 0
+
+    private init() {
+        hydratePersistedDimensionsAsync()
+    }
+
+    private func hydratePersistedDimensionsAsync() {
+        dimsLock.lock()
+        let startGen = dimsClearGeneration
+        dimsLock.unlock()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let loaded = Self.loadPersistedDimensions()
+            guard let self, !loaded.isEmpty else { return }
+            self.dimsLock.lock()
+            defer { self.dimsLock.unlock() }
+            guard self.dimsClearGeneration == startGen else { return }
+            for (k, v) in loaded where self.knownDimensions[k] == nil {
+                self.knownDimensions[k] = v
+            }
+        }
+    }
+
+    func clearAll() {
+        cache.removeAllObjects()
+        bestCache.removeAllObjects()
+        fullCache.removeAllObjects()
+        dimsLock.lock()
+        dimsClearGeneration &+= 1
+        knownDimensions.removeAll()
+        dimsPersistScheduled = false
+        dimsLock.unlock()
+        DispatchQueue.global(qos: .utility).async {
+            if let url = Self.dimensionsFileURL {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
 
     private static var dimensionsFileURL: URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
@@ -14865,12 +15074,22 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
     }
 
     private func schedulePersistDimensions() {
-        guard !dimsPersistScheduled else { return }
+        dimsLock.lock()
+        if dimsPersistScheduled {
+            dimsLock.unlock()
+            return
+        }
         dimsPersistScheduled = true
+        let scheduledGen = dimsClearGeneration
+        dimsLock.unlock()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self else { return }
             self.dimsLock.lock()
             self.dimsPersistScheduled = false
+            guard self.dimsClearGeneration == scheduledGen else {
+                self.dimsLock.unlock()
+                return
+            }
             if self.knownDimensions.count > 512 {
                 let dropCount = self.knownDimensions.count - 512
                 for key in self.knownDimensions.keys.prefix(dropCount) {
@@ -14908,12 +15127,15 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         return knownDimensions[key]
     }
 
-    static func canonicalKey(agentId: String, attachment: AttachmentRef, hostKey: String = "default") -> String {
-        let sizePart = attachment.sizeBytes.map(String.init) ?? ""
-        if let path = attachment.path, !path.isEmpty {
-            return "\(hostKey)|\(agentId)|\(path)|\(sizePart)"
-        }
-        return "inline|\(attachment.name)|\(attachment.dataUrl?.count ?? 0)"
+    static func canonicalKey(agentId: String, attachment: AttachmentRef, hostKey: String) -> String {
+        MediaDiskCache.canonicalImageKey(
+            hostKey: hostKey,
+            agentId: agentId,
+            path: attachment.path,
+            name: attachment.name,
+            sizeBytes: attachment.sizeBytes,
+            dataUrlLength: attachment.dataUrl?.count
+        )
     }
 
     private static func pixelCost(_ image: UIImage) -> Int {
@@ -14929,8 +15151,8 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         cache.object(forKey: key as NSString)
     }
 
-    func memoryBestImage(agentId: String, attachment: AttachmentRef) -> UIImage? {
-        let key = Self.canonicalKey(agentId: agentId, attachment: attachment)
+    func memoryBestImage(agentId: String, attachment: AttachmentRef, hostKey: String) -> UIImage? {
+        let key = Self.canonicalKey(agentId: agentId, attachment: attachment, hostKey: hostKey)
         return fullCache.object(forKey: key as NSString) ?? bestCache.object(forKey: key as NSString)
     }
 
@@ -14949,8 +15171,8 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         return img
     }
 
-    func loadBestImage(agentId: String, attachment: AttachmentRef, maxPixelSize: CGFloat = 960) async -> UIImage? {
-        let key = Self.canonicalKey(agentId: agentId, attachment: attachment)
+    func loadBestImage(agentId: String, attachment: AttachmentRef, hostKey: String, maxPixelSize: CGFloat = 960) async -> UIImage? {
+        let key = Self.canonicalKey(agentId: agentId, attachment: attachment, hostKey: hostKey)
         if let hit = fullCache.object(forKey: key as NSString) ?? bestCache.object(forKey: key as NSString) {
             return hit
         }
@@ -14965,8 +15187,8 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         return img
     }
 
-    func loadFullImage(agentId: String, attachment: AttachmentRef, maxPixelSize: CGFloat = 4096) async -> UIImage? {
-        let key = Self.canonicalKey(agentId: agentId, attachment: attachment)
+    func loadFullImage(agentId: String, attachment: AttachmentRef, hostKey: String, maxPixelSize: CGFloat = 4096) async -> UIImage? {
+        let key = Self.canonicalKey(agentId: agentId, attachment: attachment, hostKey: hostKey)
         if let hit = fullCache.object(forKey: key as NSString) {
             return hit
         }
@@ -14997,18 +15219,18 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         }
     }
 
-    func bestImage(agentId: String, attachment: AttachmentRef) -> UIImage? {
-        let key = Self.canonicalKey(agentId: agentId, attachment: attachment)
+    func bestImage(agentId: String, attachment: AttachmentRef, hostKey: String) -> UIImage? {
+        let key = Self.canonicalKey(agentId: agentId, attachment: attachment, hostKey: hostKey)
         return fullCache.object(forKey: key as NSString) ?? bestCache.object(forKey: key as NSString)
     }
 
-    func fullImage(agentId: String, attachment: AttachmentRef) -> UIImage? {
-        let key = Self.canonicalKey(agentId: agentId, attachment: attachment)
+    func fullImage(agentId: String, attachment: AttachmentRef, hostKey: String) -> UIImage? {
+        let key = Self.canonicalKey(agentId: agentId, attachment: attachment, hostKey: hostKey)
         return fullCache.object(forKey: key as NSString)
     }
 
-    func storeBest(_ image: UIImage, agentId: String, attachment: AttachmentRef, rawData: Data? = nil) {
-        let key = Self.canonicalKey(agentId: agentId, attachment: attachment)
+    func storeBest(_ image: UIImage, agentId: String, attachment: AttachmentRef, hostKey: String, rawData: Data? = nil) {
+        let key = Self.canonicalKey(agentId: agentId, attachment: attachment, hostKey: hostKey)
         if let existing = bestCache.object(forKey: key as NSString),
            Self.pixelArea(existing) > Self.pixelArea(image) {
             return
@@ -15022,8 +15244,8 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
         }
     }
 
-    func storeFull(_ image: UIImage, agentId: String, attachment: AttachmentRef, rawData: Data? = nil) {
-        let key = Self.canonicalKey(agentId: agentId, attachment: attachment)
+    func storeFull(_ image: UIImage, agentId: String, attachment: AttachmentRef, hostKey: String, rawData: Data? = nil) {
+        let key = Self.canonicalKey(agentId: agentId, attachment: attachment, hostKey: hostKey)
         let cost = Self.pixelCost(image)
         fullCache.setObject(image, forKey: key as NSString, cost: cost)
         bestCache.setObject(image, forKey: key as NSString, cost: cost)
@@ -15080,8 +15302,11 @@ private struct RemoteAttachmentImage: View {
     private var targetSize: CGSize {
         if let fixedSize { return fixedSize }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let hostKey = http.currentHostCacheKeySync()
         let known = ChatAttachmentImageCache.shared.dimensions(forKey: cacheKey)
-            ?? ChatAttachmentImageCache.shared.dimensions(forKey: ChatAttachmentImageCache.canonicalKey(agentId: agentId, attachment: att))
+            ?? ChatAttachmentImageCache.shared.dimensions(
+                forKey: ChatAttachmentImageCache.canonicalKey(agentId: agentId, attachment: att, hostKey: hostKey)
+            )
         let w = att.width ?? image.map { Int($0.size.width.rounded()) } ?? known.map { Int($0.width.rounded()) }
         let h = att.height ?? image.map { Int($0.size.height.rounded()) } ?? known.map { Int($0.height.rounded()) }
         var box = ImageSizing.boxSize(width: w, height: h, isPad: isPad)
@@ -15093,19 +15318,20 @@ private struct RemoteAttachmentImage: View {
     }
 
     private var cacheKey: String {
-        let hostKey = http.currentHostCacheKeySync()
+        let hostKey = MediaDiskCache.normalizedHostKey(http.currentHostCacheKeySync())
         let sizePart = att.sizeBytes.map(String.init) ?? ""
         if let path = att.path, !path.isEmpty {
             return "\(hostKey)|\(agentId)|\(path)|\(sizePart)|\(Int(maxSize ?? 960))"
         }
-        return "inline|\(att.name)|\(att.dataUrl?.count ?? 0)"
+        return "\(hostKey)|inline|\(agentId)|\(att.name)|\(att.dataUrl?.count ?? 0)"
     }
 
     var body: some View {
         let box = targetSize
+        let hostKey = http.currentHostCacheKeySync()
         let cachedHit = image
             ?? ChatAttachmentImageCache.shared.memoryImage(forKey: cacheKey)
-            ?? ChatAttachmentImageCache.shared.memoryBestImage(agentId: agentId, attachment: att)
+            ?? ChatAttachmentImageCache.shared.memoryBestImage(agentId: agentId, attachment: att, hostKey: hostKey)
         ZStack {
             if let displayImg = cachedHit {
                 Button {
@@ -15159,6 +15385,7 @@ private struct RemoteAttachmentImage: View {
         .task(id: "\(att.path ?? att.name)|\(retryNonce)") {
             loadFailed = false
             let key = cacheKey
+            let hostKey = http.currentHostCacheKeySync()
             let decodePx: CGFloat = {
                 if let maxSize {
                     return min(960, max(260, maxSize * 2.0))
@@ -15170,7 +15397,7 @@ private struct RemoteAttachmentImage: View {
             }()
             if retryNonce == 0 {
                 if (ChatAttachmentImageCache.shared.memoryImage(forKey: key)
-                    ?? ChatAttachmentImageCache.shared.memoryBestImage(agentId: agentId, attachment: att)) != nil {
+                    ?? ChatAttachmentImageCache.shared.memoryBestImage(agentId: agentId, attachment: att, hostKey: hostKey)) != nil {
                     return
                 }
                 await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 120_000_000)
@@ -15179,7 +15406,7 @@ private struct RemoteAttachmentImage: View {
                     image = diskCached
                     return
                 }
-                if let diskBest = await ChatAttachmentImageCache.shared.loadBestImage(agentId: agentId, attachment: att, maxPixelSize: decodePx) {
+                if let diskBest = await ChatAttachmentImageCache.shared.loadBestImage(agentId: agentId, attachment: att, hostKey: hostKey, maxPixelSize: decodePx) {
                     image = diskBest
                     return
                 }
@@ -15204,7 +15431,7 @@ private struct RemoteAttachmentImage: View {
                 )
                 if let loaded {
                     ChatAttachmentImageCache.shared.store(loaded.image, forKey: key, rawData: loaded.rawData)
-                    ChatAttachmentImageCache.shared.storeBest(loaded.image, agentId: agentId, attachment: att, rawData: loaded.rawData)
+                    ChatAttachmentImageCache.shared.storeBest(loaded.image, agentId: agentId, attachment: att, hostKey: hostKey, rawData: loaded.rawData)
                     image = loaded.image
                     return
                 }

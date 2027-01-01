@@ -28,6 +28,19 @@ function shouldAllowInsecureInstabox(rawAllow: unknown, rawBaseUrl?: string): bo
   );
 }
 
+function requireAdminOwnedComputer(
+  deps: AdminRouteContext['deps'],
+  compId: string,
+  userId: string,
+) {
+  const existing = deps.cuaRelay.getComputer(compId);
+  if (!existing) throw notFound(`computer not found: ${compId}`);
+  if (existing.userId && existing.userId !== userId) {
+    throw forbidden(`Access denied to computer ${compId}`);
+  }
+  return existing;
+}
+
 export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): Promise<boolean> {
   const { req, res, method, sub, auth, deps } = ctx;
 
@@ -37,7 +50,7 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
       ok: true,
       computerControlEnabled: enabled,
       cuaPluginEnabled: enabled,
-      computers: deps.cuaRelay.listComputersWithHost(),
+      computers: deps.cuaRelay.listComputersWithHost(auth.user.id, 'admin'),
     });
     return true;
   }
@@ -53,6 +66,7 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
   const adminCuaStopMatch = /^\/computers\/([^/]+)\/cua\/stop$/.exec(sub);
   if (adminCuaStopMatch && method === 'POST') {
     const compId = decodeURIComponent(adminCuaStopMatch[1]!);
+    requireAdminOwnedComputer(deps, compId, auth.user.id);
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
     sendJson(
       res,
@@ -65,6 +79,7 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
   const adminCuaResetStopMatch = /^\/computers\/([^/]+)\/cua\/reset-stop$/.exec(sub);
   if (adminCuaResetStopMatch && method === 'POST') {
     const compId = decodeURIComponent(adminCuaResetStopMatch[1]!);
+    requireAdminOwnedComputer(deps, compId, auth.user.id);
     sendJson(res, 200, deps.cuaRelay.resetEmergencyStopComputer(compId));
     return true;
   }
@@ -73,8 +88,7 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
   if (computerItemMatch) {
     const compId = decodeURIComponent(computerItemMatch[1]!);
     if (method === 'PATCH' || method === 'PUT') {
-      const existing = deps.cuaRelay.getComputer(compId);
-      if (!existing) throw notFound(`computer not found: ${compId}`);
+      const existing = requireAdminOwnedComputer(deps, compId, auth.user.id);
       const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
       const nextLabel = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : existing.label;
       const nextCuaEnabled = typeof body.cuaEnabled === 'boolean' ? (body.cuaEnabled ? 1 : 0) : existing.cuaEnabled ? 1 : 0;
@@ -86,6 +100,7 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
       return true;
     }
     if (method === 'DELETE') {
+      requireAdminOwnedComputer(deps, compId, auth.user.id);
       const resDel = deps.db.db.prepare('DELETE FROM registered_computers WHERE id = ?').run(compId);
       if (resDel.changes === 0) throw notFound(`computer not found: ${compId}`);
       sendJson(res, 200, { ok: true, id: compId });
@@ -110,7 +125,7 @@ export async function handleAdminComputersBoxesRoutes(ctx: AdminRouteContext): P
       action,
       body,
       timeoutMs,
-      { role: 'admin' },
+      { userId: auth.user.id, role: 'admin' },
     );
     sendJson(res, 200, result);
     return true;

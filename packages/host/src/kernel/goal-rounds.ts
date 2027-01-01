@@ -66,7 +66,15 @@ export function controlGoal(deps: {
       : {}),
     version: existing.version + 1,
     updatedAtMs: Date.now(),
+    expectedVersion: existing.version,
   });
+  if (!goal) {
+    return {
+      ok: false,
+      error: 'Goal was modified or cleared concurrently',
+      goal: deps.db.getAgentGoal(agentId),
+    };
+  }
   deps.syncActiveProgress(agentId, { publish: true });
   if (nextStatus === 'active') {
     const ownerId = deps.db.getAgentRecord(agentId)?.ownerUserId ?? '';

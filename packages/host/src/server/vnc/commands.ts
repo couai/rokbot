@@ -1,5 +1,19 @@
 export const COMMANDS_JS: string = `
   function triggerReconnect() {
+    if (typeof getVncErrorMeta === 'function' && getVncErrorMeta()) {
+      currentPhase = 'connecting';
+      postBridgeEvent({
+        rokbotVnc: 1,
+        event: 'connecting',
+        phase: 'connecting',
+      });
+      try {
+        if (window.location && typeof window.location.reload === 'function') {
+          window.location.reload();
+        }
+      } catch (_e) {}
+      return { ok: true, phase: 'connecting', reloaded: true };
+    }
     if (isConnected()) {
       return { ok: true, alreadyConnected: true };
     }

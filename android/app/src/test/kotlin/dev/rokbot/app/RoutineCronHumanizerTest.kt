@@ -15,6 +15,7 @@ import dev.rokbot.app.ui.detail.normalizeUnattendedPolicy
 import dev.rokbot.app.ui.detail.parseRoutineCronVisual
 import dev.rokbot.app.ui.detail.unattendedPolicyDescription
 import dev.rokbot.app.ui.detail.unattendedPolicyLabel
+import dev.rokbot.app.ui.detail.unattendedPolicyRiskWarning
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -303,7 +304,7 @@ class RoutineCronHumanizerTest {
     }
 
     @Test
-    fun unattendedPolicyHelpersGateAllowAllToAdminAndProvideLabels() {
+    fun unattendedPolicyHelpersExposeRoleScopedAllowAllAndProvideLabels() {
         assertEquals("ask", normalizeUnattendedPolicy(null))
         assertEquals("ask", normalizeUnattendedPolicy("unknown"))
         assertEquals("allow-read-only", normalizeUnattendedPolicy("allow-read-only"))
@@ -311,14 +312,16 @@ class RoutineCronHumanizerTest {
         assertEquals("allow-all", normalizeUnattendedPolicy("allow-all"))
 
         val memberPolicies = availableUnattendedPolicies(isAdmin = false)
-        assertEquals(listOf("ask", "allow-read-only", "skip"), memberPolicies)
-        assertFalse(memberPolicies.contains("allow-all"))
+        assertEquals(listOf("ask", "allow-read-only", "skip", "allow-all"), memberPolicies)
 
         val adminPolicies = availableUnattendedPolicies(isAdmin = true)
         assertEquals(listOf("ask", "allow-read-only", "skip", "allow-all"), adminPolicies)
 
-        assertTrue(unattendedPolicyLabel("allow-all", isZh = true).contains("仅管理员"))
-        assertTrue(unattendedPolicyDescription("allow-all", isZh = false).contains("admin-only"))
+        assertTrue(unattendedPolicyLabel("allow-all", isZh = true, isAdmin = true).contains("仅管理员"))
+        assertTrue(unattendedPolicyDescription("allow-all", isZh = false, isAdmin = true).contains("admin-only"))
+        assertTrue(unattendedPolicyLabel("allow-all", isZh = true, isAdmin = false).contains("仅个人与常规工具"))
+        assertTrue(unattendedPolicyDescription("allow-all", isZh = false, isAdmin = false).contains("admin-shared connectors"))
+        assertTrue(unattendedPolicyRiskWarning(isAdmin = false, isZh = true).contains("管理员共享连接器"))
         assertTrue(unattendedPolicyDescription("allow-read-only", isZh = true).contains("只读"))
     }
 }

@@ -44,7 +44,7 @@ RUN --mount=type=cache,id=rokbot-pnpm-store,target=/pnpm-store \
   set -e; \
   if [ -f /src/packages/host/package.json ]; then \
     PKG=/src/packages/host; \
-    if [ -f /src/pnpm-workspace.yaml ] && { [ ! -f "$PKG/dist/cli.standalone.mjs" ] || [ ! -f /src/packages/web-ui/dist/index.html ]; }; then \
+    if [ -f /src/pnpm-workspace.yaml ] && { [ ! -f "$PKG/dist/cli.standalone.mjs" ] || [ ! -f "$PKG/dist/doc-extract-worker.mjs" ] || [ ! -f /src/packages/web-ui/dist/index.html ]; }; then \
       cd /src; \
       export COREPACK_ENABLE_DOWNLOAD_PROMPT=0; \
       export PNPM_STORE_DIR=/pnpm-store; \
@@ -56,7 +56,7 @@ RUN --mount=type=cache,id=rokbot-pnpm-store,target=/pnpm-store \
       fi; \
       pnpm install --frozen-lockfile --filter @rokbot/host... --filter @rokbot/web-ui...; \
       pnpm --filter @rokbot/protocol build; \
-      if [ ! -f "$PKG/dist/cli.standalone.mjs" ]; then \
+      if [ ! -f "$PKG/dist/cli.standalone.mjs" ] || [ ! -f "$PKG/dist/doc-extract-worker.mjs" ]; then \
         pnpm --filter @rokbot/host build; \
       fi; \
       if [ ! -f /src/packages/web-ui/dist/index.html ]; then \
@@ -68,8 +68,8 @@ RUN --mount=type=cache,id=rokbot-pnpm-store,target=/pnpm-store \
   else \
     PKG=/src; \
   fi; \
-  if [ ! -f "$PKG/dist/cli.standalone.mjs" ]; then \
-    echo "Missing $PKG/dist/cli.standalone.mjs; build @rokbot/host first or build with repository root context." >&2; \
+  if [ ! -f "$PKG/dist/cli.standalone.mjs" ] || [ ! -f "$PKG/dist/doc-extract-worker.mjs" ]; then \
+    echo "Missing $PKG/dist/cli.standalone.mjs or $PKG/dist/doc-extract-worker.mjs; build @rokbot/host first or build with repository root context." >&2; \
     exit 1; \
   fi; \
   cp "$PKG/package.json" /app/package.json; \

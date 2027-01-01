@@ -259,6 +259,38 @@ export async function summarizeWorktreeDiff(
   }
 }
 
+async function resolveMainRepoRoot(workspaceRoot: string | undefined, worktreePath: string): Promise<string> {
+  const resolvedWt = path.resolve(worktreePath);
+  if (fs.existsSync(resolvedWt)) {
+    try {
+      const commonDir = await runGit(resolvedWt, ['rev-parse', '--git-common-dir']);
+      if (commonDir) {
+        const absCommon = path.isAbsolute(commonDir) ? commonDir : path.resolve(resolvedWt, commonDir);
+        return path.dirname(absCommon);
+      }
+    } catch {
+      // Fall through to path-based / workspaceRoot resolution.
+    }
+  }
+  if (path.basename(path.dirname(resolvedWt)) === '.rokbot-worktrees') {
+    const candidate = path.dirname(path.dirname(resolvedWt));
+    if (fs.existsSync(candidate)) {
+      try {
+        return await runGit(candidate, ['rev-parse', '--show-toplevel']);
+      } catch {
+        return candidate;
+      }
+    }
+  }
+  if (workspaceRoot) {
+    const resolvedWs = path.resolve(workspaceRoot);
+    if (resolvedWs !== resolvedWt && fs.existsSync(resolvedWs)) {
+      return await runGit(resolvedWs, ['rev-parse', '--show-toplevel']);
+    }
+  }
+  throw new Error(`Unable to resolve git repository root for worktree: ${worktreePath}`);
+}
+
 export async function removeIsolatedWorktree(
   workspaceRoot: string,
   worktreePath: string,
@@ -266,9 +298,23 @@ export async function removeIsolatedWorktree(
   force = false,
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const repoRoot = await runGit(path.resolve(workspaceRoot), ['rev-parse', '--show-toplevel']);
-    const args = ['worktree', 'remove', ...(force ? ['--force'] : []), worktreePath];
-    await runGit(repoRoot, args, 20_000);
+    const resolvedWt = path.resolve(worktreePath);
+    const repoRoot = await resolveMainRepoRoot(workspaceRoot, resolvedWt);
+    if (path.resolve(repoRoot) === resolvedWt) {
+      return { ok: false, error: 'Refusing to remove main repository root as worktree' };
+    }
+    if (fs.existsSync(resolvedWt)) {
+      const args = ['worktree', 'remove', ...(force ? ['--force'] : []), resolvedWt];
+      try {
+        await runGit(repoRoot, args, 20_000);
+      } catch (err) {
+        if (!force) throw err;
+        await fs.promises.rm(resolvedWt, { recursive: true, force: true });
+        await runGit(repoRoot, ['worktree', 'prune'], 15_000).catch(() => {});
+      }
+    } else {
+      await runGit(repoRoot, ['worktree', 'prune'], 15_000).catch(() => {});
+    }
     if (branch) {
       await runGit(repoRoot, ['branch', force ? '-D' : '-d', branch], 10_000).catch(() => {});
     }

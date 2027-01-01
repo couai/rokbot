@@ -133,6 +133,7 @@ internal fun RoutineDetailScreen(
     onCopy: (label: String, value: String) -> Unit,
     onRerun: (() -> Unit)? = null,
     onSyncTimeZone: ((String) -> Unit)? = null,
+    isAdmin: Boolean = true,
     fillFullScreen: Boolean = false
 ) {
     val colors = RokBotPalette
@@ -454,7 +455,7 @@ internal fun RoutineDetailScreen(
                         modifier = Modifier.size(19.dp)
                     )
                     Text(
-                        text = unattendedPolicyLabel(currentPolicy, isZh),
+                        text = unattendedPolicyLabel(currentPolicy, isZh, isAdmin),
                         color = colors.textPrimary,
                         fontSize = 14.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -462,7 +463,7 @@ internal fun RoutineDetailScreen(
                     )
                 }
                 Text(
-                    text = unattendedPolicyDescription(currentPolicy, isZh),
+                    text = unattendedPolicyDescription(currentPolicy, isZh, isAdmin),
                     color = colors.textSecondary,
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp
@@ -475,10 +476,7 @@ internal fun RoutineDetailScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = tr(
-                                "高危选项：运行期间将自动放行全部需审批操作（仅管理员可配置）。",
-                                "High risk: automatically approves all gated actions during unattended runs (admin-only)."
-                            ),
+                            text = unattendedPolicyRiskWarning(isAdmin, isZh),
                             color = colors.textPrimary,
                             fontSize = 11.5.sp,
                             lineHeight = 16.sp,

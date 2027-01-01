@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { normalizeLocaleCode, type SupportedLocale } from '@rokbot/protocol';
@@ -151,6 +152,7 @@ export class DesktopRuntimeSettingsStore {
   private spotlightAutoPickOnFloatingButton = false;
   private spotlightHoldPickKey: SpotlightHoldPickKey = 'Alt';
   private initialHardwareAccel: boolean;
+  private persistChain: Promise<void> = Promise.resolve();
 
   constructor(filePath: string) {
     this.filePath = filePath;
@@ -369,35 +371,46 @@ export class DesktopRuntimeSettingsStore {
     };
   }
 
-  private async persist(): Promise<void> {
+  private persist(): Promise<void> {
+    const run = this.persistChain.then(() => this.persistOnce());
+    this.persistChain = run.catch(() => {});
+    return run;
+  }
+
+  private async persistOnce(): Promise<void> {
     await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
-    await fs.writeFile(
-      tmp,
-      JSON.stringify(
-        {
-          spellCheckEnabled: this.prefs.spellCheckEnabled,
-          hardwareAccelerationEnabled: this.prefs.hardwareAccelerationEnabled,
-          cuaIndicatorEnabled: this.prefs.cuaIndicatorEnabled !== false,
-          openAtLogin: this.openAtLogin,
-          tailcatEnabled: this.tailcatEnabled,
-          ...(this.themeSource ? { themeSource: this.themeSource } : {}),
-          ...(this.language ? { language: this.language } : {}),
-          desktopMount: this.desktopMount,
-          ...(this.spotlightShortcut !== undefined ? { spotlightShortcut: this.spotlightShortcut } : {}),
-          ...(this.cuaEmergencyStopShortcut !== undefined
-            ? { cuaEmergencyStopShortcut: this.cuaEmergencyStopShortcut }
-            : {}),
-          spotlightCursorFollow: this.spotlightCursorFollow,
-          spotlightAutoPickOnShortcut: this.spotlightAutoPickOnShortcut,
-          spotlightAutoPickOnFloatingButton: this.spotlightAutoPickOnFloatingButton,
-          spotlightHoldPickKey: this.spotlightHoldPickKey,
-        },
-        null,
-        2,
-      ),
-      { encoding: 'utf8', mode: 0o600 },
-    );
-    await fs.rename(tmp, this.filePath);
+    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      await fs.writeFile(
+        tmp,
+        JSON.stringify(
+          {
+            spellCheckEnabled: this.prefs.spellCheckEnabled,
+            hardwareAccelerationEnabled: this.prefs.hardwareAccelerationEnabled,
+            cuaIndicatorEnabled: this.prefs.cuaIndicatorEnabled !== false,
+            openAtLogin: this.openAtLogin,
+            tailcatEnabled: this.tailcatEnabled,
+            ...(this.themeSource ? { themeSource: this.themeSource } : {}),
+            ...(this.language ? { language: this.language } : {}),
+            desktopMount: this.desktopMount,
+            ...(this.spotlightShortcut !== undefined ? { spotlightShortcut: this.spotlightShortcut } : {}),
+            ...(this.cuaEmergencyStopShortcut !== undefined
+              ? { cuaEmergencyStopShortcut: this.cuaEmergencyStopShortcut }
+              : {}),
+            spotlightCursorFollow: this.spotlightCursorFollow,
+            spotlightAutoPickOnShortcut: this.spotlightAutoPickOnShortcut,
+            spotlightAutoPickOnFloatingButton: this.spotlightAutoPickOnFloatingButton,
+            spotlightHoldPickKey: this.spotlightHoldPickKey,
+          },
+          null,
+          2,
+        ),
+        { encoding: 'utf8', mode: 0o600, flag: 'wx' },
+      );
+      await fs.rename(tmp, this.filePath);
+    } catch (err) {
+      await fs.unlink(tmp).catch(() => {});
+      throw err;
+    }
   }
 }

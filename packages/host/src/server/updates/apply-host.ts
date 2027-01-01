@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { EventBus } from '../../events/bus.js';
 import { badRequest } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
-import { WEB_DIST_ACTIVE_DIRNAME, WEB_DIST_VERSION_FILE } from './apply-web.js';
+import { bumpWebDistActivationEpoch, WEB_DIST_ACTIVE_DIRNAME, WEB_DIST_VERSION_FILE } from './apply-web.js';
 import { extractSafeTarGz, findExtractedHostRoot } from './archive.js';
 import type { VerifiedUpdateBundle } from './download.js';
 import type { ApplyHostUpdateResult } from './types.js';
@@ -34,6 +34,10 @@ function writeHostBundleToDir(hostRoot: string, targetDir: string): void {
   swapFileAtomically(
     path.join(hostRoot, 'dist', 'cli.standalone.mjs'),
     path.join(targetDir, 'dist', 'cli.standalone.mjs'),
+  );
+  swapFileAtomically(
+    path.join(hostRoot, 'dist', 'doc-extract-worker.mjs'),
+    path.join(targetDir, 'dist', 'doc-extract-worker.mjs'),
   );
 
   const newPkgSrc = path.join(hostRoot, 'package.json');
@@ -94,6 +98,19 @@ function runNpmInstall(cwd: string): Promise<boolean> {
   });
 }
 
+function resolveInstallDirFromArgv1(argv1: string | undefined): string | null {
+  if (!argv1) return null;
+  let resolved = argv1;
+  try {
+    resolved = fs.realpathSync(argv1);
+  } catch {
+    // Fall back to raw argv1 when the path does not resolve on disk.
+  }
+  if (!resolved.endsWith('cli.standalone.mjs')) return null;
+  const dir = path.dirname(resolved);
+  return path.basename(dir) === 'dist' ? path.resolve(dir, '..') : path.resolve(dir);
+}
+
 export async function applyHostBundle(
   dataDir: string,
   bundle: VerifiedUpdateBundle,
@@ -112,9 +129,8 @@ export async function applyHostBundle(
   const defaultInstallDir =
     opts.installDir?.trim() ||
     process.env.ROKBOT_HOST_INSTALL_DIR?.trim() ||
-    (process.argv[1] && process.argv[1].endsWith('cli.standalone.mjs')
-      ? path.resolve(path.dirname(process.argv[1]), '..')
-      : activeHostDir);
+    resolveInstallDirFromArgv1(process.argv[1]) ||
+    activeHostDir;
   const installDir = path.resolve(defaultInstallDir);
 
   let previousVersion: string | null = null;
@@ -137,7 +153,7 @@ export async function applyHostBundle(
     extractSafeTarGz(archiveBuf, stagingDir);
     const hostRoot = findExtractedHostRoot(stagingDir);
     if (!hostRoot) {
-      throw badRequest('host update archive does not contain dist/cli.standalone.mjs');
+      throw badRequest('host update archive does not contain dist/cli.standalone.mjs and dist/doc-extract-worker.mjs');
     }
 
     const appliedAt = new Date().toISOString();
@@ -185,6 +201,7 @@ export async function applyHostBundle(
       }
       fs.renameSync(webTmp, activeWebDir);
       fs.rmSync(webPrev, { recursive: true, force: true });
+      bumpWebDistActivationEpoch();
       webUpdated = true;
     }
 

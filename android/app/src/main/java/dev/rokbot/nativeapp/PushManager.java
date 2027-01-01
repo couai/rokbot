@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Build;
+import dev.rokbot.app.BuildConfig;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.HashSet;
@@ -131,7 +132,7 @@ public class PushManager {
         payload.put("clientKind", "android");
         payload.put("clientDeviceId", Storage.getActiveClientDeviceId(mContext));
         payload.put("bundleId", mContext.getPackageName());
-        payload.put("appVersion", "1.26.0");
+        payload.put("appVersion", BuildConfig.VERSION_NAME);
         payload.put("pushCapable", true);
         payload.put("authorization", getAuthorizationState());
         payload.put("locale", Localize.getEffectiveLocaleCode(mContext));

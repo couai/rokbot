@@ -106,7 +106,9 @@ export interface RawMemoryConfig {
     apiKeyMasked?: string;
     namespace: string;
     timeoutMs: number;
+    retainTimeoutMs: number;
     allowLocalhost: boolean;
+    allowPrivateNetworks: boolean;
     headers: Record<string, string>;
     pluginId: string;
     mcpConnectorId: string;
@@ -147,6 +149,14 @@ export interface DeviceRow {
   revokedAtMs: number | null;
   createdAtMs: number;
   lastSeenAtMs: number;
+}
+
+export interface AgentDirectoryEntry {
+  id: string;
+  name: string;
+  title: string;
+  isGroup: boolean;
+  createdAtMs: number;
 }
 
 export interface AgentRecord {

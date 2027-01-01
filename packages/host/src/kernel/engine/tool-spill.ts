@@ -275,26 +275,6 @@ function grepContext(match: string): number {
   return Math.max(0, Math.min(GREP_CONTEXT, Math.floor(available / 12)));
 }
 
-// Coalesce overlapping windows, but retain distant matches on the same JSON line.
-function* grepWindows(line: string, re: RegExp, first: RegExpExecArray) {
-  let hit: RegExpExecArray | null = first;
-  while (hit) {
-    const context = grepContext(hit[0]);
-    const start = Math.max(0, hit.index - context);
-    let end = hit.index + hit[0].length + context;
-    while (end < line.length && end - start < SPILL_READ_MAX_BYTES) {
-      if (!hit[0].length) re.lastIndex++; // zero-width regex
-      hit = re.exec(line);
-      if (!hit || hit.index - GREP_CONTEXT > end) break;
-      end = hit.index + hit[0].length + GREP_CONTEXT;
-    }
-    const left = sliceEndUtf16Safe(line, line.length - start);
-    const text = truncateUtf16Safe(left, end - (line.length - left.length));
-    yield `${start ? '…' : ''}${text}${end < line.length ? '…' : ''}`;
-    if (end >= line.length || end - start >= SPILL_READ_MAX_BYTES) break;
-  }
-}
-
 export interface SpillReadOptions {
   offset?: number;
   limit?: number;
@@ -312,6 +292,17 @@ function normalizeOffset(raw?: number): number {
   return Math.max(1, Math.floor(raw));
 }
 
+function alignUtf16Index(text: string, index: number): number {
+  if (index <= 0) return 0;
+  if (index >= text.length) return text.length;
+  const code = text.charCodeAt(index);
+  if (code >= 0xdc00 && code <= 0xdfff) {
+    const prev = text.charCodeAt(index - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) return index - 1;
+  }
+  return index;
+}
+
 function createGrepProcessor(
   page: SpillPage,
   grepQuery: string,
@@ -321,24 +312,68 @@ function createGrepProcessor(
   const re = compileSafeGrepRegex(grepQuery, caseInsensitive);
   let matchCount = 0;
   let full = false;
+  const processLineSegment = (
+    segment: string,
+    lineNum: number,
+    opts: {
+      hasPrefix: boolean;
+      hasSuffix: boolean;
+      searchStartOffset: number;
+      scanLimit: number;
+      alreadyMatched: boolean;
+    },
+  ): { matched: boolean; lastEmittedEnd: number } => {
+    re.lastIndex = opts.searchStartOffset;
+    const first = re.exec(segment);
+    if (!first || (opts.hasSuffix && first.index >= opts.scanLimit)) {
+      return { matched: false, lastEmittedEnd: opts.scanLimit };
+    }
+    if (!opts.alreadyMatched) {
+      matchCount++; // Preserve grep's count of matching physical lines.
+    }
+    if (full || page.rows.length >= limit) {
+      page.truncated = true;
+      return { matched: true, lastEmittedEnd: opts.scanLimit };
+    }
+    let hit: RegExpExecArray | null = first;
+    let lastEmittedEnd = opts.scanLimit;
+    while (hit && (!opts.hasSuffix || hit.index < opts.scanLimit)) {
+      const context = grepContext(hit[0]);
+      const start = Math.max(0, hit.index - context);
+      let end = hit.index + hit[0].length + context;
+      while (end < segment.length && end - start < SPILL_READ_MAX_BYTES) {
+        if (!hit[0].length) re.lastIndex++; // zero-width regex
+        hit = re.exec(segment);
+        if (!hit || hit.index - GREP_CONTEXT > end) break;
+        end = hit.index + hit[0].length + GREP_CONTEXT;
+      }
+      const left = sliceEndUtf16Safe(segment, segment.length - start);
+      const text = truncateUtf16Safe(left, end - (segment.length - left.length));
+      const needPrefix = opts.hasPrefix || start > 0;
+      const needSuffix = opts.hasSuffix || end < segment.length;
+      const window = `${needPrefix ? '…' : ''}${text}${needSuffix ? '…' : ''}`;
+      lastEmittedEnd = Math.max(lastEmittedEnd, Math.min(segment.length, end));
+      if (page.rows.length >= limit || !page.append(`${lineNum}: ${window}`)) {
+        full = page.truncated = true;
+        break;
+      }
+      if (window !== segment) page.truncated = true;
+      if (end >= segment.length || end - start >= SPILL_READ_MAX_BYTES) break;
+    }
+    return { matched: true, lastEmittedEnd };
+  };
   return {
     processLine(line: string, lineNum: number) {
-      re.lastIndex = 0;
-      const first = re.exec(line);
-      if (!first) return;
-      matchCount++; // Preserve grep's count of matching physical lines.
-      if (full || page.rows.length >= limit) {
-        page.truncated = true;
-        return;
-      }
-      for (const window of grepWindows(line, re, first)) {
-        if (page.rows.length >= limit || !page.append(`${lineNum}: ${window}`)) {
-          full = page.truncated = true;
-          break;
-        }
-        if (window !== line) page.truncated = true;
-      }
+      processLineSegment(line, lineNum, {
+        hasPrefix: false,
+        hasSuffix: false,
+        searchStartOffset: 0,
+        scanLimit: line.length,
+        alreadyMatched: false,
+      });
     },
+    processLineSegment,
+    isFull: () => full || page.rows.length >= limit,
     getMatchCount: () => matchCount,
   };
 }
@@ -589,29 +624,87 @@ export class ToolSpillStore {
 
     if (grepQuery) {
       const grep = createGrepProcessor(page, grepQuery, limit, opts.caseInsensitive);
+      const grepOverlap = Math.floor(SPILL_READ_MAX_BYTES / 2);
       let lineIdx = 0;
       let carry = '';
+      let lineTrimmed = false;
+      let lineMatched = false;
+      let searchStartOffset = 0;
       try {
         for await (const chunk of stream as AsyncIterable<string>) {
           let pos = 0;
           while (true) {
             const nl = chunk.indexOf('\n', pos);
             if (nl === -1) {
+              if (lineMatched && grep.isFull()) {
+                carry = '';
+                lineTrimmed = true;
+                searchStartOffset = 0;
+                break;
+              }
               carry = carry ? carry + chunk.slice(pos) : chunk.slice(pos);
+              if (carry.length > SPILL_READ_MAX_BYTES) {
+                const scanLimit = alignUtf16Index(carry, carry.length - grepOverlap);
+                if (scanLimit > searchStartOffset) {
+                  const res = grep.processLineSegment(carry, lineIdx + 1, {
+                    hasPrefix: lineTrimmed,
+                    hasSuffix: true,
+                    searchStartOffset,
+                    scanLimit,
+                    alreadyMatched: lineMatched,
+                  });
+                  if (res.matched) lineMatched = true;
+                  if (lineMatched && grep.isFull()) {
+                    carry = '';
+                    lineTrimmed = true;
+                    searchStartOffset = 0;
+                    break;
+                  }
+                  const nextScanStart = alignUtf16Index(carry, Math.max(scanLimit, res.lastEmittedEnd));
+                  const keepFrom = alignUtf16Index(carry, Math.max(0, nextScanStart - GREP_CONTEXT));
+                  carry = carry.slice(keepFrom);
+                  lineTrimmed = lineTrimmed || keepFrom > 0;
+                  searchStartOffset = Math.max(0, nextScanStart - keepFrom);
+                } else {
+                  const keepFrom = alignUtf16Index(carry, carry.length - SPILL_READ_MAX_BYTES);
+                  carry = carry.slice(keepFrom);
+                  lineTrimmed = lineTrimmed || keepFrom > 0;
+                  searchStartOffset = Math.max(0, searchStartOffset - keepFrom);
+                }
+              }
               break;
             }
             const slice = chunk.slice(pos, nl);
-            const line = carry ? carry + slice : slice;
+            if (!(lineMatched && grep.isFull())) {
+              const line = carry ? carry + slice : slice;
+              grep.processLineSegment(line, lineIdx + 1, {
+                hasPrefix: lineTrimmed,
+                hasSuffix: false,
+                searchStartOffset,
+                scanLimit: line.length,
+                alreadyMatched: lineMatched,
+              });
+            }
             carry = '';
+            lineTrimmed = false;
+            lineMatched = false;
+            searchStartOffset = 0;
             pos = nl + 1;
-            grep.processLine(line, lineIdx + 1);
             lineIdx++;
           }
         }
       } finally {
         stream.destroy();
       }
-      grep.processLine(carry, lineIdx + 1);
+      if (!(lineMatched && grep.isFull())) {
+        grep.processLineSegment(carry, lineIdx + 1, {
+          hasPrefix: lineTrimmed,
+          hasSuffix: false,
+          searchStartOffset,
+          scanLimit: carry.length,
+          alreadyMatched: lineMatched,
+        });
+      }
       const totalLines = lineIdx + 1;
       return {
         ok: true,

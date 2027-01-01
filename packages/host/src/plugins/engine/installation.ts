@@ -54,7 +54,7 @@ export async function installRemoteOrBundlePlugin(
     await installBundleToDisk({
       dataDir: host.db.dataDir,
       pluginId: normalized.id,
-      manifest: input.bundle.manifest,
+      manifest: normalized as unknown as Record<string, unknown>,
       files: input.bundle.files,
       registryUrl: input.registryUrl ?? null,
     });
@@ -104,22 +104,33 @@ export async function installRemoteOrBundlePlugin(
   if (!bundle) {
     throw badRequest(`Plugin "${pluginId}" does not contain an installable bundle`);
   }
-  const normalized = validatePluginManifest({
-    ...bundle.manifest,
-    category: bundle.manifest.category ?? match.category ?? 'productivity',
-  });
+  const normalized = validatePluginManifest(
+    {
+      ...bundle.manifest,
+      category: bundle.manifest.category ?? match.category ?? 'productivity',
+    },
+    { allowBuiltinId: allowOverride },
+  );
+  if (!allowOverride && (normalized.id === 'cua-driver' || BUILTIN_PLUGIN_MAP.has(normalized.id))) {
+    throw forbidden(`Built-in plugin "${normalized.id}" override is disabled`);
+  }
+  if (normalized.id !== pluginId) {
+    throw badRequest(`Plugin bundle id "${normalized.id}" does not match requested plugin "${pluginId}"`);
+  }
   await installBundleToDisk({
     dataDir: host.db.dataDir,
     pluginId: normalized.id,
-    manifest: bundle.manifest,
+    manifest: normalized as unknown as Record<string, unknown>,
     files: bundle.files,
     registryUrl: match.registryUrl,
   });
-  return host.upsertManifestPlugin(normalized, {
+  const rec = host.upsertManifestPlugin(normalized, {
     source: 'custom',
     config: input.config,
     machineId: input.machineId,
   });
+  if (normalized.id === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache();
+  return rec;
 }
 
 export function writeManifestPlugin(

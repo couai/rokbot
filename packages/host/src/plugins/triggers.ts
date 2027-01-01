@@ -6,6 +6,7 @@ import { badRequest, forbidden, notFound } from '../util/http.js';
 import { normalizePluginPermissions } from './types.js';
 
 const SCOPE_KEY = 'plugin_triggers';
+const HISTORY_SCOPE_KEY = 'plugin_triggers_history';
 export const MAX_TRIGGERS = 500;
 export const MAX_TRIGGERS_PER_USER = 50;
 const MAX_HISTORY = 200;
@@ -73,8 +74,12 @@ export interface PluginTriggerHistoryEntry {
 interface PluginTriggerStore {
   version: 1;
   triggers: PluginTriggerRecord[];
-  history: PluginTriggerHistoryEntry[];
   defaultAgentByPlugin: Record<string, string | Record<string, string>>;
+}
+
+interface PluginTriggerHistoryStore {
+  version: 1;
+  history: PluginTriggerHistoryEntry[];
 }
 
 export interface PluginTriggerMeta {
@@ -243,7 +248,10 @@ export class PluginTriggerEngine {
   private readonly pluginMeta = new Map<string, PluginTriggerMeta>();
   private readonly cooldowns = new Map<string, number>();
   private readonly triggerLocks = new Map<string, Promise<void>>();
+  private readonly triggerRevisions = new Map<string, number>();
+  private triggerRevisionSeq = 0;
   private readonly changeListeners = new Set<(affectedAgentIds: string[]) => void>();
+  private legacyHistoryChecked = false;
   private readonly now: () => number;
   private readonly maxCooldownEntries: number;
   private readonly cooldownIdleTtlMs: number;
@@ -361,16 +369,69 @@ export class PluginTriggerEngine {
     }
   }
 
+  private readStoreRaw(): Partial<PluginTriggerStore> & { history?: unknown } {
+    return this.db.getJsonScope<Partial<PluginTriggerStore> & { history?: unknown }>(SCOPE_KEY, {});
+  }
+
   private readStore(): PluginTriggerStore {
-    const raw = this.db.getJsonScope<Partial<PluginTriggerStore>>(SCOPE_KEY, {});
+    const raw = this.readStoreRaw();
     return {
       version: 1,
       triggers: Array.isArray(raw?.triggers) ? raw.triggers.slice(0, MAX_TRIGGERS) : [],
-      history: Array.isArray(raw?.history) ? raw.history.slice(-MAX_HISTORY) : [],
       defaultAgentByPlugin: isPlainObject(raw?.defaultAgentByPlugin)
         ? (raw.defaultAgentByPlugin as Record<string, string | Record<string, string>>)
         : {},
     };
+  }
+
+  private mergeLegacyHistoryEntries(
+    current: PluginTriggerHistoryEntry[],
+    legacy: PluginTriggerHistoryEntry[],
+  ): PluginTriggerHistoryEntry[] {
+    if (legacy.length === 0) return current.slice(-MAX_HISTORY);
+    const seenIds = new Set(current.map((h) => h.id));
+    const missingLegacy = legacy.filter((h) => h && typeof h === 'object' && !seenIds.has(h.id));
+    if (missingLegacy.length === 0) return current.slice(-MAX_HISTORY);
+    return [...missingLegacy, ...current].slice(-MAX_HISTORY);
+  }
+
+  private migrateLegacyHistoryList(legacy: PluginTriggerHistoryEntry[]): void {
+    const rawHist = this.db.getJsonScope<Partial<PluginTriggerHistoryStore>>(HISTORY_SCOPE_KEY, {});
+    const current = Array.isArray(rawHist?.history) ? rawHist.history : [];
+    const merged = this.mergeLegacyHistoryEntries(current, legacy);
+    this.writeHistoryStore({ version: 1, history: merged });
+    this.legacyHistoryChecked = true;
+  }
+
+  private readHistoryStore(): PluginTriggerHistoryStore {
+    const rawHist = this.db.getJsonScope<Partial<PluginTriggerHistoryStore>>(HISTORY_SCOPE_KEY, {});
+    let history = Array.isArray(rawHist?.history) ? rawHist.history.slice(-MAX_HISTORY) : [];
+    if (!this.legacyHistoryChecked || !Array.isArray(rawHist?.history)) {
+      this.legacyHistoryChecked = true;
+      const rawTriggers = this.readStoreRaw();
+      if (Array.isArray(rawTriggers?.history) && rawTriggers.history.length > 0) {
+        const legacyEntries = rawTriggers.history as PluginTriggerHistoryEntry[];
+        history = this.mergeLegacyHistoryEntries(history, legacyEntries);
+        this.db.db.transaction(() => {
+          this.writeHistoryStore({ version: 1, history });
+          this.writeStore({
+            version: 1,
+            triggers: Array.isArray(rawTriggers.triggers) ? rawTriggers.triggers.slice(0, MAX_TRIGGERS) : [],
+            defaultAgentByPlugin: isPlainObject(rawTriggers.defaultAgentByPlugin)
+              ? (rawTriggers.defaultAgentByPlugin as Record<string, string | Record<string, string>>)
+              : {},
+          });
+        })();
+      }
+    }
+    return { version: 1, history };
+  }
+
+  private writeHistoryStore(historyStore: PluginTriggerHistoryStore): void {
+    this.db.setJsonScope(HISTORY_SCOPE_KEY, {
+      version: 1,
+      history: historyStore.history.slice(-MAX_HISTORY),
+    });
   }
 
   private resolveDefaultAgentForPlugin(
@@ -435,36 +496,71 @@ export class PluginTriggerEngine {
     this.db.setJsonScope(SCOPE_KEY, {
       version: 1,
       triggers: store.triggers.slice(0, MAX_TRIGGERS),
-      history: store.history.slice(-MAX_HISTORY),
       defaultAgentByPlugin: store.defaultAgentByPlugin,
     });
   }
 
   private mutateStore<T>(fn: (store: PluginTriggerStore) => T): T {
     return this.db.db.transaction(() => {
-      const store = this.readStore();
+      const raw = this.readStoreRaw();
+      if (Array.isArray(raw?.history) && raw.history.length > 0) {
+        this.migrateLegacyHistoryList(raw.history as PluginTriggerHistoryEntry[]);
+      }
+      const store: PluginTriggerStore = {
+        version: 1,
+        triggers: Array.isArray(raw?.triggers) ? raw.triggers.slice(0, MAX_TRIGGERS) : [],
+        defaultAgentByPlugin: isPlainObject(raw?.defaultAgentByPlugin)
+          ? (raw.defaultAgentByPlugin as Record<string, string | Record<string, string>>)
+          : {},
+      };
       const result = fn(store);
       this.writeStore(store);
       return result;
     })();
   }
 
-  private pushHistory(store: PluginTriggerStore, entry: Omit<PluginTriggerHistoryEntry, 'id' | 'ts'> & { id?: string; ts?: number }): void {
-    store.history.push({
+  private pushHistoryEntry(
+    entry: Omit<PluginTriggerHistoryEntry, 'id' | 'ts'> & { id?: string; ts?: number },
+  ): void {
+    const historyStore = this.readHistoryStore();
+    historyStore.history.push({
       id: entry.id ?? `h-${crypto.randomUUID().slice(0, 8)}`,
       ts: entry.ts ?? this.now(),
       ...entry,
     });
-    if (store.history.length > MAX_HISTORY) {
-      store.history.splice(0, store.history.length - MAX_HISTORY);
+    if (historyStore.history.length > MAX_HISTORY) {
+      historyStore.history.splice(0, historyStore.history.length - MAX_HISTORY);
     }
+    this.writeHistoryStore(historyStore);
+  }
+
+  private appendHistory(
+    entry: Omit<PluginTriggerHistoryEntry, 'id' | 'ts'> & { id?: string; ts?: number },
+  ): void {
+    this.db.db.transaction(() => {
+      this.pushHistoryEntry(entry);
+    })();
   }
 
   private pruneInactiveTriggers(store: PluginTriggerStore, nowMs: number): number {
     const before = store.triggers.length;
     if (before === 0) return 0;
-    store.triggers = store.triggers.filter((t) => isTriggerActive(t, nowMs));
+    const kept: PluginTriggerRecord[] = [];
+    for (const t of store.triggers) {
+      if (isTriggerActive(t, nowMs)) {
+        kept.push(t);
+      } else {
+        this.triggerRevisions.delete(t.id);
+      }
+    }
+    store.triggers = kept;
     return before - store.triggers.length;
+  }
+
+  private bumpTriggerRevision(triggerId: string): number {
+    const next = ++this.triggerRevisionSeq;
+    this.triggerRevisions.set(triggerId, next);
+    return next;
   }
 
   registerEnricher(pluginId: string, fn: PluginTriggerEnricher): () => void {
@@ -585,26 +681,29 @@ export class PluginTriggerEngine {
     opts: { pluginId: string; title: string; body: string; deepLink?: string },
   ): void {
     const ts = this.now();
+    const createdAtIso = new Date(ts).toISOString();
+    const deepLink = opts.deepLink ?? 'rokbot://plugins';
+    const agentId = opts.pluginId || 'plugin-platform';
     for (const uid of userIds) {
       const id = `plg-trg-${crypto.randomUUID()}`;
       try {
         this.db.db
           .prepare(
-            `INSERT INTO notifications (id, user_id, agent_id, type, title, body, deep_link, read, created_at_ms)
-             VALUES (?, ?, ?, 'plugin', ?, ?, ?, 0, ?)`,
+            `INSERT INTO notifications (id, user_id, agent_id, type, title, body, deep_link, created_at_iso, created_at_ms)
+             VALUES (?, ?, ?, 'plugin', ?, ?, ?, ?, ?)`,
           )
-          .run(id, uid, opts.pluginId || 'plugin-platform', opts.title, opts.body, opts.deepLink ?? null, ts);
-      } catch {
-        // tolerate older schemas
+          .run(id, uid, agentId, opts.title, opts.body, deepLink, createdAtIso, ts);
+      } catch (err) {
+        console.warn('[plugin-triggers] Failed to persist notification:', err instanceof Error ? err.message : err);
       }
       this.bus?.publishNotification(uid, {
         id,
         type: 'plugin',
-        agentId: opts.pluginId || 'plugin-platform',
+        agentId,
         title: opts.title,
         body: opts.body,
-        deepLink: opts.deepLink ?? 'rokbot://plugins',
-        createdAt: new Date(ts).toISOString(),
+        deepLink,
+        createdAt: createdAtIso,
         read: false,
       });
     }
@@ -714,7 +813,7 @@ export class PluginTriggerEngine {
     const clean = opts.pluginId ? opts.pluginId.trim().toLowerCase() : '';
     const role = opts.role ?? 'member';
     const max = Math.max(0, Math.min(MAX_HISTORY, Number(opts.limit) || 50));
-    const items = this.readStore().history.filter((h) => {
+    const items = this.readHistoryStore().history.filter((h) => {
       if (opts.userId && !this.canAccess(h.ownerUserId, opts.userId, role)) return false;
       if (clean && h.pluginId !== clean) return false;
       return true;
@@ -768,10 +867,12 @@ export class PluginTriggerEngine {
         }
         const updated = this.sanitizeTrigger(enrichedInput, opts.userId, store, existing);
         store.triggers[existingIdx] = updated;
+        this.bumpTriggerRevision(updated.id);
         return { record: updated, notifyAgents: [existing.agentId, updated.agentId] };
       }
       const trigger = this.sanitizeTrigger(enrichedInput, opts.userId, store);
       store.triggers.push(trigger);
+      this.bumpTriggerRevision(trigger.id);
       return { record: trigger, notifyAgents: [trigger.agentId] };
     });
     if (outcome.error) throw outcome.error;
@@ -803,6 +904,7 @@ export class PluginTriggerEngine {
       }
       const updated = this.sanitizeTrigger(nextPatch, existing.ownerUserId, store, existing);
       store.triggers[idx] = updated;
+      this.bumpTriggerRevision(id);
       return { updated, notifyAgents: [existing.agentId, updated.agentId] };
     });
     this.notifyChange(outcome.notifyAgents);
@@ -817,6 +919,7 @@ export class PluginTriggerEngine {
       const existing = store.triggers[idx]!;
       if (!this.canAccess(existing.ownerUserId, opts.userId, role)) throw notFound(`Trigger not found: ${id}`);
       store.triggers.splice(idx, 1);
+      this.triggerRevisions.delete(id);
       return existing.agentId;
     });
     if (existingAgentId === null) return { ok: true, deleted: false, id };
@@ -886,7 +989,7 @@ export class PluginTriggerEngine {
     const agentId =
       trigger.agentId ||
       this.resolveDefaultAgentForPlugin(
-        { version: 1, triggers: [], history: [], defaultAgentByPlugin },
+        { version: 1, triggers: [], defaultAgentByPlugin },
         trigger.ownerUserId,
         evt.pluginId,
         ownerRole,
@@ -894,19 +997,20 @@ export class PluginTriggerEngine {
       '';
 
     // Atomically claim oneShot triggers in the store before awaiting async dispatch
-    // so concurrent readers/handlers immediately see enabled=false; roll back if dispatch fails.
-    let claimedOneShot = false;
+    // so concurrent readers/handlers immediately see enabled=false; roll back only if
+    // dispatch fails AND no concurrent user modification/disable occurred during wakeBot.
+    let claimedVersion: number | null = null;
     if (trigger.oneShot && !opts.isManualTest) {
-      const claimed = this.mutateStore<boolean>((claimStore) => {
+      const claimed = this.mutateStore<number | null>((claimStore) => {
         const claimRecord = claimStore.triggers.find((t) => t.id === trigger.id);
-        if (!claimRecord || !claimRecord.enabled) return false;
+        if (!claimRecord || !claimRecord.enabled) return null;
         claimRecord.enabled = false;
-        return true;
+        return this.bumpTriggerRevision(trigger.id);
       });
-      if (!claimed) {
+      if (claimed === null) {
         return { triggerId: trigger.id, ok: false, results: { skipped: 'already_claimed' } };
       }
-      claimedOneShot = true;
+      claimedVersion = claimed;
     }
 
     if (trigger.action === 'wake' || trigger.action === 'both') {
@@ -957,17 +1061,36 @@ export class PluginTriggerEngine {
     }
 
     // Re-read the store after async wake/notify inside an atomic store mutation so concurrent trigger CRUD during runHiddenTurn is preserved.
-    const notifiedAgentId = this.mutateStore<string>((freshStore) => {
-      const targetRecord = freshStore.triggers.find((t) => t.id === trigger.id) ?? trigger;
+    const notifiedAgentId = this.db.db.transaction(() => {
+      const raw = this.readStoreRaw();
+      if (Array.isArray(raw?.history) && raw.history.length > 0) {
+        this.migrateLegacyHistoryList(raw.history as PluginTriggerHistoryEntry[]);
+      }
+      const freshStore: PluginTriggerStore = {
+        version: 1,
+        triggers: Array.isArray(raw?.triggers) ? raw.triggers.slice(0, MAX_TRIGGERS) : [],
+        defaultAgentByPlugin: isPlainObject(raw?.defaultAgentByPlugin)
+          ? (raw.defaultAgentByPlugin as Record<string, string | Record<string, string>>)
+          : {},
+      };
+      const existingRecord = freshStore.triggers.find((t) => t.id === trigger.id);
+      const targetRecord = existingRecord ?? trigger;
       targetRecord.lastFiredAt = new Date(this.now()).toISOString();
       targetRecord.firedCount = Number(targetRecord.firedCount ?? 0) + 1;
-      if (claimedOneShot) {
-        targetRecord.enabled = ok ? false : true;
+      if (claimedVersion !== null) {
+        if (this.triggerRevisions.get(trigger.id) === claimedVersion) {
+          targetRecord.enabled = ok ? false : true;
+        } else if (ok && targetRecord.oneShot) {
+          targetRecord.enabled = false;
+        }
       } else if (targetRecord.oneShot && ok) {
         targetRecord.enabled = false;
       }
+      if (existingRecord || (Array.isArray(raw?.history) && raw.history.length > 0)) {
+        this.writeStore(freshStore);
+      }
 
-      this.pushHistory(freshStore, {
+      this.pushHistoryEntry({
         ownerUserId: trigger.ownerUserId,
         pluginId: evt.pluginId,
         event: evt.event,
@@ -981,7 +1104,7 @@ export class PluginTriggerEngine {
         results,
       });
       return targetRecord.agentId;
-    });
+    })();
     this.notifyChange([notifiedAgentId, agentId]);
     if (!ok) {
       console.warn(
@@ -1006,14 +1129,12 @@ export class PluginTriggerEngine {
       const targetPlugin = clampString(data.pluginId || pluginId, 64).toLowerCase();
       const ownerUserId = clampString(rawEvent.ownerUserId, 128);
       if (!ownerUserId) {
-        this.mutateStore((store) => {
-          this.pushHistory(store, {
-            pluginId,
-            event: eventName,
-            ok: false,
-            reason: 'missing_owner',
-            summary: `${eventName} requires explicit ownerUserId`,
-          });
+        this.appendHistory({
+          pluginId,
+          event: eventName,
+          ok: false,
+          reason: 'missing_owner',
+          summary: `${eventName} requires explicit ownerUserId`,
         });
         return { ok: false, reason: 'missing_owner' };
       }
@@ -1047,27 +1168,23 @@ export class PluginTriggerEngine {
     if (eventName === 'bot.wake') {
       const ownerUserId = clampString(rawEvent.ownerUserId, 128);
       if (!ownerUserId) {
-        this.mutateStore((store) => {
-          this.pushHistory(store, {
-            pluginId,
-            event: eventName,
-            ok: false,
-            reason: 'missing_owner',
-            summary: 'bot.wake requires explicit ownerUserId',
-          });
+        this.appendHistory({
+          pluginId,
+          event: eventName,
+          ok: false,
+          reason: 'missing_owner',
+          summary: 'bot.wake requires explicit ownerUserId',
         });
         return { ok: false, reason: 'missing_owner' };
       }
       if (!this.canPluginWakeBot(pluginId)) {
-        this.mutateStore((store) => {
-          this.pushHistory(store, {
-            ownerUserId,
-            pluginId,
-            event: eventName,
-            ok: false,
-            reason: 'permission_denied',
-            summary: `Plugin ${pluginId} lacks permissions.botWake`,
-          });
+        this.appendHistory({
+          ownerUserId,
+          pluginId,
+          event: eventName,
+          ok: false,
+          reason: 'permission_denied',
+          summary: `Plugin ${pluginId} lacks permissions.botWake`,
         });
         return { ok: false, reason: 'permission_denied' };
       }
@@ -1079,32 +1196,28 @@ export class PluginTriggerEngine {
       const prompt = clampString(data.prompt || data.message || '', 16_000);
       if (!agentId || !prompt) return { ok: false, reason: 'invalid_wake_payload' };
       if (!AGENT_ID_RE.test(agentId) || !this.db.canUserAccessAgent(ownerUserId, ownerRole, agentId)) {
-        this.mutateStore((store) => {
-          this.pushHistory(store, {
-            ownerUserId,
-            pluginId,
-            event: eventName,
-            agentId,
-            ok: false,
-            reason: 'access_denied',
-            summary: clampString(prompt, 300),
-          });
+        this.appendHistory({
+          ownerUserId,
+          pluginId,
+          event: eventName,
+          agentId,
+          ok: false,
+          reason: 'access_denied',
+          summary: clampString(prompt, 300),
         });
         return { ok: false, reason: 'access_denied' };
       }
       const res = this.wakeBotFn
         ? await this.wakeBotFn(agentId, ownerUserId, prompt, { source: `plugin:${pluginId}:bot.wake` })
         : { ok: false, reason: 'wake_unavailable' };
-      this.mutateStore((freshStore) => {
-        this.pushHistory(freshStore, {
-          ownerUserId,
-          pluginId,
-          event: eventName,
-          agentId,
-          ok: res.ok,
-          reason: res.reason,
-          summary: clampString(prompt, 300),
-        });
+      this.appendHistory({
+        ownerUserId,
+        pluginId,
+        event: eventName,
+        agentId,
+        ok: res.ok,
+        reason: res.reason,
+        summary: clampString(prompt, 300),
       });
       return res;
     }
@@ -1112,21 +1225,17 @@ export class PluginTriggerEngine {
     if (eventName === 'notify') {
       const ownerUserId = clampString(rawEvent.ownerUserId, 128);
       if (!ownerUserId) {
-        this.mutateStore((store) => {
-          this.pushHistory(store, {
-            pluginId,
-            event: eventName,
-            ok: false,
-            reason: 'missing_owner',
-            summary: 'notify requires explicit ownerUserId',
-          });
+        this.appendHistory({
+          pluginId,
+          event: eventName,
+          ok: false,
+          reason: 'missing_owner',
+          summary: 'notify requires explicit ownerUserId',
         });
         return { ok: false, reason: 'missing_owner' };
       }
       if (!this.canPluginNotify(pluginId)) {
-        this.mutateStore((store) => {
-          this.pushHistory(store, { ownerUserId, pluginId, event: eventName, ok: false, reason: 'permission_denied' });
-        });
+        this.appendHistory({ ownerUserId, pluginId, event: eventName, ok: false, reason: 'permission_denied' });
         return { ok: false, reason: 'permission_denied' };
       }
       this.publishNotification([ownerUserId], {
@@ -1134,14 +1243,12 @@ export class PluginTriggerEngine {
         title: clampString(data.title || `[${pluginId}]`, 160),
         body: clampString(data.body || data.message || '', 2000),
       });
-      this.mutateStore((store) => {
-        this.pushHistory(store, {
-          ownerUserId,
-          pluginId,
-          event: eventName,
-          ok: true,
-          summary: clampString(data.body || data.message || '', 300),
-        });
+      this.appendHistory({
+        ownerUserId,
+        pluginId,
+        event: eventName,
+        ok: true,
+        summary: clampString(data.body || data.message || '', 300),
       });
       return { ok: true };
     }

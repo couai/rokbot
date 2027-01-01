@@ -120,7 +120,7 @@ describe('Round 30: Cloud Computer auto-enable, official clean UI (no Canvas), a
       await waitFor(() => {
         expect(postMessageMock).toHaveBeenCalledWith(
           { rokbotVncCmd: 'sendClipboard', text: 'local-auto-text' },
-          '*',
+          'http://127.0.0.1:18990',
         );
       });
 

@@ -117,6 +117,7 @@ describe('R77: streamingReplies default OFF, seamless Host self-update, and remo
 
     const bundle = buildTarGz({
       'rokbot-host-v9.9.9/dist/cli.standalone.mjs': '// new host 9.9.9\n',
+      'rokbot-host-v9.9.9/dist/doc-extract-worker.mjs': '// worker\n',
       'rokbot-host-v9.9.9/package.json': JSON.stringify({ name: '@rokbot/host', version: '9.9.9', dependencies: {} }),
       'rokbot-host-v9.9.9/web-dist/index.html': '<html><body>web 9.9.9</body></html>',
     });

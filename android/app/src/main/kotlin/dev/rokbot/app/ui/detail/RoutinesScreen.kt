@@ -656,27 +656,34 @@ internal fun normalizeUnattendedPolicy(raw: String?): String =
         else -> "ask"
     }
 
-internal fun availableUnattendedPolicies(isAdmin: Boolean): List<String> =
-    if (isAdmin) listOf("ask", "allow-read-only", "skip", "allow-all")
-    else listOf("ask", "allow-read-only", "skip")
+internal fun availableUnattendedPolicies(@Suppress("UNUSED_PARAMETER") isAdmin: Boolean): List<String> =
+    listOf("ask", "allow-read-only", "skip", "allow-all")
 
-internal fun unattendedPolicyLabel(policy: String, isZh: Boolean): String =
+internal fun unattendedPolicyLabel(policy: String, isZh: Boolean, isAdmin: Boolean = true): String =
     when (normalizeUnattendedPolicy(policy)) {
         "allow-read-only" -> if (isZh) "allow-read-only — 仅放行只读" else "allow-read-only — Auto-allow read-only"
         "skip" -> if (isZh) "skip — 自动跳过" else "skip — Skip gated actions"
-        "allow-all" -> if (isZh) "allow-all — 全部放行（仅管理员）" else "allow-all — Allow all (admin only)"
+        "allow-all" -> if (isAdmin) {
+            if (isZh) "allow-all — 全部放行（仅管理员）" else "allow-all — Allow all (admin only)"
+        } else {
+            if (isZh) "allow-all — 自动放行（仅个人与常规工具）" else "allow-all — Auto-allow (personal & standard tools)"
+        }
         else -> if (isZh) "ask — 弹出审批卡" else "ask — Prompt for approval"
     }
 
-internal fun unattendedPolicyShortLabel(policy: String, isZh: Boolean): String =
+internal fun unattendedPolicyShortLabel(policy: String, isZh: Boolean, isAdmin: Boolean = true): String =
     when (normalizeUnattendedPolicy(policy)) {
         "allow-read-only" -> if (isZh) "仅放行只读" else "Read-only"
         "skip" -> if (isZh) "自动跳过" else "Skip"
-        "allow-all" -> if (isZh) "全部放行" else "Allow all"
+        "allow-all" -> if (isAdmin) {
+            if (isZh) "全部放行" else "Allow all"
+        } else {
+            if (isZh) "自动放行（个人）" else "Auto-allow (personal)"
+        }
         else -> if (isZh) "弹出审批" else "Ask"
     }
 
-internal fun unattendedPolicyDescription(policy: String, isZh: Boolean): String =
+internal fun unattendedPolicyDescription(policy: String, isZh: Boolean, isAdmin: Boolean = true): String =
     when (normalizeUnattendedPolicy(policy)) {
         "allow-read-only" -> if (isZh) {
             "自动放行只读工具与安全只读命令，写入或高风险操作仍需审批。"
@@ -688,15 +695,38 @@ internal fun unattendedPolicyDescription(policy: String, isZh: Boolean): String 
         } else {
             "Skips any approval-gated action immediately without blocking."
         }
-        "allow-all" -> if (isZh) {
-            "自动放行全部运行时审批（仅管理员可配置，仍受全局拦截与角色禁用策略约束）。"
+        "allow-all" -> if (isAdmin) {
+            if (isZh) {
+                "自动放行全部运行时审批（仅管理员可配置，仍受全局拦截与角色禁用策略约束）。"
+            } else {
+                "Auto-allows all runtime approval prompts (admin-only; global block & role deny policies still apply)."
+            }
         } else {
-            "Auto-allows all runtime approval prompts (admin-only; global block & role deny policies still apply)."
+            if (isZh) {
+                "自动放行你个人的非特权连接器/MCP 与常规内置工具；Bot 电脑/桌面自动化（box_*/await_shell/send_file/computer_*/cua_*/acp_*/oasis_*）、管理员共享连接器、Host 级插件写操作及角色禁用工具仍需审批。"
+            } else {
+                "Auto-allows your personal non-privileged connectors/MCP and standard built-in tools; Bot computer/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host plugin write actions, and role-denied tools still require approval."
+            }
         }
         else -> if (isZh) {
             "遇到需审批操作时弹出审批卡等待人工确认（超时将安全跳过）。"
         } else {
             "Prompts with an approval card for gated actions (expires safely if unattended)."
+        }
+    }
+
+internal fun unattendedPolicyRiskWarning(isAdmin: Boolean, isZh: Boolean): String =
+    if (isAdmin) {
+        if (isZh) {
+            "高危选项：allow-all 会在无人值守期间自动放行全部需审批的工具与命令，请仅在可信任务中开启（不放开角色禁用工具如 message_agent）。"
+        } else {
+            "High risk: allow-all auto-approves all gated tools and commands during unattended runs. Enable only for trusted routines (role-denied tools like message_agent remain blocked)."
+        }
+    } else {
+        if (isZh) {
+            "提示：无人值守期间将自动放行你个人的非特权连接器/MCP 与常规内置工具。以下排除项仍需人工审批（不会自动放行）：Bot 电脑/沙盒/桌面自动化（box_*、await_shell、send_file、computer_*、cua_*、acp_*、oasis_*）、管理员共享连接器、Host 级全局插件写操作，以及角色禁用工具（如 message_agent）。"
+        } else {
+            "Note: Your personal non-privileged connectors/MCP and standard built-in tools will run without manual approval during unattended runs. Exclusions still requiring approval: Bot computer/sandbox/desktop automation (box_*, await_shell, send_file, computer_*, cua_*, acp_*, oasis_*), admin-shared connectors, Host global plugin write actions, and role-denied tools (e.g. message_agent)."
         }
     }
 
@@ -1007,6 +1037,7 @@ private fun RoutinesCrudContent(
                 onEdit = { editing = activeDetail },
                 onDelete = { pendingDelete = activeDetail },
                 onCopy = ::copyToClipboard,
+                isAdmin = isAdmin,
                 fillFullScreen = fillFullScreen
             )
         } else {
@@ -1973,7 +2004,7 @@ private fun RoutineEditorSheet(
                                 }
                             ) {
                                 Text(
-                                    text = unattendedPolicyLabel(policyKey, isZh),
+                                    text = unattendedPolicyLabel(policyKey, isZh, isAdmin),
                                     color = if (selected) {
                                         if (policyKey == "allow-all") colors.bgPaper else colors.accentText
                                     } else {
@@ -1987,7 +2018,7 @@ private fun RoutineEditorSheet(
                         }
                     }
                     Text(
-                        text = unattendedPolicyDescription(unattendedPolicy, isZh),
+                        text = unattendedPolicyDescription(unattendedPolicy, isZh, isAdmin),
                         color = colors.textMuted,
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp
@@ -2011,17 +2042,7 @@ private fun RoutineEditorSheet(
                                     modifier = Modifier.size(17.dp)
                                 )
                                 Text(
-                                    text = if (!isAdmin) {
-                                        tr(
-                                            "当前策略为 allow-all（仅管理员可修改此策略；如需更改请选择上方其他档位）。",
-                                            "Currently set to allow-all (admin-only; choose another policy above to change it)."
-                                        )
-                                    } else {
-                                        tr(
-                                            "高危选项：allow-all 会在无人值守期间自动放行全部需审批的工具与命令，请仅在可信任务中开启（不放开角色禁用工具如 message_agent）。",
-                                            "High risk: allow-all auto-approves all gated tools and commands during unattended runs. Enable only for trusted routines (role-denied tools like message_agent remain blocked)."
-                                        )
-                                    },
+                                    text = unattendedPolicyRiskWarning(isAdmin, isZh),
                                     color = colors.textPrimary,
                                     fontSize = 11.5.sp,
                                     lineHeight = 16.sp
@@ -2064,11 +2085,7 @@ private fun RoutineEditorSheet(
                             } else {
                                 ""
                             }
-                            val policyToSend = if (!isAdmin && unattendedPolicy == "allow-all") {
-                                null
-                            } else {
-                                unattendedPolicy
-                            }
+                            val policyToSend = unattendedPolicy
                             onSave(
                                 RoutineEditorPayload(
                                     name = name.trim(),

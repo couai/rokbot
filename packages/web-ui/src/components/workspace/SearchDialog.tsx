@@ -152,7 +152,7 @@ export const SearchDialog: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
   const agents = useRosterStore((s) => s.agents);
   const selectAgent = useRosterStore((s) => s.selectAgent);
-  const { runtime: pluginRuntime } = usePluginRuntime();
+  const { runtime: pluginRuntime } = usePluginRuntime(undefined, { trackLoading: false });
   const isDesktop = Boolean(getDesktopBridge());
   const isMember = isMemberAccount(activeAccount);
   const isAdmin = isAdminAccount(activeAccount);

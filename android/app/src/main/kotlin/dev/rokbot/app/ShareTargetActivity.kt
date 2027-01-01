@@ -41,6 +41,11 @@ import coil3.compose.AsyncImage
 import dev.rokbot.app.data.local.DraftAttachment
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.repo.ChatRepository
+import dev.rokbot.app.data.repo.MAX_ATTACHMENT_UPLOAD_BYTES
+import dev.rokbot.app.data.repo.isSafeExternalAttachmentUri
+import dev.rokbot.app.data.repo.readBoundedUriByteLength
+import dev.rokbot.app.data.repo.validateExternalAttachmentUri
+import dev.rokbot.app.data.repo.validateUploadSize
 import dev.rokbot.app.ui.components.*
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
@@ -55,9 +60,11 @@ import dev.rokbot.nativeapp.AppContextHolder
 import dev.rokbot.nativeapp.Localize
 import dev.rokbot.nativeapp.Storage
 import dev.rokbot.nativeapp.UiChrome
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 internal data class SharedPayload(
     val text: String,
@@ -68,7 +75,8 @@ internal data class SharedAttachmentMeta(
     val uri: Uri,
     val name: String,
     val size: Long,
-    val mimeType: String?
+    val mimeType: String?,
+    val stagedFile: File? = null
 ) {
     val isImage: Boolean
         get() {
@@ -144,43 +152,55 @@ class ShareTargetActivity : ComponentActivity() {
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun extractSharedPayload(intent: Intent?): SharedPayload {
-        if (intent == null) return SharedPayload("", emptyList())
-        val action = intent.action
-        var sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-            ?.takeIf { it.isNotBlank() }
-            ?: intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty()
+    private fun extractSharedPayload(intent: Intent?): SharedPayload =
+        extractSafeSharedPayload(this, intent)
+}
 
-        val unique = LinkedHashSet<Uri>()
-        if (Intent.ACTION_SEND == action) {
-            val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
-            }
-            if (uri != null) unique.add(uri)
-        } else if (Intent.ACTION_SEND_MULTIPLE == action) {
-            val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
-            }
-            uris?.forEach { unique.add(it) }
+@Suppress("DEPRECATION")
+internal fun extractSafeSharedPayload(context: android.content.Context, intent: Intent?): SharedPayload {
+    if (intent == null) return SharedPayload("", emptyList())
+    val action = intent.action
+    var sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        ?.takeIf { it.isNotBlank() }
+        ?: intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty()
+
+    val unique = LinkedHashSet<Uri>()
+    if (Intent.ACTION_SEND == action) {
+        val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
         }
-        val clip = intent.clipData
-        if (clip != null) {
-            for (i in 0 until clip.itemCount) {
-                val item = clip.getItemAt(i) ?: continue
-                if (item.uri != null) {
-                    unique.add(item.uri)
-                } else if (sharedText.isEmpty() && item.text != null) {
-                    sharedText = item.text.toString()
-                }
+        if (uri != null && isSafeExternalAttachmentUri(context, uri)) {
+            unique.add(uri)
+        }
+    } else if (Intent.ACTION_SEND_MULTIPLE == action) {
+        val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+        }
+        uris?.forEach { uri ->
+            if (isSafeExternalAttachmentUri(context, uri)) {
+                unique.add(uri)
             }
         }
-        return SharedPayload(text = sharedText, uris = unique.toList())
     }
+    val clip = intent.clipData
+    if (clip != null) {
+        for (i in 0 until clip.itemCount) {
+            val item = clip.getItemAt(i) ?: continue
+            val itemUri = item.uri
+            if (itemUri != null) {
+                if (isSafeExternalAttachmentUri(context, itemUri)) {
+                    unique.add(itemUri)
+                }
+            } else if (sharedText.isEmpty() && item.text != null) {
+                sharedText = item.text.toString()
+            }
+        }
+    }
+    return SharedPayload(text = sharedText, uris = unique.toList())
 }
 
 @Composable
@@ -216,11 +236,26 @@ private fun ShareTargetSheetScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val loadBotsErrMsg = tr("加载 Bot 列表失败", "Failed to load Bots")
     val sendFailedErrMsg = tr("发送失败，请重试", "Failed to send")
+    val latestAttachments by rememberUpdatedState(attachments)
+
+    fun cleanupStagedFiles(items: List<SharedAttachmentMeta> = latestAttachments) {
+        items.forEach { att ->
+            runCatching { att.stagedFile?.delete() }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            cleanupStagedFiles()
+        }
+    }
 
     LaunchedEffect(payload.uris) {
-        attachments = withContext(Dispatchers.IO) {
+        val resolved = withContext(Dispatchers.IO) {
             payload.uris.map { uri -> resolveSharedAttachmentMeta(context, uri) }
         }
+        cleanupStagedFiles()
+        attachments = resolved
     }
 
     LaunchedEffect(Unit) {
@@ -256,7 +291,12 @@ private fun ShareTargetSheetScreen(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isDarkSheet = colors.isDark
     ModalBottomSheet(
-        onDismissRequest = { if (!isSending) onDismiss() },
+        onDismissRequest = {
+            if (!isSending) {
+                cleanupStagedFiles()
+                onDismiss()
+            }
+        },
         sheetState = sheetState,
         containerColor = sand.surfaceElevated,
         shape = SquircleSheetShape(RokBotRadius.sheet)
@@ -293,7 +333,10 @@ private fun ShareTargetSheetScreen(
                 )
                 IconButton(
                     enabled = !isSending,
-                    onClick = onDismiss
+                    onClick = {
+                        cleanupStagedFiles()
+                        onDismiss()
+                    }
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -487,20 +530,30 @@ private fun ShareTargetSheetScreen(
                         runCatching {
                             val committedPaths = mutableListOf<String>()
                             val committedNames = mutableListOf<String>()
+                            val committedSizes = mutableListOf<Long>()
+                            attachments.forEach { att ->
+                                validateExternalAttachmentUri(context, att.uri)
+                                validateUploadSize(att.size)
+                            }
                             val total = attachments.size.coerceAtLeast(1)
                             attachments.forEachIndexed { idx, att ->
-                                val (path, name, _) = repository.uploadUriAttachment(selectedBotId, att.uri) { frac ->
+                                val (path, name, uploadedSize) = repository.uploadUriAttachment(
+                                    agentId = selectedBotId,
+                                    uri = att.uri,
+                                    stagedFile = att.stagedFile
+                                ) { frac ->
                                     uploadProgress = (idx + frac) / total.toFloat()
                                 }
                                 committedPaths.add(path)
                                 committedNames.add(name)
+                                committedSizes.add(uploadedSize)
                             }
                             uploadProgress = 1f
                             val draftAtts = attachments.mapIndexed { idx, att ->
                                 DraftAttachment(
                                     localUri = att.uri.toString(),
                                     name = committedNames.getOrElse(idx) { att.name },
-                                    size = att.size,
+                                    size = committedSizes.getOrElse(idx) { att.size },
                                     mimeType = att.mimeType,
                                     committedPath = committedPaths.getOrNull(idx)
                                 )
@@ -513,6 +566,7 @@ private fun ShareTargetSheetScreen(
                                 )
                             }
                         }.onSuccess {
+                            cleanupStagedFiles()
                             haptics.confirm()
                             Toast.makeText(
                                 context,
@@ -521,6 +575,7 @@ private fun ShareTargetSheetScreen(
                             ).show()
                             onSent(selectedBotId)
                         }.onFailure { err ->
+                            cleanupStagedFiles()
                             haptics.reject()
                             isSending = false
                             errorMessage = err.message ?: sendFailedErrMsg
@@ -601,24 +656,60 @@ private fun ShareBotRow(
     }
 }
 
-private fun resolveSharedAttachmentMeta(context: android.content.Context, uri: Uri): SharedAttachmentMeta {
+internal fun resolveSharedAttachmentMeta(context: android.content.Context, uri: Uri): SharedAttachmentMeta {
     val cr = context.contentResolver
     var name: String? = null
     var size = -1L
-    runCatching {
-        cr.query(uri, null, null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                if (nIdx >= 0) name = c.getString(nIdx)
-                if (sIdx >= 0 && !c.isNull(sIdx)) size = c.getLong(sIdx)
+    var stagedFile: File? = null
+    if (uri.scheme.equals("file", ignoreCase = true)) {
+        val file = uri.path?.let { File(it) }
+        if (file != null && file.isFile) {
+            name = file.name
+            size = file.length()
+        }
+    } else {
+        runCatching {
+            cr.query(uri, null, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nIdx >= 0) name = c.getString(nIdx)
+                    if (sIdx >= 0 && !c.isNull(sIdx)) size = c.getLong(sIdx)
+                }
             }
         }
-    }
-    if (size < 0L) {
-        runCatching {
-            cr.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                if (afd.length >= 0L) size = afd.length
+        if (size <= 0L) {
+            runCatching {
+                cr.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0L) size = afd.length
+                }
+            }
+        }
+        if (size <= 0L && isSafeExternalAttachmentUri(context, uri)) {
+            var temp: File? = null
+            try {
+                temp = File.createTempFile("rokbot_share_stage_", ".tmp", context.cacheDir)
+                val measured = readBoundedUriByteLength(
+                    context = context,
+                    uri = uri,
+                    destFile = temp,
+                    maxBytes = MAX_ATTACHMENT_UPLOAD_BYTES
+                )
+                if (measured > 0L) {
+                    stagedFile = temp
+                    temp = null
+                    size = measured
+                } else {
+                    size = 0L
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: IllegalArgumentException) {
+                size = MAX_ATTACHMENT_UPLOAD_BYTES + 1L
+            } catch (_: Throwable) {
+                size = 0L
+            } finally {
+                runCatching { temp?.delete() }
             }
         }
     }
@@ -633,7 +724,13 @@ private fun resolveSharedAttachmentMeta(context: android.content.Context, uri: U
             resolvedName = "$resolvedName.$ext"
         }
     }
-    return SharedAttachmentMeta(uri = uri, name = resolvedName, size = size.coerceAtLeast(0L), mimeType = mime)
+    return SharedAttachmentMeta(
+        uri = uri,
+        name = resolvedName,
+        size = size.coerceAtLeast(0L),
+        mimeType = mime,
+        stagedFile = stagedFile
+    )
 }
 
 private fun formatShareSize(bytes: Long): String {

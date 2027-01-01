@@ -168,6 +168,22 @@ private enum class TurnReplayState { IDLE, LOADING, PLAYING, ERROR }
 
 private val voiceCallDetailCache = ConcurrentHashMap<String, VoiceCallRecord>()
 
+internal fun buildVoiceCallDetailCacheKey(hostKey: String, agentId: String, callId: String): String {
+    val cleanHost = hostKey.trim().ifEmpty { "default" }
+    return "$cleanHost|$agentId|$callId"
+}
+
+internal fun clearVoiceCallDetailCache() {
+    voiceCallDetailCache.clear()
+}
+
+internal fun putVoiceCallDetailCacheForTest(hostKey: String, agentId: String, callId: String, record: VoiceCallRecord) {
+    voiceCallDetailCache[buildVoiceCallDetailCacheKey(hostKey, agentId, callId)] = record
+}
+
+internal fun getVoiceCallDetailCacheForTest(hostKey: String, agentId: String, callId: String): VoiceCallRecord? =
+    voiceCallDetailCache[buildVoiceCallDetailCacheKey(hostKey, agentId, callId)]
+
 /**
  * Playable Voice Call transcript bottom sheet:
  *  - Shows every recorded turn (`user` / `assistant`) as a selectable bubble
@@ -192,11 +208,14 @@ fun VoiceCallTranscriptSheet(
     val botTint = LocalBotTint.current
     val accent = if (botTint.enabled) botTint.strong else colors.blueAccent
 
-    val cacheKey = remember(agentId, receipt.callId) { "$agentId:${receipt.callId}" }
+    val hostKey = runCatching { repository.api.currentHostStorageKey() }.getOrDefault("default")
+    val cacheKey = remember(hostKey, agentId, receipt.callId) {
+        buildVoiceCallDetailCacheKey(hostKey, agentId, receipt.callId)
+    }
     var fetchedRecord by remember(cacheKey) { mutableStateOf(voiceCallDetailCache[cacheKey]) }
     var isLoadingTurns by remember(cacheKey) { mutableStateOf(false) }
 
-    LaunchedEffect(agentId, receipt.callId) {
+    LaunchedEffect(cacheKey) {
         val currentTurnsCount = fetchedRecord?.turns?.takeIf { it.size > receipt.turns.size }?.size ?: receipt.turns.size
         val needsFetch = receipt.callId.isNotBlank() &&
             (receipt.turnCount == null || receipt.turnCount > 0) &&

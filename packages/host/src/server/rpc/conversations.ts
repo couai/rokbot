@@ -196,7 +196,7 @@ function buildCarryOverTopicSummary(db: HostDatabase, agentId: string): string |
   return null;
 }
 
-function hardClearConversation({ deps, id, auth, rec, slim }: {
+async function hardClearConversation({ deps, id, auth, rec, slim }: {
   deps: RpcCall['deps'];
   id: string;
   auth: RpcCall['auth'];
@@ -215,11 +215,11 @@ function hardClearConversation({ deps, id, auth, rec, slim }: {
     );
   }
   deps.bus.publish('transcript', { type: 'snapshot', activeAgentId: id, entries: [] }, { ownerUserId: rec.ownerUserId, agentId: id });
-  deps.bus.publish('agent-upserted', { activeAgentId: id, agent: deps.db.toAgentSummary(deps.db.getAgentRecord(id)!, slim) }, { ownerUserId: rec.ownerUserId, agentId: id });
+  deps.bus.publish('agent-upserted', { activeAgentId: id, agent: await deps.db.toAgentSummaryAsync(deps.db.getAgentRecord(id)!, slim) }, { ownerUserId: rec.ownerUserId, agentId: id });
   return { ok: true, hardDeleted: true, topicEpoch: 0 };
 }
 
-export function startFreshConversation({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function startFreshConversation({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const id = str(args, 'id', method, { min: 1 });
   const carrySummary = optBool(args, 'carrySummary', method) === true;
   const hardDelete = optBool(args, 'hardDelete', method) === true;
@@ -237,6 +237,9 @@ export function startFreshConversation({ deps, method, args, auth, slim }: RpcCa
     ...(title ? { title } : {}),
   });
   deps.kernel.resetAgentRuntime(id, { topicReset: true });
+  if (archived.archived) {
+    void deps.kernel.memoryExtractor?.flushArchivedTopic?.(id, archived.previousEpoch)?.catch(() => {});
+  }
   deps.db.updateAgentFields(id, { awaitingUserResponse: null, hasUnread: false, unreadCount: 0 });
   const readAct = deps.db.markAgentActivityRead(auth.user.id, id, { includeApprovals: true });
   if (readAct > 0) {
@@ -248,7 +251,7 @@ export function startFreshConversation({ deps, method, args, auth, slim }: RpcCa
   }
   const entries = deps.db.getTranscriptWindowForDisplay(id, undefined, 120).entries;
   deps.bus.publish('transcript', { type: 'snapshot', activeAgentId: id, entries }, { ownerUserId: rec.ownerUserId, agentId: id });
-  deps.bus.publish('agent-upserted', { activeAgentId: id, agent: deps.db.toAgentSummary(deps.db.getAgentRecord(id)!, slim) }, { ownerUserId: rec.ownerUserId, agentId: id });
+  deps.bus.publish('agent-upserted', { activeAgentId: id, agent: await deps.db.toAgentSummaryAsync(deps.db.getAgentRecord(id)!, slim) }, { ownerUserId: rec.ownerUserId, agentId: id });
   return {
     ok: true,
     archived: archived.archived,
@@ -260,7 +263,7 @@ export function startFreshConversation({ deps, method, args, auth, slim }: RpcCa
   };
 }
 
-export function clearConversationHistory({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function clearConversationHistory({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const id = optStr(args, 'id', method) ?? str(args, 'agentId', method, { min: 1 });
   const rec = deps.auth.assertAgentAccess(auth, id);
   deps.kernel.interruptAgentRun(id, { discardSteers: true });
@@ -320,7 +323,7 @@ export async function rollBackConversation({ deps, method, args, auth, slim }: R
   deps.bus.publish('transcript', { type: 'snapshot', activeAgentId: id, entries }, { ownerUserId: rec.ownerUserId, agentId: id });
   deps.bus.publish(
     'agent-upserted',
-    { activeAgentId: id, agent: deps.db.toAgentSummary(updatedRec, slim) },
+    { activeAgentId: id, agent: await deps.db.toAgentSummaryAsync(updatedRec, slim) },
     { ownerUserId: updatedRec.ownerUserId, agentId: id },
   );
   return { ok: true, id, toEntryId, branchedIds, ...(fileRollback ? { fileRollback } : {}) };

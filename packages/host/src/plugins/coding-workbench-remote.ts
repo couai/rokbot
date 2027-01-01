@@ -489,11 +489,14 @@ export async function fetchWorkbenchHealth(
   }
 }
 
+const DIRECT_UPSTREAM_TIMEOUT_MS = 30_000;
+
 export interface CodingWorkbenchHttpDeps {
   db: HostDatabase;
   engine: RemotePluginHost;
   bus: EventBus;
   runtime?: CodingWorkbenchRuntimeContext;
+  upstreamTimeoutMs?: number;
 }
 
 function checkWorkbenchAuth(
@@ -700,8 +703,10 @@ export async function handleCodingWorkbenchHttp(
   // Direct HTTP upstream proxy (admin-configured upstreamUrl)
   const u = new URL(upstreamPath, (target as Extract<WorkbenchResolvedTarget, { kind: 'http' }>).url);
   const mod = u.protocol === 'https:' ? https : http;
+  const timeoutMs = deps.upstreamTimeoutMs ?? DIRECT_UPSTREAM_TIMEOUT_MS;
   await new Promise<void>((resolve) => {
     let settled = false;
+    let timedOut = false;
     let upstreamRes: http.IncomingMessage | null = null;
     const finish = () => {
       if (settled) return;
@@ -740,6 +745,8 @@ export async function handleCodingWorkbenchHttp(
           outHeaders['cache-control'] = 'no-cache, no-transform';
           outHeaders['x-accel-buffering'] = 'no';
           res.setTimeout?.(0);
+          pReq.setTimeout(0);
+          pRes.setTimeout?.(0);
         }
         if (!res.headersSent) {
           res.writeHead(pRes.statusCode ?? 200, outHeaders);
@@ -750,6 +757,10 @@ export async function handleCodingWorkbenchHttp(
         pRes.on('close', finish);
         pRes.on('error', (err) => {
           cleanupUpstream();
+          if (timedOut) {
+            finish();
+            return;
+          }
           if (!res.headersSent) {
             res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
             res.end(JSON.stringify({ ok: false, error: err.message }));
@@ -760,8 +771,23 @@ export async function handleCodingWorkbenchHttp(
         });
       },
     );
+    pReq.setTimeout(timeoutMs, () => {
+      timedOut = true;
+      if (!res.headersSent) {
+        res.writeHead(504, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'coding-workbench upstream timed out' }));
+      } else if (!res.writableEnded) {
+        res.destroy(new Error('coding-workbench upstream timed out'));
+      }
+      cleanupUpstream();
+      finish();
+    });
     pReq.on('error', (err) => {
       cleanupUpstream();
+      if (timedOut) {
+        finish();
+        return;
+      }
       if (!res.headersSent) {
         res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ ok: false, error: err.message }));
@@ -789,13 +815,13 @@ export async function handleCodingWorkbenchHttp(
   return true;
 }
 
-export function handleCodingWorkbenchUpgrade(
+export async function handleCodingWorkbenchUpgrade(
   req: IncomingMessage,
   socket: Duplex,
   head: Buffer,
   url: URL,
-  deps: CodingWorkbenchHttpDeps & { authenticate: (r: IncomingMessage) => AuthContext | null },
-): boolean {
+  deps: CodingWorkbenchHttpDeps & { authenticate: (r: IncomingMessage) => Promise<AuthContext | null> | AuthContext | null },
+): Promise<boolean> {
   if (!url.pathname.startsWith(`${CODING_WORKBENCH_MOUNT_PREFIX}/`)) return false;
   const plugin = deps.engine.getInstalled(CODING_WORKBENCH_PLUGIN_ID);
   if (!plugin || !plugin.enabled) {
@@ -803,7 +829,7 @@ export function handleCodingWorkbenchUpgrade(
     socket.destroy();
     return true;
   }
-  const auth = deps.authenticate(req);
+  const auth = await deps.authenticate(req);
   const authCheck = checkWorkbenchAuth(req, url, auth, deps);
   if (!authCheck.ok) {
     socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');

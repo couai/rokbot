@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -32,6 +33,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.rokbot.app.data.model.CanvasItem
 import dev.rokbot.app.data.repo.ChatRepository
+import dev.rokbot.app.ui.chat.stripUnsafeHtmlHeadTags
 import dev.rokbot.app.ui.components.CircleIconButton
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
 import dev.rokbot.app.ui.components.selectEffectiveHttpGatewayUrl
@@ -45,17 +47,59 @@ import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
 import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.launch
+import java.io.ByteArrayInputStream
 import java.util.Locale
+
+internal const val CANVAS_SANDBOX_BASE_URL = "https://canvas.rokbot.invalid/"
+private val CANVAS_SCRIPT_NONCE_REGEX = Regex("""<script\s+nonce="([A-Za-z0-9+/=]{8,64})">""")
+private val CANVAS_HEAD_OPEN_REGEX = Regex("""<head(?:\s[^>]*)?>""", RegexOption.IGNORE_CASE)
+
+internal fun injectCanvasSandboxCsp(rawHtml: String, extraHeadHtml: String = ""): String {
+    val sanitized = stripUnsafeHtmlHeadTags(rawHtml)
+    val nonceMatch = CANVAS_SCRIPT_NONCE_REGEX.find(sanitized)
+    val scriptSrc = if (nonceMatch != null) "'nonce-${nonceMatch.groupValues[1]}'" else "'unsafe-inline'"
+    val csp = "default-src 'none'; script-src $scriptSrc; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; " +
+        "font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'"
+    val cspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"$csp\">"
+    val injection = "$cspMeta$extraHeadHtml"
+    val headMatch = CANVAS_HEAD_OPEN_REGEX.find(sanitized)
+    return if (headMatch != null) {
+        val insertAt = headMatch.range.last + 1
+        sanitized.substring(0, insertAt) + injection + sanitized.substring(insertAt)
+    } else {
+        "$injection$sanitized"
+    }
+}
+
+internal fun wrapCanvasSandboxedHtml(rawHtml: String, isDark: Boolean): String {
+    val themeCss = if (isDark) {
+        "<style>:root{color-scheme:dark;}body{background:#141414;color:#f5f5f7;}</style>"
+    } else {
+        "<style>:root{color-scheme:light;}body{background:#fcfcfc;color:#141414;}</style>"
+    }
+    return injectCanvasSandboxCsp(rawHtml, themeCss)
+}
+
+internal fun isAllowedInlineCanvasResourceUrl(url: String?): Boolean {
+    val trimmed = url?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    val lower = trimmed.lowercase(Locale.US)
+    return lower.startsWith("about:") || lower.startsWith("data:")
+}
 
 internal fun isValidCanvasAppUrl(url: String?): Boolean = isValidHttpOrHttpsPanelUrl(url)
 
 internal fun isAllowedCanvasNavigation(
     targetUrl: String?,
     gatewayOrigin: String?,
-    initialAppUrl: String?
+    initialAppUrl: String?,
+    isInlineHtml: Boolean = false
 ): Boolean {
     val trimmed = targetUrl?.trim().orEmpty()
     if (trimmed.isEmpty()) return false
+    if (isInlineHtml) {
+        return isAllowedInlineCanvasResourceUrl(trimmed)
+    }
     if (trimmed.equals("about:blank", ignoreCase = true)) return true
     if (!isValidCanvasAppUrl(trimmed)) return false
 
@@ -334,12 +378,14 @@ fun CanvasScreen(
                 canvas != null -> {
                     val cur = canvas!!
                     val isDark = colors.isDark
+                    val isInlineHtml = cur.html.isNotBlank()
                     val themedAppUrl = cur.appUrl
                         ?.takeIf { it.isNotBlank() }
                         ?.let { appendCanvasThemeQuery(it, isDark) }
                         ?.takeIf { isValidCanvasAppUrl(it) }
                     val latestGatewayOrigin by rememberUpdatedState(effectiveGateway.takeIf { it.isNotBlank() })
-                    val latestInitialAppUrl by rememberUpdatedState(if (cur.html.isNotBlank()) null else themedAppUrl)
+                    val latestInitialAppUrl by rememberUpdatedState(if (isInlineHtml) null else themedAppUrl)
+                    val latestIsInlineHtml by rememberUpdatedState(isInlineHtml)
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
@@ -347,27 +393,49 @@ fun CanvasScreen(
                                 settings.apply {
                                     javaScriptEnabled = true
                                     domStorageEnabled = false
+                                    databaseEnabled = false
                                     allowFileAccess = false
                                     allowContentAccess = false
                                     @Suppress("DEPRECATION")
                                     allowFileAccessFromFileURLs = false
                                     @Suppress("DEPRECATION")
                                     allowUniversalAccessFromFileURLs = false
+                                    setGeolocationEnabled(false)
+                                    setSupportMultipleWindows(false)
+                                    javaScriptCanOpenWindowsAutomatically = false
                                     mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                    blockNetworkLoads = latestIsInlineHtml
                                     builtInZoomControls = true
                                     displayZoomControls = false
                                     textZoom = textZoomPct
                                 }
-                                CookieManager.getInstance().setAcceptCookie(true)
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                                 webViewClient = object : WebViewClient() {
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): WebResourceResponse? {
+                                        if (!latestIsInlineHtml) {
+                                            return super.shouldInterceptRequest(view, request)
+                                        }
+                                        val reqUrl = request?.url?.toString()
+                                        if (isAllowedInlineCanvasResourceUrl(reqUrl)) return null
+                                        return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                                    }
+
                                     override fun shouldOverrideUrlLoading(
                                         view: WebView?,
                                         request: WebResourceRequest?
                                     ): Boolean {
                                         val uri = request?.url ?: return true
                                         val reqUrl = uri.toString()
-                                        if (isAllowedCanvasNavigation(reqUrl, latestGatewayOrigin, latestInitialAppUrl)) {
+                                        if (isAllowedCanvasNavigation(
+                                                reqUrl,
+                                                latestGatewayOrigin,
+                                                latestInitialAppUrl,
+                                                isInlineHtml = latestIsInlineHtml
+                                            )
+                                        ) {
                                             return false
                                         }
                                         val scheme = uri.scheme?.lowercase(Locale.US)
@@ -393,18 +461,16 @@ fun CanvasScreen(
                         },
                         update = { webView ->
                             webView.settings.textZoom = textZoomPct
-                            val tagKey = "${cur.id}:$isDark:$reloadNonce:${cur.updatedAtMs}"
+                            webView.settings.blockNetworkLoads = isInlineHtml
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+                            val tagKey = "${cur.id}:$isDark:$reloadNonce:${cur.updatedAtMs}:$isInlineHtml"
                             if (webView.tag != tagKey) {
                                 webView.tag = tagKey
-                                if (cur.html.isNotBlank()) {
-                                    val themeCss = if (isDark) {
-                                        "<style>:root{color-scheme:dark;}body{background:#141414;color:#f5f5f7;}</style>"
-                                    } else {
-                                        "<style>:root{color-scheme:light;}body{background:#fcfcfc;color:#141414;}</style>"
-                                    }
+                                if (isInlineHtml) {
+                                    val sandboxedHtml = wrapCanvasSandboxedHtml(cur.html, isDark)
                                     webView.loadDataWithBaseURL(
-                                        effectiveGateway.ifBlank { "https://rokbot.local/" },
-                                        "$themeCss${cur.html}",
+                                        CANVAS_SANDBOX_BASE_URL,
+                                        sandboxedHtml,
                                         "text/html",
                                         "utf-8",
                                         null
@@ -418,6 +484,13 @@ fun CanvasScreen(
                                     }
                                 }
                             }
+                        },
+                        onRelease = { wv ->
+                            if (webViewRef.value === wv) {
+                                webViewRef.value = null
+                            }
+                            wv.stopLoading()
+                            wv.destroy()
                         }
                     )
                 }

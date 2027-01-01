@@ -1427,12 +1427,14 @@ function flushDeltaBuffer(): void {
         flushImmediatelyAgents.add(item.agentId);
       }
       const entryId = item.entry.id;
-      if (item.type === 'updated' && entryId) {
+      if (entryId) {
         const key = `t:${item.agentId}:${entryId}`;
         const prevIdx = lastIndexByKey.get(key);
         if (prevIdx !== undefined && batch[prevIdx]?.kind === 'transcript') {
-          batch[prevIdx] = item;
-          continue;
+          if (item.type === 'updated' || item.type === 'appended') {
+            batch[prevIdx] = item;
+            continue;
+          }
         }
         lastIndexByKey.set(key, batch.length);
       }
@@ -1473,7 +1475,15 @@ function flushDeltaBuffer(): void {
           nextOptimistic[item.agentId] = optList.filter((o) => !shouldReconcileOptimisticMessage(o, norm));
         }
 
-        const idx = norm.id ? current.findIndex((e) => e.id === norm.id) : -1;
+        let idx = -1;
+        if (norm.id) {
+          for (let i = current.length - 1; i >= 0; i -= 1) {
+            if (current[i]!.id === norm.id) {
+              idx = i;
+              break;
+            }
+          }
+        }
         let nextList: TolerantTranscriptEntry[];
         if (idx >= 0) {
           const copy = [...current];
@@ -1481,26 +1491,6 @@ function flushDeltaBuffer(): void {
           nextList = copy;
         } else {
           nextList = mergeTranscriptEntries(current, [norm], 'upsert');
-        }
-        const normRec = norm as { role?: string; isStreaming?: boolean; streaming?: boolean };
-        const shouldClearReasoningStream =
-          norm.kind === 'turn-ended' ||
-          ((norm.kind === 'message' || norm.kind === 'send-message' || norm.kind === 'agent-message') &&
-            normRec.role !== 'user' &&
-            normRec.isStreaming !== true &&
-            normRec.streaming !== true);
-        if (shouldClearReasoningStream) {
-          let anyCleared = false;
-          const cleared = nextList.map((e) => {
-            if (e.kind !== 'reasoning') return e;
-            const r = e as { isStreaming?: boolean; streaming?: boolean };
-            if (r.isStreaming === true || r.streaming === true) {
-              anyCleared = true;
-              return { ...e, isStreaming: false, streaming: false } as TolerantTranscriptEntry;
-            }
-            return e;
-          });
-          if (anyCleared) nextList = cleared;
         }
         nextByAgent[item.agentId] = nextList;
       } else if (item.kind === 'reasoning') {
@@ -2155,10 +2145,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const localNow = get().draftByAgent[agentId]?.text?.trim() ?? '';
       if (!cachedDraft?.text?.trim() && !localNow && typeof api.getAgentDraft === 'function') {
         setTimeout(() => {
-          if (useRosterStore.getState().selectedAgentId !== agentId) return;
+          if (
+            useRosterStore.getState().selectedAgentId !== agentId ||
+            chatRuntimeGeneration !== capturedGeneration ||
+            (useSessionStore.getState().activeAccount?.id ?? null) !== capturedAccountId
+          ) {
+            return;
+          }
           void api
             .getAgentDraft(agentId)
             .then((remote) => {
+              if (
+                useRosterStore.getState().selectedAgentId !== agentId ||
+                chatRuntimeGeneration !== capturedGeneration ||
+                (useSessionStore.getState().activeAccount?.id ?? null) !== capturedAccountId
+              ) {
+                return;
+              }
               const remoteText = typeof remote?.text === 'string' ? remote.text : '';
               const remoteReplyTo = typeof remote?.replyTo === 'string' && remote.replyTo.trim()
                 ? remote.replyTo.trim()
@@ -2346,8 +2349,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const entries = normaliseTranscript(rawEntries).filter(
       (e) => !HIDDEN_TRANSCRIPT_KINDS.has(e.kind as string),
     );
+    transcriptMutationSeq += 1;
+    const nextIds = new Set<string>();
+    for (const e of entries) {
+      if (e.id) {
+        nextIds.add(e.id);
+        bumpEntryRev(agentId, e.id);
+      }
+    }
     useSessionStore.getState().cache?.writeTranscriptTail(agentId, entries);
     set((s) => {
+      const prevEntries = s.entriesByAgent[agentId] ?? [];
+      const removedIds = prevEntries
+        .map((e) => e.id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0 && !nextIds.has(id));
+      if (removedIds.length > 0) {
+        bumpRemovedRev(agentId, removedIds);
+      }
       const prevOpt = s.optimisticByAgent[agentId] ?? [];
       const serverEntries = entries.filter((e) => !e.id?.startsWith('local-'));
       const nextOpt = prevOpt.filter(

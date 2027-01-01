@@ -46,7 +46,9 @@ export function createWorkerToolStep(
     isReadOnly: (tc) =>
       !excludedTools.has(tc.name) &&
       !isToolDeniedByRolePolicy(tc.name, effectiveRole, params.automationRun, tc.arguments) &&
-      deps.tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId: params.userId }),
+      (typeof deps.tools.isTrustedReadOnlyTool === 'function'
+        ? deps.tools.isTrustedReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId: params.userId })
+        : deps.tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments)),
   });
   const discardAll = () => prefetcher.discardAll();
 
@@ -108,9 +110,12 @@ export function createWorkerToolStep(
       startedAtMs: Date.now(),
     });
     deps.syncActiveProgress(conv.id, { publish: true });
-    const readOnly = deps.tools.isReadOnlyTool(speaker.id, tc.name, effectiveArgs, {
-      userId: params.userId,
-    });
+    const readOnly =
+      typeof deps.tools.isTrustedReadOnlyTool === 'function'
+        ? deps.tools.isTrustedReadOnlyTool(speaker.id, tc.name, effectiveArgs, {
+            userId: params.userId,
+          })
+        : deps.tools.isReadOnlyTool(speaker.id, tc.name, effectiveArgs);
     const result = readOnly
       ? await (prefetcher.take(tc.id) ?? executeApproved(tc, effectiveArgs))
       : await journaledToolResult(deps.toolJournal.run<ToolExecutionResult>({

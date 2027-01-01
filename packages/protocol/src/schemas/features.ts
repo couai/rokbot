@@ -93,14 +93,14 @@ export type CanvasDetailResponse = z.infer<typeof CanvasDetailResponseSchema>;
 export const CreateCanvasRequestSchema = z.object({
   agentId: z.string().min(1),
   title: z.string().min(1).max(200),
-  html: z.string(),
+  html: z.string().max(4 * 1024 * 1024),
   visibility: CanvasVisibilitySchema.optional(),
 });
 export type CreateCanvasRequest = z.infer<typeof CreateCanvasRequestSchema>;
 
 export const UpdateCanvasRequestSchema = z.object({
   title: z.string().min(1).max(200).optional(),
-  html: z.string().optional(),
+  html: z.string().max(4 * 1024 * 1024).optional(),
 });
 export type UpdateCanvasRequest = z.infer<typeof UpdateCanvasRequestSchema>;
 
@@ -168,14 +168,14 @@ export type LibraryDocDetailResponse = z.infer<typeof LibraryDocDetailResponseSc
 export const CreateLibraryDocRequestSchema = z.object({
   agentId: z.string().min(1),
   title: z.string().min(1).max(200),
-  content: z.string(),
+  content: z.string().max(2 * 1024 * 1024),
   format: z.string().optional(),
 });
 export type CreateLibraryDocRequest = z.infer<typeof CreateLibraryDocRequestSchema>;
 
 export const UpdateLibraryDocRequestSchema = z.object({
   title: z.string().min(1).max(200).optional(),
-  content: z.string().optional(),
+  content: z.string().max(2 * 1024 * 1024).optional(),
   format: z.string().optional(),
 });
 export type UpdateLibraryDocRequest = z.infer<typeof UpdateLibraryDocRequestSchema>;
@@ -204,11 +204,11 @@ export const LibraryLinksResponseSchema = z.object({
 export type LibraryLinksResponse = z.infer<typeof LibraryLinksResponseSchema>;
 
 export const CreateLibraryLinkRequestSchema = z.object({
-  agentId: z.string().min(1),
-  url: z.string().min(1).max(2048),
-  title: z.string().optional(),
-  description: z.string().optional(),
-  sourceEntryId: z.string().optional(),
+  agentId: z.string().min(1).max(256),
+  url: z.string().trim().min(1).max(2048).pipe(httpUrlSchema),
+  title: z.string().max(500).optional(),
+  description: z.string().max(2000).optional(),
+  sourceEntryId: z.string().max(256).optional(),
 });
 export type CreateLibraryLinkRequest = z.infer<typeof CreateLibraryLinkRequestSchema>;
 
@@ -270,7 +270,7 @@ export const LinkPreviewSchema = z.object({
 export type LinkPreview = z.infer<typeof LinkPreviewSchema>;
 
 export const LinkPreviewRequestSchema = z.object({
-  url: z.string().min(1).max(2048),
+  url: z.string().trim().min(1).max(2048).pipe(httpUrlSchema),
   cacheOnly: z.boolean().optional(),
   beforeHover: z.boolean().optional(),
 });
@@ -526,7 +526,7 @@ export type VoicePreferenceResponse = z.infer<typeof VoicePreferenceResponseSche
 export const VoiceReplayRequestSchema = z.object({
   agentId: z.string().min(1),
   speaker: z.enum(['user', 'assistant']),
-  text: z.string().min(1),
+  text: z.string().min(1).max(64 * 1024),
   voice: VoicePreferenceSchema.optional(),
   callId: z.string().optional(),
 });
@@ -569,15 +569,15 @@ export const VoiceCallRecordSchema = z.object({
 export type VoiceCallRecord = z.infer<typeof VoiceCallRecordSchema>;
 
 export const RecordVoiceCallRequestSchema = z.object({
-  id: z.string().min(1).optional(),
-  agentId: z.string().min(1).optional(),
-  callId: z.string().min(1).optional(),
-  startedAtMs: z.number(),
-  endedAtMs: z.number().optional(),
-  durationMs: z.number().nonnegative().optional(),
-  turns: z.array(z.record(z.string(), z.unknown())).optional(),
-  summary: z.string().optional(),
-  audioBase64: z.string().optional(),
+  id: z.string().min(1).max(256).optional(),
+  agentId: z.string().min(1).max(256).optional(),
+  callId: z.string().min(1).max(256).optional(),
+  startedAtMs: z.number().nonnegative().finite(),
+  endedAtMs: z.number().nonnegative().finite().optional(),
+  durationMs: z.number().nonnegative().finite().optional(),
+  turns: z.array(z.record(z.string(), z.unknown())).max(5000).optional(),
+  summary: z.string().max(32 * 1024).optional(),
+  audioBase64: z.string().max(26 * 1024 * 1024).optional(),
 }).passthrough();
 export type RecordVoiceCallRequest = z.infer<typeof RecordVoiceCallRequestSchema>;
 
@@ -634,7 +634,7 @@ export const VoiceStatusResponseSchema = z.object({
 export type VoiceStatusResponse = z.infer<typeof VoiceStatusResponseSchema>;
 
 export const VoiceTranscriptionRequestSchema = z.object({
-  audioBase64: z.string().min(1),
+  audioBase64: z.string().min(1).max(26 * 1024 * 1024),
   mimeType: z.string().optional(),
   language: z.string().optional(),
 });
@@ -759,18 +759,18 @@ export type VoiceRealtimeServerEvent = z.infer<typeof VoiceRealtimeServerEventSc
 export const UploadAttachmentRequestSchema = z.object({
   agentId: z.string().min(1),
   filename: z.string().min(1).max(220),
-  bytesBase64: z.string().min(1),
+  bytesBase64: z.string().min(1).max(40 * 1024 * 1024),
 });
 export type UploadAttachmentRequest = z.infer<typeof UploadAttachmentRequestSchema>;
 
 export const UploadAttachmentChunkRequestSchema = z.object({
-  agentId: z.string().min(1),
-  uploadId: z.string().min(1),
+  agentId: z.string().min(1).max(256),
+  uploadId: z.string().min(1).max(256),
   filename: z.string().min(1).max(220),
-  offset: z.number().int().nonnegative(),
-  totalSize: z.number().int().positive(),
-  bytesBase64: z.string().min(1),
-});
+  offset: z.number().int().nonnegative().max(1024 * 1024 * 1024),
+  totalSize: z.number().int().positive().max(1024 * 1024 * 1024),
+  bytesBase64: z.string().min(1).max(40 * 1024 * 1024),
+}).refine((v) => v.offset <= v.totalSize, 'offset must not exceed totalSize');
 export type UploadAttachmentChunkRequest = z.infer<typeof UploadAttachmentChunkRequestSchema>;
 
 export const LibraryFileSchema = z.object({
@@ -871,28 +871,28 @@ export const SuggestionsResponseSchema = z.object({
 export type SuggestionsResponse = z.infer<typeof SuggestionsResponseSchema>;
 
 export const SuggestionQuoteInputSchema = z.union([
-  z.string(),
+  z.string().max(4000),
   z
     .object({
-      id: z.string().optional(),
-      text: z.string().optional(),
-      excerpt: z.string().optional(),
+      id: z.string().max(256).optional(),
+      text: z.string().max(4000).optional(),
+      excerpt: z.string().max(4000).optional(),
     })
     .passthrough(),
 ]);
 
 export const SuggestionsRequestSchema = z.object({
-  agentId: z.string().min(1),
-  lastEntryId: z.string().optional(),
-  locale: z.string().optional(),
-  requestId: z.string().optional(),
+  agentId: z.string().min(1).max(256),
+  lastEntryId: z.string().max(256).optional(),
+  locale: z.string().max(32).optional(),
+  requestId: z.string().max(256).optional(),
   prefetch: z.boolean().optional(),
   allowStale: z.boolean().optional(),
   refresh: z.boolean().optional(),
   force: z.boolean().optional(),
-  excludeSuggestions: z.array(z.string()).optional(),
-  quotes: z.array(SuggestionQuoteInputSchema).optional(),
-  recentMessages: z.array(z.record(z.string(), z.unknown())).optional(),
+  excludeSuggestions: z.array(z.string().max(500)).max(32).optional(),
+  quotes: z.array(SuggestionQuoteInputSchema).max(32).optional(),
+  recentMessages: z.array(z.record(z.string(), z.unknown())).max(64).optional(),
 }).passthrough();
 export type SuggestionsRequest = z.infer<typeof SuggestionsRequestSchema>;
 

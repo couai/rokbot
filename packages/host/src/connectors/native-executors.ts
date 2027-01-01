@@ -227,19 +227,20 @@ async function fetchJsonSafe(
     throwScrubbedFetchError(err, secrets);
   }
   let resp: Response;
+  let text: string;
   try {
     resp = await fetchFn(safeUrl.toString(), {
       ...init,
       redirect: 'error',
       signal: combineRequestSignal(init.signal ?? undefined),
     });
+    ({ text } = await readBoundedResponseText(resp, MAX_RAW_RESPONSE_BYTES, {
+      throwOnExceed: false,
+      label: 'Connector HTTP response',
+    }));
   } catch (err) {
     throwScrubbedFetchError(err, secrets);
   }
-  const { text } = await readBoundedResponseText(resp, MAX_RAW_RESPONSE_BYTES, {
-    throwOnExceed: false,
-    label: 'Connector HTTP response',
-  });
   let data: unknown = null;
   try {
     data = text ? JSON.parse(text) : null;
@@ -651,6 +652,75 @@ export async function executeNativeConnectorTool(params: {
 
 /* ------------------ Declarative Plugin HTTP Actions ------------------ */
 
+const TEMPLATE_PLACEHOLDER_RE = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
+
+function hasHeaderCaseInsensitive(headers: Record<string, string>, name: string): boolean {
+  const lower = name.toLowerCase();
+  return Object.keys(headers).some((k) => k.toLowerCase() === lower);
+}
+
+function setHeaderCaseInsensitive(headers: Record<string, string>, name: string, value: string): void {
+  const lower = name.toLowerCase();
+  for (const existingKey of Object.keys(headers)) {
+    if (existingKey.toLowerCase() === lower) {
+      delete headers[existingKey];
+    }
+  }
+  headers[name] = value;
+}
+
+function collectTemplateConfigSecrets(
+  node: unknown,
+  config: Record<string, unknown>,
+  secrets: Set<string>,
+): boolean {
+  let usedNonBaseConfig = false;
+  if (typeof node === 'string') {
+    for (const match of node.matchAll(TEMPLATE_PLACEHOLDER_RE)) {
+      const key = match[1];
+      if (!key || !key.startsWith('config.')) continue;
+      const cfgKey = key.slice(7);
+      if (cfgKey === 'baseUrl') continue;
+      usedNonBaseConfig = true;
+      const val = config[cfgKey];
+      if (val !== undefined && val !== null) {
+        const str = String(val).trim();
+        if (str) secrets.add(str);
+      }
+    }
+    return usedNonBaseConfig;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (collectTemplateConfigSecrets(item, config, secrets)) usedNonBaseConfig = true;
+    }
+    return usedNonBaseConfig;
+  }
+  if (node && typeof node === 'object') {
+    for (const val of Object.values(node as Record<string, unknown>)) {
+      if (collectTemplateConfigSecrets(val, config, secrets)) usedNonBaseConfig = true;
+    }
+    return usedNonBaseConfig;
+  }
+  return false;
+}
+
+function isDotTraversalValue(raw: string): boolean {
+  let cur = raw;
+  for (let i = 0; i < 3; i += 1) {
+    if (cur === '.' || cur === '..') return true;
+    let next: string;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      break;
+    }
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur === '.' || cur === '..';
+}
+
 function resolveTemplateValue(
   key: string,
   args: Record<string, unknown>,
@@ -669,11 +739,47 @@ function substituteString(
   config: Record<string, unknown>,
   encode: boolean,
 ): string {
-  return template.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_m, key: string) => {
+  return template.replace(TEMPLATE_PLACEHOLDER_RE, (_m, key: string) => {
     const val = resolveTemplateValue(key, args, config);
     const str = val === undefined || val === null ? '' : String(val);
     return encode ? encodeURIComponent(str) : str;
   });
+}
+
+function substituteUrlPathPart(
+  pathTemplate: string,
+  args: Record<string, unknown>,
+  config: Record<string, unknown>,
+): string {
+  if (!pathTemplate) return '';
+  return pathTemplate
+    .split('/')
+    .map((segment) => {
+      if (!segment.includes('{{')) return segment;
+      const substitutedSegment = segment.replace(TEMPLATE_PLACEHOLDER_RE, (_m, key: string) => {
+        const val = resolveTemplateValue(key, args, config);
+        const str = val === undefined || val === null ? '' : String(val);
+        if (!key.startsWith('config.') && isDotTraversalValue(str)) {
+          throw new Error('URL path argument cannot be "." or ".."');
+        }
+        return encodeURIComponent(str);
+      });
+      if (isDotTraversalValue(substitutedSegment)) {
+        throw new Error('URL path segment cannot resolve to "." or ".."');
+      }
+      return substitutedSegment;
+    })
+    .join('/');
+}
+
+function splitUrlPathAndSuffix(rest: string): [string, string] {
+  const qIdx = rest.indexOf('?');
+  const hIdx = rest.indexOf('#');
+  let splitIdx = -1;
+  if (qIdx >= 0 && hIdx >= 0) splitIdx = Math.min(qIdx, hIdx);
+  else splitIdx = Math.max(qIdx, hIdx);
+  if (splitIdx < 0) return [rest, ''];
+  return [rest.slice(0, splitIdx), rest.slice(splitIdx)];
 }
 
 function substituteUrlTemplate(
@@ -682,15 +788,69 @@ function substituteUrlTemplate(
   config: Record<string, unknown>,
 ): string {
   const baseMatch = /^\{\{\s*config\.([a-zA-Z0-9_.-]+)\s*\}\}(.*)$/s.exec(template);
-  if (!baseMatch) {
-    return substituteString(template, args, config, true);
+  let expectedOrigin: string;
+  let substituted: string;
+  if (baseMatch) {
+    const baseKey = baseMatch[1] ?? '';
+    const rest = baseMatch[2] ?? '';
+    const rawBase = config[baseKey] === undefined || config[baseKey] === null ? '' : String(config[baseKey]).trim();
+    if (!/^https?:\/\//i.test(rawBase)) return '';
+    let baseUrl: URL;
+    try {
+      baseUrl = new URL(rawBase);
+    } catch {
+      return '';
+    }
+    if ((baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:') || baseUrl.username || baseUrl.password) {
+      throw new Error('URL base config must be a valid http(s) URL without embedded credentials');
+    }
+    expectedOrigin = baseUrl.origin;
+    const normalizedBase = rest.startsWith('/') ? rawBase.replace(/\/+$/, '') : rawBase;
+    const [pathPart, suffixPart] = splitUrlPathAndSuffix(rest);
+    substituted = `${normalizedBase}${substituteUrlPathPart(pathPart, args, config)}${substituteString(suffixPart, args, config, true)}`;
+  } else {
+    const firstPlaceholder = template.indexOf('{{');
+    const literalPrefix = firstPlaceholder >= 0 ? template.slice(0, firstPlaceholder) : template;
+    let prefixUrl: URL;
+    try {
+      prefixUrl = new URL(literalPrefix);
+    } catch {
+      throw new Error('URL template prefix is not a valid base URL');
+    }
+    if ((prefixUrl.protocol !== 'http:' && prefixUrl.protocol !== 'https:') || prefixUrl.username || prefixUrl.password) {
+      throw new Error('URL template must not contain embedded credentials');
+    }
+    expectedOrigin = prefixUrl.origin;
+    const schemeEnd = template.indexOf('://');
+    const afterSchemeIdx = schemeEnd >= 0 ? schemeEnd + 3 : 0;
+    const firstDelim = (() => {
+      const candidates = [template.indexOf('/', afterSchemeIdx), template.indexOf('?', afterSchemeIdx), template.indexOf('#', afterSchemeIdx)]
+        .filter((idx) => idx >= 0);
+      return candidates.length > 0 ? Math.min(...candidates) : -1;
+    })();
+    if (firstDelim < 0) {
+      substituted = substituteString(template, args, config, true);
+    } else {
+      const originPrefix = template.slice(0, firstDelim);
+      const rest = template.slice(firstDelim);
+      const [pathPart, suffixPart] = splitUrlPathAndSuffix(rest);
+      substituted = `${substituteString(originPrefix, args, config, true)}${substituteUrlPathPart(pathPart, args, config)}${substituteString(suffixPart, args, config, true)}`;
+    }
   }
-  const baseKey = baseMatch[1] ?? '';
-  const rest = baseMatch[2] ?? '';
-  const rawBase = config[baseKey] === undefined || config[baseKey] === null ? '' : String(config[baseKey]).trim();
-  if (!/^https?:\/\//i.test(rawBase)) return '';
-  const normalizedBase = rest.startsWith('/') ? rawBase.replace(/\/+$/, '') : rawBase;
-  return `${normalizedBase}${substituteString(rest, args, config, true)}`;
+
+  let finalUrl: URL;
+  try {
+    finalUrl = new URL(substituted);
+  } catch {
+    throw new Error('Substituted URL is invalid');
+  }
+  if (finalUrl.username || finalUrl.password) {
+    throw new Error('Substituted URL must not contain credentials');
+  }
+  if (finalUrl.origin !== expectedOrigin) {
+    throw new Error(`Substituted URL origin mismatch: expected ${expectedOrigin}, got ${finalUrl.origin}`);
+  }
+  return substituted;
 }
 
 function substituteDeep(
@@ -741,10 +901,30 @@ export async function executeDeclarativeHttpAction(params: {
     signal,
   } = params;
   throwIfAborted(signal, 'HTTP action aborted');
-  const resolvedUrlStr = substituteUrlTemplate(action.urlTemplate, args, config);
+
+  const secrets = new Set<string>();
+  if (token) secrets.add(token);
+  collectTemplateConfigSecrets(action.urlTemplate, config, secrets);
+  collectTemplateConfigSecrets(action.headers, config, secrets);
+  collectTemplateConfigSecrets(action.bodyTemplate, config, secrets);
+  const secretQueryParams: string[] = [];
+  if (action.queryParams) {
+    for (const [k, vTpl] of Object.entries(action.queryParams)) {
+      if (collectTemplateConfigSecrets(vTpl, config, secrets)) {
+        secretQueryParams.push(k);
+      }
+    }
+  }
+  const placement = action.authPlacement ?? 'bearer';
+  if (token && placement === 'query' && action.authHeaderName) {
+    secretQueryParams.push(action.authHeaderName);
+  }
+  const secretList = [...secrets];
+
   let targetUrl: URL;
   let fetchFn: FetchLike;
   try {
+    const resolvedUrlStr = substituteUrlTemplate(action.urlTemplate, args, config);
     const resolved = await resolveSafeFetch(resolvedUrlStr, fetchImpl, {
       allowLocalhost,
       allowPrivateNetworks,
@@ -753,7 +933,11 @@ export async function executeDeclarativeHttpAction(params: {
     targetUrl = resolved.url;
     fetchFn = resolved.fetchFn;
   } catch (err) {
-    return { output: { error: err instanceof Error ? err.message : 'URL blocked by SSRF guard' }, isError: true };
+    const rawMsg = err instanceof Error ? err.message : 'URL blocked by SSRF guard';
+    return {
+      output: { error: scrubSecretsFromText(rawMsg, secretList, secretQueryParams) },
+      isError: true,
+    };
   }
 
   if (action.queryParams) {
@@ -767,30 +951,30 @@ export async function executeDeclarativeHttpAction(params: {
   if (action.headers) {
     for (const [k, vTpl] of Object.entries(action.headers)) {
       if (!isAllowedHeaderName(k)) continue;
-      headers[k.trim()] = sanitizeHeaderValue(substituteString(vTpl, args, config, false));
+      setHeaderCaseInsensitive(headers, k.trim(), sanitizeHeaderValue(substituteString(vTpl, args, config, false)));
     }
   }
 
-  const placement = action.authPlacement ?? 'bearer';
-  const secretQueryParams: string[] = [];
   if (token) {
     if (placement === 'bearer') {
-      headers.Authorization = sanitizeHeaderValue(`${action.authPrefix ?? 'Bearer '}${token}`);
+      setHeaderCaseInsensitive(headers, 'Authorization', sanitizeHeaderValue(`${action.authPrefix ?? 'Bearer '}${token}`));
     } else if (placement === 'header' && action.authHeaderName && isAllowedHeaderName(action.authHeaderName)) {
-      headers[action.authHeaderName.trim()] = sanitizeHeaderValue(`${action.authPrefix ?? ''}${token}`);
+      setHeaderCaseInsensitive(headers, action.authHeaderName.trim(), sanitizeHeaderValue(`${action.authPrefix ?? ''}${token}`));
     } else if (placement === 'query' && action.authHeaderName) {
       targetUrl.searchParams.set(action.authHeaderName, token);
-      secretQueryParams.push(action.authHeaderName);
     }
   }
 
   let body: string | undefined;
   if (action.method !== 'GET' && action.method !== 'DELETE' && action.bodyTemplate !== undefined) {
-    headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
+    if (!hasHeaderCaseInsensitive(headers, 'Content-Type')) {
+      setHeaderCaseInsensitive(headers, 'Content-Type', 'application/json');
+    }
     body = JSON.stringify(substituteDeep(action.bodyTemplate, args, config));
   }
 
   let resp: Response;
+  let text: string;
   try {
     resp = await fetchFn(targetUrl.toString(), {
       method: action.method,
@@ -799,13 +983,13 @@ export async function executeDeclarativeHttpAction(params: {
       redirect: 'error',
       signal: combineRequestSignal(signal),
     });
+    ({ text } = await readBoundedResponseText(resp, MAX_RAW_RESPONSE_BYTES, {
+      throwOnExceed: false,
+      label: 'HTTP action response',
+    }));
   } catch (err) {
-    throwScrubbedFetchError(err, token ? [token] : [], secretQueryParams);
+    throwScrubbedFetchError(err, secretList, secretQueryParams);
   }
-  const { text } = await readBoundedResponseText(resp, MAX_RAW_RESPONSE_BYTES, {
-    throwOnExceed: false,
-    label: 'HTTP action response',
-  });
   let data: unknown = null;
   try {
     data = text ? JSON.parse(text) : null;

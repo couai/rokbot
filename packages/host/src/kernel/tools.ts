@@ -168,6 +168,10 @@ export class ToolRunner implements ToolRunnerAccess {
     return autoReview.isReadOnlyTool(this, agentId, toolName, args, opts);
   }
 
+  isTrustedReadOnlyTool(agentId: string, toolName: string, args?: Record<string, unknown>, opts?: { userId?: string }): boolean {
+    return autoReview.isTrustedReadOnlyTool(this, agentId, toolName, args, opts);
+  }
+
   isCuaToolName(toolName: string): boolean {
     return isAnyComputerControlToolName(toolName);
   }
@@ -178,6 +182,10 @@ export class ToolRunner implements ToolRunnerAccess {
 
   checkAutoReview(agentId: string, userId: string, toolName: string, args: Record<string, unknown>, requestId?: string, conversationAgentId?: string): ApprovalCheck {
     return autoReview.checkAutoReview(this, agentId, userId, toolName, args, requestId, conversationAgentId);
+  }
+
+  getMemberAllowAllExclusion(userId: string, toolName: string): string | null {
+    return autoReview.getMemberAllowAllExclusion(this, userId, toolName);
   }
 
   recordAlwaysAllow(agentId: string, entryId: string, approvalType: string, actionSignature: string): void {

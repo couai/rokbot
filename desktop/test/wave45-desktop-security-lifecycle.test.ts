@@ -304,21 +304,28 @@ describe('Wave 45B #4: attachmentStaging reset & account switch/remove wiring', 
     expect(files.filter((f) => f.endsWith('.bin'))).toEqual([]);
   });
 
-  it('index.ts resets attachmentStaging and clears vncTicketCache on ACCOUNTS_SWITCH and ACCOUNTS_REMOVE', async () => {
+  it('index.ts resets attachmentStaging and clears vncTicketCache on ACCOUNTS_PAIR, ACCOUNTS_SWITCH, and ACCOUNTS_REMOVE', async () => {
     const indexSrc = await fs.readFile(path.resolve(process.cwd(), 'src/main/index.ts'), 'utf8');
+    const resetIdx = indexSrc.indexOf('const resetCrossAccountSessionState =');
+    const pairIdx = indexSrc.indexOf('IPC.ACCOUNTS_PAIR,');
     const switchIdx = indexSrc.indexOf('IPC.ACCOUNTS_SWITCH,');
     const removeIdx = indexSrc.indexOf('IPC.ACCOUNTS_REMOVE,');
     const hostReqIdx = indexSrc.indexOf('IPC.HOST_REQUEST,');
-    expect(switchIdx).toBeGreaterThan(-1);
+    expect(resetIdx).toBeGreaterThan(-1);
+    expect(pairIdx).toBeGreaterThan(resetIdx);
+    expect(switchIdx).toBeGreaterThan(pairIdx);
     expect(removeIdx).toBeGreaterThan(switchIdx);
     expect(hostReqIdx).toBeGreaterThan(removeIdx);
 
+    const resetBlock = indexSrc.slice(resetIdx, pairIdx);
+    const pairBlock = indexSrc.slice(pairIdx, switchIdx);
     const switchBlock = indexSrc.slice(switchIdx, removeIdx);
     const removeBlock = indexSrc.slice(removeIdx, hostReqIdx);
-    expect(switchBlock).toContain('attachmentStaging.resetForAccountSwitch()');
-    expect(switchBlock).toContain('hostBridge.clearVncTicketCache()');
-    expect(removeBlock).toContain('attachmentStaging.resetForAccountSwitch()');
-    expect(removeBlock).toContain('hostBridge.clearVncTicketCache()');
+    expect(resetBlock).toContain('attachmentStaging.resetForAccountSwitch()');
+    expect(resetBlock).toContain('hostBridge.clearVncTicketCache()');
+    expect(pairBlock).toContain('resetCrossAccountSessionState()');
+    expect(switchBlock).toContain('resetCrossAccountSessionState()');
+    expect(removeBlock).toContain('resetCrossAccountSessionState()');
   });
 });
 
@@ -517,7 +524,7 @@ describe('Wave 45B #5: Teach capture race guard & IPC Zod schemas', () => {
 describe('Wave 45B #6: Bounded vncTicketCache & TailcatManager.syncAccount coalesce', () => {
   it('caps HostBridge vncTicketCache at 128 LRU entries and clears on clearVncTicketCache()', async () => {
     const store = await makeStore();
-    await store.upsertAccount({
+    const account = await store.upsertAccount({
       gatewayUrl: 'https://host.example.com:8443',
       deviceId: 'dev-1',
       clientDeviceId: 'cli-1',
@@ -537,10 +544,10 @@ describe('Wave 45B #6: Bounded vncTicketCache & TailcatManager.syncAccount coale
     const cache = (bridge as unknown as { vncTicketCache: Map<string, string> }).vncTicketCache;
     expect(cache.size).toBe(128);
     // Oldest entries (0..11) evicted, newest entries (12..139) retained
-    expect(cache.has('https://host.example.com:8443|slot-0')).toBe(false);
-    expect(cache.has('https://host.example.com:8443|slot-11')).toBe(false);
-    expect(cache.has('https://host.example.com:8443|slot-12')).toBe(true);
-    expect(cache.has('https://host.example.com:8443|slot-139')).toBe(true);
+    expect(cache.has(`${account.id}|https://host.example.com:8443|slot-0`)).toBe(false);
+    expect(cache.has(`${account.id}|https://host.example.com:8443|slot-11`)).toBe(false);
+    expect(cache.has(`${account.id}|https://host.example.com:8443|slot-12`)).toBe(true);
+    expect(cache.has(`${account.id}|https://host.example.com:8443|slot-139`)).toBe(true);
 
     // Clear on account switch/remove
     bridge.clearVncTicketCache();

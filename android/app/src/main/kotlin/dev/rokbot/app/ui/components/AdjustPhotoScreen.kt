@@ -565,9 +565,8 @@ fun AdjustPhotoScreen(
     LaunchedEffect(imageUri) {
         isLoading = true
         errorMessage = null
-        val prev = loadedBitmap
+        // Let ART GC reclaim any previous display bitmap after RenderThread finishes drawing.
         loadedBitmap = null
-        if (prev != null && !prev.isRecycled) prev.recycle()
 
         AvatarPhotoLoader.decodeSafelyWithExif(context, imageUri)
             .onSuccess { bmp ->
@@ -594,15 +593,6 @@ fun AdjustPhotoScreen(
             delay(1100L)
             if (!isGesturing && abs(zoomAnim.value - MIN_CROP_ZOOM) <= 0.02f) {
                 showZoomPill = false
-            }
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            val bmp = loadedBitmap
-            if (bmp != null && !bmp.isRecycled) {
-                bmp.recycle()
             }
         }
     }

@@ -124,7 +124,7 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
       if (updated) {
         deps.bus.publish(
           'agent-upserted',
-          { activeAgentId: agentId, agent: deps.db.toAgentSummary(updated, false) },
+          { activeAgentId: agentId, agent: await deps.db.toAgentSummaryAsync(updated, false) },
           { ownerUserId: updated.ownerUserId, agentId },
         );
       }
@@ -516,7 +516,7 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
     }
     const overview = deps.updates.getAdminOverview({
       hostVersion: HOST_VERSION,
-      computers: deps.cuaRelay.listComputers(),
+      computers: deps.cuaRelay.listComputers(auth.user.id, 'admin'),
     });
     sendJson(res, 200, { ok: true, canEdit: true, ...overview });
     return true;
@@ -536,6 +536,11 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
   if (computerUpdateApplyMatch && method === 'POST') {
     if (auth.user.role !== 'admin') throw forbidden('admin role required to remotely update desktop computers');
     const compId = decodeURIComponent(computerUpdateApplyMatch[1]!);
+    const existingComp = deps.cuaRelay.getComputer(compId);
+    if (!existingComp) throw notFound(`computer not found: ${compId}`);
+    if (existingComp.userId && existingComp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
     const targetVersion = typeof body.targetVersion === 'string' ? body.targetVersion.trim() : undefined;
     const autoRestart = body.autoRestart !== false;
@@ -543,6 +548,7 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
       requestedBy: auth.user.id,
       targetVersion,
       autoRestart,
+      caller: { userId: auth.user.id, role: auth.user.role },
     });
     deps.bus.publish('desktop-update-command', {
       commandId: command.commandId,

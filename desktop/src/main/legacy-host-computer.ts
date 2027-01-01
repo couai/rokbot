@@ -116,7 +116,11 @@ export async function checkLegacyAuthorization(args: {
     return { status: 'allowed' };
   }
   if (isHostApprovalToken(approvalId)) {
-    if (!rememberConsumedApproval(consumedHostApprovals, approvalId)) {
+    const freshInMemory = rememberConsumedApproval(consumedHostApprovals, approvalId);
+    const freshPersisted = freshInMemory
+      ? await permissionStore.consumeHostApprovalToken(approvalId)
+      : false;
+    if (!freshPersisted) {
       return { status: 'denied', error: 'Approval token already used.' };
     }
     return { status: 'allowed' };
@@ -870,6 +874,7 @@ function spawnShellCommand(
   assertSafeShellCommand({
     command,
     cwd,
+    shellKind: process.platform === 'win32' ? 'powershell' : 'sh',
     userDataDir: opts?.userDataDir,
     exemptRoots: opts?.exemptRoots,
   });
@@ -1410,7 +1415,7 @@ export class LegacyHostComputerBridge {
       if (!requestId || this.capInflight.has(requestId)) return;
       const cmdCtrl = new AbortController();
       this.capInflight.set(requestId, cmdCtrl);
-      void this.executePluginCommand(frame)
+      void this.executePluginCommand(frame, { failClosedWithoutPermissionStore: true })
         .then(
           (data) =>
             this.postJsonFrames(ctx, '/desktop-capabilities/responses', providerId, [
@@ -1528,13 +1533,64 @@ export class LegacyHostComputerBridge {
     }
   }
 
-  private async executePluginCommand(frame: Record<string, unknown>): Promise<unknown> {
+  private async authorizePluginCommand(args: {
+    approvalId?: string;
+    isMutating: boolean;
+    tool: string;
+    target: string;
+    allowWhenNever?: boolean;
+    failClosedWithoutPermissionStore?: boolean;
+  }): Promise<void> {
+    if (!this.permissionStore) {
+      if (args.failClosedWithoutPermissionStore && args.isMutating) {
+        throw new Error(`Approval required for plugin command (${args.tool}: ${args.target}).`);
+      }
+      return;
+    }
+    const mode = await this.permissionStore.getPermission();
+    if (mode === 'never') {
+      if (args.allowWhenNever && !args.isMutating) {
+        return;
+      }
+      throw new Error(
+        'Execution on this computer is disabled (Settings → Bot → Execution on Local Computer is set to "Never").',
+      );
+    }
+    if (mode === 'always' || !args.isMutating) {
+      return;
+    }
+    const authz = await checkLegacyAuthorization({
+      permissionStore: this.permissionStore,
+      approvalId: args.approvalId,
+      isMutating: true,
+      tool: args.tool,
+      target: args.target,
+      consumedHostApprovals: this.consumedHostApprovals,
+    });
+    if (authz.status !== 'allowed') {
+      throw new Error(
+        authz.error || `Approval required for plugin command (${args.tool}: ${args.target}).`,
+      );
+    }
+  }
+
+  private async executePluginCommand(
+    frame: Record<string, unknown>,
+    opts?: { failClosedWithoutPermissionStore?: boolean },
+  ): Promise<unknown> {
     const pluginId = String(frame.pluginId ?? '');
     const command = String(frame.command ?? '');
     const args =
       frame.args && typeof frame.args === 'object' && !Array.isArray(frame.args)
         ? (frame.args as Record<string, unknown>)
         : {};
+    const approvalId =
+      typeof frame.approvalId === 'string'
+        ? frame.approvalId
+        : typeof args.approvalId === 'string'
+          ? args.approvalId
+          : undefined;
+    const failClosedWithoutPermissionStore = opts?.failClosedWithoutPermissionStore === true;
 
     if (pluginId === '__host__') {
       if (command === 'list' || command === 'status') {
@@ -1543,6 +1599,14 @@ export class LegacyHostComputerBridge {
         return { plugins };
       }
       if (command === 'reload') {
+        await this.authorizePluginCommand({
+          approvalId,
+          isMutating: false,
+          tool: 'plugin_command',
+          target: '__host__:reload',
+          allowWhenNever: false,
+          failClosedWithoutPermissionStore,
+        });
         if (this.pluginHost) {
           this.pluginsInitialized = true;
           await this.pluginHost.reload();
@@ -1552,6 +1616,13 @@ export class LegacyHostComputerBridge {
       }
       if (command === 'plugin.install') {
         if (!this.pluginHost) throw new Error('PluginHost unavailable');
+        await this.authorizePluginCommand({
+          approvalId,
+          isMutating: true,
+          tool: 'plugin_command',
+          target: '__host__:plugin.install',
+          failClosedWithoutPermissionStore,
+        });
         const res = await this.pluginHost.installBundle(args as unknown as InstallPluginBundleInput);
         this.pluginsInitialized = true;
         await this.refreshCatalog().catch(() => undefined);
@@ -1559,15 +1630,31 @@ export class LegacyHostComputerBridge {
       }
       if (command === 'plugin.uninstall') {
         if (!this.pluginHost) throw new Error('PluginHost unavailable');
-        const res = await this.pluginHost.uninstallPlugin(String(args.pluginId ?? args.id ?? ''));
+        const targetPluginId = String(args.pluginId ?? args.id ?? '');
+        await this.authorizePluginCommand({
+          approvalId,
+          isMutating: true,
+          tool: 'plugin_command',
+          target: targetPluginId ? `__host__:plugin.uninstall:${targetPluginId}` : '__host__:plugin.uninstall',
+          failClosedWithoutPermissionStore,
+        });
+        const res = await this.pluginHost.uninstallPlugin(targetPluginId);
         this.pluginsInitialized = true;
         await this.refreshCatalog().catch(() => undefined);
         return res;
       }
       if (command === 'plugin.toggle') {
         if (!this.pluginHost) throw new Error('PluginHost unavailable');
+        const targetPluginId = String(args.pluginId ?? args.id ?? '');
+        await this.authorizePluginCommand({
+          approvalId,
+          isMutating: true,
+          tool: 'plugin_command',
+          target: targetPluginId ? `__host__:plugin.toggle:${targetPluginId}` : '__host__:plugin.toggle',
+          failClosedWithoutPermissionStore,
+        });
         const res = await this.pluginHost.togglePlugin(
-          String(args.pluginId ?? args.id ?? ''),
+          targetPluginId,
           Boolean(args.enabled),
         );
         this.pluginsInitialized = true;
@@ -1576,9 +1663,18 @@ export class LegacyHostComputerBridge {
       }
       if (command === 'plugin.uiAsset' || command === 'ui.asset') {
         if (!this.pluginHost) throw new Error('PluginHost unavailable');
+        const targetPluginId = String(args.pluginId ?? args.id ?? '');
+        await this.authorizePluginCommand({
+          approvalId,
+          isMutating: false,
+          tool: 'plugin_command',
+          target: targetPluginId ? `__host__:${command}:${targetPluginId}` : `__host__:${command}`,
+          allowWhenNever: false,
+          failClosedWithoutPermissionStore,
+        });
         await this.ensurePluginsLoaded();
         return await this.pluginHost.readUiAsset(
-          String(args.pluginId ?? args.id ?? ''),
+          targetPluginId,
           typeof args.path === 'string' ? args.path : undefined,
         );
       }
@@ -1592,21 +1688,57 @@ export class LegacyHostComputerBridge {
       if (command === 'action') {
         const actionId = String(args.actionId ?? args.action ?? '');
         if (actionId === 'reload') {
+          await this.authorizePluginCommand({
+            approvalId,
+            isMutating: false,
+            tool: 'plugin_command',
+            target: `${CUA_PLUGIN_ID}:${actionId}`,
+            allowWhenNever: false,
+            failClosedWithoutPermissionStore,
+          });
           await this.refreshCatalog().catch(() => undefined);
           return await this.driver.getStatus();
         }
         if (actionId === 'open-permissions') {
+          await this.authorizePluginCommand({
+            approvalId,
+            isMutating: true,
+            tool: 'plugin_command',
+            target: `${CUA_PLUGIN_ID}:${actionId}`,
+            failClosedWithoutPermissionStore,
+          });
           const kind = args.kind === 'screenRecording' ? 'screenRecording' : 'accessibility';
           const opened = await this.driver.openPermissionSettings(kind);
           return { opened };
         }
         if (actionId === 'emergency-stop') {
+          await this.authorizePluginCommand({
+            approvalId,
+            isMutating: true,
+            tool: 'plugin_command',
+            target: `${CUA_PLUGIN_ID}:${actionId}`,
+            failClosedWithoutPermissionStore,
+          });
           return await this.driver.emergencyStop('plugin-command');
         }
         if (actionId === 'reset-emergency-stop') {
+          await this.authorizePluginCommand({
+            approvalId,
+            isMutating: true,
+            tool: 'plugin_command',
+            target: `${CUA_PLUGIN_ID}:${actionId}`,
+            failClosedWithoutPermissionStore,
+          });
           return await this.driver.resetEmergencyStop();
         }
         if (actionId === 'toggle') {
+          await this.authorizePluginCommand({
+            approvalId,
+            isMutating: true,
+            tool: 'plugin_command',
+            target: `${CUA_PLUGIN_ID}:${actionId}`,
+            failClosedWithoutPermissionStore,
+          });
           const next = Boolean(args.enabled);
           const snap = await this.driver.setEnabled(next);
           await this.refreshCatalog().catch(() => undefined);
@@ -1620,20 +1752,51 @@ export class LegacyHostComputerBridge {
     if (this.pluginHost) {
       await this.ensurePluginsLoaded();
       if (command === 'action') {
+        const actionId = String(args.actionId ?? args.action ?? '');
+        await this.authorizePluginCommand({
+          approvalId,
+          isMutating: true,
+          tool: 'plugin_command',
+          target: actionId ? `${pluginId}:${actionId}` : pluginId,
+          failClosedWithoutPermissionStore,
+        });
         return await this.pluginHost.runAction(
           pluginId,
-          String(args.actionId ?? args.action ?? ''),
+          actionId,
           args.payload ?? args,
         );
       }
       if (command === 'tool' || command === 'callTool') {
+        const toolName = String(args.tool ?? args.name ?? '');
+        const listed = this.pluginHost.listPublic?.() ?? [];
+        const pluginInfo = listed.find((p) => p.id === pluginId);
+        const toolInfo = pluginInfo?.tools?.find(
+          (t) => t.name === toolName || t.namespacedName === toolName,
+        );
+        const isMutating = toolInfo?.readOnlyHint !== true;
+        await this.authorizePluginCommand({
+          approvalId,
+          isMutating,
+          tool: 'plugin_command',
+          target: toolName ? `${pluginId}:${toolName}` : pluginId,
+          allowWhenNever: false,
+          failClosedWithoutPermissionStore,
+        });
         return await this.pluginHost.callTool(
           pluginId,
-          String(args.tool ?? args.name ?? ''),
+          toolName,
           args.input ?? args.args ?? {},
         );
       }
       if (command === 'ui.asset') {
+        await this.authorizePluginCommand({
+          approvalId,
+          isMutating: false,
+          tool: 'plugin_command',
+          target: `${pluginId}:ui.asset`,
+          allowWhenNever: false,
+          failClosedWithoutPermissionStore,
+        });
         return await this.pluginHost.readUiAsset(
           pluginId,
           typeof args.path === 'string' ? args.path : undefined,
@@ -2958,9 +3121,10 @@ export class LegacyHostComputerBridge {
           if (transferId) {
             if (eof) {
               this.cleanupDownload(transferId);
-            } else if (existing && existing.targetPath === resolved) {
+            } else if (authorizedContinuation && existing) {
               this.touchDownload(transferId, existing);
             } else {
+              this.cleanupDownload(transferId);
               const dl: DownloadSession = { targetPath: resolved, identity, timer: null };
               this.downloads.set(transferId, dl);
               this.touchDownload(transferId, dl);
@@ -3020,6 +3184,9 @@ export class LegacyHostComputerBridge {
           await reply({ error: 'Missing transferId' });
           return;
         }
+        if (this.uploads.has(transferId)) {
+          await this.cleanupUpload(transferId);
+        }
         const resolved = await resolveSafeWritePath(this.localRoot, rawPath, {
           confineToRoot: !hasExplicitApproval,
           approvedRoots: this.approvedRoots,
@@ -3029,6 +3196,9 @@ export class LegacyHostComputerBridge {
         const partPath = `${resolved}.rokbot-${crypto.randomBytes(8).toString('hex')}.part`;
         const flags = fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL;
         const handle = await fs.open(partPath, flags, 0o600);
+        if (this.uploads.has(transferId)) {
+          await this.cleanupUpload(transferId);
+        }
         const session: UploadSession = {
           handle,
           partPath,

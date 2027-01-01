@@ -149,7 +149,7 @@ RokBot 的控制面（`@rokbot/host`）与执行面（`box`）彻底解耦，从
 
 ## 工程基准评测（Benchmarks）
 
-基于 `@rokbot/host` 内置可复现基准套件（`origin/main` `3fee98d6`，`2026-12-31`；`pnpm bench:host`、`pnpm bench:arch` 与 `pnpm bench:competitor`）的实测数据：
+基于 `@rokbot/host` 内置可复现基准套件（`origin/main` `26e53b5e`，`2027-01-01`；`pnpm bench:host`、`pnpm bench:arch` 与 `pnpm bench:competitor`）的实测数据：
 
 ### 确定性 Host 协议与不变量回归门禁（`bench:host`，63 项确定性用例）
 
@@ -157,11 +157,11 @@ RokBot 的控制面（`@rokbot/host`）与执行面（`box`）彻底解耦，从
 
 | 指标 | 实测结果 | 说明 |
 | :--- | :---: | :--- |
-| **综合总分与通过率** | **`86.67 / 100`** · **`63 / 63`** | `100.0%` 全部通过 · 5 大维度 **`P0 = 0、P1 = 0`** |
-| **跨轮 KV 连续性** | **`96.9%` `warmAppendRatio`** | `247/255` 热追加命中 · **估算平均 KV 命中 `95.9%`**（`long-context-100k-cache-cliff` 在 `maxPromptTokens=23,789` 下：`93.0`、续写命中 `99.5%`、`0/0/0` 断裂；`memory-retrieval-quality-recall`：`91.2`、`11` 次成对工具调用） |
-| **TTFT 与 Host 开销（mock loopback）** | **`81 ms` P50 TTFT** · **`12 ms` / `27 ms` P50/P95** | 基于确定性 loopback mock 测得的 Host 自身开销 |
-| **五维度明细** | 任务 `88.64`（`13/13`）· 响应 `82.19`（`10/10`）· 缓存 `82.88`（`13/13`） | 产品细节 `93.33`（`8/8`）· 健壮与安全 `89.53`（`19/19`） |
-| **架构与长寿内存检查（`bench:arch`）** | **`1` / `0` 循环 SCC** | `1` 静态 / `0` 动态循环 SCC · 5 连接 WAL 竞争 `p50=0.017ms` · 100 轮长驻内存 `Δ 1.06 MiB` |
+| **综合总分与通过率** | **`86.39 / 100`** · **`63 / 63`** | `100.0%` 全部通过 · 5 大维度 **`P0 = 0、P1 = 0`** |
+| **跨轮 KV 连续性** | **`94.5%` `warmAppendRatio`** | `241/255` 热追加命中 · **估算平均 KV 命中 `95.8%`**（`long-context-100k-cache-cliff` 在 `maxPromptTokens=24,819` 下：`93.1`、续写命中 `99.5%`、`0/0/0` 断裂；`memory-retrieval-quality-recall`：`91.5`、`11` 次成对工具调用） |
+| **TTFT 与 Host 开销（mock loopback）** | **`50 ms` P50 TTFT** · **`9 ms` / `36 ms` P50/P95** | 基于确定性 loopback mock 测得的 Host 自身开销 |
+| **五维度明细** | 任务 `88.71`（`13/13`）· 响应 `80.54`（`10/10`）· 缓存 `83.06`（`13/13`） | 产品细节 `93.57`（`8/8`）· 健壮与安全 `89.99`（`19/19`） |
+| **架构与长寿内存检查（`bench:arch`）** | **`6` / `0` 循环 SCC** | `6` 静态 / `0` 动态循环 SCC · 5 连接 WAL 竞争 `p50=0.0138ms` · 100 轮长驻内存 `Δ 0.0227 MiB` |
 
 ### 5 家多轮同场竞品对比（`bench:competitor`，`full11`，`--runs 3`，`PARITY=MATCH`）
 
@@ -192,7 +192,7 @@ RokBot 的控制面（`@rokbot/host`）与执行面（`box`）彻底解耦，从
 | **Oh My Pi (`omp`)** | `openai` | 4/12 *(33.3%，8 超时)* | 76.7s *(754.7s)* | 515,490 | $2.497 *($0.6242/pass)* | **0** |
 
 - 全部 5 家在 `rw-noisy-stacktrace-recovery` 上均为 `0/2`（未见堆栈解析格式触发 `TRIAGE_MISMATCH`）；在其余 5 项多语言任务上，RokBot **`10/10`** 全过，5 项均排名最快且输入最少，按 `Ref. USD` 比 Claude **节省 46.8%**。
-- **DeepSeek 同模型横评（`auto/deepseek-v4.1-flash`，`full11`，`--runs 3`，`PARITY=MATCH`，`9583c871`，`2026-12-31`）：** RokBot 与 OpenCode 以 **`33/33`**（`100.0%`）并列通过率第一（Claude、Codex 与 `omp` 均为 `32/33`）；RokBot 保持 E2E 首动（**`1,411 ms`** vs `1,751–4,045 ms`）、对话 TTFT（**`4,741 ms`** vs `7,582–31,582 ms`）与 Step-0 冷启动缓存命中（**`88.16%`**）全场第一；Claude 取得最快通过中位耗时（**`9.6s`** vs Codex `11.7s`、RokBot `13.2s`、`omp` `13.6s`、OpenCode `51.0s`），`omp` 取得最高汇总 KV 命中（**`91.07%`** vs RokBot `85.32%`）与最低统一 `Ref. USD` 成本（**`$0.0916`** / `$0.00286/pass`，对比 Claude `$0.0989` / `$0.00309/pass`、RokBot `$0.1208` / `$0.00366/pass`、OpenCode `$0.1435` / `$0.00435/pass`、Codex `$0.1778` / `$0.00556/pass`）。
+- **DeepSeek 同模型横评（`auto/deepseek-v4.1-flash`，`full11`，`--runs 3`，`PARITY=MATCH`，`2027-01-01`）：** RokBot 以 **`33/33`**（`100.0%`）并列通过率第一（Claude、Codex 与 OpenCode 同为 `33/33`，`omp` 为 `32/33`），并拿下 E2E 首动（**`1,111 ms`** vs `1,452–4,899 ms`）、对话 TTFT（**`3,128 ms`** vs `6,013–26,922 ms`）、最低总输入（**`712,104`** vs `853,147–2,232,795`，未命中 `58,920`）与最低统一 `Ref. USD` 成本（**`$0.0635`** / **`$0.00192/pass`**，对比 `omp` `$0.0716` / `$0.00224/pass`、Claude `$0.0959` / `$0.00291/pass`、OpenCode `$0.1288` / `$0.00390/pass`、Codex `$0.1749` / `$0.00530/pass`）四项第一，汇总 KV 命中率达 **`91.73%`** 且 **`0` 重复调用**。Claude 取得最快通过中位耗时（**`7.3s`** vs RokBot `8.5s`、`omp` `9.7s`、Codex `10.2s`、OpenCode `29.5s`），`omp` 取得最高汇总 KV 命中（**`95.93%`**）。
 
 ---
 

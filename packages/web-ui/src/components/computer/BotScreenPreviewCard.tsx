@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2, Monitor, Play } from 'lucide-react';
+import { Loader2, Monitor, Play, RefreshCw } from 'lucide-react';
 import type { ForeverBoxStatusResponse } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
 import { useSessionStore } from '@/stores/session-store';
@@ -34,6 +34,13 @@ export const BotScreenPreviewCard: React.FC<BotScreenPreviewCardProps> = ({
   const [box, setBox] = useState<ForeverBoxStatusResponse | null>(null);
   const [resolvedBaseUrl, setResolvedBaseUrl] = useState('');
   const [starting, setStarting] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [vncPreviewError, setVncPreviewError] = useState<{
+    code?: string;
+    messageZh?: string;
+    messageEn?: string;
+  } | null>(null);
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
   const ignoreRevisionCountRef = useRef(0);
@@ -107,8 +114,35 @@ export const BotScreenPreviewCard: React.FC<BotScreenPreviewCardProps> = ({
       autoconnect: 'true',
       view_only: 'true',
       encrypt: isTls ? '1' : '0',
+      ...(reloadNonce > 0 ? { _r: reloadNonce } : {}),
     });
-  }, [resolvedBaseUrl]);
+  }, [resolvedBaseUrl, reloadNonce]);
+
+  useEffect(() => {
+    setVncPreviewError(null);
+  }, [previewVncSrc]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const targetWin = previewIframeRef.current?.contentWindow;
+      if (!targetWin || event.source !== targetWin) return;
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || typeof data !== 'object' || data.rokbotVnc !== 1) return;
+      if (data.connected === true || data.phase === 'connected' || data.phase === 'reconnected') {
+        setVncPreviewError(null);
+        return;
+      }
+      if (data.phase === 'error' || data.event === 'error') {
+        setVncPreviewError({
+          code: typeof data.errorCode === 'string' ? data.errorCode : undefined,
+          messageZh: typeof data.messageZh === 'string' ? data.messageZh : undefined,
+          messageEn: typeof data.messageEn === 'string' ? data.messageEn : undefined,
+        });
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
 
   const handleStart = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -200,12 +234,48 @@ export const BotScreenPreviewCard: React.FC<BotScreenPreviewCardProps> = ({
             />
           )}
           <iframe
+            ref={previewIframeRef}
             data-testid="computer-preview-iframe"
             title={bi(`${agentName} 的屏幕`, `${agentName}'s Screen`, lang)}
             src={previewVncSrc}
             scrolling="no"
             className="relative w-full h-full border-0 pointer-events-none select-none overflow-hidden"
           />
+
+          {vncPreviewError && (
+            <div
+              data-testid="computer-preview-error"
+              className="absolute inset-0 z-10 bg-[#141414]/92 flex flex-col items-center justify-center gap-2 p-3 text-center text-neutral-200"
+            >
+              <Monitor className="w-4 h-4 text-white/60" />
+              <div className="text-[12px] font-semibold text-white">
+                {vncPreviewError.code === 'vnc_not_configured'
+                  ? bi('未配置桌面画面', 'Desktop Not Configured', lang)
+                  : bi('桌面画面暂时连不上', 'Desktop Unavailable', lang)}
+              </div>
+              <div className="text-[11px] text-white/60 max-w-[230px] line-clamp-2">
+                {bi(
+                  vncPreviewError.messageZh || '电脑可能还在启动中，或桌面服务暂未就绪。',
+                  vncPreviewError.messageEn || 'Computer may still be starting or noVNC is not ready.',
+                  lang,
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid="computer-preview-retry-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setVncPreviewError(null);
+                  setReloadNonce((n) => n + 1);
+                  void fetchStatus();
+                }}
+                className="h-7 px-3 rounded-full bg-white/14 hover:bg-white/24 border border-white/15 text-white text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>{bi('重试', 'Retry', lang)}</span>
+              </button>
+            </div>
+          )}
 
           <div className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity pointer-events-none" />
         </div>

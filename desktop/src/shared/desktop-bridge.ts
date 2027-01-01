@@ -142,6 +142,7 @@ export type DesktopDeepLink =
       id?: string;
       url?: string;
       token?: string;
+      data?: string;
     }
   | {
       kind: 'connect';
@@ -781,7 +782,7 @@ export interface RokBotDesktopBridge {
     resolveVncUrl?(path: string): Promise<string>;
     resolvePluginUiUrl?(path: string): Promise<string>;
     resolveVoiceWsUrl?(rawUrl: string): Promise<string>;
-    onAuthInvalid?(cb: (accountId: string) => void): Unsub;
+    onAuthInvalid?(cb: (info: { accountId?: string; status: number; stream?: string; message?: string }) => void): Unsub;
   };
 
   notify: {
@@ -1128,7 +1129,11 @@ export interface DesktopWorkbenchBridge {
   getDiff(threadId: string): Promise<unknown[]>;
   discardFile(threadId: string, filePath: string): Promise<unknown[]>;
   commit(threadId: string, message: string): Promise<{ commit: string }>;
-  runCommand(threadId: string, command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  runCommand(
+    threadId: string,
+    command: string,
+    options?: { approvalId?: string },
+  ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   onEvent(cb: (event: unknown) => void): Unsub;
 }
 

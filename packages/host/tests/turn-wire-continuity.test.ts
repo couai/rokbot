@@ -43,6 +43,8 @@ interface Request {
 function wireSession(response: (index: number, request: Request) => Response | { content: string } | {
   tool_calls: unknown[]; reasoning_content?: string;
 }, route?: { model: string; effort?: 'none' }) {
+  const prevKickoffGrace = process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS;
+  process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS = '60000';
   const dataDir = fs.mkdtempSync(path.join(process.cwd(), '.tmp-wire-'));
   const workspace = path.join(dataDir, 'workspace');
   fs.mkdirSync(workspace);
@@ -68,6 +70,8 @@ function wireSession(response: (index: number, request: Request) => Response | {
     },
   });
   onTestFinished(async () => {
+    if (prevKickoffGrace === undefined) delete process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS;
+    else process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS = prevKickoffGrace;
     await server.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });

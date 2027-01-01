@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BotAvatarStyle } from '@rokbot/protocol';
+import { removeIsolatedWorktree } from '../../kernel/engine/worktree-isolation.js';
 import { normalizeAvatarStyle, type AgentRecord } from '../../storage/db.js';
 import { stripTemplateSecrets } from '../../storage/vault.js';
 import {
@@ -15,6 +16,7 @@ import {
   type Args,
 } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
+import { detectAvatarMimeType, readContainedAvatarNoFollow, resolveContainedAvatar } from '../app/media.js';
 import { removeSharedBrowserStoreForAgent } from '../shared-browser-sync.js';
 import type { RpcCall } from './context.js';
 
@@ -41,12 +43,12 @@ export function organicColorFor(name: string): string {
 
 type Dispatch = (method: string, body: unknown, auth: RpcCall['auth'], req: RpcCall['req']) => Promise<unknown>;
 
-export function listAgents({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function listAgents({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   if (optStr(args, 'viewAsUserId', method)?.trim()) {
     throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
   }
   const recs = deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
-  return recs.map((r) => deps.db.toAgentSummary(r, slim));
+  return deps.db.toAgentSummariesAsync(recs, slim);
 }
 
 export function countAgents({ deps, method, args, auth }: RpcCall): unknown {
@@ -56,16 +58,16 @@ export function countAgents({ deps, method, args, auth }: RpcCall): unknown {
   return deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role).length;
 }
 
-export function getAgent({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function getAgent({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const id = str(args, 'id', method, { min: 1 });
   if (optStr(args, 'viewAsUserId', method)?.trim()) {
     throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
   }
   const rec = deps.auth.assertAgentAccess(auth, id);
-  return deps.db.toAgentSummary(rec, slim);
+  return deps.db.toAgentSummaryAsync(rec, slim);
 }
 
-export function createAgent({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function createAgent({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const name = str(args, 'name', method, { min: 1, max: 120 }).trim();
   if (!name) throw badRequest(`${method}: args.name: must be non-empty string`);
   const title = optStr(args, 'title', method, { max: 200 }) ?? '';
@@ -114,7 +116,7 @@ export function createAgent({ deps, method, args, auth, slim }: RpcCall): unknow
     updatedAtMs: now,
   };
   deps.db.insertAgent(rec);
-  const summary = deps.db.toAgentSummary(rec, slim);
+  const summary = await deps.db.toAgentSummaryAsync(rec, slim);
   deps.bus.publish(
     'agent-upserted',
     { activeAgentId: id, agent: summary },
@@ -236,7 +238,7 @@ export function duplicateAgent({ deps, method, args, auth, req }: RpcCall, dispa
   );
 }
 
-export function updateAgent({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function updateAgent({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const id = str(args, 'id', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, id);
   const profileRaw = args.profile;
@@ -259,7 +261,7 @@ export function updateAgent({ deps, method, args, auth, slim }: RpcCall): unknow
   }
   // Silently ignore stale top-level `args.executionMode` from legacy callers.
   const updated = deps.db.updateAgentFields(id, patch)!;
-  const summary = deps.db.toAgentSummary(updated, slim);
+  const summary = await deps.db.toAgentSummaryAsync(updated, slim);
   deps.bus.publish(
     'agent-upserted',
     { activeAgentId: id, agent: summary },
@@ -268,12 +270,12 @@ export function updateAgent({ deps, method, args, auth, slim }: RpcCall): unknow
   return summary;
 }
 
-export function setAvatarStyle({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function setAvatarStyle({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const id = optStr(args, 'id', method) ?? str(args, 'agentId', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, id);
   const avatarStyle = normalizeAvatarStyle(str(args, 'avatarStyle', method, { min: 1 }));
   const updated = deps.db.updateAgentFields(id, { avatarStyle: avatarStyle as BotAvatarStyle })!;
-  const summary = deps.db.toAgentSummary(updated, slim);
+  const summary = await deps.db.toAgentSummaryAsync(updated, slim);
   deps.bus.publish(
     'agent-upserted',
     { activeAgentId: id, agent: summary },
@@ -282,44 +284,20 @@ export function setAvatarStyle({ deps, method, args, auth, slim }: RpcCall): unk
   return summary;
 }
 
-function isSupportedAvatarMagic(buf: Buffer): boolean {
-  if (
-    buf.length >= 8 &&
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47 &&
-    buf[4] === 0x0d &&
-    buf[5] === 0x0a &&
-    buf[6] === 0x1a &&
-    buf[7] === 0x0a
-  ) {
-    return true; // PNG
-  }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return true; // JPEG
-  }
-  if (buf.length >= 6) {
-    const head6 = buf.subarray(0, 6).toString('ascii');
-    if (head6 === 'GIF87a' || head6 === 'GIF89a') return true;
-  }
-  if (
-    buf.length >= 12 &&
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return true;
-  }
-  return false;
-}
-
-export function setAgentAvatarBytes({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function setAgentAvatarBytes({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const id = str(args, 'id', method, { min: 1 });
   const rec = deps.auth.assertAgentAccess(auth, id);
   const pngBase64 = str(args, 'pngBase64', method);
   let avatarPath = rec.avatarPath;
   if (pngBase64.trim().length === 0) {
-    if (avatarPath && fs.existsSync(avatarPath)) fs.unlinkSync(avatarPath);
+    if (avatarPath) {
+      const verified = await resolveContainedAvatar(deps.db.agentsDir, avatarPath);
+      if (verified) {
+        await fs.promises.unlink(verified.resolvedPath).catch((err) => {
+          if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw err;
+        });
+      }
+    }
     avatarPath = null;
   } else {
     const trimmed = pngBase64.trim();
@@ -329,19 +307,74 @@ export function setAgentAvatarBytes({ deps, method, args, auth, slim }: RpcCall)
     }
     const buf = Buffer.from(cleaned, 'base64');
     if (buf.length > 5 * 1024 * 1024) throw new HttpError(413, 'avatar exceeds 5 MB');
-    if (!isSupportedAvatarMagic(buf)) {
+    if (detectAvatarMimeType(buf) === null) {
       throw badRequest(`${method}: args.pngBase64: must be valid PNG, JPEG, WebP, or GIF image bytes`);
     }
     const dir = path.join(deps.db.agentsDir, id);
-    fs.mkdirSync(dir, { recursive: true });
-    avatarPath = path.join(dir, 'avatar.png');
-    fs.writeFileSync(avatarPath, buf);
+    const resolvedRootBase = path.resolve(deps.db.agentsDir);
+    const resolvedRoot = resolvedRootBase.endsWith(path.sep) ? resolvedRootBase : resolvedRootBase + path.sep;
+    avatarPath = path.resolve(dir, 'avatar.png');
+    if (!avatarPath.startsWith(resolvedRoot)) {
+      throw forbidden('avatar path escapes agents directory');
+    }
+    await fs.promises.mkdir(dir, { recursive: true });
+    const [realRoot, realDir] = await Promise.all([
+      fs.promises.realpath(deps.db.agentsDir),
+      fs.promises.realpath(dir),
+    ]);
+    const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    if (!realDir.startsWith(realRootPrefix)) {
+      throw forbidden('avatar directory escapes agents directory');
+    }
+    let existingExists = false;
+    try {
+      await fs.promises.lstat(avatarPath);
+      existingExists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+    if (existingExists) {
+      const verified = await resolveContainedAvatar(deps.db.agentsDir, avatarPath);
+      if (!verified) {
+        throw forbidden('avatar path must not be a symlink or escape agents directory');
+      }
+    }
+    const noFollowFlag = fs.constants.O_NOFOLLOW ?? 0;
+    if (noFollowFlag === 0) {
+      try {
+        const st = await fs.promises.lstat(avatarPath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw forbidden('avatar path must not be a symlink');
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      }
+    }
+    let handle: fs.promises.FileHandle;
+    try {
+      handle = await fs.promises.open(
+        avatarPath,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | noFollowFlag,
+        0o600,
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP') {
+        throw forbidden('avatar path must not be a symlink');
+      }
+      throw err;
+    }
+    try {
+      await handle.writeFile(buf);
+    } finally {
+      await handle.close();
+    }
   }
   const updated = deps.db.updateAgentFields(id, {
     avatarPath,
     avatarVersion: rec.avatarVersion + 1,
   })!;
-  const fullSummary = deps.db.toAgentSummary(updated, false);
+  const fullSummary = await deps.db.toAgentSummaryAsync(updated, false);
   deps.bus.publish(
     'agent-upserted',
     { activeAgentId: id, agent: fullSummary },
@@ -375,7 +408,14 @@ export function deleteAgents({ deps, method, args, auth }: RpcCall): unknown {
   for (const id of accessible) {
     deps.kernel.interruptAgentRun(id, { discardSteers: true });
   }
+  const persistedWorktrees = deps.db.listSubagentWorktreesForAgents(accessible);
   const deletedIds = deps.db.deleteAgents(accessible);
+  const deletedSet = new Set(deletedIds);
+  for (const wt of persistedWorktrees) {
+    if (deletedSet.has(wt.parentAgentId) || deletedSet.has(wt.conversationAgentId)) {
+      void removeIsolatedWorktree(wt.worktreePath, wt.worktreePath, wt.worktreeBranch, true).catch(() => {});
+    }
+  }
   const affectedOwners = new Set<string>();
   const boxManager = (deps as {
     boxManager?: {
@@ -386,6 +426,7 @@ export function deleteAgents({ deps, method, args, auth }: RpcCall): unknown {
     const ownerUserId = ownerById.get(id) ?? auth.user.id;
     affectedOwners.add(ownerUserId);
     deps.kernel.resetAgentRuntime(id, { deleted: true });
+    void deps.kernel.memoryManager?.forgetOwner?.({ scope: 'agent', ownerId: id, userId: ownerUserId });
     void boxManager?.cleanupDeletedAgent?.(id, { ownerUserId, forkId: forkIdByAgent.get(id) });
     removeSharedBrowserStoreForAgent(deps.db.dataDir, ownerUserId, id);
     deps.bus.publish('agent-deleted', { id }, { ownerUserId });
@@ -396,7 +437,7 @@ export function deleteAgents({ deps, method, args, auth }: RpcCall): unknown {
   return { ok: true, deletedIds };
 }
 
-export function createGroup({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function createGroup({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const memberAgentIds = strArray(args, 'memberAgentIds', method);
   const uniqueIds = [...new Set(memberAgentIds.map((m) => m.trim()).filter(Boolean))];
   if (uniqueIds.length < 2 || uniqueIds.length > 6) {
@@ -444,12 +485,12 @@ export function createGroup({ deps, method, args, auth, slim }: RpcCall): unknow
     updatedAtMs: now,
   };
   deps.db.insertAgent(rec, uniqueIds);
-  const fullSummary = deps.db.toAgentSummary(rec, false);
+  const fullSummary = await deps.db.toAgentSummaryAsync(rec, false);
   deps.bus.publish('agent-upserted', { activeAgentId: id, agent: fullSummary }, { ownerUserId: auth.user.id, agentId: id });
   return { agent: slim ? { ...fullSummary, avatarDataUrl: null } : fullSummary, transcript: [] };
 }
 
-export function setGroupMembers({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function setGroupMembers({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const id = str(args, 'id', method, { min: 1 });
   const grp = deps.auth.assertAgentAccess(auth, id);
   if (!grp.isGroup) throw notFound(`group not found: ${id}`);
@@ -464,17 +505,17 @@ export function setGroupMembers({ deps, method, args, auth, slim }: RpcCall): un
   }
   deps.db.setGroupMembers(id, uniqueIds);
   const updated = deps.db.getAgentRecord(id)!;
-  const fullSummary = deps.db.toAgentSummary(updated, false);
+  const fullSummary = await deps.db.toAgentSummaryAsync(updated, false);
   deps.bus.publish('agent-upserted', { activeAgentId: id, agent: fullSummary }, { ownerUserId: updated.ownerUserId, agentId: id });
   return { agent: slim ? { ...fullSummary, avatarDataUrl: null } : fullSummary };
 }
 
-export function setAgentInstructions({ deps, method, args, auth, slim }: RpcCall): unknown {
+export async function setAgentInstructions({ deps, method, args, auth, slim }: RpcCall): Promise<unknown> {
   const id = optStr(args, 'id', method) ?? str(args, 'agentId', method, { min: 1 });
   deps.auth.assertAgentAccess(auth, id);
   const instructions = optStr(args, 'instructions', method, { max: 32000 }) ?? '';
   const updated = deps.db.updateAgentFields(id, { instructions })!;
-  return { ok: true, agent: deps.db.toAgentSummary(updated, slim) };
+  return { ok: true, agent: await deps.db.toAgentSummaryAsync(updated, slim) };
 }
 
 export function listBotTemplates({ deps, auth }: RpcCall): unknown {
@@ -500,8 +541,10 @@ export async function getAgentAvatar({ deps, method, args, auth }: RpcCall): Pro
   const rec = deps.auth.assertAgentAccess(auth, id);
   if (rec.avatarPath) {
     try {
-      const buf = await fs.promises.readFile(rec.avatarPath);
-      return { dataUrl: `data:image/png;base64,${buf.toString('base64')}` };
+      const avatar = await readContainedAvatarNoFollow(deps.db.agentsDir, rec.avatarPath);
+      if (avatar) {
+        return { dataUrl: `data:${avatar.mime};base64,${avatar.buf.toString('base64')}` };
+      }
     } catch {
       return { dataUrl: null };
     }

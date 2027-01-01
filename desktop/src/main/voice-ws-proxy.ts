@@ -26,11 +26,27 @@ const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
  */
 export class VoiceWsProxy {
   private server: http.Server | null = null;
+  private pendingServer: http.Server | null = null;
   private startPromise: Promise<number> | null = null;
+  private startReject: ((err: Error) => void) | null = null;
   private port = 0;
+  private sessionGen = 0;
+  private lifecycleGen = 0;
+  private disposed = false;
   private readonly tickets = new Map<string, StoredTicket>();
+  private readonly activeSockets = new Set<Duplex>();
+
+  private trackSocket(sock: Duplex): void {
+    this.activeSockets.add(sock);
+    sock.once('close', () => {
+      this.activeSockets.delete(sock);
+    });
+  }
 
   private async ensureListening(): Promise<number> {
+    if (this.disposed) {
+      throw new Error('VoiceWsProxy closed');
+    }
     if (this.server && this.port > 0) {
       return this.port;
     }
@@ -38,33 +54,77 @@ export class VoiceWsProxy {
       return this.startPromise;
     }
 
+    const gen = this.lifecycleGen;
     this.startPromise = new Promise<number>((resolve, reject) => {
+      let settled = false;
+      const settleResolve = (port: number) => {
+        if (settled) return;
+        settled = true;
+        resolve(port);
+      };
+      const settleReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      this.startReject = settleReject;
+
       const srv = http.createServer((_req, res) => {
         res.writeHead(426, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('WebSocket upgrade required');
       });
+      this.pendingServer = srv;
 
       srv.on('upgrade', (req, socket, head) => {
         this.handleUpgrade(req, socket, head);
       });
 
-      srv.once('error', (err) => {
-        this.startPromise = null;
-        reject(err);
+      srv.on('error', (err) => {
+        if (this.pendingServer === srv) {
+          this.pendingServer = null;
+        }
+        if (this.lifecycleGen === gen) {
+          this.startPromise = null;
+          this.startReject = null;
+        }
+        settleReject(err instanceof Error ? err : new Error(String(err)));
       });
 
       srv.listen(0, '127.0.0.1', () => {
-        const addr = srv.address();
-        if (!addr || typeof addr === 'string') {
-          this.startPromise = null;
-          srv.close();
-          reject(new Error('Failed to bind loopback voice WebSocket proxy'));
+        if (this.disposed || this.lifecycleGen !== gen) {
+          if (this.pendingServer === srv) {
+            this.pendingServer = null;
+          }
+          if (this.lifecycleGen === gen) {
+            this.startPromise = null;
+            this.startReject = null;
+          }
+          try {
+            srv.closeAllConnections?.();
+            srv.close();
+          } catch {
+            // ignore
+          }
+          settleReject(new Error('VoiceWsProxy closed'));
           return;
         }
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') {
+          if (this.pendingServer === srv) {
+            this.pendingServer = null;
+          }
+          this.startPromise = null;
+          this.startReject = null;
+          srv.close();
+          settleReject(new Error('Failed to bind loopback voice WebSocket proxy'));
+          return;
+        }
+        this.pendingServer = null;
         this.server = srv;
         this.port = addr.port;
         this.startPromise = null;
-        resolve(this.port);
+        this.startReject = null;
+        settleResolve(this.port);
       });
     });
 
@@ -80,7 +140,11 @@ export class VoiceWsProxy {
   }
 
   async registerTarget(target: VoiceWsProxyTarget): Promise<string> {
+    const gen = this.sessionGen;
     const port = await this.ensureListening();
+    if (this.disposed || gen !== this.sessionGen) {
+      throw new Error('VoiceWsProxy closed or reset during registration');
+    }
     const now = Date.now();
     this.purgeExpired(now);
     const ticket = crypto.randomBytes(24).toString('hex');
@@ -202,6 +266,8 @@ export class VoiceWsProxy {
       return;
     }
     this.tickets.delete(ticket);
+    const gen = this.sessionGen;
+    this.trackSocket(clientSocket);
 
     const candidates = [stored.primaryUrl];
     if (stored.fallbackUrl && stored.fallbackUrl !== stored.primaryUrl) {
@@ -214,16 +280,17 @@ export class VoiceWsProxy {
         statusMessage: 'Bad Gateway',
       };
       for (const candidate of candidates) {
-        if (clientSocket.destroyed) return;
+        if (clientSocket.destroyed || gen !== this.sessionGen) return;
         try {
           const { res, upstreamSocket, upstreamHead } = await this.attemptUpstream(
             candidate,
             req.headers,
           );
-          if (clientSocket.destroyed) {
+          if (clientSocket.destroyed || gen !== this.sessionGen) {
             upstreamSocket.destroy();
             return;
           }
+          this.trackSocket(upstreamSocket);
 
           const lines: string[] = [
             'HTTP/1.1 101 Switching Protocols',
@@ -279,10 +346,33 @@ export class VoiceWsProxy {
     })();
   }
 
-  close(): void {
+  resetForAccountSwitch(): void {
+    this.sessionGen += 1;
     this.tickets.clear();
+    for (const sock of [...this.activeSockets]) {
+      this.activeSockets.delete(sock);
+      if (!sock.destroyed) {
+        sock.destroy();
+      }
+    }
+  }
+
+  close(): void {
+    this.disposed = true;
+    this.lifecycleGen += 1;
+    this.resetForAccountSwitch();
+    if (this.pendingServer) {
+      try {
+        this.pendingServer.closeAllConnections?.();
+        this.pendingServer.close();
+      } catch {
+        // ignore
+      }
+      this.pendingServer = null;
+    }
     if (this.server) {
       try {
+        this.server.closeAllConnections?.();
         this.server.close();
       } catch {
         // ignore
@@ -290,6 +380,11 @@ export class VoiceWsProxy {
       this.server = null;
       this.port = 0;
     }
+    const rejectStart = this.startReject;
+    this.startReject = null;
     this.startPromise = null;
+    if (rejectStart) {
+      rejectStart(new Error('VoiceWsProxy closed'));
+    }
   }
 }

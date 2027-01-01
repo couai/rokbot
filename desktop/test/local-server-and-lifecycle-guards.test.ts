@@ -39,6 +39,7 @@ import {
   EmbeddedWorkbenchHttpServer,
 } from '../src/main/coding-workbench/remote-server.js';
 import { createBeforeQuitCleanupHandler, readBoundedResponseOrStream } from '../src/main/index.js';
+import { LocalPermissionStore } from '../src/main/local-permissions.js';
 import { StableLoopbackProxy } from '../src/main/stable-loopback-proxy.js';
 
 const tempDirs: string[] = [];
@@ -129,7 +130,11 @@ describe('Local Server & Proxy Security Guards', () => {
   it('EmbeddedWorkbenchHttpServer rejects Origin: null, untrusted Origins, bad Hosts, and non-JSON POSTs while allowing legitimate flows', async () => {
     const dataDir = await makeTempDir('rokbot-wb-sec-data-');
     const projDir = await makeTempDir('rokbot-wb-sec-proj-');
-    const service = new CodingWorkbenchService(dataDir, () => {});
+    const permStore = new LocalPermissionStore({
+      baseDir: path.join(dataDir, 'local-exec'),
+      defaultPermission: 'always',
+    });
+    const service = new CodingWorkbenchService(dataDir, () => {}, { permissionStore: permStore });
     const srv = new EmbeddedWorkbenchHttpServer({ service, port: 0 });
     cleanups.push(async () => {
       await srv.stop();

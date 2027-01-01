@@ -1,17 +1,18 @@
-import fs from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { hashPasswordAsync, verifyPasswordAsync } from '../../auth/passwords.js';
 import { WEB_COOKIE_NAME, type AuthContext, type AuthService } from '../../auth/service.js';
+import { getMcpServerForBus, getMcpServerForDb } from '../../mcp/server.js';
 import { badRequest, cookie, forbidden, HttpError, isHttpsRequest, parseCookies, readJson, sendJson } from '../../util/http.js';
 import { sha256Hex, TOKEN_RE } from '../../util/ids.js';
+import { getVoiceGatewayForBus, getVoiceGatewayForDb } from '../voice.js';
 import type { RequestContext } from './context.js';
 
 /** Proxies can also use tickets. Their handlers decide whether a device session is required. */
-export function optionalDeviceAuth(auth: AuthService, req: IncomingMessage): AuthContext | null {
+export async function optionalDeviceAuthAsync(auth: AuthService, req: IncomingMessage): Promise<AuthContext | null> {
   try {
-    return auth.authenticateDeviceRequest(req);
+    return await auth.authenticateDeviceRequestAsync(req);
   } catch {
     return null;
   }
@@ -112,9 +113,7 @@ export async function handleAuthRoutes(ctx: RequestContext): Promise<boolean> {
     const absCleaned = path.isAbsolute(cleaned)
       ? path.resolve(cleaned)
       : path.resolve(services.db.agentsDir, cleaned);
-    const realAgentsDir = fs.existsSync(services.db.agentsDir)
-      ? fs.realpathSync(services.db.agentsDir)
-      : path.resolve(services.db.agentsDir);
+    const realAgentsDir = await services.attachments.getRealAgentsDirAsync();
     const relLogical = path.relative(services.db.agentsDir, absCleaned);
     const relReal = path.relative(realAgentsDir, absCleaned);
     const pickedRel =
@@ -164,6 +163,14 @@ export async function handleAuthRoutes(ctx: RequestContext): Promise<boolean> {
         services.db.revokeDevice(auth.device.id);
         services.boxManager.revokeTicketsForDevice(auth.device.id);
         services.bus.disconnectDevice(auth.device.id);
+        (services.voice ?? getVoiceGatewayForDb(services.db) ?? getVoiceGatewayForBus(services.bus))?.disconnectDevice(
+          auth.device.id,
+        );
+        if (auth.device.tokenHash) {
+          (services.mcp ?? getMcpServerForDb(services.db) ?? getMcpServerForBus(services.bus))?.disconnectTokenHashes([
+            auth.device.tokenHash,
+          ]);
+        }
       }
     } catch {
       // Only clear cookie when authenticateDeviceRequestAsync succeeded.
@@ -207,14 +214,25 @@ export async function handleChangePassword(ctx: RequestContext, auth: AuthContex
       .listDevices(auth.user.id)
       .filter((d) => d.id !== keepDeviceId);
     services.db.revokeOtherDevices(auth.user.id, keepDeviceId);
+    const voice = services.voice ?? getVoiceGatewayForDb(services.db) ?? getVoiceGatewayForBus(services.bus);
     if (!keepDeviceId) {
       services.boxManager.revokeTicketsForUser(auth.user.id);
+      voice?.disconnectUser(auth.user.id);
     } else {
       for (const dev of otherDevices) {
         services.boxManager.revokeTicketsForDevice(dev.id);
+        voice?.disconnectDevice(dev.id);
       }
     }
     services.bus.disconnectOtherUserDevices(auth.user.id, keepDeviceId);
+    const revokedTokenHashes = otherDevices
+      .map((d) => d.tokenHash)
+      .filter((h): h is string => Boolean(h));
+    if (revokedTokenHashes.length > 0) {
+      (services.mcp ?? getMcpServerForDb(services.db) ?? getMcpServerForBus(services.bus))?.disconnectTokenHashes(
+        revokedTokenHashes,
+      );
+    }
   }
   sendJson(res, 200, { ok: true });
 }

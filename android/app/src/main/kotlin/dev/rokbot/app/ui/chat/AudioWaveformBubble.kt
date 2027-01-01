@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.sp
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import dev.rokbot.app.data.local.MediaDiskCache
 import dev.rokbot.app.data.model.AttachmentRef
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
@@ -93,8 +94,50 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.util.LinkedHashMap
+import java.util.Locale
 import kotlin.math.abs
+
+internal fun buildVoiceMemoTtsCacheFileName(
+    hostKey: String,
+    agentId: String,
+    voiceId: String?,
+    text: String,
+    ext: String
+): String {
+    val normalizedHost = hostKey.trim().lowercase(Locale.US).trimEnd('/')
+    val rawKey = "$normalizedHost|${agentId.trim()}|${voiceId?.trim().orEmpty()}|$text"
+    val hash = MediaDiskCache.sha256Hex(rawKey).take(32)
+    val cleanExt = ext.trim().trimStart('.').lowercase(Locale.US).ifBlank { "mp3" }
+    return "preview_vm_$hash.$cleanExt"
+}
+
+internal fun writeVoiceMemoTtsCacheFileAtomically(
+    cacheDir: File,
+    fileName: String,
+    bytes: ByteArray
+): File {
+    cacheDir.mkdirs()
+    val target = File(cacheDir, fileName)
+    val tmp = File(cacheDir, "${fileName}.${System.nanoTime()}.tmp")
+    try {
+        FileOutputStream(tmp).use { out ->
+            out.write(bytes)
+            out.flush()
+        }
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+        runCatching { target.setLastModified(System.currentTimeMillis()) }
+        return target
+    } catch (t: Throwable) {
+        runCatching { tmp.delete() }
+        throw t
+    }
+}
 
 internal fun buildVoiceMemoKey(
     agentId: String,
@@ -459,6 +502,21 @@ object VoiceMemoPlaybackRegistry {
         }
     }
 
+    /** Migrates seek handler and active snapshot key when a synthesizing memo finalizes its key. */
+    fun rebindKey(oldKey: String, newKey: String) {
+        if (oldKey == newKey) return
+        synchronized(lock) {
+            val moved = seekHandlers.remove(oldKey)
+            if (moved != null && !seekHandlers.containsKey(newKey)) {
+                seekHandlers[newKey] = moved
+            }
+            val cur = _snapshot.value
+            if (cur.activeKey == oldKey) {
+                _snapshot.value = cur.copy(activeKey = newKey)
+            }
+        }
+    }
+
     fun updateState(key: String, isPlaying: Boolean, positionMs: Long, durationMs: Long) {
         synchronized(lock) {
             val cur = _snapshot.value
@@ -534,7 +592,8 @@ fun VoiceMemoPellet(
     transcript: String? = ref.transcript,
     initialDurationMs: Long? = ref.resolvedDurationMs,
     peaks: List<Float>? = ref.peaks,
-    onOpenTranscript: (() -> Unit)? = null
+    onOpenTranscript: (() -> Unit)? = null,
+    attachmentIndex: Int = 0
 ) {
     AudioWaveformBubble(
         ref = ref,
@@ -546,7 +605,8 @@ fun VoiceMemoPellet(
         transcript = transcript,
         initialDurationMs = initialDurationMs,
         peaks = peaks,
-        onOpenTranscript = onOpenTranscript
+        onOpenTranscript = onOpenTranscript,
+        attachmentIndex = attachmentIndex
     )
 }
 
@@ -565,7 +625,8 @@ internal data class VoiceMemoSource(
     val transcript: String?,
     val estimatedFallbackMs: Long,
     val isZh: Boolean,
-    val repository: ChatRepository
+    val repository: ChatRepository,
+    val attachmentIndex: Int = 0
 ) {
     val hasAudioSource: Boolean get() = !ref.resolvedPath.isNullOrBlank()
     val isSynthesizing: Boolean get() = !hasAudioSource && ref.resolvedAudioStatus == "synthesizing"
@@ -608,6 +669,21 @@ internal object VoiceMemoPlaybackEngine {
     private var currentSeekHandler: ((Long) -> Unit)? = null
     private var pendingSeekFraction: Float? = null
     private var pendingSeekBeforeReady: Float? = null
+    private var pendingSeekMemoKey: String? = null
+
+    private fun clearPendingSeekFractionLocked() {
+        pendingSeekFraction = null
+        if (pendingSeekBeforeReady == null) {
+            pendingSeekMemoKey = null
+        }
+    }
+
+    private fun clearPendingSeekBeforeReadyLocked() {
+        pendingSeekBeforeReady = null
+        if (pendingSeekFraction == null) {
+            pendingSeekMemoKey = null
+        }
+    }
     private var isScrubbing: Boolean = false
     private var retriedFinalizedAfterLiveError: Boolean = false
     private var endDispatchedForPlay: Boolean = false
@@ -662,7 +738,8 @@ internal object VoiceMemoPlaybackEngine {
         if (cur.memoKey == source.memoKey) return true
         return !source.entryId.isNullOrBlank() &&
             cur.agentId == source.agentId &&
-            cur.entryId == source.entryId
+            cur.entryId == source.entryId &&
+            cur.attachmentIndex == source.attachmentIndex
     }
 
     fun stateFor(memoKey: String): Flow<VoiceMemoEngineState?> =
@@ -695,7 +772,7 @@ internal object VoiceMemoPlaybackEngine {
             if (_state.value.activeKey == memoKey) {
                 isScrubbing = scrubbing
                 if (scrubbing) {
-                    pendingSeekFraction = null
+                    clearPendingSeekFractionLocked()
                 }
             }
         }
@@ -718,7 +795,9 @@ internal object VoiceMemoPlaybackEngine {
         captureContext(context)
         val st = _state.value
         val curPlayer = player
-        if (st.activeKey == source.memoKey && curPlayer != null && curPlayer.isPlaying) {
+        if (st.activeKey == source.memoKey && curPlayer != null &&
+            (curPlayer.isPlaying || (curPlayer.playWhenReady && curPlayer.playbackState != Player.STATE_ENDED))
+        ) {
             pauseIfActive(source.memoKey)
             AudioBubbleCoordinator.pauseActive(source.memoKey)
             return
@@ -860,11 +939,29 @@ internal object VoiceMemoPlaybackEngine {
 
         if (curSpec?.isLive == true) {
             if (source.hasAudioSource) {
-                synchronized(lock) { pendingSeekFraction = clamped }
+                synchronized(lock) {
+                    pendingSeekFraction = clamped
+                    pendingSeekMemoKey = source.memoKey
+                }
                 AudioBubbleCoordinator.activate(source.memoKey)
                 loadAndPlay(context, source, forceFinalized = true)
             } else {
-                synchronized(lock) { pendingSeekBeforeReady = clamped }
+                synchronized(lock) {
+                    pendingSeekBeforeReady = clamped
+                    pendingSeekMemoKey = source.memoKey
+                }
+                if (startPlayback) {
+                    AudioBubbleCoordinator.activate(source.memoKey)
+                    if (activePlayer != null) {
+                        if (activePlayer.playbackState == Player.STATE_IDLE) {
+                            activePlayer.prepare()
+                        }
+                        activePlayer.playWhenReady = true
+                        activePlayer.play()
+                    } else {
+                        startOrResume(context, source)
+                    }
+                }
             }
             return
         }
@@ -872,6 +969,7 @@ internal object VoiceMemoPlaybackEngine {
         if (source.isSynthesizing) {
             synchronized(lock) {
                 pendingSeekBeforeReady = clamped
+                pendingSeekMemoKey = source.memoKey
                 suppressedAutoPlayKeys.remove(source.memoKey)
                 sawSynthesizingKeys.add(source.memoKey)
             }
@@ -882,7 +980,10 @@ internal object VoiceMemoPlaybackEngine {
 
         if (source.isSynthesisFailed) {
             if (!source.entryId.isNullOrBlank()) {
-                synchronized(lock) { pendingSeekBeforeReady = clamped }
+                synchronized(lock) {
+                    pendingSeekBeforeReady = clamped
+                    pendingSeekMemoKey = source.memoKey
+                }
                 retrySynthesisAndPlay(context, source)
             }
             return
@@ -898,38 +999,61 @@ internal object VoiceMemoPlaybackEngine {
             }
             if (activePlayer.duration > 0L) {
                 val targetMs = (clamped * activePlayer.duration).toLong().coerceIn(0L, activePlayer.duration)
-                synchronized(lock) { pendingSeekFraction = null }
+                synchronized(lock) { clearPendingSeekFractionLocked() }
                 activePlayer.seekTo(targetMs)
                 _state.value = _state.value.copy(positionMs = targetMs)
             } else {
-                synchronized(lock) { pendingSeekFraction = clamped }
+                synchronized(lock) {
+                    pendingSeekFraction = clamped
+                    pendingSeekMemoKey = source.memoKey
+                }
             }
             if (startPlayback) {
                 activePlayer.playWhenReady = true
                 activePlayer.play()
             }
         } else if (startPlayback) {
-            synchronized(lock) { pendingSeekFraction = clamped }
+            synchronized(lock) {
+                pendingSeekFraction = clamped
+                pendingSeekMemoKey = source.memoKey
+            }
             startOrResume(context, source)
         }
     }
 
     fun pauseIfActive(memoKey: String) {
-        val (p, wasWaiting, wasLoading) = synchronized(lock) {
+        val targetPlayer = synchronized(lock) {
             val st = _state.value
-            if (st.activeKey != memoKey) return@synchronized Triple(null, false, false)
+            if (st.activeKey != memoKey) return
             loadGeneration += 1L
             loadJob?.cancel()
             loadJob = null
-            Triple(player, st.waitingForSynthesis, st.isLoading)
+            progressJob?.cancel()
+            progressJob = null
+            val p = player
+            if (st.isPlaying || st.waitingForSynthesis || st.isLoading || p != null) {
+                _state.value = st.copy(
+                    isPlaying = false,
+                    isLoading = false,
+                    waitingForSynthesis = false
+                )
+            }
+            p
         }
-        p?.let { if (it.isPlaying) it.pause() }
-        if (wasWaiting || wasLoading || p != null) {
-            _state.value = _state.value.copy(
-                isPlaying = false,
-                isLoading = false,
-                waitingForSynthesis = false
+        targetPlayer?.let { p ->
+            VoiceMemoPlaybackRegistry.updateState(
+                memoKey,
+                false,
+                _state.value.positionMs,
+                _state.value.durationMs
             )
+            scope.launch {
+                val isCurrentPlayer = synchronized(lock) { player === p }
+                if (isCurrentPlayer) {
+                    p.playWhenReady = false
+                    p.pause()
+                }
+            }
         }
     }
 
@@ -944,10 +1068,12 @@ internal object VoiceMemoPlaybackEngine {
                 cur.memoKey != source.memoKey &&
                 !source.entryId.isNullOrBlank() &&
                 cur.agentId == source.agentId &&
-                cur.entryId == source.entryId
+                cur.entryId == source.entryId &&
+                cur.attachmentIndex == source.attachmentIndex
             ) {
                 val old = cur.memoKey
                 currentSource = source
+                if (pendingSeekMemoKey == old) pendingSeekMemoKey = source.memoKey
                 if (sawSynthesizingKeys.remove(old)) sawSynthesizingKeys.add(source.memoKey)
                 if (suppressedAutoPlayKeys.remove(old)) suppressedAutoPlayKeys.add(source.memoKey)
                 speedByKey[old]?.let { sp -> speedByKey[source.memoKey] = sp }
@@ -959,6 +1085,7 @@ internal object VoiceMemoPlaybackEngine {
         }
         if (reboundOldKey != null) {
             AudioBubbleCoordinator.rebindKey(reboundOldKey, source.memoKey)
+            VoiceMemoPlaybackRegistry.rebindKey(reboundOldKey, source.memoKey)
         }
 
         if (source.isSynthesizing) {
@@ -1022,7 +1149,10 @@ internal object VoiceMemoPlaybackEngine {
                 return
             }
             if (queuedSeek != null) {
-                synchronized(lock) { pendingSeekFraction = queuedSeek }
+                synchronized(lock) {
+                    pendingSeekFraction = queuedSeek
+                    pendingSeekMemoKey = source.memoKey
+                }
                 AudioBubbleCoordinator.activate(source.memoKey)
                 loadAndPlay(context, source, forceFinalized = true)
             } else {
@@ -1035,7 +1165,7 @@ internal object VoiceMemoPlaybackEngine {
             val waiting = _state.value.activeKey == source.memoKey && _state.value.waitingForSynthesis
             val saw = sawSynthesizingKeys.remove(source.memoKey)
             val sup = suppressedAutoPlayKeys.remove(source.memoKey)
-            val q = if (waiting) pendingSeekBeforeReady.also { pendingSeekBeforeReady = null } else null
+            val q = if (waiting) pendingSeekBeforeReady.also { clearPendingSeekBeforeReadyLocked() } else null
             Quad(waiting, saw, sup, q)
         }
 
@@ -1047,7 +1177,10 @@ internal object VoiceMemoPlaybackEngine {
 
         if (wasWaiting || claimedAutoPlay) {
             if (queuedSeek != null) {
-                synchronized(lock) { pendingSeekFraction = queuedSeek }
+                synchronized(lock) {
+                    pendingSeekFraction = queuedSeek
+                    pendingSeekMemoKey = source.memoKey
+                }
             }
             if (wasWaiting) {
                 AudioBubbleCoordinator.activate(source.memoKey)
@@ -1073,7 +1206,10 @@ internal object VoiceMemoPlaybackEngine {
             val cur = currentSource
             if (cur != null && cur.agentId == agentId) {
                 sources.firstOrNull {
-                    it.memoKey == cur.memoKey || (!it.entryId.isNullOrBlank() && it.entryId == cur.entryId)
+                    it.memoKey == cur.memoKey ||
+                        (!it.entryId.isNullOrBlank() &&
+                            it.entryId == cur.entryId &&
+                            it.attachmentIndex == cur.attachmentIndex)
                 }
             } else {
                 null
@@ -1106,6 +1242,66 @@ internal object VoiceMemoPlaybackEngine {
         if (key != null) AudioBubbleCoordinator.pauseActive(key)
     }
 
+    fun clearSession() {
+        val key = _state.value.activeKey
+        synchronized(lock) {
+            sawSynthesizingKeys.clear()
+            suppressedAutoPlayKeys.clear()
+            speedByKey.clear()
+            playlistSources.clear()
+            playlistAgentIds.clear()
+        }
+        releasePlayerAndClear(keepLastSpeed = false)
+        if (key != null) AudioBubbleCoordinator.pauseActive(key)
+    }
+
+    internal fun attachTestPlayerForUnitTest(
+        source: VoiceMemoSource,
+        testPlayer: ExoPlayer,
+        seekHandler: (Long) -> Unit,
+        isLive: Boolean = true
+    ) {
+        synchronized(lock) {
+            loadGeneration += 1L
+            loadJob?.cancel()
+            loadJob = null
+            progressJob?.cancel()
+            progressJob = null
+            currentSource = source
+            player = testPlayer
+            playerListener = null
+            currentSeekHandler = seekHandler
+            currentStreamSpec = BubbleStreamSpec(
+                uri = Uri.parse("https://localhost/test-stream"),
+                headers = emptyMap(),
+                isLive = isLive
+            )
+            _state.value = VoiceMemoEngineState(
+                activeKey = source.memoKey,
+                activeAgentId = source.agentId,
+                activeEntryId = source.entryId,
+                isPlaying = testPlayer.isPlaying,
+                isLoading = false,
+                waitingForSynthesis = false,
+                isLiveStream = isLive,
+                positionMs = testPlayer.currentPosition.coerceAtLeast(0L),
+                durationMs = testPlayer.duration.takeIf { it > 0L } ?: source.estimatedFallbackMs,
+                speed = 1f,
+                loadError = null,
+                hasPlayer = true
+            )
+        }
+        AudioBubbleCoordinator.activate(source.memoKey)
+        VoiceMemoPlaybackRegistry.register(source.memoKey, seekHandler)
+        VoiceMemoPlaybackRegistry.updateState(
+            source.memoKey,
+            testPlayer.isPlaying,
+            testPlayer.currentPosition.coerceAtLeast(0L),
+            testPlayer.duration.takeIf { it > 0L } ?: source.estimatedFallbackMs
+        )
+        startProgressPolling(testPlayer)
+    }
+
     internal fun resetForTest() {
         synchronized(lock) {
             loadGeneration += 1L
@@ -1127,6 +1323,7 @@ internal object VoiceMemoPlaybackEngine {
             currentStreamSpec = null
             pendingSeekFraction = null
             pendingSeekBeforeReady = null
+            pendingSeekMemoKey = null
             isScrubbing = false
             retriedFinalizedAfterLiveError = false
             endDispatchedForPlay = false
@@ -1168,6 +1365,22 @@ internal object VoiceMemoPlaybackEngine {
                 prevSeek = null
             }
             currentSource = source
+            val safeDurationMs = source.estimatedFallbackMs.coerceAtLeast(0L)
+            val activePendingFraction = if (pendingSeekMemoKey == null || pendingSeekMemoKey == source.memoKey) {
+                pendingSeekBeforeReady ?: pendingSeekFraction
+            } else {
+                if (switching) {
+                    pendingSeekBeforeReady = null
+                    pendingSeekFraction = null
+                    pendingSeekMemoKey = null
+                }
+                null
+            }
+            val initialPositionMs = if (activePendingFraction != null && safeDurationMs > 0L) {
+                (activePendingFraction.coerceIn(0f, 1f) * safeDurationMs).toLong().coerceIn(0L, safeDurationMs)
+            } else {
+                0L
+            }
             _state.value = VoiceMemoEngineState(
                 activeKey = source.memoKey,
                 activeAgentId = source.agentId,
@@ -1176,8 +1389,8 @@ internal object VoiceMemoPlaybackEngine {
                 isLoading = loading,
                 waitingForSynthesis = waiting,
                 isLiveStream = false,
-                positionMs = 0L,
-                durationMs = source.estimatedFallbackMs.coerceAtLeast(0L),
+                positionMs = initialPositionMs,
+                durationMs = safeDurationMs,
                 speed = speedByKey[source.memoKey] ?: 1f,
                 loadError = null,
                 hasPlayer = player != null
@@ -1212,6 +1425,8 @@ internal object VoiceMemoPlaybackEngine {
             val oldKey = currentSource?.memoKey
             currentSource = null
             pendingSeekFraction = null
+            pendingSeekBeforeReady = null
+            pendingSeekMemoKey = null
             retriedFinalizedAfterLiveError = false
             endDispatchedForPlay = false
             if (!keepLastSpeed && oldKey != null) {
@@ -1309,20 +1524,39 @@ internal object VoiceMemoPlaybackEngine {
             if (txt.isEmpty()) null
             else {
                 val pref = source.repository.getBotVoicePreference(source.agentId)
-                val (bytes, mime) = source.repository.api.synthesizeSpeech(
-                    text = txt,
-                    voiceId = pref?.resolvedId,
-                    agentId = source.agentId
-                )
-                if (bytes.isEmpty()) null
-                else {
-                    val ext = if (mime.contains("mpeg", true) || mime.contains("mp3", true)) "mp3" else "wav"
-                    val cachedFile = withContext(Dispatchers.IO) {
-                        File(context.cacheDir, "voice_memo_${txt.hashCode()}.$ext").apply {
-                            writeBytes(bytes)
+                val voiceId = pref?.resolvedId
+                val hostKey = runCatching { source.repository.api.currentHostStorageKey() }.getOrDefault("default")
+                val cachedHit = withContext(Dispatchers.IO) {
+                    listOf("mp3", "wav")
+                        .asSequence()
+                        .map { ext -> File(context.cacheDir, buildVoiceMemoTtsCacheFileName(hostKey, source.agentId, voiceId, txt, ext)) }
+                        .firstOrNull { it.exists() && it.isFile && it.length() > 0L }
+                        ?.also { file ->
+                            val now = System.currentTimeMillis()
+                            if (now - file.lastModified() > 60_000L) {
+                                runCatching { file.setLastModified(now) }
+                            }
                         }
+                }
+                if (cachedHit != null) {
+                    BubbleStreamSpec(Uri.fromFile(cachedHit), emptyMap(), isLive = false)
+                } else {
+                    val (bytes, mime) = source.repository.api.synthesizeSpeech(
+                        text = txt,
+                        voiceId = voiceId,
+                        agentId = source.agentId
+                    )
+                    if (bytes.isEmpty()) null
+                    else {
+                        val ext = if (mime.contains("mpeg", true) || mime.contains("mp3", true)) "mp3" else "wav"
+                        val fileName = buildVoiceMemoTtsCacheFileName(hostKey, source.agentId, voiceId, txt, ext)
+                        val cachedFile = withContext(Dispatchers.IO) {
+                            writeVoiceMemoTtsCacheFileAtomically(context.cacheDir, fileName, bytes).also {
+                                prunePreviewAndViewerCache(context.cacheDir)
+                            }
+                        }
+                        BubbleStreamSpec(Uri.fromFile(cachedFile), emptyMap(), isLive = false)
                     }
-                    BubbleStreamSpec(Uri.fromFile(cachedFile), emptyMap(), isLive = false)
                 }
             }
         }
@@ -1358,6 +1592,7 @@ internal object VoiceMemoPlaybackEngine {
             context = context,
             uri = spec.uri,
             headers = spec.headers,
+            apiService = boundSource.repository.api,
             useCache = !spec.isLive
         ).apply {
             setPlaybackSpeed(speed)
@@ -1378,7 +1613,7 @@ internal object VoiceMemoPlaybackEngine {
                 if (playing) {
                     synchronized(lock) { endDispatchedForPlay = false }
                     AudioBubbleCoordinator.activate(key)
-                    startProgressPolling(key, newPlayer)
+                    startProgressPolling(newPlayer)
                 } else {
                     synchronized(lock) {
                         progressJob?.cancel()
@@ -1402,7 +1637,7 @@ internal object VoiceMemoPlaybackEngine {
                     _state.value = _state.value.copy(durationMs = newPlayer.duration)
                 }
                 if (playbackState == Player.STATE_READY && newPlayer.duration > 0L) {
-                    val pending = synchronized(lock) { pendingSeekFraction.also { pendingSeekFraction = null } }
+                    val pending = synchronized(lock) { pendingSeekFraction.also { clearPendingSeekFractionLocked() } }
                     if (pending != null) {
                         val targetMs = (pending * newPlayer.duration).toLong().coerceIn(0L, newPlayer.duration)
                         newPlayer.seekTo(targetMs)
@@ -1411,7 +1646,7 @@ internal object VoiceMemoPlaybackEngine {
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     val shouldDispatch = synchronized(lock) {
-                        pendingSeekFraction = null
+                        clearPendingSeekFractionLocked()
                         if (!endDispatchedForPlay) {
                             endDispatchedForPlay = true
                             true
@@ -1444,7 +1679,7 @@ internal object VoiceMemoPlaybackEngine {
                     if (retry) retriedFinalizedAfterLiveError = true
                     src to retry
                 }
-                synchronized(lock) { pendingSeekFraction = null }
+                synchronized(lock) { clearPendingSeekFractionLocked() }
                 if (canRetryFinal) {
                     loadAndPlay(context, curSrc, forceFinalized = true)
                 } else {
@@ -1487,24 +1722,23 @@ internal object VoiceMemoPlaybackEngine {
             newPlayer.currentPosition,
             newPlayer.duration.takeIf { it > 0L } ?: _state.value.durationMs
         )
-        startProgressPolling(boundSource.memoKey, newPlayer)
+        startProgressPolling(newPlayer)
     }
 
-    private fun startProgressPolling(memoKey: String, targetPlayer: ExoPlayer) {
+    private fun startProgressPolling(targetPlayer: ExoPlayer) {
         synchronized(lock) {
             progressJob?.cancel()
             progressJob = scope.launch {
                 while (true) {
-                    val active = synchronized(lock) {
-                        player === targetPlayer && currentSource?.memoKey == memoKey
-                    }
-                    if (!active) break
+                    val activeKey = synchronized(lock) {
+                        if (player === targetPlayer) currentSource?.memoKey else null
+                    } ?: break
                     val dur = targetPlayer.duration.takeIf { it > 0L } ?: _state.value.durationMs
                     val pending = synchronized(lock) { pendingSeekFraction }
                     var pos = _state.value.positionMs
                     if (pending != null && targetPlayer.duration > 0L && targetPlayer.playbackState == Player.STATE_READY) {
                         val targetMs = (pending * targetPlayer.duration).toLong().coerceIn(0L, targetPlayer.duration)
-                        synchronized(lock) { pendingSeekFraction = null }
+                        synchronized(lock) { clearPendingSeekFractionLocked() }
                         targetPlayer.seekTo(targetMs)
                         pos = targetMs
                     } else if (!isScrubbing && pending == null) {
@@ -1514,7 +1748,7 @@ internal object VoiceMemoPlaybackEngine {
                         positionMs = pos,
                         durationMs = dur
                     )
-                    VoiceMemoPlaybackRegistry.updateState(memoKey, targetPlayer.isPlaying, pos, dur)
+                    VoiceMemoPlaybackRegistry.updateState(activeKey, targetPlayer.isPlaying, pos, dur)
                     if (!targetPlayer.isPlaying) break
                     delay(80L)
                 }
@@ -1534,7 +1768,8 @@ fun AudioWaveformBubble(
     transcript: String? = ref.transcript,
     initialDurationMs: Long? = ref.resolvedDurationMs,
     peaks: List<Float>? = ref.peaks,
-    onOpenTranscript: (() -> Unit)? = null
+    onOpenTranscript: (() -> Unit)? = null,
+    attachmentIndex: Int = 0
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -1567,7 +1802,7 @@ fun AudioWaveformBubble(
     val memoKey = remember(agentId, entryId, ref, transcript, estimatedFallbackMs) {
         buildVoiceMemoKey(agentId, ref, transcript, estimatedFallbackMs, entryId = entryId)
     }
-    val currentSource = remember(memoKey, agentId, entryId, ref, isUser, transcript, estimatedFallbackMs, isZh, repository) {
+    val currentSource = remember(memoKey, agentId, entryId, attachmentIndex, ref, isUser, transcript, estimatedFallbackMs, isZh, repository) {
         VoiceMemoSource(
             memoKey = memoKey,
             agentId = agentId,
@@ -1577,7 +1812,8 @@ fun AudioWaveformBubble(
             transcript = transcript,
             estimatedFallbackMs = estimatedFallbackMs,
             isZh = isZh,
-            repository = repository
+            repository = repository,
+            attachmentIndex = attachmentIndex
         )
     }
 
@@ -1616,10 +1852,11 @@ fun AudioWaveformBubble(
             lastTappedSpanIdx = -1
         }
     }
-    val transcriptCacheKey = remember(agentId, ref) {
-        "$agentId:${ref.resolvedPath ?: ref.resolvedName}"
+    val hostKey = repository.api.currentHostStorageKey()
+    val transcriptCacheKey = remember(hostKey, agentId, ref) {
+        buildVoiceMemoTranscriptCacheKey(hostKey, agentId, ref)
     }
-    var transcriptState by remember(memoKey, transcriptReloadNonce) {
+    var transcriptState by remember(transcriptCacheKey, memoKey, transcriptReloadNonce) {
         mutableStateOf(
             resolveInitialVoiceMemoTranscriptState(
                 target = VoiceMemoTranscriptTarget(
@@ -1829,9 +2066,9 @@ fun AudioWaveformBubble(
                 ) {
                     val activeBarColor = colors.textPrimary
                     val inactiveBarColor = colors.textPrimary.copy(alpha = 0.35f)
-                    val synthBarAlpha = if (showSynthesizingPlaceholder) {
+                    val synthAlphaState: State<Float>? = if (showSynthesizingPlaceholder) {
                         val pulseTransition = rememberInfiniteTransition(label = "voice_synth_pulse")
-                        val alpha by pulseTransition.animateFloat(
+                        pulseTransition.animateFloat(
                             initialValue = 0.28f,
                             targetValue = 0.78f,
                             animationSpec = infiniteRepeatable(
@@ -1840,12 +2077,15 @@ fun AudioWaveformBubble(
                             ),
                             label = "voice_synth_alpha"
                         )
-                        alpha
                     } else {
-                        1f
+                        null
                     }
-                    var cachedBarCount = -1
-                    var cachedBars: List<Float> = emptyList()
+                    val resampledCache = remember(waveformBars) {
+                        object {
+                            var count = -1
+                            var bars: List<Float> = emptyList()
+                        }
+                    }
                     Spacer(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1857,22 +2097,23 @@ fun AudioWaveformBubble(
                                 val gap = 2.dp.toPx()
                                 val step = barW + gap
                                 val count = ((totalW + gap) / step).toInt().coerceIn(12, 72)
-                                if (count != cachedBarCount) {
-                                    cachedBarCount = count
-                                    cachedBars = resamplePeaks(waveformBars, count)
+                                if (count != resampledCache.count) {
+                                    resampledCache.count = count
+                                    resampledCache.bars = resamplePeaks(waveformBars, count)
                                 }
-                                val bars = cachedBars
+                                val bars = resampledCache.bars
                                 val corner = CornerRadius(barW / 2f, barW / 2f)
                                 val minBarH = 3.dp.toPx()
                                 onDrawBehind {
+                                    val synthAlpha = synthAlphaState?.value
                                     for (i in bars.indices) {
                                         val amp = bars[i]
                                         val barH = (totalH * amp).coerceAtLeast(minBarH)
                                         val x = i * step
                                         val y = (totalH - barH) * 0.5f
                                         val barFrac = (i + 0.5f) / bars.size.toFloat()
-                                        val color = if (showSynthesizingPlaceholder) {
-                                            colors.textPrimary.copy(alpha = synthBarAlpha)
+                                        val color = if (synthAlpha != null) {
+                                            activeBarColor.copy(alpha = synthAlpha)
                                         } else if (barFrac <= displayProgress) {
                                             activeBarColor
                                         } else {

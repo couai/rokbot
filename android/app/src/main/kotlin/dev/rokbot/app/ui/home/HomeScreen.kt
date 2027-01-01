@@ -134,6 +134,7 @@ import dev.rokbot.app.ui.chat.MinimizedCallTopBarButton
 import dev.rokbot.app.ui.chat.VoiceCallSessionController
 import dev.rokbot.app.ui.components.*
 import dev.rokbot.app.ui.pairing.PairingScreen
+import dev.rokbot.app.ui.plugins.LocalWorkbenchWebViewCache
 import dev.rokbot.app.ui.settings.ModelSettingsSubpage
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.LocalReducedMotion
@@ -406,6 +407,7 @@ fun HomeScreen(
     val isBackSwipePreview = LocalIsBackSwipePreview.current
     val haptics = LocalHapticFeedback.current
     val rbHaptics = rememberRokBotHaptics()
+    val workbenchWebViewCache = LocalWorkbenchWebViewCache.current
     val listCacheWindow = remember { LazyLayoutCacheWindow(ahead = 280.dp, behind = 200.dp) }
     val listState = rememberLazyListState(
         cacheWindow = listCacheWindow,
@@ -1972,9 +1974,11 @@ fun HomeScreen(
                 showAddAccountLogin = true
             },
             onSwitched = {
+                workbenchWebViewCache?.clearAndDestroy()
                 showAccountSwitcherSheet = false
             },
             onSignedOut = {
+                workbenchWebViewCache?.clearAndDestroy()
                 showAccountSwitcherSheet = false
             },
             onOpenSettings = onOpenSettings
@@ -1992,6 +1996,7 @@ fun HomeScreen(
                 isModal = true,
                 forceLoginForm = true,
                 onPairedSuccess = {
+                    workbenchWebViewCache?.clearAndDestroy()
                     showAddAccountLogin = false
                     repository.onPairingStateChanged()
                 },
