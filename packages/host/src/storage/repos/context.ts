@@ -48,6 +48,7 @@ export interface ProgressHooks {
     jobId: string;
     agentId: string;
     command: string;
+    intent?: string;
     status: string;
     startedAtMs: number;
     endedAtMs?: number;

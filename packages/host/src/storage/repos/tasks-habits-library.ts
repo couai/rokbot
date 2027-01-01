@@ -1,5 +1,8 @@
 import { hasHarmonyDevice, harmonyRunSnapshot } from '../harmony-runs.js';
-import { formatSemanticToolStep, summarizeTaskIntent } from '../../kernel/engine/turn-steer.js';
+import {
+  classifyShellCommandIntent, formatSemanticToolStep, formatUserFacingLiveStepDetail,
+  looksLikeRawShellCommand, summarizeTaskIntent,
+} from '../../kernel/engine/turn-steer.js';
 import { badRequest } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import type { UserRole, AgentRecord, CanonicalTaskStatus, AgentTaskRow, SuggestionHabitRow, LibraryPinRow, LibraryDocRow } from '../db-types.js';
@@ -171,7 +174,7 @@ function computeActiveProgress(
           ...(Array.isArray(rawRetryStep.activeRetries) ? { activeRetries: rawRetryStep.activeRetries } : {}),
         }
       : null;
-  const liveStep = liveStepFromHook
+  const rawLiveStep = liveStepFromHook
     ? {
         stepIndex: liveStepFromHook.stepIndex,
         ...(liveStepFromHook.toolName ? { toolName: liveStepFromHook.toolName } : {}),
@@ -188,6 +191,26 @@ function computeActiveProgress(
           startedAtMs: prevLiveStep.startedAtMs,
         }
       : null;
+  const liveStepLabel =
+    liveStepFromHook?.label?.trim() ||
+    (rawLiveStep
+      ? (typeof (rawLiveStep as { label?: unknown }).label === 'string' && (rawLiveStep as { label?: string }).label!.trim()) ||
+        (rawLiveStep.toolName === 'retry' && typeof rawLiveStep.detail === 'string' ? rawLiveStep.detail.trim() : '') ||
+        formatSemanticToolStep(rawLiveStep.toolName ?? '', rawLiveStep.detail, 'zh')
+      : '');
+  const sanitizedLiveDetail = rawLiveStep?.detail
+    ? formatUserFacingLiveStepDetail(rawLiveStep.toolName ?? '', undefined, rawLiveStep.detail, liveStepLabel, 'zh')
+    : '';
+  const liveStep = rawLiveStep
+    ? {
+        stepIndex: rawLiveStep.stepIndex,
+        ...((rawLiveStep as { ownerTag?: string }).ownerTag ? { ownerTag: (rawLiveStep as { ownerTag?: string }).ownerTag } : {}),
+        ...(rawLiveStep.toolName ? { toolName: rawLiveStep.toolName } : {}),
+        ...((rawLiveStep as { label?: string }).label ? { label: (rawLiveStep as { label?: string }).label } : {}),
+        ...(sanitizedLiveDetail ? { detail: sanitizedLiveDetail } : {}),
+        startedAtMs: rawLiveStep.startedAtMs,
+      }
+    : null;
 
   const isNeedsYou =
     pendingApprovals > 0 ||
@@ -233,13 +256,6 @@ function computeActiveProgress(
           : 'idle';
 
   const leadTask = pickLeadOpenTask(tasks);
-  const liveStepLabel =
-    liveStepFromHook?.label?.trim() ||
-    (liveStep
-      ? (typeof (liveStep as { label?: unknown }).label === 'string' && (liveStep as { label?: string }).label!.trim()) ||
-        (liveStep.toolName === 'retry' && typeof liveStep.detail === 'string' ? liveStep.detail.trim() : '') ||
-        formatSemanticToolStep(liveStep.toolName ?? '', liveStep.detail, 'zh')
-      : '');
 
   const workerTitle =
     liveWorkers.length > 0
@@ -248,7 +264,12 @@ function computeActiveProgress(
       : '';
   const jobLabel =
     runningJobsList.length > 0
-      ? formatSemanticToolStep('box_exec', runningJobsList[0]!.command, 'zh')
+      ? formatSemanticToolStep(
+          'box_exec',
+          runningJobsList[0]!.command,
+          'zh',
+          runningJobsList[0]!.intent ? { intent: runningJobsList[0]!.intent } : undefined,
+        )
       : '';
   const GENERIC_STEP_LABELS = new Set([
     '处理中',
@@ -393,13 +414,22 @@ function computeActiveProgress(
         ...(w.acpRecentTools && w.acpRecentTools.length > 0 ? { acpRecentTools: w.acpRecentTools } : {}),
       };
     }),
-    ...runningJobsList.map((j) => ({
-      id: j.jobId,
-      title: formatTaskShortTitle(j.command, 44) || '后台命令',
-      activity: formatSemanticToolStep('box_exec', j.command, 'zh'),
-      startedAtMs: j.startedAtMs,
-      kind: 'job' as const,
-    })),
+    ...runningJobsList.map((j) => {
+      const jobArgs = j.intent ? { intent: j.intent } : undefined;
+      const explicitIntent = j.intent?.trim() && !looksLikeRawShellCommand(j.intent) ? j.intent.trim() : '';
+      const semanticJobLabel =
+        explicitIntent ||
+        classifyShellCommandIntent(j.command, 'zh') ||
+        '后台执行命令';
+      const waitingHint = formatUserFacingLiveStepDetail('box_exec', jobArgs, j.command, semanticJobLabel, 'zh');
+      return {
+        id: j.jobId,
+        title: semanticJobLabel,
+        ...(waitingHint ? { activity: waitingHint } : {}),
+        startedAtMs: j.startedAtMs,
+        kind: 'job' as const,
+      };
+    }),
   ].slice(0, 4);
 
   const activeProgress = shouldPersist

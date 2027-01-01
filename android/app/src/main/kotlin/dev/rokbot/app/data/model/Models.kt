@@ -2792,6 +2792,8 @@ data class SessionProjectionSubagent(
 data class SessionProjectionBackgroundJob(
     val jobId: String = "",
     val command: String? = null,
+    val label: String? = null,
+    val waitingFor: String? = null,
     val status: String? = null,
     val startedAtMs: Long? = null
 )

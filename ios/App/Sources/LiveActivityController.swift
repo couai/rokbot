@@ -440,15 +440,16 @@ final class LiveActivityController {
             avatarShape: agent?.avatarShape ?? "star",
             avatarColorHex: normalizedHex(agent?.avatarColor, fallback: "#F97316")
         )
+        let cleanBody = TranscriptNormaliser.formatNotificationBody(notif.body)
         let state = RokBotLiveActivityContentState(
             kind: .approval,
             phase: .waitingApproval,
             shortText: "待审批",
-            headline: notif.body.isEmpty ? "高危操作等待确认" : notif.body,
+            headline: cleanBody.isEmpty ? "高危操作等待确认" : cleanBody,
             pendingApproval: RokBotLiveActivityApproval(
                 entryId: notif.id,
                 toolName: "approval",
-                summary: notif.body
+                summary: cleanBody
             ),
             startedAtMs: nowMs,
             updatedAtMs: nowMs,

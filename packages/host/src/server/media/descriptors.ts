@@ -278,8 +278,9 @@ export const MEDIA_PROVIDER_REGISTRY: readonly MediaProviderDescriptor[] = [
       tts: { mode: 'append-path', path: '/speak', alreadyTerminalPattern: '\\/(?:speak|tts|audio\\/speech)$' },
     },
     stt: { protocol: 'deepgram-listen' },
+    probe: { strategy: 'origin-get', path: '/v1/projects', authHeader: 'token', require2xx: true },
     tts: {
-      protocol: 'openai-speech',
+      protocol: 'deepgram-speak',
       supportsManualVoiceInput: true,
       supportsVoiceFetch: false,
       voiceFetchAdapter: 'none',

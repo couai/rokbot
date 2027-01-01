@@ -25,7 +25,9 @@ import dev.rokbot.app.ui.chat.humanizeTaskStep
 import dev.rokbot.app.ui.chat.resolveActiveTurnToolName
 import dev.rokbot.app.ui.chat.resolveActivityPopoverState
 import dev.rokbot.app.ui.chat.resolveLivingBotActivityPhrase
+import dev.rokbot.app.ui.chat.resolveSemanticActivity
 import dev.rokbot.app.ui.chat.resolveTaskCapsulePresentation
+import dev.rokbot.app.live.TaskDescriptionFormatter
 import dev.rokbot.nativeapp.TaskProgressModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -451,5 +453,40 @@ class MobileRunningCapsuleAndArrivalsTest {
         assertEquals("1m 04s", formatCompactElapsed(64))
         assertEquals("2m", formatCompactElapsed(120))
         assertEquals("1h 02m", formatCompactElapsed(3720))
+    }
+
+    @Test
+    fun `humanizeTaskStep and resolveSemanticActivity never show raw ssh or shell commands verbatim`() {
+        val rawSsh = "ssh -o ConnectTimeout=8 mbp 'cd ~/workspace/rokbot && ...'"
+        val zhSsh = humanizeTaskStep(rawSsh, isZh = true)
+        val enSsh = humanizeTaskStep(rawSsh, isZh = false)
+        assertTrue(zhSsh != null && zhSsh != rawSsh && !zhSsh.contains("ConnectTimeout") && !zhSsh.contains("~/workspace"))
+        assertTrue(enSsh != null && enSsh != rawSsh && !enSsh.contains("ConnectTimeout") && !enSsh.contains("~/workspace"))
+        assertEquals("正在远程主机执行命令（MBP）", zhSsh)
+        assertEquals("Running remote command (MBP)", enSsh)
+
+        val semanticSsh = resolveSemanticActivity("box_exec", rawSsh)
+        assertTrue(semanticSsh != null && semanticSsh.isSpecificTool)
+        assertEquals("正在远程主机执行命令（MBP）", semanticSsh!!.labelZh)
+        assertEquals("Running remote command (MBP)", semanticSsh.labelEn)
+
+        val detailHint = TaskDescriptionFormatter.humanizeLiveStepDetail(rawSsh, "box_exec", zhSsh, isZh = true)
+        assertEquals("等待远程主机 MBP 返回", detailHint)
+        assertFalse(detailHint.orEmpty().contains("ssh"))
+
+        for (cmd in listOf(
+            "cd ~/workspace/rokbot && ls -la",
+            "git status --short",
+            "pnpm test --run",
+            "npm run build",
+            "bash -lc 'cat ~/.ssh/config | grep Host'"
+        )) {
+            val outZh = humanizeTaskStep(cmd, isZh = true)
+            assertTrue("Expected command to be humanized: $cmd -> $outZh", outZh != null && outZh != cmd)
+        }
+
+        val longText = "这是一段非常非常长的自定义任务步骤描述文本用来验证超过四十个字符之后会被正确截断成省略号"
+        val truncated = humanizeTaskStep(longText, isZh = true)
+        assertTrue(truncated != null && truncated.endsWith("…") && truncated.length <= 41)
     }
 }

@@ -42,6 +42,10 @@ public final class AppContextHolder {
         void onForegroundChanged(boolean foreground);
     }
 
+    public interface AgentCompletionPushListener {
+        void onAgentCompletionPush(String agentId);
+    }
+
     private static volatile Application sApplication;
     private static volatile boolean sInitialized = false;
     private static volatile boolean sAppCreated = false;
@@ -54,6 +58,7 @@ public final class AppContextHolder {
     private static volatile Navigator sNavigator = null;
     private static volatile TransportRecoveryListener sTransportRecoveryListener = null;
     private static volatile ForegroundListener sForegroundListener = null;
+    private static volatile AgentCompletionPushListener sCompletionPushListener = null;
 
     private static final Set<Activity> sStartedActivities =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
@@ -70,6 +75,20 @@ public final class AppContextHolder {
 
     public static void setForegroundListener(ForegroundListener listener) {
         sForegroundListener = listener;
+    }
+
+    public static void setAgentCompletionPushListener(AgentCompletionPushListener listener) {
+        sCompletionPushListener = listener;
+    }
+
+    public static void onAgentCompletionPush(String agentId) {
+        if (agentId == null || agentId.isEmpty()) return;
+        AgentCompletionPushListener l = sCompletionPushListener;
+        if (l != null) {
+            try {
+                l.onAgentCompletionPush(agentId);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static void notifyForegroundChanged(boolean foreground) {

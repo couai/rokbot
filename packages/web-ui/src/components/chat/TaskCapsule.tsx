@@ -13,7 +13,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { bi, type Lang } from '@/lib/i18n';
-import { humanizeProgressText, resolveCommandAwareToolLabel } from '@/components/chat/BotActivityRow';
+import { humanizeLiveStepDetail, humanizeProgressText, resolveCommandAwareToolLabel } from '@/components/chat/BotActivityRow';
 import { useChatStore } from '@/stores/chat-store';
 import { api } from '@/transport/api-client';
 
@@ -367,7 +367,25 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
           )}
 
           {/* Live active tool step */}
-          {ap?.liveStep && isRunning && (
+          {ap?.liveStep && isRunning && (() => {
+            const capsuleStepTitle = ap.currentStep
+              ? humanizeProgressText(ap.currentStep, lang)
+              : ap.liveStep.toolName
+                ? (
+                    resolveCommandAwareToolLabel(
+                      ap.liveStep.toolName,
+                      ap.liveStep.detail ?? null,
+                      lang,
+                    ) ?? bi('正在处理中…', 'Working on it…', lang)
+                  ).replace(/…$/, '')
+                : bi('执行中…', 'Running…', lang);
+            const capsuleStepDetail = humanizeLiveStepDetail(
+              ap.liveStep.detail,
+              ap.liveStep.toolName,
+              capsuleStepTitle,
+              lang,
+            );
+            return (
             <div className="rounded-xl bg-[var(--rok-bg-card)]/70 border border-[var(--rok-border-subtle)] px-2.5 py-2 text-[11.5px] space-y-0.5">
               <div className="flex items-center justify-between gap-2 text-[var(--rok-text-muted)] text-[10.5px]">
                 <span>
@@ -378,25 +396,16 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
                 )}
               </div>
               <div className="font-medium text-[var(--rok-text-primary)] truncate">
-                {ap.currentStep
-                  ? humanizeProgressText(ap.currentStep, lang)
-                  : ap.liveStep.toolName
-                    ? (
-                        resolveCommandAwareToolLabel(
-                          ap.liveStep.toolName,
-                          ap.liveStep.detail ?? null,
-                          lang,
-                        ) ?? bi('正在处理中…', 'Working on it…', lang)
-                      ).replace(/…$/, '')
-                    : bi('执行中…', 'Running…', lang)}
+                {capsuleStepTitle}
               </div>
-              {ap.liveStep.detail && (
-                <div className="text-[10.5px] text-[var(--rok-text-muted)] truncate font-mono">
-                  {ap.liveStep.detail}
+              {capsuleStepDetail && (
+                <div className="text-[10.5px] text-[var(--rok-text-secondary)] truncate">
+                  {capsuleStepDetail}
                 </div>
               )}
             </div>
-          )}
+            );
+          })()}
 
           {/* Plan approval controls */}
           {planStatus && planStatus !== 'inactive' && (
@@ -614,13 +623,18 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
                   </span>
                 </div>
               ))}
-              {runningJobsList.map((job) => (
+              {runningJobsList.map((job) => {
+                const jobTitle =
+                  (job.label ? humanizeProgressText(job.label, lang) : '') ||
+                  humanizeProgressText(job.command, lang) ||
+                  bi('正在后台执行命令', 'Running background command', lang);
+                return (
                 <div
                   key={job.jobId}
                   className="flex items-center justify-between gap-2 rounded-lg bg-[var(--rok-bg-card)]/60 px-2 py-1.5 text-[11px]"
                 >
-                  <span className="truncate font-mono text-[10.5px] text-[var(--rok-text-primary)]">
-                    {job.command}
+                  <span className="truncate text-[11px] font-medium text-[var(--rok-text-primary)]">
+                    {jobTitle}
                   </span>
                   <button
                     type="button"
@@ -636,7 +650,8 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
                     {bi('停止', 'Stop', lang)}
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -648,9 +663,7 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
             runningJobsList.length === 0 &&
             runningSubagentsList.length === 0 && (
               <p className="text-[12px] text-[var(--rok-text-secondary)] m-0">
-                {ap?.currentStep ||
-                  ap?.title ||
-                  ap?.summary ||
+                {humanizeProgressText(ap?.currentStep || ap?.title || ap?.summary, lang) ||
                   bi('正在处理当前请求并推进子步骤…', 'Executing active run steps…', lang)}
               </p>
             )}

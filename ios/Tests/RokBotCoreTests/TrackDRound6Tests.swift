@@ -205,6 +205,29 @@ struct TrackDRound6Tests {
         #expect(codeBlock.strippedMarkdownPreview == "SECRET=OK")
         let snake = "MIMO_TOKEN a__b__c 中文_foo_中文 __粗体__ _斜体_"
         #expect(TranscriptNormaliser.stripMarkdownForPreview(snake) == "MIMO_TOKEN a__b__c 中文_foo_中文 粗体 斜体")
+        #expect(TranscriptNormaliser.stripMarkdownForPreview("你好*斜体*世界 2 * 3") == "你好斜体世界 2 * 3")
+    }
+
+    @Test("Notification banner formatting strips Markdown and truncated 200-char syntax cleanly")
+    func notificationBannerFormatting() {
+        let rich = "### **部署完成**\n- 状态：`ok` *已验证*\n- 查看 [构建日志](https://example.com/123)"
+        #expect(TranscriptNormaliser.formatNotificationBody(rich) == "部署完成 状态：ok 已验证 查看 构建日志")
+        #expect(rich.strippedMarkdownPreview == "部署完成 状态：ok 已验证 查看 构建日志")
+
+        let truncatedBold = "<think>hidden</think>任务完成：**正在同步生产"
+        #expect(TranscriptNormaliser.formatNotificationBody(truncatedBold) == "任务完成：正在同步生产")
+
+        let truncatedCode = "运行 `swift test"
+        #expect(TranscriptNormaliser.formatNotificationBody(truncatedCode) == "运行 swift test")
+
+        let truncatedFence = "代码：\n```swift\nlet ok = true"
+        #expect(TranscriptNormaliser.formatNotificationBody(truncatedFence) == "代码： let ok = true")
+
+        let truncatedLink = "请看 [详情](https://example.com/very/long"
+        #expect(TranscriptNormaliser.formatNotificationBody(truncatedLink) == "请看 详情")
+
+        #expect(TranscriptNormaliser.formatNotificationBody("[image]") == "[image]")
+        #expect(TranscriptNormaliser.formatNotificationBody("MIMO_TOKEN a__b__c") == "MIMO_TOKEN a__b__c")
     }
 
     @Test("R24: normalizedRichPreviewMarkdown preserves inline styles and closes truncated markers cleanly")

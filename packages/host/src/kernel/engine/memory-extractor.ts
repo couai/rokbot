@@ -6,6 +6,10 @@ import { truncateUtf16Safe } from '../../util/text-safe.js';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import { EXCLUDE_INTERNAL_PEER_SQL, filterModelVisibleTranscriptEntries } from '../transcript-filter.js';
 import type { HybridMemoryEngine, HybridMemoryHit } from './memory-engine.js';
+import {
+  canExtractForMemoryContext,
+  type MemoryContextKind,
+} from './memory-capability.js';
 import { containsSensitiveCredential, evaluateMemoryWrite, sanitizeExternalMemoryHits } from './memory-guard.js';
 import type { MemoryRuntimeManager } from './memory-manager.js';
 import {
@@ -13,6 +17,7 @@ import {
   type ExternalMemoryHit,
   type ExternalMemoryRetainItem,
 } from './memory-providers.js';
+import { stripThinkTagBlocks } from '../providers/think-tag-filter.js';
 
 export { containsSensitiveCredential };
 
@@ -138,6 +143,7 @@ async function raceWithAbort<T>(
 
 export class MemoryExtractionController {
   private readonly inFlightExtract = new Map<string, Promise<MemoryExtractResult>>();
+  private readonly inFlightWorkerExtract = new Map<string, Promise<MemoryExtractResult>>();
   private readonly inFlightDream = new Map<string, Promise<void>>();
   private readonly userScopeLocks = new Map<string, Promise<void>>();
   private readonly activeControllers = new Map<string, Set<AbortController>>();
@@ -198,6 +204,7 @@ export class MemoryExtractionController {
       if (
         oldestKey === key ||
         this.inFlightExtract.has(oldestKey) ||
+        this.inFlightWorkerExtract.has(oldestKey) ||
         this.inFlightDream.has(oldestKey) ||
         this.debounceTimers.has(oldestKey)
       ) {
@@ -212,14 +219,134 @@ export class MemoryExtractionController {
     }
   }
 
-  pruneAgent(agentId: string): void {
-    const timer = this.debounceTimers.get(agentId);
-    if (timer) {
-      clearTimeout(timer);
-      this.debounceTimers.delete(agentId);
+  private matchesScopedKey(key: string, agentId: string): boolean {
+    return key === agentId || key.startsWith(`${agentId}::`) || key.endsWith(`::${agentId}`);
+  }
+
+  private resolveScopedExtractKey(ownerAgentId: string, transcriptAgentId?: string): string {
+    return transcriptAgentId && transcriptAgentId !== ownerAgentId
+      ? `${transcriptAgentId}::${ownerAgentId}`
+      : ownerAgentId;
+  }
+
+  private findInFlightForOwner(
+    ownerAgentId: string,
+    opts: { includeExtract?: boolean; includeWorker?: boolean; includeDream?: boolean } = {},
+  ): Promise<unknown> | undefined {
+    const includeExtract = opts.includeExtract !== false;
+    const includeWorker = opts.includeWorker !== false;
+    const includeDream = opts.includeDream !== false;
+    if (includeExtract) {
+      for (const [key, p] of this.inFlightExtract.entries()) {
+        if (this.matchesScopedKey(key, ownerAgentId)) return p;
+      }
     }
-    this.abortAgentControllers(agentId, 'Agent memory pruned');
-    this.turnsSinceExtract.delete(agentId);
+    if (includeWorker) {
+      const wp = this.inFlightWorkerExtract.get(ownerAgentId);
+      if (wp) return wp;
+    }
+    if (includeDream) {
+      const dp = this.inFlightDream.get(ownerAgentId);
+      if (dp) return dp;
+    }
+    return undefined;
+  }
+
+  private async awaitInFlightForOwner(
+    ownerAgentId: string,
+    signal: AbortSignal,
+    opts?: { includeExtract?: boolean; includeWorker?: boolean; includeDream?: boolean },
+  ): Promise<boolean> {
+    while (!this.stopped && !signal.aborted) {
+      const pending = this.findInFlightForOwner(ownerAgentId, opts);
+      if (!pending) return true;
+      const waited = await raceWithAbort(pending.then(() => undefined, () => undefined), signal);
+      if (waited.aborted) return false;
+    }
+    return false;
+  }
+
+  private async extractGroupMembersIncremental(
+    groupId: string,
+    opts: {
+      force?: boolean;
+      source?: 'auto_extract' | 'pre_compaction' | 'manual_extract';
+      topicEpoch?: number;
+      signal?: AbortSignal;
+      respectMemberLearnPolicy?: boolean;
+      awaitInFlight?: boolean;
+    } = {},
+  ): Promise<MemoryExtractResult> {
+    if (this.stopped || opts.signal?.aborted) {
+      return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: this.stopped ? 'stopped' : 'aborted' };
+    }
+    const memberIds = (this.deps.db.getGroupMemberIds?.(groupId) ?? []).filter(
+      (memberId) => !opts.respectMemberLearnPolicy || this.deps.db.getAgentMemoryPolicy(memberId).learnEnabled,
+    );
+    if (memberIds.length === 0) {
+      return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'no_members' };
+    }
+    let ok = true;
+    let added = 0;
+    let superseded = 0;
+    let reinforced = 0;
+    let archived = 0;
+    let lastSkippedReason: string | undefined;
+    const waitSignal = opts.signal ?? new AbortController().signal;
+    for (const memberId of memberIds) {
+      if (this.stopped || opts.signal?.aborted) {
+        ok = false;
+        lastSkippedReason = this.stopped ? 'stopped' : 'aborted';
+        break;
+      }
+      if (opts.awaitInFlight) {
+        const ready = await this.awaitInFlightForOwner(memberId, waitSignal);
+        if (!ready || !this.isDbOpen()) {
+          ok = false;
+          lastSkippedReason = this.stopped ? 'stopped' : !this.isDbOpen() ? 'db_closed' : 'aborted';
+          break;
+        }
+      }
+      const res = await this.extractIncrementalForAgent(memberId, {
+        force: opts.force,
+        source: opts.source,
+        topicEpoch: opts.topicEpoch,
+        signal: opts.signal,
+        transcriptAgentId: groupId,
+      });
+      if (!res.ok) ok = false;
+      added += res.added;
+      superseded += res.superseded;
+      reinforced += res.reinforced;
+      archived += res.archived;
+      if (res.skippedReason) lastSkippedReason = res.skippedReason;
+    }
+    return {
+      ok,
+      added,
+      superseded,
+      reinforced,
+      archived,
+      ...(added + superseded + reinforced + archived === 0 && lastSkippedReason
+        ? { skippedReason: lastSkippedReason }
+        : {}),
+    };
+  }
+
+  pruneAgent(agentId: string): void {
+    for (const [key, timer] of [...this.debounceTimers.entries()]) {
+      if (!this.matchesScopedKey(key, agentId)) continue;
+      clearTimeout(timer);
+      this.debounceTimers.delete(key);
+    }
+    for (const key of [...this.activeControllers.keys()]) {
+      if (this.matchesScopedKey(key, agentId)) {
+        this.abortAgentControllers(key, 'Agent memory pruned');
+      }
+    }
+    for (const key of [...this.turnsSinceExtract.keys()]) {
+      if (this.matchesScopedKey(key, agentId)) this.turnsSinceExtract.delete(key);
+    }
     this.lastActivityAt.delete(agentId);
     this.dreamBackoffByAgent.delete(agentId);
   }
@@ -256,29 +383,46 @@ export class MemoryExtractionController {
 
   noteTurnCompleted(params: {
     agentId: string;
+    transcriptAgentId?: string;
     userId: string;
     isCronTurn?: boolean;
     isGroupChat?: boolean;
+    contextKind?: MemoryContextKind;
+    hasVisibleReply?: boolean;
     userText?: string;
   }): void {
     if (this.stopped || !this.isDbOpen()) return;
     const cfg = this.deps.db.getMemoryConfigRaw();
     const policy = this.deps.db.getAgentMemoryPolicy(params.agentId);
     if (!policy.learnEnabled) return;
-    if (params.isCronTurn && !cfg.extractFromCron) return;
-    if (params.isGroupChat && !cfg.extractFromGroupChat) return;
+    const contextKind: MemoryContextKind =
+      params.contextKind ??
+      (params.isCronTurn ? 'automation' : params.isGroupChat ? 'group' : 'direct');
+    if (
+      !canExtractForMemoryContext(contextKind, {
+        extractFromGroupChat: cfg.extractFromGroupChat,
+        extractFromCron: cfg.extractFromCron,
+        isGroupChat: params.isGroupChat,
+        isCronTurn: params.isCronTurn,
+        hasVisibleReply: params.hasVisibleReply,
+      })
+    ) {
+      return;
+    }
 
+    const extractKey = this.resolveScopedExtractKey(params.agentId, params.transcriptAgentId);
     this.setBounded(this.lastActivityAt, params.agentId, Date.now());
-    const nextTurns = (this.turnsSinceExtract.get(params.agentId) ?? 0) + 1;
-    this.setBounded(this.turnsSinceExtract, params.agentId, nextTurns);
+    const nextTurns = (this.turnsSinceExtract.get(extractKey) ?? 0) + 1;
+    this.setBounded(this.turnsSinceExtract, extractKey, nextTurns);
 
     // Memory v3: NEVER fall back to blind regex auto-capture in demo mode either.
     if (this.deps.isDemoLlmMode()) return;
 
     const hasExplicitSignal = Boolean(params.userText && EXPLICIT_MEMORY_SIGNAL_RE.test(params.userText));
-    if (!hasExplicitSignal && nextTurns < cfg.minNewTurns) return;
+    const isVisibleHiddenReply = contextKind === 'hidden' && Boolean(params.hasVisibleReply);
+    if (!hasExplicitSignal && !isVisibleHiddenReply && nextTurns < cfg.minNewTurns) return;
 
-    const existingTimer = this.debounceTimers.get(params.agentId);
+    const existingTimer = this.debounceTimers.get(extractKey);
     if (existingTimer) clearTimeout(existingTimer);
 
     const delayMs = hasExplicitSignal
@@ -286,22 +430,41 @@ export class MemoryExtractionController {
       : cfg.idleSeconds * 1000;
 
     const timer = setTimeout(() => {
-      this.debounceTimers.delete(params.agentId);
+      this.debounceTimers.delete(extractKey);
       if (this.stopped || !this.isDbOpen()) return;
-      void this.extractIncrementalForAgent(params.agentId, { source: 'auto_extract' }).catch(() => {});
+      void this.extractIncrementalForAgent(params.agentId, {
+        source: 'auto_extract',
+        ...(params.transcriptAgentId ? { transcriptAgentId: params.transcriptAgentId } : {}),
+      }).catch(() => {});
     }, delayMs);
     timer.unref?.();
-    this.debounceTimers.set(params.agentId, timer);
+    this.debounceTimers.set(extractKey, timer);
   }
 
   private collectTranscriptDelta(
     agentId: string,
     afterSeq: number,
     topicEpoch?: number,
+    ownerAgentId?: string,
   ): { lines: string[]; maxSeq: number; entryIds: string[]; meaningfulChars: number } {
     const TARGET_VISIBLE = 40;
     const PAGE_SIZE = 100;
     const MAX_SCAN_ROWS = 5000;
+
+    const speakerLabelFor = (
+      entryAuthor: { id?: string; name?: string } | undefined,
+      fallbackRole: 'user' | 'assistant',
+    ): string => {
+      if (
+        fallbackRole === 'assistant' &&
+        ownerAgentId &&
+        entryAuthor?.id &&
+        entryAuthor.id !== ownerAgentId
+      ) {
+        return entryAuthor.name?.trim() || entryAuthor.id;
+      }
+      return fallbackRole;
+    };
 
     const toCandidate = (
       e: TolerantTranscriptEntry,
@@ -311,17 +474,19 @@ export class MemoryExtractionController {
       }
       const seq = typeof e.seq === 'number' ? e.seq : 0;
       if (e.kind === 'message') {
-        const msg = e as { id?: string; role?: string; content?: unknown };
+        const msg = e as { id?: string; role?: string; content?: unknown; author?: { id?: string; name?: string } };
         const role = msg.role === 'assistant' ? 'assistant' : 'user';
         const text = typeof msg.content === 'string' ? msg.content.trim() : '';
         if (!text) return null;
-        return { seq, line: `${role}: ${truncateUtf16Safe(text, 800)}`, id: msg.id, chars: text.length };
+        const label = speakerLabelFor(msg.author, role);
+        return { seq, line: `${label}: ${truncateUtf16Safe(text, 800)}`, id: msg.id, chars: text.length };
       }
       if (e.kind === 'send-message') {
-        const sm = e as { id?: string; message?: { content?: unknown; text?: unknown } };
+        const sm = e as { id?: string; message?: { content?: unknown; text?: unknown }; author?: { id?: string; name?: string } };
         const text = String(sm.message?.content ?? sm.message?.text ?? '').trim();
         if (!text) return null;
-        return { seq, line: `assistant: ${truncateUtf16Safe(text, 800)}`, id: sm.id, chars: text.length };
+        const label = speakerLabelFor(sm.author, 'assistant');
+        return { seq, line: `${label}: ${truncateUtf16Safe(text, 800)}`, id: sm.id, chars: text.length };
       }
       return null;
     };
@@ -735,45 +900,66 @@ export class MemoryExtractionController {
 
   async extractIncrementalForAgent(
     agentId: string,
-    opts: { force?: boolean; source?: 'auto_extract' | 'pre_compaction' | 'manual_extract'; topicEpoch?: number; signal?: AbortSignal } = {},
+    opts: {
+      force?: boolean;
+      source?: 'auto_extract' | 'pre_compaction' | 'manual_extract';
+      topicEpoch?: number;
+      signal?: AbortSignal;
+      transcriptAgentId?: string;
+    } = {},
   ): Promise<MemoryExtractResult> {
     if (this.stopped || opts.signal?.aborted) {
       return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: this.stopped ? 'stopped' : 'aborted' };
     }
-    if (this.inFlightExtract.has(agentId) || this.inFlightDream.has(agentId)) {
-      return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'in_flight' };
-    }
+    const ownerAgentId = agentId;
+    const transcriptAgentId =
+      opts.transcriptAgentId && opts.transcriptAgentId !== ownerAgentId ? opts.transcriptAgentId : ownerAgentId;
+    const isGroupTranscript = transcriptAgentId !== ownerAgentId;
     if (!this.isDbOpen()) {
       return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'db_closed' };
     }
-    const agent = this.deps.db.getAgentRecord(agentId);
-    if (!agent) {
-      this.pruneAgent(agentId);
+    const agent = this.deps.db.getAgentRecord(ownerAgentId);
+    const transcriptAgent = isGroupTranscript ? this.deps.db.getAgentRecord(transcriptAgentId) : agent;
+    if (!agent || !transcriptAgent) {
+      this.pruneAgent(ownerAgentId);
       return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'agent_not_found' };
     }
+    if (!isGroupTranscript && agent.isGroup) {
+      return this.extractGroupMembersIncremental(agent.id, opts);
+    }
+    const extractKey = this.resolveScopedExtractKey(ownerAgentId, transcriptAgentId);
+    if (this.inFlightExtract.has(extractKey) || this.findInFlightForOwner(ownerAgentId)) {
+      return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'in_flight' };
+    }
+    const isGroupContext = Boolean(transcriptAgent.isGroup || agent.isGroup);
     const cfg = this.deps.db.getMemoryConfigRaw();
-    const policy = this.deps.db.getAgentMemoryPolicy(agentId);
+    const policy = this.deps.db.getAgentMemoryPolicy(ownerAgentId);
     if (!opts.force && !policy.learnEnabled) {
       return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'disabled' };
     }
 
     const ac = new AbortController();
-    const untrack = this.trackController(agentId, ac);
+    const untrack = this.trackController(extractKey, ac);
     let timedOut = false;
     const isExpectedAbort = () => Boolean(opts.signal?.aborted || (ac.signal.aborted && !timedOut));
 
     let promise: Promise<MemoryExtractResult> | undefined;
     const run = async (): Promise<MemoryExtractResult> => {
       try {
-        const cursor = this.deps.db.getMemoryExtractionCursor(agentId);
-        const delta = this.collectTranscriptDelta(agentId, cursor.lastExtractedSeq, opts.topicEpoch);
+        const cursor = this.deps.db.getMemoryExtractionCursor(extractKey);
+        const delta = this.collectTranscriptDelta(
+          transcriptAgentId,
+          cursor.lastExtractedSeq,
+          opts.topicEpoch,
+          ownerAgentId,
+        );
         if (delta.lines.length === 0 || delta.maxSeq <= cursor.lastExtractedSeq) {
           if (isExpectedAbort()) {
             return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'aborted' };
           }
-          if (delta.maxSeq > cursor.lastExtractedSeq && this.isDbOpen() && this.deps.db.getAgentRecord(agentId)) {
-            const nextSeq = Math.max(this.deps.db.getMemoryExtractionCursor(agentId).lastExtractedSeq, delta.maxSeq);
-            this.deps.db.upsertMemoryExtractionCursor(agentId, { lastExtractedSeq: nextSeq });
+          if (delta.maxSeq > cursor.lastExtractedSeq && this.isDbOpen() && this.deps.db.getAgentRecord(ownerAgentId)) {
+            const nextSeq = Math.max(this.deps.db.getMemoryExtractionCursor(extractKey).lastExtractedSeq, delta.maxSeq);
+            this.deps.db.upsertMemoryExtractionCursor(extractKey, { lastExtractedSeq: nextSeq });
           }
           return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'no_new_messages' };
         }
@@ -784,18 +970,18 @@ export class MemoryExtractionController {
           if (isExpectedAbort()) {
             return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'aborted' };
           }
-          if (this.isDbOpen() && this.deps.db.getAgentRecord(agentId)) {
-            const nextSeq = Math.max(this.deps.db.getMemoryExtractionCursor(agentId).lastExtractedSeq, delta.maxSeq);
-            this.deps.db.upsertMemoryExtractionCursor(agentId, { lastExtractedSeq: nextSeq });
-            this.setBounded(this.turnsSinceExtract, agentId, 0);
+          if (this.isDbOpen() && this.deps.db.getAgentRecord(ownerAgentId)) {
+            const nextSeq = Math.max(this.deps.db.getMemoryExtractionCursor(extractKey).lastExtractedSeq, delta.maxSeq);
+            this.deps.db.upsertMemoryExtractionCursor(extractKey, { lastExtractedSeq: nextSeq });
+            this.setBounded(this.turnsSinceExtract, extractKey, 0);
           }
           return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'noise_gate' };
         }
 
-        const vaultSecrets = this.deps.getVaultPlaintexts(agent.ownerUserId, agentId);
+        const vaultSecrets = this.deps.getVaultPlaintexts(agent.ownerUserId, ownerAgentId);
         const scrubbedTranscript = scrubSecrets(combinedText, vaultSecrets);
         const agentItems = this.deps.db.listMemoryItems({
-          owners: [{ scope: 'agent', ownerId: agentId }],
+          owners: [{ scope: 'agent', ownerId: ownerAgentId }],
           status: 'active',
           limit: 25,
         });
@@ -853,7 +1039,7 @@ export class MemoryExtractionController {
           }
           try {
             rawReply = await this.deps.streamMemoryLlmFn({
-              agentId,
+              agentId: ownerAgentId,
               systemPrompt,
               userPrompt,
               signal: ac.signal,
@@ -869,26 +1055,26 @@ export class MemoryExtractionController {
           if (this.stopped || isExpectedAbort()) {
             return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: this.stopped ? 'stopped' : 'aborted' };
           }
-          if (this.isDbOpen() && this.deps.db.getAgentRecord(agentId)) {
-            this.deps.db.upsertMemoryExtractionCursor(agentId, { lastError: '[memory] TimeoutError' });
+          if (this.isDbOpen() && this.deps.db.getAgentRecord(ownerAgentId)) {
+            this.deps.db.upsertMemoryExtractionCursor(extractKey, { lastError: '[memory] TimeoutError' });
           }
           return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: '[memory] TimeoutError' };
         }
 
-        if (!this.isDbOpen() || !this.deps.db.getAgentRecord(agentId)) {
-          this.pruneAgent(agentId);
+        if (!this.isDbOpen() || !this.deps.db.getAgentRecord(ownerAgentId) || (isGroupTranscript && !this.deps.db.getAgentRecord(transcriptAgentId))) {
+          this.pruneAgent(ownerAgentId);
           return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'agent_not_found' };
         }
 
         if (rawReply === null) {
           // Memory v3: do NOT fall back to noisy regex extraction when the LLM route is unavailable.
-          const nextSeq = Math.max(this.deps.db.getMemoryExtractionCursor(agentId).lastExtractedSeq, delta.maxSeq);
-          this.deps.db.upsertMemoryExtractionCursor(agentId, {
+          const nextSeq = Math.max(this.deps.db.getMemoryExtractionCursor(extractKey).lastExtractedSeq, delta.maxSeq);
+          this.deps.db.upsertMemoryExtractionCursor(extractKey, {
             lastExtractedSeq: nextSeq,
             lastExtractedAtMs: Date.now(),
             lastError: null,
           });
-          this.setBounded(this.turnsSinceExtract, agentId, 0);
+          this.setBounded(this.turnsSinceExtract, extractKey, 0);
           return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'llm_unavailable_fallback' };
         }
 
@@ -897,37 +1083,43 @@ export class MemoryExtractionController {
           if (this.stopped || isExpectedAbort()) {
             return { kind: 'aborted' as const };
           }
-          if (!this.isDbOpen() || !this.deps.db.getAgentRecord(agentId)) {
+          if (!this.isDbOpen() || !this.deps.db.getAgentRecord(ownerAgentId) || (isGroupTranscript && !this.deps.db.getAgentRecord(transcriptAgentId))) {
             return { kind: 'gone' as const };
           }
           const applied = this.applyOperations({
             ops,
-            agentId,
+            agentId: ownerAgentId,
             userId: agent.ownerUserId,
             source: opts.source ?? 'auto_extract',
             entryIds: delta.entryIds,
             vaultSecrets,
             existingIds,
             existingSnapshot,
-            isGroup: Boolean(agent.isGroup),
+            isGroup: isGroupContext,
             allowUserWrite: policy.sharedMemoryAccess === 'read_write',
             writeGuardEnabled: cfg.writeGuardEnabled,
           });
 
-          const latestCursor = this.deps.db.getMemoryExtractionCursor(agentId);
-          this.deps.db.upsertMemoryExtractionCursor(agentId, {
+          const latestCursor = this.deps.db.getMemoryExtractionCursor(extractKey);
+          this.deps.db.upsertMemoryExtractionCursor(extractKey, {
             lastExtractedSeq: Math.max(latestCursor.lastExtractedSeq, delta.maxSeq),
             lastExtractedAtMs: Date.now(),
             itemsSinceDream: latestCursor.itemsSinceDream + applied.added + applied.superseded,
             lastError: null,
           });
-          this.setBounded(this.turnsSinceExtract, agentId, 0);
+          if (isGroupTranscript && applied.added + applied.superseded > 0) {
+            const ownerCursor = this.deps.db.getMemoryExtractionCursor(ownerAgentId);
+            this.deps.db.upsertMemoryExtractionCursor(ownerAgentId, {
+              itemsSinceDream: ownerCursor.itemsSinceDream + applied.added + applied.superseded,
+            });
+          }
+          this.setBounded(this.turnsSinceExtract, extractKey, 0);
 
           if (applied.added + applied.superseded + applied.archived > 0) {
             // Keep active system prompts pinned. The next turn appends changes
             // to the memory runtime section, including removals.
             if (applied.touchedAgentScope) {
-              this.deps.memoryEngine.materializeItemsToMarkdown('agent', agentId);
+              this.deps.memoryEngine.materializeItemsToMarkdown('agent', ownerAgentId);
             }
             if (applied.touchedUserScope) {
               this.deps.memoryEngine.materializeItemsToMarkdown('user', agent.ownerUserId);
@@ -940,7 +1132,7 @@ export class MemoryExtractionController {
           return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: this.stopped ? 'stopped' : 'aborted' };
         }
         if (committed.kind === 'gone') {
-          this.pruneAgent(agentId);
+          this.pruneAgent(ownerAgentId);
           return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'agent_not_found' };
         }
 
@@ -948,10 +1140,10 @@ export class MemoryExtractionController {
         if (applied.added + applied.superseded + applied.reinforced + applied.archived > 0) {
           this.deps.bus.publish(
             'memory-updated',
-            { agentId, userId: agent.ownerUserId, source: opts.source ?? 'auto_extract' },
-            { ownerUserId: agent.ownerUserId, agentId },
+            { agentId: ownerAgentId, userId: agent.ownerUserId, source: opts.source ?? 'auto_extract' },
+            { ownerUserId: agent.ownerUserId, agentId: ownerAgentId },
           );
-          void this.syncExternalBestEffort(agentId, agent.ownerUserId, applied, Boolean(agent.isGroup)).catch(() => {});
+          void this.syncExternalBestEffort(ownerAgentId, agent.ownerUserId, applied, isGroupContext).catch(() => {});
         }
 
         return {
@@ -967,28 +1159,284 @@ export class MemoryExtractionController {
         }
         const msg = sanitizeMemoryWarning(err);
         console.warn(msg);
-        if (this.isDbOpen() && this.deps.db.getAgentRecord(agentId)) {
-          this.deps.db.upsertMemoryExtractionCursor(agentId, { lastError: msg });
+        if (this.isDbOpen() && this.deps.db.getAgentRecord(ownerAgentId)) {
+          this.deps.db.upsertMemoryExtractionCursor(extractKey, { lastError: msg });
         }
         return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: msg };
       } finally {
         untrack();
-        if (promise !== undefined && this.inFlightExtract.get(agentId) === promise) {
-          this.inFlightExtract.delete(agentId);
+        if (promise !== undefined && this.inFlightExtract.get(extractKey) === promise) {
+          this.inFlightExtract.delete(extractKey);
         }
       }
     };
 
     promise = run();
-    this.inFlightExtract.set(agentId, promise);
+    this.inFlightExtract.set(extractKey, promise);
     return promise;
   }
 
-  async flushBeforeCompaction(agentId: string, opts?: { signal?: AbortSignal }): Promise<void> {
+  /**
+   * Dedicated Plan-B extraction entry for silently settled background workers (`<<STATUS: done>>`
+   * / wake-skipped): extracts durable facts from the sanitized worker summary directly into
+   * `agentId` (`parentAgentId`) without writing `transcript_entries` or moving `lastExtractedSeq`.
+   */
+  async noteWorkerSettled(params: {
+    agentId: string;
+    userId: string;
+    subagentId: string;
+    subagentType: string;
+    taskPrompt: string;
+    summary: string;
+    changedFiles?: string[];
+    isGroup?: boolean;
+    signal?: AbortSignal;
+  }): Promise<MemoryExtractResult> {
+    if (this.stopped || params.signal?.aborted) {
+      return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: this.stopped ? 'stopped' : 'aborted' };
+    }
+    if (!this.isDbOpen()) {
+      return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'db_closed' };
+    }
+    const agent = this.deps.db.getAgentRecord(params.agentId);
+    if (!agent) {
+      return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'agent_not_found' };
+    }
+    const cfg = this.deps.db.getMemoryConfigRaw();
+    const policy = this.deps.db.getAgentMemoryPolicy(params.agentId);
+    if (!policy.learnEnabled) {
+      return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'disabled' };
+    }
+    const isGroupContext = Boolean(params.isGroup || agent.isGroup);
+    if (isGroupContext && !cfg.extractFromGroupChat) {
+      return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'group_disabled' };
+    }
+    const cleanedSummary = stripThinkTagBlocks(params.summary).trim();
+    if (
+      !cleanedSummary ||
+      cleanedSummary === 'Subagent task completed.' ||
+      (cleanedSummary.length < 24 && !EXPLICIT_MEMORY_SIGNAL_RE.test(cleanedSummary))
+    ) {
+      return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'noise_gate' };
+    }
+    if (this.deps.isDemoLlmMode()) {
+      return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'demo_mode' };
+    }
+
+    this.setBounded(this.lastActivityAt, params.agentId, Date.now());
+    const prevQueue = this.inFlightWorkerExtract.get(params.agentId);
+    const ac = new AbortController();
+    const untrack = this.trackController(params.agentId, ac);
+    let timedOut = false;
+    const isExpectedAbort = () => Boolean(params.signal?.aborted || (ac.signal.aborted && !timedOut));
+
+    let promise: Promise<MemoryExtractResult> | undefined;
+    const run = async (): Promise<MemoryExtractResult> => {
+      try {
+        if (prevQueue) {
+          await raceWithAbort(prevQueue.then(() => undefined, () => undefined), ac.signal);
+        }
+        while (!this.stopped && !isExpectedAbort()) {
+          const pending = this.findInFlightForOwner(params.agentId, {
+            includeExtract: true,
+            includeWorker: false,
+            includeDream: true,
+          });
+          if (!pending) break;
+          await raceWithAbort(pending.then(() => undefined, () => undefined), ac.signal);
+        }
+        if (this.stopped || isExpectedAbort()) {
+          return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: this.stopped ? 'stopped' : 'aborted' };
+        }
+        if (!this.isDbOpen() || !this.deps.db.getAgentRecord(params.agentId)) {
+          return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'agent_not_found' };
+        }
+
+        const vaultSecrets = this.deps.getVaultPlaintexts(agent.ownerUserId, params.agentId);
+        const scrubbedPrompt = scrubSecrets(params.taskPrompt.trim(), vaultSecrets);
+        const scrubbedSummary = scrubSecrets(cleanedSummary, vaultSecrets);
+        const agentItems = this.deps.db.listMemoryItems({
+          owners: [{ scope: 'agent', ownerId: params.agentId }],
+          status: 'active',
+          limit: 25,
+        });
+        const userItems = this.deps.db.listMemoryItems({
+          owners: [{ scope: 'user', ownerId: agent.ownerUserId }],
+          status: 'active',
+          limit: 25,
+        });
+        const existingList = [...agentItems, ...userItems];
+        const existingIds = new Set(existingList.map((i) => i.id));
+        const existingSnapshot = new Map(existingList.map((i) => [i.id, i]));
+        const formatExisting = (items: MemoryItemRow[]) =>
+          items.length === 0
+            ? '(none)'
+            : items.map((i) => `- [${i.id}] (${i.scope}/${i.category}) ${truncateUtf16Safe(i.content, 200)}`).join('\n');
+
+        const today = buildLocalDateString();
+        const systemPrompt = [
+          'You are RokBot\'s background long-term memory extractor (strict JSON only).',
+          `Today's absolute date is ${today}. Convert relative dates like "tomorrow"/"yesterday"/"next week" into absolute YYYY-MM-DD.`,
+          'Inspect a completed background worker summary and extract ONLY durable, reusable knowledge explicitly worth remembering across future sessions:',
+          '- profile / preference (scope="user"): user identity, language, timezone, communication style, lasting habits.',
+          '- feedback (scope="agent"): explicit user style corrections or approved workflows (NOT tool errors or platform limits).',
+          '- project / fact / reference (scope="agent"): enduring architecture decisions, active deadlines, external system pointers, confirmed findings.',
+          'STRICTLY FORBIDDEN (never store):',
+          '- Negative claims about RokBot capabilities, built-in tools, or "never call tool X".',
+          '- Transient runtime/network errors, raw tool dumps, ephemeral debug steps, API keys, passwords, tokens, or unconfirmed guesses.',
+          'Default to scope="agent" unless a fact clearly applies across ALL Bots for this user. Never set pinned=true.',
+          'Prefer SUPERSEDE over duplicating when a fact changes. Use REINFORCE when an existing memory is confirmed again.',
+          'Respond ONLY with JSON: {"operations":[{"op":"ADD"|"SUPERSEDE"|"REINFORCE"|"ARCHIVE","targetId":"optional existing id","scope":"user"|"agent","category":"profile"|"preference"|"feedback"|"project"|"fact"|"reference","content":"concise single fact","importance":0.5..1.5,"confidence":0.5..1.0}]}',
+          'If nothing durable should be saved, return {"operations":[]}.',
+        ].join('\n');
+
+        const userPromptLines = [
+          '## Existing active memories',
+          formatExisting(existingList),
+          '',
+          '## Settled background worker summary',
+          `Worker type: ${params.subagentType}`,
+          ...(scrubbedPrompt ? [`Task: ${truncateUtf16Safe(scrubbedPrompt, 1200)}`] : []),
+          ...(params.changedFiles && params.changedFiles.length > 0
+            ? [`Changed files: ${params.changedFiles.slice(0, 12).join(', ')}`]
+            : []),
+          'Summary:',
+          truncateUtf16Safe(scrubbedSummary, 8_000),
+        ];
+
+        const timeout = setTimeout(() => {
+          timedOut = true;
+          ac.abort(new Error('worker memory extraction timeout'));
+        }, 30_000);
+        timeout.unref?.();
+        const onOuterAbort = () =>
+          ac.abort(params.signal?.reason ?? new DOMException('worker memory extraction aborted', 'AbortError'));
+        if (params.signal) {
+          if (params.signal.aborted) onOuterAbort();
+          else params.signal.addEventListener('abort', onOuterAbort, { once: true });
+        }
+        let rawReply: string | null = null;
+        try {
+          rawReply = await this.deps.streamMemoryLlmFn({
+            agentId: params.agentId,
+            systemPrompt,
+            userPrompt: userPromptLines.join('\n'),
+            signal: ac.signal,
+            fallbackToChatModel: cfg.fallbackToChatModel,
+          });
+        } finally {
+          clearTimeout(timeout);
+          params.signal?.removeEventListener('abort', onOuterAbort);
+        }
+
+        if (this.stopped || isExpectedAbort() || ac.signal.aborted) {
+          return {
+            ok: false,
+            added: 0,
+            superseded: 0,
+            reinforced: 0,
+            archived: 0,
+            skippedReason: this.stopped || isExpectedAbort() ? (this.stopped ? 'stopped' : 'aborted') : '[memory] TimeoutError',
+          };
+        }
+        if (!this.isDbOpen() || !this.deps.db.getAgentRecord(params.agentId)) {
+          return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'agent_not_found' };
+        }
+        if (rawReply === null) {
+          return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'llm_unavailable_fallback' };
+        }
+
+        const ops = parseOperationsJson(rawReply);
+        const committed = await this.withUserScopeLock(agent.ownerUserId, () => {
+          if (this.stopped || isExpectedAbort()) return { kind: 'aborted' as const };
+          if (!this.isDbOpen() || !this.deps.db.getAgentRecord(params.agentId)) return { kind: 'gone' as const };
+          const applied = this.applyOperations({
+            ops,
+            agentId: params.agentId,
+            userId: agent.ownerUserId,
+            source: 'worker_summary',
+            entryIds: [params.subagentId],
+            vaultSecrets,
+            existingIds,
+            existingSnapshot,
+            isGroup: isGroupContext,
+            allowUserWrite: policy.sharedMemoryAccess === 'read_write',
+            writeGuardEnabled: cfg.writeGuardEnabled,
+          });
+          if (applied.added + applied.superseded > 0) {
+            const latestCursor = this.deps.db.getMemoryExtractionCursor(params.agentId);
+            this.deps.db.upsertMemoryExtractionCursor(params.agentId, {
+              lastExtractedAtMs: Date.now(),
+              itemsSinceDream: latestCursor.itemsSinceDream + applied.added + applied.superseded,
+              lastError: null,
+            });
+          }
+          if (applied.added + applied.superseded + applied.archived > 0) {
+            if (applied.touchedAgentScope) {
+              this.deps.memoryEngine.materializeItemsToMarkdown('agent', params.agentId);
+            }
+            if (applied.touchedUserScope) {
+              this.deps.memoryEngine.materializeItemsToMarkdown('user', agent.ownerUserId);
+            }
+          }
+          return { kind: 'ok' as const, applied };
+        });
+
+        if (committed.kind === 'aborted') {
+          return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: this.stopped ? 'stopped' : 'aborted' };
+        }
+        if (committed.kind === 'gone') {
+          return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'agent_not_found' };
+        }
+
+        const { applied } = committed;
+        if (applied.added + applied.superseded + applied.reinforced + applied.archived > 0) {
+          this.deps.bus.publish(
+            'memory-updated',
+            { agentId: params.agentId, userId: agent.ownerUserId, source: 'worker_summary' },
+            { ownerUserId: agent.ownerUserId, agentId: params.agentId },
+          );
+          void this.syncExternalBestEffort(params.agentId, agent.ownerUserId, applied, isGroupContext).catch(() => {});
+        }
+        return {
+          ok: true,
+          added: applied.added,
+          superseded: applied.superseded,
+          reinforced: applied.reinforced,
+          archived: applied.archived,
+        };
+      } catch (err) {
+        if (isExpectedAbort() || isAbortError(err)) {
+          return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'aborted' };
+        }
+        const msg = sanitizeMemoryWarning(err);
+        console.warn(msg);
+        return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: msg };
+      } finally {
+        untrack();
+        if (promise !== undefined && this.inFlightWorkerExtract.get(params.agentId) === promise) {
+          this.inFlightWorkerExtract.delete(params.agentId);
+        }
+      }
+    };
+
+    promise = run();
+    this.inFlightWorkerExtract.set(params.agentId, promise);
+    return promise;
+  }
+
+  async flushBeforeCompaction(
+    agentId: string,
+    opts?: { signal?: AbortSignal; transcriptAgentId?: string },
+  ): Promise<void> {
     if (this.stopped || opts?.signal?.aborted || !this.isDbOpen()) return;
     const cfg = this.deps.db.getMemoryConfigRaw();
     const policy = this.deps.db.getAgentMemoryPolicy(agentId);
     if (!policy.learnEnabled || !cfg.preCompactionFlush) return;
+    const agent = this.deps.db.getAgentRecord(agentId);
+    if (!agent) return;
+    const isGroupTarget = agent.isGroup && !opts?.transcriptAgentId;
+    if (isGroupTarget && !cfg.extractFromGroupChat) return;
     const ac = new AbortController();
     const untrack = this.trackController(agentId, ac);
     const onExternalAbort = () => ac.abort(opts?.signal?.reason ?? new DOMException('Flush aborted', 'AbortError'));
@@ -996,17 +1444,30 @@ export class MemoryExtractionController {
     const t = setTimeout(() => ac.abort(new DOMException('Flush timed out', 'TimeoutError')), 15_000);
     t.unref?.();
     try {
-      while (!this.stopped && !ac.signal.aborted) {
-        const pending = this.inFlightExtract.get(agentId) ?? this.inFlightDream.get(agentId);
-        if (!pending) break;
-        const waited = await raceWithAbort(pending.then(() => undefined, () => undefined), ac.signal);
-        if (waited.aborted) return;
+      if (isGroupTarget) {
+        await raceWithAbort(
+          this.extractGroupMembersIncremental(agentId, {
+            force: true,
+            source: 'pre_compaction',
+            signal: ac.signal,
+            respectMemberLearnPolicy: true,
+            awaitInFlight: true,
+          }),
+          ac.signal,
+        );
+      } else {
+        const ready = await this.awaitInFlightForOwner(agentId, ac.signal);
+        if (!ready || !this.isDbOpen()) return;
+        await raceWithAbort(
+          this.extractIncrementalForAgent(agentId, {
+            force: true,
+            source: 'pre_compaction',
+            signal: ac.signal,
+            ...(opts?.transcriptAgentId ? { transcriptAgentId: opts.transcriptAgentId } : {}),
+          }),
+          ac.signal,
+        );
       }
-      if (this.stopped || ac.signal.aborted || !this.isDbOpen()) return;
-      await raceWithAbort(
-        this.extractIncrementalForAgent(agentId, { force: true, source: 'pre_compaction', signal: ac.signal }),
-        ac.signal,
-      );
     } catch {
       // Never block compaction on memory flush failures
     } finally {
@@ -1019,18 +1480,28 @@ export class MemoryExtractionController {
   async flushArchivedTopic(
     agentId: string,
     archivedEpoch: number,
-    opts?: { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal; transcriptAgentId?: string },
   ): Promise<MemoryExtractResult | void> {
-    const pendingTimer = this.debounceTimers.get(agentId);
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      this.debounceTimers.delete(agentId);
-    }
-    this.setBounded(this.turnsSinceExtract, agentId, 0);
-
-    if (this.stopped || opts?.signal?.aborted || !this.isDbOpen()) return;
+    if (!this.isDbOpen()) return;
     const agent = this.deps.db.getAgentRecord(agentId);
-    if (!agent) return;
+    const isGroupTarget = Boolean(agent?.isGroup && !opts?.transcriptAgentId);
+    const singleKey = this.resolveScopedExtractKey(agentId, opts?.transcriptAgentId);
+    for (const [key, timer] of [...this.debounceTimers.entries()]) {
+      const match = isGroupTarget
+        ? key === agentId || key.startsWith(`${agentId}::`)
+        : key === singleKey;
+      if (!match) continue;
+      clearTimeout(timer);
+      this.debounceTimers.delete(key);
+    }
+    for (const key of [...this.turnsSinceExtract.keys()]) {
+      const match = isGroupTarget
+        ? key === agentId || key.startsWith(`${agentId}::`)
+        : key === singleKey;
+      if (match) this.setBounded(this.turnsSinceExtract, key, 0);
+    }
+
+    if (this.stopped || opts?.signal?.aborted || !agent) return;
     const cfg = this.deps.db.getMemoryConfigRaw();
     const policy = this.deps.db.getAgentMemoryPolicy(agentId);
     if (!policy.learnEnabled || (agent.isGroup && !cfg.extractFromGroupChat) || this.deps.isDemoLlmMode()) {
@@ -1044,18 +1515,28 @@ export class MemoryExtractionController {
     const t = setTimeout(() => ac.abort(new DOMException('Topic archive flush timed out', 'TimeoutError')), 30_000);
     t.unref?.();
     try {
-      while (!this.stopped && !ac.signal.aborted) {
-        const pending = this.inFlightExtract.get(agentId) ?? this.inFlightDream.get(agentId);
-        if (!pending) break;
-        const waited = await raceWithAbort(pending.then(() => undefined, () => undefined), ac.signal);
-        if (waited.aborted) return;
+      if (isGroupTarget) {
+        const outcome = await raceWithAbort(
+          this.extractGroupMembersIncremental(agentId, {
+            force: true,
+            source: 'auto_extract',
+            topicEpoch: archivedEpoch,
+            signal: ac.signal,
+            respectMemberLearnPolicy: true,
+            awaitInFlight: true,
+          }),
+          ac.signal,
+        );
+        return outcome.aborted ? undefined : outcome.value;
       }
-      if (this.stopped || ac.signal.aborted || !this.isDbOpen()) return;
+      const ready = await this.awaitInFlightForOwner(agentId, ac.signal);
+      if (!ready || !this.isDbOpen()) return;
       const outcome = await raceWithAbort(
         this.extractIncrementalForAgent(agentId, {
           force: true,
           source: 'auto_extract',
           topicEpoch: archivedEpoch,
+          ...(opts?.transcriptAgentId ? { transcriptAgentId: opts.transcriptAgentId } : {}),
           signal: ac.signal,
         }),
         ac.signal,
@@ -1094,15 +1575,25 @@ export class MemoryExtractionController {
 
     for (const agent of allAgents) {
       if (this.stopped || !this.isDbOpen()) break;
-      if (this.inFlightDream.has(agent.id) || this.inFlightExtract.has(agent.id)) {
+      if (
+        this.inFlightDream.has(agent.id) ||
+        this.findInFlightForOwner(agent.id, { includeExtract: true, includeWorker: true, includeDream: false })
+      ) {
         if (!params.force) continue;
-        while (!this.stopped && (this.inFlightDream.has(agent.id) || this.inFlightExtract.has(agent.id))) {
-          const pending = this.inFlightDream.get(agent.id) ?? this.inFlightExtract.get(agent.id);
+        while (!this.stopped) {
+          const pending =
+            this.inFlightDream.get(agent.id) ??
+            this.findInFlightForOwner(agent.id, { includeExtract: true, includeWorker: true, includeDream: false });
           if (!pending) break;
           await pending.catch(() => undefined);
         }
         if (this.stopped || !this.isDbOpen()) break;
-        if (this.inFlightDream.has(agent.id) || this.inFlightExtract.has(agent.id)) continue;
+        if (
+          this.inFlightDream.has(agent.id) ||
+          this.findInFlightForOwner(agent.id, { includeExtract: true, includeWorker: true, includeDream: false })
+        ) {
+          continue;
+        }
       }
       if (!params.force) {
         const backoff = this.dreamBackoffByAgent.get(agent.id);

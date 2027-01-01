@@ -502,7 +502,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       { type: 'appended', agentId: convId, entry },
       { ownerUserId: conversation.ownerUserId, agentId: convId },
     );
-    delivery.recordVisibleReply();
+    delivery.recordVisibleReply(content);
   }
 
   turn.assertLive();
@@ -587,6 +587,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
     }
   }
   let loopBrokeEarly = false;
+  let handedOffOrRequeued = false;
   let allToolsReadOnly = true;
   let lastStepExecutedToolCalls = false;
   let lastStepWasCuaVisual = false;
@@ -1007,6 +1008,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           ) {
             currentStepSignal = undefined;
             if (isHandoffEligible() && tryHandOffToBackground()) {
+              handedOffOrRequeued = true;
               loopBrokeEarly = true;
               break;
             }
@@ -1023,6 +1025,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
                 originSubagentIds: turnOpts.originSubagentIds,
                 requireVisibleReply: turnOpts.requireVisibleReply,
               });
+              handedOffOrRequeued = true;
               loopBrokeEarly = true;
               break;
             }
@@ -1081,6 +1084,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         ) {
           currentStepSignal = undefined;
           if (isHandoffEligible() && tryHandOffToBackground()) {
+            handedOffOrRequeued = true;
             loopBrokeEarly = true;
             break;
           }
@@ -1097,6 +1101,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
               originSubagentIds: turnOpts.originSubagentIds,
               requireVisibleReply: turnOpts.requireVisibleReply,
             });
+            handedOffOrRequeued = true;
             loopBrokeEarly = true;
             break;
           }
@@ -1221,6 +1226,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
 
       if (batchResult.paused) {
         batch.pause(batchResult);
+        handedOffOrRequeued = true;
         loopBrokeEarly = true;
         break;
       }
@@ -1329,6 +1335,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             elapsedMs >= autoHandoffMaxElapsedMs);
         if (isHandoffEligible(toolCalls) && (yieldRequested || heavyTrigger)) {
           if (tryHandOffToBackground()) {
+            handedOffOrRequeued = true;
             loopBrokeEarly = true;
             break;
           }
@@ -1395,6 +1402,9 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         addUsage(agg, wrapUp.usage);
         wrapUpText = wrapUp.text;
         wrapUpSuppressedSilent = wrapUp.suppressedSilent === true;
+        if (wrapUpText && !wrapUpSuppressedSilent) {
+          delivery.recordVisibleReply(wrapUpText);
+        }
       } catch (wrapErr) {
         const aborted = wrapErr instanceof Error && wrapErr.name === 'AbortError';
         if (!aborted && !signal.aborted) {
@@ -1433,5 +1443,15 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
     if (steerHandle) deps.turnSteer.setCanYieldHandoff(convId, steerHandle, undefined);
     sealSteering();
   }
-  return { loopBrokeEarly, sentState, agg, allToolsReadOnly, sendToUserReason: delivery.reportReason };
+  return {
+    loopBrokeEarly,
+    handedOffOrRequeued,
+    sentState,
+    agg,
+    allToolsReadOnly,
+    sendToUserReason: delivery.reportReason,
+    hasVisibleReply: delivery.hasVisibleReply,
+    visibleReplyText: delivery.visibleReplyText,
+    steeredByUser,
+  };
 }

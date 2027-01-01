@@ -209,7 +209,9 @@ function executionContext(db: HostDatabase, params: AssemblePromptParams, contex
           '## Computer & execution environment',
           '- Cloud Computer (Box) is **disabled** on this Host (`boxMode=none`).',
           '- Do NOT attempt to invoke `box_*`, `await_shell`, `CopyToBox`, or `CopyFromBox` tools.',
-          '- Fulfill requests using memory (`RecallMemory`, `UpdateMemory`), notes (`WriteNote`, `ListNotes`), `render_pdf` (VMPrint), interactive Canvas (`canvas_create`), structured cards (`render_card`), web tools (`WebSearch`, `WebFetch`), documents (`doc_extract_text`), connected MCP apps, plugins, or paired Desktop computers (if available).',
+          '- Fulfill requests using memory (`RecallMemory`' +
+            (role === 'parent' || role === 'automation' ? ', `UpdateMemory`' : '') +
+            '), notes (`WriteNote`, `ListNotes`), `render_pdf` (VMPrint), interactive Canvas (`canvas_create`), structured cards (`render_card`), web tools (`WebSearch`, `WebFetch`), documents (`doc_extract_text`), connected MCP apps, plugins, or paired Desktop computers (if available).',
           '- **Runtime environment precedence**: If any older memory, skill, or migrated legacy instruction mentions a Docker/Linux Box container (container home paths, `boxd`, `box_browser_*`, container Office tools, or `noVNC`), follow THIS live `boxMode=none` environment instead.',
         ].join('\n');
   } else if (params.boxMode === 'host') {

@@ -3840,10 +3840,24 @@ private struct ChatActivityProgressPopoverView: View {
 
                         if hasMainStep {
                             let stepTitle: String = {
-                                if let step = ap?.currentStep, !step.isEmpty { return step }
-                                if let tool = controller.ui.activityDisplayTool ?? ap?.liveStepToolName, !tool.isEmpty { return tool }
+                                if let step = TaskDescriptionFormatter.humanizeTaskStep(ap?.currentStep, isChinese: L10n.isChinese), !step.isEmpty {
+                                    return step
+                                }
+                                if let semantic = TaskDescriptionFormatter.resolveSemanticActivityLabel(
+                                    toolName: controller.ui.activityDisplayTool ?? ap?.liveStepToolName,
+                                    rawStep: ap?.liveStepDetail,
+                                    isChinese: L10n.isChinese
+                                ) {
+                                    return semantic
+                                }
                                 return L10n.t("执行中", "Running")
                             }()
+                            let stepDetail = TaskDescriptionFormatter.humanizeLiveStepDetail(
+                                ap?.liveStepDetail,
+                                toolName: controller.ui.activityDisplayTool ?? ap?.liveStepToolName,
+                                stepTitle: stepTitle,
+                                isChinese: L10n.isChinese
+                            )
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     LivePulseBeaconView(color: p.blueAccent)
@@ -3865,10 +3879,10 @@ private struct ChatActivityProgressPopoverView: View {
                                             .foregroundStyle(p.textMuted)
                                     }
                                 }
-                                if let detail = ap?.liveStepDetail, !detail.isEmpty {
+                                if let detail = stepDetail, !detail.isEmpty {
                                     Text(detail)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(p.textMuted)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(p.textSecondary)
                                         .lineLimit(1)
                                         .padding(.leading, 18)
                                 }
@@ -3906,9 +3920,15 @@ private struct ChatActivityProgressPopoverView: View {
                                         let elapsedText: String? = worker.startedAtMs.flatMap {
                                             $0 > 0 && nowMs >= $0 ? ActivityPopoverSnapshot.formatCompactElapsed(seconds: Int((nowMs - $0) / 1000)) : nil
                                         }
+                                        let safeWorkerTitle = TaskDescriptionFormatter.looksLikeCommandOrCode(worker.title)
+                                            ? (TaskDescriptionFormatter.humanizeTaskStep(worker.title, isChinese: L10n.isChinese) ?? L10n.t("后台任务", "Background task"))
+                                            : worker.title
                                         let metaLine: String = {
                                             var parts: [String] = []
-                                            if let act = worker.activity, !act.isEmpty, act.lowercased() != worker.title.lowercased() {
+                                            if let rawAct = worker.activity,
+                                               let act = TaskDescriptionFormatter.humanizeTaskStep(rawAct, isChinese: L10n.isChinese),
+                                               !act.isEmpty,
+                                               act.lowercased() != safeWorkerTitle.lowercased() {
                                                 parts.append(act)
                                             }
                                             if let model = worker.model, !model.isEmpty {
@@ -3929,7 +3949,7 @@ private struct ChatActivityProgressPopoverView: View {
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack(spacing: 6) {
                                                 LivePulseBeaconView(color: dotColor)
-                                                Text(worker.title)
+                                                Text(safeWorkerTitle)
                                                     .font(.system(size: 12.5, weight: .medium))
                                                     .foregroundStyle(p.textPrimary)
                                                     .lineLimit(1)
@@ -3966,6 +3986,15 @@ private struct ChatActivityProgressPopoverView: View {
                                         let jobElapsed: String? = job.startedAtMs.flatMap {
                                             $0 > 0 && nowMs >= $0 ? ActivityPopoverSnapshot.formatCompactElapsed(seconds: Int((nowMs - $0) / 1000)) : nil
                                         }
+                                        let jobTitle = TaskDescriptionFormatter.humanizeTaskStep(job.label ?? job.command, isChinese: L10n.isChinese)
+                                            ?? L10n.t("正在后台执行命令", "Running background command")
+                                        let jobWaiting = job.waitingFor.flatMap { $0.isEmpty ? nil : $0 }
+                                            ?? TaskDescriptionFormatter.humanizeLiveStepDetail(
+                                                job.command,
+                                                toolName: "box_exec",
+                                                stepTitle: jobTitle,
+                                                isChinese: L10n.isChinese
+                                            )
                                         if idx > 0 || !snapshot.workers.isEmpty {
                                             Rectangle()
                                                 .fill(p.borderSubtle)
@@ -3973,21 +4002,30 @@ private struct ChatActivityProgressPopoverView: View {
                                                 .padding(.leading, 28)
                                                 .padding(.trailing, 10)
                                         }
-                                        HStack(spacing: 6) {
-                                            LivePulseBeaconView(color: p.blueAccent)
-                                            Image(systemName: "terminal")
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(p.textMuted)
-                                            Text(job.command ?? "")
-                                                .font(.system(size: 11.5, design: .monospaced))
-                                                .foregroundStyle(p.textPrimary)
-                                                .lineLimit(1)
-                                            Spacer(minLength: 4)
-                                            if let jobElapsed {
-                                                Text(jobElapsed)
-                                                    .font(.system(size: 11, design: .monospaced))
-                                                    .monospacedDigit()
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                LivePulseBeaconView(color: p.blueAccent)
+                                                Image(systemName: "terminal")
+                                                    .font(.system(size: 10.5))
                                                     .foregroundStyle(p.textMuted)
+                                                Text(jobTitle)
+                                                    .font(.system(size: 12, weight: .medium))
+                                                    .foregroundStyle(p.textPrimary)
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                if let jobElapsed {
+                                                    Text(jobElapsed)
+                                                        .font(.system(size: 11, design: .monospaced))
+                                                        .monospacedDigit()
+                                                        .foregroundStyle(p.textMuted)
+                                                }
+                                            }
+                                            if let jobWaiting, !jobWaiting.isEmpty, jobWaiting != jobTitle {
+                                                Text(jobWaiting)
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(p.textSecondary)
+                                                    .lineLimit(1)
+                                                    .padding(.leading, 18)
                                             }
                                         }
                                         .padding(.horizontal, 10)
@@ -4017,7 +4055,10 @@ private struct ChatActivityProgressPopoverView: View {
                         if !hasAnySection {
                             HStack(spacing: 6) {
                                 LivePulseBeaconView(color: p.blueAccent)
-                                Text(ap?.currentStep ?? ap?.title ?? L10n.t("正在思考并组织回复…", "Working on it…"))
+                                Text(
+                                    TaskDescriptionFormatter.humanizeTaskStep(ap?.currentStep ?? ap?.title, isChinese: L10n.isChinese)
+                                        ?? L10n.t("正在思考并组织回复…", "Working on it…")
+                                )
                                     .font(.system(size: 12))
                                     .foregroundStyle(p.textSecondary)
                             }
@@ -7423,11 +7464,11 @@ private struct ActiveThinkingStatusRow: View {
            max(prog.runningWorkers + prog.runningJobs, prog.workersPreview.count) > 0 {
             if let raw = prog.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
                 ?? prog.currentStep.flatMap({ $0.isEmpty ? nil : $0 }),
-               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+               let humanized = TaskDescriptionFormatter.humanizeTaskStep(raw, isChinese: L10n.isChinese) {
+                let clean = humanized.trimmingCharacters(in: .whitespacesAndNewlines)
                     .trimmingCharacters(in: CharacterSet(charactersIn: "…."))
                 if !clean.isEmpty {
-                    if L10n.isChinese && !clean.hasPrefix("正在") && !clean.hasPrefix("在") {
+                    if L10n.isChinese && !clean.hasPrefix("正在") && !clean.hasPrefix("在") && !clean.hasPrefix("等待") {
                         return "正在\(clean)…"
                     }
                     return "\(clean)…"
@@ -7537,11 +7578,11 @@ private struct ActiveThinkingStatusRow: View {
             if let prog = activeProgress,
                let raw = prog.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
                    ?? prog.currentStep.flatMap({ $0.isEmpty ? nil : $0 }),
-               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+               let humanized = TaskDescriptionFormatter.humanizeTaskStep(raw, isChinese: L10n.isChinese) {
+                let clean = humanized.trimmingCharacters(in: .whitespacesAndNewlines)
                     .trimmingCharacters(in: CharacterSet(charactersIn: "…."))
                 if !clean.isEmpty {
-                    if L10n.isChinese && !clean.hasPrefix("正在") && !clean.hasPrefix("在") {
+                    if L10n.isChinese && !clean.hasPrefix("正在") && !clean.hasPrefix("在") && !clean.hasPrefix("等待") {
                         return "正在\(clean)"
                     }
                     return clean

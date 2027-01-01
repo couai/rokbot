@@ -132,9 +132,89 @@ function extractCleanHostname(rawUrl: string): string {
 
 function isSimpleCommandPreview(cmd: string): boolean {
   const trimmed = cmd.trim();
-  if (!trimmed || trimmed.length > 36) return false;
-  if (/[|;&`\n]|\$\(|<<|>>/.test(trimmed)) return false;
+  if (!trimmed || trimmed.length > 24) return false;
+  if (/[|;&`\n'"=~/\\]|\$\(|<<|>>|--|\s-[A-Za-z]/.test(trimmed)) return false;
+  if (/^(?:ssh|scp|rsync|cd|bash|sh|zsh|dash|fish|curl|wget)\b/i.test(trimmed)) return false;
   return true;
+}
+
+const RAW_SHELL_COMMAND_START_RE =
+  /^(?:\/(?:usr|bin|opt|var|tmp|home|Users)\/\S+|~\/\S+|\.{1,2}\/\S+|[A-Z_][A-Z0-9_]*=\S+\s+|(?:ssh|scp|rsync|cd|git|pnpm|npm|npx|yarn|bun|bash|sh|zsh|dash|fish|pwsh|powershell|cmd|curl|wget|python3?|node|tsx|ts-node|ruby|perl|go|cargo|swift|xcodebuild|(?:\.\/)?gradlew|gradle|mvn|docker|kubectl|gh|rg|grep|find|ls|cat|head|tail|sed|awk|jq|mkdir|rm|cp|mv|chmod|chown|touch|sleep|kill|pkill|lsof|ps|env|export|source|eval|sudo|sqlite3|psql|mysql|vitest|pytest|jest|ffmpeg|sips|tar|unzip|zip)(?:\s|$))/i;
+
+const RAW_SHELL_SYNTAX_RE =
+  /(?:\s-[A-Za-z](?:\s|$)|\s--[A-Za-z0-9_-]+|&&|\|\||\|[^|]|;\s*\S|\$\(|`[^`]+`|~\/|\/(?:Users|home|var|tmp)\/)/;
+
+export function looksLikeRawShellCommand(raw: string): boolean {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return false;
+  if (RAW_SHELL_COMMAND_START_RE.test(trimmed)) return true;
+  if (RAW_SHELL_SYNTAX_RE.test(trimmed)) return true;
+  return false;
+}
+
+const SSH_ARG_FLAGS = new Set([
+  '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m',
+  '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w',
+]);
+
+function formatSshHostDisplay(rawHost: string): string | undefined {
+  const cleaned = rawHost.trim().replace(/^[^@]+@/, '');
+  if (!cleaned || cleaned.startsWith('-')) return undefined;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleaned) || cleaned.includes(':')) return undefined;
+  if (cleaned.length > 32 || !/^[a-zA-Z0-9._-]+$/.test(cleaned)) return undefined;
+  const shortAcronyms = new Set(['mbp', 'imac', 'mac', 'vm', 'nas', 'ci', 'dev', 'prod', 'gpu', 'ssh']);
+  if (shortAcronyms.has(cleaned.toLowerCase())) return cleaned.toUpperCase();
+  return cleaned;
+}
+
+export function extractSshTargetInfo(cmd: string): { host?: string; innerCmd: string } | null {
+  const trimmed = cmd.trim();
+  if (!/^ssh(?:\s|$)/i.test(trimmed)) return null;
+  // Tokenize keeping quoted segments intact
+  const tokens: string[] = [];
+  const tokenRe = /'([^']*)'|"([^"]*)"|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(trimmed)) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3] ?? '');
+  }
+  if (tokens.length === 0 || tokens[0]!.toLowerCase() !== 'ssh') return null;
+
+  let idx = 1;
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    if (tok === '--') {
+      idx += 1;
+      break;
+    }
+    if (tok.startsWith('-')) {
+      if (SSH_ARG_FLAGS.has(tok) && idx + 1 < tokens.length) {
+        idx += 2;
+      } else {
+        idx += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  const hostToken = idx < tokens.length ? tokens[idx]! : '';
+  const host = formatSshHostDisplay(hostToken);
+  const innerCmd = idx + 1 < tokens.length ? tokens.slice(idx + 1).join(' ').trim() : '';
+  return { ...(host ? { host } : {}), innerCmd };
+}
+
+export function extractExplicitToolIntent(args?: Record<string, unknown>): string {
+  if (!args) return '';
+  for (const key of ['intent', 'stepSummary', 'summary'] as const) {
+    const raw = args[key];
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (isBareShellToken(trimmed) || RAW_TOOL_ID_RE.test(trimmed) || looksLikeRawShellCommand(trimmed)) {
+      continue;
+    }
+    return scrubPreview(trimmed, 48);
+  }
+  return '';
 }
 
 const INTERNAL_PROMPT_PREFIX_RE =
@@ -216,11 +296,42 @@ export function classifyShellCommandIntent(
   const lower = cmd.trim().toLowerCase();
   if (!lower) return null;
   const isZh = lang === 'zh';
+
+  const sshInfo = extractSshTargetInfo(cmd);
+  if (sshInfo) {
+    const innerLower = sshInfo.innerCmd.toLowerCase();
+    const hostSuffixZh = sshInfo.host ? `（${sshInfo.host}）` : '';
+    const hostSuffixEn = sshInfo.host ? ` (${sshInfo.host})` : '';
+    if (/\b(?:gh\s+(?:run\s+watch|pr\s+checks\b.*--watch)|circleci|buildkite)\b/.test(innerLower)) {
+      return isZh ? `等待 CI${hostSuffixZh}` : `Waiting for CI${hostSuffixEn}`;
+    }
+    if (/\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b|gradlew.*\btest\b/.test(innerLower)) {
+      return isZh ? `在远程主机运行测试${hostSuffixZh}` : `Running remote tests${hostSuffixEn}`;
+    }
+    if (/\b(?:pnpm\s+build|npm\s+run\s+build|tsc|xcodebuild|gradle|cargo\s+build|vite\s+build|esbuild)\b/.test(innerLower)) {
+      return isZh ? `在远程主机编译构建${hostSuffixZh}` : `Building on remote host${hostSuffixEn}`;
+    }
+    if (/\bgit\b/.test(innerLower)) {
+      return isZh ? `在远程主机操作代码库${hostSuffixZh}` : `Running Git on remote host${hostSuffixEn}`;
+    }
+    return sshInfo.host
+      ? (isZh ? `正在执行命令（${sshInfo.host}）` : `Running command (${sshInfo.host})`)
+      : (isZh ? '正在远程主机执行命令' : 'Running remote command');
+  }
+  if (/\b(?:gh\s+(?:run\s+watch|pr\s+checks\b.*--watch))\b/.test(lower)) {
+    return isZh ? '等待 CI' : 'Waiting for CI';
+  }
+  if (/\b(?:gh\s+(?:run|pr)|circleci|buildkite)\b/.test(lower)) {
+    return isZh ? '检查 CI 状态' : 'Checking CI status';
+  }
   if (/\b(?:ego-browser|playwright|puppeteer|chromium|chrome)\b/.test(lower)) {
     return isZh ? '操作浏览器采集页面' : 'Automating browser';
   }
-  if (/\b(?:ssh|scp|rsync)\b/.test(lower)) {
+  if (/\b(?:scp|rsync)\b/.test(lower)) {
     return isZh ? '连接远程主机' : 'Connecting to remote host';
+  }
+  if (/\bsleep\b/.test(lower)) {
+    return isZh ? '等待任务完成' : 'Waiting for completion';
   }
   if (/\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b|gradlew.*\btest\b/.test(lower)) {
     return isZh ? '运行测试' : 'Running tests';
@@ -353,8 +464,16 @@ export function formatSemanticToolStep(
   const lower = n.toLowerCase();
   const isZh = lang === 'zh';
 
+  const explicitIntent = extractExplicitToolIntent(args);
+  if (explicitIntent) {
+    return explicitIntent;
+  }
+
   const rawDetail = detail ? scrubPreview(detail, 64) : '';
-  const cleanDetail = rawDetail && !isBareShellToken(rawDetail) ? scrubPreview(rawDetail, 32) : '';
+  const cleanDetail =
+    rawDetail && !isBareShellToken(rawDetail) && !looksLikeRawShellCommand(rawDetail)
+      ? scrubPreview(rawDetail, 32)
+      : '';
   const withDetail = (base: string, d = cleanDetail) => (d ? `${base} · ${d}` : base);
 
   // Computer window: operation-aware (never leak `computer_window` or bare `bash`)
@@ -586,6 +705,76 @@ export function formatSemanticToolStep(
 
   // Never leak raw tool identifiers into user-facing progress surfaces
   return isZh ? '执行操作' : 'Running action';
+}
+
+/**
+ * Formats a concise, non-command secondary detail / "waiting for" hint for
+ * `activeProgress.liveStep.detail` and background job previews.
+ * Never returns raw shell commands, long CLI flags, or secrets.
+ */
+export function formatUserFacingLiveStepDetail(
+  toolName: string,
+  args?: Record<string, unknown>,
+  rawDetail?: string,
+  semanticLabel?: string,
+  lang: 'zh' | 'en' = 'zh',
+): string {
+  const lower = toolName.trim().toLowerCase();
+  const isZh = lang === 'zh';
+  const normSemantic = (semanticLabel ?? '').trim();
+
+  if (
+    /^(?:box_exec|await_shell|run_command|shell|bash|zsh|sh)$/.test(lower) ||
+    (lower === 'computer_window' &&
+      (String(args?.operation ?? '').trim().toLowerCase() === 'local_exec' ||
+        typeof args?.command === 'string'))
+  ) {
+    const cmd =
+      typeof args?.command === 'string'
+        ? unwrapShellCommand(args.command, args.args)
+        : rawDetail
+          ? unwrapShellCommand(rawDetail)
+          : '';
+    const sshInfo = cmd ? extractSshTargetInfo(cmd) : null;
+    if (sshInfo) {
+      if (/\b(?:gh\s+run|gh\s+pr\s+checks|circleci|buildkite)\b/i.test(sshInfo.innerCmd)) {
+        return isZh ? '等待 CI 检查结果' : 'Waiting for CI check';
+      }
+      if (/\b(?:vitest|pytest|jest|gradlew.*test|pnpm\s+test|npm\s+test|swift\s+test|go\s+test|cargo\s+test)\b/i.test(sshInfo.innerCmd)) {
+        return isZh ? '等待远程测试结果' : 'Waiting for remote tests';
+      }
+      return sshInfo.host
+        ? (isZh ? `等待远程主机 ${sshInfo.host} 返回` : `Waiting for ${sshInfo.host}`)
+        : (isZh ? '等待远程命令返回' : 'Waiting for remote command');
+    }
+    const lowerCmd = cmd.toLowerCase();
+    if (/\b(?:gh\s+run\s+watch|gh\s+pr\s+checks\b.*--watch)\b/.test(lowerCmd)) {
+      return isZh ? '等待 CI 工作流完成' : 'Waiting for CI workflow';
+    }
+    if (/\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b|gradlew.*\btest\b/.test(lowerCmd)) {
+      return isZh ? '等待测试结果' : 'Waiting for test results';
+    }
+    if (/\b(?:pnpm\s+build|npm\s+run\s+build|tsc|xcodebuild|gradle|cargo\s+build|vite\s+build|esbuild)\b/.test(lowerCmd)) {
+      return isZh ? '等待编译构建完成' : 'Waiting for build';
+    }
+    if (/\bsleep\b/.test(lowerCmd)) {
+      return isZh ? '等待延时结束' : 'Waiting for timer';
+    }
+    if (args?.background === true) {
+      return isZh ? '后台执行中，等待完成' : 'Running in background';
+    }
+    return '';
+  }
+
+  if (/^(?:checkworkerstatus|await_subagent|listbackgroundjobs|readbackgroundjob)$/.test(lower)) {
+    return isZh ? '等待后台任务完成' : 'Waiting for background task';
+  }
+
+  const candidate = rawDetail ? scrubPreview(rawDetail, 40) : '';
+  if (!candidate || isBareShellToken(candidate) || looksLikeRawShellCommand(candidate)) {
+    return '';
+  }
+  return candidate;
 }
 
 export class TurnSteerController {

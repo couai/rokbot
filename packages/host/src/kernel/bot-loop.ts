@@ -1,7 +1,9 @@
 import type { AgentRecord } from '../storage/db.js';
 import { loadActiveTranscriptWindow, type ChatHistory } from './chat-history.js';
 import { contextReminder, isContextReminder, stablePrefixMessageDigest } from './context-planner.js';
-import { formatSemanticToolStep } from './engine/index.js';
+import {
+  formatSemanticToolStep, memoryCapabilityFor, resolveTurnMemoryContextKind,
+} from './engine/index.js';
 import type { ChatMessage, Usage } from './providers/types.js';
 import { formatReplyToContext } from './reply-context.js';
 import type { TurnAttachments } from './turn-attachments.js';
@@ -184,8 +186,17 @@ export async function runBotLoop(
       })()
     : Promise.resolve();
   const prefetchStartedAtMs = Date.now();
+  const isHiddenTurnForPrefetch = Boolean(turnOpts?.hiddenPrompt);
+  const prefetchMemoryCap = memoryCapabilityFor(
+    resolveTurnMemoryContextKind({
+      isGroup,
+      isHiddenTurn: isHiddenTurnForPrefetch,
+      role: turnOpts?.role,
+      automationRun: turnOpts?.automationRun,
+    }),
+  );
   const { query: prefetchQuery, skippedTooShort: prefetchSkippedShortQuery } =
-    turnOpts?.hiddenPrompt || turnOpts?.role === 'automation'
+    !prefetchMemoryCap.prefetch
       ? { query: '', skippedTooShort: false }
       : resolveTurnPrefetchQuery({
           tailEntries: rawTail,
@@ -402,7 +413,17 @@ export async function runBotLoop(
   }
   const routeSnapshot = deps.router.snapshotRoute(speaker.id, scenario);
 
-  const { loopBrokeEarly, sentState, agg, allToolsReadOnly, sendToUserReason } = await runTurnSteps(deps, {
+  const {
+    loopBrokeEarly,
+    handedOffOrRequeued,
+    sentState,
+    agg,
+    allToolsReadOnly,
+    sendToUserReason,
+    hasVisibleReply,
+    visibleReplyText,
+    steeredByUser,
+  } = await runTurnSteps(deps, {
     conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId, turn, turnOpts,
     messages, scenario, prefixCacheScenario: shareParentPrefixForAutomation ? undefined : scenario,
     shareParentPrefixForAutomation,
@@ -415,8 +436,24 @@ export async function runBotLoop(
   }
 
   finishBotTurn(deps, {
-    conversation, userId, signal, loopBrokeEarly, isHiddenTurn, isCron: turnOpts?.role === 'automation',
-    lastUserPromptText, messages: sentState?.messages ?? messages, agg,
+    conversation,
+    speaker,
+    isGroup,
+    role: turnOpts?.role,
+    automationRun: turnOpts?.automationRun,
+    userId,
+    signal,
+    loopBrokeEarly,
+    handedOffOrRequeued,
+    isHiddenTurn,
+    isCron: turnOpts?.role === 'automation',
+    hasVisibleReply,
+    visibleReplyText,
+    steeredByUser,
+    originSubagentIds: turnOpts?.originSubagentIds,
+    lastUserPromptText,
+    messages: sentState?.messages ?? messages,
+    agg,
   });
 
   return agg;

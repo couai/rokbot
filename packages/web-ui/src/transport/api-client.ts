@@ -1526,6 +1526,8 @@ export class RokBotApi {
       backgroundJobs?: Array<{
         jobId: string;
         command: string;
+        label?: string;
+        waitingFor?: string;
         status: string;
         startedAtMs?: number;
         exitCode?: number | null;

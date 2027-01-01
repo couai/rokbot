@@ -9,6 +9,7 @@ import {
 } from '../engine/deferred-tools.js';
 import { DEFAULT_GOAL_MAX_ROUNDS, HARD_GOAL_MAX_ROUNDS, type GoalMode } from '../engine/goal-driver.js';
 import { HybridMemoryEngine } from '../engine/memory-engine.js';
+import { memoryCapabilityFor, resolveTurnMemoryContextKind } from '../engine/memory-capability.js';
 import { evaluateMemoryWrite } from '../engine/memory-guard.js';
 import { toExternalRetainItem } from '../engine/memory-manager.js';
 import type { PlanModeManager } from '../engine/plan-mode.js';
@@ -143,6 +144,22 @@ export async function execMemoryPlanTool(
   }
 
   if (toolName === 'ManageMemory') {
+    const memContext = resolveTurnMemoryContextKind({
+      isWorker: opts?.isWorker,
+      role: opts?.role,
+      automationRun: opts?.automationRun,
+      memoryContextKind: opts?.memoryContextKind,
+    });
+    if (!memoryCapabilityFor(memContext).toolWrites) {
+      return {
+        output: {
+          ok: false,
+          error: 'worker_memory_write_blocked',
+          reason: 'Workers have read-only memory access (RecallMemory only). ManageMemory is disabled inside workers; include durable conclusions in your final summary for the parent Bot.',
+        },
+        isError: true,
+      };
+    }
     const actionRaw = String(args.action ?? 'list').toLowerCase();
     const validActions = new Set(['list', 'add', 'replace', 'archive', 'remove', 'restore']);
     if (!validActions.has(actionRaw)) {
@@ -268,6 +285,22 @@ export async function execMemoryPlanTool(
   }
 
   if (toolName === 'UpdateMemory') {
+    const memContext = resolveTurnMemoryContextKind({
+      isWorker: opts?.isWorker,
+      role: opts?.role,
+      automationRun: opts?.automationRun,
+      memoryContextKind: opts?.memoryContextKind,
+    });
+    if (!memoryCapabilityFor(memContext).toolWrites) {
+      return {
+        output: {
+          ok: false,
+          error: 'worker_memory_write_blocked',
+          reason: 'Workers have read-only memory access (RecallMemory only). UpdateMemory is disabled inside workers; include durable conclusions in your final summary for the parent Bot.',
+        },
+        isError: true,
+      };
+    }
     const scope: 'agent' | 'user' = args.scope === 'user' ? 'user' : 'agent';
     const mode = args.mode === 'append' ? 'append' : 'replace';
     const incoming = String(args.content ?? '');

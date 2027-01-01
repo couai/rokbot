@@ -2,8 +2,9 @@ import type { ScenarioKey } from '@rokbot/protocol';
 import { cloneMessagePreservingMarkers, stablePrefixMessageDigest, type SentPrefixState } from '../context-planner.js';
 import {
   BROWSER_USE_SPECIALIST_TOOLS, COMPUTER_USE_SPECIALIST_TOOLS,
+  MEMORY_WRITE_TOOLS,
   buildByteExactForkMessages, computeToolsSchemaDigest,
-  filterToolsForWorkerDomain, partitionDeferredTools, planContextImages, verifyForkPrefixParity,
+  filterToolsForWorkerDomain, memoryCapabilityFor, partitionDeferredTools, planContextImages, verifyForkPrefixParity,
   type SubagentExecutionContext, type WorkerToolDomain,
 } from '../engine/index.js';
 import { systemPromptMessage } from '../prompt/sections.js';
@@ -44,6 +45,7 @@ export async function prepareWorkerContext(
   const isAutomationWorker = effectiveRole === 'automation' || Boolean(params.automationRun);
   const rolePolicy = resolveRoleToolPolicy(effectiveRole, params.automationRun);
   const roleDeniedTools = [...rolePolicy.deny].filter((name) => !rolePolicy.selfScoped.has(name));
+  const workerMemoryCapability = memoryCapabilityFor('worker');
   const excludedTools = new Set([
     'Task',
     'spawn_subagent',
@@ -56,6 +58,7 @@ export async function prepareWorkerContext(
     'emit_widget',
     'emit_user_form',
     'RunRalphLoop',
+    ...(!workerMemoryCapability.toolWrites ? MEMORY_WRITE_TOOLS : []),
     ...roleDeniedTools,
     ...(peerDelegation
       ? [
@@ -110,6 +113,10 @@ export async function prepareWorkerContext(
   let initialForkSentState: SentPrefixState | null = null;
   let shareParentCacheKey = false;
   const partitionOptions = deps.history.getDeferredPartitionOptions(scopeAgentId, speaker, false, params.userId);
+  const workerPartitionOptions = {
+    ...partitionOptions,
+    memoryWriteEnabled: workerMemoryCapability.toolWrites,
+  };
   const buildWorkerCandidateTools = (): ToolSpec[] => {
     const base = allPermitted.filter((t) => !excludedTools.has(t.name));
     const filtered = filterToolsForWorkerDomain(base, preclassifiedDomain);
@@ -187,7 +194,7 @@ export async function prepareWorkerContext(
       isFork
         ? deps.history.getEffectiveActivatedTools(conv.id, undefined, { includeBgControls: false })
         : getWorkerActivatedTools(),
-      partitionOptions,
+      isFork ? partitionOptions : workerPartitionOptions,
     );
     tools = resumePartitioned.activeTools;
     baseToolCount = resumePartitioned.baseToolCount;
@@ -278,7 +285,7 @@ export async function prepareWorkerContext(
     const workerPartitioned = partitionDeferredTools(
       buildWorkerCandidateTools(),
       getWorkerActivatedTools(),
-      partitionOptions,
+      workerPartitionOptions,
     );
     baseToolCount = workerPartitioned.baseToolCount;
     const assembled = deps.prompts.assemble({

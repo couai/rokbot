@@ -323,6 +323,7 @@ export class TurnDelivery {
   private endAfterBatch = false;
   private onVisibleCb?: () => void;
   private sendReason?: SendToUserReason;
+  private latestVisibleReplyText = '';
   toolDeliveries = 0;
   explicitDeliveries = 0;
   workAfterDelivery = false;
@@ -342,6 +343,9 @@ export class TurnDelivery {
   get shouldEndTurn(): boolean { return this.endAfterBatch && !this.workAfterDelivery; }
   get hasAnyVisibleOrKickoff(): boolean { return this.visible || this.streamingVisible || this.inFlightKickoffSent; }
   get hasSubstantiveReply(): boolean { return this.visible || this.toolDeliveries > 0 || this.explicitDeliveries > 0; }
+  /** True only when this turn emitted non-silent visible text or a visible tool delivery. */
+  get hasVisibleReply(): boolean { return this.visible || this.toolDeliveries > 0; }
+  get visibleReplyText(): string { return this.latestVisibleReplyText || this.sentTexts.at(-1) || ''; }
   get reportReason(): SendToUserReason | undefined { return this.sendReason; }
 
   setOnVisible(cb: () => void): void { this.onVisibleCb = cb; }
@@ -360,6 +364,7 @@ export class TurnDelivery {
     this.inFlightKickoffSent = false;
     this.sentTexts.length = 0;
     this.voiceTranscripts.length = 0;
+    this.latestVisibleReplyText = '';
     this.invisibleAckNudges = 0;
     this.lastInvisibleNudgeAtMs = 0;
     this.stepsSinceVisible = 0;
@@ -380,8 +385,11 @@ export class TurnDelivery {
     this.inFlightKickoffSent = true;
   }
 
-  recordVisibleReply(): void {
+  recordVisibleReply(text?: string): void {
     this.visible = true;
+    if (typeof text === 'string' && text.trim()) {
+      this.latestVisibleReplyText = text.trim();
+    }
     this.lastVisibleAtMs = Date.now();
     this.stepsSinceVisible = 0;
     this.onVisibleCb?.();
@@ -422,6 +430,10 @@ export class TurnDelivery {
     ) {
       this.toolDeliveries += 1;
       this.visible = true;
+      if (tc.name === 'SendToUser') {
+        const body = stripThinkTagBlocks(String(tc.arguments.content ?? tc.arguments.message ?? '')).trim();
+        if (body) this.latestVisibleReplyText = body;
+      }
       this.lastVisibleAtMs = Date.now();
       this.stepsSinceVisible = 0;
     }

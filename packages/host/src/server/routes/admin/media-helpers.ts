@@ -682,6 +682,7 @@ export async function testMediaSection(
       probeMethod = 'GET';
       if (apiKey) {
         if (probeCfg.authHeader === 'xi-api-key') headers['xi-api-key'] = apiKey;
+        else if (probeCfg.authHeader === 'token') headers.Authorization = `Token ${apiKey}`;
         else headers.Authorization = `Bearer ${apiKey}`;
       }
     } else if (kind === 'tts' && getMediaProviderDescriptor(resolvedProvId)?.tts?.protocol === 'volcengine-tts') {

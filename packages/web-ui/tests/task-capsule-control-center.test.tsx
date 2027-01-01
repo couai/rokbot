@@ -215,6 +215,11 @@ describe('TaskCapsule & computeActiveBackgroundTaskCount', () => {
     expect(humanizeProgressText('正在執行命令', 'zh-TW')).toBe('正在執行命令');
     expect(humanizeProgressText('コマンドを実行中', 'ja')).toBe('コマンドを実行中');
     expect(humanizeProgressText('整理发布日志', 'en')).toBe('整理发布日志');
+    expect(humanizeProgressText("ssh -o ConnectTimeout=8 mbp 'cd ~/workspace/rokbot && ls'", 'zh')).toBe('正在远程主机执行命令（MBP）');
+    expect(humanizeProgressText("ssh -o ConnectTimeout=8 mbp 'cd ~/workspace/rokbot && ls'", 'en')).toBe('Running remote command (MBP)');
+    expect(humanizeProgressText("cd ~/workspace/rokbot && pnpm build", 'zh')).toBe('正在编译检查');
+    expect(humanizeProgressText("git diff --stat HEAD~1", 'zh')).toBe('正在执行 Git 操作');
+    expect(humanizeProgressText("执行命令 · ssh -o ConnectTimeout=8 mbp 'cd ~/workspace/rokbot && ls'", 'zh')).toBe('正在远程主机执行命令（MBP）');
 
     expect(
       resolveCommandAwareToolLabel('computer_window', null, 'zh', {

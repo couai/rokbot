@@ -127,6 +127,73 @@ function unwrapWebShellCommand(command: string, rawArgs?: unknown): string {
   return cmd;
 }
 
+const WEB_RAW_SHELL_START_RE =
+  /^(?:\/(?:usr|bin|opt|var|tmp|home|Users)\/\S+|~\/\S+|\.{1,2}\/\S+|[A-Z_][A-Z0-9_]*=\S+\s+|(?:ssh|scp|rsync|cd|git|pnpm|npm|npx|yarn|bun|bash|sh|zsh|dash|fish|pwsh|powershell|cmd|curl|wget|python3?|node|tsx|ts-node|ruby|perl|go|cargo|swift|xcodebuild|(?:\.\/)?gradlew|gradle|mvn|docker|kubectl|gh|rg|grep|find|ls|cat|head|tail|sed|awk|jq|mkdir|rm|cp|mv|chmod|chown|touch|sleep|kill|pkill|lsof|ps|env|export|source|eval|sudo|sqlite3|psql|mysql|vitest|pytest|jest|ffmpeg|sips|tar|unzip|zip)(?:\s|$))/i;
+
+const WEB_RAW_SHELL_SYNTAX_RE =
+  /(?:\s-[A-Za-z](?:\s|$)|\s--[A-Za-z0-9_-]+|&&|\|\||\|[^|]|;\s*\S|\$\(|`[^`]+`|~\/|\/(?:Users|home|var|tmp)\/)/;
+
+const WEB_SIMPLE_KEEP_SUFFIX_RE =
+  /^(?:(?:pnpm|npm|yarn|vitest|pytest|jest|swift|cargo|go|git)\s+(?:test|build|status|diff|log|check|lint)(?:\s+[a-zA-Z0-9_.-]+)?|vitest|pytest|jest)$/i;
+
+export function looksLikeCommandOrCode(raw: string | null | undefined): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return false;
+  if (WEB_RAW_SHELL_START_RE.test(trimmed)) return true;
+  if (WEB_RAW_SHELL_SYNTAX_RE.test(trimmed)) return true;
+  return false;
+}
+
+const WEB_SSH_ARG_FLAGS = new Set([
+  '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m',
+  '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w',
+]);
+
+function formatWebSshHost(rawHost: string): string | undefined {
+  const cleaned = rawHost.trim().replace(/^[^@]+@/, '');
+  if (!cleaned || cleaned.startsWith('-')) return undefined;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleaned) || cleaned.includes(':')) return undefined;
+  if (cleaned.length > 32 || !/^[a-zA-Z0-9._-]+$/.test(cleaned)) return undefined;
+  const shortAcronyms = new Set(['mbp', 'imac', 'mac', 'vm', 'nas', 'ci', 'dev', 'prod', 'gpu', 'ssh']);
+  if (shortAcronyms.has(cleaned.toLowerCase())) return cleaned.toUpperCase();
+  return cleaned;
+}
+
+function extractWebSshTarget(cmd: string): { host?: string; innerCmd: string } | null {
+  const trimmed = cmd.trim();
+  if (!/^ssh(?:\s|$)/i.test(trimmed)) return null;
+  const tokens: string[] = [];
+  const tokenRe = /'([^']*)'|"([^"]*)"|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(trimmed)) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3] ?? '');
+  }
+  if (tokens.length === 0 || tokens[0]!.toLowerCase() !== 'ssh') return null;
+  let idx = 1;
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    if (tok === '--') {
+      idx += 1;
+      break;
+    }
+    if (tok.startsWith('-')) {
+      if (WEB_SSH_ARG_FLAGS.has(tok) && idx + 1 < tokens.length) idx += 2;
+      else idx += 1;
+      continue;
+    }
+    break;
+  }
+  const host = idx < tokens.length ? formatWebSshHost(tokens[idx]!) : undefined;
+  const innerCmd = idx + 1 < tokens.length ? tokens.slice(idx + 1).join(' ').trim() : '';
+  return { ...(host ? { host } : {}), innerCmd };
+}
+
+function truncateProgressLabel(text: string, maxChars = 40): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  return `${chars.slice(0, maxChars).join('').trimEnd()}…`;
+}
+
 function classifyWebShellIntent(
   rawCmd: string,
   lang: import('@/lib/i18n').Lang,
@@ -134,22 +201,58 @@ function classifyWebShellIntent(
 ): string | null {
   const cmd = rawCmd.toLowerCase();
   if (!cmd) return null;
+  const sshInfo = !remotePrefix ? extractWebSshTarget(rawCmd) : null;
+  if (sshInfo) {
+    const innerLower = sshInfo.innerCmd.toLowerCase();
+    const hostSuffixZh = sshInfo.host ? `（${sshInfo.host}）` : '';
+    const hostSuffixEn = sshInfo.host ? ` (${sshInfo.host})` : '';
+    if (/\b(?:gh\s+(?:run\s+watch|pr\s+checks\b.*--watch)|circleci|buildkite)\b/.test(innerLower)) {
+      return hostSuffixZh
+        ? bi(`在远程主机等待 CI${hostSuffixZh}…`, `Waiting for CI${hostSuffixEn}…`, lang)
+        : bi('等待 CI…', 'Waiting for CI…', lang);
+    }
+    if (/\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b|gradlew.*\btest\b/.test(innerLower)) {
+      return bi(`在远程主机运行测试${hostSuffixZh}…`, `Running remote tests${hostSuffixEn}…`, lang);
+    }
+    if (/\b(?:pnpm\s+build|npm\s+run\s+build|tsc|xcodebuild|gradle|cargo\s+build|vite\s+build|esbuild)\b/.test(innerLower)) {
+      return bi(`在远程主机编译构建${hostSuffixZh}…`, `Building on remote host${hostSuffixEn}…`, lang);
+    }
+    if (/\bgit\b/.test(innerLower)) {
+      return bi(`在远程主机操作代码库${hostSuffixZh}…`, `Running Git on remote host${hostSuffixEn}…`, lang);
+    }
+    return sshInfo.host
+      ? bi(`正在远程主机执行命令${hostSuffixZh}…`, `Running remote command${hostSuffixEn}…`, lang)
+      : bi('正在连接远程主机…', 'Connecting to remote host…', lang);
+  }
+  if (/\b(?:gh\s+(?:run\s+watch|pr\s+checks\b.*--watch))\b/.test(cmd)) {
+    return remotePrefix
+      ? bi('正在远程电脑等待 CI…', 'Waiting for CI on remote host…', lang)
+      : bi('等待 CI…', 'Waiting for CI…', lang);
+  }
+  if (/\b(?:gh\s+(?:run|pr)|circleci|buildkite)\b/.test(cmd)) {
+    return remotePrefix
+      ? bi('正在远程电脑检查 CI 状态…', 'Checking CI on remote host…', lang)
+      : bi('正在检查 CI 状态…', 'Checking CI status…', lang);
+  }
   if (/\b(?:ego-browser|playwright|puppeteer|chromium|chrome)\b/.test(cmd)) {
     return remotePrefix
       ? bi('正在远程电脑操作浏览器…', 'Automating remote browser…', lang)
       : bi('正在操作浏览器…', 'Using browser…', lang);
   }
-  if (/\bssh\b|\bscp\b|\brsync\b/.test(cmd)) {
+  if (/\b(?:scp|rsync)\b/.test(cmd)) {
     return remotePrefix
       ? bi('正在远程电脑连接主机…', 'Connecting via remote host…', lang)
       : bi('正在连接远程主机…', 'Connecting to remote host…', lang);
+  }
+  if (/\bsleep\b/.test(cmd)) {
+    return bi('正在等待执行完成…', 'Waiting for completion…', lang);
   }
   if (/\b(?:grep|rg|ripgrep|find)\b/.test(cmd)) {
     return remotePrefix
       ? bi('正在远程电脑检索日志与文件…', 'Searching files on remote host…', lang)
       : bi('正在检索日志与文件…', 'Searching logs & files…', lang);
   }
-  if (/\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b/.test(cmd)) {
+  if (/\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b|gradlew.*\btest\b/.test(cmd)) {
     return remotePrefix
       ? bi('正在远程电脑运行测试…', 'Running tests on remote host…', lang)
       : bi('正在运行测试…', 'Running tests…', lang);
@@ -163,6 +266,11 @@ function classifyWebShellIntent(
     return remotePrefix
       ? bi('正在远程电脑执行 Git 操作…', 'Running Git on remote host…', lang)
       : bi('正在执行 Git 操作…', 'Running Git operation…', lang);
+  }
+  if (/\b(?:cat|head|tail|less)\b/.test(cmd)) {
+    return remotePrefix
+      ? bi('正在远程电脑读取文件…', 'Reading file on remote host…', lang)
+      : bi('正在读取文件…', 'Reading file…', lang);
   }
   if (/\b(?:curl|wget)\b/.test(cmd)) {
     return remotePrefix
@@ -300,9 +408,21 @@ const HOST_ZH_STEP_LABELS: ReadonlyArray<[string, string]> = [
   ['查看屏幕画面', 'Viewing screen'],
   ['调用外部工具', 'Calling external tool'],
   ['等待你的回复', 'Waiting for your reply'],
+  ['等待远程命令返回', 'Waiting for remote command'],
+  ['等待 CI 工作流完成', 'Waiting for CI workflow'],
+  ['等待 CI 检查结果', 'Waiting for CI check'],
+  ['等待远程测试结果', 'Waiting for remote tests'],
+  ['等待测试结果', 'Waiting for test results'],
+  ['等待编译构建完成', 'Waiting for build'],
+  ['等待后台任务完成', 'Waiting for background task'],
+  ['后台执行中，等待完成', 'Running in background'],
+  ['等待任务完成', 'Waiting for completion'],
+  ['等待 CI', 'Waiting for CI'],
+  ['检查 CI 状态', 'Checking CI status'],
   ['操作浏览器', 'Using browser'],
   ['读写剪贴板', 'Accessing clipboard'],
   ['后台处理中', 'Running in background'],
+  ['后台执行命令', 'Running background command'],
   ['计划待确认', 'Plan awaiting approval'],
   ['执行命令', 'Running command'],
   ['读取文件', 'Reading file'],
@@ -334,6 +454,8 @@ const HOST_ZH_STEP_LABELS: ReadonlyArray<[string, string]> = [
 
 const HOST_ZH_PENDING_APPROVAL_RE = /^待确认操作（(\d+)）$/;
 const HOST_ZH_PLAN_APPROVAL_RE = /^计划待确认：([\s\S]+)$/;
+const HOST_ZH_TARGET_SUFFIX_RE = /^([\s\S]+?)（([A-Za-z0-9._-]+)）$/;
+const HOST_ZH_WAITING_HOST_RE = /^等待远程主机\s+([A-Za-z0-9._-]+)\s+返回$/;
 
 /**
  * Localizes known host-generated Simplified Chinese step/status labels (e.g. `执行命令 · npm test`)
@@ -355,12 +477,23 @@ export function localizeHostProgressText(text: string, lang: import('@/lib/i18n'
     return `${bi('计划待确认', 'Plan awaiting approval', lang)}: ${planMatch[1].trim()}${suffix}`;
   }
 
-  const hadEllipsis = head.endsWith('…');
-  const core = head.replace(/^正在/, '').replace(/…$/, '');
+  const waitingHostMatch = head.match(HOST_ZH_WAITING_HOST_RE);
+  if (waitingHostMatch?.[1]) {
+    return `${bi(`等待远程主机 ${waitingHostMatch[1]} 返回`, `Waiting for ${waitingHostMatch[1]}`, lang)}${suffix}`;
+  }
+
+  const targetMatch = head.match(HOST_ZH_TARGET_SUFFIX_RE);
+  const headCore = (targetMatch?.[1] ?? head).trim();
+  const targetHost = targetMatch?.[2]?.trim();
+  const hostSuffix = targetHost ? ` (${targetHost})` : '';
+
+  const hadEllipsis = headCore.endsWith('…');
+  const core = headCore.replace(/^正在/, '').replace(/…$/, '');
   for (const [zh, en] of HOST_ZH_STEP_LABELS) {
     if (core === zh) {
       const translated = bi(zh, en, lang);
-      const withEllipsis = hadEllipsis && !translated.endsWith('…') ? `${translated}…` : translated;
+      const withHost = `${translated}${hostSuffix}`;
+      const withEllipsis = hadEllipsis && !withHost.endsWith('…') ? `${withHost}…` : withHost;
       return `${withEllipsis}${suffix}`;
     }
   }
@@ -405,10 +538,21 @@ function humanizeProgressTextInner(
         resolveCommandAwareToolLabel(toolToken, cleanTail || (BARE_SHELL_NAME_RE.test(tail) ? tail : null), lang) ??
         bi('正在处理中…', 'Working on it…', lang)
       ).replace(/…$/, '');
-      if (!cleanTail || BARE_SHELL_NAME_RE.test(cleanTail)) {
+      if (!cleanTail || BARE_SHELL_NAME_RE.test(cleanTail) || looksLikeCommandOrCode(cleanTail)) {
         return base;
       }
-      return `${base} · ${cleanTail}`;
+      return `${base} · ${truncateProgressLabel(cleanTail, 32)}`;
+    }
+  }
+
+  // Handle already-semantic Host labels paired with a raw command tail (`执行命令 · ssh -o ...`)
+  const zhSepIdx = withoutStep.indexOf(' · ');
+  if (zhSepIdx > 0) {
+    const zhHead = withoutStep.slice(0, zhSepIdx).trim();
+    const zhTail = withoutStep.slice(zhSepIdx + 3).trim();
+    if (zhTail && looksLikeCommandOrCode(zhTail) && !WEB_SIMPLE_KEEP_SUFFIX_RE.test(zhTail)) {
+      const cmdIntent = classifyWebShellIntent(unwrapWebShellCommand(zhTail) || zhTail, lang, false);
+      return maybeTrimEllipsis(cmdIntent ?? zhHead);
     }
   }
 
@@ -422,16 +566,70 @@ function humanizeProgressTextInner(
     return maybeTrimEllipsis(label ?? bi('正在处理中…', 'Working on it…', lang));
   }
 
+  // Never show raw shell commands or CLI flags/paths verbatim
+  const unwrapped = unwrapWebShellCommand(withoutStep) || withoutStep;
+  if (looksLikeCommandOrCode(withoutStep) || looksLikeCommandOrCode(unwrapped)) {
+    const intent = classifyWebShellIntent(unwrapped, lang, false);
+    return maybeTrimEllipsis(intent ?? bi('正在执行终端命令…', 'Running command…', lang));
+  }
+
   // Strip trailing bare `· bash` / `· sh` / `· zsh` if somehow still attached
   const strippedBareShell = (hasStepPrefix ? withoutStep : original).replace(
     /\s*·\s*(?:\/(?:usr\/)?bin\/)?(?:bash|sh|zsh|dash|fish)\s*$/i,
     '',
   ).trim();
 
-  if (hasStepPrefix && strippedBareShell) {
-    return strippedBareShell;
+  const finalText = (hasStepPrefix && strippedBareShell ? strippedBareShell : strippedBareShell || original).trim();
+  return truncateProgressLabel(finalText, 40);
+}
+
+/**
+ * Formats a concise, non-command secondary detail / "waiting for" hint for
+ * Task Progress panels. Never leaks raw shell commands.
+ */
+export function humanizeLiveStepDetail(
+  rawDetail: string | null | undefined,
+  toolName: string | null | undefined,
+  stepTitle: string | null | undefined,
+  lang: import('@/lib/i18n').Lang,
+): string {
+  const detail = (rawDetail ?? '').trim();
+  if (!detail || BARE_SHELL_NAME_RE.test(detail)) return '';
+  if (looksLikeCommandOrCode(detail)) {
+    const sshInfo = extractWebSshTarget(detail);
+    if (sshInfo) {
+      if (/\b(?:gh\s+run|gh\s+pr\s+checks|circleci|buildkite)\b/i.test(sshInfo.innerCmd)) {
+        return bi('等待 CI 检查结果', 'Waiting for CI check', lang);
+      }
+      if (/\b(?:vitest|pytest|jest|gradlew.*test|pnpm\s+test|npm\s+test|swift\s+test|go\s+test|cargo\s+test)\b/i.test(sshInfo.innerCmd)) {
+        return bi('等待远程测试结果', 'Waiting for remote tests', lang);
+      }
+      return sshInfo.host
+        ? bi(`等待远程主机 ${sshInfo.host} 返回`, `Waiting for ${sshInfo.host}`, lang)
+        : bi('等待远程命令返回', 'Waiting for remote command', lang);
+    }
+    const lower = detail.toLowerCase();
+    if (/\b(?:gh\s+(?:run\s+watch|pr\s+checks\b.*--watch))\b/.test(lower)) {
+      return bi('等待 CI 工作流完成', 'Waiting for CI workflow', lang);
+    }
+    if (/\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b|gradlew.*\btest\b/.test(lower)) {
+      return bi('等待测试结果', 'Waiting for test results', lang);
+    }
+    if (/\b(?:pnpm\s+build|npm\s+run\s+build|tsc|xcodebuild|gradle|cargo\s+build|vite\s+build|esbuild)\b/.test(lower)) {
+      return bi('等待编译构建完成', 'Waiting for build', lang);
+    }
+    if (/\bsleep\b/.test(lower)) {
+      return bi('等待任务完成', 'Waiting for completion', lang);
+    }
+    return bi('等待命令执行返回', 'Waiting for command output', lang);
   }
-  return strippedBareShell || original;
+  const localized = localizeHostProgressText(detail, lang);
+  const normTitle = (stepTitle ?? '').trim().toLowerCase().replace(/^正在/, '').replace(/…$/, '');
+  const normLoc = localized.trim().toLowerCase().replace(/^正在/, '').replace(/…$/, '');
+  if (!normLoc || (normTitle && (normTitle === normLoc || normTitle.includes(normLoc)))) {
+    return '';
+  }
+  return truncateProgressLabel(localized, 40);
 }
 
 export function formatElapsedCompact(seconds: number): string {
@@ -807,6 +1005,8 @@ export interface ActivityPopoverWorkerDisplay {
 export interface ActivityPopoverJobDisplay {
   jobId: string;
   command: string;
+  label?: string;
+  waitingFor?: string;
   status: string;
   startedAtMs?: number;
 }
@@ -914,6 +1114,8 @@ export function resolveActivityPopoverItems(params: {
       .map((j) => ({
         jobId: j.jobId,
         command: j.command ?? '',
+        label: j.label || undefined,
+        waitingFor: j.waitingFor || undefined,
         status: j.status,
         startedAtMs: typeof j.startedAtMs === 'number' && j.startedAtMs > 0 ? j.startedAtMs : undefined,
       }));
@@ -924,6 +1126,8 @@ export function resolveActivityPopoverItems(params: {
       .map((w) => ({
         jobId: w.id,
         command: w.title ?? '',
+        label: w.title || undefined,
+        waitingFor: w.activity || undefined,
         status: 'running',
         startedAtMs: typeof w.startedAtMs === 'number' && w.startedAtMs > 0 ? w.startedAtMs : undefined,
       }));
@@ -1639,7 +1843,17 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
               )}
 
               {/* Compact Main thread live step */}
-              {hasMainStep && (
+              {hasMainStep && (() => {
+                const mainStepTitle = parsedAp?.currentStep
+                  ? humanizeProgressText(parsedAp.currentStep, lang)
+                  : (resolveCommandAwareToolLabel(effectiveTool ?? parsedAp?.liveStep?.toolName, evalResult.activeToolDetail ?? parsedAp?.liveStep?.detail ?? null, lang, evalResult.activeToolInput) ?? bi('执行中', 'Running', lang)).replace(/…$/, '');
+                const mainStepDetail = humanizeLiveStepDetail(
+                  parsedAp?.liveStep?.detail || evalResult.activeToolDetail,
+                  effectiveTool ?? parsedAp?.liveStep?.toolName,
+                  mainStepTitle,
+                  lang,
+                );
+                return (
                 <div className="rounded-[13px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/70 px-2.5 py-2 space-y-0.5">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span className="rok-live-beacon text-[var(--rok-blue-accent)]" />
@@ -1648,9 +1862,7 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
                     </span>
                     <span className="text-[10.5px] text-[var(--rok-text-muted)] shrink-0">·</span>
                     <span className="truncate text-[12.5px] font-medium text-[var(--rok-text-primary)] flex-1 min-w-0">
-                      {parsedAp?.currentStep
-                        ? humanizeProgressText(parsedAp.currentStep, lang)
-                        : (resolveCommandAwareToolLabel(effectiveTool ?? parsedAp?.liveStep?.toolName, evalResult.activeToolDetail ?? parsedAp?.liveStep?.detail ?? null, lang, evalResult.activeToolInput) ?? bi('执行中', 'Running', lang)).replace(/…$/, '')}
+                      {mainStepTitle}
                     </span>
                     {(parsedAp?.liveStep?.startedAtMs ?? evalResult.activeToolStartedAtMs) && (
                       <span className="tabular-nums font-mono text-[11px] text-[var(--rok-text-muted)] shrink-0">
@@ -1660,13 +1872,14 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
                       </span>
                     )}
                   </div>
-                  {(evalResult.activeToolDetail || parsedAp?.liveStep?.detail) && (
-                    <div className="pl-[18px] text-[10.5px] text-[var(--rok-text-muted)] font-mono truncate">
-                      {evalResult.activeToolDetail || parsedAp?.liveStep?.detail}
+                  {mainStepDetail && (
+                    <div className="pl-[18px] text-[11px] text-[var(--rok-text-secondary)] truncate">
+                      {mainStepDetail}
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
 
               {/* Unified grouped container for running background tasks */}
               {(panelSubagents.length > 0 || panelJobs.length > 0) && (
@@ -1686,9 +1899,12 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
                         sub.startedAtMs && Number.isFinite(sub.startedAtMs) && nowMs >= sub.startedAtMs
                           ? Math.floor((nowMs - sub.startedAtMs) / 1000)
                           : null;
+                      const safeSubTitle = looksLikeCommandOrCode(sub.title)
+                        ? humanizeProgressText(sub.title, lang)
+                        : sub.title;
                       const metaParts: string[] = [];
                       const humanizedAct = sub.activity ? humanizeProgressText(sub.activity, lang) : '';
-                      if (humanizedAct && humanizedAct.toLowerCase() !== sub.title.toLowerCase()) {
+                      if (humanizedAct && humanizedAct.toLowerCase() !== safeSubTitle.toLowerCase()) {
                         metaParts.push(humanizedAct);
                       }
                       if (sub.model) metaParts.push(sub.model);
@@ -1706,7 +1922,7 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
                                 }`}
                               />
                               <span className="truncate text-[12.5px] font-medium text-[var(--rok-text-primary)] flex-1 min-w-0">
-                                {sub.title}
+                                {safeSubTitle}
                               </span>
                               {isAcp && (
                                 <span className="px-1 py-[1px] rounded bg-[var(--rok-semantic-purple,#7c3aed)]/14 text-[var(--rok-semantic-purple,#7c3aed)] text-[9.5px] font-semibold leading-none shrink-0">
@@ -1733,21 +1949,35 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
                         job.startedAtMs && Number.isFinite(job.startedAtMs) && nowMs >= job.startedAtMs
                           ? formatCompactActivityElapsed((nowMs - job.startedAtMs) / 1000)
                           : '';
+                      const jobTitle =
+                        (job.label ? humanizeProgressText(job.label, lang) : '') ||
+                        humanizeProgressText(job.command, lang) ||
+                        bi('正在后台执行命令', 'Running background command', lang);
+                      const jobWaiting =
+                        (job.waitingFor ? localizeHostProgressText(job.waitingFor, lang) : '') ||
+                        humanizeLiveStepDetail(job.command, 'box_exec', jobTitle, lang);
                       return (
                         <React.Fragment key={job.jobId}>
                           {(idx > 0 || panelSubagents.length > 0) && (
                             <div className="h-px bg-[var(--rok-border-subtle)] ml-7 mr-2.5" />
                           )}
-                          <div className="px-2.5 py-[7px] flex items-center gap-1.5 text-[11px]">
-                            <span className="rok-live-beacon text-[var(--rok-blue-accent)]" />
-                            <Terminal className="w-3 h-3 text-[var(--rok-text-muted)] shrink-0" />
-                            <span className="truncate font-mono text-[11.5px] text-[var(--rok-text-primary)] flex-1 min-w-0">
-                              {job.command}
-                            </span>
-                            {jobElapsed && (
-                              <span className="tabular-nums font-mono text-[11px] text-[var(--rok-text-muted)] shrink-0">
-                                {jobElapsed}
+                          <div className="px-2.5 py-[7px] space-y-0.5 text-[11px]">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="rok-live-beacon text-[var(--rok-blue-accent)]" />
+                              <Terminal className="w-3 h-3 text-[var(--rok-text-muted)] shrink-0" />
+                              <span className="truncate font-medium text-[12px] text-[var(--rok-text-primary)] flex-1 min-w-0">
+                                {jobTitle}
                               </span>
+                              {jobElapsed && (
+                                <span className="tabular-nums font-mono text-[11px] text-[var(--rok-text-muted)] shrink-0">
+                                  {jobElapsed}
+                                </span>
+                              )}
+                            </div>
+                            {jobWaiting && jobWaiting !== jobTitle && (
+                              <div className="pl-[18px] text-[11px] text-[var(--rok-text-secondary)] truncate">
+                                {jobWaiting}
+                              </div>
                             )}
                           </div>
                         </React.Fragment>
@@ -1826,7 +2056,7 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
                 !popoverData.hasGoal && (
                   <div className="rounded-[13px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/70 px-2.5 py-2 flex items-center gap-1.5 text-[12px] text-[var(--rok-text-secondary)]">
                     <span className="rok-live-beacon text-[var(--rok-blue-accent)]" />
-                    <span>{parsedAp?.currentStep || parsedAp?.title || label}</span>
+                    <span>{humanizeProgressText(parsedAp?.currentStep || parsedAp?.title || label, lang) || label}</span>
                   </div>
                 )}
 

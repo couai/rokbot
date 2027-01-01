@@ -17,6 +17,7 @@ import androidx.core.graphics.drawable.IconCompat
 import dev.rokbot.app.BuildConfig
 import dev.rokbot.app.MainActivity
 import dev.rokbot.app.R
+import dev.rokbot.app.util.NotificationMarkdownFormatter
 import dev.rokbot.app.data.model.ActiveProgress
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.NotificationItem
@@ -588,15 +589,17 @@ object LiveActivityManager {
             )
         }.getOrNull()
 
+        val collapsedHeadline = NotificationMarkdownFormatter.formatCollapsed(snapshot.headline)
+        val expandedHeadline = NotificationMarkdownFormatter.formatExpanded(snapshot.headline)
         val builder = NotificationCompat.Builder(context, CHANNEL_LIVE_UPDATES)
             .setSmallIcon(resolveSmallIconRes(context))
             .setLargeIcon(avatarBmp)
             .setContentTitle(
                 Localize.t(context, "${snapshot.agentName} · 需要确认", "${snapshot.agentName} · Approval Needed")
             )
-            .setContentText(snapshot.headline)
+            .setContentText(collapsedHeadline)
             .setSubText(snapshot.shortText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(snapshot.headline))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expandedHeadline))
             .setContentIntent(openPi)
             .setGroup("rokbot_live_approval")
             .setGroupSummary(false)

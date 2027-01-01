@@ -6,3 +6,4 @@ export * from './client/http-client.js';
 export * from './client/sse-client.js';
 export * from './fixtures/index.js';
 export * from './i18n/locales.js';
+export * from './markdown-preview.js';

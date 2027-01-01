@@ -2,6 +2,7 @@ import type { AgentMemoryPolicy } from '@rokbot/protocol';
 import type { AgentRecord, HostDatabase } from '../../storage/db.js';
 import { listMemoryItemsForPrompt } from '../../storage/repos/memory-v3.js';
 import { DURABLE_MEMORY_GUARD_NOTE, HybridMemoryEngine } from '../engine/memory-engine.js';
+import { memoryCapabilityFor, resolvePromptMemoryContextKind } from '../engine/memory-capability.js';
 import { permitsBuiltin, type AssemblePromptParams, type PromptSection } from './types.js';
 
 const UTC_WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
@@ -94,57 +95,62 @@ export function buildRuntimeSections(
     });
   }
 
-  const botMem = db.getAgentMemory(speaker.id);
-  const userMem = db.getUserMemory(userId);
-  const memEngine = new HybridMemoryEngine(db);
-  const memCfg = db.getMemoryConfigRaw();
-  const useLightweightPromptList = typeof db.db?.prepare === 'function';
-  const botItems = useLightweightPromptList
-    ? listMemoryItemsForPrompt(db, {
-        owners: [{ scope: 'agent', ownerId: speaker.id }],
-        limit: 100,
-      })
-    : db.listMemoryItems({
-        owners: [{ scope: 'agent', ownerId: speaker.id }],
-        status: 'active',
-        limit: 100,
-      });
-  const memLines: string[] = [];
-  const botMemSection = memEngine.formatDurableMemoryPromptSection({
-    heading: '## Memory',
-    scope: 'agent',
-    manualMarkdown: botMem.content.trim(),
-    activeItems: botItems,
-    maxChars: memCfg.agentBudgetChars,
-  });
-  if (botMemSection) memLines.push(botMemSection);
-  if (memPolicy.sharedMemoryAccess !== 'disabled') {
-    const userItems = useLightweightPromptList
+  const promptMemoryCap = memoryCapabilityFor(
+    resolvePromptMemoryContextKind({ role: params.role, isGroup: params.isGroup }),
+  );
+  if (promptMemoryCap.durable) {
+    const botMem = db.getAgentMemory(speaker.id);
+    const userMem = db.getUserMemory(userId);
+    const memEngine = new HybridMemoryEngine(db);
+    const memCfg = db.getMemoryConfigRaw();
+    const useLightweightPromptList = typeof db.db?.prepare === 'function';
+    const botItems = useLightweightPromptList
       ? listMemoryItemsForPrompt(db, {
-          owners: [{ scope: 'user', ownerId: userId }],
+          owners: [{ scope: 'agent', ownerId: speaker.id }],
           limit: 100,
         })
       : db.listMemoryItems({
-          owners: [{ scope: 'user', ownerId: userId }],
+          owners: [{ scope: 'agent', ownerId: speaker.id }],
           status: 'active',
           limit: 100,
         });
-    const userMemSection = memEngine.formatDurableMemoryPromptSection({
-      heading: '## Shared user memory',
-      scope: 'user',
-      manualMarkdown: userMem.content.trim(),
-      activeItems: userItems,
-      maxChars: memCfg.userBudgetChars,
-      ...(memPolicy.sharedMemoryAccess === 'read_only' ? { readOnlyNote: 'read-only for this Bot' } : {}),
+    const memLines: string[] = [];
+    const botMemSection = memEngine.formatDurableMemoryPromptSection({
+      heading: '## Memory',
+      scope: 'agent',
+      manualMarkdown: botMem.content.trim(),
+      activeItems: botItems,
+      maxChars: memCfg.agentBudgetChars,
     });
-    if (userMemSection) memLines.push(userMemSection);
-  }
-  if (memLines.length > 0) {
-    sections.push({
-      tier: 'bot',
-      key: 'memory',
-      content: `<durable-memory-data>\n${DURABLE_MEMORY_GUARD_NOTE}\n\n${memLines.join('\n\n')}\n</durable-memory-data>`,
-    });
+    if (botMemSection) memLines.push(botMemSection);
+    if (memPolicy.sharedMemoryAccess !== 'disabled') {
+      const userItems = useLightweightPromptList
+        ? listMemoryItemsForPrompt(db, {
+            owners: [{ scope: 'user', ownerId: userId }],
+            limit: 100,
+          })
+        : db.listMemoryItems({
+            owners: [{ scope: 'user', ownerId: userId }],
+            status: 'active',
+            limit: 100,
+          });
+      const userMemSection = memEngine.formatDurableMemoryPromptSection({
+        heading: '## Shared user memory',
+        scope: 'user',
+        manualMarkdown: userMem.content.trim(),
+        activeItems: userItems,
+        maxChars: memCfg.userBudgetChars,
+        ...(memPolicy.sharedMemoryAccess === 'read_only' ? { readOnlyNote: 'read-only for this Bot' } : {}),
+      });
+      if (userMemSection) memLines.push(userMemSection);
+    }
+    if (memLines.length > 0) {
+      sections.push({
+        tier: 'bot',
+        key: 'memory',
+        content: `<durable-memory-data>\n${DURABLE_MEMORY_GUARD_NOTE}\n\n${memLines.join('\n\n')}\n</durable-memory-data>`,
+      });
+    }
   }
 
   const autoRows = db.db

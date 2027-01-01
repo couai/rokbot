@@ -387,6 +387,10 @@ export class AcpKernelRunner {
     return resolved;
   }
 
+  /**
+   * Intentionally stateless/memoryless (`memoryCapabilityFor('acp')`): ACP runs only receive
+   * explicit prompt/image/resource blocks without host durable memory or extraction.
+   */
   private buildPromptBlocks(params: {
     prompt: string;
     cwd: string;

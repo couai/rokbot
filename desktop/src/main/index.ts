@@ -1,3 +1,4 @@
+import { formatNotificationBannerBody } from '@rokbot/protocol';
 import {
   app,
   BrowserWindow,
@@ -1734,13 +1735,14 @@ async function main(): Promise<void> {
       }
     };
 
+    const cleanBody = formatNotificationBannerBody(decision.body);
     let shownCustomToast = false;
     if (!isHeadlessSmoke) {
       try {
         toastManager.show({
           id: decision.messageId || (decision.agentId ? `${decision.agentId}-${decision.kind}-${Date.now()}` : undefined),
           title: decision.title,
-          body: decision.body,
+          body: cleanBody,
           agentId: decision.agentId,
           appIconPath: resolveIconAsset(assetsDir, 'rokbot-icon-128.png'),
           onClick: openDecisionTarget,
@@ -1755,7 +1757,7 @@ async function main(): Promise<void> {
       const icon = nativeImage.createFromPath(resolveIconAsset(assetsDir, 'rokbot-icon-128.png'));
       const notif = new Notification({
         title: decision.title,
-        body: decision.body,
+        body: cleanBody,
         silent: true,
         urgency: decision.urgency,
         icon: icon.isEmpty() ? undefined : icon,
@@ -2113,7 +2115,7 @@ async function main(): Promise<void> {
               const icon = nativeImage.createFromPath(resolveIconAsset(assetsDir, 'rokbot-icon-128.png'));
               const notif = new Notification({
                 title: agentName,
-                body: reason,
+                body: formatNotificationBannerBody(reason, reason),
                 urgency: 'critical',
                 icon: icon.isEmpty() ? undefined : icon,
               });

@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { useSessionStore } from '@/stores/session-store';
 import { api } from '@/transport/api-client';
 import { ContextSubTab } from '@/components/detail/BotDetailSubTabs';
+import { StructuredMemoryList } from '@/components/common/StructuredMemoryList';
 import { MemorySettingsPanel } from '@/components/settings/MemorySettingsPanel';
 
 describe('Memory v2 Web UI panels', () => {
@@ -161,5 +162,30 @@ describe('Memory v2 Web UI panels', () => {
 
     fireEvent.click(screen.getByTestId('shared-memory-dream-btn'));
     await waitFor(() => expect(dreamSpy).toHaveBeenCalled());
+  });
+
+  it('StructuredMemoryList renders worker_summary source label in zh and en (#803)', () => {
+    const entries = [
+      {
+        id: 'm-worker-1',
+        scope: 'agent' as const,
+        category: 'fact' as const,
+        status: 'active' as const,
+        content: 'Staging Redis cluster is at redis-staging.internal:6380',
+        pinned: false,
+        source: 'worker_summary',
+      },
+    ];
+    useSessionStore.setState({ lang: 'zh' });
+    const { rerender } = render(
+      <StructuredMemoryList scope="agent" agentId="bot-1" entries={entries} onRefresh={() => {}} />,
+    );
+    expect(screen.getByText('子任务沉淀')).toBeTruthy();
+
+    useSessionStore.setState({ lang: 'en' });
+    rerender(
+      <StructuredMemoryList scope="agent" agentId="bot-1" entries={entries} onRefresh={() => {}} />,
+    );
+    expect(screen.getByText('worker')).toBeTruthy();
   });
 });

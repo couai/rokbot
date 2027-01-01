@@ -468,6 +468,7 @@ export function startVoiceSession(
     const seen = new Set<VoiceResponse>();
     let cancelledAny = false;
     let firstRespId: string | undefined;
+    let firstOutItemId: string | undefined;
     for (const target of candidates) {
       if (!target || seen.has(target)) continue;
       seen.add(target);
@@ -476,6 +477,7 @@ export function startVoiceSession(
       target.interrupt(audioEndMs);
       recordCancelledOutputItemId(target.outItemId);
       firstRespId ??= target.respId;
+      firstOutItemId ??= target.outItemId;
       cancelledAny = true;
     }
     if (!cancelledAny) return false;
@@ -486,7 +488,10 @@ export function startVoiceSession(
     if (!anotherResponseRemains) {
       suppressPlaybackDoneUntilNextResponse = true;
     }
-    sendEvent('response.cancelled', { response_id: firstRespId });
+    sendEvent('response.cancelled', {
+      response_id: firstRespId,
+      ...(firstOutItemId ? { item_id: firstOutItemId } : {}),
+    });
     return true;
   };
 
@@ -548,7 +553,7 @@ export function startVoiceSession(
       .then(async () => {
         const qIdx = pendingQueuedResponses.indexOf(generation);
         if (qIdx >= 0) pendingQueuedResponses.splice(qIdx, 1);
-        if (generation.cancelled || displaced || closedHandled || pendingHangup) return;
+        if (generation.cancelled || generation.abortController.signal.aborted || displaced || closedHandled || pendingHangup) return;
         const work = services.processVoiceTurn(
           session,
           activeCall,

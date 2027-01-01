@@ -33,6 +33,8 @@ export function createWorkerToolStep(
   const toolOptions = {
     conversationAgentId: scopeAgentId,
     requestId: ctx.subagentId,
+    isWorker: true,
+    memoryContextKind: 'worker' as const,
     ...(params.peerDelegation ? { disableBackgroundShell: true } : {}),
     ...(session.activeWorktree?.worktreePath ? { isolatedWorktree: true } : {}),
     ...(effectiveRole ? { role: effectiveRole } : {}),

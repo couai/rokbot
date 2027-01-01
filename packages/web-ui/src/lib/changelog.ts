@@ -19,6 +19,27 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.15',
+    date: '2027-01-02',
+    highlightsZh: [
+      '记忆可见性边界与外部记忆全链路加固（#780、#784、#787、#788、#790、#791、#796、#807）：引入 memoryCapabilityFor(contextKind) 能力矩阵，收紧 Worker 只读边界与静默完成方案 B；群聊记忆提取归属发言成员，Worker 唤醒后 NO_REPLY 仍沉淀摘要、peer-internal 回复进入记忆并新增 worker_summary 来源标签；补齐双向提取互斥、本地写路径同步外部 provider、失败 forget 重试重放、切换话题刷出与短消息预取回退。',
+      '任务进展面板人性化、通知 Markdown 渲染与 Deepgram Token 认证（#804、#808、#809）：Host 与三端客户端将原始 Shell 命令映射为友好短语与等待提示；Android 通知支持 Spanned 富文本，iOS/Desktop/Web 通知转为干净纯文本；Deepgram 媒体探针与 speak 请求改用 Authorization: Token 并新增 deepgram-speak TTS 协议。',
+      '语音通话、Android 稳定体验与 Cloud Box 修复（#778、#782、#792、#795、#798）：修复空转录误报、打断轮文本串轮、静音 UI 提示、Android 语音错误中文化及前台 CallStyle 横幅弹出；修复 Android 语音条首次点击转圈、回前台刷新延迟与草稿未完成附件自动重传；Cloud Box main-desktop noVNC 绑定 0.0.0.0。',
+    ],
+    highlightsEn: [
+      'Memory Visibility Boundaries & External Memory Reliability (#780, #784, #787, #788, #790, #791, #796, #807): Introduces the memoryCapabilityFor(contextKind) capability matrix enforcing read-only worker boundaries and silent completion (Plan B), attributes group-chat extraction to speaker.id, preserves NO_REPLY worker summaries and peer-internal memories with worker_summary source tags, adds bidirectional extraction mutual exclusion, syncs all local write paths with external providers, retries/replays failed forgets, flushes memories on topic switch, and falls back to recent user messages on short-message prefetch.',
+      'Humanized Task Progress, Notification Markdown & Deepgram Token Auth (#804, #808, #809): Humanizes raw shell commands with waiting hints across Host, Web, Android, and iOS; renders Markdown notifications as rich Spanned text on Android and clean plain text across iOS, Desktop, and Web; switches Deepgram probes and speak requests to Authorization: Token with a new deepgram-speak TTS protocol.',
+      'Voice Call, Android Stability & Cloud Box Fixes (#778, #782, #792, #795, #798): Fixes false stt_unavailable on empty STT, interrupted turn text leakage, muted UI hints, Android error localization, and foreground CallStyle banners; fixes Android voice memo single-tap infinite spinner, foreground transcript refresh delay, and draft attachment upload recovery; binds Cloud Box main-desktop noVNC to 0.0.0.0.',
+    ],
+    items: [
+      {
+        zh: '任务进展面板优先展示工具意图并将 Shell 命令映射为友好短语，通知文本转为干净纯文本，记忆列表展示 worker_summary 来源标签（#807–#809）。',
+        en: 'Humanizes shell commands with waiting hints in the task progress panel, strips markdown into clean plain text for web/desktop notifications, and displays worker_summary memory source tags (#807-#809).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
     version: '0.3.14',
     date: '2027-01-01',
     highlightsZh: [

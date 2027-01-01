@@ -19,7 +19,10 @@ export class VoiceReply {
       steeredVoiceTask, endVoiceCallRequested, endVoiceCallReason, executedToolNames,
     } = this;
     const cleaned = textAccum.trim();
-    if (!cleaned && executedToolNames.length > 0 && !signal?.aborted) {
+    if (signal?.aborted) {
+      return { text: '', ok: false, errorCode: 'aborted' };
+    }
+    if (!cleaned && executedToolNames.length > 0) {
       const confirmation = buildVoiceToolFallbackConfirmation(
         executedToolNames,
         userText,
@@ -42,9 +45,6 @@ export class VoiceReply {
       };
     }
     if (!cleaned) {
-      if (signal?.aborted) {
-        return { text: '', ok: false, errorCode: 'aborted' };
-      }
       const emptyErr = sawReasoning
         ? 'Voice model only produced internal reasoning without spoken text; lower reasoning effort or select a faster voice call model.'
         : 'Voice model returned an empty reply.';

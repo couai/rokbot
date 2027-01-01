@@ -228,6 +228,39 @@ struct MobileRunningCapsuleTests {
         #expect(ActivityPopoverSnapshot.formatCompactElapsed(seconds: 3720) == "1h 02m")
     }
 
+    @Test("TaskDescriptionFormatter never displays raw ssh or shell commands verbatim")
+    func humanizesRawShellCommandsAndTruncatesLongText() {
+        let rawSsh = "ssh -o ConnectTimeout=8 mbp 'cd ~/workspace/rokbot && ...'"
+        let zhSsh = TaskDescriptionFormatter.humanizeTaskStep(rawSsh, isChinese: true)
+        let enSsh = TaskDescriptionFormatter.humanizeTaskStep(rawSsh, isChinese: false)
+        #expect(zhSsh == "正在远程主机执行命令（MBP）")
+        #expect(enSsh == "Running remote command (MBP)")
+        #expect(zhSsh != rawSsh)
+        #expect(zhSsh?.contains("ConnectTimeout") == false)
+        #expect(zhSsh?.contains("~/workspace") == false)
+
+        let semantic = TaskDescriptionFormatter.resolveSemanticActivityLabel(toolName: "box_exec", rawStep: rawSsh, isChinese: true)
+        #expect(semantic == "正在远程主机执行命令（MBP）")
+
+        let waiting = TaskDescriptionFormatter.humanizeLiveStepDetail(rawSsh, toolName: "box_exec", stepTitle: zhSsh, isChinese: true)
+        #expect(waiting == "等待远程主机 MBP 返回")
+
+        for cmd in [
+            "cd ~/workspace/rokbot && ls -la",
+            "git status --short",
+            "pnpm test --run",
+            "npm run build",
+            "bash -lc 'cat ~/.ssh/config | grep Host'"
+        ] {
+            let out = TaskDescriptionFormatter.humanizeTaskStep(cmd, isChinese: true)
+            #expect(out != nil && out != cmd)
+        }
+
+        let longText = "这是一段非常非常长的自定义任务步骤描述文本用来验证超过四十个字符之后会被正确截断成省略号"
+        let truncated = TaskDescriptionFormatter.humanizeTaskStep(longText, isChinese: true)
+        #expect(truncated != nil && truncated!.hasSuffix("…") && truncated!.count <= 41)
+    }
+
     @Test("RokBotDeepLink parses relative /plugins/agy-remote/c/<id> routes")
     func parsesRelativePluginDeepLink() {
         let url = URL(string: "/plugins/agy-remote/c/94e2d042-6c1a-43b6-89ac-b7a47e7764d1?machine=mbp")!

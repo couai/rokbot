@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { formatNotificationBannerBody } from '@rokbot/protocol';
 import type {
   DesktopNotificationPreferences,
   DesktopPlatform,
@@ -454,7 +455,7 @@ export class NotificationDecider {
       ...(candidate.deepLink ? { deepLink: candidate.deepLink } : {}),
       messageId: candidate.messageId,
       title: candidate.title,
-      body: candidate.body ?? '',
+      body: formatNotificationBannerBody(candidate.body),
       urgency: isNeedsInput ? 'critical' : 'normal',
       playSound: !candidate.forceSilent && this.prefs.playSound,
       sound,

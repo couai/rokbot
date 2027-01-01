@@ -378,7 +378,10 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     const turnAgentId = session.agentId;
     const { respId, outItemId } = respState;
     setActiveResponse?.(respState);
-    if (respState.cancelled) return;
+    if (respState.cancelled || respState.abortController.signal.aborted) {
+      setActiveResponse?.(null);
+      return;
+    }
     const now = Date.now();
     const agent = db.getAgentRecord(turnAgentId);
     const botName = agent?.name ?? 'RokBot';
@@ -387,6 +390,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     let resolvedUserText = userText.trim();
     let userWav: Buffer | null = null;
     let sttDroppedAsEcho = false;
+    let sttEmptyTranscript = false;
     let sttErrorDetail: string | undefined;
     let prefetchedVision: Promise<unknown> | undefined;
     if (userPcm && userPcm.length > 0) {
@@ -405,7 +409,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
             sttErrorDetail = err;
           },
         });
-        if (respState.abortController.signal.aborted) {
+        if (respState.cancelled || respState.abortController.signal.aborted) {
           if (!respState.cancelled) {
             respState.completed = true;
             respState.drained = true;
@@ -413,18 +417,22 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
           setActiveResponse?.(null);
           return;
         }
-        if (stt?.text) {
+        const sttText = stt?.text?.trim() ?? '';
+        if (sttText) {
           const recentBotText = hooks?.getRecentAssistantEcho();
           if (recentBotText) {
-            const cleaned = stripAssistantEchoFromTranscript(stt.text, recentBotText);
+            const cleaned = stripAssistantEchoFromTranscript(sttText, recentBotText);
             if (!cleaned) {
               sttDroppedAsEcho = true;
             } else {
               resolvedUserText = cleaned;
             }
           } else {
-            resolvedUserText = stt.text;
+            resolvedUserText = sttText;
           }
+        } else if (stt) {
+          // STT provider succeeded normally (HTTP 200) but transcribed silence/inaudible audio as empty text.
+          sttEmptyTranscript = true;
         }
       }
     }
@@ -435,12 +443,20 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
       setActiveResponse?.(null);
       return;
     }
+    if (sttEmptyTranscript) {
+      // STT returned empty transcript for silence or brief noise; do not report stt_unavailable or trigger a reply.
+      respState.completed = true;
+      respState.drained = true;
+      setActiveResponse?.(null);
+      sendEvent('response.cancelled', { response_id: respId });
+      return;
+    }
     if (!resolvedUserText) {
-      // Fail closed when real audio PCM was submitted in non-demo mode and STT produced nothing
+      // Fail closed when real audio PCM was submitted in non-demo mode and STT failed or is unconfigured
       if (userPcm && userPcm.length > 0 && !isDemoVoiceMode(turnAgentId)) {
         const sttMsg = sttErrorDetail
           ? `Speech transcription failed: ${sttErrorDetail}`
-          : 'Speech transcription failed or STT provider is unconfigured';
+          : 'STT provider is unconfigured';
         sendEvent('error', {
           error: {
             type: 'server_error',
@@ -458,6 +474,15 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
       resolvedUserText = '语音对话输入';
     }
 
+    if (respState.cancelled || respState.abortController.signal.aborted) {
+      if (!respState.cancelled) {
+        respState.completed = true;
+        respState.drained = true;
+      }
+      setActiveResponse?.(null);
+      return;
+    }
+
     let userCached = false;
     if (userWav) {
       userCached = context.cacheTurnWav(turnAgentId, 'user', resolvedUserText, userWav);
@@ -466,11 +491,6 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     const caller: VoiceCallTurnRecord = {
       speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached,
     };
-
-    // Emit user STT completion + response header immediately so client subtitles stream live from token #1
-    sendEvent('conversation.item.input_audio_transcription.completed', { response_id: respId, item_id: itemId, transcript: resolvedUserText });
-    sendEvent('response.created', { response: { id: respId, status: 'in_progress' } });
-    sendEvent('response.output_item.added', { response_id: respId, item: { id: outItemId, role: 'assistant' } });
 
     const isDemoMode = isDemoVoiceMode(turnAgentId);
     const chunker = new VoiceSentenceChunker();
@@ -486,23 +506,11 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     const pcmCache = new BoundedReplayAudioBuffer();
     let streamedPcmBytes = 0;
 
-    const emitPcmBuffers = (buffers: Buffer[]) => {
-      for (const pcm of buffers) {
-        if (respState.cancelled || respState.abortController.signal.aborted || pcm.length === 0) return;
-        streamedPcmBytes += pcm.length;
-        pcmCache.push(pcm);
-        respState.sent(pcm.length / (SAMPLE_RATE * 2 / 1000));
-        sendEvent('response.audio.delta', {
-          response_id: respId,
-          item_id: outItemId,
-          delta: pcm.toString('base64'),
-        });
-      }
-    };
-
     const recordInterruptedTurn = () => {
       if (turnRecorded) return;
       turnRecorded = true;
+      chunker.buffer = '';
+      chunker.carryTag = '';
       mp3Cache.clear();
       pcmCache.clear();
       setActiveResponse?.(null);
@@ -522,6 +530,25 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     // Persist synchronously on cancellation. A socket close may save the receipt
     // before an aborted provider settles its promise.
     respState.onInterrupt = recordInterruptedTurn;
+
+    // Emit user STT completion + response header immediately so client subtitles stream live from token #1
+    sendEvent('conversation.item.input_audio_transcription.completed', { response_id: respId, item_id: itemId, transcript: resolvedUserText });
+    sendEvent('response.created', { response: { id: respId, status: 'in_progress' } });
+    sendEvent('response.output_item.added', { response_id: respId, item: { id: outItemId, role: 'assistant' } });
+
+    const emitPcmBuffers = (buffers: Buffer[]) => {
+      for (const pcm of buffers) {
+        if (respState.cancelled || respState.abortController.signal.aborted || pcm.length === 0) return;
+        streamedPcmBytes += pcm.length;
+        pcmCache.push(pcm);
+        respState.sent(pcm.length / (SAMPLE_RATE * 2 / 1000));
+        sendEvent('response.audio.delta', {
+          response_id: respId,
+          item_id: outItemId,
+          delta: pcm.toString('base64'),
+        });
+      }
+    };
 
     const emitTtsUnavailableIfNeeded = () => {
       if (
@@ -628,7 +655,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
       if (prefetchedVision) {
         await prefetchedVision;
       }
-      if (respState.abortController.signal.aborted) {
+      if (respState.cancelled || respState.abortController.signal.aborted) {
         recordInterruptedTurn();
         return;
       }
@@ -762,6 +789,11 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     mp3Cache.clear();
     pcmCache.clear();
 
+    if (respState.cancelled || respState.abortController.signal.aborted) {
+      recordInterruptedTurn();
+      return;
+    }
+
     if (!turnRecorded) {
       turnRecorded = true;
       respState.attachReceipt(botTurnRecord);
@@ -780,7 +812,10 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
       );
     }
 
-    if (respState.cancelled || respState.abortController.signal.aborted) return;
+    if (respState.cancelled || respState.abortController.signal.aborted) {
+      setActiveResponse?.(null);
+      return;
+    }
 
     respState.completed = true;
     hooks?.onAssistantSpoken(replyText);

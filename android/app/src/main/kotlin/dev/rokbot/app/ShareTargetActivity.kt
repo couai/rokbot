@@ -536,13 +536,19 @@ private fun ShareTargetSheetScreen(
                                 validateUploadSize(att.size)
                             }
                             val total = attachments.size.coerceAtLeast(1)
+                            val uploadJobScope = this
                             attachments.forEachIndexed { idx, att ->
                                 val (path, name, uploadedSize) = repository.uploadUriAttachment(
                                     agentId = selectedBotId,
                                     uri = att.uri,
                                     stagedFile = att.stagedFile
                                 ) { frac ->
-                                    uploadProgress = (idx + frac) / total.toFloat()
+                                    uploadJobScope.launch(Dispatchers.Main.immediate) {
+                                        val next = (idx + frac) / total.toFloat()
+                                        if (next > uploadProgress) {
+                                            uploadProgress = next
+                                        }
+                                    }
                                 }
                                 committedPaths.add(path)
                                 committedNames.add(name)

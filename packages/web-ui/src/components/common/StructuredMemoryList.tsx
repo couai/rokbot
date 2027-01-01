@@ -23,6 +23,7 @@ const SOURCE_LABELS: Record<string, { zh: string; en: string }> = {
   pre_compaction: { zh: '压缩前刷盘', en: 'pre-compact' },
   dream_consolidation: { zh: 'Auto Dream', en: 'dream' },
   manual_extract: { zh: '手动提炼', en: 'extract' },
+  worker_summary: { zh: '子任务沉淀', en: 'worker' },
 };
 
 interface StructuredMemoryListProps {

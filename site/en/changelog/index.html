@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.15 · iOS v0.3.0 (Build 73) · Cloud Box v0.3.15</span>
+            <span class="cl-date">2027-01-02</span>
+          </div>
+          <ul>
+            <li><strong>Memory Visibility Boundaries &amp; External Memory Reliability (#780, #784, #787, #788, #790, #791, #796, #807)</strong>: Introduces <code>memoryCapabilityFor(contextKind)</code> with read-only worker boundaries and silent completion (Plan B), attributes group extraction to <code>speaker.id</code> with <code>worker_summary</code> source tags, syncs all local write paths with external providers, retries/replays failed <code>forget</code> calls, flushes memories on topic switch, and falls back to recent user messages for short-message prefetch.</li>
+            <li><strong>Humanized Task Progress, Notification Markdown &amp; Deepgram Token Auth (#804, #808, #809)</strong>: Maps raw shell commands to friendly progress phrases with waiting hints across Host, Web, Android, and iOS; renders Markdown as rich <code>Spanned</code> text in Android notifications and clean plain text on iOS, Desktop, and Web; switches Deepgram probes and TTS requests to <code>Authorization: Token</code> with <code>deepgram-speak</code>.</li>
+            <li><strong>Voice Call, Android Stability &amp; Cloud Box Fixes (#778, #782, #792, #795, #798)</strong>: Fixes false <code>stt_unavailable</code> on empty STT, interrupted turn text leakage, muted UI hints, Android error localization, and foreground <code>CallStyle</code> banners; fixes Android voice memo single-tap spinner, foreground transcript refresh delay, and draft attachment upload recovery; binds Cloud Box <code>main-desktop</code> noVNC to <code>0.0.0.0</code>.</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.14 · iOS v0.3.0 (Build 72) · Cloud Box v0.3.14</span>
             <span class="cl-date">2027-01-01</span>
           </div>

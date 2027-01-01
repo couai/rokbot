@@ -293,7 +293,8 @@ export class AgentKernel {
     });
     this.workerCompletion = new WorkerCompletion({
       db, bus, subagents: this.subagents, pendingWorkLedger: this.pendingWorkLedger,
-      idleCompaction: this.idleCompaction, workerResourceLock: this.workerResourceLock,
+      idleCompaction: this.idleCompaction, memoryExtractor: this.memoryExtractor,
+      workerResourceLock: this.workerResourceLock,
       toolSpills: this.toolSpills, observations: this.observations,
       workerActivity: this.workerActivity, voiceActivity: this.voiceActivity,
       turns: this.turns,
@@ -1011,6 +1012,7 @@ export class AgentKernel {
       getLastUserTurnAtMs: (id) => this.backgroundWakeups.getLastUserTurnAtMs(id),
       onBackgroundJobReported: (id, jobId) => this.backgroundWakeups.markJobReported(id, jobId),
       listSubagents: (id) => this.listSubagents(id),
+      getSubagent: (id) => this.subagents.getSubagent(id),
       idleCompaction: this.idleCompaction, memoryExtractor: this.memoryExtractor, memoryManager: this.memoryManager,
       voice: this.voice, voiceActivity: this.voiceActivity,
       scheduleGoalRound: (...args) => this.scheduleGoalRound(...args),

@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.15 · iOS v0.3.0 (Build 73) · Cloud Box v0.3.15</span>
+            <span class="cl-date">2027-01-02</span>
+          </div>
+          <ul>
+            <li><strong>记忆可见性边界与外部记忆全链路加固（#780、#784、#787、#788、#790、#791、#796、#807）</strong>：引入 <code>memoryCapabilityFor(contextKind)</code> 能力矩阵与 Worker 静默完成方案 B，群聊提取归属发言成员并新增 <code>worker_summary</code> 来源标签；同步所有本地写路径至外部记忆并去重，支持失败 <code>forget</code> 重试重放、切换话题自动刷出与短消息预取回退。</li>
+            <li><strong>任务进展面板人性化、通知 Markdown 渲染与 Deepgram Token 认证（#804、#808、#809）</strong>：全端将原始 Shell 命令映射为友好短语与等待提示；Android 通知支持 <code>Spanned</code> 富文本，iOS / Desktop / Web 通知转为干净纯文本；Deepgram 媒体探针与 speak 请求改用 <code>Authorization: Token</code> 并新增 <code>deepgram-speak</code> TTS 协议。</li>
+            <li><strong>语音通话、Android 稳定体验与 Cloud Box 修复（#778、#782、#792、#795、#798）</strong>：修复空转录误报、打断文本串轮、静音 UI 提示、Android 错误中文化与前台 <code>CallStyle</code> 横幅；修复 Android 语音条首次点击转圈、回前台刷新延迟与草稿未完成附件重传；Cloud Box <code>main-desktop</code> noVNC 绑定 <code>0.0.0.0</code>。</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.14 · iOS v0.3.0 (Build 72) · Cloud Box v0.3.14</span>
             <span class="cl-date">2027-01-01</span>
           </div>

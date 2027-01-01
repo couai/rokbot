@@ -808,6 +808,11 @@ internal object VoiceMemoPlaybackEngine {
             AudioBubbleCoordinator.pauseActive(source.memoKey)
             return
         }
+        if (st.activeKey == source.memoKey && st.isLoading) {
+            pauseIfActive(source.memoKey)
+            AudioBubbleCoordinator.pauseActive(source.memoKey)
+            return
+        }
         if (source.isSynthesizing && !source.hasLiveStream) {
             synchronized(lock) {
                 suppressedAutoPlayKeys.remove(source.memoKey)
@@ -1337,10 +1342,18 @@ internal object VoiceMemoPlaybackEngine {
         }
     }
 
-    private fun prepareActiveSlot(source: VoiceMemoSource, waiting: Boolean, loading: Boolean) {
+    internal fun currentLoadGenerationForTest(): Long = synchronized(lock) { loadGeneration }
+
+    internal fun prepareActiveSlot(
+        source: VoiceMemoSource,
+        waiting: Boolean,
+        loading: Boolean,
+        bumpGeneration: Boolean = false
+    ): Long {
         val prevPlayer: ExoPlayer?
         val prevListener: Player.Listener?
         val prevSeek: Pair<String, (Long) -> Unit>?
+        val gen: Long
         synchronized(lock) {
             val switching = currentSource?.memoKey != source.memoKey
             if (switching) {
@@ -1360,10 +1373,16 @@ internal object VoiceMemoPlaybackEngine {
                 currentStreamSpec = null
                 retriedFinalizedAfterLiveError = false
             } else {
+                if (bumpGeneration) {
+                    loadGeneration += 1L
+                    loadJob?.cancel()
+                    loadJob = null
+                }
                 prevPlayer = null
                 prevListener = null
                 prevSeek = null
             }
+            gen = loadGeneration
             currentSource = source
             val safeDurationMs = source.estimatedFallbackMs.coerceAtLeast(0L)
             val activePendingFraction = if (pendingSeekMemoKey == null || pendingSeekMemoKey == source.memoKey) {
@@ -1401,6 +1420,7 @@ internal object VoiceMemoPlaybackEngine {
             prevListener?.let { p.removeListener(it) }
             p.release()
         }
+        return gen
     }
 
     private fun releasePlayerAndClear(keepLastSpeed: Boolean) {
@@ -1447,14 +1467,7 @@ internal object VoiceMemoPlaybackEngine {
         forceFinalized: Boolean
     ) {
         captureContext(context)
-        val gen: Long
-        synchronized(lock) {
-            loadGeneration += 1L
-            gen = loadGeneration
-            loadJob?.cancel()
-            loadJob = null
-        }
-        prepareActiveSlot(source, waiting = false, loading = true)
+        val gen = prepareActiveSlot(source, waiting = false, loading = true, bumpGeneration = true)
 
         val job = scope.launch {
             val appCtx = context.applicationContext ?: context
@@ -1495,7 +1508,13 @@ internal object VoiceMemoPlaybackEngine {
                 attachExoPlayer(appCtx, activeSource, resolved, gen)
             }
         }
-        synchronized(lock) { loadJob = job }
+        synchronized(lock) {
+            if (gen == loadGeneration) {
+                loadJob = job
+            } else {
+                job.cancel()
+            }
+        }
     }
 
     private suspend fun resolveStreamSpec(

@@ -16,6 +16,7 @@ import androidx.core.app.Person;
 import androidx.core.content.FileProvider;
 import androidx.core.graphics.drawable.IconCompat;
 import dev.rokbot.app.R;
+import dev.rokbot.app.util.NotificationMarkdownFormatter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -60,6 +61,7 @@ public class NotificationService extends Service {
     public static final String CHANNEL_ATTENTION = "attention";
     public static final String CHANNEL_CONNECTION = "connection";
     public static final String CHANNEL_VOICE_CALL = "voice_call_v2";
+    public static final String CHANNEL_VOICE_CALL_FOREGROUND = "voice_call_fg_v1";
     public static final String CHANNEL_INCOMING_CALL = "incoming_call_v1";
     public static final int ID_INCOMING_CALL = 9004;
     public static final String ACTION_DECLINE_INCOMING_CALL = "dev.rokbot.nativeapp.DECLINE_INCOMING_CALL";
@@ -399,6 +401,7 @@ public class NotificationService extends Service {
                         && nm.getNotificationChannel(attChannelId) != null
                         && nm.getNotificationChannel(CHANNEL_CONNECTION) != null
                         && nm.getNotificationChannel(CHANNEL_VOICE_CALL) != null
+                        && nm.getNotificationChannel(CHANNEL_VOICE_CALL_FOREGROUND) != null
                         && nm.getNotificationChannel(CHANNEL_INCOMING_CALL) != null) {
                     return;
                 }
@@ -454,6 +457,16 @@ public class NotificationService extends Service {
             voiceCallChannel.setShowBadge(false);
             voiceCallChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
 
+            NotificationChannel voiceCallFgChannel = new NotificationChannel(
+                CHANNEL_VOICE_CALL_FOREGROUND,
+                Localize.t(context, "RokBot 语音通话（前台静音）", "RokBot Voice Call (In-App)"),
+                NotificationManager.IMPORTANCE_LOW);
+            voiceCallFgChannel.setDescription(Localize.t(context, "在 App 内通话界面可见时保持麦克风服务运行且不弹出横幅", "Keeps microphone service alive without banner while in-app call UI is visible"));
+            voiceCallFgChannel.setSound(null, null);
+            voiceCallFgChannel.enableVibration(false);
+            voiceCallFgChannel.setShowBadge(false);
+            voiceCallFgChannel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+
             NotificationChannel incomingCallChannel = new NotificationChannel(
                 CHANNEL_INCOMING_CALL,
                 Localize.t(context, "RokBot 语音来电", "RokBot Incoming Calls"),
@@ -476,6 +489,7 @@ public class NotificationService extends Service {
             nm.createNotificationChannel(attentionChannel);
             nm.createNotificationChannel(svcChannel);
             nm.createNotificationChannel(voiceCallChannel);
+            nm.createNotificationChannel(voiceCallFgChannel);
             nm.createNotificationChannel(incomingCallChannel);
             sLastChannelConfigSignature = configSig;
             }
@@ -913,6 +927,12 @@ public class NotificationService extends Service {
         if (!viewing || isTest) {
             showNotification(context, item);
         }
+        String kind = UiChrome.jsonStr(item, "kind");
+        if (!isTest && !agentId.isEmpty()
+                && ("reply".equalsIgnoreCase(type) || "attention".equalsIgnoreCase(type)
+                || "agent-done".equalsIgnoreCase(kind))) {
+            AppContextHolder.onAgentCompletionPush(agentId);
+        }
     }
 
     public static void showIncomingCallNotification(Context context, JSONObject item) {
@@ -1015,7 +1035,7 @@ public class NotificationService extends Service {
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_INCOMING_CALL)
             .setSmallIcon(R.drawable.ic_rokbot_status)
             .setContentTitle(agentName)
-            .setContentText(reason)
+            .setContentText(NotificationMarkdownFormatter.formatCollapsed(reason))
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -1168,9 +1188,11 @@ public class NotificationService extends Service {
 
         applySmallIcon(context, builder);
         applyBotLargeIcon(context, builder, agentId);
+        CharSequence collapsedBody = NotificationMarkdownFormatter.formatCollapsed(body);
+        CharSequence expandedBody = NotificationMarkdownFormatter.formatExpanded(body);
         builder.setContentTitle(title)
-            .setContentText(body)
-            .setStyle(new Notification.BigTextStyle().bigText(body))
+            .setContentText(collapsedBody)
+            .setStyle(new Notification.BigTextStyle().bigText(expandedBody))
             .setContentIntent(pi)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)

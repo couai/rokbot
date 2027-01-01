@@ -188,6 +188,7 @@ export interface BackgroundJobSnapshot {
   jobId: string;
   agentId: string;
   command: string;
+  intent?: string;
   cwd?: string;
   status: BackgroundJobStatus;
   pid?: number;
@@ -246,6 +247,7 @@ export class BackgroundJobManager {
   startJob(params: {
     agentId: string;
     command: string;
+    intent?: string;
     cwd?: string;
     env?: Record<string, string>;
     timeoutMs?: number;
@@ -276,6 +278,7 @@ export class BackgroundJobManager {
       jobId,
       agentId: params.agentId,
       command: params.command.slice(0, 500),
+      ...(params.intent && params.intent.trim() ? { intent: params.intent.trim().slice(0, 120) } : {}),
       ...(params.cwd ? { cwd: params.cwd } : {}),
       status: 'running',
       ...(proc.pid ? { pid: proc.pid } : {}),
@@ -386,6 +389,7 @@ export class BackgroundJobManager {
   async runWithAutoPromote(params: {
     agentId: string;
     command: string;
+    intent?: string;
     cwd?: string;
     env?: Record<string, string>;
     baseEnv?: NodeJS.ProcessEnv;
@@ -439,6 +443,7 @@ export class BackgroundJobManager {
       jobId,
       agentId: params.agentId,
       command: params.command.slice(0, 500),
+      ...(params.intent && params.intent.trim() ? { intent: params.intent.trim().slice(0, 120) } : {}),
       ...(params.cwd ? { cwd: params.cwd } : {}),
       status: 'running',
       ...(proc.pid ? { pid: proc.pid } : {}),

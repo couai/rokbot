@@ -10,6 +10,7 @@
 
 import type { DecisionProvider } from '../providers/decision.js';
 import type { ToolSpec } from '../providers/types.js';
+import { isMemoryToolAllowedForContext, memoryCapabilityFor } from './memory-capability.js';
 
 export type VoiceScreenIntent =
   | 'FRESH_SCREEN_QA'
@@ -85,9 +86,8 @@ const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
   'CopyToBox',
   'CopyFromBox',
   'load_skill',
-  'RecallMemory',
-  'UpdateMemory',
-  'ManageMemory',
+  ...(memoryCapabilityFor('worker').durable ? ['RecallMemory'] : []),
+  ...(memoryCapabilityFor('worker').toolWrites ? ['UpdateMemory', 'ManageMemory'] : []),
   'ListTrackedTasks',
   'CreateTrackedTasks',
   'UpdateTrackedTasks',
@@ -370,9 +370,10 @@ export async function classifyWorkerToolDomain(params: {
 }
 
 export function filterToolsForWorkerDomain(tools: ToolSpec[], domain: WorkerToolDomain): ToolSpec[] {
-  if (domain === 'GENERAL') return tools;
+  const allowedTools = tools.filter((t) => isMemoryToolAllowedForContext(t.name, 'worker'));
+  if (domain === 'GENERAL') return allowedTools;
   const matcher = DOMAIN_TOOL_PREDICATES[domain];
-  const filtered = tools.filter(
+  const filtered = allowedTools.filter(
     (t) =>
       WORKER_CORE_KEEP_TOOLS.has(t.name) ||
       t.source === 'connector' ||
@@ -381,7 +382,7 @@ export function filterToolsForWorkerDomain(tools: ToolSpec[], domain: WorkerTool
   );
   // Safety guard: if narrowing removed every domain tool (e.g. custom MCP naming), return original list.
   const hasDomainTool = filtered.some((t) => !WORKER_CORE_KEEP_TOOLS.has(t.name));
-  return hasDomainTool ? filtered : tools;
+  return hasDomainTool ? filtered : allowedTools;
 }
 
 /**

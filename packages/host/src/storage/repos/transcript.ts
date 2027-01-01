@@ -1338,11 +1338,12 @@ export function clearTranscript(self: TranscriptStore, agentId: string): void {
     self.db.prepare('UPDATE agents SET current_topic_epoch = 0 WHERE id = ?').run(agentId);
     self.search.removeAgent(agentId);
     try {
+      const escaped = agentId.replace(/[\\%_]/g, '\\$&');
       self.db
         .prepare(
-          'UPDATE memory_extraction_cursors SET last_extracted_seq = 0, last_extracted_at_ms = 0, items_since_dream = 0, last_error = NULL, updated_at_ms = ? WHERE agent_id = ?',
+          "UPDATE memory_extraction_cursors SET last_extracted_seq = 0, last_extracted_at_ms = 0, items_since_dream = 0, last_error = NULL, updated_at_ms = ? WHERE agent_id = ? OR agent_id LIKE ? ESCAPE '\\'",
         )
-        .run(Date.now(), agentId);
+        .run(Date.now(), agentId, `${escaped}::%`);
     } catch {
       // non-fatal
     }

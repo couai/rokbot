@@ -420,7 +420,10 @@ export function deleteMemoryItemsForOwner(self: MemoryStore, scope: 'agent' | 'u
       const res = self.db.prepare('DELETE FROM memory_items WHERE scope = ? AND owner_id = ?').run(scope, ownerId);
       deleted = res.changes;
       if (scope === 'agent') {
-        self.db.prepare('DELETE FROM memory_extraction_cursors WHERE agent_id = ?').run(ownerId);
+        const escaped = ownerId.replace(/[\\%_]/g, '\\$&');
+        self.db
+          .prepare("DELETE FROM memory_extraction_cursors WHERE agent_id = ? OR agent_id LIKE ? ESCAPE '\\' OR agent_id LIKE ? ESCAPE '\\'")
+          .run(ownerId, `${escaped}::%`, `%::${escaped}`);
       }
     });
     run();

@@ -119,9 +119,16 @@ export async function execBoxCuaTool(
             isError: true,
           };
         }
+        const rawIntent =
+          typeof args.intent === 'string' && args.intent.trim()
+            ? args.intent.trim()
+            : typeof args.stepSummary === 'string' && args.stepSummary.trim()
+              ? args.stepSummary.trim()
+              : undefined;
         const jobOptions = {
           agentId: convId,
           command: cmd,
+          ...(rawIntent ? { intent: rawIntent } : {}),
           cwd: prepared.cwd,
           baseEnv: prepared.env,
           secretsToScrub: plaintexts,

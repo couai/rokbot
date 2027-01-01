@@ -2,6 +2,7 @@ import type { SendToUserReason } from '@rokbot/protocol';
 import { sha256Hex } from '../../util/ids.js';
 import type { AcpKernelRunner } from '../acp/runner.js';
 import type { AutomationRunContext } from '../scheduler/types.js';
+import type { MemoryContextKind } from '../engine/memory-capability.js';
 import { computeToolFingerprint } from '../engine/tool-journal.js';
 import { CUA_TOOL_PREFIX } from './specs.js';
 import path from 'node:path';
@@ -555,6 +556,10 @@ export interface ToolExecOpts {
   isolatedWorktree?: boolean;
   /** Owning prompt role (e.g. 'automation') for policy inheritance across delegated workers. */
   role?: PromptRole;
+  /** True when executing inside a worker/subagent session (enforces read-only memory capability). */
+  isWorker?: boolean;
+  /** Explicit memory capability context override for tool execution checks. */
+  memoryContextKind?: MemoryContextKind;
   /** Metadata for the owning routine run when executing under AutomationScheduler (#628). */
   automationRun?: AutomationRunContext;
   /** Set after a routine approval card already expired, preventing re-prompt loops (#628). */

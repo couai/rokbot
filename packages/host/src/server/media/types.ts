@@ -28,11 +28,11 @@ export interface EndpointTemplate {
 export interface MediaProbeConfig {
   strategy: 'openrouter-key-or-models' | 'origin-get' | 'models-get' | 'head-or-get';
   path?: string;
-  authHeader?: 'bearer' | 'xi-api-key';
+  authHeader?: 'bearer' | 'xi-api-key' | 'token';
   require2xx?: boolean;
 }
 
-export type TtsProtocol = 'openai-speech' | 'fish-tts' | 'elevenlabs-tts' | 'volcengine-tts';
+export type TtsProtocol = 'openai-speech' | 'fish-tts' | 'elevenlabs-tts' | 'volcengine-tts' | 'deepgram-speak';
 export type SttProtocol =
   | 'openai-multipart'
   | 'fish-asr'

@@ -39,6 +39,262 @@ public enum TaskDescriptionFormatter {
         return true
     }
 
+    private static let sshArgFlags: Set<String> = [
+        "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m",
+        "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"
+    ]
+    private static let sshShortAcronyms: Set<String> = ["mbp", "imac", "mac", "vm", "nas", "ci", "dev", "prod", "gpu", "ssh"]
+
+    public static func looksLikeCommandOrCode(_ raw: String?) -> Bool {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let startPattern = #"^(?:/(?:usr|bin|opt|var|tmp|home|Users)/\S+|~/\S+|\.{1,2}/\S+|[A-Z_][A-Z0-9_]*=\S+\s+|(?:ssh|scp|rsync|cd|git|pnpm|npm|npx|yarn|bun|bash|sh|zsh|dash|fish|pwsh|powershell|cmd|curl|wget|python3?|node|tsx|ts-node|ruby|perl|go|cargo|swift|xcodebuild|(?:\./)?gradlew|gradle|mvn|docker|kubectl|gh|rg|grep|find|ls|cat|head|tail|sed|awk|jq|mkdir|rm|cp|mv|chmod|chown|touch|sleep|kill|pkill|lsof|ps|env|export|source|eval|sudo|sqlite3|psql|mysql|vitest|pytest|jest|ffmpeg|sips|tar|unzip|zip)(?:\s|$))"#
+        let syntaxPattern = #"(?:\s-[A-Za-z](?:\s|$)|\s--[A-Za-z0-9_-]+|&&|\|\||\|[^|]|;\s*\S|\$\(|`[^`]+`|~/|/(?:Users|home|var|tmp)/)"#
+        return matches(startPattern, trimmed, caseInsensitive: true) || matches(syntaxPattern, trimmed)
+    }
+
+    public static func isSimpleKeepSuffixCommand(_ raw: String?) -> Bool {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return matches(#"^(?:pnpm|npm|yarn|vitest|pytest|jest|swift|cargo|go|git)\s+(?:test|build|status|diff|log|check|lint)(?:\s+[a-zA-Z0-9_.-]+)?$"#, trimmed, caseInsensitive: true)
+    }
+
+    public static func truncateTaskStep(_ text: String, maxChars: Int = 40) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scalars = Array(trimmed.unicodeScalars)
+        if scalars.count <= maxChars { return trimmed }
+        let prefix = String(String.UnicodeScalarView(scalars.prefix(max(1, maxChars))))
+        return prefix.trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    public static func extractSshTargetInfo(_ cmd: String) -> (host: String?, innerCmd: String)? {
+        let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard matches(#"^ssh(?:\s|$)"#, trimmed, caseInsensitive: true) else { return nil }
+        guard let tokenRegex = cachedRegex(#"'([^']*)'|"([^"]*)"|(\S+)"#, caseInsensitive: false) else { return nil }
+        let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
+        let tokens: [String] = tokenRegex.matches(in: trimmed, range: nsRange).compactMap { m in
+            for g in 1...3 {
+                if let r = Range(m.range(at: g), in: trimmed) {
+                    return String(trimmed[r])
+                }
+            }
+            return nil
+        }
+        guard let first = tokens.first, first.lowercased() == "ssh" else { return nil }
+        var idx = 1
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "--" {
+                idx += 1
+                break
+            }
+            if tok.hasPrefix("-") {
+                idx += (sshArgFlags.contains(tok) && idx + 1 < tokens.count) ? 2 : 1
+                continue
+            }
+            break
+        }
+        let rawHost = idx < tokens.count ? tokens[idx] : ""
+        let cleanHost = rawHost.trimmingCharacters(in: .whitespaces).components(separatedBy: "@").last ?? ""
+        let formattedHost: String?
+        if cleanHost.isEmpty || cleanHost.hasPrefix("-") || matches(#"^\d{1,3}(?:\.\d{1,3}){3}$"#, cleanHost) || cleanHost.contains(":") || cleanHost.count > 32 || !matches(#"^[a-zA-Z0-9._-]+$"#, cleanHost) {
+            formattedHost = nil
+        } else if sshShortAcronyms.contains(cleanHost.lowercased()) {
+            formattedHost = cleanHost.uppercased()
+        } else {
+            formattedHost = cleanHost
+        }
+        let inner = idx + 1 < tokens.count ? tokens[(idx + 1)...].joined(separator: " ").trimmingCharacters(in: .whitespaces) : ""
+        return (formattedHost, inner)
+    }
+
+    public static func inferFriendlyCommandLabel(_ cmd: String, isChinese: Bool) -> String? {
+        let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let sshInfo = extractSshTargetInfo(trimmed) {
+            let innerLower = sshInfo.innerCmd.lowercased()
+            let suffixZh = sshInfo.host.map { "（\($0)）" } ?? ""
+            let suffixEn = sshInfo.host.map { " (\($0))" } ?? ""
+            if matches(#"\b(?:gh\s+(?:run\s+watch|pr\s+checks\b.*--watch)|circleci|buildkite)\b"#, innerLower) {
+                return isChinese ? "等待 CI\(suffixZh)" : "Waiting for CI\(suffixEn)"
+            }
+            if matches(#"\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b|gradlew.*\btest\b"#, innerLower) {
+                return isChinese ? "在远程主机运行测试\(suffixZh)" : "Running remote tests\(suffixEn)"
+            }
+            if matches(#"\b(?:pnpm\s+build|npm\s+run\s+build|tsc|xcodebuild|gradle|cargo\s+build|vite\s+build|esbuild)\b"#, innerLower) {
+                return isChinese ? "在远程主机编译构建\(suffixZh)" : "Building on remote host\(suffixEn)"
+            }
+            if matches(#"\bgit\b"#, innerLower) {
+                return isChinese ? "在远程主机操作代码库\(suffixZh)" : "Running Git on remote host\(suffixEn)"
+            }
+            if sshInfo.host != nil {
+                return isChinese ? "正在远程主机执行命令\(suffixZh)" : "Running remote command\(suffixEn)"
+            }
+            return isChinese ? "正在远程主机上执行命令" : "Running command on remote host"
+        }
+        let lower = trimmed.lowercased()
+        if matches(#"\b(?:gh\s+(?:run\s+watch|pr\s+checks\b.*--watch))\b"#, lower) {
+            return isChinese ? "等待 CI" : "Waiting for CI"
+        }
+        if matches(#"\b(?:gh\s+(?:run|pr)|circleci|buildkite)\b"#, lower) {
+            return isChinese ? "检查 CI 状态" : "Checking CI status"
+        }
+        if matches(#"\b(?:ego-browser|playwright|puppeteer|chromium|chrome)\b"#, lower) {
+            return isChinese ? "正在操作浏览器" : "Using browser"
+        }
+        if matches(#"\b(?:scp|rsync)\b"#, lower) {
+            return isChinese ? "正在同步远程文件" : "Syncing remote files"
+        }
+        if matches(#"\bsleep\b"#, lower) {
+            return isChinese ? "正在等待执行完成" : "Waiting for completion"
+        }
+        if matches(#"\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b|gradlew.*\btest\b"#, lower) {
+            return isChinese ? "正在运行测试" : "Running tests"
+        }
+        if matches(#"\b(?:pnpm\s+build|npm\s+run\s+build|tsc|xcodebuild|gradle|cargo\s+build|vite\s+build|esbuild)\b"#, lower) {
+            return isChinese ? "正在编译构建" : "Building project"
+        }
+        if matches(#"\bgit\s+(?:log|diff|show)\b"#, lower) {
+            return isChinese ? "正在查阅代码变更" : "Reviewing code changes"
+        }
+        if matches(#"\bgit\b"#, lower) {
+            return isChinese ? "正在操作代码库" : "Working with repository"
+        }
+        if matches(#"\b(?:cat|head|tail|less)\b"#, lower) {
+            return isChinese ? "正在读取文件" : "Reading file"
+        }
+        if matches(#"\b(?:grep|rg|ripgrep|find|ls)\b"#, lower) {
+            return isChinese ? "正在检索文件" : "Searching files"
+        }
+        if matches(#"\b(?:curl|wget)\b"#, lower) {
+            return isChinese ? "正在请求网络接口" : "Calling web API"
+        }
+        if matches(#"\b(?:sqlite3|psql|mysql)\b"#, lower) {
+            return isChinese ? "正在查询数据库" : "Querying database"
+        }
+        if matches(#"\b(?:python3?|node|tsx|ts-node|ruby|perl)\b"#, lower) {
+            return isChinese ? "正在运行脚本" : "Running script"
+        }
+        if looksLikeCommandOrCode(trimmed) {
+            return isChinese ? "正在执行终端命令" : "Running command"
+        }
+        return nil
+    }
+
+    public static func resolveSemanticActivityLabel(toolName: String?, rawStep: String?, isChinese: Bool) -> String? {
+        let trimmedStep = (rawStep ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedStep.isEmpty && looksLikeCommandOrCode(trimmedStep) {
+            if let cmdLabel = inferFriendlyCommandLabel(trimmedStep, isChinese: isChinese) {
+                return cmdLabel
+            }
+        }
+        let trimmedTool = (toolName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmedTool.isEmpty ? trimmedStep : trimmedTool
+        guard !candidate.isEmpty else { return nil }
+        if let mapped = mapRawToolName(candidate, isChinese: isChinese) {
+            return isChinese && !mapped.hasPrefix("正在") ? "正在\(mapped)" : mapped
+        }
+        let lower = candidate.lowercased()
+        if lower == "ssh" || lower.hasPrefix("ssh ") || lower == "scp" || lower == "rsync" {
+            return isChinese ? "正在远程主机上执行命令" : "Running command on remote host"
+        }
+        if lower.contains("shell") || lower.contains("bash") || lower.contains("exec") || lower.contains("terminal") {
+            return isChinese ? "正在运行命令" : "Running command"
+        }
+        return nil
+    }
+
+    public static func humanizeTaskStep(_ raw: String?, isChinese: Bool) -> String? {
+        let t = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        if isPureStepOrRatio(t) { return nil }
+        let cleaned = replaceRegex(#"^(?:第\s*\d+\s*步|step\s*#?\d+)\s*(?:[·•:：\-]\s*)?"#, in: t, with: "", caseInsensitive: true)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, !isPureStepOrRatio(cleaned) else { return nil }
+        let lower = cleaned.lowercased()
+        if lower == "shell" || lower == "bash" || lower == "run_shell" || lower.hasPrefix("background command") {
+            return isChinese ? "正在执行终端命令" : "Running command"
+        }
+        if lower == "运行脚本" || lower == "在远程电脑运行脚本" || lower == "running script" || lower.hasPrefix("目标轮次") || lower.hasPrefix("goal round") {
+            return nil
+        }
+        if lower == "thinking" || lower == "reasoning" {
+            return isChinese ? "正在分析与思考" : "Thinking"
+        }
+        let parts = splitMiddleDot(cleaned)
+        if !parts.isEmpty && parts.allSatisfy({ matches(#"^[a-zA-Z][a-zA-Z0-9_.:-]*$"#, $0) }) {
+            if let mapped = parts.reversed().compactMap({ resolveSemanticActivityLabel(toolName: $0, rawStep: nil, isChinese: isChinese) }).first {
+                return mapped
+            }
+            return isChinese ? "正在处理" : "Working"
+        }
+        if parts.count >= 2 {
+            let head = parts.first!
+            let tail = parts.dropFirst().joined(separator: " · ")
+            if looksLikeCommandOrCode(tail) && !isSimpleKeepSuffixCommand(tail) {
+                return inferFriendlyCommandLabel(tail, isChinese: isChinese)
+                    ?? humanizeTaskStep(head, isChinese: isChinese)
+                    ?? (isChinese ? "正在执行终端命令" : "Running command")
+            }
+        }
+        if looksLikeCommandOrCode(cleaned) {
+            return inferFriendlyCommandLabel(cleaned, isChinese: isChinese)
+                ?? (isChinese ? "正在执行终端命令" : "Running command")
+        }
+        return truncateTaskStep(cleaned, maxChars: 40)
+    }
+
+    public static func humanizeLiveStepDetail(
+        _ rawDetail: String?,
+        toolName: String?,
+        stepTitle: String?,
+        isChinese: Bool
+    ) -> String? {
+        let detail = (rawDetail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !detail.isEmpty else { return nil }
+        let lowerDet = detail.lowercased()
+        if ["bash", "sh", "zsh", "shell"].contains(lowerDet) { return nil }
+        if looksLikeCommandOrCode(detail) {
+            if let sshInfo = extractSshTargetInfo(detail) {
+                let innerLower = sshInfo.innerCmd.lowercased()
+                if matches(#"\b(?:gh\s+run|gh\s+pr\s+checks|circleci|buildkite)\b"#, innerLower) {
+                    return isChinese ? "等待 CI 检查结果" : "Waiting for CI check"
+                }
+                if matches(#"\b(?:vitest|pytest|jest|gradlew.*test|pnpm\s+test|npm\s+test|swift\s+test|go\s+test|cargo\s+test)\b"#, innerLower) {
+                    return isChinese ? "等待远程测试结果" : "Waiting for remote tests"
+                }
+                if let host = sshInfo.host {
+                    return isChinese ? "等待远程主机 \(host) 返回" : "Waiting for \(host)"
+                }
+                return isChinese ? "等待远程命令返回" : "Waiting for remote command"
+            }
+            if matches(#"\b(?:gh\s+(?:run\s+watch|pr\s+checks\b.*--watch))\b"#, lowerDet) {
+                return isChinese ? "等待 CI 工作流完成" : "Waiting for CI workflow"
+            }
+            if matches(#"\b(?:vitest|pytest|jest|go\s+test|swift\s+test|cargo\s+test|npm\s+test|pnpm\s+test)\b|gradlew.*\btest\b"#, lowerDet) {
+                return isChinese ? "等待测试结果" : "Waiting for test results"
+            }
+            if matches(#"\b(?:pnpm\s+build|npm\s+run\s+build|tsc|xcodebuild|gradle|cargo\s+build|vite\s+build|esbuild)\b"#, lowerDet) {
+                return isChinese ? "等待编译构建完成" : "Waiting for build"
+            }
+            if matches(#"\bsleep\b"#, lowerDet) {
+                return isChinese ? "等待任务完成" : "Waiting for completion"
+            }
+            return isChinese ? "等待命令执行返回" : "Waiting for command output"
+        }
+        func norm(_ s: String) -> String {
+            var x = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if x.hasPrefix("正在") { x.removeFirst(2) }
+            return x.trimmingCharacters(in: CharacterSet(charactersIn: "…."))
+        }
+        let nTitle = norm(stepTitle ?? "")
+        let nDet = norm(detail)
+        if nDet.isEmpty || (!nTitle.isEmpty && (nTitle == nDet || nTitle.contains(nDet))) {
+            return nil
+        }
+        return truncateTaskStep(detail, maxChars: 40)
+    }
+
     public static func isGenericOrNoisyTaskLabel(_ raw: String?) -> Bool {
         let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
@@ -50,6 +306,7 @@ public enum TaskDescriptionFormatter {
         if trimmed.hasPrefix("目标轮次") || lower.hasPrefix("goal round") { return true }
         if matches(#"^(?:/(?:usr/)?bin/)?(?:bash|sh|zsh|dash|fish|python3?|node|tsx|ts-node|ruby|perl)\s+"#, trimmed, caseInsensitive: true) { return true }
         if matches(#"^/(?:usr|bin|opt|var|tmp|home|Users)/"#, trimmed) { return true }
+        if looksLikeCommandOrCode(trimmed) { return true }
         if matches(#"^[a-zA-Z][a-zA-Z0-9_.:-]*$"#, trimmed) { return true }
         let parts = splitMiddleDot(trimmed)
         if !parts.isEmpty && parts.allSatisfy({ matches(#"^[a-zA-Z][a-zA-Z0-9_.:-]*$"#, $0) }) { return true }
@@ -157,8 +414,8 @@ public enum TaskDescriptionFormatter {
             return nil
         }
 
-        if matches(#"^(?:/(?:usr/)?bin/)?(?:bash|sh|zsh|dash|fish|python3?|node|tsx|ts-node|ruby|perl)\s+"#, text, caseInsensitive: true) {
-            let inferred = inferActionFromCommand(text, isChinese: isChinese)
+        if matches(#"^(?:/(?:usr/)?bin/)?(?:bash|sh|zsh|dash|fish|python3?|node|tsx|ts-node|ruby|perl)\s+"#, text, caseInsensitive: true) || looksLikeCommandOrCode(text) {
+            let inferred = inferActionFromCommand(text, isChinese: isChinese) ?? inferFriendlyCommandLabel(text, isChinese: isChinese)
             if !allowGenericAction && (inferred == nil || isGenericOrNoisyTaskLabel(inferred)) { return nil }
             return inferred.map { clip($0, maxLen: maxLen) }
         }

@@ -349,6 +349,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         command: { type: 'string' },
         cwd: { type: 'string' },
         timeoutMs: { type: 'number' },
+        intent: { type: 'string' },
       },
       required: ['command'],
     },

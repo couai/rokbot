@@ -419,7 +419,8 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
 
         let content = UNMutableNotificationContent()
         content.title = title.isEmpty ? "RokBot" : title
-        content.body = body.isEmpty ? L10n.t("你有一条新消息", "You have a new message") : body
+        let cleanBody = TranscriptNormaliser.formatNotificationBody(body)
+        content.body = cleanBody.isEmpty ? L10n.t("你有一条新消息", "You have a new message") : cleanBody
         content.sound = resolvedNotificationSound()
         let resolvedLink = (deepLink?.isEmpty == false ? deepLink! : "rokbot-local://agent/\(agentId)")
         let isIncomingCall = type.lowercased() == "incoming-call"

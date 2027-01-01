@@ -22,6 +22,7 @@ export * from './plan-mode.js';
 export * from './working-state.js';
 export * from './goal-driver.js';
 export * from './verification-gate.js';
+export * from './memory-capability.js';
 export * from './memory-guard.js';
 export * from './memory-engine.js';
 export * from './memory-providers.js';

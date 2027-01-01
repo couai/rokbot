@@ -2,7 +2,8 @@ import type { EventBus } from '../events/bus.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import type { LiveWorkerSummary } from '../storage/repos/context.js';
 import {
-  buildSessionProjection, formatSemanticToolStep, summarizeTaskIntent,
+  buildSessionProjection, classifyShellCommandIntent, formatSemanticToolStep,
+  formatUserFacingLiveStepDetail, looksLikeRawShellCommand, summarizeTaskIntent,
   type BackgroundJobManager, type PlanModeManager, type SessionProjection, type SpanCollector,
   type SubagentRecord, type SubagentRuntime, type TurnSteerController, type WorkingStateProjector,
 } from './engine/index.js';
@@ -41,10 +42,12 @@ export function attachLiveProgress(deps: {
     const subagentWorkers: LiveWorkerSummary[] = runningSubs.map((r) => {
       const entry = ledgerByWorkId.get(r.id);
       const live = deps.subagentLiveActivity.get(r.id);
+      const intentTitle = summarizeTaskIntent(r.prompt, 44);
+      const safeFallbackPrompt = !looksLikeRawShellCommand(r.prompt) ? r.prompt.slice(0, 120) : '';
       return {
         kind: 'subagent',
         workId: r.id,
-        title: summarizeTaskIntent(r.prompt, 44) || r.prompt.slice(0, 120) || formatRoleLabel(r.subagentType),
+        title: intentTitle || safeFallbackPrompt || formatRoleLabel(r.subagentType),
         status: 'running',
         elapsedMs: Math.max(0, now - r.startedAtMs),
         toolCallCount: entry?.toolCallCount ?? r.stepsCompleted,
@@ -149,10 +152,29 @@ export function getSessionProjection(deps: {
       .filter((sub) => sub.status === 'running')
       .map((sub) => {
         const live = deps.subagentLiveActivity.get(sub.id);
-        const title = summarizeTaskIntent(sub.prompt, 48) || sub.prompt.slice(0, 120);
+        const intentTitle = summarizeTaskIntent(sub.prompt, 48);
+        const title =
+          intentTitle ||
+          (!looksLikeRawShellCommand(sub.prompt) ? sub.prompt.slice(0, 120) : '后台任务');
         return live ? { ...sub, title, currentActivity: live.activity } : { ...sub, title };
       }),
-    backgroundJobs: deps.backgroundJobs.listJobs(agentId).filter((job) => job.status === 'running'),
+    backgroundJobs: deps.backgroundJobs
+      .listJobs(agentId)
+      .filter((job) => job.status === 'running')
+      .map((job) => {
+        const jobArgs = job.intent ? { intent: job.intent } : undefined;
+        const explicitIntent = job.intent?.trim() && !looksLikeRawShellCommand(job.intent) ? job.intent.trim() : '';
+        const label =
+          explicitIntent ||
+          classifyShellCommandIntent(job.command, 'zh') ||
+          '后台执行命令';
+        const waitingFor = formatUserFacingLiveStepDetail('box_exec', jobArgs, job.command, label, 'zh');
+        return {
+          ...job,
+          label,
+          ...(waitingFor ? { waitingFor } : {}),
+        };
+      }),
     pendingApprovalsCount: Number(pendingRow?.cnt ?? 0),
     fileSnapshotsCount: Number(snapRow?.cnt ?? 0),
     recentSpans: deps.tracer.getRecentSpans(30, agentId),

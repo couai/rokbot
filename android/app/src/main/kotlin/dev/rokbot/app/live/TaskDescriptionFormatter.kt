@@ -57,6 +57,22 @@ object TaskDescriptionFormatter {
         "^(?:/(?:usr/)?bin/)?(?:bash|sh|zsh|dash|fish|python3?|node|tsx|ts-node|ruby|perl)\\s+",
         RegexOption.IGNORE_CASE
     )
+    private val RAW_SHELL_COMMAND_START_RE = Regex(
+        "^(?:/(?:usr|bin|opt|var|tmp|home|Users)/\\S+|~/\\S+|\\.{1,2}/\\S+|[A-Z_][A-Z0-9_]*=\\S+\\s+|(?:ssh|scp|rsync|cd|git|pnpm|npm|npx|yarn|bun|bash|sh|zsh|dash|fish|pwsh|powershell|cmd|curl|wget|python3?|node|tsx|ts-node|ruby|perl|go|cargo|swift|xcodebuild|(?:\\./)?gradlew|gradle|mvn|docker|kubectl|gh|rg|grep|find|ls|cat|head|tail|sed|awk|jq|mkdir|rm|cp|mv|chmod|chown|touch|sleep|kill|pkill|lsof|ps|env|export|source|eval|sudo|sqlite3|psql|mysql|vitest|pytest|jest|ffmpeg|sips|tar|unzip|zip)(?:\\s|$))",
+        RegexOption.IGNORE_CASE
+    )
+    private val RAW_SHELL_SYNTAX_RE = Regex(
+        "(?:\\s-[A-Za-z](?:\\s|$)|\\s--[A-Za-z0-9_-]+|&&|\\|\\||\\|[^|]|;\\s*\\S|\\$\\(|`[^`]+`|~/|/(?:Users|home|var|tmp)/)"
+    )
+    private val SIMPLE_KEEP_SUFFIX_RE = Regex(
+        "^(?:pnpm|npm|yarn|vitest|pytest|jest|swift|cargo|go|git)\\s+(?:test|build|status|diff|log|check|lint)(?:\\s+[a-zA-Z0-9_.-]+)?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val SSH_ARG_FLAGS = setOf(
+        "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m",
+        "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"
+    )
+    private val SSH_SHORT_ACRONYMS = setOf("mbp", "imac", "mac", "vm", "nas", "ci", "dev", "prod", "gpu", "ssh")
     private val RAW_PATH_PREFIX_RE = Regex("^(?:/(?:usr|bin|opt|var|tmp|home|Users)/)")
     private val RAW_TOOL_TOKEN_RE = Regex("^[a-zA-Z][a-zA-Z0-9_.:-]*$")
     private val WHITESPACE_RE = Regex("\\s+")
@@ -125,6 +141,169 @@ object TaskDescriptionFormatter {
         return true
     }
 
+    fun looksLikeCommandOrCode(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        return RAW_SHELL_COMMAND_START_RE.containsMatchIn(trimmed) ||
+            RAW_SHELL_SYNTAX_RE.containsMatchIn(trimmed)
+    }
+
+    fun isSimpleKeepSuffixCommand(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        return trimmed.isNotEmpty() && SIMPLE_KEEP_SUFFIX_RE.matches(trimmed)
+    }
+
+    fun truncateTaskStep(text: String, maxChars: Int = 40): String {
+        val trimmed = text.trim()
+        val count = trimmed.codePointCount(0, trimmed.length)
+        if (count <= maxChars) return trimmed
+        val endIdx = trimmed.offsetByCodePoints(0, maxChars.coerceAtLeast(1))
+        return trimmed.substring(0, endIdx).trimEnd() + "…"
+    }
+
+    data class SshTargetInfo(val host: String?, val innerCmd: String)
+
+    fun extractSshTargetInfo(cmd: String): SshTargetInfo? {
+        val trimmed = cmd.trim()
+        if (!Regex("^ssh(?:\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) return null
+        val tokens = mutableListOf<String>()
+        val tokenRe = Regex("'([^']*)'|\"([^\"]*)\"|(\\S+)")
+        for (m in tokenRe.findAll(trimmed)) {
+            val tok = m.groups[1]?.value ?: m.groups[2]?.value ?: m.groups[3]?.value ?: ""
+            tokens.add(tok)
+        }
+        if (tokens.isEmpty() || !tokens[0].equals("ssh", ignoreCase = true)) return null
+        var idx = 1
+        while (idx < tokens.size) {
+            val tok = tokens[idx]
+            if (tok == "--") {
+                idx += 1
+                break
+            }
+            if (tok.startsWith("-")) {
+                idx += if (SSH_ARG_FLAGS.contains(tok) && idx + 1 < tokens.size) 2 else 1
+                continue
+            }
+            break
+        }
+        val rawHost = if (idx < tokens.size) tokens[idx] else ""
+        val cleanHost = rawHost.trim().substringAfterLast('@')
+        val formattedHost = when {
+            cleanHost.isEmpty() || cleanHost.startsWith("-") -> null
+            Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$").matches(cleanHost) || cleanHost.contains(':') -> null
+            cleanHost.length > 32 || !Regex("^[a-zA-Z0-9._-]+$").matches(cleanHost) -> null
+            SSH_SHORT_ACRONYMS.contains(cleanHost.lowercase()) -> cleanHost.uppercase()
+            else -> cleanHost
+        }
+        val inner = if (idx + 1 < tokens.size) tokens.drop(idx + 1).joinToString(" ").trim() else ""
+        return SshTargetInfo(formattedHost, inner)
+    }
+
+    fun inferFriendlyCommandLabel(cmd: String, isZh: Boolean): String? {
+        val trimmed = cmd.trim()
+        if (trimmed.isEmpty()) return null
+        val sshInfo = extractSshTargetInfo(trimmed)
+        if (sshInfo != null) {
+            val innerLower = sshInfo.innerCmd.lowercase()
+            val suffixZh = sshInfo.host?.let { "（$it）" }.orEmpty()
+            val suffixEn = sshInfo.host?.let { " ($it)" }.orEmpty()
+            return when {
+                Regex("\\b(?:gh\\s+(?:run\\s+watch|pr\\s+checks\\b.*--watch)|circleci|buildkite)\\b").containsMatchIn(innerLower) ->
+                    if (isZh) "等待 CI$suffixZh" else "Waiting for CI$suffixEn"
+                Regex("\\b(?:vitest|pytest|jest|go\\s+test|swift\\s+test|cargo\\s+test|npm\\s+test|pnpm\\s+test)\\b|gradlew.*\\btest\\b").containsMatchIn(innerLower) ->
+                    if (isZh) "在远程主机运行测试$suffixZh" else "Running remote tests$suffixEn"
+                Regex("\\b(?:pnpm\\s+build|npm\\s+run\\s+build|tsc|xcodebuild|gradle|cargo\\s+build|vite\\s+build|esbuild)\\b").containsMatchIn(innerLower) ->
+                    if (isZh) "在远程主机编译构建$suffixZh" else "Building on remote host$suffixEn"
+                Regex("\\bgit\\b").containsMatchIn(innerLower) ->
+                    if (isZh) "在远程主机操作代码库$suffixZh" else "Running Git on remote host$suffixEn"
+                sshInfo.host != null ->
+                    if (isZh) "正在远程主机执行命令$suffixZh" else "Running remote command$suffixEn"
+                else ->
+                    if (isZh) "正在远程主机上执行命令" else "Running command on remote host"
+            }
+        }
+        val lower = trimmed.lowercase()
+        return when {
+            Regex("\\b(?:gh\\s+(?:run\\s+watch|pr\\s+checks\\b.*--watch))\\b").containsMatchIn(lower) ->
+                if (isZh) "等待 CI" else "Waiting for CI"
+            Regex("\\b(?:gh\\s+(?:run|pr)|circleci|buildkite)\\b").containsMatchIn(lower) ->
+                if (isZh) "检查 CI 状态" else "Checking CI status"
+            Regex("\\b(?:ego-browser|playwright|puppeteer|chromium|chrome)\\b").containsMatchIn(lower) ->
+                if (isZh) "正在操作浏览器" else "Using browser"
+            Regex("\\b(?:scp|rsync)\\b").containsMatchIn(lower) ->
+                if (isZh) "正在同步远程文件" else "Syncing remote files"
+            Regex("\\bsleep\\b").containsMatchIn(lower) ->
+                if (isZh) "正在等待执行完成" else "Waiting for completion"
+            Regex("\\b(?:vitest|pytest|jest|go\\s+test|swift\\s+test|cargo\\s+test|npm\\s+test|pnpm\\s+test)\\b|gradlew.*\\btest\\b").containsMatchIn(lower) ->
+                if (isZh) "正在运行测试" else "Running tests"
+            Regex("\\b(?:pnpm\\s+build|npm\\s+run\\s+build|tsc|xcodebuild|gradle|cargo\\s+build|vite\\s+build|esbuild)\\b").containsMatchIn(lower) ->
+                if (isZh) "正在编译构建" else "Building project"
+            Regex("\\bgit\\s+(?:log|diff|show)\\b").containsMatchIn(lower) ->
+                if (isZh) "正在查阅代码变更" else "Reviewing code changes"
+            Regex("\\bgit\\b").containsMatchIn(lower) ->
+                if (isZh) "正在操作代码库" else "Working with repository"
+            Regex("\\b(?:cat|head|tail|less)\\b").containsMatchIn(lower) ->
+                if (isZh) "正在读取文件" else "Reading file"
+            Regex("\\b(?:grep|rg|ripgrep|find|ls)\\b").containsMatchIn(lower) ->
+                if (isZh) "正在检索文件" else "Searching files"
+            Regex("\\b(?:curl|wget)\\b").containsMatchIn(lower) ->
+                if (isZh) "正在请求网络接口" else "Calling web API"
+            Regex("\\b(?:sqlite3|psql|mysql)\\b").containsMatchIn(lower) ->
+                if (isZh) "正在查询数据库" else "Querying database"
+            Regex("\\b(?:python3?|node|tsx|ts-node|ruby|perl)\\b").containsMatchIn(lower) ->
+                if (isZh) "正在运行脚本" else "Running script"
+            looksLikeCommandOrCode(trimmed) ->
+                if (isZh) "正在执行终端命令" else "Running command"
+            else -> null
+        }
+    }
+
+    fun humanizeLiveStepDetail(
+        rawDetail: String?,
+        toolName: String?,
+        stepTitle: String?,
+        isZh: Boolean
+    ): String? {
+        val detail = rawDetail?.trim().orEmpty()
+        if (detail.isEmpty()) return null
+        val lowerDet = detail.lowercase()
+        if (lowerDet == "bash" || lowerDet == "sh" || lowerDet == "zsh" || lowerDet == "shell") return null
+        if (looksLikeCommandOrCode(detail)) {
+            val sshInfo = extractSshTargetInfo(detail)
+            if (sshInfo != null) {
+                val innerLower = sshInfo.innerCmd.lowercase()
+                return when {
+                    Regex("\\b(?:gh\\s+run|gh\\s+pr\\s+checks|circleci|buildkite)\\b").containsMatchIn(innerLower) ->
+                        if (isZh) "等待 CI 检查结果" else "Waiting for CI check"
+                    Regex("\\b(?:vitest|pytest|jest|gradlew.*test|pnpm\\s+test|npm\\s+test|swift\\s+test|go\\s+test|cargo\\s+test)\\b").containsMatchIn(innerLower) ->
+                        if (isZh) "等待远程测试结果" else "Waiting for remote tests"
+                    sshInfo.host != null ->
+                        if (isZh) "等待远程主机 ${sshInfo.host} 返回" else "Waiting for ${sshInfo.host}"
+                    else ->
+                        if (isZh) "等待远程命令返回" else "Waiting for remote command"
+                }
+            }
+            return when {
+                Regex("\\b(?:gh\\s+(?:run\\s+watch|pr\\s+checks\\b.*--watch))\\b").containsMatchIn(lowerDet) ->
+                    if (isZh) "等待 CI 工作流完成" else "Waiting for CI workflow"
+                Regex("\\b(?:vitest|pytest|jest|go\\s+test|swift\\s+test|cargo\\s+test|npm\\s+test|pnpm\\s+test)\\b|gradlew.*\\btest\\b").containsMatchIn(lowerDet) ->
+                    if (isZh) "等待测试结果" else "Waiting for test results"
+                Regex("\\b(?:pnpm\\s+build|npm\\s+run\\s+build|tsc|xcodebuild|gradle|cargo\\s+build|vite\\s+build|esbuild)\\b").containsMatchIn(lowerDet) ->
+                    if (isZh) "等待编译构建完成" else "Waiting for build"
+                Regex("\\bsleep\\b").containsMatchIn(lowerDet) ->
+                    if (isZh) "等待任务完成" else "Waiting for completion"
+                else ->
+                    if (isZh) "等待命令执行返回" else "Waiting for command output"
+            }
+        }
+        val normTitle = stepTitle?.trim()?.lowercase()?.removePrefix("正在")?.trimEnd('…').orEmpty()
+        val normDet = detail.lowercase().removePrefix("正在").trimEnd('…')
+        if (normDet.isEmpty() || (normTitle.isNotEmpty() && (normTitle == normDet || normTitle.contains(normDet)))) {
+            return null
+        }
+        return truncateTaskStep(detail, 40)
+    }
+
     fun isGenericOrNoisyTaskLabel(raw: String?): Boolean {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return true
@@ -134,7 +313,7 @@ object TaskDescriptionFormatter {
         if (GOAL_ROUND_RE.matches(trimmed)) return true
         if (PURE_STEP_OR_ROUND_RE.matches(trimmed)) return true
         if (trimmed.startsWith("目标轮次") || lower.startsWith("goal round")) return true
-        if (RAW_SHELL_PREFIX_RE.containsMatchIn(trimmed) || RAW_PATH_PREFIX_RE.containsMatchIn(trimmed)) return true
+        if (RAW_SHELL_PREFIX_RE.containsMatchIn(trimmed) || RAW_PATH_PREFIX_RE.containsMatchIn(trimmed) || looksLikeCommandOrCode(trimmed)) return true
         if (RAW_TOOL_TOKEN_RE.matches(trimmed)) return true
         // Reject composite raw tool tokens like "computer_window · bash"
         val parts = trimmed.split(Regex("\\s*[·•]\\s*")).map { it.trim() }.filter { it.isNotEmpty() }
@@ -251,8 +430,8 @@ object TaskDescriptionFormatter {
         }
 
         // Avoid leaking raw shell command lines as headline
-        if (RAW_SHELL_PREFIX_RE.containsMatchIn(text)) {
-            val inferred = inferActionFromCommand(text, isZh)
+        if (RAW_SHELL_PREFIX_RE.containsMatchIn(text) || looksLikeCommandOrCode(text)) {
+            val inferred = inferActionFromCommand(text, isZh) ?: inferFriendlyCommandLabel(text, isZh)
             return if (!allowGenericAction && (inferred == null || isGenericOrNoisyTaskLabel(inferred))) {
                 null
             } else {

@@ -7,8 +7,9 @@ import { uuid } from '../util/ids.js';
 import { classifyAutoReviewAction, type AutoReviewCacheEntry } from './auto-review.js';
 import type { ChatHistory } from './chat-history.js';
 import {
-  awaitToolCallTurn, DeferredInteractionPauseError, executeToolBatch, formatSemanticToolStep, recordToolCallOrder,
-  summarizeTaskIntent, summarizeToolDetail, ToolJournalPersistenceError, withToolExecutionTimeoutSuspended,
+  awaitToolCallTurn, DeferredInteractionPauseError, executeToolBatch, formatSemanticToolStep,
+  formatUserFacingLiveStepDetail, recordToolCallOrder, summarizeTaskIntent, summarizeToolDetail,
+  ToolJournalPersistenceError, withToolExecutionTimeoutSuspended,
   type ExecutedToolOutcome, type ToolBatchResult, type ToolBatchStepResult,
   type ToolExecutionJournal, type ToolSpillStore, type ToolTimeoutSuspension, type TurnStateHandle,
   type TurnSteerController, type TurnSteerHandle, type TurnVerificationTracker, type WorkingStateProjector,
@@ -1278,11 +1279,18 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
       }
       const toolDetail = summarizeToolDetail(tc.name, tc.arguments);
       const semanticLabel = formatSemanticToolStep(tc.name, toolDetail, 'zh', tc.arguments);
+      const liveStepDetail = formatUserFacingLiveStepDetail(
+        tc.name,
+        tc.arguments,
+        toolDetail,
+        semanticLabel,
+        'zh',
+      );
       if (steerHandle) {
         deps.turnSteer.setActiveTool(convId, steerHandle, {
           toolCallId: tc.id,
           toolName: tc.name,
-          detail: toolDetail,
+          ...(liveStepDetail ? { detail: liveStepDetail } : {}),
           label: semanticLabel,
           startedAtMs: Date.now(),
           stepIndex: turnState.stepIndex + 1,
@@ -1293,7 +1301,7 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
           },
         });
       }
-      publishActiveProgress(tc, toolDetail, semanticLabel);
+      publishActiveProgress(tc, liveStepDetail, semanticLabel);
 
       let execRes: ToolExecutionResult;
       try {

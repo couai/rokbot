@@ -7,6 +7,8 @@ import {
   evaluateBotActivity,
   extractToolActivityDetail,
   formatToolElapsed,
+  humanizeLiveStepDetail,
+  humanizeProgressText,
 } from '@/components/chat/BotActivityRow';
 import { api } from '@/transport/api-client';
 
@@ -278,7 +280,67 @@ describe('BotActivityRow transparent progress detail', () => {
     expect(panel.textContent).not.toContain('验证通过');
     expect(panel.textContent).toContain('Codex 修复样式');
     expect(panel.textContent).toContain('ACP');
-    expect(panel.textContent).toContain('pnpm build');
+    expect(panel.textContent).toContain('正在编译检查');
+    expect(panel.textContent).toContain('等待编译构建完成');
+    expect(panel.textContent).not.toContain('pnpm build');
     expect(panel.textContent).toContain('1 个改动文件');
+  });
+
+  it('humanizes raw ssh/shell commands in Task Progress popover and truncates unrecognized long text', async () => {
+    const rawSshCmd = "ssh -o ConnectTimeout=8 mbp 'cd ~/workspace/rokbot && git status'";
+    const now = Date.now();
+    vi.spyOn(api, 'getSessionProjection').mockResolvedValue({
+      ok: true,
+      projection: {
+        version: 1,
+        agentId: 'b-ssh',
+        generatedAtMs: now,
+        status: { isRunning: true, awaitingUserResponse: null },
+        plan: null,
+        goal: null,
+        workingState: { touchedFiles: [], verifications: [] },
+        activeSubagents: [],
+        backgroundJobs: [
+          {
+            jobId: 'job-ssh',
+            command: "ssh -o ConnectTimeout=8 mbp 'cd ~/workspace/rokbot && ls -la'",
+            status: 'running',
+            startedAtMs: now - 5_000,
+          },
+        ],
+        pendingApprovalsCount: 0,
+        fileSnapshotsCount: 0,
+      },
+    });
+
+    render(
+      <BotActivityRow
+        agentId="b-ssh"
+        agentName="Bot"
+        entries={[]}
+        isRunning
+        activeProgress={{
+          currentStep: rawSshCmd,
+          liveStep: {
+            stepIndex: 2,
+            toolName: 'box_exec',
+            detail: rawSshCmd,
+            startedAtMs: now - 4_000,
+          },
+        }}
+        lang="zh"
+        immediate
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('chat-activity-expand-toggle'));
+    const panel = await waitFor(() => screen.getByTestId('chat-activity-detail-panel'));
+    await waitFor(() => expect(panel.textContent).toContain('正在远程主机执行命令（MBP）'));
+    expect(panel.textContent).not.toContain('ssh -o ConnectTimeout=8');
+    expect(panel.textContent).not.toContain('~/workspace/rokbot');
+    expect(panel.textContent).toContain('等待远程主机 MBP 返回');
+    expect(humanizeLiveStepDetail(rawSshCmd, 'box_exec', '在远程主机操作代码库（MBP）', 'zh')).toBe('等待远程主机 MBP 返回');
+    expect(humanizeProgressText(rawSshCmd, 'en')).toBe('Running Git on remote host (MBP)');
+    expect(humanizeProgressText('这是一段非常非常长的自定义任务步骤描述文本用来验证超过四十个字符之后会被正确截断成省略号', 'zh').length).toBeLessThanOrEqual(41);
   });
 });

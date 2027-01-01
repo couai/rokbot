@@ -133,9 +133,11 @@ import dev.rokbot.app.data.model.SessionProjectionSubagent
 import dev.rokbot.app.data.model.TranscriptEntry
 import dev.rokbot.app.data.model.VoiceCallNudgeEvent
 import dev.rokbot.app.data.remote.HostEventDecoder
+import dev.rokbot.app.data.remote.StreamConnectionState
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.data.repo.NormalizedChatItem
 import dev.rokbot.app.data.repo.TranscriptNormalizer
+import dev.rokbot.app.data.repo.shouldShowForegroundSyncIndicator
 import dev.rokbot.app.ui.components.*
 import dev.rokbot.app.ui.plugins.PluginActionResultSheet
 import dev.rokbot.app.ui.plugins.PluginSlotHost
@@ -151,6 +153,7 @@ import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
 import dev.rokbot.design.tokens.glassStroke
 import dev.rokbot.design.tokens.glassSurface
+import dev.rokbot.app.live.TaskDescriptionFormatter
 import dev.rokbot.nativeapp.AppContextHolder
 import dev.rokbot.nativeapp.HostApiClient
 import dev.rokbot.nativeapp.Localize
@@ -443,6 +446,8 @@ internal fun resolveActivityPopoverState(
                 SessionProjectionBackgroundJob(
                     jobId = w.id,
                     command = w.title,
+                    label = w.title,
+                    waitingFor = w.activity,
                     status = "running",
                     startedAtMs = w.startedAtMs
                 )
@@ -645,7 +650,16 @@ internal fun resolveTaskCapsulePresentation(
  * Maps 25+ semantic tool/activity names into localized shimmer labels.
  */
 fun resolveSemanticActivity(toolName: String?, rawStep: String?): SemanticActivityLabel? {
-    val raw = (toolName?.takeIf { it.isNotBlank() } ?: rawStep)?.trim().orEmpty()
+    val trimmedTool = toolName?.trim().orEmpty()
+    val trimmedStep = rawStep?.trim().orEmpty()
+    if (trimmedStep.isNotEmpty() && TaskDescriptionFormatter.looksLikeCommandOrCode(trimmedStep)) {
+        val zhCmd = TaskDescriptionFormatter.inferFriendlyCommandLabel(trimmedStep, true)
+        val enCmd = TaskDescriptionFormatter.inferFriendlyCommandLabel(trimmedStep, false)
+        if (zhCmd != null && enCmd != null) {
+            return SemanticActivityLabel("shell_intent", zhCmd, enCmd, true)
+        }
+    }
+    val raw = (trimmedTool.takeIf { it.isNotEmpty() } ?: trimmedStep)
     if (raw.isEmpty()) return null
     val lower = raw.lowercase(Locale.US)
 
@@ -666,7 +680,9 @@ fun resolveSemanticActivity(toolName: String?, rawStep: String?): SemanticActivi
             SemanticActivityLabel("file_search", "正在检索文件", "Searching files", true)
         lower.contains("move_file") || lower.contains("organize") || lower.contains("mkdir") || lower.contains("delete_file") || lower.contains("copy_file") ->
             SemanticActivityLabel("file_organize", "正在整理文件", "Organizing files", true)
-        lower == "bash" || lower == "shell" || lower.contains("run_shell") || lower.contains("run_command") || lower.contains("exec") || lower.contains("terminal") ->
+        lower == "ssh" || lower.startsWith("ssh ") || lower == "scp" || lower == "rsync" ->
+            SemanticActivityLabel("remote_ssh", "正在远程主机上执行命令", "Running command on remote host", true)
+        lower == "box_exec" || lower == "await_shell" || lower == "bash" || lower == "shell" || lower == "sh" || lower == "zsh" || lower.contains("run_shell") || lower.contains("run_command") || lower.contains("exec") || lower.contains("terminal") ->
             SemanticActivityLabel("shell", "正在运行命令", "Running command", true)
         lower.contains("python") || lower.contains("node") || lower.contains("code_interpreter") || lower.contains("run_code") || lower == "eval" ->
             SemanticActivityLabel("code", "正在执行代码", "Running code", true)
@@ -2085,6 +2101,8 @@ fun ChatScreen(
     val homeState by remember(repository, agentId) {
         repository.homeState.distinctUntilChanged { prev, next ->
             prev.isPaired == next.isPaired &&
+                prev.isOffline == next.isOffline &&
+                prev.isForegroundReconnecting == next.isForegroundReconnecting &&
                 prev.connectionState == next.connectionState &&
                 prev.isManualReconnecting == next.isManualReconnecting &&
                 prev.reconnectErrorMessage == next.reconnectErrorMessage &&
@@ -2333,6 +2351,176 @@ fun ChatScreen(
         focusComposerIme()
     }
 
+    // Attachment upload with 0 B / 25 MB / 200 MB validation, media dimension/duration extraction, mimeType capture, & retry
+    fun startAttachmentUpload(itemId: String, uri: Uri) {
+        uploadJobs[itemId]?.cancel()
+        uploadJobs[itemId] = scope.launch {
+            val uploadJobScope = this
+            try {
+                data class ExtractedAttachmentMeta(
+                    val name: String,
+                    val size: Long,
+                    val mime: String?,
+                    val durationMs: Long?,
+                    val width: Int?,
+                    val height: Int?
+                )
+                val meta = withContext(Dispatchers.IO) {
+                    val cr = context.contentResolver
+                    var name = resolveAttachmentDisplayName(context, uri)
+                    var size = 0L
+                    cr.query(uri, null, null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (nIdx >= 0) {
+                                val queried = c.getString(nIdx)?.trim()
+                                if (!queried.isNullOrEmpty()) name = queried
+                            }
+                            if (sIdx >= 0) size = c.getLong(sIdx)
+                        }
+                    }
+                    if (size <= 0L) {
+                        cr.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                            if (afd.length > 0L) size = afd.length
+                        }
+                    }
+                    val mime = cr.getType(uri)
+                    val lower = name.lowercase(Locale.US)
+                    val isImg = mime?.startsWith("image/", ignoreCase = true) == true ||
+                        lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                        lower.endsWith(".webp") || lower.endsWith(".gif")
+                    val isAudOrVid = mime?.startsWith("audio/", ignoreCase = true) == true ||
+                        mime?.startsWith("video/", ignoreCase = true) == true ||
+                        listOf(".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac", ".opus", ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
+                            .any { lower.endsWith(it) }
+
+                    var width: Int? = null
+                    var height: Int? = null
+                    if (isImg) {
+                        runCatching {
+                            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                            var w = opts.outWidth
+                            var h = opts.outHeight
+                            val orient = cr.openInputStream(uri)?.use { inp ->
+                                ExifInterface(inp).getAttributeInt(
+                                    ExifInterface.TAG_ORIENTATION,
+                                    ExifInterface.ORIENTATION_NORMAL
+                                )
+                            } ?: ExifInterface.ORIENTATION_NORMAL
+                            if (orient == ExifInterface.ORIENTATION_ROTATE_90 ||
+                                orient == ExifInterface.ORIENTATION_ROTATE_270 ||
+                                orient == ExifInterface.ORIENTATION_TRANSPOSE ||
+                                orient == ExifInterface.ORIENTATION_TRANSVERSE
+                            ) {
+                                val tmp = w
+                                w = h
+                                h = tmp
+                            }
+                            if (w > 0 && h > 0) {
+                                width = w
+                                height = h
+                            }
+                        }
+                    }
+
+                    var durationMs: Long? = null
+                    if (isAudOrVid) {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(context, uri)
+                            durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull()
+                                ?.takeIf { it > 0L }
+                            if (width == null || height == null) {
+                                val vw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+                                val vh = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+                                val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                                if (vw != null && vh != null && vw > 0 && vh > 0) {
+                                    if (rot == 90 || rot == 270) {
+                                        width = vh
+                                        height = vw
+                                    } else {
+                                        width = vw
+                                        height = vh
+                                    }
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            runCatching { retriever.release() }
+                        }
+                    }
+
+                    ExtractedAttachmentMeta(name, size, mime, durationMs, width, height)
+                }
+
+                val metaName = meta.name
+                val metaSize = meta.size
+                val metaMime = meta.mime
+
+                // Update metadata immediately so chips render name/size/mime/duration before upload finishes
+                val metaIdx = composerAttachments.indexOfFirst { it.id == itemId }
+                if (metaIdx >= 0) {
+                    composerAttachments[metaIdx] = composerAttachments[metaIdx].copy(
+                        name = metaName,
+                        size = metaSize,
+                        mimeType = metaMime,
+                        durationMs = meta.durationMs,
+                        width = meta.width,
+                        height = meta.height
+                    )
+                }
+
+                if (metaSize == 0L) {
+                    composerAttachments.removeAll { it.id == itemId }
+                    triggerDraftSave()
+                    RokBotHaptics.reject(hostView)
+                    Toast.makeText(context, trZh(isZh, "无法发送空文件（0 B）", "Cannot attach an empty file (0 B)"), Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+
+                val (committed, name, size) = repository.uploadUriAttachment(
+                    agentId = agentId,
+                    uri = uri,
+                    uploadId = itemId
+                ) { prog ->
+                    uploadJobScope.launch(Dispatchers.Main.immediate) {
+                        updateAttachmentUploadProgress(composerAttachments, itemId, prog)
+                    }
+                }
+                val idx = composerAttachments.indexOfFirst { it.id == itemId }
+                if (idx >= 0) {
+                    composerAttachments[idx] = composerAttachments[idx].copy(
+                        name = name,
+                        size = size,
+                        mimeType = metaMime,
+                        progress = 1f,
+                        committedPath = committed,
+                        durationMs = meta.durationMs,
+                        width = meta.width,
+                        height = meta.height,
+                        error = null
+                    )
+                    triggerDraftSave()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Throwable) {
+                val idx = composerAttachments.indexOfFirst { it.id == itemId }
+                if (idx >= 0) {
+                    composerAttachments[idx] = composerAttachments[idx].copy(
+                        error = err.message ?: trZh(isZh, "上传失败", "Upload failed")
+                    )
+                }
+                RokBotHaptics.reject(hostView)
+            } finally {
+                uploadJobs.remove(itemId)
+            }
+        }
+    }
+
     LaunchedEffect(taskCapsuleEnabled) {
         if (!taskCapsuleEnabled) {
             showTaskProgressPopover = false
@@ -2521,21 +2709,13 @@ fun ChatScreen(
                     ?: trZh(isZh, "引用消息", "Quoted message")
                 quoteState = QuoteState(draft.quoteEntryId, resolvedExcerpt)
             }
-            decodedAttachments.forEach { da ->
-                composerAttachments.add(
-                    ComposerAttachmentItem(
-                        id = da.uploadId.ifBlank { UUID.randomUUID().toString() },
-                        localUri = da.localUri,
-                        name = da.name,
-                        size = da.size,
-                        mimeType = da.mimeType,
-                        progress = if (da.committedPath != null) 1f else 0f,
-                        committedPath = da.committedPath,
-                        durationMs = da.durationMs,
-                        width = da.width,
-                        height = da.height
-                    )
-                )
+            val restored = restoreDraftAttachments(
+                decodedAttachments = decodedAttachments,
+                composerAttachments = composerAttachments,
+                unavailableErrorText = trZh(isZh, "附件不可用，请移除后重试", "Attachment unavailable")
+            )
+            restored.itemsToRestart.forEach { (itemId, localUri) ->
+                startAttachmentUpload(itemId, Uri.parse(localUri))
             }
         }
     }
@@ -2564,6 +2744,13 @@ fun ChatScreen(
                     if (wasBackgrounded) {
                         wasBackgrounded = false
                         scope.launch { repository.refreshActiveChat(agentId) }
+                        findStalledAttachmentUploads(
+                            composerAttachments = composerAttachments,
+                            activeJobIds = uploadJobs.keys,
+                            unavailableErrorText = trZh(isZh, "附件不可用，请移除后重试", "Attachment unavailable")
+                        ).forEach { (itemId, localUri) ->
+                            startAttachmentUpload(itemId, Uri.parse(localUri))
+                        }
                     }
                 }
                 else -> Unit
@@ -3205,171 +3392,6 @@ fun ChatScreen(
                         activeCompletionFull = next.text + safe
                     }
                 }
-        }
-    }
-
-    // Attachment upload with 0 B / 25 MB / 200 MB validation, media dimension/duration extraction, mimeType capture, & retry
-    fun startAttachmentUpload(itemId: String, uri: Uri) {
-        uploadJobs[itemId]?.cancel()
-        uploadJobs[itemId] = scope.launch {
-            try {
-                data class ExtractedAttachmentMeta(
-                    val name: String,
-                    val size: Long,
-                    val mime: String?,
-                    val durationMs: Long?,
-                    val width: Int?,
-                    val height: Int?
-                )
-                val meta = withContext(Dispatchers.IO) {
-                    val cr = context.contentResolver
-                    var name = resolveAttachmentDisplayName(context, uri)
-                    var size = 0L
-                    cr.query(uri, null, null, null, null)?.use { c ->
-                        if (c.moveToFirst()) {
-                            val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                            if (nIdx >= 0) {
-                                val queried = c.getString(nIdx)?.trim()
-                                if (!queried.isNullOrEmpty()) name = queried
-                            }
-                            if (sIdx >= 0) size = c.getLong(sIdx)
-                        }
-                    }
-                    if (size <= 0L) {
-                        cr.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                            if (afd.length > 0L) size = afd.length
-                        }
-                    }
-                    val mime = cr.getType(uri)
-                    val lower = name.lowercase(Locale.US)
-                    val isImg = mime?.startsWith("image/", ignoreCase = true) == true ||
-                        lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                        lower.endsWith(".webp") || lower.endsWith(".gif")
-                    val isAudOrVid = mime?.startsWith("audio/", ignoreCase = true) == true ||
-                        mime?.startsWith("video/", ignoreCase = true) == true ||
-                        listOf(".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac", ".opus", ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
-                            .any { lower.endsWith(it) }
-
-                    var width: Int? = null
-                    var height: Int? = null
-                    if (isImg) {
-                        runCatching {
-                            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-                            var w = opts.outWidth
-                            var h = opts.outHeight
-                            val orient = cr.openInputStream(uri)?.use { inp ->
-                                ExifInterface(inp).getAttributeInt(
-                                    ExifInterface.TAG_ORIENTATION,
-                                    ExifInterface.ORIENTATION_NORMAL
-                                )
-                            } ?: ExifInterface.ORIENTATION_NORMAL
-                            if (orient == ExifInterface.ORIENTATION_ROTATE_90 ||
-                                orient == ExifInterface.ORIENTATION_ROTATE_270 ||
-                                orient == ExifInterface.ORIENTATION_TRANSPOSE ||
-                                orient == ExifInterface.ORIENTATION_TRANSVERSE
-                            ) {
-                                val tmp = w
-                                w = h
-                                h = tmp
-                            }
-                            if (w > 0 && h > 0) {
-                                width = w
-                                height = h
-                            }
-                        }
-                    }
-
-                    var durationMs: Long? = null
-                    if (isAudOrVid) {
-                        val retriever = MediaMetadataRetriever()
-                        try {
-                            retriever.setDataSource(context, uri)
-                            durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                ?.toLongOrNull()
-                                ?.takeIf { it > 0L }
-                            if (width == null || height == null) {
-                                val vw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
-                                val vh = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
-                                val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                                if (vw != null && vh != null && vw > 0 && vh > 0) {
-                                    if (rot == 90 || rot == 270) {
-                                        width = vh
-                                        height = vw
-                                    } else {
-                                        width = vw
-                                        height = vh
-                                    }
-                                }
-                            }
-                        } catch (_: Throwable) {
-                        } finally {
-                            runCatching { retriever.release() }
-                        }
-                    }
-
-                    ExtractedAttachmentMeta(name, size, mime, durationMs, width, height)
-                }
-
-                val metaName = meta.name
-                val metaSize = meta.size
-                val metaMime = meta.mime
-
-                // Update metadata immediately so chips render name/size/mime/duration before upload finishes
-                val metaIdx = composerAttachments.indexOfFirst { it.id == itemId }
-                if (metaIdx >= 0) {
-                    composerAttachments[metaIdx] = composerAttachments[metaIdx].copy(
-                        name = metaName,
-                        size = metaSize,
-                        mimeType = metaMime,
-                        durationMs = meta.durationMs,
-                        width = meta.width,
-                        height = meta.height
-                    )
-                }
-
-                if (metaSize == 0L) {
-                    composerAttachments.removeAll { it.id == itemId }
-                    RokBotHaptics.reject(hostView)
-                    Toast.makeText(context, trZh(isZh, "无法发送空文件（0 B）", "Cannot attach an empty file (0 B)"), Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
-
-                val (committed, name, size) = repository.uploadUriAttachment(agentId, uri) { prog ->
-                    val idx = composerAttachments.indexOfFirst { it.id == itemId }
-                    if (idx >= 0) {
-                        composerAttachments[idx] = composerAttachments[idx].copy(progress = prog)
-                    }
-                }
-                val idx = composerAttachments.indexOfFirst { it.id == itemId }
-                if (idx >= 0) {
-                    composerAttachments[idx] = composerAttachments[idx].copy(
-                        name = name,
-                        size = size,
-                        mimeType = metaMime,
-                        progress = 1f,
-                        committedPath = committed,
-                        durationMs = meta.durationMs,
-                        width = meta.width,
-                        height = meta.height,
-                        error = null
-                    )
-                    triggerDraftSave()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (err: Throwable) {
-                val idx = composerAttachments.indexOfFirst { it.id == itemId }
-                if (idx >= 0) {
-                    composerAttachments[idx] = composerAttachments[idx].copy(
-                        error = err.message ?: trZh(isZh, "上传失败", "Upload failed")
-                    )
-                }
-                RokBotHaptics.reject(hostView)
-            } finally {
-                uploadJobs.remove(itemId)
-            }
         }
     }
 
@@ -4354,6 +4376,13 @@ fun ChatScreen(
                                 gatewayUrl = gatewayUrl,
                                 otherUnreadCount = otherUnreadCount,
                                 isRunning = isRunning,
+                                isSyncing = shouldShowForegroundSyncIndicator(
+                                    isForegroundReconnecting = homeState.isForegroundReconnecting,
+                                    isOffline = homeState.isOffline,
+                                    isManualReconnecting = homeState.isManualReconnecting,
+                                    reconnectErrorMessage = homeState.reconnectErrorMessage
+                                ),
+                                isStreamConnected = homeState.connectionState == StreamConnectionState.CONNECTED,
                                 headerLivingState = headerLivingState,
                                 taskCapsuleEnabled = taskCapsuleEnabled,
                                 taskProgressSnapshot = taskProgressSnapshot,
@@ -4628,8 +4657,14 @@ fun ChatScreen(
                                                 val idx = composerAttachments.indexOfFirst { it.id == id }
                                                 if (idx >= 0) {
                                                     val att = composerAttachments[idx]
-                                                    composerAttachments[idx] = att.copy(error = null, progress = 0f, committedPath = null)
-                                                    startAttachmentUpload(id, Uri.parse(att.localUri))
+                                                    if (att.localUri.isBlank()) {
+                                                        composerAttachments[idx] = att.copy(
+                                                            error = trZh(isZh, "附件不可用，请移除后重试", "Attachment unavailable")
+                                                        )
+                                                    } else {
+                                                        composerAttachments[idx] = att.copy(error = null, progress = 0f, committedPath = null)
+                                                        startAttachmentUpload(id, Uri.parse(att.localUri))
+                                                    }
                                                 }
                                             },
                                             onPreviewImage = { src -> openGalleryAtSource(src) },
@@ -6454,14 +6489,16 @@ fun ChatScreen(
                     val idx = composerAttachments.indexOfFirst { it.id == targetAtt.id }
                     if (idx >= 0) {
                         uploadJobs.remove(targetAtt.id)?.cancel()
+                        val newId = UUID.randomUUID().toString()
                         composerAttachments[idx] = targetAtt.copy(
+                            id = newId,
                             localUri = editedUri.toString(),
                             mimeType = "image/png",
                             committedPath = null,
                             progress = 0f,
                             error = null
                         )
-                        startAttachmentUpload(targetAtt.id, editedUri)
+                        startAttachmentUpload(newId, editedUri)
                         triggerDraftSave()
                     }
                     markupTargetItem = null
@@ -6592,6 +6629,8 @@ private fun ChatTopBar(
     gatewayUrl: String?,
     otherUnreadCount: Int,
     isRunning: Boolean,
+    isSyncing: Boolean = false,
+    isStreamConnected: Boolean = true,
     headerLivingState: BotLivingState = BotLivingState.IDLE,
     taskCapsuleEnabled: Boolean,
     taskProgressSnapshot: TaskProgressModel.AgentProgressSnapshot?,
@@ -6786,7 +6825,11 @@ private fun ChatTopBar(
                                 lineHeight = 17.sp
                             )
                             Text(
-                                text = tr("${agent.memberIds.size} 位成员", "${agent.memberIds.size} members"),
+                                text = when {
+                                    isSyncing && !isStreamConnected -> tr("重连中…", "Reconnecting…")
+                                    isSyncing -> tr("同步中…", "Syncing…")
+                                    else -> tr("${agent.memberIds.size} 位成员", "${agent.memberIds.size} members")
+                                },
                                 color = colors.textMuted,
                                 fontSize = 11.sp,
                                 maxLines = 1,
@@ -6795,14 +6838,36 @@ private fun ChatTopBar(
                             )
                         }
                     } else {
-                        Text(
-                            text = agent.name.ifBlank { agent.id },
-                            color = colors.textPrimary,
-                            fontSize = 16.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Column {
+                            Text(
+                                text = agent.name.ifBlank { agent.id },
+                                color = colors.textPrimary,
+                                fontSize = if (isSyncing) 15.sp else 16.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            AnimatedVisibility(visible = isSyncing) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(10.dp),
+                                        strokeWidth = 1.5.dp,
+                                        color = colors.textMuted
+                                    )
+                                    Text(
+                                        text = if (!isStreamConnected) tr("重连中…", "Reconnecting…") else tr("同步中…", "Syncing…"),
+                                        color = colors.textMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        lineHeight = 13.sp
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -7109,12 +7174,17 @@ private fun FloatingTaskProgressPopover(
                 // 1. Live Main Thread card
                 if (isRunning) {
                     val liveStep = agentProg?.liveStep
-                    val mainTitle = resolveSemanticActivity(activeToolName ?: liveStep?.toolName, null)
+                    val mainTitle = resolveSemanticActivity(activeToolName ?: liveStep?.toolName, liveStep?.detail)
                         ?.takeIf { it.isSpecificTool }
                         ?.let { if (isZh) it.labelZh else it.labelEn }
                         ?: humanizeTaskStep(agentProg?.currentStep, isZh)
                         ?: tr("正在努力推进…", "Working hard on it…")
-                    val stepDetail = liveStep?.detail?.takeIf { it.isNotBlank() }
+                    val stepDetail = TaskDescriptionFormatter.humanizeLiveStepDetail(
+                        rawDetail = liveStep?.detail,
+                        toolName = activeToolName ?: liveStep?.toolName,
+                        stepTitle = mainTitle,
+                        isZh = isZh
+                    )
                     val startedAt = liveStep?.startedAtMs?.takeIf { it > 0L }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -7329,7 +7399,8 @@ private fun FloatingTaskProgressPopover(
                                 )
                                 Spacer(Modifier.width(9.dp))
                                 Text(
-                                    text = job.command.orEmpty(),
+                                    text = humanizeTaskStep(job.label ?: job.command, isZh)
+                                        ?: tr("正在后台执行命令", "Running background command"),
                                     color = colors.textPrimary,
                                     fontSize = 11.5.sp,
                                     maxLines = 1,
@@ -8124,11 +8195,16 @@ private fun FloatingActivityProgressPopover(
                 if (state.hasMainStep) {
                     val liveStep = ap?.liveStep
                     val stepTitle = humanizeTaskStep(ap?.currentStep, isZh)
-                        ?: resolveSemanticActivity(activeToolName ?: liveStep?.toolName, null)?.let {
+                        ?: resolveSemanticActivity(activeToolName ?: liveStep?.toolName, liveStep?.detail)?.let {
                             if (isZh) it.labelZh else it.labelEn
                         }?.trimEnd('…')
                         ?: tr("执行中", "Running")
-                    val stepDetail = liveStep?.detail?.takeIf { it.isNotBlank() }
+                    val stepDetail = TaskDescriptionFormatter.humanizeLiveStepDetail(
+                        rawDetail = liveStep?.detail,
+                        toolName = activeToolName ?: liveStep?.toolName,
+                        stepTitle = stepTitle,
+                        isZh = isZh
+                    )
                     val startedAt = liveStep?.startedAtMs?.takeIf { it > 0L }
                     Surface(
                         shape = RoundedCornerShape(13.dp),
@@ -8178,9 +8254,8 @@ private fun FloatingActivityProgressPopover(
                             if (stepDetail != null) {
                                 Text(
                                     text = stepDetail,
-                                    color = colors.textMuted,
-                                    fontSize = 10.5.sp,
-                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                    color = colors.textSecondary,
+                                    fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(start = 18.dp)
@@ -8235,12 +8310,17 @@ private fun FloatingActivityProgressPopover(
                                     }
                                     val isAcp = worker.kind.equals("acp", ignoreCase = true)
                                     val dotColor = if (isAcp) colors.semanticPurple else colors.blueAccent
+                                    val safeWorkerTitle = if (TaskDescriptionFormatter.looksLikeCommandOrCode(worker.title)) {
+                                        humanizeTaskStep(worker.title, isZh) ?: tr("后台任务", "Background task")
+                                    } else {
+                                        worker.title
+                                    }
                                     val elapsedText = worker.startedAtMs?.takeIf { it > 0L && nowMs >= it }
                                         ?.let { formatCompactElapsed((nowMs - it) / 1000L) }
                                     val metaLine = buildList {
                                         worker.activity
-                                            ?.let { humanizeTaskStep(it, isZh) ?: it }
-                                            ?.takeIf { it.isNotBlank() && !it.equals(worker.title, ignoreCase = true) }
+                                            ?.let { humanizeTaskStep(it, isZh) }
+                                            ?.takeIf { it.isNotBlank() && !it.equals(safeWorkerTitle, ignoreCase = true) }
                                             ?.let(::add)
                                         worker.model?.takeIf { it.isNotBlank() }?.let(::add)
                                         worker.steps?.takeIf { it > 0 }?.let {
@@ -8261,7 +8341,7 @@ private fun FloatingActivityProgressPopover(
                                         ) {
                                             LivePulseDot(color = dotColor)
                                             Text(
-                                                text = worker.title,
+                                                text = safeWorkerTitle,
                                                 color = colors.textPrimary,
                                                 fontSize = 12.5.sp,
                                                 fontWeight = FontWeight.Medium,
@@ -8315,35 +8395,59 @@ private fun FloatingActivityProgressPopover(
                                     }
                                     val jobElapsed = job.startedAtMs?.takeIf { it > 0L && nowMs >= it }
                                         ?.let { formatCompactElapsed((nowMs - it) / 1000L) }
-                                    Row(
+                                    val jobTitle = humanizeTaskStep(job.label ?: job.command, isZh)
+                                        ?: tr("正在后台执行命令", "Running background command")
+                                    val jobWaiting = job.waitingFor?.takeIf { it.isNotBlank() }
+                                        ?: TaskDescriptionFormatter.humanizeLiveStepDetail(
+                                            rawDetail = job.command,
+                                            toolName = "box_exec",
+                                            stepTitle = jobTitle,
+                                            isZh = isZh
+                                        )
+                                    Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = 10.dp, vertical = 7.5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
-                                        LivePulseDot(color = colors.blueAccent)
-                                        Icon(
-                                            imageVector = Icons.Rounded.Terminal,
-                                            contentDescription = null,
-                                            tint = colors.textMuted,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                        Text(
-                                            text = job.command.orEmpty(),
-                                            color = colors.textPrimary,
-                                            fontSize = 11.5.sp,
-                                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (jobElapsed != null) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            LivePulseDot(color = colors.blueAccent)
+                                            Icon(
+                                                imageVector = Icons.Rounded.Terminal,
+                                                contentDescription = null,
+                                                tint = colors.textMuted,
+                                                modifier = Modifier.size(12.dp)
+                                            )
                                             Text(
-                                                text = jobElapsed,
-                                                color = colors.textMuted,
+                                                text = jobTitle,
+                                                color = colors.textPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (jobElapsed != null) {
+                                                Text(
+                                                    text = jobElapsed,
+                                                    color = colors.textMuted,
+                                                    fontSize = 11.sp,
+                                                    style = TextStyle(fontFeatureSettings = "tnum")
+                                                )
+                                            }
+                                        }
+                                        if (jobWaiting != null && jobWaiting != jobTitle) {
+                                            Text(
+                                                text = jobWaiting,
+                                                color = colors.textSecondary,
                                                 fontSize = 11.sp,
-                                                style = TextStyle(fontFeatureSettings = "tnum")
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(start = 18.dp)
                                             )
                                         }
                                     }
@@ -8524,8 +8628,24 @@ internal fun humanizeTaskStep(raw: String?, isZh: Boolean): String? {
         if (fromAny != null) {
             return if (isZh) fromAny.labelZh else fromAny.labelEn
         }
+        return if (isZh) "正在处理" else "Working"
     }
-    return cleaned
+    // Handle `head · tail` when tail is a complex raw command (e.g. `执行命令 · ssh -o ...`)
+    if (parts.size >= 2) {
+        val head = parts.first()
+        val tail = parts.drop(1).joinToString(" · ")
+        if (TaskDescriptionFormatter.looksLikeCommandOrCode(tail) && !TaskDescriptionFormatter.isSimpleKeepSuffixCommand(tail)) {
+            return TaskDescriptionFormatter.inferFriendlyCommandLabel(tail, isZh)
+                ?: humanizeTaskStep(head, isZh)
+                ?: if (isZh) "正在执行终端命令" else "Running command"
+        }
+    }
+    // Never show raw shell commands or CLI flags/paths verbatim
+    if (TaskDescriptionFormatter.looksLikeCommandOrCode(cleaned)) {
+        return TaskDescriptionFormatter.inferFriendlyCommandLabel(cleaned, isZh)
+            ?: if (isZh) "正在执行终端命令" else "Running command"
+    }
+    return TaskDescriptionFormatter.truncateTaskStep(cleaned, 40)
 }
 
 internal fun resolveLivingBotActivityPhrase(
@@ -10601,6 +10721,81 @@ private fun resolveReplyExcerpt(item: NormalizedChatItem, isZh: Boolean): String
 }
 
 private fun trZh(isZh: Boolean, zh: String, en: String): String = if (isZh) zh else en
+
+internal data class RestoredDraftAttachmentsResult(
+    val itemsToRestart: List<Pair<String, String>>
+)
+
+internal fun restoreDraftAttachments(
+    decodedAttachments: List<DraftAttachment>,
+    composerAttachments: MutableList<ComposerAttachmentItem>,
+    unavailableErrorText: String,
+    idGenerator: () -> String = { UUID.randomUUID().toString() }
+): RestoredDraftAttachmentsResult {
+    val itemsToRestart = mutableListOf<Pair<String, String>>()
+    decodedAttachments.forEach { da ->
+        val itemId = da.uploadId.ifBlank { idGenerator() }
+        if (composerAttachments.any { it.id == itemId }) return@forEach
+        val committed = da.committedPath?.takeIf { it.isNotBlank() }
+        val localUri = da.localUri.trim()
+        val unavailableError = if (committed == null && localUri.isBlank()) unavailableErrorText else null
+        composerAttachments.add(
+            ComposerAttachmentItem(
+                id = itemId,
+                localUri = localUri,
+                name = da.name,
+                size = da.size,
+                mimeType = da.mimeType,
+                progress = if (committed != null) 1f else 0f,
+                committedPath = committed,
+                error = unavailableError,
+                durationMs = da.durationMs,
+                width = da.width,
+                height = da.height
+            )
+        )
+        if (committed == null && localUri.isNotBlank()) {
+            itemsToRestart.add(itemId to localUri)
+        }
+    }
+    return RestoredDraftAttachmentsResult(itemsToRestart)
+}
+
+internal fun findStalledAttachmentUploads(
+    composerAttachments: MutableList<ComposerAttachmentItem>,
+    activeJobIds: Set<String>,
+    unavailableErrorText: String
+): List<Pair<String, String>> {
+    val toRestart = mutableListOf<Pair<String, String>>()
+    for (i in composerAttachments.indices) {
+        val att = composerAttachments[i]
+        if (att.committedPath == null && att.error.isNullOrBlank() && att.id !in activeJobIds) {
+            if (att.localUri.isBlank()) {
+                composerAttachments[i] = att.copy(error = unavailableErrorText)
+            } else {
+                toRestart.add(att.id to att.localUri)
+            }
+        }
+    }
+    return toRestart
+}
+
+internal fun updateAttachmentUploadProgress(
+    attachments: MutableList<ComposerAttachmentItem>,
+    itemId: String,
+    progress: Float
+) {
+    val idx = attachments.indexOfFirst { it.id == itemId }
+    if (idx >= 0) {
+        val cur = attachments[idx]
+        if (cur.committedPath == null && cur.error.isNullOrBlank()) {
+            val clamped = progress.coerceIn(0f, 1f)
+            if (clamped > cur.progress) {
+                attachments[idx] = cur.copy(progress = clamped)
+            }
+        }
+    }
+}
 
 @Immutable
 private data class AgentAppearanceSnapshot(

@@ -4,6 +4,7 @@ import type { ContextObservations } from './context-observations.js';
 import {
   formatCompactWorkerWakeupDetail,
   type IdleCompactionScheduler,
+  type MemoryExtractionController,
   type SubagentOutcome,
   type SubagentRecord,
   type SubagentRuntime,
@@ -77,6 +78,7 @@ interface WorkerCompletionDeps {
   voiceActivity: VoiceActivity;
   workerResourceLock: WorkerResourceLock;
   idleCompaction: IdleCompactionScheduler;
+  memoryExtractor?: MemoryExtractionController;
   subagents: SubagentRuntime;
   pendingWorkLedger: PendingWorkLedger;
   toolSpills: ToolSpillStore;
@@ -376,8 +378,39 @@ export class WorkerCompletion {
         } catch {
           // non-fatal voice notice
         }
+      } else if (
+        record.background &&
+        outcome.status === 'done' &&
+        !record.peerDelegation &&
+        !this.deps.pendingWorkLedger.shuttingDown
+      ) {
+        this.scheduleSilentWorkerMemoryExtraction(record, ownerId, cleanOutcomeText, changedFiles, Boolean(conv.isGroup));
       }
       return;
+    }
+
+    // Plan B (#790): when a background worker settles silently (`<<STATUS: done>>` or wake-skipped)
+    // without waking its parent Bot, feed its sanitized summary directly to the memory extractor
+    // instead of writing `kind: 'subagent'` into `transcript_entries`.
+    const willWakeParent =
+      record.background &&
+      !skipWake &&
+      !this.deps.pendingWorkLedger.shuttingDown &&
+      outcome.status !== 'aborted' &&
+      shouldWakeParentForWorker({
+        statusHint: resolvedStatusHint,
+        requireParentReport: record.requireParentReport,
+        notifyOnComplete: record.notifyOnComplete,
+        peerDelegation: record.peerDelegation,
+      });
+
+    if (
+      record.background &&
+      outcome.status === 'done' &&
+      !this.deps.pendingWorkLedger.shuttingDown &&
+      !willWakeParent
+    ) {
+      this.scheduleSilentWorkerMemoryExtraction(record, ownerId, cleanOutcomeText, changedFiles, Boolean(conv.isGroup));
     }
 
     // Auto-wake parent bot when a background subagent needs to report.
@@ -512,6 +545,35 @@ export class WorkerCompletion {
 
       this.dispatchWakeupItems(convId, ownerId, [item], groupSpeakerIds);
     }
+  }
+
+  private scheduleSilentWorkerMemoryExtraction(
+    record: SubagentRecord,
+    ownerId: string,
+    cleanOutcomeText: string,
+    changedFiles: string[] | undefined,
+    isGroup: boolean,
+  ): void {
+    if (!this.deps.memoryExtractor) return;
+    const summary = stripThinkTagBlocks(cleanOutcomeText).trim();
+    if (!summary) return;
+    const ownerAgentId =
+      record.peerDelegation?.callerAgentId || record.parentAgentId || record.conversationAgentId;
+    const subagentType = record.peerDelegation
+      ? `peer-internal (${record.peerDelegation.targetAgentName})`
+      : record.subagentType;
+    void this.deps.memoryExtractor
+      .noteWorkerSettled({
+        agentId: ownerAgentId,
+        userId: ownerId,
+        subagentId: record.id,
+        subagentType,
+        taskPrompt: record.prompt,
+        summary,
+        ...(changedFiles && changedFiles.length > 0 ? { changedFiles: changedFiles.slice(0, 12) } : {}),
+        isGroup,
+      })
+      .catch(() => {});
   }
 
   private formatCoalescedWorkerWakePrompt(items: WorkerReport[]): string {

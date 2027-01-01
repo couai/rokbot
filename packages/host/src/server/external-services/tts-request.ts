@@ -190,6 +190,7 @@ export interface ResolvedTtsRequestParams {
   isFish: boolean;
   isElevenLabs: boolean;
   isVolcengine: boolean;
+  isDeepgram: boolean;
   isOpenRouterTts: boolean;
   isOpenRouterFish: boolean;
   providerKey: string;
@@ -291,6 +292,7 @@ export async function resolveTtsRequestParams(
   const isFish = protocol === 'fish-tts' && !isOpenRouterTts;
   const isElevenLabs = protocol === 'elevenlabs-tts';
   const isVolcengine = protocol === 'volcengine-tts';
+  const isDeepgram = protocol === 'deepgram-speak';
 
   const modelName = cfg.tts?.model || desc.defaultModels?.tts || 'tts-1';
   const isOpenRouterFish = isOpenRouterTts && /fish-audio/i.test(modelName);
@@ -344,6 +346,9 @@ export async function resolveTtsRequestParams(
     headers['X-Api-Resource-Id'] = modelName.replace(/^doubao-/, '');
     headers['X-Api-Request-Id'] = randomUUID();
   }
+  if (isDeepgram && apiKey) {
+    headers.Authorization = `Token ${apiKey}`;
+  }
   if (protocol === 'fish-tts' && modelName) {
     headers.model = modelName;
   }
@@ -381,6 +386,9 @@ export async function resolveTtsRequestParams(
           },
         },
       });
+    }
+    if (isDeepgram) {
+      return JSON.stringify({ text: opts.text });
     }
     if (isFish) {
       const effectiveFishRef =
@@ -425,6 +433,24 @@ export async function resolveTtsRequestParams(
 
   const isStream = Boolean(opts.stream);
   const resolveRequest = (format: TtsStreamFormat): { url: string; headers: Record<string, string> } => {
+    if (isDeepgram) {
+      let url = targetEndpoint;
+      try {
+        const parsed = new URL(targetEndpoint);
+        parsed.searchParams.set('model', modelName);
+        if (format === 'mp3') {
+          parsed.searchParams.set('encoding', 'mp3');
+        } else {
+          parsed.searchParams.set('encoding', 'linear16');
+          parsed.searchParams.set('container', format === 'wav' ? 'wav' : 'none');
+          parsed.searchParams.set('sample_rate', String(VOICE_PCM_OUTPUT_SAMPLE_RATE));
+        }
+        url = parsed.toString();
+      } catch {
+        // Keep the configured endpoint when it is not an absolute URL.
+      }
+      return { url, headers };
+    }
     if (isElevenLabs && isStream) {
       let baseUrl = targetEndpoint;
       try {
@@ -463,6 +489,7 @@ export async function resolveTtsRequestParams(
       isFish,
       isElevenLabs,
       isVolcengine,
+      isDeepgram,
       isOpenRouterTts,
       isOpenRouterFish,
       providerKey,

@@ -1,4 +1,4 @@
-import { resolveLocalizedReleaseNotes, sanitizeReleaseNotesByLocale } from '@rokbot/protocol';
+import { formatNotificationBannerBody, resolveLocalizedReleaseNotes, sanitizeReleaseNotesByLocale } from '@rokbot/protocol';
 import { openPluginDeepLink, parsePluginDeepLink } from '@/lib/plugin-deeplink';
 import { playNotificationSound } from '@/lib/sounds';
 import { api } from '@/transport';
@@ -383,7 +383,7 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
         ) {
           try {
             const webNotif = new Notification(notif.title || 'RokBot', {
-              body: notif.body,
+              body: formatNotificationBannerBody(notif.body),
               tag: notif.id,
             });
             webNotif.onclick = () => {
@@ -698,7 +698,7 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
               closeIncomingCallWebNotif();
               try {
                 const webNotif = new Notification(agentName, {
-                  body: reason || '正在向你发起语音来电',
+                  body: formatNotificationBannerBody(reason, '正在向你发起语音来电') || '正在向你发起语音来电',
                   tag: `incoming-call-${callId}`,
                   requireInteraction: true,
                 });

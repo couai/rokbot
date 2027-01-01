@@ -1,6 +1,7 @@
 import { createHash, createSign } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import dns from 'node:dns/promises';
+import { formatNotificationBannerBody } from '@rokbot/protocol';
 import { dispatchHuawei } from './harmony-push.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { DeviceRow, HostDatabase } from '../storage/db.js';
@@ -228,12 +229,13 @@ export class PushDispatcher {
     if (!pushConfig || provider === 'none' || provider === 'sse') {
       return { provider, delivered: false, configured: provider === 'sse' };
     }
+    const plainBody = formatNotificationBannerBody(msg.body, msg.body);
     if (provider === 'huawei') {
       const huaweiFetch: FetchLike = async (input, init) => {
         const { url: safeUrl, fetchFn } = await this.resolveSafeFetch(input);
         return fetchFn(safeUrl.toString(), init);
       };
-      return dispatchHuawei(this.db, huaweiFetch, pushConfig.huaweiToken, msg);
+      return dispatchHuawei(this.db, huaweiFetch, pushConfig.huaweiToken, { ...msg, body: plainBody });
     }
 
     if (provider === 'webhook' || provider === 'bark' || provider === 'ntfy') {
@@ -278,10 +280,10 @@ export class PushDispatcher {
           },
           body:
             provider === 'ntfy'
-              ? msg.body
+              ? plainBody
               : JSON.stringify({
                   title: msg.title,
-                  body: msg.body,
+                  body: provider === 'webhook' ? msg.body : plainBody,
                   ...(provider === 'bark' ? { group: 'RokBot' } : {}),
                   deepLink: msg.deepLink ?? '',
                   agentId: msg.agentId ?? '',
@@ -312,7 +314,7 @@ export class PushDispatcher {
           redirect: 'error',
           signal: AbortSignal.timeout(PUSH_FETCH_TIMEOUT_MS),
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token: apiToken, user: userKey, title: msg.title, message: msg.body }),
+          body: JSON.stringify({ token: apiToken, user: userKey, title: msg.title, message: plainBody }),
         });
         await readBoundedResponseText(resp, MAX_PUSH_RESPONSE_BYTES).catch(() => ({ text: '', truncated: false }));
         return { provider, delivered: resp.ok, configured: true, statusCode: resp.status };
@@ -343,8 +345,8 @@ export class PushDispatcher {
         const soundSlug = normalizePushSoundSlug(msg.sound);
         const muted = msg.playSound === false || soundSlug === 'none';
         const aps = muted
-          ? { alert: { title: msg.title, body: msg.body } }
-          : { alert: { title: msg.title, body: msg.body }, sound: `${soundSlug}.wav` };
+          ? { alert: { title: msg.title, body: plainBody } }
+          : { alert: { title: msg.title, body: plainBody }, sound: `${soundSlug}.wav` };
         const apnsPriority = msg.priority === 'normal' ? '5' : '10';
         const { url: safeUrl, fetchFn } = await this.resolveSafeFetch(
           `${host}/3/device/${encodeURIComponent(deviceToken)}`,
@@ -398,7 +400,7 @@ export class PushDispatcher {
           body: JSON.stringify({
             message: {
               token: deviceToken,
-              notification: { title: msg.title, body: msg.body },
+              notification: { title: msg.title, body: plainBody },
               android: {
                 notification: {
                   channel_id: channelId,

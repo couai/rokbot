@@ -190,7 +190,7 @@ export function createReplyBuffer(
         entry(draft.entryId, 'update', false, draft.timestampMs ?? Date.now(), draft.replyTo),
       );
       bus.publish('transcript', { type: 'updated', agentId, entry: done }, audience);
-      if (isInitialVisible && hasVisibleText(draft.text)) delivery.recordVisibleReply();
+      if (isInitialVisible && hasVisibleText(draft.text)) delivery.recordVisibleReply(draft.text);
     } else {
       draft.entryId = `reply-${uuid().slice(0, 12)}`;
       const replyTo = options.defaultReplyTo?.();
@@ -200,7 +200,7 @@ export function createReplyBuffer(
         entry(draft.entryId, 'append', false, draft.timestampMs ?? Date.now(), draft.replyTo),
       );
       bus.publish('transcript', { type: 'appended', agentId, entry: done }, audience);
-      delivery.recordVisibleReply();
+      delivery.recordVisibleReply(draft.text);
     }
     draft.finalizedText = draft.text;
   }

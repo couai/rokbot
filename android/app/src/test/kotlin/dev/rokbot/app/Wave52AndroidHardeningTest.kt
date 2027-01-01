@@ -244,9 +244,15 @@ class Wave52AndroidHardeningTest {
         }
         serverB.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                if (request.path?.contains("clearAgentDraft") == true) {
+                val reqPath = request.path.orEmpty()
+                if (reqPath.contains("clearAgentDraft") || (request.method == "DELETE" && reqPath.contains("/draft"))) {
                     clearDraftHitsOnB.incrementAndGet()
-                } else {
+                } else if (
+                    reqPath.contains("promptAcceptanceStatus") ||
+                    reqPath.contains("sendPrompt") ||
+                    reqPath.contains("attachments") ||
+                    reqPath.contains("messages")
+                ) {
                     serverBHits.incrementAndGet()
                 }
                 return MockResponse().setResponseCode(200).setBody("""{"accepted":true,"entries":[]}""")

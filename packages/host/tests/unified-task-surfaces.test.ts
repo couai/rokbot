@@ -11,6 +11,7 @@ import {
 } from '@rokbot/protocol';
 import {
   formatSemanticToolStep,
+  formatUserFacingLiveStepDetail,
   summarizeTaskIntent,
   summarizeToolDetail,
 } from '../src/kernel/engine/turn-steer.js';
@@ -436,11 +437,43 @@ describe('Unified Task Capsule, Smart Widget, and Live Activity', () => {
       ok: boolean;
       projection: {
         activeSubagents: Array<{ id: string; status: string; title?: string }>;
-        backgroundJobs: Array<{ jobId: string; status: string }>;
+        backgroundJobs: Array<{ jobId: string; status: string; label?: string; waitingFor?: string }>;
       };
     }).projection;
     expect(projection.activeSubagents.map((s) => s.id)).toEqual(['sub-running']);
     expect(projection.activeSubagents[0]?.title).toBeTruthy();
     expect(projection.backgroundJobs.map((j) => j.jobId)).toEqual(['job-running']);
+    expect(projection.backgroundJobs[0]?.label).toBe('编译构建');
+    expect(projection.backgroundJobs[0]?.waitingFor).toBe('等待编译构建完成');
+  });
+
+  it('never leaks raw ssh/shell commands in formatSemanticToolStep, liveStep detail, or background job previews, and honors explicit intent', () => {
+    const rawSsh = "ssh -o ConnectTimeout=8 mbp 'cd ~/workspace/rokbot && git status'";
+    const sshLabelZh = formatSemanticToolStep('box_exec', rawSsh, 'zh', { command: rawSsh });
+    const sshLabelEn = formatSemanticToolStep('box_exec', rawSsh, 'en', { command: rawSsh });
+    expect(sshLabelZh).toBe('在远程主机操作代码库（MBP）');
+    expect(sshLabelEn).toBe('Running Git on remote host (MBP)');
+    expect(sshLabelZh).not.toContain('ssh ');
+    expect(sshLabelZh).not.toContain('ConnectTimeout');
+
+    const genericSsh = "ssh -o ConnectTimeout=8 mbp 'cd ~/workspace/rokbot && ls -la'";
+    const genericLabelZh = formatSemanticToolStep('box_exec', genericSsh, 'zh', { command: genericSsh });
+    expect(genericLabelZh).toBe('正在执行命令（MBP）');
+    expect(genericLabelZh).not.toContain('ssh ');
+    expect(genericLabelZh).not.toContain('~/workspace');
+
+    const explicitIntent = formatSemanticToolStep('box_exec', rawSsh, 'zh', {
+      command: rawSsh,
+      intent: '检查 MBP 构建环境',
+    });
+    expect(explicitIntent).toBe('检查 MBP 构建环境');
+
+    const sshWaitingZh = formatUserFacingLiveStepDetail('box_exec', { command: genericSsh }, genericSsh, genericLabelZh, 'zh');
+    expect(sshWaitingZh).toBe('等待远程主机 MBP 返回');
+    expect(sshWaitingZh).not.toContain('ssh');
+
+    const ciWatchCmd = "ssh -o ConnectTimeout=8 mbp 'gh run watch 12345'";
+    expect(formatSemanticToolStep('box_exec', ciWatchCmd, 'zh', { command: ciWatchCmd })).toBe('等待 CI（MBP）');
+    expect(formatUserFacingLiveStepDetail('box_exec', { command: ciWatchCmd }, ciWatchCmd, '等待 CI（MBP）', 'zh')).toBe('等待 CI 检查结果');
   });
 });

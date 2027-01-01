@@ -779,7 +779,7 @@ public enum TranscriptNormaliser {
             (#"\*\*([^*]+)\*\*"#, "$1"),
             (#"(?<![\p{L}\p{N}_])__(?!\s)([^_\n]*(?:_(?!_)[^_\n]*)*?)(?<!\s)__(?![\p{L}\p{N}_])"#, "$1"),
             (#"~~([^~]+)~~"#, "$1"),
-            (#"(?<!\w)\*([^*\n]+)\*(?!\w)"#, "$1"),
+            (#"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)"#, "$1"),
             (#"(?<![\p{L}\p{N}_])_(?!\s)([^_\n]*(?:(?<=[\p{L}\p{N}])_(?=[\p{L}\p{N}])[^_\n]*)*?)(?<!\s)_(?![\p{L}\p{N}_])"#, "$1"),
             (#"\s+"#, " "),
         ]
@@ -799,6 +799,24 @@ public enum TranscriptNormaliser {
             out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: template)
         }
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Formats notification banner body text for plain-text iOS system notifications
+    /// (`UNMutableNotificationContent.body`), Live Activities, and notification lists.
+    /// Normalizes `<think>`, `<br>`, truncated 200-char Markdown delimiters, and strips raw syntax.
+    public static func formatNotificationBody(_ raw: String, fallback: String = "") -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallback }
+        let normalized = trimmed.normalizedRichPreviewMarkdown
+        let stripped = stripMarkdownForPreview(normalized)
+        if !stripped.isEmpty {
+            return stripped
+        }
+        let noThink = trimmed
+            .replacingOccurrences(of: #"(?is)<think>.*?(?:</think>|$)"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return noThink.isEmpty ? fallback : noThink
     }
 
     private static func normaliseVoiceCallReceipt(

@@ -1,5 +1,6 @@
 import { sanitizeConnectorToolName } from '../../connectors/tool-names.js';
 import type { ToolSpec } from '../providers/types.js';
+import { MEMORY_WRITE_TOOLS } from './memory-capability.js';
 
 /**
  * Dual-channel deferred tool registry & keyword-based ToolSearch.
@@ -38,7 +39,7 @@ export const CORE_ALWAYS_ON_TOOLS: ReadonlySet<string> = new Set([
   'ReadGroupChat',
   'PostToGroupChat',
   'ManageGroupMembers',
-  // Memory, notes, docs & tracked tasks
+  // Memory, notes, docs & tracked tasks (parent contexts; workers disable writes via memoryCapabilityFor('worker'))
   'RecallMemory',
   'UpdateMemory',
   'ManageMemory',
@@ -280,6 +281,7 @@ export interface DeferredPartitionOptions {
   hideHeavyTools?: boolean;
   managedShell?: boolean;
   memoryEnabled?: boolean;
+  memoryWriteEnabled?: boolean;
   isGroup?: boolean;
 }
 
@@ -298,10 +300,12 @@ export function partitionDeferredTools(
     SPILL_ON_DEMAND_TOOLS.has(name) ||
     ALWAYS_DEFERRED_UTILITY_TOOLS.has(name);
 
+  const isFilteredOutByPolicy = (tool: ToolSpec): boolean =>
+    (hideHeavyTools && HEAVY_ORCHESTRATION_TOOLS.has(tool.name) && !activatedNames.has(tool.name)) ||
+    (opts.memoryWriteEnabled === false && builtin(tool) && MEMORY_WRITE_TOOLS.has(tool.name));
+
   if (!enabled) {
-    const filtered = hideHeavyTools
-      ? allTools.filter((t) => !HEAVY_ORCHESTRATION_TOOLS.has(t.name) || activatedNames.has(t.name))
-      : allTools;
+    const filtered = allTools.filter((t) => !isFilteredOutByPolicy(t));
     const activeTools = [...filtered].sort(compareToolNames);
     return {
       activeTools,
@@ -354,7 +358,7 @@ export function partitionDeferredTools(
   const additions = new Map<string, ToolSpec>();
   const deferredTools: ToolSpec[] = [];
   for (const tool of allTools) {
-    if (hideHeavyTools && HEAVY_ORCHESTRATION_TOOLS.has(tool.name) && !activatedNames.has(tool.name)) {
+    if (isFilteredOutByPolicy(tool)) {
       continue;
     }
     const onDemand = builtin(tool) && (

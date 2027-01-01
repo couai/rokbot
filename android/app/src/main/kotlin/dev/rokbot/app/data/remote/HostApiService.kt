@@ -10,8 +10,10 @@ import dev.rokbot.app.data.model.*
 import dev.rokbot.nativeapp.HostApiClient
 import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -348,7 +350,9 @@ class HostApiService(
     private var activeCompletionCall: Call? = null
     private val gatewayLock = Mutex()
     private val recoveryMutex = Mutex()
+    private val foregroundEvictLock = Any()
     private val activeInteractiveCalls = ConcurrentHashMap.newKeySet<Call>()
+    private val activeTranscriptCalls = ConcurrentHashMap.newKeySet<Call>()
     private val fastTranscriptClient: OkHttpClient = okHttpClient.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
@@ -434,33 +438,52 @@ class HostApiService(
     fun cancelInFlightInteractiveCalls() {
         val snapshot = activeInteractiveCalls.toList()
         activeInteractiveCalls.clear()
+        activeTranscriptCalls.clear()
         for (call in snapshot) {
             runCatching { call.cancel() }
         }
     }
 
-    fun onAppForeground() {
-        val now = System.currentTimeMillis()
-        if (now - lastForegroundEvictAtMs in 0L until 1_000L) {
-            return
+    /**
+     * Cancels only in-flight transcript RPCs (used by refreshActiveChat) so sibling
+     * Home/status requests in performForegroundResumeRefresh are never aborted.
+     */
+    fun cancelInFlightTranscriptCalls() {
+        val snapshot = activeTranscriptCalls.toList()
+        for (call in snapshot) {
+            activeTranscriptCalls.remove(call)
+            activeInteractiveCalls.remove(call)
+            runCatching { call.cancel() }
         }
-        lastForegroundEvictAtMs = now
-        invalidateGatewayCache()
-        runCatching { okHttpClient.connectionPool.evictAll() }
-        runCatching { RokBotApp.evictImageConnections() }
+    }
+
+    fun onAppForeground() {
+        ensureForegroundConnectionsEvicted()
+    }
+
+    fun ensureForegroundConnectionsEvicted() {
+        synchronized(foregroundEvictLock) {
+            val now = System.currentTimeMillis()
+            if (now - lastForegroundEvictAtMs in 0L until 1_000L) {
+                return
+            }
+            lastForegroundEvictAtMs = now
+            invalidateGatewayCache()
+            runCatching { okHttpClient.connectionPool.evictAll() }
+            runCatching { RokBotApp.evictImageConnections() }
+        }
     }
 
     suspend fun prepareTransportForForegroundResume(
         longBackground: Boolean,
-        forceProbe: Boolean = longBackground
+        forceProbe: Boolean = longBackground,
+        cancelInFlight: Boolean = false
     ): String? = withContext(Dispatchers.IO) {
         recoveryMutex.withLock {
-            invalidateGatewayCache()
-            if (longBackground) {
+            if (cancelInFlight) {
                 cancelInFlightInteractiveCalls()
             }
-            runCatching { okHttpClient.connectionPool.evictAll() }
-            runCatching { RokBotApp.evictImageConnections() }
+            var routeChangedOrRestarted = false
             if (gatewayUrlProvider == null &&
                 dev.rokbot.nativeapp.TailcatManager.shouldUseTailcatRoute(
                     Storage.isTailcatEnabled(context),
@@ -476,11 +499,19 @@ class HostApiService(
                         val res = tm.ensureReadyForForeground(context, longBackground)
                         if (!res.reachable && Storage.getDirectFallbackUrl(context).isNotBlank()) {
                             tm.markFallbackActive(20_000L)
+                            routeChangedOrRestarted = true
+                        } else if (res.restarted || res.portChanged) {
+                            routeChangedOrRestarted = true
                         }
                     }
                 }
             }
-            val resolved = resolveGatewayUrl(forceRefresh = true)?.trimEnd('/')
+            if (routeChangedOrRestarted || !isHttpGatewayUrl(cachedResolvedGateway)) {
+                invalidateGatewayCache()
+                runCatching { okHttpClient.connectionPool.evictAll() }
+                runCatching { RokBotApp.evictImageConnections() }
+            }
+            val resolved = resolveGatewayUrl(forceRefresh = routeChangedOrRestarted)?.trimEnd('/')
             lastRecoveryAtMs = System.currentTimeMillis()
             resolved
         }
@@ -524,6 +555,9 @@ class HostApiService(
             val req = Request.Builder().url("$resolvedBase/health").get().build()
             val call = client.newCall(req)
             activeInteractiveCalls.add(call)
+            val completionHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) runCatching { call.cancel() }
+            }
             try {
                 return@withContext call.execute().use { resp ->
                     val route = resp.header("X-RokBot-Route")
@@ -541,6 +575,7 @@ class HostApiService(
                 }
                 resolvedBase = recoverTransportAndRefreshGateway(resolvedBase) ?: throw e
             } finally {
+                completionHandle?.dispose()
                 activeInteractiveCalls.remove(call)
             }
         }
@@ -937,7 +972,7 @@ class HostApiService(
             put("id", id)
             if (beforeSeq != null) put("beforeSeq", beforeSeq)
             put("limit", limit)
-        }, timeoutSeconds = 10L, fastInteractive = true)
+        }, timeoutSeconds = 10L, fastInteractive = true, isTranscriptCall = true)
         return HostEventDecoder.decodeTranscriptWindowLenient(raw)
     }
 
@@ -946,7 +981,7 @@ class HostApiService(
             put("id", id)
             if (beforeSeq != null) put("beforeSeq", beforeSeq)
             put("limit", limit)
-        }, timeoutSeconds = 10L, fastInteractive = true)
+        }, timeoutSeconds = 10L, fastInteractive = true, isTranscriptCall = true)
         return HostEventDecoder.decodeTranscriptWindowLenient(raw)
     }
 
@@ -955,7 +990,7 @@ class HostApiService(
             put("id", id)
             if (beforeSeq != null) put("beforeSeq", beforeSeq)
             put("limit", limit)
-        }, timeoutSeconds = 10L, fastInteractive = true)
+        }, timeoutSeconds = 10L, fastInteractive = true, isTranscriptCall = true)
         return HostEventDecoder.decodeTranscriptWindowLenient(raw)
     }
 
@@ -1442,12 +1477,49 @@ class HostApiService(
         return activeBase to null
     }
 
-    private fun oneShotBody(bytes: ByteArray, mediaType: MediaType): RequestBody = object : RequestBody() {
+    @Volatile
+    internal var uploadReadTimeoutMsOverride: Long? = null
+
+    internal fun createUploadClient(
+        hasFallback: Boolean,
+        sentByCall: ConcurrentHashMap<Call, AtomicBoolean>
+    ): OkHttpClient {
+        val effectiveReadTimeoutMs = uploadReadTimeoutMsOverride ?: UPLOAD_CHUNK_READ_TIMEOUT_MS
+        return okHttpClient.newBuilder()
+            .connectTimeout(if (hasFallback) 4 else 15, TimeUnit.SECONDS)
+            .readTimeout(effectiveReadTimeoutMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(UPLOAD_CHUNK_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .eventListenerFactory {
+                object : EventListener() {
+                    override fun requestHeadersStart(call: Call) {
+                        sentByCall[call]?.set(true)
+                    }
+                }
+            }
+            .build()
+    }
+
+    private fun oneShotBody(
+        bytes: ByteArray,
+        mediaType: MediaType,
+        onBytesWritten: ((Int) -> Unit)? = null
+    ): RequestBody = object : RequestBody() {
         override fun contentType(): MediaType = mediaType
         override fun contentLength(): Long = bytes.size.toLong()
         override fun isOneShot(): Boolean = true
         override fun writeTo(sink: BufferedSink) {
-            sink.write(bytes)
+            if (onBytesWritten == null || bytes.isEmpty()) {
+                sink.write(bytes)
+                return
+            }
+            val step = 16 * 1024
+            var pos = 0
+            while (pos < bytes.size) {
+                val len = minOf(step, bytes.size - pos)
+                sink.write(bytes, pos, len)
+                pos += len
+                onBytesWritten(len)
+            }
         }
     }
 
@@ -1462,7 +1534,8 @@ class HostApiService(
         slice: ByteArray,
         client: OkHttpClient,
         sentByCall: ConcurrentHashMap<Call, AtomicBoolean>,
-        sentFlag: AtomicBoolean
+        sentFlag: AtomicBoolean,
+        onWriteProgress: ((Float) -> Unit)? = null
     ): UploadChunkResponse {
         val cleanBase = base.trimEnd('/')
         val cacheKey = normalizeUploadBaseKey(cleanBase)
@@ -1474,11 +1547,25 @@ class HostApiService(
                 append("&offset=").append(offset)
                 append("&totalSize=").append(totalSize)
             }
+            var binaryWritten = 0L
+            val binaryBody = oneShotBody(
+                slice,
+                octetStreamMediaType,
+                onBytesWritten = if (onWriteProgress != null && totalSize > 0L) {
+                    { delta ->
+                        binaryWritten += delta.toLong()
+                        val frac = (binaryWritten.toFloat() / totalSize.toFloat()) * SINGLE_CHUNK_WRITE_PROGRESS_WEIGHT
+                        onWriteProgress(frac.coerceIn(0f, SINGLE_CHUNK_WRITE_PROGRESS_WEIGHT))
+                    }
+                } else {
+                    null
+                }
+            )
             val req = Request.Builder()
                 .url("$cleanBase/local/attachments/upload?$q")
                 .header("Authorization", "Bearer $token")
                 .header("x-rokbot-client", "rokbot-android-native/${BuildConfig.VERSION_NAME}")
-                .post(oneShotBody(slice, octetStreamMediaType))
+                .post(binaryBody)
                 .build()
             sentFlag.set(false)
             val call = client.newCall(req)
@@ -1515,11 +1602,26 @@ class HostApiService(
             put("totalSize", totalSize)
             put("bytesBase64", b64)
         }.toString()
+        val jsonBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+        var jsonWritten = 0L
+        val jsonRequestBody = oneShotBody(
+            jsonBytes,
+            jsonMediaType,
+            onBytesWritten = if (onWriteProgress != null && jsonBytes.isNotEmpty()) {
+                { delta ->
+                    jsonWritten += delta.toLong()
+                    val frac = (jsonWritten.toFloat() / jsonBytes.size.toFloat()) * SINGLE_CHUNK_WRITE_PROGRESS_WEIGHT
+                    onWriteProgress(frac.coerceIn(0f, SINGLE_CHUNK_WRITE_PROGRESS_WEIGHT))
+                }
+            } else {
+                null
+            }
+        )
         val req = Request.Builder()
             .url("$cleanBase/api/uploadAttachmentChunk")
             .header("Authorization", "Bearer $token")
             .header("x-rokbot-client", "rokbot-android-native/${BuildConfig.VERSION_NAME}")
-            .post(oneShotBody(jsonBody.toByteArray(StandardCharsets.UTF_8), jsonMediaType))
+            .post(jsonRequestBody)
             .build()
         sentFlag.set(false)
         val call = client.newCall(req)
@@ -1576,30 +1678,47 @@ class HostApiService(
         val (primaryBase, fallbackBase) = resolveTransferGatewayUrls()
         var activeBase = (primaryBase ?: throw HostHttpException(0, "Not paired")).trimEnd('/')
         val sentByCall = ConcurrentHashMap<Call, AtomicBoolean>()
-        val uploadClient = okHttpClient.newBuilder()
-            .connectTimeout(if (fallbackBase != null) 4 else 15, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(90, TimeUnit.SECONDS)
-            .eventListenerFactory {
-                object : EventListener() {
-                    override fun requestHeadersStart(call: Call) {
-                        sentByCall[call]?.set(true)
-                    }
-                }
-            }
-            .build()
+        val uploadClient = createUploadClient(hasFallback = fallbackBase != null, sentByCall = sentByCall)
 
         val chunkSize = 2 * 1024 * 1024
+        val isSingleChunk = totalSize in 1L..chunkSize.toLong()
         val committedRef = AtomicReference<String?>(null)
-        val progressMutex = Mutex()
+        val progressLock = Any()
         var uploadedBytes = 0L
+        var lastReportedProgress = 0f
 
-        suspend fun reportProgress(addedBytes: Int) {
-            progressMutex.withLock {
+        fun emitProgressMonotonic(fraction: Float) {
+            val next = synchronized(progressLock) {
+                val clamped = fraction.coerceIn(0f, 1f)
+                if (clamped > lastReportedProgress) {
+                    lastReportedProgress = clamped
+                    clamped
+                } else {
+                    null
+                }
+            }
+            if (next != null) {
+                onProgress(next)
+            }
+        }
+
+        fun reportProgress(addedBytes: Int) {
+            val next = synchronized(progressLock) {
                 uploadedBytes += addedBytes.toLong()
                 if (totalSize > 0L) {
-                    onProgress((uploadedBytes.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f))
+                    val frac = (uploadedBytes.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f)
+                    if (frac > lastReportedProgress) {
+                        lastReportedProgress = frac
+                        frac
+                    } else {
+                        null
+                    }
+                } else {
+                    null
                 }
+            }
+            if (next != null) {
+                onProgress(next)
             }
         }
 
@@ -1644,6 +1763,11 @@ class HostApiService(
             isParallel: Boolean
         ): UploadChunkResponse {
             val isCommittingSequentialChunk = chunkOffset + slice.size >= totalSize
+            val writeProgressCb: ((Float) -> Unit)? = if (isSingleChunk && !isParallel) {
+                { frac -> emitProgressMonotonic(frac) }
+            } else {
+                null
+            }
             for (attempt in 0..1) {
                 accountMismatchReason()?.let { reason ->
                     throw IOException("Active account changed during upload ($reason)")
@@ -1653,7 +1777,8 @@ class HostApiService(
                 try {
                     return uploadChunkWithFallback(
                         useBase, token, agentId, uploadId, sanitizedName,
-                        chunkOffset, totalSize, slice, uploadClient, sentByCall, sentFlag
+                        chunkOffset, totalSize, slice, uploadClient, sentByCall, sentFlag,
+                        onWriteProgress = writeProgressCb
                     )
                 } catch (e: IOException) {
                     val isRetryableHttp = e is HostHttpException && isRetryableProxyUploadStatus(e.statusCode)
@@ -5317,9 +5442,10 @@ class HostApiService(
         method: String,
         args: JsonObject,
         timeoutSeconds: Long = 30L,
-        fastInteractive: Boolean = false
+        fastInteractive: Boolean = false,
+        isTranscriptCall: Boolean = false
     ): String =
-        requestRaw("POST", "/api/$method", args.toString(), timeoutSeconds, fastInteractive)
+        requestRaw("POST", "/api/$method", args.toString(), timeoutSeconds, fastInteractive, isTranscriptCall)
 
     private suspend inline fun <reified T> getJson(path: String, fastInteractive: Boolean = false): T {
         val raw = getRaw(path, fastInteractive)
@@ -5350,7 +5476,8 @@ class HostApiService(
         path: String,
         jsonBody: String?,
         timeoutSeconds: Long,
-        fastInteractive: Boolean = false
+        fastInteractive: Boolean = false,
+        isTranscriptCall: Boolean = false
     ): String =
         withContext(Dispatchers.IO) {
             val token = tokenProvider?.invoke() ?: Storage.getToken(context) ?: throw HostHttpException(401, "Missing token")
@@ -5383,6 +5510,12 @@ class HostApiService(
                 if (fastInteractive) {
                     activeInteractiveCalls.add(call)
                 }
+                if (isTranscriptCall) {
+                    activeTranscriptCalls.add(call)
+                }
+                val completionHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) runCatching { call.cancel() }
+                }
                 try {
                     return@withContext call.execute().use { resp ->
                         val bodyStr = resp.body?.string().orEmpty()
@@ -5409,8 +5542,12 @@ class HostApiService(
                     runCatching { dev.rokbot.nativeapp.TailcatManager.get().onRequestFailure(context) }
                     throw e
                 } finally {
+                    completionHandle?.dispose()
                     if (fastInteractive) {
                         activeInteractiveCalls.remove(call)
+                    }
+                    if (isTranscriptCall) {
+                        activeTranscriptCalls.remove(call)
                     }
                 }
             }
@@ -5458,6 +5595,10 @@ class HostApiService(
         URLEncoder.encode(value, StandardCharsets.UTF_8.name()).replace("+", "%20")
 
     companion object {
+        internal const val UPLOAD_CHUNK_READ_TIMEOUT_MS = 30_000L
+        internal const val UPLOAD_CHUNK_WRITE_TIMEOUT_MS = 60_000L
+        private const val SINGLE_CHUNK_WRITE_PROGRESS_WEIGHT = 0.85f
+
         internal fun isSafeToRetryOnTransportFailure(method: String, path: String, err: Throwable): Boolean {
             if (err is HostHttpException) return false
             if (err !is IOException) return false
