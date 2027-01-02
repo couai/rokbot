@@ -104,7 +104,7 @@ export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<b
     }
   }
 
-  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/review-model|\/memory(?:\/extract|\/settings)?|\/tool-permissions|\/voice-nudge|\/proactive-call|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
+  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/review-model|\/memory(?:\/extract|\/settings)?|\/tool-permissions|\/diagnostic-grant(?:\/revoke)?|\/voice-nudge|\/proactive-call|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
   if (agentSubMatch) {
     const agentId = decodeURIComponent(agentSubMatch[1]!);
     const sub = agentSubMatch[2] ?? '';
@@ -563,6 +563,10 @@ export async function handleLocalAgentsRoutes(ctx: LocalRouteContext): Promise<b
         );
         return true;
       }
+    }
+
+    if (sub === '/diagnostic-grant' || sub === '/diagnostic-grant/revoke') {
+      throw forbidden('Admin permission required to access or manage diagnostic grants');
     }
 
     if (sub === '/draft') {

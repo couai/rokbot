@@ -135,7 +135,7 @@ const DOMAIN_TOOL_PREDICATES: Record<Exclude<WorkerToolDomain, 'GENERAL'>, (name
     /^(?:WebSearch|WebFetch|browser_|oasis_|box_browser_|doc_extract|search_transcripts)/i.test(n) ||
     /(?:search|fetch|browse|web|url|link)/i.test(n),
   ADMIN_MCP: (n) =>
-    /^(?:mcp_|connector_|vault_|ListRoutines|InspectRoutine|CreateRoutine|UpdateRoutine|DeleteRoutine|SetRoutineEnabled|ListPlugins|ManagePlugin|request_connector_auth|proactive_schedule_hint|ListAgents|ListGroupBots|ReadGroupChat|HostSystemInfo)/i.test(
+    /^(?:mcp_|connector_|vault_|ListRoutines|InspectRoutine|CreateRoutine|UpdateRoutine|DeleteRoutine|SetRoutineEnabled|ListPlugins|ManagePlugin|request_connector_auth|proactive_schedule_hint|ListAgents|ListGroupBots|ReadGroupChat|HostSystemInfo|DiagnoseUsage|DiagnoseLatencyAndCache|DiagnoseSystemHealth)/i.test(
       n,
     ) ||
     /(?:routine|webhook|plugin|mcp|connector|calendar|mail|gmail|gcal|gdrive|gdocs|gsheets|outlook|notion|slack|linear|feishu|dingtalk|wecom|telegram|discord|github|jira|confluence|asana|airtable|sqlite)/i.test(

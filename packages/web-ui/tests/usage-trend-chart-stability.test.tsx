@@ -1,7 +1,12 @@
 import React from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { UsageStackedTrendChart, type UsageBucketLike } from '@/components/usage/UsageCharts';
+import {
+  StageWaterfallChart,
+  UsageStackedTrendChart,
+  type StageWaterfallItem,
+  type UsageBucketLike,
+} from '@/components/usage/UsageCharts';
 
 afterEach(() => {
   cleanup();
@@ -150,5 +155,60 @@ describe('UsageStackedTrendChart hover/scrub stability', () => {
     const tip = screen.getByTestId('usage-scrub-tooltip');
     expect(tip).toHaveTextContent('2026-12-28 02:00');
     expect(tip).toHaveTextContent('3,500 tok');
+  });
+
+  it('renders StageWaterfallChart distinguishing write-only cache from read-reported hit rate without showing 0%', () => {
+    const items: StageWaterfallItem[] = [
+      {
+        id: 'step-write-only',
+        scenario: 'chat',
+        model: 'claude-sonnet',
+        tokens: {
+          cacheRead: null,
+          cacheWrite: 1200,
+          cacheReadReported: false,
+          cacheWriteReported: true,
+          cacheHitRate: null,
+        },
+        stagesMs: {
+          promptAssemblyMs: 10,
+          firstEventMs: 80,
+          firstVisibleTextMs: 90,
+          ttftMs: 90,
+          reasoningMs: null,
+          generationMs: 120,
+          toolExecutionMs: null,
+          totalDurationMs: 210,
+        },
+      },
+      {
+        id: 'step-read-hit',
+        scenario: 'chat',
+        model: 'claude-sonnet',
+        tokens: {
+          cacheRead: 750,
+          cacheWrite: 0,
+          cacheReadReported: true,
+          cacheWriteReported: true,
+          cacheHitRate: 0.75,
+        },
+        stagesMs: {
+          promptAssemblyMs: 8,
+          firstEventMs: 40,
+          firstVisibleTextMs: 45,
+          ttftMs: 45,
+          reasoningMs: null,
+          generationMs: 80,
+          toolExecutionMs: null,
+          totalDurationMs: 125,
+        },
+      },
+    ];
+
+    render(<StageWaterfallChart items={items} lang="zh" />);
+    const chart = screen.getByTestId('diagnostics-waterfall-chart');
+    expect(chart).toHaveTextContent('R:— · W:1200');
+    expect(chart).toHaveTextContent('R:75%');
+    expect(chart).not.toHaveTextContent('R:0%');
   });
 });

@@ -224,6 +224,9 @@ export const ALWAYS_DEFERRED_UTILITY_TOOLS: ReadonlySet<string> = new Set([
   'ListPlugins',
   'ManagePlugin',
   'HostSystemInfo',
+  'DiagnoseUsage',
+  'DiagnoseLatencyAndCache',
+  'DiagnoseSystemHealth',
   'McpListResources',
   'McpReadResource',
   'McpListPrompts',
@@ -427,7 +430,7 @@ const BUILTIN_GROUP_PATTERNS: ReadonlyArray<{ group: string; pattern: RegExp }> 
   },
   {
     group: 'Agents, Skills & Plugins',
-    pattern: /^(?:(?:List|Create|Update|Delete)Agents?$|message_agent$|Update(?:Profile|Avatar)$|(?:Update|Delete|Propose)Skill(?:Update)?$|ListPlugins$|ManagePlugin$|request_connector_auth$|HostSystemInfo$)/,
+    pattern: /^(?:(?:List|Create|Update|Delete)Agents?$|message_agent$|Update(?:Profile|Avatar)$|(?:Update|Delete|Propose)Skill(?:Update)?$|ListPlugins$|ManagePlugin$|request_connector_auth$|HostSystemInfo$|Diagnose(?:Usage|LatencyAndCache|SystemHealth)$)/,
   },
   {
     group: 'Orchestration & Jobs',

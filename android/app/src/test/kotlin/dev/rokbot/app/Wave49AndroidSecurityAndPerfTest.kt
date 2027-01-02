@@ -371,11 +371,13 @@ class Wave49AndroidSecurityAndPerfTest {
         val db = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java)
             .allowMainThreadQueries()
             .build()
+        var repo: ChatRepository? = null
         try {
             val client = OkHttpClient()
             val api = HostApiService(context, client)
             val stream = HostEventStream(context, client) { null }
-            val repo = ChatRepository(context, api, stream, db)
+            val createdRepo = ChatRepository(context, api, stream, db)
+            repo = createdRepo
 
             val synthRef = AttachmentRef(
                 kind = "audio",
@@ -395,7 +397,7 @@ class Wave49AndroidSecurityAndPerfTest {
                 transcript = "Streaming speech",
                 estimatedFallbackMs = 8_000L,
                 isZh = false,
-                repository = repo
+                repository = createdRepo
             )
 
             val playing = AtomicBoolean(false)
@@ -460,6 +462,7 @@ class Wave49AndroidSecurityAndPerfTest {
             assertFalse(VoiceMemoPlaybackEngine.state.value.isPlaying)
         } finally {
             VoiceMemoPlaybackEngine.resetForTest()
+            repo?.closeBlockingForTest()
             db.close()
         }
     }

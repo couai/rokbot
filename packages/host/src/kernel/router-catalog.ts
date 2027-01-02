@@ -34,7 +34,11 @@ import {
   resolveActiveProviderCredentials,
   type ProviderRuntime,
 } from './router-credentials.js';
-import { configuredContextLimits, resolveEffectiveProfileEfforts } from './router-profiles.js';
+import {
+  configuredContextLimits,
+  resolveEffectiveContextWindow,
+  resolveEffectiveProfileEfforts,
+} from './router-profiles.js';
 
 type SyncedCatalogMap = Record<
   string,
@@ -862,6 +866,7 @@ export async function syncModelCatalog(
 export function listModelCatalog(db: HostDatabase, getSyncedCatalog: () => ReturnType<typeof readSyncedCatalog>) {
   const { config } = db.getModelConfigRow();
   const syncedCatalogs = getSyncedCatalog();
+  const provById = new Map(config.providers.map((prov) => [prov.id, prov]));
   const models: {
     id: string;
     efforts: EffortLevel[];
@@ -870,22 +875,42 @@ export function listModelCatalog(db: HostDatabase, getSyncedCatalog: () => Retur
     summaryThresholdTokens: number;
   }[] = config.profiles.map((p) => {
     const limits = configuredContextLimits(p);
-    const contextWindowTokens = limits.contextWindowTokens ?? 128_000;
+    const prov = provById.get(p.providerId);
+    const contextWindowTokens = resolveEffectiveContextWindow(p, prov, {
+      dataDir: db.dataDir,
+      syncedCatalogs,
+    });
+    const derivedSummary = prov?.defaultSummaryThresholdTokens ?? defaultAutoCompactionThreshold(contextWindowTokens);
+    const summaryThresholdTokens =
+      limits.summaryThresholdTokens === 0
+        ? 0
+        : prov?.modelSummaryThresholds?.[p.model] ?? limits.summaryThresholdTokens ?? derivedSummary;
     return {
       id: p.model,
       efforts: resolveEffectiveProfileEfforts(p, syncedCatalogs[p.providerId]?.models),
       source: 'provider' as const,
       contextWindowTokens,
-      summaryThresholdTokens: limits.summaryThresholdTokens ?? defaultAutoCompactionThreshold(contextWindowTokens),
+      summaryThresholdTokens,
     };
   });
   const syncedMap = db.getJsonScope<Record<string, string[]>>('model_catalog_synced', {});
   for (const [provId, ids] of Object.entries(syncedMap)) {
+    const prov = provById.get(provId);
     const syncedEntries = syncedCatalogs[provId]?.models;
     for (const id of ids) {
       if (!models.some((m) => m.id === id)) {
         const hit = Array.isArray(syncedEntries) ? syncedEntries.find((m) => m.id === id) : undefined;
-        const contextWindowTokens = hit?.contextWindowTokens ?? 128_000;
+        const contextWindowTokens =
+          prov?.modelContextWindows?.[id] ??
+          hit?.contextWindowTokens ??
+          prov?.defaultContextWindowTokens ??
+          resolveModelReference(id, {
+            dataDir: db.dataDir,
+            providerId: provId,
+            provider: prov,
+            syncedCatalogs,
+          }).contextWindowTokens ??
+          128_000;
         models.push({
           id,
           efforts: ['default', 'low', 'medium', 'high'],
@@ -903,7 +928,7 @@ export function listModelCatalog(db: HostDatabase, getSyncedCatalog: () => Retur
     contextWindowTokens: number;
   }[] = [
     { id: 'rokbot-demo-1', efforts: ['default', 'low', 'medium', 'high'], source: 'reference', contextWindowTokens: 128_000 },
-    { id: 'gpt-4.1', efforts: ['default', 'low', 'medium', 'high'], source: 'reference', contextWindowTokens: 128_000 },
+    { id: 'gpt-4.1', efforts: ['default', 'low', 'medium', 'high'], source: 'reference', contextWindowTokens: 1_047_576 },
     { id: 'claude-sonnet-4-20250514', efforts: ['default', 'low', 'medium', 'high'], source: 'reference', contextWindowTokens: 200_000 },
   ];
   for (const r of reference) {

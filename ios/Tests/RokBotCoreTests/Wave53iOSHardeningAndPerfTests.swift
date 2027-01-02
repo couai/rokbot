@@ -418,6 +418,7 @@ struct Wave53iOSHardeningAndPerfTests {
         let store2 = try PersistenceStore(databaseURL: nil)
         let secrets2 = InMemorySecretStore()
         let session2 = AppSessionViewModel(http: client2, secrets: secrets2, store: store2, tailcatRuntime: rt2)
+        await session2.bootstrap()
         try await session2.login(
             hostURLString: "http://rokbot-unit-test.invalid",
             username: "admin",

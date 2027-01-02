@@ -435,28 +435,34 @@ export class ToolResultPublisher {
     }
 
     if (execRes.fileAttachment) {
-      const fileEntry = this.deps.db.appendTranscriptEntry(agentId, {
-        kind: 'send-message',
-        id: `file-${uuid().slice(0, 12)}`,
-        streaming: false,
-        requestId,
-        ...(author ? { author } : {}),
-        message: {
-          type: 'file',
-          content: execRes.fileAttachment.caption ?? '',
-          attachments: [
-            {
-              kind: 'file',
-              path: execRes.fileAttachment.path,
-              fileName: execRes.fileAttachment.fileName,
-              mimeType: execRes.fileAttachment.mimeType,
-              sizeBytes: execRes.fileAttachment.sizeBytes,
-            },
-          ],
-        },
-        timestampMs: Date.now(),
-      });
-      this.deps.bus.publish('transcript', { type: 'appended', agentId, entry: fileEntry }, { ownerUserId, agentId });
+      const suppressDuplicateDocumentFile =
+        execRes.renderedCard?.cardType === 'document-card' &&
+        typeof execRes.renderedCard.data?.path === 'string' &&
+        execRes.renderedCard.data.path === execRes.fileAttachment.path;
+      if (!suppressDuplicateDocumentFile) {
+        const fileEntry = this.deps.db.appendTranscriptEntry(agentId, {
+          kind: 'send-message',
+          id: `file-${uuid().slice(0, 12)}`,
+          streaming: false,
+          requestId,
+          ...(author ? { author } : {}),
+          message: {
+            type: 'file',
+            content: execRes.fileAttachment.caption ?? '',
+            attachments: [
+              {
+                kind: 'file',
+                path: execRes.fileAttachment.path,
+                fileName: execRes.fileAttachment.fileName,
+                mimeType: execRes.fileAttachment.mimeType,
+                sizeBytes: execRes.fileAttachment.sizeBytes,
+              },
+            ],
+          },
+          timestampMs: Date.now(),
+        });
+        this.deps.bus.publish('transcript', { type: 'appended', agentId, entry: fileEntry }, { ownerUserId, agentId });
+      }
     }
 
     if (execRes.voiceAttachment) {

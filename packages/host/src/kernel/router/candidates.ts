@@ -7,7 +7,11 @@ import { DemoLlmProvider } from '../providers/demo.js';
 import { createProvider, type FetchLike, type LlmProvider, type ProviderConfig } from '../providers/index.js';
 import { clampSupportedEffort } from '../providers/model-policy.js';
 import { resolveActiveProviderCredentials, type ProviderRuntime } from '../router-credentials.js';
-import { configuredContextLimits, resolveEffectiveProfileEfforts } from '../router-profiles.js';
+import {
+  configuredContextLimits,
+  resolveEffectiveContextWindow,
+  resolveEffectiveProfileEfforts,
+} from '../router-profiles.js';
 import type { ResolvedCandidate, RouteState, TurnRouteSnapshot } from './types.js';
 
 export const SIDECAR_COOLDOWN_PREFIX = '\0sidecar:';
@@ -227,11 +231,17 @@ function buildBaseCandidates(
     const explicitMode = profile.contextMode === 'auto' || profile.contextMode === 'manual' ? profile.contextMode : undefined;
     const contextMode = effectiveContextMode(profile, compactionDefaults);
     const configuredLimits = configuredContextLimits(profile);
-    const baseCtx =
-      provCfg.modelContextWindows?.[profile.model] ??
-      configuredLimits.contextWindowTokens ??
-      provCfg.defaultContextWindowTokens ??
-      128_000;
+    const modelRef = resolveModelReference(profile.model, {
+      dataDir: ctx.db.dataDir,
+      providerId: provCfg.id,
+      provider: provCfg,
+      syncedCatalogs,
+    });
+    const baseCtx = resolveEffectiveContextWindow(profile, provCfg, {
+      dataDir: ctx.db.dataDir,
+      syncedCatalogs,
+      ref: modelRef,
+    });
     // One global threshold serves every inheriting profile, so it can exceed a smaller profile's
     // window; clamp it like patchModelProfile does or compaction could never trigger for that model.
     const globalRaw = explicitMode ? undefined : compactionDefaults?.thresholdTokens;
@@ -271,12 +281,7 @@ function buildBaseCandidates(
     const refInputModalities =
       syncedHit && Array.isArray(syncedHit.inputModalities) && syncedHit.inputModalities.length > 0
         ? syncedHit.inputModalities
-        : resolveModelReference(profile.model, {
-            dataDir: ctx.db.dataDir,
-            providerId: provCfg.id,
-            provider: provCfg,
-            syncedCatalogs,
-          }).inputModalities;
+        : modelRef.inputModalities;
     const inferredVision: ModelVisionCapability =
       useDemo || provCfg.baseUrl === 'demo://local'
         ? 'unsupported'

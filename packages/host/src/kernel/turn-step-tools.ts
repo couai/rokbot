@@ -17,6 +17,7 @@ interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | '
   modelSupportsVision: boolean;
   proactiveTurn?: boolean;
   role?: PromptRole;
+  scenario?: string;
   automationRun?: AutomationRunContext;
   approvalExpiredFallback?: boolean;
   offeredToolNames: ReadonlySet<string>;
@@ -64,6 +65,7 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
       modelSupportsVision: context.modelSupportsVision,
       proactiveTurn: context.proactiveTurn,
       ...(context.role ? { role: context.role } : {}),
+      ...(context.scenario ? { scenario: context.scenario } : {}),
       automationRun: context.automationRun,
       approvalExpiredFallback: context.approvalExpiredFallback,
       ...(activeModel ? { activeModel } : {}),

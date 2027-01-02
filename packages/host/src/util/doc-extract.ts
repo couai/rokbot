@@ -1659,23 +1659,91 @@ function lookupFontScope(scope: FontScope | null, name: string): FontEntry | nul
 
 interface PdfTextFontContext {
   currentFont?: string;
+  currentFontSize?: number;
   getCMap: (fontName: string) => PdfToUnicodeCMap | null;
 }
 
-function collectPdfTextOperatorsFromBlock(block: string, out: string[], fontCtx?: PdfTextFontContext): void {
-  // Preserve exact reading order across nested `((...)) Tj`, `'`, `"`, `<hex> Tj`, `[...] TJ`, `/Font size Tf`, and inline `%` comments
+interface PdfTextLineState {
+  lastY?: number;
+  lastX?: number;
+  lastFontSize?: number;
+  pendingSpace?: boolean;
+}
+
+function collectPdfTextOperatorsFromBlock(
+  block: string,
+  out: string[],
+  fontCtx?: PdfTextFontContext,
+  lineState?: PdfTextLineState,
+): void {
+  // Preserve exact reading order across nested `((...)) Tj`, `'`, `"`, `<hex> Tj`, `[...] TJ`, `/Font size Tf`, `Tm`/`Td`/`TD`/`T*`, and inline `%` comments
   const n = block.length;
   let i = 0;
+  const tmState: { hasTm: boolean; x: number; y: number } = { hasTm: false, x: 0, y: 0 };
+  const recentNums: number[] = [];
+  const isPdfDelim = (ch: number) =>
+    ch <= 0x20 || ch === 0x28 || ch === 0x29 || ch === 0x3c || ch === 0x3e || ch === 0x5b || ch === 0x5d || ch === 0x7b || ch === 0x7d || ch === 0x2f || ch === 0x25;
   const isOpBoundary = (pos: number) =>
     pos >= n || block.charCodeAt(pos) <= 0x20 || block[pos] === '/' || block[pos] === '(' || block[pos] === '[' || block[pos] === '<' || block[pos] === '%';
   const activeCMap = () => (fontCtx?.currentFont ? fontCtx.getCMap(fontCtx.currentFont) : null);
-  const matchShowTextOp = (pos: number): number | null => {
-    if (block.startsWith('Tj', pos) && isOpBoundary(pos + 2)) return pos + 2;
-    if ((block[pos] === "'" || block[pos] === '"') && isOpBoundary(pos + 1)) return pos + 1;
+  const matchShowTextOp = (pos: number): { end: number; isLineBreakOp: boolean } | null => {
+    if (block.startsWith('Tj', pos) && isOpBoundary(pos + 2)) return { end: pos + 2, isLineBreakOp: false };
+    if ((block[pos] === "'" || block[pos] === '"') && isOpBoundary(pos + 1)) return { end: pos + 1, isLineBreakOp: true };
     return null;
+  };
+  const resetLine = () => {
+    if (!lineState) return;
+    lineState.lastY = undefined;
+    lineState.lastX = undefined;
+    lineState.pendingSpace = false;
+  };
+  const emitTextPiece = (decoded: string, isLineBreakOp: boolean) => {
+    if (isLineBreakOp) {
+      tmState.hasTm = false;
+      resetLine();
+    }
+    const trimmed = decoded.trim();
+    if (trimmed.length === 0) {
+      if (tmState.hasTm && lineState && lineState.lastY !== undefined) {
+        const tol = Math.max(1.5, (fontCtx?.currentFontSize ?? lineState.lastFontSize ?? 12) * 0.2);
+        if (Math.abs(tmState.y - lineState.lastY) <= tol) {
+          lineState.pendingSpace = true;
+          lineState.lastX = tmState.x;
+        }
+      }
+      return;
+    }
+    const hasLeadingWs = /^\s/.test(decoded);
+    const hasTrailingWs = /\s$/.test(decoded);
+    if (tmState.hasTm && lineState) {
+      const fontSize = fontCtx?.currentFontSize ?? lineState.lastFontSize ?? 12;
+      const tol = Math.max(1.5, fontSize * 0.2);
+      if (out.length > 0 && lineState.lastY !== undefined && Math.abs(tmState.y - lineState.lastY) <= tol) {
+        const dx = lineState.lastX !== undefined ? tmState.x - lineState.lastX : 0;
+        const needSpace = Boolean(lineState.pendingSpace || hasLeadingWs || dx > Math.max(8, fontSize * 1.8));
+        out[out.length - 1] = out[out.length - 1]! + (needSpace ? ' ' : '') + trimmed;
+        lineState.lastX = tmState.x;
+        lineState.lastY = tmState.y;
+        lineState.lastFontSize = fontSize;
+        lineState.pendingSpace = hasTrailingWs;
+        return;
+      }
+      out.push(trimmed);
+      lineState.lastY = tmState.y;
+      lineState.lastX = tmState.x;
+      lineState.lastFontSize = fontSize;
+      lineState.pendingSpace = hasTrailingWs;
+      return;
+    }
+    out.push(trimmed);
+    resetLine();
   };
   while (i < n) {
     const c = block.charCodeAt(i);
+    if (c <= 0x20) {
+      i++;
+      continue;
+    }
     if (c === 0x25 /* % */) {
       while (i < n && block.charCodeAt(i) !== 0x0a && block.charCodeAt(i) !== 0x0d) i++;
       continue;
@@ -1684,7 +1752,7 @@ function collectPdfTextOperatorsFromBlock(block: string, out: string[], fontCtx?
       let nameEnd = i + 1;
       while (nameEnd < n) {
         const nc = block.charCodeAt(nameEnd);
-        if (nc <= 0x20 || nc === 0x28 || nc === 0x29 || nc === 0x3c || nc === 0x3e || nc === 0x5b || nc === 0x5d || nc === 0x7b || nc === 0x7d || nc === 0x2f || nc === 0x25) break;
+        if (isPdfDelim(nc)) break;
         nameEnd++;
       }
       if (nameEnd > i + 1) {
@@ -1695,10 +1763,14 @@ function collectPdfTextOperatorsFromBlock(block: string, out: string[], fontCtx?
           if ((dc >= 0x30 && dc <= 0x39) || dc === 0x2e || dc === 0x2d || dc === 0x2b) p++;
           else break;
         }
-        if (p > numStart) {
-          p = skipPdfInlineWsAndComments(block, p);
+        const numEnd = p;
+        if (numEnd > numStart) {
+          p = skipPdfInlineWsAndComments(block, numEnd);
           if (block.startsWith('Tf', p) && isOpBoundary(p + 2)) {
             fontCtx.currentFont = decodePdfName(block.slice(i + 1, nameEnd));
+            const fsVal = Number(block.slice(numStart, numEnd));
+            if (Number.isFinite(fsVal) && fsVal > 0) fontCtx.currentFontSize = fsVal;
+            recentNums.length = 0;
             i = p + 2;
             continue;
           }
@@ -1714,14 +1786,14 @@ function collectPdfTextOperatorsFromBlock(block: string, out: string[], fontCtx?
         continue;
       }
       const p = skipPdfInlineWsAndComments(block, gt + 1);
-      const afterOp = matchShowTextOp(p);
-      if (afterOp !== null) {
+      const op = matchShowTextOp(p);
+      if (op !== null) {
         const decoded = decodePdfHexString(block.slice(i + 1, gt), activeCMap());
         if (decoded && !hasInvalidExtractedControlChars(decoded)) {
-          const t = decoded.trim();
-          if (t) out.push(t);
+          emitTextPiece(decoded, op.isLineBreakOp);
         }
-        i = afterOp;
+        recentNums.length = 0;
+        i = op.end;
         continue;
       }
       i = gt + 1;
@@ -1734,14 +1806,14 @@ function collectPdfTextOperatorsFromBlock(block: string, out: string[], fontCtx?
         continue;
       }
       const p = skipPdfInlineWsAndComments(block, lit.nextIdx);
-      const afterOp = matchShowTextOp(p);
-      if (afterOp !== null) {
+      const op = matchShowTextOp(p);
+      if (op !== null) {
         const raw = decodePdfLiteralText(lit.literal, activeCMap());
         if (raw && !hasInvalidExtractedControlChars(raw)) {
-          const t = raw.trim();
-          if (t) out.push(t);
+          emitTextPiece(raw, op.isLineBreakOp);
         }
-        i = afterOp;
+        recentNums.length = 0;
+        i = op.end;
         continue;
       }
       i = lit.nextIdx;
@@ -1809,11 +1881,54 @@ function collectPdfTextOperatorsFromBlock(block: string, out: string[], fontCtx?
       }
       p = skipPdfInlineWsAndComments(block, p);
       if (block.startsWith('TJ', p) && isOpBoundary(p + 2)) {
-        const joined = pieces.join('').trim();
-        if (joined) out.push(joined);
+        const joined = pieces.join('');
+        if (joined) emitTextPiece(joined, false);
+        recentNums.length = 0;
         i = p + 2;
         continue;
       }
+      i = p;
+      continue;
+    }
+    if (c === 0x2d /* - */ || c === 0x2b /* + */ || (c >= 0x30 && c <= 0x39) || c === 0x2e /* . */) {
+      const numStart = i;
+      let p = i + 1;
+      while (p < n) {
+        const dc = block.charCodeAt(p);
+        if ((dc >= 0x30 && dc <= 0x39) || dc === 0x2e) p++;
+        else break;
+      }
+      if (p >= n || isPdfDelim(block.charCodeAt(p))) {
+        const val = Number(block.slice(numStart, p));
+        if (Number.isFinite(val)) {
+          if (recentNums.length >= 6) recentNums.shift();
+          recentNums.push(val);
+        }
+        i = p;
+        continue;
+      }
+    }
+    if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x27 || c === 0x22) {
+      const wordStart = i;
+      let p = i + 1;
+      while (p < n && !isPdfDelim(block.charCodeAt(p))) p++;
+      const opWord = block.slice(wordStart, p);
+      if (opWord === 'Tm' && recentNums.length >= 6) {
+        tmState.hasTm = true;
+        tmState.x = recentNums[recentNums.length - 2]!;
+        tmState.y = recentNums[recentNums.length - 1]!;
+      } else if (opWord === 'Td' || opWord === 'TD') {
+        if (recentNums.length >= 2 && tmState.hasTm) {
+          tmState.x += recentNums[recentNums.length - 2]!;
+          tmState.y += recentNums[recentNums.length - 1]!;
+        } else {
+          tmState.hasTm = false;
+        }
+      } else if (opWord === 'T*') {
+        tmState.hasTm = false;
+        resetLine();
+      }
+      recentNums.length = 0;
       i = p;
       continue;
     }
@@ -2765,9 +2880,29 @@ function extractPdfTextWithMeta(
     return cmap;
   };
 
+  const lineState: PdfTextLineState = {};
   const appendBlock = (block: string, fontCtx?: PdfTextFontContext): boolean => {
     const startIdx = snippets.length;
-    collectPdfTextOperatorsFromBlock(block, snippets, fontCtx);
+    const prevLastLen = startIdx > 0 ? snippets[startIdx - 1]!.length : 0;
+    collectPdfTextOperatorsFromBlock(block, snippets, fontCtx, lineState);
+    if (startIdx > 0 && snippets[startIdx - 1]!.length > prevLastLen) {
+      const deltaLen = snippets[startIdx - 1]!.length - prevLastLen;
+      const remaining = maxChars - collectedChars;
+      if (remaining <= 0) {
+        snippets[startIdx - 1] = snippets[startIdx - 1]!.slice(0, prevLastLen);
+        snippets.length = startIdx;
+        inflateBudget.hitLimit = true;
+        return false;
+      }
+      if (deltaLen > remaining) {
+        snippets[startIdx - 1] = snippets[startIdx - 1]!.slice(0, prevLastLen + remaining);
+        snippets.length = startIdx;
+        collectedChars += remaining;
+        inflateBudget.hitLimit = true;
+        return false;
+      }
+      collectedChars += deltaLen;
+    }
     for (let k = startIdx; k < snippets.length; k++) {
       const remaining = maxChars - collectedChars;
       if (remaining <= 0) {
@@ -3088,6 +3223,9 @@ function extractPdfTextWithMeta(
       }
       btState.inBt = false;
       btState.pendingDoName = undefined;
+      lineState.lastY = undefined;
+      lineState.lastX = undefined;
+      lineState.pendingSpace = false;
     }
     lastPageId = pageId;
     if (!processStream(streamIdx, xObjScope, fontScope, 0, false).ok) break;
@@ -3099,6 +3237,9 @@ function extractPdfTextWithMeta(
 
   // 2) Only scan uncompressed top-level BT..ET blocks when no object streams existed at all
   if (snippets.length === 0 && parsedStreams.length === 0) {
+    lineState.lastY = undefined;
+    lineState.lastX = undefined;
+    lineState.pendingSpace = false;
     for (const seg of extractPdfContentSegments(latin, btState, false)) {
       if (seg.kind === 'bt' && !appendBlock(seg.block)) break;
     }

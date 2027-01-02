@@ -1751,8 +1751,10 @@ const ImageFanPileInner: React.FC<{
                   src={src}
                   alt={img.name}
                   decoding="async"
+                  draggable={false}
+                  style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
                   onError={() => handleFanImageError(imgIdx)}
-                  className="w-full h-full object-cover"
+                  className="w-full h-full object-cover pointer-events-none select-none"
                 />
               ) : (
                 <div className="w-full h-full rok-shimmer" />
@@ -1857,8 +1859,10 @@ const ImageFanPileInner: React.FC<{
                     src={src}
                     alt={img.name}
                     decoding="async"
+                    draggable={false}
+                    style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
                     onError={() => handleFanImageError(idx)}
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover pointer-events-none select-none"
                   />
                 ) : (
                   <div className="w-full h-full rok-shimmer" />

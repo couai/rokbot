@@ -70,10 +70,24 @@ describe('issue #507 Bug 7: compact Chinese base prompt, upgrade-resilient overr
       'NO_REPLY',
       'kickstart: false',
       'draft-message',
+      'summary',
+      'comparison',
+      'steps',
+      'callout',
+      'bento',
+      'html-card',
+      'Shadow DOM',
+      'Oasis',
       'spotlight',
       'Auto-review',
     ]) {
       expect(zhParent, `missing marker ${marker}`).toContain(marker);
+    }
+
+    const enParent = buildBasePromptForRole('parent', undefined, { locale: 'en' });
+    expect(Buffer.byteLength(enParent, 'utf8')).toBeLessThanOrEqual(9_500);
+    for (const marker of ['summary', 'comparison', 'steps', 'callout', 'bento', 'html-card', 'render_card', 'canvas_create']) {
+      expect(enParent, `missing EN marker ${marker}`).toContain(marker);
     }
 
     const zhUiDirective = buildRokBotAppUiDirective(undefined, { locale: 'zh' });

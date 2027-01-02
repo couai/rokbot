@@ -8,6 +8,13 @@ import { uuid } from '../../util/ids.js';
 import { makeDemoPng } from '../../util/png.js';
 import { buildRokBotAppUiDirective, formatLocalTimestamp, isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID, type PromptLocale, type PromptRole } from '../prompt-assembler.js';
 import { computeBoxAttachmentPath } from '../attachment-paths.js';
+import {
+  MAX_HTML_CARD_BYTES,
+  canonicalizeRenderCardType,
+  captureHtmlCardSnapshotWithOasis,
+  detectInteractiveHtml,
+} from '../card-renderer.js';
+import type { OasisClientConfig } from '../oasis-browser.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
 
 export async function execContentSubagentsTool(
@@ -86,39 +93,88 @@ export async function execContentSubagentsTool(
   }
 
   if (toolName === 'render_card') {
-    const RENDER_CARD_ALIASES: Record<string, string> = {
-      stock: 'finance-quote',
-      stock_quote: 'finance-quote',
-      portfolio: 'finance-holdings',
-      holdings: 'finance-holdings',
-      travel: 'places',
-      place: 'places',
-      flight: 'flights',
-      hotel: 'hotels',
-      rental_car: 'rental-cars',
-      'rental-car': 'rental-cars',
-      x_post: 'x-post',
-      calendar: 'calendar-event',
-      draft_message: 'draft-message',
-      mcp_app: 'mcp-app',
-    };
     const rawCardType = String(args.cardType ?? 'mcp-app').trim() || 'mcp-app';
-    const cardType = RENDER_CARD_ALIASES[rawCardType.toLowerCase()] ?? rawCardType;
+    const cardType = canonicalizeRenderCardType(rawCardType);
     const data =
       args.data && typeof args.data === 'object' && !Array.isArray(args.data)
         ? (args.data as Record<string, unknown>)
         : {};
+    const nextData: Record<string, unknown> = { ...data };
     const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
     const subtitle = typeof args.subtitle === 'string' && args.subtitle.trim() ? args.subtitle.trim() : undefined;
     const summary = typeof args.summary === 'string' && args.summary.trim() ? args.summary.trim() : undefined;
+
+    if (
+      (cardType === 'html-card' || cardType === 'mcp-app') &&
+      typeof nextData.html === 'string' &&
+      nextData.html.trim().length > 0
+    ) {
+      const htmlBytes = Buffer.byteLength(nextData.html, 'utf8');
+      if (htmlBytes > MAX_HTML_CARD_BYTES) {
+        return {
+          output: {
+            ok: false,
+            error: `HTML card payload exceeds maximum size (${htmlBytes} bytes > ${MAX_HTML_CARD_BYTES} bytes)`,
+          },
+          isError: true,
+        };
+      }
+      const interactive =
+        typeof nextData.interactive === 'boolean'
+          ? nextData.interactive
+          : nextData.mode === 'static'
+            ? false
+            : nextData.mode === 'interactive'
+              ? true
+              : detectInteractiveHtml(nextData.html);
+      nextData.interactive = interactive;
+      nextData.mode = interactive ? 'interactive' : 'static';
+
+      if (
+        nextData.skipSnapshot !== true &&
+        !nextData.previewImagePath &&
+        !nextData.previewImageUrl
+      ) {
+        const oasisCfg: OasisClientConfig = {
+          ...(hooks.fetchImpl ? { fetchImpl: hooks.fetchImpl as unknown as typeof fetch } : {}),
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        };
+        const snap = await captureHtmlCardSnapshotWithOasis({
+          runner,
+          convId,
+          userId,
+          html: nextData.html,
+          title: typeof nextData.title === 'string' ? nextData.title : title,
+          width: typeof nextData.width === 'number' ? nextData.width : undefined,
+          height: typeof nextData.height === 'number' ? nextData.height : undefined,
+          theme: nextData.theme === 'dark' ? 'dark' : 'light',
+          oasisCfg,
+        });
+        if (snap) {
+          nextData.previewImagePath = snap.previewImagePath;
+          nextData.previewWidth = snap.previewWidth;
+          nextData.previewHeight = snap.previewHeight;
+          nextData.snapshotEngine = snap.snapshotEngine;
+        }
+      }
+    }
+
     return {
-      output: { ok: true, rendered: true, cardType },
+      output: {
+        ok: true,
+        rendered: true,
+        cardType,
+        ...(typeof nextData.mode === 'string' ? { mode: nextData.mode } : {}),
+        ...(typeof nextData.previewImagePath === 'string'
+          ? { hasSnapshot: true, snapshotEngine: nextData.snapshotEngine ?? 'oasis' }
+          : {}),
+      },
       renderedCard: {
         cardType,
         ...(title ? { title } : {}),
         ...(subtitle ? { subtitle } : {}),
         ...(summary ? { summary } : {}),
-        data,
+        data: nextData,
       },
     };
   }

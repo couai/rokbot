@@ -1,7 +1,7 @@
 import { getAllCascadeTrajectories, normalizeConversationItem, type AgyConversationSummary } from './conversations.js';
 import { clipText, compactSummary } from './formatting.js';
 import { listAgyProjects } from './projects.js';
-import { callConnectRpc } from './transport.js';
+import { callConnectRpc, type AgyRpcEndpoint } from './transport.js';
 import { DEFAULT_AGY_MOUNT_PREFIX } from './upstream.js';
 
 export interface AgyPendingInteraction {
@@ -69,7 +69,7 @@ function summarizeInteraction(step: Record<string, unknown>): string {
 }
 
 export async function getAgyConversationDetail(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   conversationId: string,
   opts: {
     maxMessages?: number;

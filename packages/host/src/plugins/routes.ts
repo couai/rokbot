@@ -13,7 +13,8 @@ import {
   resolveAgyTarget,
   type AgyRuntimeContext,
 } from './agy-remote.js';
-import { listAgyProjects } from './agy-remote-client.js';
+import { createTargetRpc } from './agy-remote/target-rpc.js';
+import { listAgyProjectsWithRpc } from './agy-remote-client.js';
 import {
   CODING_WORKBENCH_MOUNT_PREFIX,
   CODING_WORKBENCH_PLUGIN_ID,
@@ -314,11 +315,11 @@ export async function handlePluginRoutes(
     let projects: unknown[] = [];
     if (health.online && health.hubOnline) {
       const target = await resolveAgyTarget(config, deps.agyRuntime, auth.user.id, undefined, {
-        preferDirectHttp: true,
         userRole: auth.user.role,
       });
-      if (target?.kind === 'http') {
-        projects = await listAgyProjects(target.url, { mountPrefix: AGY_REMOTE_MOUNT_PREFIX }).catch(() => []);
+      if (target) {
+        const rpc = createTargetRpc(target, deps.agyRuntime?.tunnelHub);
+        projects = await listAgyProjectsWithRpc(rpc, { mountPrefix: AGY_REMOTE_MOUNT_PREFIX }).catch(() => []);
       }
     }
     const trig = engine.getTriggerEngine();

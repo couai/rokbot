@@ -1038,6 +1038,8 @@ const SizedStreamImage: React.FC<{
             width={knownDims?.w}
             height={knownDims?.h}
             decoding="async"
+            draggable={false}
+            style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
             onLoad={(e) => handleReady(e.currentTarget)}
             className={
               box
@@ -1469,14 +1471,16 @@ const AttachmentImageInner: React.FC<{
           width={knownDims?.w}
           height={knownDims?.h}
           decoding="async"
+          draggable={false}
+          style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
           onLoad={(e) => handleImageReady(e.currentTarget)}
           onError={handleImageError}
           className={
             placeholderBox
-              ? `w-full h-full max-w-full object-contain block transition-opacity duration-150 group-hover/img:scale-[1.01] ${
+              ? `w-full h-full max-w-full object-contain block pointer-events-none select-none transition-opacity duration-150 group-hover/img:scale-[1.01] ${
                   loaded ? 'opacity-100' : 'opacity-0'
                 }`
-              : `w-auto h-auto max-w-full max-h-[340px] sm:max-h-[380px] min-w-0 min-h-0 object-contain block transition-opacity duration-150 group-hover/img:scale-[1.01] ${
+              : `w-auto h-auto max-w-full max-h-[340px] sm:max-h-[380px] min-w-0 min-h-0 object-contain block pointer-events-none select-none transition-opacity duration-150 group-hover/img:scale-[1.01] ${
                   loaded ? 'opacity-100' : 'opacity-0 absolute inset-0'
                 }`
           }
@@ -2410,6 +2414,8 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
           subtitle={rawCard.subtitle}
           summary={rawCard.summary}
           data={rawCard.data ?? rawCard.payload ?? {}}
+          agentId={agentId}
+          cardKey={entry.id || `card-${rawCard.cardType || 'generic'}`}
         />
       </div>
     );
@@ -3734,11 +3740,19 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     swipeStartRef.current = { x: e.clientX, y: e.clientY, locked: null };
     const cx = e.clientX;
     const cy = e.clientY;
+    const capEl =
+      e.target instanceof HTMLElement
+        ? (e.target.closest('[data-caption-entry-id]') as HTMLElement | null)
+        : null;
+    const captionOverride =
+      capEl?.dataset.captionText && capEl.dataset.captionEntryId
+        ? { text: capEl.dataset.captionText, entryId: capEl.dataset.captionEntryId }
+        : undefined;
     clearLongPress();
     longPressTimerRef.current = setTimeout(() => {
       longPressTimerRef.current = null;
       swipeStartRef.current = null;
-      openContextMenu(pointAnchor(cx, cy), isUser ? 'end' : 'start');
+      openContextMenu(pointAnchor(cx, cy), isUser ? 'end' : 'start', false, captionOverride);
     }, 320);
   };
 
@@ -3820,6 +3834,8 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     return (
       <div
         data-testid={opts?.testId ?? 'media-caption-below'}
+        data-caption-entry-id={capEntryId}
+        data-caption-text={trimmed}
         onContextMenu={(e) => {
           if (multiSelectMode) return;
           e.preventDefault();

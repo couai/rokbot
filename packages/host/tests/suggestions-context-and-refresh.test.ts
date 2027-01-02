@@ -6,13 +6,24 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHostServer } from '../src/server/app.js';
 import {
   MAX_SUGGESTIONS_CACHE_ENTRIES,
+  buildSmartCompletion,
+  dedupeDiverseSuggestions,
+  extractSuggestionContext,
   getSuggestionsCacheEntry,
   lastAgentSuggestionsCache,
+  normalizeCompletionSuffix,
   parseSuggestionArray,
   sanitizeUserVoiceText,
   setSuggestionsCacheEntry,
   suggestionsMemoryCache,
 } from '../src/server/routes/local/helpers.js';
+import {
+  SuggestionLlmScheduler,
+  SuggestionSchedulerError,
+  getSuggestionScheduler,
+  setSuggestionSchedulerForTesting,
+} from '../src/server/routes/local/suggestion-scheduler.js';
+import { sidecarCooldownKey } from '../src/kernel/router/candidates.js';
 
 const tmpDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -658,5 +669,519 @@ describe('Suggestions context tracking, quote hashing, prefetch dedupe, and refr
     expect(((await putRes.json()) as Record<string, any>).runningChipsEnabled).toBe(false);
     const sugRes = await postSug({ agentId: 'main', locale: 'en' });
     expect(sugRes.json.runningChipsEnabled).toBe(false);
+  });
+
+  it('passes conversation context to /local/suggestions/complete, strips echoed draft prefix, works with aiEnabled=false, and never returns hardcoded "，并列出关键结论" fallback', async () => {
+    let failModel = false;
+    const { server, token, mockLlm } = await setupServerWithMockLlm((body) => {
+      if (failModel) throw new Error('upstream 429');
+      const userPrompt = body.messages.find((m) => m.role === 'user')?.content ?? '';
+      if (userPrompt.includes('帮我查看')) {
+        // Simulate model echoing the draft prefix and wrapping in quotes
+        return '"帮我查看一下 staging 部署日志"';
+      }
+      return ' and summarize the root cause';
+    });
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+
+    server.db.appendTranscriptEntry('main', {
+      id: 'c-u1',
+      kind: 'message',
+      role: 'user',
+      content: 'Why did the staging release stall?',
+      timestampMs: 1000,
+    });
+    server.db.appendTranscriptEntry('main', {
+      id: 'c-a1',
+      kind: 'message',
+      role: 'assistant',
+      content: 'Container healthcheck timed out on port 8080.',
+      timestampMs: 1200,
+    });
+
+    // Independent completion toggle works even when aiEnabled=false
+    await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ enabled: true, aiEnabled: false, completionEnabled: true }),
+    });
+
+    const okRes = await fetch(`${server.url}/local/suggestions/complete`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', text: '帮我查看', locale: 'zh-CN' }),
+    });
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as Record<string, any>;
+    expect(okJson.enabled).toBe(true);
+    expect(okJson.source).toBe('model');
+    expect(okJson.completion).toBe('一下 staging 部署日志');
+    const capturedUser = mockLlm.captured[0]!.messages.find((m) => m.role === 'user')!.content;
+    expect(capturedUser).toContain('Container healthcheck timed out on port 8080.');
+
+    // Long draft (>200 chars) still completes cleanly without rejecting valid suffix
+    const longDraft = `${'检查'.repeat(110)}当前`;
+    const longRes = await fetch(`${server.url}/local/suggestions/complete`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', text: longDraft, locale: 'zh-CN' }),
+    });
+    const longJson = (await longRes.json()) as Record<string, any>;
+    expect(longJson.source).toBe('model');
+    expect(longJson.completion).toBe(' and summarize the root cause');
+
+    // Dedicated suggestion route works even when main bot is busy; when saturated via concurrencyLimit=1, yields cleanly
+    server.db.updateAgentFields('main', { isRunning: true });
+    const busyModelRes = await fetch(`${server.url}/local/suggestions/complete`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', text: '请帮我核对', locale: 'zh-CN' }),
+    });
+    const busyModelJson = (await busyModelRes.json()) as Record<string, any>;
+    expect(busyModelJson.source).toBe('model');
+    expect(busyModelJson.completion).toBe(' and summarize the root cause');
+
+    // Genuine saturation (concurrencyLimit=1 while main turn active) -> fast local fallback without hardcoded suffix
+    const admin = server.db.getUserByUsername('admin')!;
+    server.db.setUserQuota(admin.id, { concurrencyLimit: 1 });
+    const saturatedRes = await fetch(`${server.url}/local/suggestions/complete`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', text: '请帮我核对', locale: 'zh-CN' }),
+    });
+    const saturatedJson = (await saturatedRes.json()) as Record<string, any>;
+    expect(saturatedJson.source).toBe('busy');
+    expect(saturatedJson.completion).toBe('');
+    expect(saturatedJson.completion).not.toContain('，并列出关键结论');
+    server.db.setUserQuota(admin.id, { concurrencyLimit: null });
+    server.db.updateAgentFields('main', { isRunning: false });
+
+    // Model error returns source='model-error' and empty completion (never hardcoded fallback)
+    failModel = true;
+    const errRes = await fetch(`${server.url}/local/suggestions/complete`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', text: '再确认一下', locale: 'zh-CN' }),
+    });
+    const errJson = (await errRes.json()) as Record<string, any>;
+    expect(errJson.source).toBe('model-error');
+    expect(errJson.completion).toBe('');
+    expect(errJson.completion).not.toContain('，并列出关键结论');
+
+    // Direct helper & demo-mode server also never return hardcoded "，并列出关键结论"
+    expect(buildSmartCompletion('再确认一下', 'zh-CN', [], true)).toEqual({ completion: '', source: 'empty' });
+    expect(buildSmartCompletion('Check status', 'en', [], true)).toEqual({ completion: '', source: 'empty' });
+    expect(normalizeCompletionSuffix('hel', 'lo world')).toBe('lo world');
+  });
+
+  it('supports draft-aware real-time /local/suggestions with context, diversity dedupe, cache isolation, and clean busy/error fallback', async () => {
+    let failModel = false;
+    const { server, token, mockLlm, postSug } = await setupServerWithMockLlm((body, callIdx) => {
+      if (failModel) throw new Error('upstream unavailable');
+      const userPrompt = body.messages.find((m) => m.role === 'user')?.content ?? '';
+      if (userPrompt.includes('帮我查')) {
+        return JSON.stringify([
+          '帮我查', // exact draft -> must be filtered
+          '我可以帮你查一下日志', // assistant offer -> must be filtered
+          '帮我查一下最近的错误日志',
+          '帮我查一下最近的错误日志。', // punctuation duplicate -> must be deduped
+          '帮我查一下部署流水线状态',
+          '帮我查一下依赖版本变更',
+        ]);
+      }
+      return JSON.stringify([`Empty A-${callIdx}`, `Empty B-${callIdx}`, `Empty C-${callIdx}`]);
+    });
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+
+    server.db.appendTranscriptEntry('main', {
+      id: 'd-a1',
+      kind: 'message',
+      role: 'assistant',
+      content: 'API latency increased after v0.3.15 rollout.',
+      timestampMs: 2000,
+    });
+
+    // Empty-draft call populates empty cache independently
+    const emptyRes = await postSug({ agentId: 'main', locale: 'zh-CN' });
+    expect(emptyRes.status).toBe(200);
+    expect(emptyRes.json.aiSuggestions).toEqual(['Empty A-1', 'Empty B-1', 'Empty C-1']);
+
+    // Draft-aware real-time call uses draft + context and deduplicates diverse options
+    const draftRes = await postSug({ agentId: 'main', locale: 'zh-CN', draft: '帮我查' });
+    expect(draftRes.status).toBe(200);
+    expect(draftRes.json.source).toBe('model');
+    expect(draftRes.json.draft).toBe('帮我查');
+    expect(draftRes.json.completionEnabled).toBe(true);
+    expect(draftRes.json.aiSuggestions).toEqual([
+      '帮我查一下最近的错误日志',
+      '帮我查一下部署流水线状态',
+      '帮我查一下依赖版本变更',
+    ]);
+    const promptSent = mockLlm.captured[1]!.messages.find((m) => m.role === 'user')!.content;
+    expect(promptSent).toContain('API latency increased after v0.3.15 rollout.');
+    expect(promptSent).toContain('帮我查');
+
+    // Empty-draft cache remains intact and isolated from draft cache
+    const emptyAgain = await postSug({ agentId: 'main', locale: 'zh-CN' });
+    expect(emptyAgain.json.cached).toBe(true);
+    expect(emptyAgain.json.aiSuggestions).toEqual(['Empty A-1', 'Empty B-1', 'Empty C-1']);
+
+    // Decoupled draft suggestions succeed while main bot is busy when capacity exists; saturate cleanly when concurrencyLimit=1
+    await fetch(`${server.url}/local/suggestions/feedback`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', action: 'tap', text: '帮我排查端口冲突' }),
+    });
+    server.db.updateAgentFields('main', { isRunning: true });
+    const busyDraftOk = await postSug({ agentId: 'main', locale: 'zh-CN', draft: '帮我查' });
+    expect(busyDraftOk.json.source).toBe('model');
+    expect(busyDraftOk.json.aiSuggestions).toEqual([
+      '帮我查一下最近的错误日志',
+      '帮我查一下部署流水线状态',
+      '帮我查一下依赖版本变更',
+    ]);
+
+    const admin = server.db.getUserByUsername('admin')!;
+    server.db.setUserQuota(admin.id, { concurrencyLimit: 1 });
+    const busySaturated = await postSug({ agentId: 'main', locale: 'zh-CN', draft: '帮我排' });
+    expect(busySaturated.json.source).toBe('busy');
+    expect(busySaturated.json.aiSuggestions).toEqual([]);
+    expect(busySaturated.json.completionCandidates).toContain('帮我排查端口冲突');
+    server.db.setUserQuota(admin.id, { concurrencyLimit: null });
+    server.db.updateAgentFields('main', { isRunning: false });
+
+    // Model error with draft returns source='model-error', aiSuggestions=[] (never fixed canned fallback) and does not cache
+    failModel = true;
+    const errDraft = await postSug({ agentId: 'main', locale: 'zh-CN', draft: '帮我排' });
+    expect(errDraft.json.source).toBe('model-error');
+    expect(errDraft.json.aiSuggestions).toEqual([]);
+    expect(errDraft.json.cached).toBe(false);
+
+    // Direct diversity deduper check
+    expect(
+      dedupeDiverseSuggestions(
+        ['查看日志', '查看日志！', '查看日志 ', '检查部署状态', '检查部署状态。', '补充回归测试'],
+        { draft: '查看', max: 3 },
+      ),
+    ).toEqual(['查看日志', '检查部署状态', '补充回归测试']);
+  });
+
+  it('decouples typing AI suggestions & completion from a concurrently running main turn without starving or polluting foreground routes', async () => {
+    let releaseMainTurn!: () => void;
+    const mainTurnGate = new Promise<void>((resolve) => {
+      releaseMainTurn = resolve;
+    });
+    cleanups.push(() => releaseMainTurn?.());
+    let mainTurnStartedResolve!: () => void;
+    const mainTurnStarted = new Promise<void>((resolve) => {
+      mainTurnStartedResolve = resolve;
+    });
+
+    const callLog: Array<{ model: string; userPrompt: string }> = [];
+    let mainCalls = 0;
+    let sugCalls = 0;
+
+    const { server, token, mockLlm, postSug } = await setupServerWithMockLlm(async (body) => {
+      const model = String((body as { model?: string }).model ?? '');
+      const userPrompt = body.messages.find((m) => m.role === 'user')?.content ?? '';
+      callLog.push({ model, userPrompt });
+
+      if (model === 'gpt-main') {
+        mainCalls += 1;
+        mainTurnStartedResolve();
+        await mainTurnGate;
+        return 'Main command execution finished cleanly.';
+      }
+      sugCalls += 1;
+      if (userPrompt.includes('Current draft')) {
+        return '的详细计费规则';
+      }
+      if (userPrompt.includes('r2免费额度')) {
+        return JSON.stringify([
+          '查询 Cloudflare R2 免费存储与请求额度',
+          '对比 R2 与 S3 的流量费用差异',
+          '确认 R2 超出免费额度后的计费方式',
+        ]);
+      }
+      return JSON.stringify(['Option 1', 'Option 2', 'Option 3']);
+    });
+
+    const mockUrl = mockLlm.url;
+    server.router.updateConfig({
+      version: 1,
+      providers: [
+        { id: 'prov-main', name: 'MainProv', apiFormat: 'openai', baseUrl: mockUrl, apiKey: 'sk-main' },
+        { id: 'prov-sug', name: 'SugProv', apiFormat: 'openai', baseUrl: mockUrl, apiKey: 'sk-sug' },
+      ],
+      profiles: [
+        { id: 'prof-main', name: 'MainModel', providerId: 'prov-main', model: 'gpt-main' },
+        { id: 'prof-sug', name: 'SugModel', providerId: 'prov-sug', model: 'gpt-sug' },
+      ],
+      defaultRoute: { profileId: 'prof-main', effort: 'default', fallbacks: [] },
+      botRoutes: {},
+      scenarioRoutes: {
+        suggestions: { profileId: 'prof-sug', effort: 'low', fallbacks: [] },
+      },
+    });
+
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+
+    // Settled context prior to running turn
+    server.db.appendTranscriptEntry('main', {
+      id: 'settled-u1',
+      kind: 'message',
+      role: 'user',
+      content: '准备把静态资源迁移到对象存储',
+      timestampMs: 1000,
+    });
+    server.db.appendTranscriptEntry('main', {
+      id: 'settled-a1',
+      kind: 'message',
+      role: 'assistant',
+      content: '好的，我先帮你检查当前配置和存储空间占用。',
+      timestampMs: 1200,
+    });
+
+    // Launch real foreground main turn that blocks mid-execution
+    const sendResPromise = fetch(`${server.url}/api/sendPrompt`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', clientNonce: 'nonce-concurrent-main', prompt: '执行环境检查命令' }),
+    });
+    await mainTurnStarted;
+    expect(server.db.getAgentRecord('main')?.isRunning).toBe(true);
+
+    // Append transient tool-call and streaming entries while main turn is active
+    server.db.appendTranscriptEntry('main', {
+      id: 'tc-live-1',
+      kind: 'tool-call',
+      toolCallId: 'call-1',
+      name: 'box_exec',
+      status: 'running',
+      timestampMs: 2000,
+    } as any);
+    server.db.appendTranscriptEntry('main', {
+      id: 'stream-live-1',
+      kind: 'message',
+      role: 'assistant',
+      content: '正在执行第 1 步...',
+      isStreaming: true,
+      timestampMs: 2100,
+    } as any);
+
+    // 1. Empty-draft auto-prefetch while main turn runs makes 0 LLM calls
+    const pfWhileBusy = await postSug({ agentId: 'main', locale: 'zh-CN', prefetch: true });
+    expect(pfWhileBusy.status).toBe(202);
+    expect(sugCalls).toBe(0);
+
+    // 2. Typing "r2免费额度" while main turn is STILL running completes immediately on scenarioRoutes.suggestions!
+    const t0 = Date.now();
+    const typingRes = await postSug({ agentId: 'main', locale: 'zh-CN', draft: 'r2免费额度' });
+    const elapsedMs = Date.now() - t0;
+    expect(typingRes.status).toBe(200);
+    expect(typingRes.json.source).toBe('model');
+    expect(typingRes.json.aiSuggestions).toEqual([
+      '查询 Cloudflare R2 免费存储与请求额度',
+      '对比 R2 与 S3 的流量费用差异',
+      '确认 R2 超出免费额度后的计费方式',
+    ]);
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(sugCalls).toBe(1);
+
+    // 3. Inline completion while main turn runs also succeeds via dedicated suggestions route
+    const compRes = await fetch(`${server.url}/local/suggestions/complete`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', text: 'r2免费额度', locale: 'zh-CN' }),
+    });
+    const compJson = (await compRes.json()) as Record<string, any>;
+    expect(compJson.source).toBe('model');
+    expect(compJson.completion).toBe('的详细计费规则');
+    expect(sugCalls).toBe(2);
+
+    // 4. Streaming token updates do NOT alter stable context snapshot or bust typing cache (0 extra LLM calls -> no request storm)
+    const snapBefore = extractSuggestionContext(server.db.getTranscriptTail('main', undefined, 24).entries);
+    expect(snapBefore.lastDialogueId).toMatch(/^user-/);
+    server.db.updateTranscriptEntry('main', {
+      id: 'stream-live-1',
+      kind: 'message',
+      role: 'assistant',
+      content: '正在执行第 1 步...第 2 步...第 3 步...',
+      isStreaming: true,
+      editedAtMs: 2500,
+      timestampMs: 2100,
+    } as any);
+    const tail = server.db.getTranscriptTail('main', undefined, 24).entries;
+    const snap = extractSuggestionContext(tail);
+    expect(snap.lastDialogueId).toBe(snapBefore.lastDialogueId);
+    expect(snap.lastDialogueDigest).toBe(snapBefore.lastDialogueDigest);
+    expect(snap.formattedTranscript).not.toContain('正在执行第 1 步');
+
+    const cachedTypingRes = await postSug({ agentId: 'main', locale: 'zh-CN', draft: 'r2免费额度' });
+    expect(cachedTypingRes.json.cached).toBe(true);
+    expect(sugCalls).toBe(2);
+
+    // 5. Client abort/cancel on rapid draft edits cleans scheduler & never disrupts main turn
+    const abortCtrl = new AbortController();
+    const abortedPromise = fetch(`${server.url}/local/suggestions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', locale: 'zh-CN', draft: '快速改稿取消' }),
+      signal: abortCtrl.signal,
+    }).catch((e) => e);
+    setTimeout(() => abortCtrl.abort(), 10);
+    await abortedPromise;
+
+    // 6. Main turn finishes cleanly without any sidecar interference
+    releaseMainTurn();
+    const sendRes = await sendResPromise;
+    expect(sendRes.status).toBe(200);
+    await server.kernel.drainAgent('main');
+    const finalTail = server.db.getTranscriptTail('main', undefined, 20).entries;
+    expect(finalTail.some((e) => JSON.stringify(e).includes('Main command execution finished cleanly.'))).toBe(true);
+    expect(mainCalls).toBe(1);
+    expect(getSuggestionScheduler(server.router).getStats().active).toBe(0);
+  });
+
+  it('enforces bounded concurrency, queue saturation fallback, and sidecar cooldown isolation without foreground impact', async () => {
+    // 1. Unit-verify SuggestionLlmScheduler bounds active concurrency and fails fast when queue saturates
+    const sched = new SuggestionLlmScheduler({ maxConcurrent: 2, maxQueue: 2, maxQueueWaitMs: 300 });
+    let releaseSlots!: () => void;
+    const slotGate = new Promise<void>((r) => {
+      releaseSlots = r;
+    });
+    const slowTask = (key: string) =>
+      sched.run({
+        key,
+        fn: async () => {
+          await slotGate;
+          return 'ok';
+        },
+      });
+    const p1 = slowTask('u1:botA:typing');
+    const p2 = slowTask('u1:botB:typing');
+    const p3 = slowTask('u1:botC:typing');
+    const p4 = slowTask('u1:botD:typing');
+    // Queue is full (2 active + 2 queued) -> 5th request immediately rejects with queue-saturated
+    await expect(slowTask('u1:botE:typing')).rejects.toMatchObject({
+      name: 'SuggestionSchedulerError',
+      reason: 'queue-saturated',
+    });
+    // Latest-wins coalescing on same key supersedes queued p3
+    const p3New = slowTask('u1:botC:typing');
+    await expect(p3).rejects.toMatchObject({ reason: 'superseded' });
+    releaseSlots();
+    await expect(Promise.all([p1, p2, p4, p3New])).resolves.toEqual(['ok', 'ok', 'ok', 'ok']);
+    const stats = sched.getStats();
+    expect(stats.maxObservedConcurrent).toBe(2);
+    expect(stats.saturated).toBeGreaterThanOrEqual(1);
+    expect(stats.superseded).toBe(1);
+
+    // 2. HTTP integration: scheduler saturation + 429 on sidecar never pollutes foreground cooldowns
+    let hangSugResolve!: () => void;
+    const hangSugGate = new Promise<void>((r) => {
+      hangSugResolve = r;
+    });
+    let sugMode: 'hang' | '429' = 'hang';
+    const mockSrv = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        model?: string;
+        messages?: Array<{ content?: string }>;
+      };
+      const isSugPrompt = JSON.stringify(parsed.messages ?? []).includes('draft') || parsed.model === 'gpt-sug';
+      if (isSugPrompt) {
+        if (sugMode === 'hang') {
+          await hangSugGate;
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write('data: {"choices":[{"index":0,"delta":{"content":"[\\"A\\",\\"B\\",\\"C\\"]"},"finish_reason":"stop"}]}\n\n');
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Rate limit reached' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"choices":[{"index":0,"delta":{"content":"Foreground ok"},"finish_reason":"stop"}]}\n\n');
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    await new Promise<void>((r) => mockSrv.listen(0, '127.0.0.1', () => r()));
+    cleanups.push(() => new Promise<void>((r) => mockSrv.close(() => r())));
+    const mockPort = (mockSrv.address() as { port: number }).port;
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-sug-sat-'));
+    tmpDirs.push(dataDir);
+    const server = createHostServer({ dataDir, port: 0, forceDemoLlm: false });
+    cleanups.push(() => server.stop());
+    server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'password123' });
+    await server.start(false);
+    const token = server.auth.login(
+      { deviceName: 'Test Mac', platform: 'desktop', clientDeviceId: 'sat-1', username: 'admin', password: 'password123' },
+      server.url,
+    ).token;
+
+    server.router.updateConfig({
+      version: 1,
+      providers: [{ id: 'prov-shared', name: 'Shared', apiFormat: 'openai', baseUrl: `http://127.0.0.1:${mockPort}/v1`, apiKey: 'sk-shared' }],
+      profiles: [
+        { id: 'prof-main', name: 'Main', providerId: 'prov-shared', model: 'gpt-main' },
+        { id: 'prof-sug', name: 'Sug', providerId: 'prov-shared', model: 'gpt-sug' },
+      ],
+      defaultRoute: { profileId: 'prof-main', effort: 'default', fallbacks: [] },
+      botRoutes: {},
+      scenarioRoutes: { suggestions: { profileId: 'prof-sug', effort: 'low', fallbacks: [] } },
+    });
+
+    setSuggestionSchedulerForTesting(
+      server.router,
+      new SuggestionLlmScheduler({ maxConcurrent: 1, maxQueue: 0, maxQueueWaitMs: 50 }),
+    );
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    // Occupy the single scheduler slot with an in-flight completion request
+    const inFlight = fetch(`${server.url}/local/suggestions/complete`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', text: 'first draft', locale: 'en' }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Concurrent typing suggestion hits saturated scheduler -> immediate local fallback (source='saturated'), no hang!
+    const satRes = await fetch(`${server.url}/local/suggestions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', draft: 'second draft', locale: 'en' }),
+    });
+    const satJson = (await satRes.json()) as Record<string, any>;
+    expect(satJson.source).toBe('saturated');
+    expect(satJson.aiSuggestions).toEqual([]);
+
+    hangSugResolve();
+    await inFlight;
+
+    // Transient 429 on sidecar suggestion route isolates cooldown to sidecarCooldownKey; foreground stays uncooled!
+    sugMode = '429';
+    const r429 = await fetch(`${server.url}/local/suggestions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'main', draft: 'third draft', locale: 'en' }),
+    });
+    const j429 = (await r429.json()) as Record<string, any>;
+    expect(j429.source).toBe('model-error');
+    const routerAny = server.router as any;
+    expect(routerAny.providerCooldownUntil.get('prov-shared')).toBeUndefined();
+    expect(routerAny.providerCooldownUntil.get(sidecarCooldownKey('prov-shared'))).toBeGreaterThan(Date.now());
   });
 });

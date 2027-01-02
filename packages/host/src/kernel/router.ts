@@ -27,7 +27,7 @@ import { buildOAuthHeaders, type ProviderRuntime } from './router-credentials.js
 import { classifyAdaptiveRoute, resolveDecisionProvider } from './router-decision.js';
 import { probeModelProfile } from './router-probe.js';
 import { normalizeLegacyProfileContextModes, patchModelProfile } from './router-profiles.js';
-import { clearResolvedCandidateCache, resolveCandidates } from './router/candidates.js';
+import { clearResolvedCandidateCache, getCandidateCooldownUntil, resolveCandidates } from './router/candidates.js';
 import {
   clearObservedContextCeilings,
   getAdaptationState,
@@ -138,6 +138,7 @@ export class ModelRouter {
   }
 
   refreshExportedUsagePrices(): void {
+    clearResolvedCandidateCache(this.demoProvider);
     refreshExportedUsagePrices(this.db);
   }
 
@@ -435,7 +436,12 @@ export class ModelRouter {
     return classifyAdaptiveRoute(this, config, base, agentId, promptText, 'workerAdaptiveRouting', opts);
   }
 
-  resolveCandidates(agentId: string, scenario?: ScenarioKey, snapshot?: TurnRouteSnapshot): ResolvedCandidate[] {
+  resolveCandidates(
+    agentId: string,
+    scenario?: ScenarioKey,
+    snapshot?: TurnRouteSnapshot,
+    opts?: { sidecar?: boolean },
+  ): ResolvedCandidate[] {
     return resolveCandidates({
       db: this.db,
       runtime: this.runtime,
@@ -449,7 +455,72 @@ export class ModelRouter {
       getSyncedCatalogV2: () => readSyncedCatalog(this.db, { readonly: true }),
       getObservedCeilingVersion: () => this.observedCeilingVersion,
       getObservedContextCeiling: (...args) => this.getObservedContextCeiling(...args),
-    }, agentId, scenario, snapshot);
+    }, agentId, scenario, snapshot, opts);
+  }
+
+  /**
+   * Non-mutating capacity probe for low-priority sidecar calls (suggestions / completion).
+   * Allows concurrent execution whenever spare capacity or a dedicated sidecar route exists,
+   * while yielding immediately if account or provider concurrency slots are genuinely saturated.
+   */
+  hasSidecarCapacity(agentId: string, scenario: ScenarioKey = 'suggestions'): { ok: boolean; reason?: string } {
+    if (this.isDemoForced()) return { ok: false, reason: 'demo-forced' };
+    const resolvedAgentId = agentId || 'main';
+    const ownerAgent = this.db.getAgentRecord(resolvedAgentId);
+    const ownerUserId = ownerAgent?.ownerUserId;
+    const fgActive = Boolean(ownerAgent?.isRunning || ownerAgent?.isComposingMessage);
+
+    if (ownerUserId) {
+      const ownerUser = this.db.getUserById(ownerUserId);
+      const isAdmin = ownerUser?.role === 'admin';
+      const quota = this.db.getUserQuota(ownerUserId);
+      if (!quota.enabled && !isAdmin) {
+        return { ok: false, reason: 'quota-disabled' };
+      }
+      if (quota.concurrencyLimit !== null && quota.concurrencyLimit > 0) {
+        const curUser = this.activeUserRequests.get(ownerUserId) ?? 0;
+        if (curUser >= quota.concurrencyLimit) {
+          return { ok: false, reason: 'user-concurrency-saturated' };
+        }
+        if (fgActive && quota.concurrencyLimit === 1) {
+          return { ok: false, reason: 'user-concurrency-reserved' };
+        }
+      }
+    }
+
+    const candidates = this.resolveCandidates(resolvedAgentId, scenario, undefined, { sidecar: true })
+      .filter(
+        (c) =>
+          c.providerId !== 'prov-demo' &&
+          c.providerConfig?.enabled !== false &&
+          c.providerConfig?.baseUrl !== 'demo://local',
+      );
+    if (candidates.length === 0) {
+      return { ok: false, reason: 'no-real-candidate' };
+    }
+
+    const fgPrimaryProviderId = fgActive
+      ? this.resolveCandidates(resolvedAgentId, undefined)[0]?.providerId
+      : undefined;
+    const cooldownState = {
+      providerCooldownUntil: this.providerCooldownUntil,
+      routeCooldownUntil: this.routeCooldownUntil,
+    };
+    const now = Date.now();
+    for (const cand of candidates) {
+      if (getCandidateCooldownUntil(cooldownState, cand, true) > now) continue;
+      const activeKeyObj =
+        cand.providerConfig?.apiKeys?.find((k) => k.active) ?? cand.providerConfig?.apiKeys?.[0];
+      if (activeKeyObj?.concurrencyLimit && activeKeyObj.concurrencyLimit > 0) {
+        const curProv = this.activeProviderRequests.get(cand.providerId) ?? 0;
+        if (curProv >= activeKeyObj.concurrencyLimit) continue;
+        if (fgActive && activeKeyObj.concurrencyLimit === 1 && cand.providerId === fgPrimaryProviderId) {
+          continue;
+        }
+      }
+      return { ok: true };
+    }
+    return { ok: false, reason: 'provider-saturated' };
   }
 
   private async getCachedOAuthProvider(
@@ -572,7 +643,9 @@ export class ModelRouter {
     selectMessagesForProvider?: (maxImages?: number) => StreamRequest['messages'],
   ): AsyncGenerator<{ event: StreamEvent; candidate: ResolvedCandidate }, void, void> {
     const routeSnapshot = snapshot ?? this.snapshotRoute(agentId, scenario);
-    const candidates = this.resolveCandidates(agentId, scenario, routeSnapshot);
+    const candidates = this.resolveCandidates(agentId, scenario, routeSnapshot, {
+      sidecar: req.metadata?.sidecar === true,
+    });
     yield* streamWithFallback({
       db: this.db,
       runtime: this.runtime,

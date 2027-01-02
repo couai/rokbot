@@ -18,6 +18,7 @@ import dev.rokbot.app.ui.chat.buildDoubleSandboxedHtml
 import dev.rokbot.app.ui.chat.isAllowedHtmlPreviewNavigation
 import dev.rokbot.app.ui.chat.resolveHttpImageToCache
 import dev.rokbot.nativeapp.Storage
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -47,6 +48,8 @@ import java.io.File
 import java.io.IOException
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
@@ -481,12 +484,14 @@ class Wave50AndroidHardeningAndPerfTest {
         val eventsHits = AtomicInteger(0)
         val notifHits = AtomicInteger(0)
         val allowAuthorized = java.util.concurrent.atomic.AtomicBoolean(false)
+        val firstEvents401 = CountDownLatch(1)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 return when (request.path) {
                     "/events" -> {
                         eventsHits.incrementAndGet()
                         if (!allowAuthorized.get()) {
+                            firstEvents401.countDown()
                             MockResponse().setResponseCode(401).setBody("""{"error":"Unauthorized"}""")
                         } else {
                             MockResponse()
@@ -498,6 +503,7 @@ class Wave50AndroidHardeningAndPerfTest {
                     "/notifications/events" -> {
                         notifHits.incrementAndGet()
                         if (!allowAuthorized.get()) {
+                            firstEvents401.await(2, TimeUnit.SECONDS)
                             MockResponse().setResponseCode(401)
                         } else {
                             MockResponse()
@@ -521,10 +527,10 @@ class Wave50AndroidHardeningAndPerfTest {
         val stream = HostEventStream(context, client) { gateway }
         val repo = ChatRepository(context, api, stream, db)
         try {
-            val streamAuthDeferred = async {
+            val streamAuthDeferred = async(start = CoroutineStart.UNDISPATCHED) {
                 withTimeout(5_000L) { stream.authExpired.first() }
             }
-            val repoAuthDeferred = async {
+            val repoAuthDeferred = async(start = CoroutineStart.UNDISPATCHED) {
                 withTimeout(5_000L) { repo.authExpiredEvents.first() }
             }
             stream.start()
@@ -548,11 +554,14 @@ class Wave50AndroidHardeningAndPerfTest {
             allowAuthorized.set(true)
             seedPairedCredentials(gateway, "fresh-tok")
             stream.resetSession()
-            delay(350L)
+            withTimeout(5_000L) {
+                stream.connectionState.first { it == StreamConnectionState.CONNECTED }
+            }
             assertFalse("resetSession should clear authExpired pause", stream.isAuthExpiredPaused())
             assertTrue("Expected reconnect after resetSession", eventsHits.get() >= 2)
         } finally {
-            stream.stop()
+            firstEvents401.countDown()
+            repo.closeAndAwait()
             db.close()
             server.shutdown()
         }
@@ -654,6 +663,7 @@ class Wave50AndroidHardeningAndPerfTest {
         val client = OkHttpClient()
         val api = HostApiService(context, client)
         val stream = HostEventStream(context, client) { gateway }
+        var repo: ChatRepository? = null
         try {
             // Re-seed in-memory token cache right before ChatRepository's IO warmup verifies Storage.isPaired,
             // while prefs already satisfy hasStoredCredentials synchronously at construction time.
@@ -662,18 +672,19 @@ class Wave50AndroidHardeningAndPerfTest {
             cipherField.set(null, "sealed-iv.sealed-payload")
             plainField.set(null, "decrypted-cold-token")
 
-            val repo = ChatRepository(context, api, stream, db)
+            val createdRepo = ChatRepository(context, api, stream, db)
+            repo = createdRepo
             // Synchronous frame-1 paired state must be true immediately from hasStoredCredentials
-            assertTrue(repo.homeState.value.isPaired)
+            assertTrue(createdRepo.homeState.value.isPaired)
 
             // Cold roster cache populates asynchronously via Dispatchers.IO warmup
             withTimeout(5_000L) {
-                repo.homeState.first { state -> state.agents.any { it.id == "bot-cold" } }
+                createdRepo.homeState.first { state -> state.agents.any { it.id == "bot-cold" } }
             }
-            assertEquals("Cold Bot", repo.homeState.value.agents.first { it.id == "bot-cold" }.name)
+            assertEquals("Cold Bot", createdRepo.homeState.value.agents.first { it.id == "bot-cold" }.name)
         } finally {
             ColdStartRosterCache.clear(context, hostId)
-            stream.stop()
+            repo?.closeAndAwait() ?: stream.stopAndAwait()
             db.close()
         }
     }

@@ -16,6 +16,7 @@ export function recordUsage(self: InboxStore, entry: {
     profileId: string;
     model: string;
     kind?: string;
+    scenario?: string | null;
     status?: string;
     input: number;
     output: number;
@@ -33,12 +34,13 @@ export function recordUsage(self: InboxStore, entry: {
       ? Math.floor(entry.createdAtMs)
       : Date.now();
   const subagentId = entry.subagentId?.trim() || null;
+  const scenario = typeof entry.scenario === 'string' && entry.scenario.trim() ? entry.scenario.trim() : null;
   self.db.transaction(() => {
     self.db
       .prepare(
         `INSERT OR IGNORE INTO usage_ledger
-         (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, generation_ms, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, scenario, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, generation_ms, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -49,6 +51,7 @@ export function recordUsage(self: InboxStore, entry: {
         entry.profileId,
         entry.model,
         entry.kind ?? 'chat',
+        scenario,
         entry.status ?? 'ok',
         entry.input,
         entry.output,
@@ -63,8 +66,8 @@ export function recordUsage(self: InboxStore, entry: {
     self.db
       .prepare(
         `INSERT OR IGNORE INTO token_usage_events
-         (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cached_tokens, reasoning_tokens, latency_ms, ttft_ms, generation_ms, cost_usd, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, scenario, status, input_tokens, output_tokens, cached_tokens, reasoning_tokens, latency_ms, ttft_ms, generation_ms, cost_usd, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -75,6 +78,7 @@ export function recordUsage(self: InboxStore, entry: {
         entry.profileId,
         entry.model,
         entry.kind ?? 'chat',
+        scenario,
         entry.status ?? 'ok',
         entry.input,
         entry.output,

@@ -451,6 +451,8 @@ public final class AppSessionViewModel {
     }
     public var globalAvatarStyle: BotAvatarStyle = .orb
     public let widgetDeckSuiteName: String?
+    private let mediaDiskCache: MediaDiskCache
+    private let temporaryAttachmentDirectory: URL
     public var widgetStyle: WidgetStyleConfig
     public var lastUserTaskHints: [String: String] = [:]
 
@@ -680,7 +682,9 @@ public final class AppSessionViewModel {
         secrets: (any SecretStore)? = nil,
         store: PersistenceStore? = nil,
         tailcatRuntime: (any TailcatNativeRuntime)? = nil,
-        widgetDeckSuiteName: String? = WidgetDeckSharedStore.appGroupId
+        widgetDeckSuiteName: String? = WidgetDeckSharedStore.appGroupId,
+        mediaDiskCache: MediaDiskCache = .shared,
+        temporaryAttachmentDirectory: URL = FileManager.default.temporaryDirectory
     ) {
         let resolvedHTTP = http ?? RokBotHTTPClient()
         let resolvedSecrets = secrets ?? KeychainStore()
@@ -689,6 +693,8 @@ public final class AppSessionViewModel {
         self.secrets = resolvedSecrets
         self.store = resolvedStore
         self.widgetDeckSuiteName = widgetDeckSuiteName
+        self.mediaDiskCache = mediaDiskCache
+        self.temporaryAttachmentDirectory = temporaryAttachmentDirectory
         self.widgetStyle = WidgetDeckSharedStore.loadStyle(suiteName: widgetDeckSuiteName)
         self.tailcat = TailcatTunnelManager(runtime: tailcatRuntime, secrets: resolvedSecrets)
         self.home = HomeViewModel(http: resolvedHTTP, store: resolvedStore)
@@ -4195,10 +4201,11 @@ public final class AppSessionViewModel {
     }
 
     private func clearMediaAndAttachmentCaches() async {
-        MediaDiskCache.shared.clearAll()
+        mediaDiskCache.clearAll()
         ChatViewModel.clearSuggestionMemoryCache()
+        let tempDir = temporaryAttachmentDirectory
         await Task.detached(priority: .utility) {
-            _ = TemporaryAttachmentCachePruner.clearAll()
+            _ = TemporaryAttachmentCachePruner.clearAll(in: tempDir)
         }.value
         await mediaCacheCleanupHandler?()
     }

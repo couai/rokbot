@@ -417,19 +417,6 @@ export function inferModelContextWindow(id: string, rawContext?: number): number
   if (spec?.contextWindowTokens && spec.contextWindowTokens >= 1024) {
     return spec.contextWindowTokens;
   }
-  const bare = bareModelId(id);
-  if (bare.includes('gemini-')) return 1_048_576;
-  if (bare.includes('deepseek-v4')) return 1_048_576;
-  if (bare.includes('gpt-6') || bare.includes('gpt-5.4') || bare.includes('gpt-5.6') || bare.includes('gpt-4.1')) return 1_000_000;
-  if (bare.includes('gpt-5')) return 400_000;
-  if (bare.includes('claude')) {
-    if (/claude-(?:opus|sonnet|haiku)-5|claude-5|4[.-][6-9]/.test(bare)) return 1_000_000;
-    return 200_000;
-  }
-  if (bare.includes('o3') || bare.includes('o4') || bare.includes('o1')) return 200_000;
-  if (bare.includes('deepseek')) return 128_000;
-  if (bare.includes('qwen4')) return 262_144;
-  if (bare.includes('qwen3')) return 131_072;
   return 128_000;
 }
 

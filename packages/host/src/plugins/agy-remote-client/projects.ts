@@ -1,5 +1,5 @@
 import { compactSummary, stripFileScheme } from './formatting.js';
-import { createHttpConnectRpc, type AgyConnectRpcFn } from './transport.js';
+import { asConnectRpc, type AgyRpcEndpoint, type AgyConnectRpcFn } from './transport.js';
 import { DEFAULT_AGY_MOUNT_PREFIX } from './upstream.js';
 
 const SYSTEM_PROJECT_IDS = new Set(['default-cli-project', 'outside-of-project']);
@@ -89,14 +89,14 @@ export async function listAgyProjectsWithRpc(
 }
 
 export async function listAgyProjects(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   opts: { mountPrefix?: string } = {},
 ): Promise<AgyProjectInfo[]> {
-  return listAgyProjectsWithRpc(createHttpConnectRpc(baseUrl), opts);
+  return listAgyProjectsWithRpc(asConnectRpc(baseUrl), opts);
 }
 
 export async function resolveAgyProjectId(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   opts: { projectId?: string; projectName?: string; defaultProjectId?: string } = {},
 ): Promise<string | undefined> {
   const explicitId = typeof opts.projectId === 'string' ? opts.projectId.trim() : '';

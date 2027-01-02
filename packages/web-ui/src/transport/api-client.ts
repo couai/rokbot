@@ -4358,6 +4358,57 @@ export class RokBotApi {
     }
   }
 
+  async getLocalTurnDiagnostics(params?: {
+    agentId?: string;
+    scenario?: string;
+    model?: string;
+    range?: string;
+    scope?: 'self' | 'all';
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    const qs = new URLSearchParams();
+    if (params?.agentId) qs.set('agentId', params.agentId);
+    if (params?.scenario) qs.set('scenario', params.scenario);
+    if (params?.model) qs.set('model', params.model);
+    if (params?.range) qs.set('range', params.range);
+    if (params?.scope) qs.set('scope', params.scope);
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    const q = qs.toString();
+    const r = await this.transport.request<Record<string, unknown>>({
+      method: 'GET',
+      path: `/local/diagnostics/turns${q ? `?${q}` : ''}`,
+    });
+    return r.data;
+  }
+
+  async getLocalBenchDiagnostics(params?: {
+    scenario?: string;
+    contextTier?: string;
+    model?: string;
+  }): Promise<Record<string, unknown>> {
+    const qs = new URLSearchParams();
+    if (params?.scenario) qs.set('scenario', params.scenario);
+    if (params?.contextTier) qs.set('contextTier', params.contextTier);
+    if (params?.model) qs.set('model', params.model);
+    const q = qs.toString();
+    const r = await this.transport.request<Record<string, unknown>>({
+      method: 'GET',
+      path: `/local/diagnostics/bench${q ? `?${q}` : ''}`,
+    });
+    return r.data;
+  }
+
+  async getLocalHealthDiagnostics(params?: { scope?: 'self' | 'all' }): Promise<Record<string, unknown>> {
+    const qs = new URLSearchParams();
+    if (params?.scope) qs.set('scope', params.scope);
+    const q = qs.toString();
+    const r = await this.transport.request<Record<string, unknown>>({
+      method: 'GET',
+      path: `/local/diagnostics/health${q ? `?${q}` : ''}`,
+    });
+    return r.data;
+  }
+
   async exportUsageCsv(params: {
     range?: 'today' | '7d' | '30d' | 'all' | 'custom';
     from?: string;

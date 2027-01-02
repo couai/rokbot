@@ -720,14 +720,24 @@ export const ADMIN_UI_SETUP_JS = `
           if (existingProvIdx >= 0) cfg.providers[existingProvIdx] = provObj;
           else cfg.providers.push(provObj);
 
+          var lk = await api('/model/pricing/lookup?model=' + encodeURIComponent(_setupDraft.model) + '&providerId=' + encodeURIComponent(provId)).catch(function () { return null; });
+          var inferredEfforts = (lk && Array.isArray(lk.efforts) && lk.efforts.length > 0)
+            ? ['default'].concat(lk.efforts.filter(function (e) { return e !== 'default'; }))
+            : ['low', 'medium', 'high'];
           var existingProfIdx = cfg.profiles.findIndex(function (p) { return p.id === profId; });
           var profObj = {
             id: profId,
             name: presetLabel + ' · ' + _setupDraft.model,
             providerId: provId,
             model: _setupDraft.model,
-            efforts: ['low', 'medium', 'high']
+            efforts: inferredEfforts
           };
+          if (lk && typeof lk.contextWindowTokens === 'number' && lk.contextWindowTokens >= 1024) {
+            profObj.contextWindowTokens = lk.contextWindowTokens;
+            if (typeof lk.summaryThresholdTokens === 'number' && lk.summaryThresholdTokens > 0) {
+              profObj.summaryThresholdTokens = lk.summaryThresholdTokens;
+            }
+          }
           if (existingProfIdx >= 0) cfg.profiles[existingProfIdx] = profObj;
           else cfg.profiles.push(profObj);
 

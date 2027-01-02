@@ -4,9 +4,8 @@ import https from 'node:https';
 import type { EventBus } from '../../events/bus.js';
 import type { HostDatabase } from '../../storage/db.js';
 import type { LiveWorkerSummary } from '../../storage/repos/context.js';
+import { createTargetRpc } from './target-rpc.js';
 import {
-  assertConnectRpcResponse,
-  createHttpConnectRpc,
   getAllCascadeTrajectoriesWithRpc,
   resolveAgyConversationProjectMeta,
   type AgyConnectRpcFn,
@@ -447,26 +446,7 @@ export class AgyRemoteEventBridge {
   }
 
   private createRpcCaller(target: AgyBridgeTarget): AgyConnectRpcFn {
-    if (target.kind === 'http') {
-      return createHttpConnectRpc(target.url);
-    }
-    const tunnelHub = this.runtime?.tunnelHub;
-    if (!tunnelHub) {
-      return async () => {
-        throw new Error('AGY tunnel runtime unavailable');
-      };
-    }
-    return async (servicePath, payload = {}, timeoutMs = 8_000) => {
-      const res = await tunnelHub.fetchJson(
-        target.session,
-        'POST',
-        servicePath,
-        payload,
-        timeoutMs,
-        { 'connect-protocol-version': '1' },
-      );
-      return assertConnectRpcResponse(servicePath, res.status, res.data);
-    };
+    return createTargetRpc(target, this.runtime?.tunnelHub);
   }
 
   private async resolveBridgeTargets(config: Record<string, unknown>): Promise<AgyBridgeTarget[]> {

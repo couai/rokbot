@@ -81,8 +81,140 @@ import java.net.URLEncoder
 private fun encodeWorkbenchComponent(value: String): String =
     URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
+private val SENSITIVE_EXTERNAL_QUERY_KEYS = setOf(
+    "ticket",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth",
+    "authorization",
+    "bearer",
+    "secret",
+    "password",
+    "api_key",
+    "apikey",
+    "csrf",
+    "prompt",
+    "handoffid",
+    "handoff"
+)
+
 internal fun stripTicketQueryParam(rawUrl: String): String =
     PluginModel.stripTicketQueryParam(rawUrl)
+
+internal fun stripSensitiveExternalQueryParams(rawUrl: String): String {
+    val ticketStripped = stripTicketQueryParam(rawUrl)
+    val hashIdx = ticketStripped.indexOf('#')
+    val fragment = if (hashIdx >= 0) ticketStripped.substring(hashIdx) else ""
+    val withoutHash = if (hashIdx >= 0) ticketStripped.substring(0, hashIdx) else ticketStripped
+    val queryIdx = withoutHash.indexOf('?')
+    if (queryIdx < 0) return ticketStripped
+    val basePart = withoutHash.substring(0, queryIdx)
+    val rawQuery = withoutHash.substring(queryIdx + 1)
+    if (rawQuery.isEmpty()) return basePart + fragment
+    val kept = rawQuery.split('&').filter { pair ->
+        if (pair.isEmpty()) return@filter false
+        val eqIdx = pair.indexOf('=')
+        val rawKey = if (eqIdx >= 0) pair.substring(0, eqIdx) else pair
+        val decodedKey = runCatching { URLDecoder.decode(rawKey, "UTF-8") }.getOrDefault(rawKey)
+        decodedKey.lowercase() !in SENSITIVE_EXTERNAL_QUERY_KEYS
+    }
+    return if (kept.isEmpty()) basePart + fragment else "$basePart?${kept.joinToString("&")}$fragment"
+}
+
+internal fun resolveExternalWorkbenchOverridePath(
+    currentUrl: String?,
+    baseGatewayUrl: String,
+    pluginId: String,
+    tabBasePath: String
+): String? {
+    val trimmed = currentUrl?.trim().orEmpty()
+    if (trimmed.isEmpty() || trimmed.equals("about:blank", ignoreCase = true)) return null
+    if (!WebViewDownloadHelper.shouldAttachBearerAuth(trimmed, baseGatewayUrl)) return null
+    val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    val rawPath = parsed.rawPath.orEmpty().ifEmpty { "/" }
+    if (rawPath.split('/').any { it == ".." }) return null
+    val queryPart = parsed.rawQuery?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
+    val fragmentPart = parsed.rawFragment?.takeIf { it.isNotBlank() }?.let { "#$it" }.orEmpty()
+    val basePrefix = tabBasePath.trim().takeIf { it.isNotEmpty() }?.trimEnd('/') ?: "/plugins/$pluginId"
+    val resolvedPath = when {
+        rawPath.startsWith("/plugins/") || rawPath.startsWith("/plugin-ui/") || rawPath.startsWith("/local/plugins/") -> {
+            val legacyPrefix = "/plugin-ui/$pluginId"
+            if ((pluginId == "agy-remote" || pluginId == "coding-workbench") &&
+                (rawPath == legacyPrefix || rawPath.startsWith("$legacyPrefix/"))
+            ) {
+                val rest = rawPath.removePrefix(legacyPrefix)
+                "$basePrefix${if (rest.isEmpty()) "/" else rest}"
+            } else {
+                rawPath
+            }
+        }
+        rawPath == "/" -> "$basePrefix/"
+        else -> "$basePrefix${if (rawPath.startsWith("/")) rawPath else "/$rawPath"}"
+    }
+    return "$resolvedPath$queryPart$fragmentPart"
+}
+
+internal fun buildExternalWorkbenchUrl(
+    baseGatewayUrl: String,
+    pluginId: String,
+    tabBasePath: String,
+    currentUrl: String? = null,
+    conversationId: String? = null,
+    machineId: String? = null,
+    themeParam: String,
+    langParam: String
+): String? {
+    val overridePath = resolveExternalWorkbenchOverridePath(
+        currentUrl = currentUrl,
+        baseGatewayUrl = baseGatewayUrl,
+        pluginId = pluginId,
+        tabBasePath = tabBasePath
+    )
+    val effectiveMachineId = machineId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
+        val currentQuery = currentUrl?.let { runCatching { URI(it).rawQuery }.getOrNull() }.orEmpty()
+        currentQuery.split('&').firstNotNullOfOrNull { pair ->
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx <= 0) return@firstNotNullOfOrNull null
+            val k = runCatching { URLDecoder.decode(pair.substring(0, eqIdx), "UTF-8") }.getOrDefault("")
+            if (k == "machine") {
+                runCatching { URLDecoder.decode(pair.substring(eqIdx + 1), "UTF-8") }.getOrNull()?.takeIf { it.isNotBlank() }
+            } else null
+        }
+    }
+    val built = buildWorkbenchTabUrl(
+        baseGatewayUrl = baseGatewayUrl,
+        pluginId = pluginId,
+        tabBasePath = tabBasePath,
+        ticketUrl = null,
+        ticket = null,
+        overridePath = overridePath,
+        conversationId = if (overridePath == null) conversationId else null,
+        machineId = effectiveMachineId,
+        prompt = null,
+        themeParam = themeParam,
+        langParam = langParam
+    ) ?: return null
+    val safeUrl = stripSensitiveExternalQueryParams(built)
+    return if (WebViewDownloadHelper.shouldAttachBearerAuth(safeUrl, baseGatewayUrl)) safeUrl else null
+}
+
+internal fun isAccidentalHostAppRouteForWorkbench(
+    url: String?,
+    baseGatewayUrl: String?,
+    pluginId: String
+): Boolean {
+    if (pluginId != "agy-remote" && pluginId != "coding-workbench") return false
+    val trimmed = url?.trim().orEmpty()
+    if (trimmed.isEmpty() || !WebViewDownloadHelper.shouldAttachBearerAuth(trimmed, baseGatewayUrl)) {
+        return false
+    }
+    val path = runCatching { URI(trimmed).path }.getOrNull()?.ifEmpty { "/" } ?: return false
+    return path == "/" ||
+        path == "/web" || path.startsWith("/web/") ||
+        path == "/admin" || path.startsWith("/admin/")
+}
 
 internal fun isAllowedWorkbenchNavigation(url: String?, gatewayOrigin: String?): Boolean {
     val trimmed = url?.trim().orEmpty()
@@ -219,9 +351,12 @@ fun PluginWorkbenchScreen(
     val webViewCache = remember(externalCache) { externalCache ?: WorkbenchWebViewCache() }
     val ownsCache = externalCache == null
 
-    val effectiveGateway = remember(context) {
-        (selectEffectiveHttpGatewayUrl(repository.api.currentGatewayUrl(), Storage.getGatewayUrl(context))
-            ?: "").trimEnd('/')
+    val liveGateway by repository.api.liveGatewayUrl.collectAsState()
+    val effectiveGateway = remember(liveGateway, context) {
+        (selectEffectiveHttpGatewayUrl(
+            liveGateway ?: repository.api.currentGatewayUrl(),
+            Storage.getGatewayUrl(context)
+        ) ?: "").trimEnd('/')
     }
     val accountKey = remember(homeState.profile.username, homeState.isPaired) {
         "${repository.api.currentHostStorageKey()}|${Storage.getAccountUserId(context) ?: Storage.getAccountUsername(context) ?: ""}|${Storage.getDeviceId(context) ?: ""}"
@@ -497,148 +632,142 @@ fun PluginWorkbenchScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (showAgyControls && agyMachines.isNotEmpty()) {
-                            Box {
-                                Surface(
-                                    onClick = { showAgyMachineMenu = true },
-                                    shape = RoundedCornerShape(RokBotRadius.pill),
-                                    color = colors.bgPaper,
-                                    border = BorderStroke(1.dp, colors.border)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text(
-                                            "${if (activeAgyMachine?.hubOnline == true) "●" else "○"} ${activeAgyMachine?.label.orEmpty()}",
-                                            color = colors.textPrimary,
-                                            fontSize = 11.5.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clipToBounds(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (showAgyControls && agyMachines.isNotEmpty()) {
+                                WorkbenchMachineSelector(
+                                    label = "${if (activeAgyMachine?.hubOnline == true) "●" else "○"} ${activeAgyMachine?.label.orEmpty()}",
+                                    expanded = showAgyMachineMenu,
+                                    onExpandedChange = { showAgyMachineMenu = it },
+                                    items = agyMachines.map { m ->
+                                        WorkbenchMachineMenuItem(
+                                            id = m.machineId,
+                                            label = "${if (m.hubOnline) "●" else "○"} ${m.label}"
                                         )
-                                        Icon(Icons.Rounded.ArrowDropDown, null, tint = colors.textMuted, modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                                DropdownMenu(expanded = showAgyMachineMenu, onDismissRequest = { showAgyMachineMenu = false }) {
-                                    agyMachines.forEach { m ->
-                                        DropdownMenuItem(
-                                            text = { Text("${if (m.hubOnline) "●" else "○"} ${m.label}") },
-                                            onClick = {
-                                                showAgyMachineMenu = false
-                                                displayAgyMachineId = m.machineId
-                                                explicitAgyMachineId = m.machineId
-                                            }
-                                        )
-                                    }
-                                }
+                                    },
+                                    onSelect = { id ->
+                                        displayAgyMachineId = id
+                                        explicitAgyMachineId = id
+                                    },
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
                             }
-                        }
 
-                        if (showWbControls && wbMachines.isNotEmpty()) {
-                            Box {
-                                Surface(
-                                    onClick = { showWbMachineMenu = true },
-                                    shape = RoundedCornerShape(RokBotRadius.pill),
-                                    color = colors.bgPaper,
-                                    border = BorderStroke(1.dp, colors.border)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text(
-                                            "${if (activeWbMachine?.hubOnline == true) "●" else "○"} ${activeWbMachine?.label.orEmpty()}",
-                                            color = colors.textPrimary,
-                                            fontSize = 11.5.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                            if (showWbControls && wbMachines.isNotEmpty()) {
+                                WorkbenchMachineSelector(
+                                    label = "${if (activeWbMachine?.hubOnline == true) "●" else "○"} ${activeWbMachine?.label.orEmpty()}",
+                                    expanded = showWbMachineMenu,
+                                    onExpandedChange = { showWbMachineMenu = it },
+                                    items = wbMachines.map { m ->
+                                        WorkbenchMachineMenuItem(
+                                            id = m.machineId,
+                                            label = "${if (m.hubOnline) "●" else "○"} ${m.label}"
                                         )
-                                        Icon(Icons.Rounded.ArrowDropDown, null, tint = colors.textMuted, modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                                DropdownMenu(expanded = showWbMachineMenu, onDismissRequest = { showWbMachineMenu = false }) {
-                                    wbMachines.forEach { m ->
-                                        DropdownMenuItem(
-                                            text = { Text("${if (m.hubOnline) "●" else "○"} ${m.label}") },
-                                            onClick = {
-                                                showWbMachineMenu = false
-                                                displayWbMachineId = m.machineId
-                                                explicitWbMachineId = m.machineId
-                                            }
-                                        )
-                                    }
-                                }
+                                    },
+                                    onSelect = { id ->
+                                        displayWbMachineId = id
+                                        explicitWbMachineId = id
+                                    },
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
                             }
-                        }
 
-                        if (showAgyControls) {
-                            val awake = activeAgyMachine?.caffeinate?.enabled == true
-                            Surface(
-                                onClick = {
-                                    if (caffeinateBusy) return@Surface
-                                    caffeinateBusy = true
-                                    scope.launch {
-                                        val next = !awake
-                                        val mid = explicitAgyMachineId.takeIf { it.isNotBlank() }
-                                            ?: displayAgyMachineId.takeIf { it.isNotBlank() }
-                                            ?: activeAgyMachine?.machineId
-                                        runCatching { repository.api.toggleAgyCaffeinate(next, mid) }
-                                            .onSuccess { enabled ->
-                                                agyMachines = agyMachines.map {
-                                                    if (it.machineId == activeAgyMachine?.machineId) {
-                                                        it.copy(caffeinate = it.caffeinate.copy(enabled = enabled))
-                                                    } else it
+                            if (showAgyControls) {
+                                val awake = activeAgyMachine?.caffeinate?.enabled == true
+                                Surface(
+                                    onClick = {
+                                        if (caffeinateBusy) return@Surface
+                                        caffeinateBusy = true
+                                        scope.launch {
+                                            val next = !awake
+                                            val mid = explicitAgyMachineId.takeIf { it.isNotBlank() }
+                                                ?: displayAgyMachineId.takeIf { it.isNotBlank() }
+                                                ?: activeAgyMachine?.machineId
+                                            runCatching { repository.api.toggleAgyCaffeinate(next, mid) }
+                                                .onSuccess { enabled ->
+                                                    agyMachines = agyMachines.map {
+                                                        if (it.machineId == activeAgyMachine?.machineId) {
+                                                            it.copy(caffeinate = it.caffeinate.copy(enabled = enabled))
+                                                        } else it
+                                                    }
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (enabled) {
+                                                            if (isZh) "已开启防休眠" else "Keep-awake enabled"
+                                                        } else {
+                                                            if (isZh) "已关闭防休眠" else "Keep-awake disabled"
+                                                        },
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
                                                 }
-                                                Toast.makeText(
-                                                    context,
-                                                    if (enabled) {
-                                                        if (isZh) "已开启防休眠" else "Keep-awake enabled"
-                                                    } else {
-                                                        if (isZh) "已关闭防休眠" else "Keep-awake disabled"
-                                                    },
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                            }
-                                            .onFailure { err ->
-                                                Toast.makeText(
-                                                    context,
-                                                    err.message ?: (if (isZh) "操作失败" else "Failed"),
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                            }
-                                        caffeinateBusy = false
-                                    }
-                                },
-                                shape = RoundedCornerShape(RokBotRadius.pill),
-                                color = if (awake) colors.warning.copy(alpha = 0.14f) else colors.bgPaper,
-                                border = BorderStroke(1.dp, if (awake) colors.warning.copy(alpha = 0.45f) else colors.border)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                .onFailure { err ->
+                                                    Toast.makeText(
+                                                        context,
+                                                        err.message ?: (if (isZh) "操作失败" else "Failed"),
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            caffeinateBusy = false
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(RokBotRadius.pill),
+                                    color = if (awake) colors.warning.copy(alpha = 0.14f) else colors.bgPaper,
+                                    border = BorderStroke(1.dp, if (awake) colors.warning.copy(alpha = 0.45f) else colors.border)
                                 ) {
-                                    Icon(Icons.Rounded.Coffee, null, tint = if (awake) colors.warning else colors.textSecondary, modifier = Modifier.size(14.dp))
-                                    Text(tr("防休眠", "Awake"), color = if (awake) colors.warning else colors.textSecondary, fontSize = 11.5.sp)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Coffee, null, tint = if (awake) colors.warning else colors.textSecondary, modifier = Modifier.size(14.dp))
+                                        Text(
+                                            tr("防休眠", "Awake"),
+                                            color = if (awake) colors.warning else colors.textSecondary,
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
-
-                        Spacer(Modifier.weight(1f))
 
                         activeTab?.let { tab ->
-                            if (activeTabCanGoBack) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (activeTabCanGoBack) {
+                                    Surface(
+                                        onClick = {
+                                            haptics.tick()
+                                            (webViewCache.get(tab.id)?.webView ?: localWebViews[tab.id])?.let { wv ->
+                                                if (wv.canGoBack()) {
+                                                    wv.goBack()
+                                                    canGoBackByTab[tab.id] = wv.canGoBack()
+                                                }
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        color = colors.bgPaper,
+                                        border = BorderStroke(1.dp, colors.border),
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, tr("后退", "Back"), tint = colors.textSecondary, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
                                 Surface(
                                     onClick = {
                                         haptics.tick()
-                                        (webViewCache.get(tab.id)?.webView ?: localWebViews[tab.id])?.let { wv ->
-                                            if (wv.canGoBack()) {
-                                                wv.goBack()
-                                                canGoBackByTab[tab.id] = wv.canGoBack()
-                                            }
-                                        }
+                                        reloadCounters[tab.id] = (reloadCounters[tab.id] ?: 0) + 1
                                     },
                                     shape = CircleShape,
                                     color = colors.bgPaper,
@@ -646,52 +775,60 @@ fun PluginWorkbenchScreen(
                                     modifier = Modifier.size(32.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, tr("后退", "Back"), tint = colors.textSecondary, modifier = Modifier.size(16.dp))
+                                        Icon(Icons.Rounded.Refresh, tr("刷新", "Reload"), tint = colors.textSecondary, modifier = Modifier.size(16.dp))
                                     }
                                 }
-                            }
-                            Surface(
-                                onClick = {
-                                    haptics.tick()
-                                    reloadCounters[tab.id] = (reloadCounters[tab.id] ?: 0) + 1
-                                },
-                                shape = CircleShape,
-                                color = colors.bgPaper,
-                                border = BorderStroke(1.dp, colors.border),
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Rounded.Refresh, tr("刷新", "Reload"), tint = colors.textSecondary, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                            if (tab.renderMode != "ports-grid") {
-                                Surface(
-                                    onClick = {
-                                        scope.launch {
-                                            val currentUri = currentUrlByTab[tab.id]?.let { runCatching { Uri.parse(it) }.getOrNull() }
-                                            val overridePath = currentUri?.encodedPath?.takeIf { path ->
-                                                path.startsWith("/plugins/") || path.startsWith("/plugin-ui/") || path.startsWith("/local/plugins/")
-                                            }
-                                            val url = resolveTabUrl(tab, overridePath = overridePath, includeTicket = false) ?: return@launch
-                                            val safeUrl = stripTicketQueryParam(url)
-                                            runCatching {
-                                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
-                                                    putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
-                                                    if (context !is Activity) {
-                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                if (tab.renderMode != "ports-grid") {
+                                    Surface(
+                                        onClick = {
+                                            scope.launch {
+                                                val base = (selectEffectiveHttpGatewayUrl(
+                                                    repository.api.resolveGatewayUrl(),
+                                                    repository.api.currentGatewayUrl()
+                                                ) ?: selectEffectiveHttpGatewayUrl(
+                                                    Storage.getGatewayUrl(context),
+                                                    null
+                                                ))?.trimEnd('/') ?: return@launch
+                                                val activeMid = when (tab.pluginId) {
+                                                    "agy-remote" -> explicitAgyMachineId.ifBlank { displayAgyMachineId }
+                                                    "coding-workbench" -> explicitWbMachineId.ifBlank { displayWbMachineId }
+                                                    else -> initialMachineId.orEmpty()
+                                                }.takeIf { it.isNotBlank() }
+                                                val safeUrl = buildExternalWorkbenchUrl(
+                                                    baseGatewayUrl = base,
+                                                    pluginId = tab.pluginId,
+                                                    tabBasePath = tab.resolvedBasePath(),
+                                                    currentUrl = currentUrlByTab[tab.id],
+                                                    conversationId = initialConversationId,
+                                                    machineId = activeMid,
+                                                    themeParam = themeParam,
+                                                    langParam = langParam
+                                                ) ?: return@launch
+                                                runCatching {
+                                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                                                        putExtra("dev.rokbot.nativeapp.ALLOW_EXTERNAL", true)
+                                                        if (context !is Activity) {
+                                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        }
                                                     }
+                                                    context.startActivity(intent)
+                                                }.onFailure {
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (isZh) "无法打开外部浏览器" else "Unable to open external browser",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
                                                 }
-                                                context.startActivity(intent)
                                             }
+                                        },
+                                        shape = CircleShape,
+                                        color = colors.bgPaper,
+                                        border = BorderStroke(1.dp, colors.border),
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, tr("在浏览器打开", "Open externally"), tint = colors.textSecondary, modifier = Modifier.size(16.dp))
                                         }
-                                    },
-                                    shape = CircleShape,
-                                    color = colors.bgPaper,
-                                    border = BorderStroke(1.dp, colors.border),
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, tr("在浏览器打开", "Open externally"), tint = colors.textSecondary, modifier = Modifier.size(16.dp))
                                     }
                                 }
                             }
@@ -900,6 +1037,7 @@ private fun WorkbenchIframePane(
     var pageCommitted by remember(tab.id) { mutableStateOf(initialCacheHit?.pageCommitted == true) }
     var errorMsg by remember(tab.id) { mutableStateOf<String?>(null) }
     var retryNonce by remember(tab.id) { mutableIntStateOf(0) }
+    var lastRecoveryAtMs by remember(tab.id) { mutableStateOf(0L) }
     var useCachedEntry by remember(tab.id, desiredTargetKey, nonce, retryNonce) {
         mutableStateOf(
             if (retryNonce > 0 || nonce > 0) null
@@ -1096,6 +1234,14 @@ private fun WorkbenchIframePane(
                                         val urlStr = uri.toString()
                                         val effectiveOrigin = latestGatewayUrlProvider()?.takeIf { it.isNotBlank() }
                                             ?: latestGatewayUrl
+                                        if (request.isForMainFrame &&
+                                            isAccidentalHostAppRouteForWorkbench(urlStr, effectiveOrigin, tab.pluginId)
+                                        ) {
+                                            view?.stopLoading()
+                                            view?.post { callbacks.onRecoverWorkbenchEntry?.invoke() }
+                                                ?: callbacks.onRecoverWorkbenchEntry?.invoke()
+                                            return true
+                                        }
                                         if (isAllowedWorkbenchNavigation(urlStr, effectiveOrigin)) {
                                             return false
                                         }
@@ -1115,6 +1261,20 @@ private fun WorkbenchIframePane(
                                             }
                                         }
                                         return true
+                                    }
+
+                                    override fun onPageStarted(
+                                        view: WebView?,
+                                        pageUrl: String?,
+                                        favicon: android.graphics.Bitmap?
+                                    ) {
+                                        val effectiveOrigin = latestGatewayUrlProvider()?.takeIf { it.isNotBlank() }
+                                            ?: latestGatewayUrl
+                                        if (isAccidentalHostAppRouteForWorkbench(pageUrl, effectiveOrigin, tab.pluginId)) {
+                                            view?.stopLoading()
+                                            view?.post { callbacks.onRecoverWorkbenchEntry?.invoke() }
+                                                ?: callbacks.onRecoverWorkbenchEntry?.invoke()
+                                        }
                                     }
 
                                     override fun onPageCommitVisible(view: WebView?, pageUrl: String?) {
@@ -1172,11 +1332,16 @@ private fun WorkbenchIframePane(
                                         errorResponse: WebResourceResponse?
                                     ) {
                                         if (request?.isForMainFrame != true) return
-                                        val mime = errorResponse?.mimeType?.lowercase().orEmpty()
-                                        if (mime.contains("text/html")) return
                                         val status = errorResponse?.statusCode ?: 500
+                                        val mime = errorResponse?.mimeType?.lowercase().orEmpty()
                                         if (status >= 400) {
                                             holder.isLoaded = false
+                                            if (mime.contains("text/html")) {
+                                                // Keep friendly offline/auth HTML visible, but avoid caching error responses as warm hits.
+                                                holder.hasDispatchedLoad = false
+                                                holder.pageCommitted = true
+                                                return
+                                            }
                                             holder.pageCommitted = true
                                             callbacks.onError?.invoke("HTTP $status")
                                         }
@@ -1278,6 +1443,22 @@ private fun WorkbenchIframePane(
                                     "工作台渲染进程已退出，请点击重试。"
                                 } else {
                                     "Workbench renderer exited. Tap Retry."
+                                }
+                            }
+                            entry.callbacks.onRecoverWorkbenchEntry = {
+                                val nowMs = System.currentTimeMillis()
+                                if (nowMs - lastRecoveryAtMs >= 1_500L) {
+                                    lastRecoveryAtMs = nowMs
+                                    entry.hasDispatchedLoad = false
+                                    entry.isLoaded = false
+                                    entry.pageCommitted = false
+                                    wv.tag = null
+                                    errorMsg = null
+                                    resolvedUrl = null
+                                    useCachedEntry = null
+                                    pageCommitted = false
+                                    loading = true
+                                    retryNonce += 1
                                 }
                             }
                             entry.callbacks.onShowFileChooser = { cb, types ->
@@ -1391,6 +1572,58 @@ val LucideTerminalIcon: ImageVector by lazy {
             lineTo(20f, 19f)
         }
     }.build()
+}
+
+private data class WorkbenchMachineMenuItem(
+    val id: String,
+    val label: String
+)
+
+@Composable
+private fun WorkbenchMachineSelector(
+    label: String,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    items: List<WorkbenchMachineMenuItem>,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RokBotPalette
+    Box(modifier = modifier) {
+        Surface(
+            onClick = { onExpandedChange(true) },
+            shape = RoundedCornerShape(RokBotRadius.pill),
+            color = colors.bgPaper,
+            border = BorderStroke(1.dp, colors.border)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    label,
+                    color = colors.textPrimary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Icon(Icons.Rounded.ArrowDropDown, null, tint = colors.textMuted, modifier = Modifier.size(16.dp))
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { onExpandedChange(false) }) {
+            items.forEach { item ->
+                DropdownMenuItem(
+                    text = { Text(item.label) },
+                    onClick = {
+                        onExpandedChange(false)
+                        onSelect(item.id)
+                    }
+                )
+            }
+        }
+    }
 }
 
 @Composable

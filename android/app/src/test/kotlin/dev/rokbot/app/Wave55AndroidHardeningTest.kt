@@ -195,6 +195,7 @@ class Wave55AndroidHardeningTest {
         val db = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java)
             .allowMainThreadQueries()
             .build()
+        var repo1: ChatRepository? = null
         try {
             val baseUrl = server.url("/").toString().trimEnd('/')
             seedPairedCredentials(gatewayUrl = baseUrl, token = "tok-unpair", deviceId = "dev-unpair")
@@ -234,6 +235,7 @@ class Wave55AndroidHardeningTest {
             val api = HostApiService(context, OkHttpClient(), gatewayUrlProvider = { baseUrl }, tokenProvider = { "tok-unpair" })
             val stream = HostEventStream(context, OkHttpClient()) { baseUrl }
             val repo = ChatRepository(context, api, stream, db)
+            repo1 = repo
 
             // Populate AttachmentChunkDataSource metaCache (probing file:// -> 404, stripped -> 200 = 2 RPCs)
             val dataSource = AttachmentChunkDataSource(api)
@@ -268,6 +270,7 @@ class Wave55AndroidHardeningTest {
             dsAfter.close()
             assertEquals(5, rpcCalls.get())
         } finally {
+            repo1?.closeAndAwait()
             db.close()
             server.shutdown()
         }
@@ -280,6 +283,7 @@ class Wave55AndroidHardeningTest {
         val db = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java)
             .allowMainThreadQueries()
             .build()
+        var repo2: ChatRepository? = null
         try {
             val baseUrl = server.url("/").toString().trimEnd('/')
             seedPairedCredentials(gatewayUrl = baseUrl, token = "tok-switch", deviceId = "dev-switch")
@@ -296,6 +300,7 @@ class Wave55AndroidHardeningTest {
             val api = HostApiService(context, OkHttpClient(), gatewayUrlProvider = { baseUrl }, tokenProvider = { "tok-switch" })
             val stream = HostEventStream(context, OkHttpClient()) { baseUrl }
             val repo = ChatRepository(context, api, stream, db)
+            repo2 = repo
 
             val ds = AttachmentChunkDataSource(api)
             val chunkUri = AttachmentChunkDataSource.buildUri("bot1", "file:///attachments/clip.mp4")
@@ -331,6 +336,7 @@ class Wave55AndroidHardeningTest {
             ds.close()
             assertEquals(7, rpcCalls.get())
         } finally {
+            repo2?.closeAndAwait()
             db.close()
             server.shutdown()
         }

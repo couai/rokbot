@@ -36,6 +36,7 @@ import {
   raceWithAbort,
   resolveToolTimeoutMs,
 } from '../kernel/engine/tool-timeout-policy.js';
+import { recordDiagnosticSourceOutcome } from '../kernel/diagnostics/health-errors.js';
 
 export interface PluginToolExecutionContext {
   conversationAgentId?: string;
@@ -668,6 +669,9 @@ export class PluginEngine {
     args: Record<string, unknown>,
     execCtx?: PluginToolExecutionContext,
   ): Promise<ToolExecutionResult> {
+    const startMs = Date.now();
+    const match = this.findEnabledTool(toolName);
+    const pluginId = match?.plugin.id ?? 'unknown-plugin';
     const timeoutMs = resolveToolTimeoutMs(toolName, execCtx?.timeoutMs);
     const coop = createCooperativeToolSignal(
       execCtx?.signal,
@@ -675,7 +679,7 @@ export class PluginEngine {
       `Plugin tool "${toolName}" timed out`,
     );
     try {
-      return await raceWithAbort(
+      const result = await raceWithAbort(
         this.executeToolInner(agentId, _userId, toolName, args, {
           ...execCtx,
           signal: coop.signal,
@@ -684,11 +688,30 @@ export class PluginEngine {
         coop.signal,
         `Plugin tool "${toolName}"`,
       );
+      recordDiagnosticSourceOutcome(this.db, {
+        source: 'plugin',
+        sourceId: pluginId,
+        ok: result.isError !== true,
+        latencyMs: Date.now() - startMs,
+        agentId,
+        userId: _userId,
+        error: result.isError ? JSON.stringify(result.output ?? 'plugin tool error').slice(0, 240) : undefined,
+      });
+      return result;
     } catch (err) {
       if (execCtx?.signal?.aborted) {
         throw err;
       }
       const timedOut = coop.timedOut() || (err instanceof Error && err.name === 'TimeoutError');
+      recordDiagnosticSourceOutcome(this.db, {
+        source: 'plugin',
+        sourceId: pluginId,
+        ok: false,
+        latencyMs: Date.now() - startMs,
+        agentId,
+        userId: _userId,
+        error: err,
+      });
       return {
         output: {
           ok: false,

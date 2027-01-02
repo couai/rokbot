@@ -825,3 +825,169 @@ export const ContextWindowVisualizer: React.FC<ContextWindowVisualizerProps> = (
     </div>
   );
 };
+
+export interface StageWaterfallItem {
+  id: string;
+  scenario: string | null;
+  model: string | null;
+  prefixStatus?: string | null;
+  changedBlocks?: string[];
+  tokens?: {
+    cacheRead?: number | null;
+    cacheWrite?: number | null;
+    cacheReadReported?: boolean | null;
+    cacheWriteReported?: boolean | null;
+    cacheHitRate?: number | null;
+  };
+  stagesMs: {
+    promptAssemblyMs: number | null;
+    firstEventMs: number | null;
+    firstVisibleTextMs: number | null;
+    ttftMs: number | null;
+    reasoningMs: number | null;
+    generationMs: number | null;
+    toolExecutionMs: number | null;
+    totalDurationMs: number | null;
+  };
+}
+
+const WATERFALL_STAGES = [
+  { key: 'promptAssemblyMs', zh: '提示组装', en: 'Prompt', color: '#64748B' },
+  { key: 'firstEventMs', zh: '首事件', en: 'First', color: '#2563EB' },
+  { key: 'reasoningMs', zh: '思考', en: 'Reason', color: '#7C3AED' },
+  { key: 'generationMs', zh: '可见生成', en: 'Gen', color: '#10B981' },
+  { key: 'toolExecutionMs', zh: '工具执行', en: 'Tools', color: '#EA580C' },
+] as const;
+
+export const StageWaterfallChart: React.FC<{
+  items: StageWaterfallItem[];
+  lang: import('@/lib/i18n').Lang;
+}> = ({ items, lang }) => {
+  const maxTotal = Math.max(
+    1,
+    ...items.map((it) => it.stagesMs.totalDurationMs ?? 0),
+  );
+  const fmtNullMs = (v: number | null) => (v === null ? '—' : `${Math.round(v)}ms`);
+
+  return (
+    <div data-testid="diagnostics-waterfall-chart" className="space-y-2.5">
+      <div className="flex flex-wrap gap-3 text-[10.5px] text-[var(--rok-text-muted)]">
+        {WATERFALL_STAGES.map((st) => (
+          <span key={st.key} className="inline-flex items-center gap-1">
+            <span className="w-2 h-2 rounded-[2px]" style={{ backgroundColor: st.color }} />
+            <span>{bi(st.zh, st.en, lang)}</span>
+          </span>
+        ))}
+      </div>
+      {items.length === 0 ? (
+        <div className="py-4 text-center text-xs text-[var(--rok-text-muted)]">
+          {bi('暂无阶段耗时样本', 'No stage waterfall samples yet', lang)}
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {items.slice(0, 12).map((item) => {
+            const tot = item.stagesMs.totalDurationMs ?? 0;
+            const scaleTotal = Math.max(1, maxTotal);
+            const tk = item.tokens;
+            const readBadge =
+              tk?.cacheReadReported === true && tk.cacheHitRate != null
+                ? `R:${Math.round(tk.cacheHitRate * 100)}%`
+                : tk?.cacheWriteReported === true && tk.cacheWrite != null
+                  ? `R:— · W:${tk.cacheWrite}`
+                  : null;
+            return (
+              <div key={item.id} className="space-y-1 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono truncate text-[var(--rok-text-primary)]">
+                    {item.scenario ?? '—'} · {item.model ?? '—'}
+                    {readBadge ? (
+                      <span className="ml-1.5 text-[10px] text-[var(--rok-text-muted)]">{readBadge}</span>
+                    ) : null}
+                  </span>
+                  <span className="font-mono tabular-nums text-[var(--rok-text-muted)] shrink-0">
+                    First {fmtNullMs(item.stagesMs.firstEventMs)} · Vis {fmtNullMs(item.stagesMs.firstVisibleTextMs)} · Tot {fmtNullMs(item.stagesMs.totalDurationMs)}
+                  </span>
+                </div>
+                <div className="h-2.5 w-full rounded-full bg-[var(--rok-bg-surface-2)] overflow-hidden flex gap-[1px]">
+                  {WATERFALL_STAGES.map((st) => {
+                    const val = item.stagesMs[st.key];
+                    if (val === null || val <= 0) return null;
+                    const pct = Math.max(1.5, (val / Math.max(scaleTotal, tot)) * 100);
+                    return (
+                      <div
+                        key={st.key}
+                        title={`${bi(st.zh, st.en, lang)}: ${val}ms`}
+                        style={{ width: `${pct}%`, backgroundColor: st.color }}
+                        className="h-full"
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export interface DiagnosticsTrendPoint {
+  id: string;
+  label: string;
+  ttftP50Ms: number | null;
+  ttftP95Ms: number | null;
+  cacheHitRate: number | null;
+}
+
+export const DiagnosticsTrendChart: React.FC<{
+  points: DiagnosticsTrendPoint[];
+  lang: import('@/lib/i18n').Lang;
+}> = ({ points, lang }) => {
+  const valid = points.slice(-16);
+  const maxMs = Math.max(
+    1,
+    ...valid.map((p) => Math.max(p.ttftP50Ms ?? 0, p.ttftP95Ms ?? 0)),
+  );
+
+  if (valid.length === 0) {
+    return (
+      <div data-testid="diagnostics-trend-chart" className="py-4 text-center text-xs text-[var(--rok-text-muted)]">
+        {bi('暂无基准趋势样本', 'No benchmark trend samples yet', lang)}
+      </div>
+    );
+  }
+
+  return (
+    <div data-testid="diagnostics-trend-chart" className="space-y-2">
+      <div className="flex items-end gap-1.5 h-24 pt-2">
+        {valid.map((pt) => {
+          const p50 = pt.ttftP50Ms;
+          const p95 = pt.ttftP95Ms;
+          const h50 = p50 !== null ? Math.max(6, Math.round((p50 / maxMs) * 100)) : 4;
+          const h95 = p95 !== null ? Math.max(6, Math.round((p95 / maxMs) * 100)) : 4;
+          return (
+            <div
+              key={pt.id}
+              title={`${pt.label} | TTFT P50=${p50 ?? '—'}ms P95=${p95 ?? '—'}ms | Cache=${pt.cacheHitRate !== null ? `${Math.round(pt.cacheHitRate * 100)}%` : '—'}`}
+              className="flex-1 min-w-[8px] h-full flex items-end gap-[2px]"
+            >
+              <div
+                className="flex-1 rounded-t-[3px] bg-[#2563EB]"
+                style={{ height: `${h50}%`, opacity: p50 === null ? 0.25 : 0.9 }}
+              />
+              <div
+                className="flex-1 rounded-t-[3px] bg-[#7C3AED]"
+                style={{ height: `${h95}%`, opacity: p95 === null ? 0.25 : 0.65 }}
+              />
+            </div>
+          );
+        })}
+      </div>
+      <div className="flex items-center justify-between text-[10.5px] text-[var(--rok-text-muted)]">
+        <span>{bi('蓝: TTFT P50 · 紫: TTFT P95', 'Blue: TTFT P50 · Purple: TTFT P95', lang)}</span>
+        <span className="font-mono">{valid.length} runs</span>
+      </div>
+    </div>
+  );
+};

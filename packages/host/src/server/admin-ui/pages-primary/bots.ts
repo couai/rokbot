@@ -36,6 +36,17 @@ export const ADMIN_UI_PRIMARY_BOTS_JS = `
     var map = {};
     permsEntries.forEach(function (pair) { map[pair[0]] = pair[1]; });
     state.botPermissionsById = map;
+
+    var diagEntries = await Promise.all(
+      state.bots.map(function (b) {
+        return api('/agents/' + encodeURIComponent(b.id) + '/diagnostic-grant')
+          .then(function (r) { return [b.id, r && r.grant ? r.grant : null]; })
+          .catch(function () { return [b.id, null]; });
+      })
+    );
+    var diagMap = {};
+    diagEntries.forEach(function (pair) { diagMap[pair[0]] = pair[1]; });
+    state.botDiagnosticGrantsById = diagMap;
   }
 
   function renderBotsPage() {
@@ -175,6 +186,57 @@ export const ADMIN_UI_PRIMARY_BOTS_JS = `
         '</div>'
       );
 
+      var botDiagGrant = (state.botDiagnosticGrantsById && state.botDiagnosticGrantsById[selected.id]) || null;
+      var diagStatus = (botDiagGrant && botDiagGrant.status) || 'none';
+      var diagBadge = diagStatus === 'active'
+        ? '<span class="badge badge-success">' + esc(t('已授权', 'Active')) + '</span>'
+        : diagStatus === 'expired'
+          ? '<span class="badge badge-warning">' + esc(t('已过期', 'Expired')) + '</span>'
+          : diagStatus === 'revoked'
+            ? '<span class="badge badge-danger">' + esc(t('已撤销', 'Revoked')) + '</span>'
+            : '<span class="badge">' + esc(t('未授权', 'None')) + '</span>';
+      var diagPresetVal = (botDiagGrant && botDiagGrant.preset) || 'none';
+      var diagScenariosVal = (botDiagGrant && Array.isArray(botDiagGrant.allowedScenarios)) ? botDiagGrant.allowedScenarios.join(',') : '';
+      var diagCrossScenario = Boolean(botDiagGrant && botDiagGrant.allowCrossScenario);
+      var diagExpiresTxt = (botDiagGrant && botDiagGrant.expiresAtMs)
+        ? fmtTime(botDiagGrant.expiresAtMs)
+        : t('不过期（需手动撤销）', 'No expiry (manual revoke)');
+
+      var botDiagHtml = (
+        '<div class="card" style="margin-top:16px" id="botDiagnosticsGrantCard">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:10px">' +
+        '<div><strong style="font-size:15px">' + esc(selected.name || selected.id) + ' · ' + esc(t('只读自我诊断授权', 'Read-Only Diagnostics Grant')) + '</strong> ' + diagBadge +
+        '<div style="font-size:12px;color:var(--text-secondary)">' + esc(t('细粒度按 Bot / 用户 / 场景隔离，禁止跨用户与底层原始数据访问，所有调用记录安全审计', 'Isolated by Bot, user & scenario; no raw data access; all invocations audited')) + '</div></div>' +
+        '<div class="row" style="gap:8px">' +
+        '<button type="button" class="btn btn-sm" id="saveBotDiagGrantBtn" data-diag-grant-agent="' + esc(selected.id) + '">' + esc(t('应用授权', 'Apply Grant')) + '</button>' +
+        '<button type="button" class="btn btn-danger btn-sm" id="revokeBotDiagGrantBtn" data-diag-revoke-agent="' + esc(selected.id) + '">' + esc(t('立即撤销', 'Revoke')) + '</button>' +
+        '</div>' +
+        '</div>' +
+        '<div class="grid-3" style="gap:10px">' +
+        '<div class="field-group"><label class="field-label">' + esc(t('授权预设', 'Grant Preset')) + '</label>' +
+        '<select class="select" id="botDiagPreset">' +
+        '<option value="none"' + (diagPresetVal === 'none' ? ' selected' : '') + '>' + esc(t('未授权 (none)', 'None (none)')) + '</option>' +
+        '<option value="usage_readonly"' + (diagPresetVal === 'usage_readonly' ? ' selected' : '') + '>' + esc(t('只读用量 (usage_readonly)', 'Usage Read-Only')) + '</option>' +
+        '<option value="perf_readonly"' + (diagPresetVal === 'perf_readonly' ? ' selected' : '') + '>' + esc(t('用量 + 延迟与缓存 (perf_readonly)', 'Usage + Perf & Cache')) + '</option>' +
+        '<option value="full_readonly"' + (diagPresetVal === 'full_readonly' ? ' selected' : '') + '>' + esc(t('全量只读自我诊断 (full_readonly)', 'Full Read-Only Diagnostics')) + '</option>' +
+        '</select></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('有效期', 'Expiration TTL')) + '</label>' +
+        '<select class="select" id="botDiagTtlSec">' +
+        '<option value="3600">' + esc(t('1 小时', '1 Hour')) + '</option>' +
+        '<option value="86400" selected>' + esc(t('24 小时', '24 Hours')) + '</option>' +
+        '<option value="604800">' + esc(t('7 天', '7 Days')) + '</option>' +
+        '<option value="0">' + esc(t('长期有效（手动撤销）', 'No Expiry')) + '</option>' +
+        '</select></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('允许场景（逗号分隔，留空不限）', 'Allowed Scenarios (comma-separated, blank = all)')) + '</label>' +
+        '<input class="input mono" id="botDiagScenarios" value="' + esc(diagScenariosVal) + '" placeholder="chat,subagent,automation" /></div>' +
+        '</div>' +
+        '<div class="row" style="justify-content:space-between;margin-top:8px;font-size:12px;color:var(--text-secondary)">' +
+        checkboxHtml('botDiagCrossScenario', Boolean(diagCrossScenario), t('允许查询授权范围内的其他场景', 'Allow querying other authorized scenarios')) +
+        '<span>' + esc(t('到期时间: ', 'Expires: ')) + esc(diagExpiresTxt) + '</span>' +
+        '</div>' +
+        '</div>'
+      );
+
       permEditorHtml = (
         '<div class="card" style="margin-top:16px" id="botPermissionsCard">' +
         '<div class="row" style="justify-content:space-between;margin-bottom:12px">' +
@@ -198,6 +260,7 @@ export const ADMIN_UI_PRIMARY_BOTS_JS = `
         '<div><div style="font-weight:600;font-size:13px;margin-bottom:6px">' + esc(t('工具级权限覆盖 (CUA / 工具)', 'Per-Tool Overrides (CUA / Tools)')) + '</div>' + toolRows + '</div>' +
         '</div>' +
         '</div>' +
+        botDiagHtml +
         botWebhooksHtml
       );
     }
@@ -317,6 +380,48 @@ export const ADMIN_UI_PRIMARY_BOTS_JS = `
         });
         state.botPermissionsById[botId] = updated;
         toast(t('Bot 工具权限已保存', 'Bot tool permissions saved'), 'success');
+        render();
+      } catch (e) { toast(e.message, 'danger'); }
+    };
+
+    var saveDiagBtn = document.getElementById('saveBotDiagGrantBtn');
+    if (saveDiagBtn) saveDiagBtn.onclick = async function () {
+      var botId = this.getAttribute('data-diag-grant-agent');
+      var preset = document.getElementById('botDiagPreset').value;
+      var ttlSec = Number(document.getElementById('botDiagTtlSec').value || '0');
+      var rawScenarios = (document.getElementById('botDiagScenarios').value || '').trim();
+      var allowedScenarios = rawScenarios
+        ? rawScenarios.split(',').map(function (s) { return s.trim(); }).filter(Boolean)
+        : null;
+      var allowCrossScenario = Boolean(document.getElementById('botDiagCrossScenario').checked);
+      try {
+        var r = await api('/agents/' + encodeURIComponent(botId) + '/diagnostic-grant', {
+          method: 'PUT',
+          body: JSON.stringify({
+            preset: preset,
+            allowedScenarios: allowedScenarios,
+            allowCrossScenario: allowCrossScenario,
+            expiresInSec: ttlSec > 0 ? ttlSec : null
+          })
+        });
+        state.botDiagnosticGrantsById = state.botDiagnosticGrantsById || {};
+        state.botDiagnosticGrantsById[botId] = r.grant || null;
+        toast(t('诊断授权已更新', 'Diagnostic grant updated'), 'success');
+        render();
+      } catch (e) { toast(e.message, 'danger'); }
+    };
+
+    var revokeDiagBtn = document.getElementById('revokeBotDiagGrantBtn');
+    if (revokeDiagBtn) revokeDiagBtn.onclick = async function () {
+      var botId = this.getAttribute('data-diag-revoke-agent');
+      try {
+        var r = await api('/agents/' + encodeURIComponent(botId) + '/diagnostic-grant/revoke', {
+          method: 'POST',
+          body: JSON.stringify({ reason: 'Revoked via Admin UI' })
+        });
+        state.botDiagnosticGrantsById = state.botDiagnosticGrantsById || {};
+        state.botDiagnosticGrantsById[botId] = r.grant || null;
+        toast(t('诊断授权已撤销', 'Diagnostic grant revoked'), 'success');
         render();
       } catch (e) { toast(e.message, 'danger'); }
     };

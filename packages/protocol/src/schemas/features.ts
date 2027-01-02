@@ -848,6 +848,7 @@ export const SuggestionItemSchema = z.object({
 export const SuggestionsResponseSchema = z.object({
   enabled: z.boolean(),
   aiEnabled: z.boolean(),
+  completionEnabled: z.boolean().optional(),
   runningChipsEnabled: z.boolean().optional(),
   quickPhrases: z.array(QuickPhraseSchema),
   aiSuggestions: z.array(z.string()),
@@ -867,6 +868,7 @@ export const SuggestionsResponseSchema = z.object({
   requestId: z.string(),
   historyId: z.string(),
   contextDigest: z.string().optional(),
+  draft: z.string().optional(),
 });
 export type SuggestionsResponse = z.infer<typeof SuggestionsResponseSchema>;
 
@@ -886,6 +888,7 @@ export const SuggestionsRequestSchema = z.object({
   lastEntryId: z.string().max(256).optional(),
   locale: z.string().max(32).optional(),
   requestId: z.string().max(256).optional(),
+  draft: z.string().max(4000).optional(),
   prefetch: z.boolean().optional(),
   allowStale: z.boolean().optional(),
   refresh: z.boolean().optional(),

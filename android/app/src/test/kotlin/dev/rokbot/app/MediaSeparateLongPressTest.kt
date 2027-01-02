@@ -5,6 +5,7 @@ import dev.rokbot.app.data.model.TranscriptEntry
 import dev.rokbot.app.data.repo.NormalizedChatItem
 import dev.rokbot.app.data.repo.TranscriptNormalizer
 import dev.rokbot.app.ui.chat.OverlayActions
+import dev.rokbot.app.ui.chat.RowLongPressActiveState
 import dev.rokbot.app.ui.chat.computeOverlayActionsForTarget
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -273,5 +274,15 @@ class MediaSeparateLongPressTest {
         assertEquals("图2", bubbles[2].attachments.first().caption)
         assertEquals("", bubbles[3].content)
         assertEquals("视频说明", bubbles[3].attachments.first().caption)
+    }
+
+    @Test
+    fun rowLongPressActiveStateTracksLifecycleCleanly() {
+        val state = RowLongPressActiveState()
+        assertFalse(state.active)
+        state.active = true
+        assertTrue(state.active)
+        state.active = false
+        assertFalse(state.active)
     }
 }

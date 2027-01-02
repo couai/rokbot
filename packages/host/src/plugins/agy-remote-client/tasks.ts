@@ -2,13 +2,13 @@ import { getAgyConversationDetail } from './conversation-detail.js';
 import { compactSummary } from './formatting.js';
 import { buildAgyMediaPayload, type AgyImageMediaInput } from './media.js';
 import { listAgyProjects, resolveAgyProjectId } from './projects.js';
-import { callConnectRpc } from './transport.js';
+import { callConnectRpc, type AgyRpcEndpoint } from './transport.js';
 import { DEFAULT_AGY_MOUNT_PREFIX } from './upstream.js';
 
 const MEDIA_RPC_TIMEOUT_MS = 30_000;
 
 export async function createAgyTask(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   opts: {
     prompt?: string;
     images?: AgyImageMediaInput[];
@@ -107,7 +107,7 @@ export async function createAgyTask(
 }
 
 export async function sendAgyMessage(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   opts: {
     conversationId: string;
     prompt?: string;
@@ -144,7 +144,7 @@ export async function sendAgyMessage(
 }
 
 export async function cancelAgyTask(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   opts: { conversationId: string; killBackgroundTasks?: boolean; force?: boolean },
 ): Promise<{ ok: true; conversationId: string; forced: boolean }> {
   const cleanId = String(opts.conversationId || '').trim();
@@ -163,7 +163,7 @@ export async function cancelAgyTask(
 }
 
 export async function updateAgyConversation(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   opts: {
     conversationId: string;
     title?: string;
@@ -203,7 +203,7 @@ export async function updateAgyConversation(
 }
 
 export async function respondAgyInteraction(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   opts: {
     conversationId: string;
     trajectoryId?: string;

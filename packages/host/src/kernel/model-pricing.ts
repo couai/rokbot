@@ -19,6 +19,7 @@ import type {
   ModelRoutingConfig,
   SyncedModelEntry,
 } from '@rokbot/protocol';
+import { referenceContextWindow } from './providers/model-policy.js';
 
 export const MODELS_DEV_API_URL = 'https://models.dev/api.json';
 export const MODELS_DEV_CACHE_FILE = 'models-dev-catalog.json';
@@ -140,6 +141,10 @@ export const BUILTIN_MODEL_SPECS: Readonly<Record<string, ModelRefSpec>> = {
   'gpt-4.1-nano': { input: 0.1, output: 0.4, cacheRead: 0.025, contextWindowTokens: 1_047_576, maxOutputTokens: 32_768, source: 'builtin' },
 
   // OpenAI GPT-5 / 5.x / 6.x
+  'gpt-5-chat': { contextWindowTokens: 128_000, source: 'builtin' },
+  'gpt-5.1-chat': { contextWindowTokens: 128_000, source: 'builtin' },
+  'gpt-5.2-chat': { contextWindowTokens: 128_000, source: 'builtin' },
+  'gpt-5.3-chat': { contextWindowTokens: 128_000, source: 'builtin' },
   'gpt-5': { input: 1.25, output: 10, cacheRead: 0.125, contextWindowTokens: 400_000, maxOutputTokens: 128_000, source: 'builtin' },
   'gpt-5-mini': { input: 0.25, output: 2, cacheRead: 0.025, contextWindowTokens: 400_000, maxOutputTokens: 128_000, source: 'builtin' },
   'gpt-5-nano': { input: 0.05, output: 0.4, cacheRead: 0.005, contextWindowTokens: 400_000, maxOutputTokens: 128_000, source: 'builtin' },
@@ -188,6 +193,8 @@ export const BUILTIN_MODEL_SPECS: Readonly<Record<string, ModelRefSpec>> = {
   'claude-opus-5.6': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25, contextWindowTokens: 1_000_000, maxOutputTokens: 128_000, source: 'builtin' },
 
   // Google Gemini
+  'gemini-2.0-flash-thinking': { contextWindowTokens: 32_768, source: 'builtin' },
+  'gemini-2.0-flash-thinking-exp': { contextWindowTokens: 32_768, source: 'builtin' },
   'gemini-2.0-flash': { input: 0.1, output: 0.4, cacheRead: 0.025, contextWindowTokens: 1_048_576, maxOutputTokens: 8_192, source: 'builtin' },
   'gemini-2.0-flash-lite': { input: 0.075, output: 0.3, contextWindowTokens: 1_048_576, maxOutputTokens: 8_192, source: 'builtin' },
   'gemini-2.5-pro': { input: 1.25, output: 10, cacheRead: 0.3125, contextWindowTokens: 1_048_576, maxOutputTokens: 65_536, source: 'builtin' },
@@ -291,7 +298,7 @@ export function normalizePricingModelCandidates(raw: string): string[] {
 
   push(original);
 
-  // Iteratively strip region/aggregator prefixes
+  // Iteratively strip region/aggregator prefixes, plus unknown gateway/provider namespaces (`opencode-go/...`).
   let stripped = original;
   let changed = true;
   while (changed) {
@@ -310,24 +317,39 @@ export function normalizePricingModelCandidates(raw: string): string[] {
   }
   push(stripped);
 
-  // Strip routing suffixes & Bedrock prefixes/suffixes
-  const noSuffix = stripped
-    .replace(ROUTING_SUFFIX_RE, '')
-    .replace(/^(?:us|eu|ap|global)\.(?:anthropic|amazon|meta|deepseek|mistral)\./, '')
-    .replace(/^(?:anthropic|amazon|meta|deepseek|mistral)\./, '')
-    .replace(/-v\d+:\d+$/, '')
-    .replace(/:\d+$/, '');
-  push(noSuffix);
+  const namespaceSeeds = [stripped];
+  let slashTail = stripped;
+  while (slashTail.includes('/')) {
+    slashTail = slashTail.slice(slashTail.indexOf('/') + 1).trim();
+    if (!slashTail) break;
+    push(slashTail);
+    namespaceSeeds.push(slashTail);
+  }
 
-  // Strip date snapshots progressively
-  const bases = [noSuffix];
-  let cur = noSuffix;
-  for (let i = 0; i < 3; i++) {
-    const next = cur.replace(DATE_SNAPSHOT_RE, '');
-    if (!next || next === cur) break;
-    bases.push(next);
-    push(next);
-    cur = next;
+  // Strip routing suffixes, Bedrock prefixes/suffixes, and date snapshots progressively.
+  const bases: string[] = [];
+  const pushBase = (v: string) => {
+    const s = v.trim();
+    if (!s) return;
+    push(s);
+    if (!bases.includes(s)) bases.push(s);
+  };
+  for (const seed of namespaceSeeds) {
+    const noSuffix = seed
+      .replace(ROUTING_SUFFIX_RE, '')
+      .replace(/^(?:us|eu|ap|global)\.(?:anthropic|amazon|meta|deepseek|mistral)\./, '')
+      .replace(/^(?:anthropic|amazon|meta|deepseek|mistral)\./, '')
+      .replace(/-v\d+:\d+$/, '')
+      .replace(/:\d+$/, '');
+    pushBase(noSuffix);
+
+    let cur = noSuffix;
+    for (let i = 0; i < 3; i++) {
+      const next = cur.replace(DATE_SNAPSHOT_RE, '');
+      if (!next || next === cur) break;
+      pushBase(next);
+      cur = next;
+    }
   }
 
   for (const b of [...bases]) {
@@ -357,10 +379,16 @@ export function normalizePricingModelCandidates(raw: string): string[] {
     }
   }
 
-  // Strip trailing -instruct / -thinking / -chat / -highspeed / -splash-* when unmatched
+  // Strip trailing -instruct / -thinking / -chat / -highspeed / -non-reasoning when unmatched,
+  // preserving explicit capacity suffixes (-32k) and distinct model identities (gpt-5-chat, gemini-2.0-flash-thinking).
   for (const b of [...bases]) {
-    const trimmedTail = b.replace(/-(?:instruct|chat|thinking|reasoning|highspeed|non-reasoning)$/i, '');
-    if (trimmedTail && trimmedTail !== b) push(trimmedTail);
+    if (/-\d+k$/i.test(b)) continue;
+    const isDistinctChatOrThinking =
+      /^gpt-5(?:\.\d+)?-chat$/i.test(b) || /^gemini-2\.0-flash-thinking/i.test(b);
+    if (!isDistinctChatOrThinking) {
+      const trimmedTail = b.replace(/-(?:instruct|chat|thinking|reasoning|highspeed|non-reasoning)$/i, '');
+      if (trimmedTail && trimmedTail !== b) push(trimmedTail);
+    }
     const qwenBase = /^(qwen-?\d+(?:\.\d+)?-\d+b)/.exec(b);
     if (qwenBase) push(qwenBase[1]!.replace('qwen-', 'qwen'));
   }
@@ -779,6 +807,15 @@ export function resolveModelReference(
       if (!contextWindowTokens && hit.contextWindowTokens) contextWindowTokens = hit.contextWindowTokens;
       if (!maxOutputTokens && hit.maxOutputTokens) maxOutputTokens = hit.maxOutputTokens;
       if (pricing && contextWindowTokens && maxOutputTokens) break;
+    }
+  }
+
+  // 5. Pattern-based curated reference context specs (no fuzzy substring inflation)
+  if (!contextWindowTokens) {
+    const refSpec = referenceContextWindow(raw);
+    if (refSpec?.contextWindowTokens) {
+      contextWindowTokens = refSpec.contextWindowTokens;
+      if (!source) source = 'builtin';
     }
   }
 

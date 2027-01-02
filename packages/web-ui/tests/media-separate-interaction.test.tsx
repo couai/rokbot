@@ -264,4 +264,120 @@ describe('Separate media vs text right-click and long-press interactions', () =>
     fireEvent.contextMenu(inlineWrap, { clientX: 60, clientY: 60 });
     expect(screen.getByTestId('chat-media-context-menu')).toBeInTheDocument();
   });
+
+  it('keeps media menu open on synthetic mousedown after touch long-press and marks img non-draggable', () => {
+    vi.useFakeTimers();
+    const entry = {
+      id: 'touch-mousedown-1',
+      kind: 'send-message',
+      timestampMs: Date.now(),
+      message: {
+        type: 'image',
+        content: 'Caption under image',
+        attachments: [
+          {
+            kind: 'image',
+            name: 'pic.png',
+            url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+            mimeType: 'image/png',
+            width: 100,
+            height: 100,
+            caption: 'Caption under image',
+          },
+        ],
+      },
+    } as unknown as TolerantTranscriptEntry;
+
+    render(
+      <TranscriptEntryCard
+        agentId="bot-1"
+        item={{ kind: 'entry', entry }}
+        allEntries={[entry]}
+        allImages={[]}
+        showAuthorHeader={false}
+        onOpenToolDrawer={vi.fn()}
+      />,
+    );
+
+    const imgBtn = screen.getByTestId('after-bubble-images').querySelector('button[data-media-interactive="true"]')!;
+    const imgEl = imgBtn.querySelector('img')!;
+    expect(imgEl.getAttribute('draggable')).toBe('false');
+
+    const downEvent = new MouseEvent('pointerdown', {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      clientX: 90,
+      clientY: 120,
+    });
+    Object.defineProperty(downEvent, 'pointerType', { value: 'touch' });
+    fireEvent(imgBtn, downEvent);
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+
+    expect(screen.getByTestId('chat-media-context-menu')).toBeInTheDocument();
+
+    // Synthetic compatibility mousedown fired on finger lift must NOT dismiss the menu
+    fireEvent.mouseDown(imgBtn, { button: 0, clientX: 90, clientY: 120 });
+    expect(screen.getByTestId('chat-media-context-menu')).toBeInTheDocument();
+
+    // Real pointerdown outside must dismiss it
+    fireEvent.pointerDown(document.body, { button: 0, clientX: 10, clientY: 10 });
+    expect(screen.queryByTestId('chat-media-context-menu')).not.toBeInTheDocument();
+  });
+
+  it('touch long-press on below-media caption opens message popover targeting the caption', () => {
+    vi.useFakeTimers();
+    const entry = {
+      id: 'touch-cap-1',
+      kind: 'send-message',
+      timestampMs: Date.now(),
+      message: {
+        type: 'image',
+        content: 'Below caption text',
+        attachments: [
+          {
+            kind: 'image',
+            name: 'cap.png',
+            url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+            mimeType: 'image/png',
+            width: 100,
+            height: 100,
+            caption: 'Below caption text',
+          },
+        ],
+      },
+    } as unknown as TolerantTranscriptEntry;
+
+    render(
+      <TranscriptEntryCard
+        agentId="bot-1"
+        item={{ kind: 'entry', entry }}
+        allEntries={[entry]}
+        allImages={[]}
+        showAuthorHeader={false}
+        onOpenToolDrawer={vi.fn()}
+      />,
+    );
+
+    const captionEl = screen.getByTestId('media-caption-below');
+    const downEvent = new MouseEvent('pointerdown', {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      clientX: 100,
+      clientY: 220,
+    });
+    Object.defineProperty(downEvent, 'pointerType', { value: 'touch' });
+    fireEvent(captionEl, downEvent);
+    act(() => {
+      vi.advanceTimersByTime(360);
+    });
+
+    expect(screen.getByTestId('message-popover')).toBeInTheDocument();
+    expect(screen.queryByTestId('chat-media-context-menu')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('message-action-quote'));
+    expect(useChatStore.getState().draftByAgent['bot-1']?.quote?.excerpt).toBe('Below caption text');
+  });
 });

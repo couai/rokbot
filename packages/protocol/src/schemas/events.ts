@@ -64,6 +64,7 @@ export const TranscriptSsePayloadSchema = z.discriminatedUnion('type', [
     type: z.literal('snapshot'),
     activeAgentId: z.string().nullable().optional().default('').transform((v) => v ?? ''),
     entries: z.array(TolerantTranscriptEntrySchema),
+    nextBeforeSeq: z.number().int().nonnegative().nullable().optional(),
   }),
   z.object({
     type: z.literal('removed'),

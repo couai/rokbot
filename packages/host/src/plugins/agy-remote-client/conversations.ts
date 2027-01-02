@@ -1,6 +1,6 @@
 import { compactSummary, stripFileScheme } from './formatting.js';
 import { listAgyProjects, resolveAgyProjectId, type AgyProjectInfo } from './projects.js';
-import { callConnectRpc, createHttpConnectRpc, RPC_TIMEOUT_MS, type AgyConnectRpcFn } from './transport.js';
+import { callConnectRpc, asConnectRpc, type AgyRpcEndpoint, RPC_TIMEOUT_MS, type AgyConnectRpcFn } from './transport.js';
 import { DEFAULT_AGY_MOUNT_PREFIX } from './upstream.js';
 
 export interface AgyConversationSummary {
@@ -45,10 +45,10 @@ export async function getAllCascadeTrajectoriesWithRpc(
 }
 
 export async function getAllCascadeTrajectories(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   timeoutMs = RPC_TIMEOUT_MS,
 ): Promise<Record<string, Record<string, unknown>>> {
-  return getAllCascadeTrajectoriesWithRpc(createHttpConnectRpc(baseUrl), timeoutMs);
+  return getAllCascadeTrajectoriesWithRpc(asConnectRpc(baseUrl), timeoutMs);
 }
 
 export function normalizeConversationItem(
@@ -100,7 +100,7 @@ export function normalizeConversationItem(
 }
 
 export async function listAgyConversations(
-  baseUrl: string,
+  baseUrl: AgyRpcEndpoint,
   opts: {
     projectId?: string;
     projectName?: string;

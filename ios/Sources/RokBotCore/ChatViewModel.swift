@@ -197,6 +197,8 @@ public final class ChatViewModel {
     public private(set) var isLoadingInitial: Bool = false
     public private(set) var isRefreshingInitial: Bool = false
     public private(set) var isLoadingOlder: Bool = false
+    public private(set) var olderLoadError: String?
+    private var hasLoadedServerWindow: Bool = false
     public private(set) var isRunning: Bool = false {
         didSet {
             if oldValue != isRunning {
@@ -937,6 +939,7 @@ public final class ChatViewModel {
             let fetchStartRevision = transcriptRevision
             let page = try await http.openAgentWindowed(id: agentId, limit: 80)
             flushPendingStreamBuffersNow()
+            let existingCursorAuthoritative = hasLoadedServerWindow && nextBeforeSeq == nil
             let merged = Self.mergeRefreshedWindow(
                 existing: entries,
                 fresh: page.entries,
@@ -945,11 +948,16 @@ public final class ChatViewModel {
                 fetchStartRevision: fetchStartRevision,
                 entryRevisions: entryRevisions,
                 removedRevisions: removedRevisions,
-                inFlightNonces: inFlightSendNonces
+                inFlightNonces: inFlightSendNonces,
+                existingCursorAuthoritative: existingCursorAuthoritative
             )
-            let preservedOlderPrefix = merged.nextBeforeSeq != page.nextBeforeSeq
+            let preservedAuthoritativeBoundary = existingCursorAuthoritative && merged.nextBeforeSeq == nil && page.nextBeforeSeq != nil
             nextBeforeSeq = merged.nextBeforeSeq
-            windowReachesBoundary = preservedOlderPrefix ? windowReachesBoundary : page.windowReachesBoundary
+            windowReachesBoundary = preservedAuthoritativeBoundary
+                ? windowReachesBoundary
+                : (merged.nextBeforeSeq == nil ? true : page.windowReachesBoundary)
+            hasLoadedServerWindow = true
+            olderLoadError = nil
             applyTranscriptList(merged.entries, replace: true)
             computeFirstNewDivider()
             let prewarmTexts = page.entries.compactMap { e in
@@ -1009,7 +1017,8 @@ public final class ChatViewModel {
         fetchStartRevision: Int = Int.max,
         entryRevisions: [String: Int] = [:],
         removedRevisions: [String: Int] = [:],
-        inFlightNonces: Set<String> = []
+        inFlightNonces: Set<String> = [],
+        existingCursorAuthoritative: Bool = true
     ) -> (entries: [TranscriptEntry], nextBeforeSeq: Double?) {
         let filteredFresh = fresh.filter { (removedRevisions[$0.id] ?? 0) <= fetchStartRevision }
         let existingLocal = existing.filter { $0.id.hasPrefix("local-") || $0.localSendStatus != nil }
@@ -1095,7 +1104,9 @@ public final class ChatViewModel {
             if ls != rs { return ls < rs }
             return lhs.timestampMs < rhs.timestampMs
         }
-        let resolvedNextBefore = olderPrefix.isEmpty ? freshNextBeforeSeq : existingNextBeforeSeq
+        let resolvedNextBefore: Double? = olderPrefix.isEmpty
+            ? freshNextBeforeSeq
+            : (existingNextBeforeSeq ?? (existingCursorAuthoritative ? nil : freshNextBeforeSeq))
         return (finalEntries, resolvedNextBefore)
     }
 
@@ -1106,6 +1117,7 @@ public final class ChatViewModel {
             let page = try await http.openAgentWindowed(id: agentId, limit: 80)
             guard !page.entries.isEmpty else { return }
             flushPendingStreamBuffersNow()
+            let existingCursorAuthoritative = hasLoadedServerWindow && nextBeforeSeq == nil
             let merged = Self.mergeRefreshedWindow(
                 existing: entries,
                 fresh: page.entries,
@@ -1114,13 +1126,12 @@ public final class ChatViewModel {
                 fetchStartRevision: fetchStartRevision,
                 entryRevisions: entryRevisions,
                 removedRevisions: removedRevisions,
-                inFlightNonces: inFlightSendNonces
+                inFlightNonces: inFlightSendNonces,
+                existingCursorAuthoritative: existingCursorAuthoritative
             )
-            let preservedOlderPrefix = merged.nextBeforeSeq != page.nextBeforeSeq
-            if !preservedOlderPrefix {
-                nextBeforeSeq = page.nextBeforeSeq
-                windowReachesBoundary = page.windowReachesBoundary
-            }
+            nextBeforeSeq = merged.nextBeforeSeq
+            windowReachesBoundary = merged.nextBeforeSeq == nil ? true : page.windowReachesBoundary
+            hasLoadedServerWindow = true
             applyTranscriptList(merged.entries, replace: true)
             let cleanTail = entries.filter { $0.localSendStatus == nil }
             session.updateTranscriptTailCache(agentId: agentId, entries: cleanTail)
@@ -1139,15 +1150,42 @@ public final class ChatViewModel {
     }
 
     public func loadOlderPage() async {
-        guard !windowReachesBoundary, !isLoadingOlder, let beforeSeq = nextBeforeSeq else { return }
+        guard !windowReachesBoundary, !isLoadingOlder, var cursorBeforeSeq = nextBeforeSeq else { return }
         isLoadingOlder = true
+        olderLoadError = nil
         defer { isLoadingOlder = false }
         do {
-            let page = try await http.getAgentTranscriptWindow(id: agentId, beforeSeq: beforeSeq, limit: 80)
-            nextBeforeSeq = page.nextBeforeSeq
-            windowReachesBoundary = page.windowReachesBoundary
-            prependOlder(page.entries)
-            let prewarmTexts = page.entries.compactMap { e in
+            var accumulated: [TranscriptEntry] = []
+            var knownIds = Set(entries.map(\.id))
+            var finalNextBeforeSeq: Double? = cursorBeforeSeq
+            var finalBoundary = false
+            let maxEmptyHops = 5
+            var hops = 0
+            while hops < maxEmptyHops {
+                hops += 1
+                let page = try await http.getAgentTranscriptWindow(id: agentId, beforeSeq: cursorBeforeSeq, limit: 80)
+                let candidateNext: Double? = {
+                    guard let n = page.nextBeforeSeq, n < cursorBeforeSeq else { return nil }
+                    return n
+                }()
+                finalNextBeforeSeq = candidateNext
+                finalBoundary = candidateNext == nil ? true : page.windowReachesBoundary
+                accumulated.append(contentsOf: page.entries)
+                let addedVisible = page.entries.contains { entry in
+                    guard !knownIds.contains(entry.id) else { return false }
+                    knownIds.insert(entry.id)
+                    return TranscriptNormaliser.isVisibleInChat(entry)
+                }
+                if addedVisible || candidateNext == nil || page.entries.isEmpty {
+                    break
+                }
+                cursorBeforeSeq = candidateNext!
+            }
+            nextBeforeSeq = finalNextBeforeSeq
+            windowReachesBoundary = finalBoundary
+            olderLoadError = nil
+            prependOlder(accumulated)
+            let prewarmTexts = accumulated.compactMap { e in
                 (!e.isStreaming && e.role != "user") ? e.content : nil
             }
             if !prewarmTexts.isEmpty {
@@ -1155,8 +1193,10 @@ public final class ChatViewModel {
                     MarkdownBlockParser.prewarmBlocks(for: prewarmTexts)
                 }
             }
+        } catch is CancellationError {
+            // Leave existing cursor and error state untouched on cancellation.
         } catch {
-            // Ignore transient load error.
+            olderLoadError = error.localizedDescription.isEmpty ? "load_older_failed" : error.localizedDescription
         }
     }
 
@@ -3370,6 +3410,15 @@ public final class ChatViewModel {
                 guard target == agentId else { return }
                 clearPendingStreamBuffers()
                 let list = (event.payload["entries"]?.array ?? []).compactMap { TranscriptNormaliser.normalise($0) }
+                let snapNextBefore = event.payload["nextBeforeSeq"]?.double
+                if list.isEmpty {
+                    nextBeforeSeq = nil
+                    windowReachesBoundary = true
+                    olderLoadError = nil
+                } else if snapNextBefore != nil {
+                    nextBeforeSeq = snapNextBefore
+                    windowReachesBoundary = false
+                }
                 applyTranscriptList(list, replace: true)
             } else if type == "appended" || type == "updated" {
                 guard event.payload["agentId"]?.text == agentId else { return }
@@ -3561,7 +3610,13 @@ public final class ChatViewModel {
     private func prependOlder(_ older: [TranscriptEntry]) {
         let existingIds = Set(entries.map(\.id))
         let unique = older.filter { $0.kind != "reasoning" && $0.kind != "thinking" && !existingIds.contains($0.id) }
-        entries.insert(contentsOf: unique, at: 0)
+        guard !unique.isEmpty else { return }
+        entries = (unique + entries).sorted { lhs, rhs in
+            let ls = lhs.seq ?? .infinity
+            let rs = rhs.seq ?? .infinity
+            if ls != rs { return ls < rs }
+            return lhs.timestampMs < rhs.timestampMs
+        }
         reconcileToolResults()
     }
 

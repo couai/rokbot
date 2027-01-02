@@ -8,7 +8,12 @@ export const ADMIN_UI_OPS_DIAGNOSTICS_JS = `
       api('/webhooks').catch(function () { return { webhooks: [] }; }),
       api('/computers').catch(function () { return localApi('/computers').catch(function () { return { computers: [] }; }); }),
       api('/tenant-settings').catch(function () { return {}; }),
-      api('/box/config').catch(function () { return null; })
+      api('/box/config').catch(function () { return null; }),
+      api('/diagnostics/turns?limit=20').catch(function () { return null; }),
+      api('/diagnostics/bench').catch(function () { return null; }),
+      api('/diagnostics/health').catch(function () { return null; }),
+      api('/diagnostics/reports').catch(function () { return { reports: [] }; }),
+      api('/diagnostics/scheduler').catch(function () { return null; })
     ]);
     state.diagnostics = res[0];
     state.boxes = res[1].boxes || [];
@@ -16,6 +21,11 @@ export const ADMIN_UI_OPS_DIAGNOSTICS_JS = `
     state.computers = res[3].computers || [];
     state.tenantSettings = res[4] || {};
     state.boxConfig = res[5] || null;
+    state.diagTurns = res[6] || null;
+    state.diagBench = res[7] || null;
+    state.diagHealth = res[8] || null;
+    state.diagReports = (res[9] && res[9].reports) || [];
+    state.diagScheduler = res[10] || null;
   }
 
   function opsSyncMigrateDraftsFromDom() {
@@ -112,6 +122,230 @@ export const ADMIN_UI_OPS_DIAGNOSTICS_JS = `
         '<button type="button" class="btn btn-secondary btn-sm" id="diagGoExecBtn">' + t('前往执行环境', 'Open Execution Env') + '</button>' +
         '</div>' +
         '</div>';
+    } else if (subTab === 'telemetry') {
+      var dt = state.diagTurns || {};
+      var db = state.diagBench || {};
+      var fe = dt.firstEvent || {};
+      var fv = dt.firstVisibleText || {};
+      var tt = dt.ttft || {};
+      var ca = dt.cache || {};
+      var fmtOptMs = function (v) { return v == null ? '—' : (Math.round(Number(v)) + 'ms'); };
+      var fmtOptPct = function (v) { return v == null ? '—' : (Math.round(Number(v) * 1000) / 10 + '%'); };
+      var turnSteps = dt.steps || [];
+      var waterfallRows = turnSteps.slice(0, 10).map(function (st) {
+        var sg = st.stagesMs || {};
+        var tk = st.tokens || {};
+        var tot = Math.max(1, Number(sg.totalDurationMs || 1));
+        var segs = [
+          ['Prompt', sg.promptAssemblyMs, '#64748B'],
+          ['First', sg.firstEventMs, '#2563EB'],
+          ['Reason', sg.reasoningMs, '#7C3AED'],
+          ['Gen', sg.generationMs, '#10B981'],
+          ['Tools', sg.toolExecutionMs, '#EA580C']
+        ];
+        var barHtml = '<div style="display:flex;height:12px;border-radius:6px;overflow:hidden;background:var(--bg-surface-2);min-width:180px">';
+        segs.forEach(function (pair) {
+          var val = pair[1];
+          if (val != null && Number(val) > 0) {
+            var pct = Math.max(2, Math.round((Number(val) / tot) * 100));
+            barHtml += '<div title="' + pair[0] + ': ' + val + 'ms" style="width:' + pct + '%;background:' + pair[2] + '"></div>';
+          }
+        });
+        barHtml += '</div>';
+        var cacheCell = tk.cacheReadReported === true
+          ? ('R:' + fmtOptPct(tk.cacheHitRate) + (tk.cacheWriteReported === true && tk.cacheWrite != null ? (' · W:' + tk.cacheWrite) : ''))
+          : (tk.cacheWriteReported === true && tk.cacheWrite != null ? ('R:— · W:' + tk.cacheWrite) : '—');
+        return (
+          '<tr>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(st.scenario || '—') + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(st.model || '—') + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + fmtOptMs(sg.firstEventMs) + ' / ' + fmtOptMs(sg.firstVisibleTextMs) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + fmtOptMs(sg.ttftMs) + ' / ' + fmtOptMs(sg.totalDurationMs) + '</td>' +
+          '<td>' + barHtml + '</td>' +
+          '<td class="mono" style="font-size:11px">' + esc(st.prefixStatus || '—') + ' · ' + esc(cacheCell) + (st.changedBlocks && st.changedBlocks.length ? (' (' + esc(st.changedBlocks.join(',')) + ')') : '') + '</td>' +
+          '</tr>'
+        );
+      }).join('');
+
+      var benchComps = db.comparisons || [];
+      var benchRows = (db.runs || []).slice(0, 12).map(function (br) {
+        return (
+          '<tr>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(br.scenarioId || br.scenario) + '</td>' +
+          '<td><span class="badge">' + esc(br.contextTier) + '</span></td>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(br.model) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(br.hostVersion) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + fmtOptMs(br.firstEventP50Ms) + ' / ' + fmtOptMs(br.firstVisibleP50Ms) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + fmtOptMs(br.ttftP50Ms) + ' / ' + fmtOptMs(br.ttftP95Ms) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + fmtOptPct(br.cacheHitRate) + '</td>' +
+          '</tr>'
+        );
+      }).join('');
+      var compRows = benchComps.slice(0, 12).map(function (cp) {
+        var dl = cp.deltas || {};
+        return (
+          '<tr>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(cp.scenarioId) + ' (' + esc(cp.contextTier) + ')</td>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(cp.base.model + '@' + cp.base.hostVersion) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(cp.candidate.model + '@' + cp.candidate.hostVersion) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + (dl.ttftP50DeltaMs == null ? '—' : ((dl.ttftP50DeltaMs > 0 ? '+' : '') + Math.round(dl.ttftP50DeltaMs) + 'ms')) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + (dl.cacheHitRateDelta == null ? '—' : ((dl.cacheHitRateDelta > 0 ? '+' : '') + (dl.cacheHitRateDelta * 100).toFixed(1) + '%')) + '</td>' +
+          '<td>' + (cp.regression ? '<span class="badge badge-danger">REGRESSION</span>' : '<span class="badge badge-success">OK</span>') + '</td>' +
+          '</tr>'
+        );
+      }).join('');
+
+      contentHtml =
+        '<div class="grid-4" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px">' +
+        '<div class="kpi-card"><div class="kpi-label">' + t('首事件 First P50/P95', 'First Event P50/P95') + '</div><div class="kpi-value" style="font-size:17px">' + fmtOptMs(fe.p50Ms) + ' / ' + fmtOptMs(fe.p95Ms) + '</div><div class="kpi-sub">' + t('覆盖率 ', 'Cov ') + fmtOptPct(fe.coverage) + '</div></div>' +
+        '<div class="kpi-card"><div class="kpi-label">' + t('首可见文本 P50/P95', 'First Visible P50/P95') + '</div><div class="kpi-value" style="font-size:17px">' + fmtOptMs(fv.p50Ms) + ' / ' + fmtOptMs(fv.p95Ms) + '</div><div class="kpi-sub">' + t('覆盖率 ', 'Cov ') + fmtOptPct(fv.coverage) + '</div></div>' +
+        '<div class="kpi-card"><div class="kpi-label">TTFT P50 / P95</div><div class="kpi-value" style="font-size:17px">' + fmtOptMs(tt.p50Ms) + ' / ' + fmtOptMs(tt.p95Ms) + '</div><div class="kpi-sub">' + esc(String(dt.totalSteps || 0)) + ' steps</div></div>' +
+        '<div class="kpi-card"><div class="kpi-label">' + t('加权缓存命中 / 读写上报', 'Weighted Cache Hit / R·W Cov') + '</div><div class="kpi-value" style="font-size:17px">' + fmtOptPct(ca.weightedHitRate != null ? ca.weightedHitRate : ca.avgHitRate) + '</div><div class="kpi-sub">' + t('读 ', 'Read ') + fmtOptPct(ca.readCoverage != null ? ca.readCoverage : ca.coverage) + ' · ' + t('写 ', 'Write ') + fmtOptPct(ca.writeCoverage) + '</div></div>' +
+        '</div>' +
+
+        '<div class="card" style="margin-bottom:14px">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:10px">' +
+        '<div><div style="font-weight:600;font-size:14.5px">' + t('真实请求阶段耗时瀑布图与前缀归因', 'Turn Stage Waterfall & Prefix Attribution') + '</div><div style="font-size:12px;color:var(--text-secondary)">' + t('缺失值保留为 —，严格区分事实指纹与归因推测，不存原始 Prompt 与密钥', 'Missing values preserved as —; facts separated from hypotheses; zero prompts/secrets stored') + '</div></div>' +
+        '</div>' +
+        '<div class="table-wrap"><table><thead><tr><th>' + t('场景', 'Scenario') + '</th><th>' + t('模型', 'Model') + '</th><th>First / Vis</th><th>TTFT / Total</th><th>' + t('阶段瀑布图', 'Stage Waterfall') + '</th><th>' + t('前缀归因', 'Prefix Status') + '</th></tr></thead><tbody>' +
+        (waterfallRows || '<tr><td colspan="6" style="color:var(--text-muted)">' + t('暂无真实对话遥测记录', 'No turn telemetry recorded yet') + '</td></tr>') +
+        '</tbody></table></div></div>' +
+
+        '<div class="card">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:10px">' +
+        '<div><div style="font-weight:600;font-size:14.5px">' + t('bench:production 同场景模型 / 上下文 / 版本对比与趋势', 'bench:production Same-Scenario Comparison & Trends') + '</div><div style="font-size:12px;color:var(--text-secondary)">' + t('仅使用隔离测试负载对比同场景各上下文尺寸、模型与版本表现', 'Isolated synthetic benchmark aligned by scenario & context tier') + '</div></div>' +
+        '<button type="button" class="btn btn-sm" id="runProdBenchBtn">' + t('运行隔离基准快照', 'Run Isolated Bench') + '</button>' +
+        '</div>' +
+        (compRows ? '<div class="table-wrap" style="margin-bottom:12px"><table><thead><tr><th>' + t('同场景', 'Scenario (Ctx)') + '</th><th>Base</th><th>Candidate</th><th>TTFT P50 Δ</th><th>Cache Δ</th><th>Status</th></tr></thead><tbody>' + compRows + '</tbody></table></div>' : '') +
+        '<div class="table-wrap"><table><thead><tr><th>' + t('场景', 'Scenario') + '</th><th>' + t('上下文', 'Context') + '</th><th>' + t('模型', 'Model') + '</th><th>' + t('版本', 'Version') + '</th><th>First / Vis P50</th><th>TTFT P50 / P95</th><th>Cache</th></tr></thead><tbody>' +
+        (benchRows || '<tr><td colspan="7" style="color:var(--text-muted)">' + t('点击右上角运行隔离 bench:production 快照', 'Click Run Isolated Bench to generate baseline trends') + '</td></tr>') +
+        '</tbody></table></div></div>';
+    } else if (subTab === 'health') {
+      var dh = state.diagHealth || {};
+      var hs = dh.summary || {};
+      var es = dh.errorStratification || {};
+      var healthRows = (dh.items || []).map(function (it) {
+        var bCls = it.status === 'healthy' ? 'badge-success' : it.status === 'unhealthy' ? 'badge-danger' : it.status === 'degraded' ? 'badge-warning' : '';
+        return (
+          '<tr>' +
+          '<td><strong>' + esc(it.name) + '</strong> <span class="badge">' + esc(it.sourceType) + '</span></td>' +
+          '<td><span class="badge ' + bCls + '">' + esc(it.status) + '</span></td>' +
+          '<td class="mono">' + esc(String(it.totalCalls || 0)) + ' / ' + esc(String(it.errorCalls || 0)) + '</td>' +
+          '<td class="mono">' + (it.avgLatencyMs == null ? '—' : (it.avgLatencyMs + 'ms')) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(it.lastErrorLayer || '—') + '</td>' +
+          '</tr>'
+        );
+      }).join('');
+      var alertRows = (dh.alerts || []).map(function (al) {
+        var aCls = al.status === 'firing' ? 'badge-danger' : 'badge-success';
+        return (
+          '<tr>' +
+          '<td><span class="badge ' + aCls + '">' + esc(al.status) + '</span></td>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(al.kind) + '</td>' +
+          '<td class="mono">' + esc(String(al.sampleCount)) + ' (' + esc(String(al.occurrenceCount)) + 'x)</td>' +
+          '<td style="font-size:12px">' + esc(al.summary) + (al.recoveryReason ? ('<div style="color:var(--success);font-size:11px">' + esc(al.recoveryReason) + '</div>') : '') + '</td>' +
+          '</tr>'
+        );
+      }).join('');
+      var repRows = (state.diagReports || []).map(function (rp) {
+        return (
+          '<tr>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(rp.reportType) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(rp.periodKey) + '</td>' +
+          '<td class="mono" style="font-size:11.5px">' + esc(rp.hostVersion) + '</td>' +
+          '<td><span class="badge">' + esc(rp.outboundPolicy) + '</span></td>' +
+          '<td style="font-size:11.5px">' + esc(fmtTime(rp.createdAtMs)) + '</td>' +
+          '</tr>'
+        );
+      }).join('');
+
+      contentHtml =
+        '<div class="grid-3" style="margin-bottom:14px">' +
+        '<div class="kpi-card"><div class="kpi-label">' + t('插件/连接器健康', 'Plugins & Connectors') + '</div><div class="kpi-value" style="font-size:17px">' + (hs.healthy || 0) + ' OK · ' + (hs.degraded || 0) + ' Warn · ' + (hs.unhealthy || 0) + ' Err</div><div class="kpi-sub">Total ' + (hs.total || 0) + '</div></div>' +
+        '<div class="kpi-card"><div class="kpi-label">' + t('分层错误数', 'Stratified Errors') + '</div><div class="kpi-value" style="font-size:17px">' + (es.totalErrors || 0) + '</div><div class="kpi-sub">' + esc(Object.keys(es.byLayer || {}).map(function (k) { return k + ':' + es.byLayer[k]; }).join(', ') || 'none') + '</div></div>' +
+        '<div class="kpi-card"><div class="kpi-label">' + t('异常告警（合并/冷却/恢复）', 'Anomaly Alerts') + '</div><div class="kpi-value" style="font-size:17px">' + (dh.alerts || []).filter(function (a) { return a.status === 'firing'; }).length + ' ' + t('告警中', 'firing') + '</div><div class="kpi-sub">' + (dh.alerts || []).filter(function (a) { return a.status === 'resolved'; }).length + ' ' + t('已恢复', 'resolved') + '</div></div>' +
+        '</div>' +
+
+        '<div class="card" style="margin-bottom:14px">' +
+        '<div style="font-weight:600;font-size:14.5px;margin-bottom:8px">' + t('插件与连接器健康状态', 'Plugin & Connector Health') + '</div>' +
+        '<div class="table-wrap"><table><thead><tr><th>' + t('组件', 'Component') + '</th><th>' + t('状态', 'Status') + '</th><th>' + t('调用 / 错误', 'Calls / Errors') + '</th><th>' + t('平均延迟', 'Avg Latency') + '</th><th>' + t('最近错误层', 'Last Error Layer') + '</th></tr></thead><tbody>' +
+        (healthRows || '<tr><td colspan="5" style="color:var(--text-muted)">' + t('暂无插件或连接器健康记录', 'No plugins or connectors recorded yet') + '</td></tr>') +
+        '</tbody></table></div></div>' +
+
+        '<div class="card" style="margin-bottom:14px">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:8px">' +
+        '<div style="font-weight:600;font-size:14.5px">' + t('异常告警（样本门限 / 冷却 / 合并 / 自动恢复）', 'Anomaly Alerts (Sample Gate / Cooldown / Merge / Recovery)') + '</div>' +
+        '<button type="button" class="btn btn-secondary btn-sm" id="evalDiagAlertsBtn">' + t('执行告警巡检', 'Evaluate Alerts') + '</button>' +
+        '</div>' +
+        '<div class="table-wrap"><table><thead><tr><th>' + t('状态', 'Status') + '</th><th>' + t('类型', 'Kind') + '</th><th>' + t('样本 / 合并次数', 'Samples / Merged') + '</th><th>' + t('摘要与恢复说明', 'Summary & Recovery') + '</th></tr></thead><tbody>' +
+        (alertRows || '<tr><td colspan="4" style="color:var(--text-muted)">' + t('暂无异常告警', 'No alerts fired') + '</td></tr>') +
+        '</tbody></table></div></div>' +
+
+        (function () {
+          var ds = state.diagScheduler || {};
+          var dsc = ds.config || {};
+          var dst = ds.state || {};
+          var schedErr = state.diagSchedulerError || '';
+          var schedOkMsg = state.diagSchedulerSuccess || '';
+          if (!ds.available) {
+            return (
+              '<div class="card" style="margin-bottom:14px">' +
+              '<div style="font-weight:600;font-size:14.5px">' + t('后台诊断调度配置', 'Background Diagnostic Scheduler Config') + '</div>' +
+              '<div style="font-size:12px;color:var(--text-muted);margin-top:4px">' + t('当前未获取到后台调度器状态', 'Diagnostic scheduler is unavailable') + '</div>' +
+              '</div>'
+            );
+          }
+          return (
+            '<div class="card" style="margin-bottom:14px" id="diagSchedulerCard">' +
+            '<div class="row" style="justify-content:space-between;margin-bottom:10px">' +
+            '<div>' +
+            '<div style="font-weight:600;font-size:14.5px">' + t('后台诊断调度配置（默认仅本地保存，不外发）', 'Background Diagnostic Scheduler Config (No Outbound by Default)') + '</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">' +
+            'running=' + String(Boolean(ds.running)) +
+            ' · ver=' + esc(ds.hostVersion || '-') +
+            (dst.previousHostVersion ? (' (prev ' + esc(dst.previousHostVersion) + ')') : '') +
+            ' · outbound=' + String(Boolean(dsc.outboundEnabled)) +
+            (dst.lastTickAtMs ? (' · lastTick=' + esc(fmtTime(dst.lastTickAtMs))) : '') +
+            '</div>' +
+            '</div>' +
+            '<div class="row" style="gap:8px">' +
+            '<button type="button" class="btn btn-secondary btn-sm" id="runSchedulerTickBtn">' + t('触发后台巡检', 'Run Scheduler Tick') + '</button>' +
+            '<button type="button" class="btn btn-sm" id="saveDiagSchedulerConfigBtn">' + t('保存调度配置', 'Save Scheduler Config') + '</button>' +
+            '</div>' +
+            '</div>' +
+            (schedErr ? '<div id="diagSchedulerFeedback" data-status="error" style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:var(--danger-bg);color:var(--danger);font-size:12px">' + esc(schedErr) + '</div>' : (schedOkMsg ? '<div id="diagSchedulerFeedback" data-status="ok" style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:var(--success-bg);color:var(--success);font-size:12px">' + esc(schedOkMsg) + '</div>' : '<div id="diagSchedulerFeedback"></div>')) +
+            '<div style="display:flex;flex-wrap:wrap;gap:14px;margin-bottom:12px;font-size:12.5px">' +
+            '<div class="row" style="gap:6px">' + switchHtml('diagSchedEnabled', dsc.enabled !== false) + '<span>' + t('启用后台调度', 'Scheduler Enabled') + '</span></div>' +
+            '<div class="row" style="gap:6px">' + switchHtml('diagSchedAlertSweep', dsc.alertSweepEnabled !== false) + '<span>' + t('自动告警巡检', 'Alert Sweep') + '</span></div>' +
+            '<div class="row" style="gap:6px">' + switchHtml('diagSchedDailyEnabled', dsc.periodicDailyEnabled !== false) + '<span>' + t('自动生成日报', 'Periodic Daily') + '</span></div>' +
+            '<div class="row" style="gap:6px">' + switchHtml('diagSchedWeeklyEnabled', dsc.periodicWeeklyEnabled !== false) + '<span>' + t('自动生成周报', 'Periodic Weekly') + '</span></div>' +
+            '<div class="row" style="gap:6px">' + switchHtml('diagSchedVersionEnabled', dsc.versionComparisonEnabled !== false) + '<span>' + t('版本变更自动对比', 'Auto Version Compare') + '</span></div>' +
+            '</div>' +
+            '<div class="grid-3" style="gap:10px">' +
+            '<div class="field-group"><label class="field-label">' + t('巡检周期 (ms, >=100)', 'Tick Interval (ms, >=100)') + '</label><input class="input mono" type="number" id="diagSchedTickMs" value="' + esc(String(dsc.tickIntervalMs != null ? dsc.tickIntervalMs : 300000)) + '" /></div>' +
+            '<div class="field-group"><label class="field-label">' + t('限流最小间隔 (ms, >=0)', 'Min Run Interval (ms, >=0)') + '</label><input class="input mono" type="number" id="diagSchedMinRunMs" value="' + esc(String(dsc.minRunIntervalMs != null ? dsc.minRunIntervalMs : 60000)) + '" /></div>' +
+            '<div class="field-group"><label class="field-label">' + t('告警最小样本 (>=1)', 'Alert Min Samples (>=1)') + '</label><input class="input mono" type="number" id="diagSchedAlertMinSamples" value="' + esc(String(dsc.alertMinSamples != null ? dsc.alertMinSamples : 5)) + '" /></div>' +
+            '<div class="field-group"><label class="field-label">' + t('告警冷却期 (ms, >=0)', 'Alert Cooldown (ms, >=0)') + '</label><input class="input mono" type="number" id="diagSchedAlertCooldownMs" value="' + esc(String(dsc.alertCooldownMs != null ? dsc.alertCooldownMs : 900000)) + '" /></div>' +
+            '<div class="field-group"><label class="field-label">' + t('版报最小样本 (>=1)', 'Version Min Samples (>=1)') + '</label><input class="input mono" type="number" id="diagSchedVerMinSamples" value="' + esc(String(dsc.versionMinSamplesPerVersion != null ? dsc.versionMinSamplesPerVersion : 5)) + '" /></div>' +
+            '<div class="field-group"><label class="field-label">' + t('版报冷却期 (ms, >=0)', 'Version Cooldown (ms, >=0)') + '</label><input class="input mono" type="number" id="diagSchedVerCooldownMs" value="' + esc(String(dsc.versionReportCooldownMs != null ? dsc.versionReportCooldownMs : 21600000)) + '" /></div>' +
+            '<div class="field-group"><label class="field-label">' + t('过期清理天数 (>=1)', 'Retention Days (>=1)') + '</label><input class="input mono" type="number" id="diagSchedRetentionDays" value="' + esc(String(dsc.reportRetentionDays != null ? dsc.reportRetentionDays : 90)) + '" /></div>' +
+            '<div class="field-group"><label class="field-label">' + t('报告统计时区 (IANA)', 'Report TimeZone') + '</label><input class="input mono" id="diagSchedTimeZone" value="' + esc(String(dsc.timeZone || 'UTC')) + '" /></div>' +
+            '<div class="field-group"><label class="field-label">' + t('外发策略（锁定默认不外发）', 'Outbound Policy') + '</label><div class="mono" style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:12px;color:var(--text-muted)">disabled_by_default (false)</div></div>' +
+            '</div>' +
+            '</div>'
+          );
+        })() +
+
+        '<div class="card">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:8px">' +
+        '<div><div style="font-weight:600;font-size:14.5px">' + t('定期与版本性能报告（默认仅本地保存不外发）', 'Periodic & Version Reports (No Outbound by Default)') + '</div></div>' +
+        '<div class="row" style="gap:8px">' +
+        '<button type="button" class="btn btn-secondary btn-sm" id="genDailyDiagReportBtn">' + t('生成日报', 'Generate Daily') + '</button>' +
+        '<button type="button" class="btn btn-sm" id="genVersionDiagReportBtn">' + t('生成版本报告', 'Generate Version Report') + '</button>' +
+        '</div></div>' +
+        '<div class="table-wrap"><table><thead><tr><th>' + t('类型', 'Type') + '</th><th>' + t('周期 / 版本', 'Period / Version') + '</th><th>' + t('主机版本', 'Host Version') + '</th><th>' + t('外发策略', 'Outbound Policy') + '</th><th>' + t('生成时间', 'Created') + '</th></tr></thead><tbody>' +
+        (repRows || '<tr><td colspan="5" style="color:var(--text-muted)">' + t('暂无本地诊断报告', 'No local reports generated yet') + '</td></tr>') +
+        '</tbody></table></div></div>';
     } else if (subTab === 'backup') {
       contentHtml =
         '<div class="grid-2">' +
@@ -318,6 +552,8 @@ export const ADMIN_UI_OPS_DIAGNOSTICS_JS = `
 
       '<div class="subtab-bar">' +
       '<button type="button" class="subtab-btn' + (subTab === 'system' ? ' active' : '') + '" data-diag-tab="system">' + t('系统状态', 'System') + '</button>' +
+      '<button type="button" class="subtab-btn' + (subTab === 'telemetry' ? ' active' : '') + '" data-diag-tab="telemetry">' + t('性能瀑布图与基准', 'Waterfall & Bench') + '</button>' +
+      '<button type="button" class="subtab-btn' + (subTab === 'health' ? ' active' : '') + '" data-diag-tab="health">' + t('健康、告警与报告', 'Health & Reports') + '</button>' +
       '<button type="button" class="subtab-btn' + (subTab === 'backup' ? ' active' : '') + '" data-diag-tab="backup">' + t('备份与恢复', 'Backup & Restore') + '</button>' +
       '<button type="button" class="subtab-btn' + (subTab === 'migrate' ? ' active' : '') + '" data-diag-tab="migrate">' + t('旧版迁移', 'Legacy Migrate') + '</button>' +
       '</div>' +
@@ -349,6 +585,105 @@ export const ADMIN_UI_OPS_DIAGNOSTICS_JS = `
 
     var goExec = document.getElementById('diagGoExecBtn');
     if (goExec) goExec.onclick = function () { navigate('execution'); };
+
+    var runBenchBtn = document.getElementById('runProdBenchBtn');
+    if (runBenchBtn) runBenchBtn.onclick = async function () {
+      try {
+        await api('/diagnostics/bench/run', { method: 'POST', body: JSON.stringify({ runsPerCell: 2 }) });
+        toast(t('隔离 bench:production 快照已完成', 'Isolated bench:production snapshot saved'), 'success');
+        await loadDiagnostics();
+        renderPartial();
+      } catch (e) { toast(e.message, 'danger'); }
+    };
+
+    var evalAlertsBtn = document.getElementById('evalDiagAlertsBtn');
+    if (evalAlertsBtn) evalAlertsBtn.onclick = async function () {
+      try {
+        await api('/diagnostics/alerts/evaluate', { method: 'POST', body: '{}' });
+        toast(t('告警巡检已完成', 'Alert sweep completed'), 'success');
+        await loadDiagnostics();
+        renderPartial();
+      } catch (e) { toast(e.message, 'danger'); }
+    };
+
+    var genDailyBtn = document.getElementById('genDailyDiagReportBtn');
+    if (genDailyBtn) genDailyBtn.onclick = async function () {
+      try {
+        await api('/diagnostics/reports/generate', { method: 'POST', body: JSON.stringify({ reportType: 'periodic_daily' }) });
+        toast(t('本地日报已生成（默认不外发）', 'Local daily report generated (no outbound)'), 'success');
+        await loadDiagnostics();
+        renderPartial();
+      } catch (e) { toast(e.message, 'danger'); }
+    };
+
+    var genVerBtn = document.getElementById('genVersionDiagReportBtn');
+    if (genVerBtn) genVerBtn.onclick = async function () {
+      try {
+        await api('/diagnostics/reports/generate', { method: 'POST', body: JSON.stringify({ reportType: 'version_comparison' }) });
+        toast(t('版本性能报告已生成（默认不外发）', 'Version report generated (no outbound)'), 'success');
+        await loadDiagnostics();
+        renderPartial();
+      } catch (e) { toast(e.message, 'danger'); }
+    };
+
+    var saveSchedBtn = document.getElementById('saveDiagSchedulerConfigBtn');
+    if (saveSchedBtn) saveSchedBtn.onclick = async function () {
+      var readIntField = function (id, label, minV, maxV) {
+        var el = document.getElementById(id);
+        var n = Number(el ? el.value : '');
+        if (!Number.isFinite(n) || n < minV || n > maxV) {
+          throw new Error(label + ' (' + minV + '..' + maxV + ')');
+        }
+        return Math.floor(n);
+      };
+      try {
+        var tzEl = document.getElementById('diagSchedTimeZone');
+        var patch = {
+          enabled: Boolean(document.getElementById('diagSchedEnabled') && document.getElementById('diagSchedEnabled').checked),
+          alertSweepEnabled: Boolean(document.getElementById('diagSchedAlertSweep') && document.getElementById('diagSchedAlertSweep').checked),
+          periodicDailyEnabled: Boolean(document.getElementById('diagSchedDailyEnabled') && document.getElementById('diagSchedDailyEnabled').checked),
+          periodicWeeklyEnabled: Boolean(document.getElementById('diagSchedWeeklyEnabled') && document.getElementById('diagSchedWeeklyEnabled').checked),
+          versionComparisonEnabled: Boolean(document.getElementById('diagSchedVersionEnabled') && document.getElementById('diagSchedVersionEnabled').checked),
+          tickIntervalMs: readIntField('diagSchedTickMs', 'tickIntervalMs', 100, 86400000),
+          minRunIntervalMs: readIntField('diagSchedMinRunMs', 'minRunIntervalMs', 0, 86400000),
+          alertMinSamples: readIntField('diagSchedAlertMinSamples', 'alertMinSamples', 1, 10000),
+          alertCooldownMs: readIntField('diagSchedAlertCooldownMs', 'alertCooldownMs', 0, 7 * 86400000),
+          versionMinSamplesPerVersion: readIntField('diagSchedVerMinSamples', 'versionMinSamplesPerVersion', 1, 10000),
+          versionReportCooldownMs: readIntField('diagSchedVerCooldownMs', 'versionReportCooldownMs', 0, 30 * 86400000),
+          reportRetentionDays: readIntField('diagSchedRetentionDays', 'reportRetentionDays', 1, 3650),
+          timeZone: String(tzEl ? tzEl.value : 'UTC').trim() || 'UTC',
+          outboundEnabled: false
+        };
+        await api('/diagnostics/scheduler', { method: 'PUT', body: JSON.stringify(patch) });
+        state.diagSchedulerError = '';
+        state.diagSchedulerSuccess = t('后台调度配置已保存并回读（默认不外发）', 'Scheduler config saved and reloaded (no outbound)');
+        toast(state.diagSchedulerSuccess, 'success');
+        await loadDiagnostics();
+        renderPartial();
+      } catch (e) {
+        state.diagSchedulerSuccess = '';
+        state.diagSchedulerError = e && e.message ? e.message : String(e);
+        toast(state.diagSchedulerError, 'danger');
+        renderPartial();
+      }
+    };
+
+    var schedTickBtn = document.getElementById('runSchedulerTickBtn');
+    if (schedTickBtn) schedTickBtn.onclick = async function () {
+      try {
+        await api('/diagnostics/scheduler/tick', { method: 'POST', body: JSON.stringify({ force: true }) });
+        state.diagSchedulerError = '';
+        state.diagSchedulerSuccess = t('后台诊断调度已执行', 'Diagnostic scheduler tick finished');
+        toast(state.diagSchedulerSuccess, 'success');
+        await loadDiagnostics();
+        renderPartial();
+      } catch (e) {
+        state.diagSchedulerSuccess = '';
+        state.diagSchedulerError = e && e.message ? e.message : String(e);
+        toast(state.diagSchedulerError, 'danger');
+        renderPartial();
+      }
+    };
 
     var bindCounter = function (id, countId, resetId, resetVal) {
       var ta = document.getElementById(id);

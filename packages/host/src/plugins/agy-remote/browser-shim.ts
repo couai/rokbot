@@ -382,11 +382,14 @@ export function buildAgyMountShimScript(
   function mapWsUrl(u) {
     try {
       var abs = new URL(String(u), location.href);
-      if ((abs.protocol === 'ws:' || abs.protocol === 'wss:') && abs.host === location.host) {
+      var wsProto = (abs.protocol === 'ws:' || abs.protocol === 'wss:')
+        ? abs.protocol
+        : (abs.protocol === 'https:' ? 'wss:' : (abs.protocol === 'http:' ? 'ws:' : ''));
+      if (wsProto && abs.host === location.host) {
         var origRel = abs.pathname + abs.search + abs.hash;
         var mapped = appendMachine(prefixPath(origRel));
-        if (mapped !== origRel) {
-          return abs.protocol + '//' + abs.host + mapped;
+        if (mapped !== origRel || wsProto !== abs.protocol) {
+          return wsProto + '//' + abs.host + mapped;
         }
       }
     } catch (e) {}
@@ -456,7 +459,39 @@ export function buildAgyMountShimScript(
           if (nu) return origFetch.call(window, nu, init);
         } else if (typeof Request !== 'undefined' && input instanceof Request) {
           var nr = mapUrl(input.url);
-          if (nr) return origFetch.call(window, new Request(nr, input), init);
+          if (nr) {
+            var methodUpper = String((init && init.method) || input.method || 'GET').toUpperCase();
+            var hasInitBody = Boolean(init && init.body !== undefined);
+            var buildInit = function (bodyOverride) {
+              var opts = {
+                method: (init && init.method) || input.method,
+                headers: (init && init.headers) || input.headers,
+                credentials: (init && init.credentials) || input.credentials,
+                cache: (init && init.cache) || input.cache,
+                redirect: (init && init.redirect) || input.redirect,
+                referrer: (init && init.referrer) || input.referrer,
+                referrerPolicy: (init && init.referrerPolicy) || input.referrerPolicy,
+                integrity: (init && init.integrity) || input.integrity,
+                keepalive: (init && init.keepalive !== undefined) ? init.keepalive : input.keepalive,
+                signal: (init && init.signal) || input.signal
+              };
+              var mode = (init && init.mode) || input.mode;
+              if (mode && mode !== 'navigate') opts.mode = mode;
+              if (bodyOverride !== undefined) opts.body = bodyOverride;
+              else if (hasInitBody) opts.body = init.body;
+              return opts;
+            };
+            if (hasInitBody || methodUpper === 'GET' || methodUpper === 'HEAD' || input.body === null) {
+              return origFetch.call(window, new Request(nr, buildInit(undefined)));
+            }
+            // Buffer Request.body before cloning onto the rewritten URL so Chromium WebView
+            // does not treat it as a ReadableStream upload (which rejects on HTTP/1.1).
+            return input.clone().arrayBuffer().then(function (buf) {
+              return origFetch.call(window, new Request(nr, buildInit(buf)));
+            }, function () {
+              return origFetch.call(window, new Request(nr, input), init);
+            });
+          }
         }
       } catch (e) {}
       return origFetch.apply(window, arguments);
@@ -508,6 +543,20 @@ export function buildAgyMountShimScript(
     WrappedWS.CLOSING = OrigWS.CLOSING;
     WrappedWS.CLOSED = OrigWS.CLOSED;
     window.WebSocket = WrappedWS;
+  }
+
+  var OrigWorker = window.Worker;
+  if (OrigWorker) {
+    var WrappedWorker = function (scriptURL, options) {
+      try {
+        var rawUrl = (typeof URL !== 'undefined' && scriptURL instanceof URL) ? scriptURL.href : String(scriptURL);
+        var nw = mapUrl(rawUrl);
+        if (nw) scriptURL = nw;
+      } catch (e) {}
+      return options !== undefined ? new OrigWorker(scriptURL, options) : new OrigWorker(scriptURL);
+    };
+    WrappedWorker.prototype = OrigWorker.prototype;
+    window.Worker = WrappedWorker;
   }
 
   if (navigator.serviceWorker && navigator.serviceWorker.register) {

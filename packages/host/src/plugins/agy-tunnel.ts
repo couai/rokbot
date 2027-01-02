@@ -130,6 +130,14 @@ export interface AgyTunnelHttpOptions {
   shouldStream?: (status: number, headers: Record<string, string | string[]>) => boolean;
 }
 
+function sanitizeWsCloseCode(code: unknown): number {
+  if (typeof code !== 'number' || !Number.isInteger(code)) return 1000;
+  if (code === 1000) return 1000;
+  if (code >= 3000 && code <= 4999) return code;
+  if (code >= 1001 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) return code;
+  return 1000;
+}
+
 function sendJsonFrame(ws: WebSocket, msg: Record<string, unknown>): boolean {
   if (ws.readyState !== ws.OPEN) return false;
   try {
@@ -492,7 +500,7 @@ export class AgyTunnelHub {
       }
       try {
         entry.clientWs.close(
-          typeof msg.code === 'number' && msg.code >= 1000 && msg.code <= 4999 ? msg.code : 1000,
+          sanitizeWsCloseCode(msg.code),
           typeof msg.reason === 'string' ? msg.reason.slice(0, 100) : '',
         );
       } catch {
@@ -759,7 +767,17 @@ export class AgyTunnelHub {
       for (const [k, v] of Object.entries(req.headers)) {
         if (v === undefined) continue;
         const lower = k.toLowerCase();
-        if (lower === 'cookie' || lower === 'authorization') continue;
+        if (
+          lower === 'cookie' ||
+          lower === 'authorization' ||
+          lower === 'host' ||
+          lower === 'origin' ||
+          lower === 'connection' ||
+          lower === 'upgrade' ||
+          /^sec-websocket-(?:key|version|extensions|accept)$/.test(lower)
+        ) {
+          continue;
+        }
         cleanHeaders[lower] = v;
       }
       sendJsonFrame(session.ws, {
@@ -808,7 +826,7 @@ export class AgyTunnelHub {
           sendJsonFrame(session.ws, {
             type: 'ws_close',
             wsId,
-            code,
+            code: sanitizeWsCloseCode(code),
             reason: reason.toString('utf8'),
           });
         }

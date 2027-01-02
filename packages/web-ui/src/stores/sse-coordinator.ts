@@ -497,7 +497,7 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
               syncUnreadBadge();
             }
           } else if (p.type === 'snapshot') {
-            useChatStore.getState().applyTranscriptSnapshot(p.activeAgentId, p.entries);
+            useChatStore.getState().applyTranscriptSnapshot(p.activeAgentId, p.entries, p.nextBeforeSeq);
           } else if (p.type === 'removed') {
             useChatStore.getState().applyTranscriptRemoved(p.agentId, p.entryIds);
           }

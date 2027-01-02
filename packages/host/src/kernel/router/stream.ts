@@ -373,11 +373,14 @@ export async function* streamWithFallback(
               }) &&
               i + 1 >= candidates.length;
             const budget = resolveRetryBudget(scenario, req.retryBudget);
-            const maxTransientRetries = isTransientNetwork
-              ? retryDelays.length
-              : isTransientLastResort
-                ? resolveMaxTransientRetries(budget)
-                : 0;
+            const maxTransientRetries =
+              req.metadata?.lowPriority === true
+                ? 0
+                : isTransientNetwork
+                  ? retryDelays.length
+                  : isTransientLastResort
+                    ? resolveMaxTransientRetries(budget)
+                    : 0;
             if (transientRetries < maxTransientRetries) {
               const delayMs = isTransientLastResort
                 ? computeRetryBackoffMs({
@@ -457,7 +460,13 @@ export async function* streamWithFallback(
             }
           } else if (status === 401 || status === 402 || status === 403) {
             ctx.providerCooldownUntil.set(cand.providerId, now + 60_000);
-          } else if (isSidecar && status === null && err instanceof ProviderError && err.retryable) {
+          } else if (
+            isSidecar &&
+            !req.signal?.aborted &&
+            status === null &&
+            err instanceof ProviderError &&
+            err.retryable
+          ) {
             recordSidecarCooldown(ctx, cand, now + 15_000, false);
           }
 
@@ -481,8 +490,10 @@ export async function* streamWithFallback(
             status === 403 ||
             status === 404;
           if (!emittedVisibleOutput && canFallback && i + 1 < candidates.length && !req.signal?.aborted) {
-            const backoffMs = Math.min(150, 30 * 2 ** i);
-            await sleepAbortable(backoffMs, req.signal);
+            const backoffMs = req.metadata?.lowPriority === true ? 0 : Math.min(150, 30 * 2 ** i);
+            if (backoffMs > 0) {
+              await sleepAbortable(backoffMs, req.signal);
+            }
             if (!req.signal?.aborted) {
               resetPreVisibleAttempt();
               break attemptLoop;

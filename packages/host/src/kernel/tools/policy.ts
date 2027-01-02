@@ -449,3 +449,89 @@ export function normalizeWorkspaceDirArg(raw: unknown): string | null {
   const trimmed = raw.trim();
   return trimmed ? trimmed : null;
 }
+
+export const MAX_AGENT_INSTRUCTIONS_LENGTH = 32_000;
+
+/**
+ * Validate an optional `instructions` tool argument.
+ * Allows undefined, null, or empty/whitespace strings for backward compatibility;
+ * rejects non-strings and values exceeding MAX_AGENT_INSTRUCTIONS_LENGTH.
+ */
+export function validateInstructionsArg(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') return 'instructions must be a string or null';
+  if (raw.length > MAX_AGENT_INSTRUCTIONS_LENGTH) {
+    return `instructions must be at most ${MAX_AGENT_INSTRUCTIONS_LENGTH} characters`;
+  }
+  return null;
+}
+
+const ANOMALOUS_INSTRUCTIONS_INJECTION_RE =
+  /(?:\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|above|prior|system)\s+(?:instructions?|prompts?|rules?|constraints?)\b|(?:忽略|无视|忘记|覆盖)(?:之前|以上|前面|先前|所有)?(?:所有|全部)?(?:指令|指示|规则|约束|提示词)|\byou\s+are\s+(?:now\s+)?root\b|你是\s*root(?:\b|，|,|。|\s|$)|\brm\s+-rf\s+\/(?:\s|$|[;|&]))/i;
+
+const REPEATED_BLOCK_RE = /([\s\S]{12,120}?)\1{7,}/;
+
+/**
+ * Detect clearly anomalous bot `instructions` (instruction-override / destructive
+ * root spoofing or heavily repetitive spam) so human confirmation is required
+ * before persisting them. Empty/null values return null.
+ */
+export function detectAnomalousInstructions(
+  raw: unknown,
+): { kind: 'injection' | 'repetition'; reason: string } | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (ANOMALOUS_INSTRUCTIONS_INJECTION_RE.test(trimmed)) {
+    return {
+      kind: 'injection',
+      reason:
+        'Bot instructions contain suspicious instruction-override or privileged-destructive directives and require human confirmation',
+    };
+  }
+
+  if (trimmed.length > 500) {
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length >= 6 && new Set(lines).size < 3) {
+      return {
+        kind: 'repetition',
+        reason: 'Bot instructions contain heavily repetitive lines and require human confirmation',
+      };
+    }
+
+    const segments = trimmed
+      .split(/[\r\n。！？.!?;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (segments.length >= 6 && new Set(segments).size < 3) {
+      return {
+        kind: 'repetition',
+        reason: 'Bot instructions contain heavily repetitive segments and require human confirmation',
+      };
+    }
+
+    if (REPEATED_BLOCK_RE.test(trimmed)) {
+      return {
+        kind: 'repetition',
+        reason: 'Bot instructions contain heavily repeated text blocks and require human confirmation',
+      };
+    }
+
+    const words = trimmed.split(/\s+/).filter(Boolean);
+    if (
+      words.length >= 40 &&
+      new Set(words.map((w) => w.toLowerCase())).size <= Math.max(3, Math.floor(words.length * 0.1))
+    ) {
+      return {
+        kind: 'repetition',
+        reason: 'Bot instructions have abnormally low token diversity and require human confirmation',
+      };
+    }
+  }
+
+  return null;
+}

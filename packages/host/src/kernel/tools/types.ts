@@ -353,7 +353,14 @@ export interface ToolRunnerHooks {
     avatarColor?: string;
     avatarStyle?: string;
     kickstart?: boolean;
-  }) => { ok: boolean; agent?: Record<string, unknown>; error?: string; workspaceDir?: string | null };
+  }) => {
+    ok: boolean;
+    agent?: Record<string, unknown>;
+    error?: string;
+    duplicateOf?: string;
+    workspaceDir?: string | null;
+    warnings?: string[];
+  };
   updateAgentFn?: (params: {
     userId: string;
     callerAgentId?: string;
@@ -371,7 +378,13 @@ export interface ToolRunnerHooks {
     voiceLanguage?: string;
     notifyOnUpdatesEnabled?: boolean;
     isHiddenFromSidebar?: boolean;
-  }) => { ok: boolean; agent?: Record<string, unknown>; error?: string; workspaceDir?: string | null };
+  }) => {
+    ok: boolean;
+    agent?: Record<string, unknown>;
+    error?: string;
+    workspaceDir?: string | null;
+    warnings?: string[];
+  };
   deleteAgentFn?: (params: {
     userId: string;
     agentId: string;
@@ -566,6 +579,8 @@ export interface ToolExecOpts {
   approvalExpiredFallback?: boolean;
   /** Active model candidate info from the current LLM step (used by no-self-review checks). */
   activeModel?: { providerId: string; model: string; profileId?: string };
+  /** Active routing scenario key for this turn/step (e.g. 'chat', 'subagent', 'automation'). */
+  scenario?: string;
   signal?: AbortSignal;
   /** Optional signal to promote a running foreground shell command to background early (e.g. on user interjection). */
   promoteSignal?: AbortSignal;

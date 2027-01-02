@@ -545,13 +545,15 @@ class Wave62AndroidHardeningTest {
         }
         hostBServer.start()
 
+        var repo: ChatRepository? = null
         try {
             val hostAUrl = "https://host-a.example.test"
             seedPairedCredentials(hostAUrl, "tok-host-a", deviceId = "dev-host-a", username = "alice", userId = "uid-alice")
 
             val api = HostApiService(context, OkHttpClient(), gatewayUrlProvider = { Storage.getGatewayUrl(context) })
             val stream = HostEventStream(context, OkHttpClient()) { Storage.getGatewayUrl(context) }
-            val repo = ChatRepository(context, api, stream, db)
+            val createdRepo = ChatRepository(context, api, stream, db)
+            repo = createdRepo
 
             // Seed all caches for Host A
             WidgetDeckStore.save(
@@ -563,7 +565,7 @@ class Wave62AndroidHardeningTest {
             )
             assertNotNull(WidgetDeckStore.load(context))
 
-            val hostAId = repo.refreshHostId()
+            val hostAId = createdRepo.refreshHostId()
             VoiceCallCrashJournal.checkpoint(
                 context,
                 VoiceCallCrashJournalEntry(
@@ -589,12 +591,12 @@ class Wave62AndroidHardeningTest {
             val mediaKey = MediaDiskCache.stableMediaCacheKey(hostAId, "main", "/secret.png", "full")
             MediaDiskCache.putImageBytes(context, mediaKey, byteArrayOf(1, 2, 3, 4), "image/png")
 
-            val beforeEpoch = repo.accountSwitchEpoch.value
-            val pairRes = repo.pairWithHost(hostBServer.url("/").toString(), username = "bob", password = "pw")
+            val beforeEpoch = createdRepo.accountSwitchEpoch.value
+            val pairRes = createdRepo.pairWithHost(hostBServer.url("/").toString(), username = "bob", password = "pw")
             Shadows.shadowOf(Looper.getMainLooper()).idle()
 
             assertTrue("pairWithHost must succeed: ${pairRes.exceptionOrNull()}", pairRes.isSuccess)
-            assertEquals(beforeEpoch + 1L, repo.accountSwitchEpoch.value)
+            assertEquals(beforeEpoch + 1L, createdRepo.accountSwitchEpoch.value)
             assertNull("WidgetDeckStore must be cleared on Host switch", WidgetDeckStore.load(context))
             assertNull("VoiceCallCrashJournal must be cleared on Host switch", VoiceCallCrashJournal.readPending(context, hostAId))
             assertNull("VoiceMemoTranscriptCache must be cleared", VoiceMemoTranscriptCache.get(memoKey))
@@ -602,6 +604,7 @@ class Wave62AndroidHardeningTest {
             assertFalse("shared_images must be deleted", File(context.cacheDir, "shared_images").exists())
             assertNull("MediaDiskCache must be cleared", MediaDiskCache.peekImageFile(context, mediaKey))
         } finally {
+            repo?.closeAndAwait()
             hostBServer.shutdown()
             db.close()
             if (installedProvider) {

@@ -390,6 +390,7 @@ export class HostServer {
       this.attachments,
       opts.fetchImpl,
       this.push,
+      { hostVersion: HOST_VERSION },
     );
     this.scheduler = new AutomationScheduler(this.db, this.bus);
     this.kernel.setScheduler(this.scheduler);

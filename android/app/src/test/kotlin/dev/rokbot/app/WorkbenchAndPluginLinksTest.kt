@@ -6,8 +6,12 @@ import dev.rokbot.app.ui.chat.ActivePluginDeepLinkRule
 import dev.rokbot.app.ui.chat.formatFriendlyPluginLinkLabel
 import dev.rokbot.app.ui.chat.resolveActivePluginDeepLink
 import dev.rokbot.app.ui.plugins.WebViewDownloadHelper
+import dev.rokbot.app.ui.plugins.buildExternalWorkbenchUrl
 import dev.rokbot.app.ui.plugins.buildWorkbenchTabUrl
 import dev.rokbot.app.ui.plugins.buildWorkbenchTargetKey
+import dev.rokbot.app.ui.plugins.isAccidentalHostAppRouteForWorkbench
+import dev.rokbot.app.ui.plugins.resolveExternalWorkbenchOverridePath
+import dev.rokbot.app.ui.plugins.stripSensitiveExternalQueryParams
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -217,5 +221,100 @@ class WorkbenchAndPluginLinksTest {
         assertEquals("host-local", parsed.openWorkbenchTab?.machineId)
         assertEquals("conv-1", parsed.openWorkbenchTab?.conversationId)
         assertEquals("check perf", parsed.openWorkbenchTab?.prompt)
+    }
+
+    @Test
+    fun `resolveExternalWorkbenchOverridePath restores mount prefix after embedded stripBase`() {
+        assertEquals(
+            "/plugins/agy-remote/c/conv-123?theme=dark",
+            resolveExternalWorkbenchOverridePath(
+                currentUrl = "https://hub.rokbot.dev/c/conv-123?theme=dark",
+                baseGatewayUrl = "https://hub.rokbot.dev",
+                pluginId = "agy-remote",
+                tabBasePath = "/plugins/agy-remote/"
+            )
+        )
+        assertEquals(
+            "/plugins/agy-remote/?theme=light",
+            resolveExternalWorkbenchOverridePath(
+                currentUrl = "https://hub.rokbot.dev/?theme=light",
+                baseGatewayUrl = "https://hub.rokbot.dev",
+                pluginId = "agy-remote",
+                tabBasePath = "/plugins/agy-remote/"
+            )
+        )
+        assertEquals(
+            "/plugins/coding-workbench/c/thr-1",
+            resolveExternalWorkbenchOverridePath(
+                currentUrl = "https://hub.rokbot.dev/plugin-ui/coding-workbench/c/thr-1",
+                baseGatewayUrl = "https://hub.rokbot.dev",
+                pluginId = "coding-workbench",
+                tabBasePath = "/plugins/coding-workbench/"
+            )
+        )
+        assertEquals(
+            null,
+            resolveExternalWorkbenchOverridePath(
+                currentUrl = "https://evil.example/c/conv-123",
+                baseGatewayUrl = "https://hub.rokbot.dev",
+                pluginId = "agy-remote",
+                tabBasePath = "/plugins/agy-remote/"
+            )
+        )
+    }
+
+    @Test
+    fun `buildExternalWorkbenchUrl preserves machine and conversation while stripping ticket token and private params`() {
+        val agyExternal = buildExternalWorkbenchUrl(
+            baseGatewayUrl = "https://hub.rokbot.dev",
+            pluginId = "agy-remote",
+            tabBasePath = "/plugins/agy-remote/",
+            currentUrl = "https://hub.rokbot.dev/c/conv-99?ticket=secret-t&token=bearer-x&auth=y&prompt=private&handoffId=h1&project=p1",
+            conversationId = "conv-old",
+            machineId = "mbp-long-1",
+            themeParam = "dark",
+            langParam = "zh"
+        )
+        assertEquals(
+            "https://hub.rokbot.dev/plugins/agy-remote/c/conv-99?project=p1&theme=dark&hostTheme=dark&lang=zh&machine=mbp-long-1",
+            agyExternal
+        )
+
+        val wbExternal = buildExternalWorkbenchUrl(
+            baseGatewayUrl = "http://127.0.0.1:18991",
+            pluginId = "coding-workbench",
+            tabBasePath = "/plugins/coding-workbench/",
+            currentUrl = "http://127.0.0.1:18991/plugins/coding-workbench/c/thr-42?access_token=abc&secret=xyz",
+            conversationId = null,
+            machineId = "mbp-codex",
+            themeParam = "light",
+            langParam = "en"
+        )
+        assertEquals(
+            "http://127.0.0.1:18991/plugins/coding-workbench/c/thr-42?theme=light&hostTheme=light&lang=en&machine=mbp-codex",
+            wbExternal
+        )
+
+        val stripped = stripSensitiveExternalQueryParams(
+            "https://hub.rokbot.dev/plugins/agy-remote/?ticket=t1&TOKEN=t2&api_key=k1&handoff=h1&project=p1#sec"
+        )
+        assertEquals(
+            "https://hub.rokbot.dev/plugins/agy-remote/?project=p1#sec",
+            stripped
+        )
+    }
+
+    @Test
+    fun `isAccidentalHostAppRouteForWorkbench guards root web and admin routes while allowing mounted plugins`() {
+        assertTrue(isAccidentalHostAppRouteForWorkbench("https://hub.rokbot.dev/", "https://hub.rokbot.dev", "agy-remote"))
+        assertTrue(isAccidentalHostAppRouteForWorkbench("https://hub.rokbot.dev/?theme=light&lang=en", "https://hub.rokbot.dev", "agy-remote"))
+        assertTrue(isAccidentalHostAppRouteForWorkbench("https://hub.rokbot.dev/web/", "https://hub.rokbot.dev", "agy-remote"))
+        assertTrue(isAccidentalHostAppRouteForWorkbench("https://hub.rokbot.dev/web/login", "https://hub.rokbot.dev", "coding-workbench"))
+        assertTrue(isAccidentalHostAppRouteForWorkbench("https://hub.rokbot.dev/admin/", "https://hub.rokbot.dev", "agy-remote"))
+        assertFalse(isAccidentalHostAppRouteForWorkbench("https://hub.rokbot.dev/plugins/agy-remote/?theme=light", "https://hub.rokbot.dev", "agy-remote"))
+        assertFalse(isAccidentalHostAppRouteForWorkbench("https://hub.rokbot.dev/plugins/coding-workbench/", "https://hub.rokbot.dev", "coding-workbench"))
+        assertFalse(isAccidentalHostAppRouteForWorkbench("https://hub.rokbot.dev/c/conv-123", "https://hub.rokbot.dev", "agy-remote"))
+        assertFalse(isAccidentalHostAppRouteForWorkbench("https://hub.rokbot.dev/web/", "https://hub.rokbot.dev", "other-plugin"))
+        assertFalse(isAccidentalHostAppRouteForWorkbench("https://evil.example/web/", "https://hub.rokbot.dev", "agy-remote"))
     }
 }

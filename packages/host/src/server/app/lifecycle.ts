@@ -181,6 +181,7 @@ export class HostLifecycle {
       kernel.backgroundWatchdog.start();
       kernel.idleCompaction.start();
       kernel.memoryScheduler.start();
+      kernel.diagnosticScheduler.start();
       this.services.scheduler.start();
       kernel.proactive.start();
       this.services.updates.start();
@@ -226,6 +227,7 @@ export class HostLifecycle {
     kernel.backgroundWatchdog.stop();
     kernel.memoryScheduler.stop();
     kernel.memoryExtractor.stop();
+    kernel.diagnosticScheduler.stop();
     this.services.teach.disposeAll();
     this.services.connectors.close();
     this.services.updates.stop();

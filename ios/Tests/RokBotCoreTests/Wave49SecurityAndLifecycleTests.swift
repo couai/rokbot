@@ -306,26 +306,28 @@ struct Wave49SecurityAndLifecycleTests {
 
     @Test("KaraokeTranscriptSegmenter caches segmented tokens by text and computes spokenSegmentCount")
     func karaokeSegmenterCachesByText() {
-        KaraokeTranscriptSegmenter.resetSegmentCacheForTesting()
-        let text = "Hello world, 你好世界!"
+        KaraokeTranscriptSegmenter.withIsolatedSegmentCacheForTesting {
+            KaraokeTranscriptSegmenter.resetSegmentCacheForTesting()
+            let text = "Hello world, 你好世界!"
 
-        let first = KaraokeTranscriptSegmenter.segment(text)
-        #expect(!first.isEmpty)
-        let statsAfterFirst = KaraokeTranscriptSegmenter.segmentCacheStatsForTesting()
-        #expect(statsAfterFirst.misses == 1)
-        #expect(statsAfterFirst.hits == 0)
+            let first = KaraokeTranscriptSegmenter.segment(text)
+            #expect(!first.isEmpty)
+            let statsAfterFirst = KaraokeTranscriptSegmenter.segmentCacheStatsForTesting()
+            #expect(statsAfterFirst.misses == 1)
+            #expect(statsAfterFirst.hits == 0)
 
-        let second = KaraokeTranscriptSegmenter.segment(text)
-        let third = KaraokeTranscriptSegmenter.segment(text)
-        #expect(second == first)
-        #expect(third == first)
+            let second = KaraokeTranscriptSegmenter.segment(text)
+            let third = KaraokeTranscriptSegmenter.segment(text)
+            #expect(second == first)
+            #expect(third == first)
 
-        let statsAfterRepeat = KaraokeTranscriptSegmenter.segmentCacheStatsForTesting()
-        #expect(statsAfterRepeat.misses == 1)
-        #expect(statsAfterRepeat.hits == 2)
+            let statsAfterRepeat = KaraokeTranscriptSegmenter.segmentCacheStatsForTesting()
+            #expect(statsAfterRepeat.misses == 1)
+            #expect(statsAfterRepeat.hits == 2)
 
-        #expect(KaraokeTranscriptSegmenter.spokenSegmentCount(in: first, progress: 0.0) == 0)
-        #expect(KaraokeTranscriptSegmenter.spokenSegmentCount(in: first, progress: 0.01) >= 1)
-        #expect(KaraokeTranscriptSegmenter.spokenSegmentCount(in: first, progress: 1.0) == first.count)
+            #expect(KaraokeTranscriptSegmenter.spokenSegmentCount(in: first, progress: 0.0) == 0)
+            #expect(KaraokeTranscriptSegmenter.spokenSegmentCount(in: first, progress: 0.01) >= 1)
+            #expect(KaraokeTranscriptSegmenter.spokenSegmentCount(in: first, progress: 1.0) == first.count)
+        }
     }
 }

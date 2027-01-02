@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { CredentialStore, type SafeCipher } from '../src/main/credential-store.js';
 import { DesktopAgyEmbeddedProxy, DesktopAgyRemoteService, DesktopAgyTailcatServe } from '../src/main/agy-remote.js';
 import { HostBridge } from '../src/main/host-bridge.js';
+import { acceptRawWebSocket, connectRawWebSocket } from '../src/main/raw-ws.js';
 
 const tempDirs: string[] = [];
 const services: DesktopAgyRemoteService[] = [];
@@ -336,5 +337,104 @@ setInterval(() => {}, 1000);
     } finally {
       serve.stop();
     }
+  });
+
+  it('connectRawWebSocket and tunnel ws_open strip sec-websocket-extensions while preserving sec-websocket-protocol', async () => {
+    const seenUpgradeHeaders: Array<http.IncomingHttpHeaders> = [];
+    const sockets: Array<{ close: (code?: number, reason?: string) => void }> = [];
+    const hubServer = http.createServer();
+    hubServer.on('upgrade', (req, sock, head) => {
+      seenUpgradeHeaders.push(req.headers);
+      const client = acceptRawWebSocket(req, sock, head, {});
+      if (client) sockets.push(client);
+    });
+    await new Promise<void>((r) => hubServer.listen(0, '127.0.0.1', r));
+    servers.push(hubServer);
+    const hubPort = (hubServer.address() as { port: number }).port;
+
+    // 1. Direct connectRawWebSocket strips permessage-deflate negotiation header
+    await new Promise<void>((resolve, reject) => {
+      const h = connectRawWebSocket({
+        url: `ws://127.0.0.1:${hubPort}/connect-websocket`,
+        headers: {
+          'sec-websocket-extensions': 'permessage-deflate; client_max_window_bits',
+          'sec-websocket-protocol': 'custom.sub',
+          'sec-websocket-key': 'bad-caller-key',
+          'sec-websocket-version': '99',
+          'sec-websocket-accept': 'bad-accept',
+        },
+        onOpen: (ws) => {
+          ws.close(1000);
+        },
+        onClose: () => resolve(),
+        onUpgradeRejected: (st) => reject(new Error(`Unexpected HTTP ${st}`)),
+      });
+      setTimeout(() => {
+        h.abort();
+        reject(new Error('timeout'));
+      }, 3000).unref();
+    });
+    expect(seenUpgradeHeaders[0]?.['sec-websocket-extensions']).toBeUndefined();
+    expect(seenUpgradeHeaders[0]?.['sec-websocket-protocol']).toBe('custom.sub');
+    expect(seenUpgradeHeaders[0]?.['sec-websocket-version']).toBe('13');
+
+    // 2. Tunnel ws_open through DesktopAgyRemoteService strips sec-websocket-extensions too
+    const daemonDir = await makeTempDir('desk-agy-ws-daemon-');
+    const stateDir = await makeTempDir('desk-agy-ws-state-');
+    await fs.writeFile(
+      path.join(daemonDir, 'hub_ws.json'),
+      JSON.stringify({ pid: process.pid, httpPort: hubPort, csrfToken: 'ws-csrf' }),
+    );
+    let openedSeen = false;
+    const mockHost = http.createServer();
+    mockHost.on('upgrade', (req, sock, head) => {
+      const client = acceptRawWebSocket(req, sock, head, {
+        onMessage: (buf) => {
+          const msg = JSON.parse(buf.toString('utf8')) as Record<string, unknown>;
+          if (msg.type === 'hello') {
+            client?.sendText(
+              JSON.stringify({
+                type: 'ws_open',
+                wsId: 'ws-1',
+                path: '/connect-websocket',
+                headers: {
+                  'sec-websocket-extensions': 'permessage-deflate; client_max_window_bits',
+                  'sec-websocket-protocol': 'voice.v1',
+                  host: 'evil.example',
+                  origin: 'https://evil.example',
+                },
+              }),
+            );
+          } else if (msg.type === 'ws_open' && msg.wsId === 'ws-1') {
+            openedSeen = true;
+          }
+        },
+      });
+      if (client) sockets.push(client);
+    });
+    await new Promise<void>((r) => mockHost.listen(0, '127.0.0.1', r));
+    servers.push(mockHost);
+    const hostPort = (mockHost.address() as { port: number }).port;
+
+    const svc = new DesktopAgyRemoteService({
+      stateDir,
+      machineId: 'test-ws-mbp',
+      daemonDir,
+      verifyDesktopProcess: false,
+      tailcatBinaryPath: path.join(stateDir, 'missing-tailcat'),
+      getAccount: async () => ({ id: 'acct-ws', gatewayUrl: `http://127.0.0.1:${hostPort}`, token: 'tok-ws' }),
+    });
+    services.push(svc);
+    await svc.start();
+    const deadline = Date.now() + 5_000;
+    while (!openedSeen && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    for (const s of sockets) s.close(1000);
+    expect(openedSeen).toBe(true);
+    expect(seenUpgradeHeaders.length).toBeGreaterThanOrEqual(2);
+    const tunneledHeaders = seenUpgradeHeaders[1]!;
+    expect(tunneledHeaders['sec-websocket-extensions']).toBeUndefined();
+    expect(tunneledHeaders['sec-websocket-protocol']).toBe('voice.v1');
   });
 });

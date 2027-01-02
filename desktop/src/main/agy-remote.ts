@@ -1732,7 +1732,7 @@ export class DesktopAgyRemoteService {
         for (const [k, v] of Object.entries(msg.headers as Record<string, unknown>)) {
           if (
             typeof v === 'string' &&
-            !/^(host|origin|connection|upgrade|sec-websocket-|x-rokbot-local-token)$/i.test(k)
+            !/^(host|origin|connection|upgrade|x-rokbot-local-token|sec-websocket-(?:key|version|extensions|accept))$/i.test(k)
           ) {
             wsHeaders[k] = v;
           }

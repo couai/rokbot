@@ -379,6 +379,7 @@ class Wave51AndroidHardeningTest {
         val api = HostApiService(context, OkHttpClient())
         val stream = HostEventStream(context, OkHttpClient()) { Storage.getGatewayUrl(context) }
         val hostIdA = HostKeyHelper.hostId(gwA, "dev-a", "")
+        var repo: ChatRepository? = null
 
         try {
             // Seed cold roster with mainAgentId & stale savedAt (> 7d) + custom hostSettings
@@ -392,42 +393,43 @@ class Wave51AndroidHardeningTest {
                     savedAt = System.currentTimeMillis() - (10L * 24L * 3600L * 1000L)
                 )
             )
-            val repo = ChatRepository(context, api, stream, db)
+            val createdRepo = ChatRepository(context, api, stream, db)
+            repo = createdRepo
 
             // Immediately mutate streamingReplies & savedAccounts before cold IO finishes
-            repo.setStreamingReplies(true)
-            repo.refreshSavedAccounts()
+            createdRepo.setStreamingReplies(true)
+            createdRepo.refreshSavedAccounts()
             val earlyAccountsEpoch = ChatRepository::class.java.getDeclaredField("accountsMutationEpoch")
-                .apply { isAccessible = true }.get(repo) as java.util.concurrent.atomic.AtomicLong
+                .apply { isAccessible = true }.get(createdRepo) as java.util.concurrent.atomic.AtomicLong
             val earlySettingsEpoch = ChatRepository::class.java.getDeclaredField("settingsMutationEpoch")
-                .apply { isAccessible = true }.get(repo) as java.util.concurrent.atomic.AtomicLong
+                .apply { isAccessible = true }.get(createdRepo) as java.util.concurrent.atomic.AtomicLong
             assertTrue(earlyAccountsEpoch.get() >= 1L)
             assertTrue(earlySettingsEpoch.get() >= 1L)
 
             withTimeout(5_000L) {
-                repo.homeState.first { it.agents.any { a -> a.id == "bot-main" } }
+                createdRepo.homeState.first { it.agents.any { a -> a.id == "bot-main" } }
             }
             // mainAgentId must be populated from coldRoster, while early streamingReplies=true must NOT be clobbered!
-            assertEquals("bot-main", repo.homeState.value.mainAgentId)
+            assertEquals("bot-main", createdRepo.homeState.value.mainAgentId)
             assertTrue(
                 "Late warmupColdStartIo must not clobber early setStreamingReplies(true)",
-                repo.homeState.value.hostSettings.streamingReplies
+                createdRepo.homeState.value.hostSettings.streamingReplies
             )
 
             // Part B: Detached sendMessage across account switch must NOT clear Account B's draft,
             // call Account B's /clearAgentDraft, or corrupt Account B's chat transcript.
             // 1) Failure path (HTTP 500 on Account A after switching to Account B)
             val sendFailDeferred = async(Dispatchers.IO) {
-                repo.sendMessage(
+                createdRepo.sendMessage(
                     agentId = "bot-shared",
                     promptText = "msg from A fail",
                     attachments = emptyList()
                 )
             }
             // 2) Success path (HTTP 200 on Account A after switching to Account B)
-            repo.saveDraft("bot-shared", "Account A draft", null, null, emptyList())
+            createdRepo.saveDraft("bot-shared", "Account A draft", null, null, emptyList())
             val sendOkDeferred = async(Dispatchers.IO) {
-                repo.sendMessage(
+                createdRepo.sendMessage(
                     agentId = "bot-shared",
                     promptText = "msg from A ok",
                     attachments = emptyList()
@@ -440,15 +442,15 @@ class Wave51AndroidHardeningTest {
 
             // Switch to Account B while A's /prompt calls are still in flight
             seedPairedCredentials(gwB, "tok-b", deviceId = "dev-b")
-            repo.onPairingStateChanged()
-            val currentHostB = repo.refreshHostId()
-            repo.saveDraft("bot-shared", "Account B draft", null, null, emptyList())
+            createdRepo.onPairingStateChanged()
+            val currentHostB = createdRepo.refreshHostId()
+            createdRepo.saveDraft("bot-shared", "Account B draft", null, null, emptyList())
             val scopedKeyA = HostKeyHelper.scopedKey(hostIdA, "bot-shared")
             val scopedKeyB = HostKeyHelper.scopedKey(currentHostB, "bot-shared")
             assertNotNull(db.draftDao().getDraft(scopedKeyB))
 
             val activeAgentField = ChatRepository::class.java.getDeclaredField("activeAgentId").apply { isAccessible = true }
-            activeAgentField.set(repo, "bot-shared")
+            activeAgentField.set(createdRepo, "bot-shared")
 
             promptGate.complete(Unit)
             promptGate2.complete(Unit)
@@ -464,13 +466,13 @@ class Wave51AndroidHardeningTest {
             assertEquals("Account A's clearDraft must not hit Account B's server", 0, clearDraftHitsOnB.get())
             assertTrue(
                 "Account A's failed send must not inject local-failed bubble into Account B's chat",
-                repo.chatState.value.entries.none { it.localStatus == "failed" && it.content == "msg from A fail" }
+                createdRepo.chatState.value.entries.none { it.localStatus == "failed" && it.content == "msg from A fail" }
             )
         } finally {
             if (!promptGate.isCompleted) promptGate.complete(Unit)
             if (!promptGate2.isCompleted) promptGate2.complete(Unit)
             ColdStartRosterCache.clear(context, hostIdA)
-            stream.stop()
+            repo?.closeAndAwait() ?: stream.stopAndAwait()
             db.close()
             serverA.shutdown()
             serverB.shutdown()

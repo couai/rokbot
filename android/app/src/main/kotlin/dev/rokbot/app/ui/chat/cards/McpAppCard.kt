@@ -16,7 +16,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,7 +86,9 @@ internal fun configureSandboxedMcpWebView(webView: WebView) {
 @Composable
 fun McpAppCard(
     item: NormalizedChatItem.RichCard,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    agentId: String? = null,
+    gatewayUrl: String? = null,
 ) {
     val colors = RokBotPalette
     val data = item.data
@@ -92,6 +97,18 @@ fun McpAppCard(
     val url = data.str("url")
     val html = data.str("html")
     val props = data.obj("props")
+    val previewImagePath = data.str("previewImagePath")
+    val previewImageUrl = data.str("previewImageUrl")
+    val snapshotUrl = remember(previewImagePath, previewImageUrl, agentId, gatewayUrl) {
+        if (!previewImagePath.isNullOrBlank() && !agentId.isNullOrBlank() && !gatewayUrl.isNullOrBlank()) {
+            buildCardAttachmentStreamUrl(gatewayUrl, agentId, previewImagePath, maxWidth = 720)
+        } else {
+            previewImageUrl
+        }
+    }
+    val hasSnapshot = !snapshotUrl.isNullOrBlank()
+    val snapshotNeedsAuth = !previewImagePath.isNullOrBlank() && !agentId.isNullOrBlank() && !gatewayUrl.isNullOrBlank()
+    var showHtmlModal by remember { mutableStateOf(false) }
 
     RichCardShell(modifier = modifier) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -106,56 +123,74 @@ fun McpAppCard(
         }
 
         if (!html.isNullOrBlank()) {
-            val isDark = colors.isDark
-            val sandboxedHtml = remember(html, isDark) {
-                wrapMcpAppSandboxedHtml(html, isDark)
-            }
-            val docTag = remember(item.key, sandboxedHtml, isDark) {
-                "${item.key}:$isDark:${htmlPreviewDocumentSignature(sandboxedHtml)}"
-            }
-            val webViewReady = dev.rokbot.app.ui.chat.rememberScrollSettledWebViewReady(item.key, settleMs = 140L)
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = colors.bgSurface2,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(160.dp)
-                    .clip(RoundedCornerShape(10.dp))
-            ) {
-                if (webViewReady) {
-                    AndroidView(
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                configureSandboxedMcpWebView(this)
-                                tag = docTag
-                                loadDataWithBaseURL(
-                                    MCP_APP_SANDBOX_BASE_URL,
-                                    sandboxedHtml,
-                                    "text/html",
-                                    "utf-8",
-                                    null
-                                )
+            if (hasSnapshot) {
+                OasisSnapshotPreviewBox(
+                    title = title,
+                    snapshotUrl = snapshotUrl,
+                    needsAuth = snapshotNeedsAuth,
+                    onClick = { showHtmlModal = true }
+                )
+            } else {
+                val isDark = colors.isDark
+                val sandboxedHtml = remember(html, isDark) {
+                    wrapMcpAppSandboxedHtml(html, isDark)
+                }
+                val docTag = remember(item.key, sandboxedHtml, isDark) {
+                    "${item.key}:$isDark:${htmlPreviewDocumentSignature(sandboxedHtml)}"
+                }
+                val webViewReady = dev.rokbot.app.ui.chat.rememberScrollSettledWebViewReady(item.key, settleMs = 140L)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.bgSurface2,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(160.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                ) {
+                    if (webViewReady) {
+                        AndroidView(
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    configureSandboxedMcpWebView(this)
+                                    tag = docTag
+                                    loadDataWithBaseURL(
+                                        MCP_APP_SANDBOX_BASE_URL,
+                                        sandboxedHtml,
+                                        "text/html",
+                                        "utf-8",
+                                        null
+                                    )
+                                }
+                            },
+                            update = { wv ->
+                                if (wv.tag != docTag) {
+                                    wv.tag = docTag
+                                    wv.loadDataWithBaseURL(
+                                        MCP_APP_SANDBOX_BASE_URL,
+                                        sandboxedHtml,
+                                        "text/html",
+                                        "utf-8",
+                                        null
+                                    )
+                                }
+                            },
+                            onRelease = { wv ->
+                                wv.stopLoading()
+                                wv.destroy()
                             }
-                        },
-                        update = { wv ->
-                            if (wv.tag != docTag) {
-                                wv.tag = docTag
-                                wv.loadDataWithBaseURL(
-                                    MCP_APP_SANDBOX_BASE_URL,
-                                    sandboxedHtml,
-                                    "text/html",
-                                    "utf-8",
-                                    null
-                                )
-                            }
-                        },
-                        onRelease = { wv ->
-                            wv.stopLoading()
-                            wv.destroy()
-                        }
-                    )
+                        )
+                    }
                 }
             }
+        }
+
+        if (showHtmlModal && !html.isNullOrBlank()) {
+            SandboxedHtmlModalDialog(
+                title = title,
+                html = html,
+                isDark = colors.isDark,
+                onDismiss = { showHtmlModal = false }
+            )
         }
 
         if (props != null && props.isNotEmpty()) {

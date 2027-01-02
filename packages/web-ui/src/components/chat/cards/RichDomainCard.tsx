@@ -2,6 +2,7 @@ import React from 'react';
 import { Sparkles } from 'lucide-react';
 import { CalendarEventCard, type CalendarEventCardData } from './CalendarEventCard';
 import { ConnectorAuthCard, type ConnectorAuthCardData } from './ConnectorAuthCard';
+import { DocumentCard, type DocumentCardData } from './DocumentCard';
 import { DraftMessageCard, type DraftMessageData } from './DraftMessageCard';
 import {
   FinanceHoldingsCard,
@@ -9,9 +10,22 @@ import {
   type FinanceHoldingsData,
   type FinanceQuoteData,
 } from './FinanceCards';
+import { HtmlCard, type HtmlCardData } from './HtmlCard';
 import { McpAppCard, type McpAppCardData } from './McpAppCard';
 import { ReceiptCommerceCard, type ReceiptCommerceData } from './ReceiptCommerceCards';
 import { TravelCard, type TravelCardData } from './TravelCards';
+import {
+  BentoCard,
+  CalloutCard,
+  ComparisonCard,
+  StepsCard,
+  SummaryCard,
+  type BentoCardData,
+  type CalloutCardData,
+  type ComparisonCardData,
+  type StepsCardData,
+  type SummaryCardData,
+} from './UniversalCards';
 import { WeatherCard, type WeatherCardData } from './WeatherCard';
 import { XPostCard, type XPostCardData } from './XPostCard';
 
@@ -21,6 +35,9 @@ export interface RichDomainCardProps {
   subtitle?: string;
   summary?: string;
   data?: Record<string, unknown>;
+  agentId?: string;
+  cardKey?: string;
+  onPreviewDocument?: (doc: { path: string; name: string; mimeType?: string; sizeBytes?: number }) => void;
 }
 
 class RichDomainCardBoundary extends React.Component<
@@ -50,6 +67,9 @@ export const RichDomainCard: React.FC<RichDomainCardProps> = ({
   subtitle,
   summary,
   data = {},
+  agentId,
+  cardKey,
+  onPreviewDocument,
 }) => {
   const kind = cardType.toLowerCase();
 
@@ -127,7 +147,78 @@ export const RichDomainCard: React.FC<RichDomainCardProps> = ({
   } else if (kind === 'draft-message') {
     specialized = <DraftMessageCard title={title} subtitle={subtitle ?? summary} data={data as DraftMessageData} />;
   } else if (kind === 'mcp-app') {
-    specialized = <McpAppCard title={title} subtitle={subtitle ?? summary} data={data as McpAppCardData} />;
+    specialized = (
+      <McpAppCard
+        title={title}
+        subtitle={subtitle ?? summary}
+        data={data as McpAppCardData}
+        agentId={agentId}
+        cardKey={cardKey}
+      />
+    );
+  } else if (kind === 'summary' || kind === 'summary-card' || kind === 'metrics' || kind === 'kpi') {
+    specialized = (
+      <SummaryCard
+        title={title}
+        subtitle={subtitle}
+        summary={summary}
+        data={data as SummaryCardData}
+      />
+    );
+  } else if (kind === 'comparison' || kind === 'comparison-card' || kind === 'compare') {
+    specialized = (
+      <ComparisonCard
+        title={title}
+        subtitle={subtitle ?? summary}
+        data={data as ComparisonCardData}
+      />
+    );
+  } else if (kind === 'steps' || kind === 'steps-card' || kind === 'timeline' || kind === 'checklist') {
+    specialized = (
+      <StepsCard
+        title={title}
+        subtitle={subtitle ?? summary}
+        data={data as StepsCardData}
+      />
+    );
+  } else if (kind === 'callout' || kind === 'callout-card' || kind === 'alert' || kind === 'note') {
+    specialized = (
+      <CalloutCard
+        title={title}
+        subtitle={subtitle ?? summary}
+        data={data as CalloutCardData}
+      />
+    );
+  } else if (kind === 'bento' || kind === 'bento-card' || kind === 'blocks') {
+    specialized = (
+      <BentoCard
+        title={title}
+        subtitle={subtitle ?? summary}
+        data={data as BentoCardData}
+      />
+    );
+  } else if (kind === 'html-card' || kind === 'html' || kind === 'html_card' || kind === 'widget-html' || kind === 'html-widget') {
+    specialized = (
+      <HtmlCard
+        cardKey={cardKey ?? `html:${title ?? 'card'}`}
+        agentId={agentId}
+        title={title}
+        subtitle={subtitle}
+        summary={summary}
+        data={data as HtmlCardData}
+      />
+    );
+  } else if (kind === 'document-card' || kind === 'document' || kind === 'pdf' || kind === 'pdf-card' || kind === 'doc-card') {
+    specialized = (
+      <DocumentCard
+        agentId={agentId}
+        title={title}
+        subtitle={subtitle}
+        summary={summary}
+        data={data as DocumentCardData}
+        onPreviewDocument={onPreviewDocument}
+      />
+    );
   } else if (kind === 'connector-auth' || kind === 'connector_auth' || kind === 'oauth-connect') {
     specialized = <ConnectorAuthCard title={title} subtitle={subtitle ?? summary} data={data as ConnectorAuthCardData} />;
   }

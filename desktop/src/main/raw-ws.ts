@@ -240,11 +240,17 @@ function attachWsFrameLoop(opts: {
     },
     close(code = 1000, reason = '') {
       if (closed) return;
+      const safeCode =
+        code === 1000 ||
+        (code >= 3000 && code <= 4999) ||
+        (code >= 1001 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006)
+          ? code
+          : 1000;
       if (!sock.destroyed && open) {
         const safeReason = truncateUtf8ToMaxBytes(reason, MAX_WS_CLOSE_REASON_BYTES);
         const rb = Buffer.from(safeReason, 'utf8');
         const payload = Buffer.alloc(2 + rb.length);
-        payload.writeUInt16BE(code, 0);
+        payload.writeUInt16BE(safeCode, 0);
         rb.copy(payload, 2);
         try {
           sock.write(encodeWsFrame(0x8, payload, maskOutbound));
@@ -253,7 +259,7 @@ function attachWsFrameLoop(opts: {
         }
       }
       sock.destroy();
-      finishClose(code, reason);
+      finishClose(safeCode, reason);
     },
   };
 
@@ -413,13 +419,21 @@ export function connectRawWebSocket(opts: {
     opts.onClose?.(code, reason);
   };
 
+  const sanitizedHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(opts.headers ?? {})) {
+    if (/^(connection|upgrade|sec-websocket-(?:key|version|extensions|accept))$/i.test(k)) {
+      continue;
+    }
+    sanitizedHeaders[k] = v;
+  }
+
   const req = mod.request({
     hostname: u.hostname,
     port: u.port || (isTls ? 443 : 80),
     path: `${u.pathname}${u.search}`,
     method: 'GET',
     headers: {
-      ...(opts.headers ?? {}),
+      ...sanitizedHeaders,
       Upgrade: 'websocket',
       Connection: 'Upgrade',
       'Sec-WebSocket-Key': key,

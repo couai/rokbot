@@ -19,11 +19,14 @@ import type { FetchLike, ToolSpec } from './providers/types.js';
 import {
   ALWAYS_ALLOW_TTL_MS,
   APPROVAL_CARD_TTL_MS,
+  MAX_AGENT_INSTRUCTIONS_LENGTH,
   computeAutomationApprovalExpiresAtMs,
+  detectAnomalousInstructions,
   isBoxPolicyKernelTool,
   isReadOnlyBoxCommand,
   isRedundantExternalVisionTool,
   normalizeWorkspaceDirArg,
+  validateInstructionsArg,
   validateWorkspaceDirArg,
 } from './tools/policy.js';
 import {
@@ -58,16 +61,20 @@ import { execContentSubagentsTool } from './tools/exec-content-subagents.js';
 import { execBoxCuaTool } from './tools/exec-box-cua.js';
 import { execPdfBrowserPluginsTool } from './tools/exec-pdf-browser-plugins.js';
 import { execAcpTool } from './tools/exec-acp.js';
+import { execDiagnosticsTool } from './tools/exec-diagnostics.js';
 
 export {
   ALWAYS_ALLOW_TTL_MS,
   APPROVAL_CARD_TTL_MS,
+  MAX_AGENT_INSTRUCTIONS_LENGTH,
   computeAutomationApprovalExpiresAtMs,
+  detectAnomalousInstructions,
   isRedundantExternalVisionTool,
   isBoxPolicyKernelTool,
   isReadOnlyBoxCommand,
   validateWorkspaceDirArg,
   normalizeWorkspaceDirArg,
+  validateInstructionsArg,
   KERNEL_TOOL_SPECS,
   registerBuiltinToolHints,
   CUA_TOOL_PREFIX,
@@ -93,6 +100,7 @@ const TOOL_EXECUTORS = [
   execBoxCuaTool,
   execPdfBrowserPluginsTool,
   execAcpTool,
+  execDiagnosticsTool,
 ];
 
 export class ToolRunner implements ToolRunnerAccess {

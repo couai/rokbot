@@ -28,6 +28,7 @@ import { ConnectorPluginRegistry } from './plugin-registry.js';
 import { StdioMcpPool } from './stdio-pool.js';
 import { ConnectorAccounts, type AccountCredentialsPatch, type AddAccountInput } from './manager/accounts.js';
 import { checkConnectorHealth } from './manager/health.js';
+import { recordDiagnosticSourceOutcome } from '../kernel/diagnostics/health-errors.js';
 import { isAuthRequired, McpTransport, resolveMcpEndpoint } from './manager/mcp-transport.js';
 import { exportConnectorPackage, importConnectorPackage } from './manager/packages.js';
 import {
@@ -1498,6 +1499,47 @@ export class ConnectorsManager {
   }
 
   async executeTool(
+    connectorId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    caller?: ConnectorCaller,
+    signal?: AbortSignal,
+  ): Promise<{
+    output: unknown;
+    isError?: boolean;
+    authRequired?: { connectorId: string; connectorName: string; reason: string };
+  }> {
+    const startMs = Date.now();
+    try {
+      const result = await this.executeToolInner(connectorId, toolName, args, caller, signal);
+      recordDiagnosticSourceOutcome(this.db, {
+        source: 'connector',
+        sourceId: connectorId,
+        ok: result.isError !== true && !result.authRequired,
+        latencyMs: Date.now() - startMs,
+        agentId: caller?.agentId ?? null,
+        userId: caller?.userId ?? null,
+        statusCode: result.authRequired ? 401 : undefined,
+        error:
+          result.authRequired?.reason ??
+          (result.isError ? JSON.stringify(result.output ?? 'connector error').slice(0, 240) : undefined),
+      });
+      return result;
+    } catch (err) {
+      recordDiagnosticSourceOutcome(this.db, {
+        source: 'connector',
+        sourceId: connectorId,
+        ok: false,
+        latencyMs: Date.now() - startMs,
+        agentId: caller?.agentId ?? null,
+        userId: caller?.userId ?? null,
+        error: err,
+      });
+      throw err;
+    }
+  }
+
+  private async executeToolInner(
     connectorId: string,
     toolName: string,
     args: Record<string, unknown>,

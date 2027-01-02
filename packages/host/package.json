@@ -24,25 +24,22 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "pnpm --filter @rokbot/protocol build && tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/kernel/providers/cursor-bridge',{recursive:true});for(const f of ['index.mjs','native-session.mjs'])fs.copyFileSync('src/kernel/providers/cursor-bridge/'+f,'dist/kernel/providers/cursor-bridge/'+f)\" && esbuild src/cli.ts --bundle --platform=node --format=esm --external:better-sqlite3 --external:ws --external:esbuild --external:@napi-rs/canvas --external:@vmprint/engine --external:@vmprint/context-pdf --external:@vmprint/local-fonts --external:@vmprint/markdown-core --external:@vmprint/mkd-academic --external:pdfkit --outfile=dist/cli.standalone.mjs && esbuild src/util/doc-extract.ts --bundle --platform=node --format=esm --external:better-sqlite3 --external:ws --external:esbuild --external:@napi-rs/canvas --external:@vmprint/engine --external:@vmprint/context-pdf --external:@vmprint/local-fonts --external:@vmprint/markdown-core --external:@vmprint/mkd-academic --external:pdfkit --outfile=dist/doc-extract-worker.mjs",
+    "build": "pnpm --filter @rokbot/protocol build && tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/kernel/providers/cursor-bridge',{recursive:true});for(const f of ['index.mjs','native-session.mjs'])fs.copyFileSync('src/kernel/providers/cursor-bridge/'+f,'dist/kernel/providers/cursor-bridge/'+f)\" && esbuild src/cli.ts --bundle --platform=node --format=esm --external:better-sqlite3 --external:ws --external:esbuild --external:@napi-rs/canvas --external:@oasiswww/browser --outfile=dist/cli.standalone.mjs && esbuild src/util/doc-extract.ts --bundle --platform=node --format=esm --external:better-sqlite3 --external:ws --external:esbuild --external:@napi-rs/canvas --external:@oasiswww/browser --outfile=dist/doc-extract-worker.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:bench": "tsc -p tsconfig.bench.json --noEmit",
     "bench": "node scripts/run-bench.mjs",
     "bench:competitor": "node scripts/run-competitor-bench.mjs",
     "bench:arch": "node --expose-gc scripts/run-arch-bench.mjs",
     "bench:live-ux": "node scripts/run-live-ux.mjs",
+    "bench:production": "node scripts/run-production-bench.mjs",
     "test:source": "vitest run --exclude \"**/*.cli.test.ts\"",
     "test:cli": "pnpm run build && vitest run .cli.test.ts",
     "test": "vitest run",
     "start": "node dist/cli.js --port 18990 --data ./.data"
   },
   "dependencies": {
+    "@oasiswww/browser": "^0.1.0-prealpha.33",
     "@rokbot/protocol": "workspace:*",
-    "@vmprint/context-pdf": "1.0.2",
-    "@vmprint/engine": "1.4.0",
-    "@vmprint/local-fonts": "1.2.1",
-    "@vmprint/markdown-core": "1.0.2",
-    "@vmprint/mkd-academic": "1.0.2",
     "better-sqlite3": "^13.2.0",
     "esbuild": "^0.28.2",
     "ws": "^8.23.2"

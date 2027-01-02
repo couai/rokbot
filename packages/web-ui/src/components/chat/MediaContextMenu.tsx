@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check } from 'lucide-react';
 import { QUICK_REACTIONS, recordRecentEmoji } from '@/lib/reactions';
+import { wasRecentTouchLongPress } from '@/lib/media-actions';
 
 export interface MediaContextMenuItem {
   id: string;
@@ -46,6 +47,9 @@ export const MediaContextMenu: React.FC<{
   useEffect(() => {
     if (!open) return;
     const onOutside = (e: Event) => {
+      if (e.type === 'mousedown' && wasRecentTouchLongPress(650)) {
+        return;
+      }
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         onClose();
       }

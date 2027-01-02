@@ -598,7 +598,7 @@ describe('Subagent approval bubbling', () => {
     expect((server.kernel as any).pendingSubagentApprovals.size).toBe(0);
   });
 
-  it('6. approval wait time is compensated from the subagent wall-clock deadline', async () => {
+  it('6. approval wait time counts against the subagent wall-clock deadline and late allow expires without execution', async () => {
     const { server, client, userId } = await bootHost((body) => {
       const lastUser = lastUserText(body);
       if (lastUser.includes('[A background task just completed]')) return { text: 'WAKE_OK' };
@@ -616,6 +616,7 @@ describe('Subagent approval bubbling', () => {
     });
     const bot = await createBot(client);
     setToolPermissions(server, bot.id, { WriteNote: 'ask' });
+    const { calls: writeNoteCalls } = spyToolExecutions(server, 'WriteNote');
 
     const loop = (server.kernel as any).executeSubagentLoop({
       parentAgentId: bot.id,
@@ -625,7 +626,7 @@ describe('Subagent approval bubbling', () => {
       subagentType: 'generalPurpose',
       background: true,
       bubbleApprovals: true,
-      timeoutMs: 1_000,
+      timeoutMs: 5_000,
     });
     try {
       await waitFor(() => pendingApprovalRows(server, bot.id).length === 1);
@@ -637,9 +638,13 @@ describe('Subagent approval bubbling', () => {
         await server.kernel.resolveApproval({ agentId: bot.id, entryId, decision: 'allow-once' });
         await waitFor(() => loop.record.status !== 'running', 6000);
         const outcome = await loop.promise;
-        expect(outcome.ok).toBe(true);
-        expect(outcome.result).toContain('TIMEOUT-DONE');
-        expect(outcome.error ?? '').not.toContain('wall-clock timeout');
+        expect(outcome.ok).toBe(false);
+        expect(outcome.error ?? '').toContain('wall-clock timeout');
+        expect(writeNoteCalls).toHaveLength(0);
+        expect(approvalRow(server, bot.id, entryId)?.status).toBe('expired');
+        expect(cardBox(server, bot.id, entryId)?.status).toBe('expired');
+        expect(server.db.getAgentRecord(bot.id)!.awaitingUserResponse).toBeNull();
+        expect((server.kernel as any).pendingSubagentApprovals.size).toBe(0);
       } finally {
         nowSpy.mockRestore();
       }

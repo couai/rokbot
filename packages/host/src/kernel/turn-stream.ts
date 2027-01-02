@@ -115,6 +115,10 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
   let sawSendToUserStart = false;
   let attemptFirstTokenMs: number | null = null;
   let visibleFirstTokenMs: number | null = null;
+  let firstEventAtMs: number | null = null;
+  let firstEventKind: string | null = null;
+  let firstVisibleTextAtMs: number | null = null;
+  let firstReasoningAtMs: number | null = null;
   let hasAttemptTokenReset = false;
   const rawReply = createReplyBuffer(deps, options, stepSignal, markVisible, options.pendingDraft);
   const reply = Object.defineProperties(
@@ -129,6 +133,13 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     },
   ) as typeof rawReply;
 
+  function noteFirstEvent(kind: string) {
+    if (firstEventAtMs === null) {
+      firstEventAtMs = Date.now();
+      firstEventKind = kind;
+    }
+  }
+
   function noteToken() {
     attemptFirstTokenMs ??= Date.now();
     rawReply.noteToken();
@@ -136,6 +147,10 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
 
   function markVisibleFirstToken() {
     visibleFirstTokenMs ??= Date.now();
+  }
+
+  function markFirstVisibleText() {
+    firstVisibleTextAtMs ??= Date.now();
   }
 
   function emitFirstSignal(kind: 'reasoning' | 'tool-progress', toolName?: string) {
@@ -147,6 +162,9 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
   function markVisible() {
     attemptFirstTokenMs ??= Date.now();
     markVisibleFirstToken();
+    if (hasVisibleText(reply.draft.text)) {
+      markFirstVisibleText();
+    }
     if (visible) return;
     visible = true;
     if (steerHandle) deps.turnSteer.setIdleSamplePreempter(convId, steerHandle, undefined);
@@ -172,11 +190,15 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       if (!draft.text.length && delta.trim().length) {
         noteToken();
         markVisibleFirstToken();
+        markFirstVisibleText();
         draft.timestampMs ??= Date.now();
         draft.text = delta.slice(0, 512);
       }
       abortLoop('response');
     } else {
+      if (delta.trim().length > 0) {
+        markFirstVisibleText();
+      }
       reply.append(delta);
     }
   }
@@ -200,8 +222,11 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       reply.remove();
       if (!hasVisibleText(reply.draft.text)) {
         visibleFirstTokenMs = null;
+        firstVisibleTextAtMs = null;
       }
     } else if (part.type === 'reasoning') {
+      noteFirstEvent('reasoning');
+      firstReasoningAtMs ??= Date.now();
       noteToken();
       emitFirstSignal('reasoning');
       if (reasoningDetector.push(part.delta)) return abortLoop('reasoning');
@@ -227,6 +252,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
   function accept(event: Exclude<StreamEvent, { type: 'usage' }>, candidate: ResolvedCandidate) {
     switch (event.type) {
       case 'done':
+        noteFirstEvent('done');
         acceptParts(splitter.finish());
         continuationFilter.flush();
         if (!loopDetected) stopReason = event.stopReason;
@@ -242,6 +268,8 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
         }
         break;
       case 'reasoning-signature':
+        noteFirstEvent('reasoning');
+        firstReasoningAtMs ??= Date.now();
         thinkingBlocks.push({
           thinking: event.thinking ?? reasoning,
           signature: event.signature,
@@ -254,9 +282,11 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
         acceptPart(event);
         break;
       case 'text':
+        noteFirstEvent('text');
         acceptParts(splitter.push(event.delta));
         break;
       case 'tool-call':
+        noteFirstEvent('tool-call');
         acceptParts(splitter.finish());
         continuationFilter.flush();
         if (loopDetected) break;
@@ -297,6 +327,10 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
     get loopDetected() { return loopDetected; },
     get preempted() { return preempted; },
     get visibleFirstTokenMs() { return visibleFirstTokenMs; },
+    get firstEventAtMs() { return firstEventAtMs; },
+    get firstEventKind() { return firstEventKind; },
+    get firstVisibleTextAtMs() { return firstVisibleTextAtMs; },
+    get firstReasoningAtMs() { return firstReasoningAtMs; },
     loopInfo: () => textDetector.check() ?? reasoningDetector.check(),
     finish() {
       if (loopDetected) return;
@@ -329,6 +363,10 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
       if (!hasVisibleText(rawReply.draft.text)) {
         attemptFirstTokenMs = null;
         visibleFirstTokenMs = null;
+        firstEventAtMs = null;
+        firstEventKind = null;
+        firstVisibleTextAtMs = null;
+        firstReasoningAtMs = null;
         hasAttemptTokenReset = true;
       }
     },

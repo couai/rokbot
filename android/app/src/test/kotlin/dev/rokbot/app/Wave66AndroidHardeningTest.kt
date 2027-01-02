@@ -36,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import okhttp3.OkHttpClient
 import org.junit.After
@@ -366,14 +367,16 @@ class Wave66AndroidHardeningTest {
         val db = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java)
             .allowMainThreadQueries()
             .build()
+        var repo: ChatRepository? = null
         try {
             val client = OkHttpClient()
-            val repo = ChatRepository(
+            val createdRepo = ChatRepository(
                 context,
                 HostApiService(context, client),
                 HostEventStream(context, client) { null },
                 db
             )
+            repo = createdRepo
 
             val ref0Synth = AttachmentRef(
                 kind = "audio",
@@ -495,13 +498,14 @@ class Wave66AndroidHardeningTest {
             assertEquals(2, sig.size)
             assertEquals(0, sig[0].attachmentIndex)
             assertEquals(1, sig[1].attachmentIndex)
-            val ordered = buildOrderedVoiceMemoSources(sig, "bot-1", isZh = false, repository = repo)
+            val ordered = buildOrderedVoiceMemoSources(sig, "bot-1", isZh = false, repository = createdRepo)
             assertEquals(0, ordered[0].attachmentIndex)
             assertEquals(1, ordered[1].attachmentIndex)
 
             playing.set(false)
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(120L, TimeUnit.MILLISECONDS)
         } finally {
+            repo?.closeBlockingForTest()
             db.close()
         }
     }
@@ -515,6 +519,7 @@ class Wave66AndroidHardeningTest {
         val db = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java)
             .allowMainThreadQueries()
             .build()
+        var repo: ChatRepository? = null
         try {
             // 1. Direct ChatReadStateStore.clearHost behavior
             ChatReadStateStore.update(context, "host-a", "agent-1") {
@@ -582,15 +587,16 @@ class Wave66AndroidHardeningTest {
             }
 
             val client = OkHttpClient()
-            val repo = ChatRepository(
+            val createdRepo = ChatRepository(
                 context,
                 HostApiService(context, client, gatewayUrlProvider = { activeUrl }, tokenProvider = { "tok-active" }),
                 HostEventStream(context, client) { activeUrl },
                 db
             )
-            repo.refreshHostId()
+            repo = createdRepo
+            createdRepo.refreshHostId()
 
-            assertTrue(repo.removeSavedAccount(acctId))
+            assertTrue(createdRepo.removeSavedAccount(acctId))
             assertNull(Storage.getStringPref(context, "chat_read_state_v1_$acctId", null))
             assertNull(Storage.getStringPref(context, "chat_read_state_v1_$computedRemovedHostId", null))
             assertNull(ChatReadStateStore.get(context, computedRemovedHostId, "bot-x").lastReadEntryId)
@@ -598,15 +604,79 @@ class Wave66AndroidHardeningTest {
             assertEquals("m-active", ChatReadStateStore.get(context, activeHostId, "bot-active").lastReadEntryId)
 
             // 3. unpairCurrentHost clears the active host's ChatReadStateStore while leaving unrelated hosts intact
-            repo.unpairCurrentHost()
+            createdRepo.unpairCurrentHost()
             assertNull(Storage.getStringPref(context, "chat_read_state_v1_$activeHostId", null))
             assertNull(ChatReadStateStore.get(context, activeHostId, "bot-active").lastReadEntryId)
             assertEquals("m3", ChatReadStateStore.get(context, otherHostId, "bot-x").lastReadEntryId)
         } finally {
+            repo?.closeAndAwait()
             ChatReadStateStore.clearHost(context, "host-a")
             ChatReadStateStore.clearHost(context, "host-b")
             ChatReadStateStore.clearHost(context, "host-untouched")
             db.close()
+        }
+    }
+
+    @Test
+    fun `ChatRepository closeAndAwait cancels active Room observers cleanly before db close without leaking UncaughtExceptionsBeforeTest`() {
+        val db = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java)
+            .allowMainThreadQueries()
+            .build()
+        var repo: ChatRepository? = null
+        try {
+            val gateway = "https://close-await.example.test"
+            val prefs = context.getSharedPreferences("dev.rokbot.nativeapp.prefs", Context.MODE_PRIVATE)
+            prefs.edit()
+                .putString("token", "cipher-close")
+                .putString("gatewayUrl", gateway)
+                .putString("deviceId", "dev-close")
+                .commit()
+            val cipherField = Storage::class.java.getDeclaredField("sCachedTokenCiphertext").apply { isAccessible = true }
+            val plainField = Storage::class.java.getDeclaredField("sCachedTokenPlaintext").apply { isAccessible = true }
+            cipherField.set(null, "cipher-close")
+            plainField.set(null, "tok-close")
+
+            val client = OkHttpClient()
+            val createdRepo = ChatRepository(
+                context,
+                HostApiService(context, client, gatewayUrlProvider = { gateway }, tokenProvider = { "tok-close" }),
+                HostEventStream(context, client) { gateway },
+                db
+            )
+            repo = createdRepo
+
+            runBlocking {
+                val hostId = createdRepo.refreshHostId()
+                db.draftDao().upsertDraft(
+                    dev.rokbot.app.data.local.DraftEntity(
+                        draftKey = HostKeyHelper.scopedKey(hostId, "bot-1"),
+                        hostId = hostId,
+                        agentId = "bot-1",
+                        text = "draft",
+                        quoteEntryId = null,
+                        quoteExcerpt = null,
+                        attachmentsJson = "[]",
+                        updatedAt = 100L
+                    )
+                )
+                createdRepo.loadSnapshotThenRefresh()
+                createdRepo.closeAndAwait()
+            }
+        } finally {
+            repo?.closeBlockingForTest()
+            db.close()
+        }
+
+        // Subsequent runTest must observe zero uncaught coroutine exceptions from closed DB observers
+        runTest {
+            val verifyDb = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                assertNull(verifyDb.homeSnapshotDao().getSnapshot("nonexistent"))
+            } finally {
+                verifyDb.close()
+            }
         }
     }
 }

@@ -107,7 +107,11 @@ sealed interface HostEvent {
     data class AgentDeleted(val id: String) : HostEvent
     data class TranscriptAppended(val agentId: String, val entry: TranscriptEntry) : HostEvent
     data class TranscriptUpdated(val agentId: String, val entry: TranscriptEntry) : HostEvent
-    data class TranscriptSnapshot(val agentId: String, val entries: List<TranscriptEntry>) : HostEvent
+    data class TranscriptSnapshot(
+        val agentId: String,
+        val entries: List<TranscriptEntry>,
+        val nextBeforeSeq: Long? = null
+    ) : HostEvent
     data class TranscriptRemoved(val agentId: String, val entryIds: List<String>) : HostEvent
     data class HostSettingsChanged(val fields: List<String>, val fullSettings: HostSettings?) : HostEvent
     data class DiskPressureChanged(val pressure: BoxDiskPressure?) : HostEvent
@@ -622,7 +626,10 @@ object HostEventDecoder {
                 val entries = obj["entries"]?.jsonArray?.mapIndexedNotNull { idx, elem ->
                     decodeTranscriptEntryLenient(elem, idx)
                 } ?: emptyList()
-                HostEvent.TranscriptSnapshot(agentId, entries)
+                val nextBefore = (obj["nextBeforeSeq"] as? JsonPrimitive)?.let { p ->
+                    p.longOrNull ?: p.doubleOrNull?.toLong() ?: p.contentOrNull?.toLongOrNull()
+                }
+                HostEvent.TranscriptSnapshot(agentId, entries, nextBefore)
             }
             "removed" -> {
                 val agentId = obj["agentId"]?.jsonPrimitive?.contentOrNull ?: return null

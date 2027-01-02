@@ -134,9 +134,11 @@ import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import coil3.compose.AsyncImage
 import dev.rokbot.app.data.model.AgentSummary
+import dev.rokbot.app.data.model.InlineCompletionResponse
 import dev.rokbot.app.data.model.SkillItem
 import dev.rokbot.app.data.model.SuggestionSettings
 import dev.rokbot.app.data.model.SuggestionsResponse
+import dev.rokbot.app.data.model.TranscriptEntry
 import dev.rokbot.app.data.remote.StreamConnectionState
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.data.repo.TranscriptNormalizer
@@ -808,6 +810,290 @@ fun isInlineCompletionAllowed(
     return true
 }
 
+/**
+ * Guards real-time AI typing suggestions eligibility:
+ *  - Master & AI switches enabled, not editing/dictating
+ *  - >= 2 Unicode code points (trimmed), NOT inside IME composition (`composition == null`)
+ *  - Collapsed caret, not inside an active `@` / `/` / `:` trigger menu, not `/command` or unclosed code span
+ */
+fun isTypingSuggestionsAllowed(
+    value: TextFieldValue,
+    enabled: Boolean,
+    aiEnabled: Boolean,
+    isEditing: Boolean = false,
+    isDictating: Boolean = false,
+    recentSentTexts: Set<String> = emptySet()
+): Boolean {
+    if (!enabled || !aiEnabled || isEditing || isDictating) return false
+    if (value.composition != null) return false
+    if (!value.selection.collapsed) return false
+    val raw = value.text
+    val trimmed = raw.trim()
+    if (trimmed.codePointCount(0, trimmed.length) < 2) return false
+    if (trimmed.startsWith("/")) return false
+    if (detectComposerTrigger(raw, value.selection.end) != null) return false
+    if (raw.contains("```") || raw.count { it == '`' } % 2 == 1) return false
+    if (trimmed in recentSentTexts) return false
+    return true
+}
+
+internal data class TypingAssistTransition(
+    val textChanged: Boolean,
+    val compositionJustEnded: Boolean,
+    val selectionChanged: Boolean,
+    val isComposingNow: Boolean,
+    val shouldCancelPending: Boolean,
+    val shouldEvaluateTyping: Boolean
+)
+
+/**
+ * Evaluates a `TextFieldValue` update for IME composition end, cursor moves, and draft edits so
+ * committing CJK IME composition (even when `next.text == prev.text`) triggers real-time AI assist.
+ */
+internal fun evaluateTypingAssistTransition(
+    prev: TextFieldValue,
+    next: TextFieldValue
+): TypingAssistTransition {
+    val textChanged = next.text != prev.text
+    val wasComposing = prev.composition != null
+    val isComposingNow = next.composition != null
+    val compositionJustEnded = wasComposing && !isComposingNow
+    val selectionChanged = next.selection != prev.selection
+    val shouldCancelPending = isComposingNow || textChanged || compositionJustEnded || selectionChanged
+    val shouldEvaluateTyping = !isComposingNow && (textChanged || compositionJustEnded || selectionChanged)
+    return TypingAssistTransition(
+        textChanged = textChanged,
+        compositionJustEnded = compositionJustEnded,
+        selectionChanged = selectionChanged,
+        isComposingNow = isComposingNow,
+        shouldCancelPending = shouldCancelPending,
+        shouldEvaluateTyping = shouldEvaluateTyping
+    )
+}
+
+internal fun isCompletionCacheable(res: InlineCompletionResponse): Boolean =
+    res.enabled && res.completion.isNotBlank() && res.source in setOf("model", "habit")
+
+internal fun isTypingSuggestionsCacheable(res: SuggestionsResponse): Boolean =
+    res.enabled && res.source == "model" && res.aiSuggestions.isNotEmpty()
+
+internal fun shouldApplyAsyncCompletionResponse(
+    requestSeq: Long,
+    currentSeq: Long,
+    targetAgentId: String,
+    activeAgentId: String,
+    targetEpoch: Long,
+    currentEpoch: Long,
+    targetDraft: String,
+    currentValue: TextFieldValue,
+    isEditing: Boolean,
+    isDictating: Boolean,
+    responseText: String
+): Boolean {
+    if (requestSeq != currentSeq) return false
+    if (targetAgentId != activeAgentId || targetEpoch != currentEpoch) return false
+    if (isEditing || isDictating) return false
+    if (currentValue.text != targetDraft || currentValue.composition != null) return false
+    if (!currentValue.selection.collapsed || currentValue.selection.end != currentValue.text.length) return false
+    if (responseText.isNotEmpty() && responseText != targetDraft) return false
+    return true
+}
+
+internal fun shouldApplyAsyncTypingSuggestionsResponse(
+    requestSeq: Long,
+    currentSeq: Long,
+    targetAgentId: String,
+    activeAgentId: String,
+    targetEpoch: Long,
+    currentEpoch: Long,
+    targetDraft: String,
+    targetTurnKey: String,
+    currentTurnKey: String,
+    currentValue: TextFieldValue,
+    isEditing: Boolean,
+    isDictating: Boolean,
+    responseAgentId: String?,
+    responseDraft: String?
+): Boolean {
+    if (requestSeq != currentSeq) return false
+    if (targetAgentId != activeAgentId || targetEpoch != currentEpoch) return false
+    if (targetTurnKey != currentTurnKey) return false
+    if (isEditing || isDictating) return false
+    if (currentValue.text != targetDraft || currentValue.composition != null) return false
+    if (!currentValue.selection.collapsed) return false
+    if (!responseAgentId.isNullOrBlank() && responseAgentId != targetAgentId) return false
+    if (!responseDraft.isNullOrBlank() && responseDraft != targetDraft) return false
+    return true
+}
+
+private val DEDUPE_EDGE_PUNCT_REGEX = Regex("""^[`"'「『]+|[`"'」』.,!?;:，。！？、；：~…]+$""")
+
+internal fun normalizeSuggestionDedupeKey(raw: String): String {
+    return raw
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .lowercase(Locale.US)
+        .replace(DEDUPE_EDGE_PUNCT_REGEX, "")
+        .trim()
+}
+
+internal fun dedupeDiverseSuggestionChips(
+    candidates: List<SuggestionChipItem>,
+    draft: String = "",
+    inlineCompletion: String = "",
+    recentSentTexts: Set<String> = emptySet(),
+    removedTexts: Set<String> = emptySet(),
+    maxCount: Int = 6
+): List<SuggestionChipItem> {
+    val blocked = LinkedHashSet<String>()
+    normalizeSuggestionDedupeKey(draft).takeIf { it.isNotEmpty() }?.let { blocked.add(it) }
+    if (inlineCompletion.isNotBlank()) {
+        normalizeSuggestionDedupeKey(draft + inlineCompletion).takeIf { it.isNotEmpty() }?.let { blocked.add(it) }
+    }
+    recentSentTexts.forEach { normalizeSuggestionDedupeKey(it).takeIf { k -> k.isNotEmpty() }?.let { k -> blocked.add(k) } }
+    removedTexts.forEach { normalizeSuggestionDedupeKey(it).takeIf { k -> k.isNotEmpty() }?.let { k -> blocked.add(k) } }
+
+    val keptKeys = mutableListOf<String>()
+    val out = mutableListOf<SuggestionChipItem>()
+    for (chip in candidates) {
+        val clean = chip.text.replace(Regex("\\s+"), " ").trim()
+        if (clean.isEmpty() || isAssistantOfferPhrase(clean)) continue
+        val key = normalizeSuggestionDedupeKey(clean)
+        if (key.isEmpty() || key in blocked) continue
+        val isNearDup = keptKeys.any { existing ->
+            existing == key ||
+                (key.length >= 6 && existing.startsWith(key) && existing.length - key.length <= 2) ||
+                (existing.length >= 6 && key.startsWith(existing) && key.length - existing.length <= 2)
+        }
+        if (isNearDup) continue
+        keptKeys.add(key)
+        out.add(chip.copy(text = clean))
+        if (out.size >= maxCount) break
+    }
+    return out
+}
+
+private val STABLE_VISIBLE_DIALOGUE_KINDS = setOf(
+    "message",
+    "send-message",
+    "agent-message",
+    "user-attachment",
+    "form",
+    "widget"
+)
+
+/**
+ * Extracts a stable snapshot of settled visible dialogue entries so streaming deltas,
+ * tool-call progress entries, and branched messages never cause typing-suggestion cache churn
+ * or request storms while a main turn is executing.
+ */
+internal fun extractStableVisibleContextEntries(entries: List<TranscriptEntry>): List<TranscriptEntry> {
+    if (entries.isEmpty()) return emptyList()
+    return entries.filter { e ->
+        if (e.branched == true || e.isStreaming == true || e.streaming == true) return@filter false
+        if (e.kind !in STABLE_VISIBLE_DIALOGUE_KINDS) return@filter false
+        if (e.kind == "message" && e.role == "system") return@filter false
+        true
+    }
+}
+
+internal fun resolveStableLastDialogueEntryId(entries: List<TranscriptEntry>): String =
+    extractStableVisibleContextEntries(entries).lastOrNull()?.id.orEmpty()
+
+internal fun buildStableTypingTurnKey(
+    entries: List<TranscriptEntry>,
+    quoteEntryId: String?,
+    quoteExcerpt: String?
+): String {
+    val last = extractStableVisibleContextEntries(entries).lastOrNull()
+    val msgSig = if (last != null) {
+        val textLen = last.content?.length ?: last.message?.toString()?.length ?: 0
+        "${last.id}:${last.editedAtMs ?: 0L}:$textLen"
+    } else {
+        ""
+    }
+    return "$msgSig|${quoteEntryId.orEmpty()}|${quoteExcerpt.orEmpty()}"
+}
+
+internal fun shouldRefreshTypingOnSettle(
+    typingResponse: SuggestionsResponse?,
+    isInlineCompletionEmpty: Boolean
+): Boolean {
+    if (typingResponse == null) return true
+    if (typingResponse.source in setOf("busy", "saturated", "model-error", "model-unavailable")) return true
+    if (isInlineCompletionEmpty && typingResponse.aiSuggestions.isEmpty()) return true
+    return false
+}
+
+internal fun buildTypingSuggestionChips(
+    draft: String,
+    suggestionSettings: SuggestionSettings,
+    typingResponse: SuggestionsResponse?,
+    fallbackSuggestions: SuggestionsResponse?,
+    effectiveQuickPhrases: List<String>,
+    isRunning: Boolean,
+    inlineCompletion: String,
+    recentSentTexts: Set<String>,
+    removedSuggestionTexts: Set<String>
+): List<SuggestionChipItem> {
+    if (!suggestionSettings.enabled) return emptyList()
+    if (typingResponse?.enabled == false) return emptyList()
+    if (draft.isBlank()) return emptyList()
+
+    val candidates = mutableListOf<SuggestionChipItem>()
+    val respSource = typingResponse?.source.orEmpty()
+    // Decoupled from main-turn `isRunning`: only treat Host-reported saturation/error/disabled as fallback.
+    val isAiUnavailableOrFallback = respSource in setOf("busy", "saturated", "model-error", "model-unavailable", "disabled")
+
+    // 1. Real-time AI suggestions for current (context, draft) even while Bot executes main turn
+    if (!isAiUnavailableOrFallback && suggestionSettings.aiEnabled && typingResponse != null) {
+        typingResponse.aiSuggestions.take(3).forEach { raw ->
+            candidates.add(SuggestionChipItem(raw, SuggestionChipKind.AI))
+        }
+    }
+
+    // 2. Local match fallback / complement (quickPhrases + habit completionCandidates + frequentSuggestions)
+    val poolCandidates = buildList {
+        addAll(typingResponse?.completionCandidates.orEmpty())
+        addAll(fallbackSuggestions?.completionCandidates.orEmpty())
+        if (suggestionSettings.learningEnabled) {
+            addAll(typingResponse?.frequentSuggestions.orEmpty())
+            addAll(fallbackSuggestions?.frequentSuggestions.orEmpty())
+        }
+    }
+    if (suggestionSettings.localCompletionEnabled) {
+        buildLocalMatchCandidates(
+            draft = draft,
+            quickPhrases = effectiveQuickPhrases,
+            completionCandidates = poolCandidates,
+            maxCount = 4
+        ).forEach { match ->
+            candidates.add(SuggestionChipItem(match, SuggestionChipKind.LOCAL_MATCH))
+        }
+    }
+
+    // 3. Saturated/offline/error fallback: also surface substring-matching frequent user habits if learning is enabled
+    if ((isAiUnavailableOrFallback || isRunning && typingResponse == null) && suggestionSettings.learningEnabled) {
+        val q = draft.trim().lowercase(Locale.US)
+        val freqPool = (typingResponse?.frequentSuggestions.orEmpty() + fallbackSuggestions?.frequentSuggestions.orEmpty())
+        for (raw in freqPool) {
+            val clean = raw.trim()
+            if (clean.isNotEmpty() && clean.lowercase(Locale.US).contains(q)) {
+                candidates.add(SuggestionChipItem(clean, SuggestionChipKind.FREQUENT))
+            }
+        }
+    }
+
+    return dedupeDiverseSuggestionChips(
+        candidates = candidates,
+        draft = draft,
+        inlineCompletion = inlineCompletion,
+        recentSentTexts = recentSentTexts,
+        removedTexts = removedSuggestionTexts,
+        maxCount = 4
+    )
+}
+
 private val ASSISTANT_OFFER_PATTERNS = listOf(
     "要不要我", "需要我帮", "我可以帮你", "我来帮你", "是否需要我", "要我帮你", "请问需要",
     "would you like me", "shall i ", "do you want me to", "can i help", "let me know if you"
@@ -1323,14 +1609,17 @@ fun ComposerBar(
     onPreviewAttachment: ((ComposerAttachmentItem) -> Unit)? = null,
     onMarkupAttachment: ((ComposerAttachmentItem) -> Unit)? = null,
     suggestions: SuggestionsResponse?,
+    typingSuggestions: SuggestionsResponse? = null,
     suggestionSettings: SuggestionSettings = SuggestionSettings(),
     recentSentTexts: Set<String> = emptySet(),
     isSuggestionsLoading: Boolean,
+    isTypingSuggestionsLoading: Boolean = false,
     suggestionsDismissed: Boolean,
     onDismissSuggestions: () -> Unit,
     onTapSuggestionSend: (String, Boolean, List<String>) -> Unit,
     onTapSuggestionFill: (String, Boolean, List<String>) -> Unit = { _, _, _ -> },
     onRefreshSuggestions: (List<String>) -> Unit = {},
+    onRefreshTypingSuggestions: (List<String>) -> Unit = {},
     onDismissSingleSuggestion: (String, List<String>) -> Unit = { _, _ -> },
     onLongPressSuggestionInsert: (String) -> Unit = {},
     onTapLocalMatchFill: (String) -> Unit = {},
@@ -1338,6 +1627,7 @@ fun ComposerBar(
     onAcceptInlineCompletion: () -> Unit,
     onDismissInlineCompletion: () -> Unit = {},
     onComposerFocused: () -> Unit = {},
+    onComposerFocusChanged: (Boolean) -> Unit = {},
     onSend: () -> Unit,
     onDirectSendText: (String) -> Unit = {},
     onStopRun: () -> Unit,
@@ -1770,25 +2060,42 @@ fun ComposerBar(
     val isShowingFilledSuggestion = undoSuggestionSnapshot != null &&
         undoSuggestionSnapshot?.second == textValue.text &&
         textValue.text.isNotEmpty()
+    val filledFromTypingDraft = undoSuggestionSnapshot?.first?.takeIf { isShowingFilledSuggestion && it.isNotEmpty() }
+    val activeTypingQueryDraft = filledFromTypingDraft ?: textValue.text
 
-    val localMatchChips = remember(textValue.text, suggestionSettings, effectiveQuickPhrases, suggestions, inlineCompletion, removedSuggestionTexts, isShowingFilledSuggestion) {
-        if (isShowingFilledSuggestion) return@remember emptyList()
-        if (!suggestionSettings.enabled || !suggestionSettings.localCompletionEnabled) return@remember emptyList()
-        if (textValue.text.isBlank() || inlineCompletion.isNotBlank()) return@remember emptyList()
-        buildLocalMatchCandidates(
-            draft = textValue.text,
-            quickPhrases = effectiveQuickPhrases,
-            completionCandidates = suggestions?.completionCandidates.orEmpty(),
-            maxCount = 3
-        ).filterNot { it in removedSuggestionTexts }
-            .map { SuggestionChipItem(it, SuggestionChipKind.LOCAL_MATCH) }
+    val typingModeChips = remember(
+        activeTypingQueryDraft,
+        suggestionSettings,
+        effectiveQuickPhrases,
+        typingSuggestions,
+        suggestions,
+        isRunning,
+        inlineCompletion,
+        recentSentTexts,
+        removedSuggestionTexts
+    ) {
+        if (activeTypingQueryDraft.isBlank()) return@remember emptyList()
+        buildTypingSuggestionChips(
+            draft = activeTypingQueryDraft,
+            suggestionSettings = suggestionSettings,
+            typingResponse = typingSuggestions,
+            fallbackSuggestions = suggestions,
+            effectiveQuickPhrases = effectiveQuickPhrases,
+            isRunning = isRunning,
+            inlineCompletion = inlineCompletion,
+            recentSentTexts = recentSentTexts,
+            removedSuggestionTexts = removedSuggestionTexts
+        )
+    }
+    val hasTypingAiChips = remember(typingModeChips) {
+        typingModeChips.any { it.kind == SuggestionChipKind.AI }
     }
 
     val (rawShowEmptySuggestionsStrip, showAiLoadingShimmer) = evaluateEmptySuggestionsStripVisibility(
         isComposerFocused = isComposerFocused,
         suppressUntilRefocus = suppressSuggestionsUntilRefocus,
         isEditing = editingState != null,
-        draftText = if (isShowingFilledSuggestion) "" else textValue.text,
+        draftText = if (isShowingFilledSuggestion && filledFromTypingDraft == null) "" else textValue.text,
         suggestionsDismissed = suggestionsDismissed,
         settingsEnabled = suggestionSettings.enabled,
         responseEnabled = suggestions?.enabled,
@@ -1800,12 +2107,16 @@ fun ComposerBar(
     )
     val showEmptySuggestionsStrip = rawShowEmptySuggestionsStrip && activeTrigger == null
 
-    val showLocalMatchStrip = isComposerFocused &&
+    val showTypingSuggestionsStrip = isComposerFocused &&
         editingState == null &&
+        !isDictating &&
         activeTrigger == null &&
-        !isShowingFilledSuggestion &&
-        textValue.text != dismissedMatchDraft &&
-        localMatchChips.isNotEmpty()
+        (isShowingFilledSuggestion || (textValue.composition == null && textValue.selection.collapsed)) &&
+        activeTypingQueryDraft.isNotBlank() &&
+        activeTypingQueryDraft != dismissedMatchDraft &&
+        suggestionSettings.enabled &&
+        typingSuggestions?.enabled != false &&
+        typingModeChips.isNotEmpty()
 
     val bottomInsets = if (imePaddingEnabled) {
         WindowInsets.navigationBars.union(WindowInsets.ime)
@@ -1815,7 +2126,7 @@ fun ComposerBar(
 
     val showAcceptChip = inlineCompletion.isNotBlank() && editingState == null && !isDictating
     val hasFloatingOverlay = activeTrigger != null || showAcceptChip ||
-        showEmptySuggestionsStrip || showLocalMatchStrip
+        showEmptySuggestionsStrip || showTypingSuggestionsStrip
 
     val overlayComposable: @Composable () -> Unit = {
         val reducedMotion = LocalReducedMotion.current
@@ -1965,8 +2276,14 @@ fun ComposerBar(
                     }
                 }
 
-                if (showEmptySuggestionsStrip || showLocalMatchStrip) {
-                    val activeChips = if (showLocalMatchStrip) localMatchChips else activeEmptyModeChips
+                if (showEmptySuggestionsStrip || showTypingSuggestionsStrip) {
+                    val activeChips = if (showTypingSuggestionsStrip) typingModeChips else activeEmptyModeChips
+                    val isLocalOnlyStrip = showTypingSuggestionsStrip && !hasTypingAiChips
+                    val isStripLoading = if (showTypingSuggestionsStrip) {
+                        isTypingSuggestionsLoading
+                    } else {
+                        (showEmptySuggestionsStrip && showAiLoadingShimmer) || isSuggestionsLoading
+                    }
                     val allShownTexts = remember(activeChips) { activeChips.map { it.text } }
                     val fillChipIntoInput: (SuggestionChipItem) -> Unit = { chip ->
                         val cur = textValue.text
@@ -2016,15 +2333,22 @@ fun ComposerBar(
                     }
                     val suggestionOnRefresh: () -> Unit = {
                         haptics.tick()
-                        val exclude = emptyModeChips
-                            .filter { it.kind != SuggestionChipKind.PHRASE }
-                            .map { it.text }
-                        onRefreshSuggestions(exclude)
+                        if (showTypingSuggestionsStrip) {
+                            val exclude = typingModeChips
+                                .filter { it.kind == SuggestionChipKind.AI }
+                                .map { it.text }
+                            onRefreshTypingSuggestions(exclude)
+                        } else {
+                            val exclude = emptyModeChips
+                                .filter { it.kind != SuggestionChipKind.PHRASE }
+                                .map { it.text }
+                            onRefreshSuggestions(exclude)
+                        }
                     }
                     val suggestionOnDismiss: () -> Unit = {
                         haptics.tick()
-                        if (showLocalMatchStrip) {
-                            dismissedMatchDraft = textValue.text
+                        if (showTypingSuggestionsStrip) {
+                            dismissedMatchDraft = activeTypingQueryDraft
                         } else {
                             suppressSuggestionsUntilRefocus = true
                             onDismissSuggestions()
@@ -2033,8 +2357,8 @@ fun ComposerBar(
                     if (suggestionSettings.displayStyle == "popover") {
                         SuggestionsSelectPopup(
                             chips = activeChips,
-                            isLocalMatchMode = showLocalMatchStrip,
-                            isLoading = (showEmptySuggestionsStrip && showAiLoadingShimmer) || isSuggestionsLoading,
+                            isLocalMatchMode = isLocalOnlyStrip,
+                            isLoading = isStripLoading,
                             filledChipText = if (isShowingFilledSuggestion) undoSuggestionSnapshot?.second else null,
                             canUndo = undoSuggestionSnapshot != null,
                             interactive = overlayVisible,
@@ -2048,8 +2372,8 @@ fun ComposerBar(
                     } else {
                         SuggestionsStripBar(
                             chips = activeChips,
-                            isLocalMatchMode = showLocalMatchStrip,
-                            isLoading = (showEmptySuggestionsStrip && showAiLoadingShimmer) || isSuggestionsLoading,
+                            isLocalMatchMode = isLocalOnlyStrip,
+                            isLoading = isStripLoading,
                             filledChipText = if (isShowingFilledSuggestion) undoSuggestionSnapshot?.second else null,
                             canUndo = undoSuggestionSnapshot != null,
                             interactive = overlayVisible,
@@ -2651,6 +2975,9 @@ fun ComposerBar(
                                             .onFocusChanged { fs ->
                                                 val wasFocused = isComposerFocused
                                                 isComposerFocused = fs.isFocused
+                                                if (fs.isFocused != wasFocused) {
+                                                    onComposerFocusChanged(fs.isFocused)
+                                                }
                                                 if (fs.isFocused && !wasFocused) {
                                                     dispatchComposerFocused(clearSuppression = true)
                                                 } else if (!fs.isFocused) {

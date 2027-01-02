@@ -2,7 +2,7 @@
 /**
  * Standalone Oasis (`@oasiswww/browser`) Companion HTTP Bridge v2.0 for RokBot.
  *
- * Runs on Apple Silicon macOS / Windows x64 hosts (where `@oasiswww/browser` ships native binaries),
+ * Runs on Linux (x64/arm64), Apple Silicon macOS (arm64), or Windows (x64/arm64) hosts where `@oasiswww/browser` ships native binaries,
  * exposing zero-screenshot SDL spatial automation, persistent profiles, fastMode resource filtering,
  * file uploads/downloads, waits, human-in-the-loop show/hide, vector PDF publishing, and PNG rendering
  * to Linux Docker `rokbot-host` over HTTP (e.g. `http://host.docker.internal:5055`).
@@ -145,6 +145,9 @@ async function getSession(sessionId, opts = {}) {
       existing.fastMode = fastMode;
       existing.session.setRequestPolicy(buildRequestPolicy(fastMode));
     }
+    if (opts.viewport && typeof existing.session.setViewport === 'function') {
+      await existing.session.setViewport(opts.viewport);
+    }
     return existing.session;
   }
 
@@ -162,7 +165,8 @@ async function getSession(sessionId, opts = {}) {
   const oasis = await loadOasis();
   const session = await oasis.launch({
     headless: true,
-    allowWithoutVmModules: true,
+    executionMode: 'auto',
+    callTimeoutMs: 30_000,
     allowPrivateNetwork: ALLOW_PROXY_FAKEIP,
     requestPolicy: buildRequestPolicy(fastMode),
     viewport: opts.viewport || { width: 1280, height: 800 },
@@ -411,6 +415,7 @@ const server = http.createServer(async (req, res) => {
       const pdfBytes = await session.renderPdf({
         format: body.format || 'A4',
         landscape: Boolean(body.landscape),
+        ...(body.margins && typeof body.margins === 'object' ? { margins: body.margins } : {}),
         layoutMode: body.layoutMode || 'paged',
         shrinkToFit: body.shrinkToFit !== false,
         ...(body.title ? { title: String(body.title) } : {}),
@@ -441,6 +446,7 @@ const server = http.createServer(async (req, res) => {
         ...(body.handle ? { handle: String(body.handle) } : {}),
         ...(body.revision ? { revision: String(body.revision) } : {}),
         ...(typeof body.padding === 'number' ? { padding: body.padding } : {}),
+        ...(typeof body.scale === 'number' ? { scale: body.scale } : {}),
         fullDocument: Boolean(body.fullDocument),
       });
       const buf = Buffer.from(pngBytes);

@@ -351,6 +351,7 @@ class Wave61AndroidHardeningTest {
     @Test
     fun `P1-3 P2-3 switchSavedAccount and !paired clear all 8 per-agent maps, VoiceMemoTranscriptCache, InlineFaviconCache, and shared_images`() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java).allowMainThreadQueries().build()
+        var repo: ChatRepository? = null
         try {
             val sameHost = "https://shared-host.example.test"
             // Account 1 (admin)
@@ -365,7 +366,8 @@ class Wave61AndroidHardeningTest {
 
             val api = HostApiService(context, OkHttpClient(), gatewayUrlProvider = { sameHost })
             val stream = HostEventStream(context, OkHttpClient()) { sameHost }
-            val repo = ChatRepository(context, api, stream, db)
+            val createdRepo = ChatRepository(context, api, stream, db)
+            repo = createdRepo
 
             // 1. Scoped cache keys differentiate hosts/identities
             val kA = ChatRepository.buildScopedSuggestionCacheKey("https://h1.test", "id1", "main", "e1|", "en")
@@ -376,7 +378,7 @@ class Wave61AndroidHardeningTest {
             assertNotEquals(vkA, vkB)
 
             fun seedVolatileCaches() {
-                seedAllEightPerAgentMaps(repo, "main")
+                seedAllEightPerAgentMaps(createdRepo, "main")
                 VoiceMemoTranscriptCache.put(vkA, "Admin confidential transcript")
                 val tinyPngDataUrl =
                     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
@@ -396,13 +398,13 @@ class Wave61AndroidHardeningTest {
 
             // 3. switchSavedAccount bumps accountSwitchEpoch and clears all 8 maps + volatile caches
             seedVolatileCaches()
-            assertTrue(repo.perAgentCacheCountsForTest().values.all { it > 0 })
-            val beforeEpoch = repo.accountSwitchEpoch.value
-            val switchRes = repo.switchSavedAccount(memberEntry.id)
+            assertTrue(createdRepo.perAgentCacheCountsForTest().values.all { it > 0 })
+            val beforeEpoch = createdRepo.accountSwitchEpoch.value
+            val switchRes = createdRepo.switchSavedAccount(memberEntry.id)
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertTrue(switchRes.isSuccess)
-            assertEquals(beforeEpoch + 1L, repo.accountSwitchEpoch.value)
-            repo.perAgentCacheCountsForTest().forEach { (name, count) ->
+            assertEquals(beforeEpoch + 1L, createdRepo.accountSwitchEpoch.value)
+            createdRepo.perAgentCacheCountsForTest().forEach { (name, count) ->
                 assertEquals("$name must be cleared on switchSavedAccount", 0, count)
             }
             assertNull(VoiceMemoTranscriptCache.get(vkA))
@@ -412,12 +414,13 @@ class Wave61AndroidHardeningTest {
             // 4. !paired branch in onPairingStateChanged clears all 8 maps
             seedVolatileCaches()
             Storage.clearCredentials(context)
-            repo.onPairingStateChanged()
-            repo.perAgentCacheCountsForTest().forEach { (name, count) ->
+            createdRepo.onPairingStateChanged()
+            createdRepo.perAgentCacheCountsForTest().forEach { (name, count) ->
                 assertEquals("$name must be cleared when unpaired", 0, count)
             }
             assertNotNull(adminEntry)
         } finally {
+            repo?.closeAndAwait()
             db.close()
         }
     }

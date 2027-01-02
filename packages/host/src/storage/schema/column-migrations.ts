@@ -85,11 +85,14 @@ export function migrateLegacyColumns(db: Database.Database): void {
   ensureColumn(db, 'token_usage_events', 'ttft_ms', 'INTEGER');
   ensureColumn(db, 'token_usage_events', 'generation_ms', 'INTEGER');
   ensureColumn(db, 'token_usage_events', 'subagent_id', 'TEXT');
+  ensureColumn(db, 'token_usage_events', 'scenario', 'TEXT');
   ensureColumn(db, 'usage_ledger', 'ttft_ms', 'INTEGER');
   ensureColumn(db, 'usage_ledger', 'generation_ms', 'INTEGER');
   ensureColumn(db, 'usage_ledger', 'subagent_id', 'TEXT');
+  ensureColumn(db, 'usage_ledger', 'scenario', 'TEXT');
   try {
     db.exec('CREATE INDEX IF NOT EXISTS idx_token_usage_events_subagent ON token_usage_events(agent_id, subagent_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_token_usage_events_agent_user_scenario ON token_usage_events(agent_id, user_id, scenario, created_at_ms DESC)');
   } catch {
     // non-fatal
   }
@@ -111,6 +114,12 @@ export function migrateLegacyColumns(db: Database.Database): void {
   ensureColumn(db, 'webhooks', 'plugin_id', 'TEXT');
   ensureColumn(db, 'webhooks', 'plugin_event', 'TEXT');
   ensureColumn(db, 'registered_computers', 'plugin_tools_json', "TEXT NOT NULL DEFAULT '[]'");
+  try {
+    ensureColumn(db, 'turn_diagnostics', 'cache_read_reported', 'INTEGER');
+    ensureColumn(db, 'turn_diagnostics', 'cache_write_reported', 'INTEGER');
+  } catch {
+    // non-fatal if turn_diagnostics not yet created
+  }
   try {
     db.exec(
       `UPDATE webhooks

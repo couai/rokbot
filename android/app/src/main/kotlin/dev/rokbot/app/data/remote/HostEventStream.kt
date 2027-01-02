@@ -10,10 +10,12 @@ import dev.rokbot.app.CoilImageAuthPolicy
 import dev.rokbot.app.data.model.BoxDiskPressure
 import dev.rokbot.app.data.model.NotificationItem
 import dev.rokbot.nativeapp.Storage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -196,12 +198,13 @@ class HostEventStream(
                 return
             }
             expiredAuthToken = tokenUsed
-            authExpiredState.compareAndSet(false, true)
+            val becameExpired = authExpiredState.compareAndSet(false, true)
+            _connectionState.value = StreamConnectionState.DISCONNECTED
+            becameExpired
         }
         if (triggered) {
             _authExpired.tryEmit(Unit)
         }
-        _connectionState.value = StreamConnectionState.DISCONNECTED
         bumpEventsWake()
         bumpNotifWake()
         activeEventsCall?.cancel()
@@ -247,6 +250,15 @@ class HostEventStream(
         activeEventsCall?.cancel()
         activeNotifCall?.cancel()
         _connectionState.value = StreamConnectionState.DISCONNECTED
+    }
+
+    internal suspend fun stopAndAwait() {
+        stop()
+        val jobs = listOfNotNull(mainJob, notifJob)
+        mainJob = null
+        notifJob = null
+        jobs.forEach { it.cancelAndJoin() }
+        scope.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
     }
 
     private fun evictConnectionPoolsAsync() {
@@ -331,16 +343,24 @@ class HostEventStream(
         lastNotificationId = null
         lastEventsGatewayOrigin = null
         lastNotifGatewayOrigin = null
-        synchronized(authLock) {
+        forceGatewayRefresh = true
+        resetAttemptOnWake = true
+        evictConnectionPoolsAsync()
+        val (prevEventsCall, prevNotifCall) = synchronized(authLock) {
+            val prevEvents = activeEventsCall
+            val prevNotif = activeNotifCall
             authGeneration++
             expiredAuthToken = null
+            bumpEventsWake()
+            bumpNotifWake()
             authExpiredState.value = false
+            prevEvents to prevNotif
         }
         runCatching { Storage.setStringPref(context, PREF_LAST_NOTIF_ID, "") }
         synchronized(seenNotificationIdsLock) { seenNotificationIds.clear() }
         _diskPressure.value = null
-        triggerReconnect()
-        activeNotifCall?.cancel()
+        prevEventsCall?.cancel()
+        prevNotifCall?.cancel()
     }
 
     private suspend fun runEventsLoop() {
@@ -393,7 +413,7 @@ class HostEventStream(
             val shouldForce = forceGatewayRefresh
             forceGatewayRefresh = false
             val gateway = resolveGatewayUrl(shouldForce)?.trimEnd('/')
-            if (!isForeground || !started) {
+            if (!isForeground || !started || authExpiredState.value) {
                 attempt = 0
                 continue
             }
@@ -414,11 +434,6 @@ class HostEventStream(
             }
             lastEventsGatewayOrigin = gateway
 
-            _connectionState.value = if (shouldEmitReconnectingState(attempt)) {
-                StreamConnectionState.RECONNECTING
-            } else {
-                StreamConnectionState.CONNECTING
-            }
             val connectedAtMs = System.currentTimeMillis()
             var streamFailed = false
             var isAuthError = false
@@ -434,10 +449,21 @@ class HostEventStream(
             lastEventId?.let { reqBuilder.header("Last-Event-ID", it) }
 
             val call = sseClient.newCall(reqBuilder.build())
-            activeEventsCall = call
-            if (!isForeground || !started) {
+            val canStartCall = synchronized(authLock) {
+                if (authExpiredState.value || requestAuthGen != authGeneration || !isForeground || !started) {
+                    false
+                } else {
+                    activeEventsCall = call
+                    _connectionState.value = if (shouldEmitReconnectingState(attempt)) {
+                        StreamConnectionState.RECONNECTING
+                    } else {
+                        StreamConnectionState.CONNECTING
+                    }
+                    true
+                }
+            }
+            if (!canStartCall) {
                 call.cancel()
-                if (activeEventsCall === call) activeEventsCall = null
                 attempt = 0
                 continue
             }
@@ -509,6 +535,8 @@ class HostEventStream(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
                 streamFailed = true
             } finally {
@@ -592,7 +620,7 @@ class HostEventStream(
             val shouldForce = notifForceRefresh
             notifForceRefresh = false
             val gateway = resolveGatewayUrl(shouldForce)?.trimEnd('/')
-            if (!isForeground || !started) {
+            if (!isForeground || !started || authExpiredState.value) {
                 attempt = 0
                 continue
             }
@@ -612,10 +640,17 @@ class HostEventStream(
             lastNotificationId?.let { reqBuilder.header("Last-Event-ID", it) }
 
             val call = sseClient.newCall(reqBuilder.build())
-            activeNotifCall = call
-            if (!isForeground || !started) {
+            val canStartCall = synchronized(authLock) {
+                if (authExpiredState.value || requestAuthGen != authGeneration || !isForeground || !started) {
+                    false
+                } else {
+                    activeNotifCall = call
+                    true
+                }
+            }
+            if (!canStartCall) {
                 call.cancel()
-                if (activeNotifCall === call) activeNotifCall = null
+                attempt = 0
                 continue
             }
             val connectedAtMs = System.currentTimeMillis()
@@ -685,6 +720,8 @@ class HostEventStream(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
                 notifForceRefresh = true
                 // Reconnect with backoff

@@ -14,6 +14,7 @@ import { ThinkTagSplitter } from './providers/think-tag-filter.js';
 import type { ChatMessage, ToolCall, Usage } from './providers/types.js';
 import { createContinuationOverlapFilter } from './turn-stream.js';
 import { prepareWorkerContext } from './worker/context.js';
+import { formatWorkerTimeoutMessage, WorkerWallClockTimeoutError } from './worker/authorization.js';
 import { createWorkerToolStep, isWorkerBookkeepingTool } from './worker/execution.js';
 import { admitWorker, WorkerSession } from './worker/lifecycle.js';
 import type { WorkerHandle, WorkerLoopDeps, WorkerParams } from './worker/types.js';
@@ -257,8 +258,8 @@ export class WorkerLoop {
         if (ctx.signal.aborted) {
           return session.abort(ctx, messages);
         }
-        if (Date.now() > session.deadlineMs) {
-          const msg = `Subagent exceeded wall-clock timeout (${Math.round(session.timeoutMs / 1000)}s).`;
+        if (session.deadlineMs > 0 && Date.now() >= session.deadlineMs) {
+          const msg = formatWorkerTimeoutMessage(session.timeoutMs);
           return session.fail(ctx, messages, finalText, msg);
         }
         if (params.maxTokenBudget && session.tokensUsed >= params.maxTokenBudget) {
@@ -533,7 +534,13 @@ export class WorkerLoop {
         } catch (err) {
           // In-flight reads can reject on cancellation before the next loop checkpoint.
           if (ctx.signal.aborted) return session.abort(ctx, messages);
+          if (err instanceof WorkerWallClockTimeoutError) {
+            return session.fail(ctx, messages, finalText, err.message);
+          }
           throw err;
+        }
+        if (session.deadlineMs > 0 && Date.now() >= session.deadlineMs) {
+          return session.fail(ctx, messages, finalText, formatWorkerTimeoutMessage(session.timeoutMs));
         }
 
         session.persist(ctx, 'running', messages);

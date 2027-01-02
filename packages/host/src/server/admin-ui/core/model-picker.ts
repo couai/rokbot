@@ -310,15 +310,18 @@ export const ADMIN_UI_CORE_MODEL_PICKER_JS = `
 
     var enableAndSelect = async function (providerId, modelId, displayName, ctxTokens) {
       try {
+        var payload = {
+          model: modelId,
+          modality: 'chat',
+          displayName: displayName || modelId,
+          enableProfile: true
+        };
+        if (Number(ctxTokens) >= 1024) {
+          payload.contextWindowTokens = Number(ctxTokens);
+        }
         var res = await api('/model/providers/' + encodeURIComponent(providerId) + '/custom-model', {
           method: 'POST',
-          body: JSON.stringify({
-            model: modelId,
-            modality: 'chat',
-            displayName: displayName || modelId,
-            contextWindowTokens: Number(ctxTokens || 128000),
-            enableProfile: true
-          })
+          body: JSON.stringify(payload)
         });
         if (res.config) {
           state.modelResp = state.modelResp || { ok: true };
@@ -441,7 +444,7 @@ export const ADMIN_UI_CORE_MODEL_PICKER_JS = `
         if (targetProv) {
           html +=
             '<div class="mp-group-title">' + esc(t('自定义模型 ID', 'Custom model ID')) + '</div>' +
-            '<div class="mp-item" data-mp-enable-prov="' + esc(targetProv.id) + '" data-mp-enable-model="' + esc(String(searchVal || '').trim()) + '" data-mp-enable-name="' + esc(String(searchVal || '').trim()) + '" data-mp-enable-ctx="128000">' +
+            '<div class="mp-item" data-mp-enable-prov="' + esc(targetProv.id) + '" data-mp-enable-model="' + esc(String(searchVal || '').trim()) + '" data-mp-enable-name="' + esc(String(searchVal || '').trim()) + '" data-mp-enable-ctx="">' +
             '<span class="mp-item-badge">+ ' + esc(t('添加', 'Use')) + '</span>' +
             '<span class="mp-item-name">' + esc(t('使用自定义模型 ID: ', 'Use custom model ID: ') + '"' + String(searchVal || '').trim() + '"') + '</span>' +
             '<span class="mp-item-id">' + esc(targetProv.name) + '</span>' +

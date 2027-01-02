@@ -35,7 +35,9 @@ struct Wave60iOSHardeningTests {
     private func makeSession(
         transport: Wave60MockTransport,
         secrets: InMemorySecretStore = InMemorySecretStore(),
-        widgetDeckSuiteName: String? = WidgetDeckSharedStore.appGroupId
+        widgetDeckSuiteName: String? = WidgetDeckSharedStore.appGroupId,
+        mediaDiskCache: MediaDiskCache = .shared,
+        temporaryAttachmentDirectory: URL = FileManager.default.temporaryDirectory
     ) async throws -> (AppSessionViewModel, InMemorySecretStore, PersistenceStore) {
         let http = RokBotHTTPClient(
             baseURL: URL(string: "https://host-a.rokbot-unit-test.invalid"),
@@ -47,7 +49,9 @@ struct Wave60iOSHardeningTests {
             http: http,
             secrets: secrets,
             store: store,
-            widgetDeckSuiteName: widgetDeckSuiteName
+            widgetDeckSuiteName: widgetDeckSuiteName,
+            mediaDiskCache: mediaDiskCache,
+            temporaryAttachmentDirectory: temporaryAttachmentDirectory
         )
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(5)
@@ -164,9 +168,16 @@ struct Wave60iOSHardeningTests {
     func switchAccountAndSignOutResetMediaCachesAndWidgetSnapshot() async throws {
         let widgetSnapshotDuringRefresh = OSAllocatedUnfairLock<WidgetDeckSnapshot?>(initialState: nil)
         let widgetSuite = "w60-widget-\(UUID().uuidString)"
+        let isolatedRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rokbot-w60-media-\(UUID().uuidString)", isDirectory: true)
+        let isolatedMediaDir = isolatedRoot.appendingPathComponent("media", isDirectory: true)
+        let isolatedTmpDir = isolatedRoot.appendingPathComponent("tmp", isDirectory: true)
+        try FileManager.default.createDirectory(at: isolatedTmpDir, withIntermediateDirectories: true)
+        let isolatedMediaCache = MediaDiskCache(rootDirectory: isolatedMediaDir)
         defer {
             UserDefaults(suiteName: widgetSuite)?.removePersistentDomain(forName: widgetSuite)
-            MediaDiskCache.shared.clearAll()
+            isolatedMediaCache.clearAll()
+            try? FileManager.default.removeItem(at: isolatedRoot)
         }
 
         let transport = Wave60MockTransport { req in
@@ -194,7 +205,12 @@ struct Wave60iOSHardeningTests {
             return (200, Data(#"{"ok":true}"#.utf8))
         }
 
-        let (session, _, _) = try await makeSession(transport: transport, widgetDeckSuiteName: widgetSuite)
+        let (session, _, _) = try await makeSession(
+            transport: transport,
+            widgetDeckSuiteName: widgetSuite,
+            mediaDiskCache: isolatedMediaCache,
+            temporaryAttachmentDirectory: isolatedTmpDir
+        )
         var mediaCleanupCount = 0
         var widgetUpdateCount = 0
         session.mediaCacheCleanupHandler = {
@@ -221,12 +237,12 @@ struct Wave60iOSHardeningTests {
         )
         let accountB = try #require(session.savedAccounts.first(where: { $0.hostUrl.contains("host-b") }))
 
-        // Switch to Account A, seed paired WidgetDeckSnapshot + MediaDiskCache.shared, then switch to Account B.
+        // Switch to Account A, seed paired WidgetDeckSnapshot + MediaDiskCache, then switch to Account B.
         #expect(await session.switchAccount(accountA) == true)
 
         let seededKey = MediaDiskCache.stableKey(hostKey: "https://host-a.rokbot-unit-test.invalid", agentId: "bot-a", path: "/secret.png", variant: "full")
-        MediaDiskCache.shared.writeImageData(Data([0x01, 0x02, 0x03]), forKey: seededKey)
-        #expect(MediaDiskCache.shared.readImageData(forKey: seededKey) != nil)
+        isolatedMediaCache.writeImageData(Data([0x01, 0x02, 0x03]), forKey: seededKey)
+        #expect(isolatedMediaCache.readImageData(forKey: seededKey) != nil)
 
         let pairedDeck = WidgetDeckSnapshot(
             isPaired: true,
@@ -255,18 +271,18 @@ struct Wave60iOSHardeningTests {
         #expect(switched == true)
         #expect(mediaCleanupCount == cleanupBeforeSwitch + 1)
         #expect(widgetUpdateCount > widgetUpdatesBeforeSwitch)
-        #expect(MediaDiskCache.shared.readImageData(forKey: seededKey) == nil)
+        #expect(isolatedMediaCache.readImageData(forKey: seededKey) == nil)
         // Verify WidgetDeckSnapshot.unpaired() was written BEFORE refreshAll()'s /api/listAgents completed.
         let capturedMidSwitch = try #require(widgetSnapshotDuringRefresh.withLock { $0 })
         #expect(capturedMidSwitch.isPaired == false)
         #expect(capturedMidSwitch.items.isEmpty)
 
-        // Seed again and verify signOut also clears MediaDiskCache.shared + calls mediaCacheCleanupHandler.
-        MediaDiskCache.shared.writeImageData(Data([0x04, 0x05, 0x06]), forKey: seededKey)
+        // Seed again and verify signOut also clears MediaDiskCache + calls mediaCacheCleanupHandler.
+        isolatedMediaCache.writeImageData(Data([0x04, 0x05, 0x06]), forKey: seededKey)
         let cleanupBeforeSignOut = mediaCleanupCount
         await session.signOut(revokeOnHost: false)
         #expect(mediaCleanupCount == cleanupBeforeSignOut + 1)
-        #expect(MediaDiskCache.shared.readImageData(forKey: seededKey) == nil)
+        #expect(isolatedMediaCache.readImageData(forKey: seededKey) == nil)
         #expect(WidgetDeckSharedStore.load(suiteName: widgetSuite)?.isPaired == false)
     }
 

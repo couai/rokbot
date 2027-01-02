@@ -243,9 +243,17 @@ export function setSuggestionsCacheEntry(key: string, entry: SuggestionsCacheEnt
   }
 }
 
+export type SuggestionGenSource =
+  | 'model'
+  | 'fallback'
+  | 'model-error'
+  | 'model-unavailable'
+  | 'busy'
+  | 'saturated';
+
 export const inFlightSuggestionPromises = new Map<
   string,
-  Promise<{ aiSuggestions: string[]; source: 'model' | 'fallback' }>
+  Promise<{ aiSuggestions: string[]; source: SuggestionGenSource }>
 >();
 export const MAX_PASSWORD_FAILURE_TRACKER_ENTRIES = 1024;
 export const PASSWORD_FAILURE_WINDOW_MS = 15 * 60_000;
@@ -388,7 +396,7 @@ export function extractSuggestionContext(
 
   for (const entry of tail) {
     const rec = entry as Record<string, unknown>;
-    if (rec.branched === true) continue;
+    if (rec.branched === true || rec.hidden === true || rec.isStreaming === true) continue;
     const id = typeof entry.id === 'string' ? entry.id : '';
     const editedAtMs = typeof rec.editedAtMs === 'number' ? rec.editedAtMs : 0;
     const senderName = typeof rec.senderName === 'string' && rec.senderName.trim() ? rec.senderName.trim() : undefined;
@@ -472,15 +480,89 @@ export function extractSuggestionContext(
   };
 }
 
+export function normalizeSuggestionDedupeKey(raw: string): string {
+  return raw
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/^[`"'「『]+|[`"'」』.,!?;:，。！？、；：~…]+$/g, '')
+    .trim();
+}
+
+export function dedupeDiverseSuggestions(
+  items: string[],
+  opts?: { draft?: string; exclude?: string[]; max?: number },
+): string[] {
+  const max = opts?.max ?? 3;
+  const blocked = new Set<string>();
+  const draftKey = opts?.draft ? normalizeSuggestionDedupeKey(opts.draft) : '';
+  if (draftKey) blocked.add(draftKey);
+  for (const ex of opts?.exclude ?? []) {
+    const k = normalizeSuggestionDedupeKey(String(ex ?? ''));
+    if (k) blocked.add(k);
+  }
+  const seenKeys: string[] = [];
+  const out: string[] = [];
+  for (const raw of items) {
+    const cleaned = sanitizeUserVoiceText(raw);
+    if (!cleaned) continue;
+    const key = normalizeSuggestionDedupeKey(cleaned);
+    if (!key || blocked.has(key)) continue;
+    const nearDup = seenKeys.some(
+      (existing) =>
+        existing === key ||
+        (key.length >= 6 && existing.startsWith(key) && existing.length - key.length <= 2) ||
+        (existing.length >= 6 && key.startsWith(existing) && key.length - existing.length <= 2),
+    );
+    if (nearDup) continue;
+    seenKeys.push(key);
+    out.push(cleaned);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+export function normalizeCompletionSuffix(draft: string, raw: string): string {
+  let cleaned = raw
+    .replace(/^```(?:[a-z]+)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .replace(/[\r\n]+/g, ' ')
+    .trimEnd();
+  if (!cleaned.trim()) return '';
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+    (cleaned.startsWith('「') && cleaned.endsWith('」'))
+  ) {
+    cleaned = cleaned.slice(1, -1).trimEnd();
+  }
+  const trimmedDraft = draft.trim();
+  const trimmedClean = cleaned.trimStart();
+  if (trimmedDraft.length > 0 && trimmedClean.toLowerCase().startsWith(trimmedDraft.toLowerCase())) {
+    cleaned = trimmedClean.slice(trimmedDraft.length);
+  }
+  if (!cleaned.trim()) return '';
+  const clipped = Array.from(cleaned).slice(0, 80).join('').trimEnd();
+  if (!clipped.trim()) return '';
+  // Check user-voice safety without rejecting valid continuations on long drafts (>200 chars).
+  const probeTail = `${draft.slice(-100)}${clipped}`.trim();
+  if (!isUserVoiceHabitCandidate(probeTail.slice(0, 200))) {
+    return '';
+  }
+  return clipped;
+}
+
 export function buildSuggestionPromptMessages(opts: {
   lang: string;
   agent: AgentRecord | null;
   transcript: string;
   quotes: NormalizedSuggestionQuote[];
+  draft?: string;
   excludeSuggestions?: string[];
   customPrompt?: string;
 }): Array<{ role: 'system' | 'user'; content: string }> {
   const zh = isZhLocale(opts.lang);
+  const draft = typeof opts.draft === 'string' ? opts.draft.trim() : '';
   const botMeta = opts.agent
     ? [opts.agent.name, opts.agent.title, opts.agent.description]
         .map((s) => (typeof s === 'string' ? s.trim() : ''))
@@ -492,11 +574,15 @@ export function buildSuggestionPromptMessages(opts: {
     ? [
         `Generate 3 concise next-turn reply suggestions written in the USER's voice (Language: ${opts.lang}).`,
         '你是聊天输入建议助手。站在用户视角生成 3 条用户接下来最可能发送的简短回复、追问或指令（绝对不要用助手口吻，不要说“我可以帮你…”）。',
-        '要求：1) 紧扣最后一条对话或引用消息，直接承接上下文具体内容；2) 每条尽量简短好读（6 到 18 个字，不超过 28 个字）；3) 3 条从不同角度给出选择（如追问细节、确认推进、或提出调整）；4) 只输出一个 JSON 字符串数组，不要序号、解释、Markdown 或表情符号。',
+        draft
+          ? '要求：1) 紧扣最近对话上下文与用户当前草稿，给出 3 条不同角度、可直接填入输入框的完整表达（可顺接补全草稿或优化表达，不要原样复读草稿）；2) 每条尽量简短自然（6 到 22 个字）；3) 3 条彼此差异明显；4) 只输出一个 JSON 字符串数组，不要序号、解释、Markdown 或表情符号。'
+          : '要求：1) 紧扣最后一条对话或引用消息，直接承接上下文具体内容；2) 每条尽量简短好读（6 到 18 个字，不超过 28 个字）；3) 3 条从不同角度给出选择（如追问细节、确认推进、或提出调整）；4) 只输出一个 JSON 字符串数组，不要序号、解释、Markdown 或表情符号。',
       ].join(' ')
     : [
         `Generate 3 concise next-turn reply suggestions written in the USER's voice (what the user might type next, NOT assistant offers). Language: ${opts.lang}.`,
-        'Rules: 1) Directly follow up on the latest assistant message or quoted message; 2) Keep each suggestion short and punchy (4-10 words, max 40 chars); 3) Make the 3 options distinct (e.g., follow-up question, next action, alternative angle); 4) Return ONLY a JSON array of 3 strings with no numbering, markdown, or emojis.',
+        draft
+          ? 'Rules: 1) Build directly on the recent conversation and the user\'s current draft, providing 3 distinct complete drafts/continuations (do NOT repeat the draft verbatim); 2) Keep each concise and natural (4-12 words); 3) Make all 3 options meaningfully distinct; 4) Return ONLY a JSON array of 3 strings with no numbering, markdown, or emojis.'
+          : 'Rules: 1) Directly follow up on the latest assistant message or quoted message; 2) Keep each suggestion short and punchy (4-10 words, max 40 chars); 3) Make the 3 options distinct (e.g., follow-up question, next action, alternative angle); 4) Return ONLY a JSON array of 3 strings with no numbering, markdown, or emojis.',
       ].join(' ');
   const custom = typeof opts.customPrompt === 'string' ? opts.customPrompt.trim() : '';
   const systemContent = custom
@@ -520,6 +606,9 @@ export function buildSuggestionPromptMessages(opts: {
       userParts.push(`User is quoting:\n${quoteLines.join('\n')}`);
     }
   }
+  if (draft) {
+    userParts.push(`User's current draft:\n"${clipSuggestionContextMiddle(draft, 300)}"`);
+  }
   const excludes = (opts.excludeSuggestions ?? []).map((s) => s.trim()).filter(Boolean).slice(0, 8);
   if (excludes.length > 0) {
     userParts.push(`Generate DIFFERENT suggestions and do NOT repeat these:\n${excludes.map((s) => `- ${s}`).join('\n')}`);
@@ -533,9 +622,11 @@ export function buildSuggestionPromptMessages(opts: {
 export function buildCompletionPromptMessages(opts: {
   lang: string;
   text: string;
+  agent?: AgentRecord | null;
+  transcript?: string;
   customPrompt?: string;
 }): Array<{ role: 'system' | 'user'; content: string }> {
-  const baseSystem = `Complete the user's partial message draft in the user's voice (${opts.lang}). Output ONLY the short continuation suffix to append directly after their text (no quotes, no explanation).`;
+  const baseSystem = `Complete the user's partial message draft in the user's voice (${opts.lang}) using the recent conversation context. Output ONLY the short continuation suffix to append directly after their text (do NOT repeat the user's draft prefix, no quotes, no explanation).`;
   const custom = typeof opts.customPrompt === 'string' ? opts.customPrompt.trim() : '';
   const systemContent = custom
     ? [
@@ -546,9 +637,24 @@ export function buildCompletionPromptMessages(opts: {
         'CRITICAL OUTPUT CONTRACT (must always be followed regardless of custom preferences above): Output ONLY the short continuation suffix to append directly after the user draft. Do NOT repeat the draft prefix, and do NOT include quotes, markdown, numbering, or explanations.',
       ].join('\n')
     : baseSystem;
+  const botMeta = opts.agent
+    ? [opts.agent.name, opts.agent.title, opts.agent.description]
+        .map((s) => (typeof s === 'string' ? s.trim() : ''))
+        .filter(Boolean)
+        .slice(0, 2)
+        .join(' — ')
+    : '';
+  const hasContext = Boolean(botMeta || (opts.transcript && opts.transcript.trim()));
+  const userContent = hasContext
+    ? [
+        ...(botMeta ? [`Bot: ${botMeta}`] : []),
+        ...(opts.transcript?.trim() ? [`Recent conversation:\n${opts.transcript}`] : []),
+        `Current draft (output ONLY the suffix continuing this text):\n${opts.text}`,
+      ].join('\n\n')
+    : opts.text;
   return [
     { role: 'system', content: systemContent },
-    { role: 'user', content: opts.text },
+    { role: 'user', content: userContent },
   ];
 }
 
@@ -657,7 +763,7 @@ export function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
   };
 }
 
-export function parseSuggestionArray(raw: string): string[] {
+export function parseSuggestionArray(raw: string, maxCount = 3): string[] {
   const cleanedRaw = raw.trim();
   const unfenced = cleanedRaw
     .replace(/^```(?:json)?\s*\r?\n?/i, '')
@@ -685,16 +791,7 @@ export function parseSuggestionArray(raw: string): string[] {
       if (s) candidates.push(s);
     }
   }
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of candidates) {
-    const k = item.toLowerCase();
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push(item);
-    if (out.length >= 3) break;
-  }
-  return out;
+  return dedupeDiverseSuggestions(candidates, { max: maxCount });
 }
 
 export function buildSmartSuggestions(
@@ -745,40 +842,24 @@ export function buildSmartSuggestions(
 
 export function buildSmartCompletion(
   text: string,
-  locale: string,
+  _locale: string,
   habitTexts: string[],
   localCompletionEnabled: boolean,
 ): { completion: string; source: string } {
   const trimmed = text.trim();
   const lower = trimmed.toLowerCase();
-  if (localCompletionEnabled) {
+  if (localCompletionEnabled && trimmed.length >= 2) {
     for (const h of habitTexts) {
       if (h.toLowerCase().startsWith(lower) && h.length > trimmed.length) {
         const suffix = h.slice(trimmed.length);
-        if (suffix.trim()) {
+        if (suffix.trim() && isUserVoiceHabitCandidate(h)) {
           return { completion: suffix, source: 'habit' };
         }
       }
     }
   }
-  const zh = isZhLocale(locale) || /[\u4e00-\u9fff]/.test(trimmed);
-  let suffix = '';
-  if (zh) {
-    if (/总结|汇总/.test(trimmed)) suffix = '目前的进展和下一步计划';
-    else if (/检查|排查/.test(trimmed)) suffix = '相关日志和边界条件';
-    else if (/帮我/.test(trimmed)) suffix = '整理关键要点并给出建议';
-    else suffix = '，并列出关键结论';
-  } else {
-    if (/\bsummar/i.test(trimmed)) suffix = ' the key progress and next steps.';
-    else if (/\bcheck\b|\bverify\b|\btest\b/i.test(trimmed)) suffix = ' and report any issues found.';
-    else if (/\bplease\b|\bhelp\b/i.test(trimmed)) suffix = ' outline the next actionable steps.';
-    else suffix = ' and highlight the key takeaways.';
-  }
-  // Ensure completion doesn't sound like an assistant offer
-  if (!isUserVoiceHabitCandidate(trimmed + suffix)) {
-    return { completion: '', source: 'filtered' };
-  }
-  return { completion: suffix, source: 'model' };
+  // Never return a fixed canned completion fallback such as "，并列出关键结论".
+  return { completion: '', source: 'empty' };
 }
 
 export function getUserNotificationSettings(db: HostDatabase, userId: string): {

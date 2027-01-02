@@ -12,6 +12,7 @@ import {
   runOasisAction,
 } from '../oasis-browser.js';
 import { compileVmprintPdf, type VmprintMargins, type VmprintPageSize, type VmprintPreset } from '../vmprint-doc.js';
+import { extractDocumentHighlights } from '../card-renderer.js';
 import { hasForbiddenHiddenSegment } from './exec-box-cua.js';
 import { BOX_UNCONFIGURED_MSG, BOX_DISABLED_MSG } from './policy.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
@@ -29,21 +30,26 @@ export async function execPdfBrowserPluginsTool(
   if (toolName === 'render_pdf') {
     try {
       let md = typeof args.markdown === 'string' ? args.markdown : undefined;
+      let html = typeof args.html === 'string' && args.html.trim() ? args.html : undefined;
       let docJson =
         args.documentJson && typeof args.documentJson === 'object'
           ? (args.documentJson as Record<string, unknown>)
           : typeof args.documentJson === 'string' && args.documentJson.trim()
             ? args.documentJson
             : undefined;
-      if (!md && !docJson && typeof args.canvasId === 'string' && args.canvasId.trim()) {
+      if (!md && !html && !docJson && typeof args.canvasId === 'string' && args.canvasId.trim()) {
         const cRow = runner.db.db
           .prepare('SELECT title, html, source_tsx FROM canvases WHERE id = ? AND agent_id = ?')
           .get(args.canvasId.trim(), convId) as { title?: string; html?: string; source_tsx?: string } | undefined;
         if (!cRow) {
           return { output: { ok: false, error: `Canvas not found: ${args.canvasId}` }, isError: true };
         }
-        const bodyText = cRow.html
-          ? cRow.html
+        const rawHtml = typeof cRow.html === 'string' && cRow.html.trim() ? cRow.html : undefined;
+        if (rawHtml) {
+          html = rawHtml;
+        }
+        const bodyText = rawHtml
+          ? rawHtml
               .replace(/<style[\s\S]*?<\/style>/gi, ' ')
               .replace(/<script[\s\S]*?<\/script>/gi, ' ')
               .replace(/<[^>]+>/g, ' ')
@@ -75,7 +81,8 @@ export async function execPdfBrowserPluginsTool(
       const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`);
 
       const compiled = await compileVmprintPdf({
-        markdown: md,
+        markdown: html ? undefined : md,
+        html,
         documentJson: docJson,
         title,
         preset,
@@ -94,6 +101,7 @@ export async function execPdfBrowserPluginsTool(
 
       const sendToChat = args.sendToChat !== false;
       const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined;
+      const docMeta = extractDocumentHighlights(md);
       return {
         output: {
           ok: true,
@@ -114,6 +122,26 @@ export async function execPdfBrowserPluginsTool(
                 mimeType: 'application/pdf',
                 sizeBytes: compiled.byteLength,
                 ...(caption ? { caption } : {}),
+              },
+              renderedCard: {
+                cardType: 'document-card',
+                title: title || safeName,
+                subtitle: `${compiled.pageCount} ${compiled.pageCount === 1 ? 'page' : 'pages'} · ${pageSize} · ${preset}`,
+                ...(docMeta.excerpt ? { summary: docMeta.excerpt } : {}),
+                data: {
+                  path: absPath,
+                  fileName: safeName,
+                  mimeType: 'application/pdf',
+                  pageCount: compiled.pageCount,
+                  sizeBytes: compiled.byteLength,
+                  preset,
+                  pageSize,
+                  engine: compiled.engine,
+                  usedCjkFont: compiled.usedCjkFont,
+                  highlights: docMeta.highlights,
+                  ...(docMeta.excerpt ? { excerpt: docMeta.excerpt } : {}),
+                  ...(caption ? { caption } : {}),
+                },
               },
             }
           : {}),
@@ -214,7 +242,26 @@ export async function execPdfBrowserPluginsTool(
         const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined;
         return {
           output: { ok: true, engine: 'oasis', path: absPath, fileName: safeName, sizeBytes: pdfBuf.length, url: res.output.url, sentToChat: sendToChat },
-          ...(sendToChat ? { fileAttachment: { path: absPath, fileName: safeName, mimeType: 'application/pdf', sizeBytes: pdfBuf.length, ...(caption ? { caption } : {}) } } : {}),
+          ...(sendToChat
+            ? {
+                fileAttachment: { path: absPath, fileName: safeName, mimeType: 'application/pdf', sizeBytes: pdfBuf.length, ...(caption ? { caption } : {}) },
+                renderedCard: {
+                  cardType: 'document-card',
+                  title: String(res.output.title || args.title || safeName),
+                  subtitle: 'PDF · Oasis',
+                  ...(caption ? { summary: caption } : {}),
+                  data: {
+                    path: absPath,
+                    fileName: safeName,
+                    mimeType: 'application/pdf',
+                    sizeBytes: pdfBuf.length,
+                    engine: 'oasis',
+                    ...(typeof res.output.url === 'string' ? { url: res.output.url } : {}),
+                    ...(caption ? { caption } : {}),
+                  },
+                },
+              }
+            : {}),
         };
       }
       // oasis_render_png

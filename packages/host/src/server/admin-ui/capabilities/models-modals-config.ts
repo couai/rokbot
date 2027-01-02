@@ -857,7 +857,14 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
             var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
             var liveEffQ = getCatalogModelEfforts(providerId, mid);
             var profEffQ = liveEffQ ? ['default'].concat(liveEffQ.filter(function (e) { return e !== 'default'; })) : ['default', 'low', 'medium', 'high'];
-            cfg.profiles.push({ id: 'prof-' + Date.now().toString(36), name: mid, providerId: providerId, model: mid, efforts: profEffQ });
+            var syncedMapQ = state.syncedCatalogs || (state.modelResp && state.modelResp.syncedCatalogs) || {};
+            var syncedModelsQ = (syncedMapQ[providerId] && syncedMapQ[providerId].models) || [];
+            var syncedMetaQ = syncedModelsQ.find(function (m) { return m && m.id === mid; });
+            var newProfQ = { id: 'prof-' + Date.now().toString(36), name: mid, providerId: providerId, model: mid, efforts: profEffQ };
+            if (syncedMetaQ && syncedMetaQ.contextWindowTokens >= 1024) {
+              newProfQ.contextWindowTokens = syncedMetaQ.contextWindowTokens;
+            }
+            cfg.profiles.push(newProfQ);
             try {
               state.modelResp = await api('/model', { method: 'PUT', body: JSON.stringify(cfg) });
               close();

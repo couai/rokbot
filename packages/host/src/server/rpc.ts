@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import type { AuthContext, AuthService } from '../auth/service.js';
 import type { BoxManager } from '../box/client.js';
@@ -33,6 +31,10 @@ import * as transcript from './rpc/transcript.js';
 import * as voice from './rpc/voice.js';
 import * as workflows from './rpc/workflows.js';
 
+import { HOST_VERSION, readHostPackageVersion } from '../util/host-version.js';
+
+export { HOST_VERSION, readHostPackageVersion };
+
 export function organicShapeFor(name: string): string {
   return agents.organicShapeFor(name);
 }
@@ -41,39 +43,7 @@ export function organicColorFor(name: string): string {
   return agents.organicColorFor(name);
 }
 
-export function readHostPackageVersion(moduleUrl?: string): string {
-  const baseUrl = moduleUrl ?? import.meta.url;
-  const candidates: (string | URL)[] = moduleUrl
-    ? [
-        new URL('../package.json', baseUrl),
-        new URL('../../package.json', baseUrl),
-      ]
-    : [
-        new URL('../package.json', baseUrl),
-        new URL('../../package.json', baseUrl),
-        path.resolve(process.cwd(), 'package.json'),
-        path.resolve(process.cwd(), 'packages/host/package.json'),
-      ];
-  for (const candidate of candidates) {
-    try {
-      const raw = fs.readFileSync(candidate, 'utf8');
-      const parsed = JSON.parse(raw) as { name?: string; version?: string };
-      if (
-        typeof parsed.version === 'string' &&
-        parsed.version.trim() &&
-        (!parsed.name || parsed.name === '@rokbot/host' || parsed.name === '@rokbot/host-native')
-      ) {
-        return parsed.version.trim();
-      }
-    } catch {
-      // try next candidate
-    }
-  }
-  return moduleUrl ? '0.0.0' : '0.1.13';
-}
-
 export const HOST_BOOT_ID = uuid();
-export const HOST_VERSION = `${readHostPackageVersion()}-native`;
 export const HOST_CAPABILITIES = [
   'orderedReplicasV1',
   'sendAcceptanceV1',

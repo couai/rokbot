@@ -1,5 +1,6 @@
 import { EffortLevelSchema, type EffortLevel, type ModelRoute, type ScenarioRoute } from '@rokbot/protocol';
 import { resolveModelCapabilities } from '../../../kernel/providers/model-policy.js';
+import { resolveEffectiveContextWindow } from '../../../kernel/router-profiles.js';
 import { sanitizeOAuthErrorMessage } from '../../../kernel/oauth-providers.js';
 import { badRequest, forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
 import { enforceMemberMediaQuota, type LocalRouteContext } from './helpers.js';
@@ -64,6 +65,7 @@ export async function handleLocalModelContextRoutes(ctx: LocalRouteContext): Pro
     const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
     const pub = deps.router.getPublicResponse(canEditDefaultRoute);
     const cfg = pub.config;
+    const syncedCatalogs = deps.router.getSyncedCatalogV2();
     const provMap = new Map(cfg.providers.map((p) => [p.id, p]));
     const profiles = cfg.profiles.map((pr) => {
       const prov = provMap.get(pr.providerId);
@@ -104,7 +106,13 @@ export async function handleLocalModelContextRoutes(ctx: LocalRouteContext): Pro
                   : ['default', 'low', 'medium', 'high']) as EffortLevel[],
               };
             })()),
-        ...(pr.contextWindowTokens !== undefined ? { contextWindowTokens: pr.contextWindowTokens } : {}),
+        contextWindowTokens:
+          pr.contextWindowTokens !== undefined && pr.contextWindowTokens > 0
+            ? pr.contextWindowTokens
+            : resolveEffectiveContextWindow(pr, prov, {
+                dataDir: deps.db.dataDir,
+                syncedCatalogs,
+              }),
         ...(pr.summaryThresholdTokens !== undefined ? { summaryThresholdTokens: pr.summaryThresholdTokens } : {}),
       };
     });

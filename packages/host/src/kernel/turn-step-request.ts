@@ -374,6 +374,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
     modelSupportsVision: visionKey,
     proactiveTurn: isProactiveTurn,
     role: params.turnOpts?.role,
+    scenario: stepScenario ?? 'chat',
     automationRun: params.turnOpts?.automationRun,
     approvalExpiredFallback: params.turnOpts?.approvalExpiredFallback,
   });

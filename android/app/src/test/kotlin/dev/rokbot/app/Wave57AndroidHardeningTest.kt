@@ -350,6 +350,7 @@ class Wave57AndroidHardeningTest {
         val nm = context.getSystemService(NotificationManager::class.java)!!
         val shadowNm = Shadows.shadowOf(nm)
         var stream: HostEventStream? = null
+        var repo: ChatRepository? = null
 
         try {
             val baseUrl = server.url("/").toString().trimEnd('/')
@@ -360,7 +361,8 @@ class Wave57AndroidHardeningTest {
 
             val api = HostApiService(context, OkHttpClient(), gatewayUrlProvider = { baseUrl }, tokenProvider = { "tok-a" })
             stream = HostEventStream(context, OkHttpClient()) { baseUrl }
-            val repo = ChatRepository(context, api, stream, db)
+            val createdRepo = ChatRepository(context, api, stream, db)
+            repo = createdRepo
 
             // Seed LiveActivity, WidgetDeckStore, and VoiceCallCrashJournal for account A
             LiveActivityManager.onAgentsSnapshot(
@@ -390,7 +392,7 @@ class Wave57AndroidHardeningTest {
             VoiceCallCrashJournal.checkpoint(
                 context,
                 VoiceCallCrashJournalEntry(
-                    hostId = repo.refreshHostId(),
+                    hostId = createdRepo.refreshHostId(),
                     agentId = "atlas",
                     agentName = "Atlas",
                     callId = "call-a",
@@ -405,7 +407,7 @@ class Wave57AndroidHardeningTest {
             assertNotNull(shadowNm.getNotification(LiveActivityManager.ID_LIVE_APPROVAL))
 
             // 1. switchSavedAccount clears all three
-            val switchRes = repo.switchSavedAccount(entryA!!.id)
+            val switchRes = createdRepo.switchSavedAccount(entryA!!.id)
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertTrue(switchRes.isSuccess)
             assertNull(shadowNm.getNotification(LiveActivityManager.ID_LIVE_TASK))
@@ -414,7 +416,7 @@ class Wave57AndroidHardeningTest {
             assertNull(WidgetDeckStore.load(context))
             assertEquals(0, WidgetDeckStore.loadRotationState(context).step)
             assertNull(VoiceCallCrashJournal.readPending(context))
-            assertNull(repo.pendingCallCrashRecovery.value)
+            assertNull(createdRepo.pendingCallCrashRecovery.value)
 
             // 2. Re-seed LiveActivity and verify unpairCurrentHost() clears it
             LiveActivityManager.onAgentsSnapshot(
@@ -436,7 +438,7 @@ class Wave57AndroidHardeningTest {
             assertNotNull(shadowNm.getNotification(LiveActivityManager.ID_LIVE_TASK))
             assertNotNull(shadowNm.getNotification(LiveActivityManager.ID_LIVE_APPROVAL))
 
-            repo.unpairCurrentHost()
+            createdRepo.unpairCurrentHost()
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertNull(shadowNm.getNotification(LiveActivityManager.ID_LIVE_TASK))
             assertNull(shadowNm.getNotification(LiveActivityManager.ID_LIVE_APPROVAL))
@@ -453,11 +455,11 @@ class Wave57AndroidHardeningTest {
                 )
             )
             assertNotNull(shadowNm.getNotification(LiveActivityManager.ID_LIVE_APPROVAL))
-            repo.onPairingStateChanged()
+            createdRepo.onPairingStateChanged()
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertNull(shadowNm.getNotification(LiveActivityManager.ID_LIVE_APPROVAL))
         } finally {
-            stream?.stop()
+            repo?.closeAndAwait() ?: stream?.stopAndAwait()
             db.close()
             server.shutdown()
         }

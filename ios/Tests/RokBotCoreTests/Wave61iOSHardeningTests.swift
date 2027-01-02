@@ -67,7 +67,9 @@ struct Wave61iOSHardeningTests {
     private func makeSession(
         transport: Wave61MockTransport,
         secrets: InMemorySecretStore = InMemorySecretStore(),
-        tailcatRuntime: (any TailcatNativeRuntime)? = nil
+        tailcatRuntime: (any TailcatNativeRuntime)? = nil,
+        mediaDiskCache: MediaDiskCache = .shared,
+        temporaryAttachmentDirectory: URL = FileManager.default.temporaryDirectory
     ) async throws -> (AppSessionViewModel, InMemorySecretStore, PersistenceStore) {
         let http = RokBotHTTPClient(
             baseURL: URL(string: "https://host-a.rokbot-unit-test.invalid"),
@@ -79,7 +81,9 @@ struct Wave61iOSHardeningTests {
             http: http,
             secrets: secrets,
             store: store,
-            tailcatRuntime: tailcatRuntime
+            tailcatRuntime: tailcatRuntime,
+            mediaDiskCache: mediaDiskCache,
+            temporaryAttachmentDirectory: temporaryAttachmentDirectory
         )
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(5)
@@ -210,7 +214,14 @@ struct Wave61iOSHardeningTests {
             return (200, Data(#"{"ok":true}"#.utf8))
         }
 
-        let (session, _, _) = try await makeSession(transport: transport)
+        let sessionTmpDir = fm.temporaryDirectory.appendingPathComponent("rokbot-w61-session-tmp-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: sessionTmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sessionTmpDir) }
+
+        let (session, _, _) = try await makeSession(
+            transport: transport,
+            temporaryAttachmentDirectory: sessionTmpDir
+        )
         var mediaCleanupCount = 0
         var boundaryResetCount = 0
         session.mediaCacheCleanupHandler = {
@@ -235,7 +246,7 @@ struct Wave61iOSHardeningTests {
         )
         let accountB = try #require(session.savedAccounts.first(where: { $0.hostUrl.contains("host-b") }))
 
-        let seededTmp = fm.temporaryDirectory.appendingPathComponent("rokbot_att_w61_switch_\(UUID().uuidString).bin")
+        let seededTmp = sessionTmpDir.appendingPathComponent("rokbot_att_w61_switch_\(UUID().uuidString).bin")
         defer { try? fm.removeItem(at: seededTmp) }
         try Data("secret-att".utf8).write(to: seededTmp)
         #expect(fm.fileExists(atPath: seededTmp.path) == true)
@@ -250,7 +261,7 @@ struct Wave61iOSHardeningTests {
 
         // Switch to B and verify signOut also clears managed tmp + fires both handlers.
         #expect(await session.switchAccount(accountB) == true)
-        let seededSignOutTmp = fm.temporaryDirectory.appendingPathComponent("rokbot_att_w61_signout_\(UUID().uuidString).bin")
+        let seededSignOutTmp = sessionTmpDir.appendingPathComponent("rokbot_att_w61_signout_\(UUID().uuidString).bin")
         defer { try? fm.removeItem(at: seededSignOutTmp) }
         try Data("secret-att-2".utf8).write(to: seededSignOutTmp)
 

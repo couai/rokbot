@@ -5078,7 +5078,66 @@ private fun BlockquoteCard(
     activeOccurrenceIndex: Int,
     onClickBotChip: ((AgentSummary) -> Unit)?
 ) {
+    val colors = RokBotPalette
     val sand = RokBotSandTokens
+    val callout = remember(lines) { dev.rokbot.app.ui.chat.cards.parseMarkdownCallout(lines) }
+    if (callout != null) {
+        val toneKey = callout.kind.name.lowercase(java.util.Locale.US)
+        val accent = dev.rokbot.app.ui.chat.cards.cardToneColor(toneKey)
+        val icon = dev.rokbot.app.ui.chat.cards.cardToneIcon(toneKey)
+        val bodyJoined = remember(callout.bodyLines) { callout.bodyLines.joinToString("\n") }
+        val innerBlocks = remember(bodyJoined) { RokBotMarkdownParser.parseBlocks(bodyJoined) }
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = accent.copy(alpha = if (colors.isDark) 0.14f else 0.08f),
+            border = BorderStroke(0.75.dp, accent.copy(alpha = 0.28f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .drawBehind {
+                        val barW = 3.dp.toPx()
+                        drawRoundRect(
+                            color = accent,
+                            topLeft = Offset.Zero,
+                            size = Size(barW, size.height),
+                            cornerRadius = CornerRadius(barW, barW)
+                        )
+                    }
+                    .padding(start = 13.dp, end = 12.dp, top = 9.dp, bottom = 9.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(14.dp))
+                        Text(
+                            text = tr(callout.kind.labelZh, callout.kind.labelEn),
+                            color = accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (innerBlocks.isNotEmpty()) {
+                        RokBotMarkdownBlocks(
+                            blocks = innerBlocks,
+                            textColor = textColor,
+                            isStreaming = false,
+                            allAgents = allAgents,
+                            gatewayUrl = gatewayUrl,
+                            onClickBotChip = onClickBotChip,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
     val joined = remember(lines) { lines.joinToString("\n") }
     val innerBlocks = remember(joined) { RokBotMarkdownParser.parseBlocks(joined) }
     val quoteInk = textColor.copy(alpha = 0.86f)

@@ -649,16 +649,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   const tryHandOffToBackground = (): boolean => {
     if (!deps.handOffMainTurnToBackground) return false;
     const yieldRequested = Boolean(steerHandle && deps.turnSteer.isYieldRequested(convId, steerHandle));
-    const elapsedSinceTurnStart = Date.now() - delivery.startedAtMs;
-    const explicitGrace = Number(process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS);
-    const shouldEmitKickoffBeforeHandoff =
-      !isHiddenTurn &&
-      !turnOpts?.isOnboarding &&
-      turnOpts?.role !== 'automation' &&
-      (yieldRequested ||
-        elapsedSinceTurnStart >= 150 ||
-        (Number.isFinite(explicitGrace) && explicitGrace >= 0 && elapsedSinceTurnStart >= explicitGrace));
-    if (shouldEmitKickoffBeforeHandoff) {
+    if (kickoffGuard.shouldEmitBeforeHandoff(yieldRequested)) {
       kickoffGuard.emitBeforeHandoff(progressPrompt);
     }
     const mainTurnDeliveredSubstantiveReply = delivery.hasSubstantiveNonProgressReply(160);
@@ -798,8 +789,10 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         turnState.stepIndex--;
         continue;
       }
+      const promptAssemblyMs = Math.max(0, Date.now() - stepStartMs);
       const pendingDraft = retries.takeDraft();
       let lastCandidateInfo = request.initialCandidate;
+      let seenCandidateProfileId: string | null = null;
       const effectiveHiddenDedupe = steeredByUser ? false : dedupeHiddenReplies;
       const effectiveSilenceAllowed = steeredByUser ? isGroup : isSilenceAllowedTurn;
       const stream = createStepStream(deps, {
@@ -834,8 +827,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           : undefined,
       });
       const usage = createStepUsage(deps, {
-        convId, userId, requestId, botId: speaker.id, stepIndex: turnState.stepIndex, stepStartMs,
-        stepScenario, stepEffortOverride, stepCompactionSeq: request.stepCompactionSeq,
+        convId, userId, turnId: turn.id, requestId, botId: speaker.id, stepIndex: turnState.stepIndex, stepStartMs,
+        promptAssemblyMs, stepScenario, stepEffortOverride, stepCompactionSeq: request.stepCompactionSeq,
         offeredTools, baseToolCount, prefixCacheKey, ephemeralTailHash: params.ephemeralTailHash,
         skipPrefixCommit: retries.turnLocalCompacted, plan, agg,
       });
@@ -901,6 +894,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             onToolCallStart: (name) => stream.onToolCallStart(name),
             onSpeculativeToolsReset: () => stream.resetPreVisibleAttempt(),
             onRetryDelay: ({ attempt, delayMs, status }) => {
+              usage.noteRetry();
               if (isHiddenTurn) return;
               patchAgentActiveProgress(deps, {
                 agentId: convId,
@@ -990,6 +984,10 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           plan.selectMessagesForProvider,
         )) {
           stepSignal.throwIfAborted();
+          if (seenCandidateProfileId !== null && candidate.profileId !== seenCandidateProfileId) {
+            usage.noteFailover();
+          }
+          seenCandidateProfileId = candidate.profileId;
           lastCandidateInfo = candidate;
           lastCandidateForHandoff = candidate;
           if (event.type === 'usage') usage.record(candidate, event.usage, stream.visibleFirstTokenMs);
@@ -1002,6 +1000,12 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         stepTools.discardAll();
         if ((pivoted || stream.preempted) && !signal.aborted) {
           usage.preempt();
+          usage.finalizeDiagnostic({
+            status: 'preempted',
+            candidate: lastCandidateInfo,
+            stream,
+            hostVersion: deps.hostVersion,
+          });
           if (
             !pivoted &&
             stream.preempted &&
@@ -1037,6 +1041,13 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         }
         const message = err instanceof Error ? err.message : String(err);
         usage.finish(lastCandidateInfo, stream, message);
+        usage.finalizeDiagnostic({
+          status: signal.aborted ? 'cancelled' : 'error',
+          candidate: lastCandidateInfo,
+          stream,
+          errorCategory: message.slice(0, 64),
+          hostVersion: deps.hostVersion,
+        });
         // The loop detector aborts just this sample. Its nudge is handled after cleanup.
         // Note: router/stream.ts already retries pre-visible transient disconnects before throwing.
         if (!stream.loopDetected) {
@@ -1078,6 +1089,12 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
 
       turn.assertLive();
       if (pivoted || stream.preempted) {
+        usage.finalizeDiagnostic({
+          status: signal.aborted ? 'cancelled' : 'preempted',
+          candidate: lastCandidateInfo,
+          stream,
+          hostVersion: deps.hostVersion,
+        });
         if (
           !pivoted &&
           stream.preempted &&
@@ -1114,11 +1131,25 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       sentState = usage.commit(lastCandidateInfo, stream);
       const action = retries.settle(stream, offeredToolNames, { hasDeferredTools });
       if (action === 'retry') {
+        usage.finalizeDiagnostic({
+          status: signal.aborted ? 'cancelled' : 'ok',
+          candidate: lastCandidateInfo,
+          stream,
+          toolExecutionMs: null,
+          hostVersion: deps.hostVersion,
+        });
         pendingSteerOnlyRetry = messages.at(-1)?.role === 'assistant';
         continue;
       }
       pendingSteerOnlyRetry = false;
       if (action === 'stop') {
+        usage.finalizeDiagnostic({
+          status: signal.aborted ? 'cancelled' : 'ok',
+          candidate: lastCandidateInfo,
+          stream,
+          toolExecutionMs: null,
+          hostVersion: deps.hostVersion,
+        });
         const mustDeliverFallback =
           !signal.aborted &&
           !delivery.hasSubstantiveReply &&
@@ -1178,6 +1209,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       }
       let batchResult: TurnToolResult;
       const batchStartMs = Date.now();
+      let toolExecutionMs: number | null = toolCalls.length > 0 ? 0 : null;
       let interjectPromoteTimer: ReturnType<typeof setTimeout> | undefined;
       if (steerHandle) {
         deps.turnSteer.setYieldNotifier(convId, steerHandle, () => {
@@ -1198,18 +1230,43 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           }
         });
       }
+      let batchStatus: 'ok' | 'error' | 'cancelled' | 'preempted' | null = null;
+      let batchErrorMsg: string | null = null;
       try {
         if (toolCalls.length > 0) {
           kickoffGuard.armForToolBatch(toolCalls, turnState.stepIndex);
         }
         batchResult = await batch.run();
+        if (toolCalls.length > 0) {
+          toolExecutionMs = Math.max(0, Date.now() - batchStartMs);
+        }
         batch.assertStepLive();
       } catch (err) {
-        if (!stepSignal.aborted) throw err;
+        batchErrorMsg = err instanceof Error ? err.message : String(err);
+        if (!stepSignal.aborted) {
+          batchStatus = 'error';
+          throw err;
+        }
         batch.interrupt(pivoted);
-        if (signal.aborted || !pivoted) throw err;
+        if (signal.aborted || !pivoted) {
+          batchStatus = signal.aborted ? 'cancelled' : 'error';
+          throw err;
+        }
+        batchStatus = 'preempted';
         continue;
       } finally {
+        const finalToolExecMs =
+          toolCalls.length > 0
+            ? (toolExecutionMs && toolExecutionMs > 0 ? toolExecutionMs : Math.max(0, Date.now() - batchStartMs))
+            : null;
+        usage.finalizeDiagnostic({
+          status: batchStatus ?? (signal.aborted ? 'cancelled' : 'ok'),
+          candidate: lastCandidateInfo,
+          stream,
+          toolExecutionMs: finalToolExecMs,
+          ...(batchErrorMsg ? { errorCategory: batchErrorMsg.slice(0, 64) } : {}),
+          hostVersion: deps.hostVersion,
+        });
         kickoffGuard.cancel();
         currentStepSignal = undefined;
         for (const tc of toolCalls) {

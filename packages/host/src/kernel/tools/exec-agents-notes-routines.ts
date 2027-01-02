@@ -7,7 +7,7 @@ import { uuid } from '../../util/ids.js';
 import { isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID } from '../prompt-assembler.js';
 import { isValidCron } from '../scheduler.js';
 import { findAutomation } from '../scheduler/automations.js';
-import { validateWorkspaceDirArg, normalizeWorkspaceDirArg } from './policy.js';
+import { validateWorkspaceDirArg, normalizeWorkspaceDirArg, validateInstructionsArg } from './policy.js';
 import { isToolDeniedByRolePolicy } from './role-policy.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
 
@@ -47,6 +47,10 @@ export async function execAgentsNotesRoutinesTool(
     const hasWorkspaceArg = Object.prototype.hasOwnProperty.call(args, 'workspaceDir') && args.workspaceDir !== undefined;
     const wsArgError = hasWorkspaceArg ? validateWorkspaceDirArg(args.workspaceDir) : null;
     if (wsArgError) return { output: { ok: false, error: wsArgError }, isError: true };
+    const hasInstructionsArg =
+      Object.prototype.hasOwnProperty.call(args, 'instructions') && args.instructions !== undefined;
+    const instrArgError = hasInstructionsArg ? validateInstructionsArg(args.instructions) : null;
+    if (instrArgError) return { output: { ok: false, error: instrArgError }, isError: true };
     const created = hooks.createAgentFn({
       userId,
       callerAgentId: agentId,
@@ -61,7 +65,14 @@ export async function execAgentsNotesRoutinesTool(
       ...(typeof args.kickstart === 'boolean' ? { kickstart: args.kickstart } : {}),
     });
     if (!created.ok || !created.agent) {
-      return { output: { ok: false, error: created.error ?? 'Failed to create agent' }, isError: true };
+      return {
+        output: {
+          ok: false,
+          error: created.error ?? 'Failed to create agent',
+          ...(created.duplicateOf ? { duplicateOf: created.duplicateOf } : {}),
+        },
+        isError: true,
+      };
     }
     return {
       output: {
@@ -70,6 +81,7 @@ export async function execAgentsNotesRoutinesTool(
         name: String(created.agent.name ?? name),
         agent: created.agent,
         ...(hasWorkspaceArg ? { workspaceDir: created.workspaceDir ?? null } : {}),
+        ...(created.warnings && created.warnings.length > 0 ? { warnings: created.warnings } : {}),
       },
     };
   }
@@ -83,6 +95,10 @@ export async function execAgentsNotesRoutinesTool(
     const hasWorkspaceArgU = Object.prototype.hasOwnProperty.call(args, 'workspaceDir') && args.workspaceDir !== undefined;
     const wsArgErrorU = hasWorkspaceArgU ? validateWorkspaceDirArg(args.workspaceDir) : null;
     if (wsArgErrorU) return { output: { ok: false, error: wsArgErrorU }, isError: true };
+    const hasInstructionsArgU =
+      Object.prototype.hasOwnProperty.call(args, 'instructions') && args.instructions !== undefined;
+    const instrArgErrorU = hasInstructionsArgU ? validateInstructionsArg(args.instructions) : null;
+    if (instrArgErrorU) return { output: { ok: false, error: instrArgErrorU }, isError: true };
     const res = hooks.updateAgentFn({
       userId,
       callerAgentId: agentId,
@@ -119,6 +135,10 @@ export async function execAgentsNotesRoutinesTool(
     if (!hooks.updateAgentFn) {
       return { output: { error: 'Profile updates are not available on this host' }, isError: true };
     }
+    const hasInstructionsArgP =
+      Object.prototype.hasOwnProperty.call(args, 'instructions') && args.instructions !== undefined;
+    const instrArgErrorP = hasInstructionsArgP ? validateInstructionsArg(args.instructions) : null;
+    if (instrArgErrorP) return { output: { ok: false, error: instrArgErrorP }, isError: true };
     const res = hooks.updateAgentFn({
       userId,
       agentId,

@@ -83,6 +83,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -91,6 +92,10 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -192,6 +197,7 @@ import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.util.Collections
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -355,6 +361,90 @@ internal data class RegisteredCaptionTarget(
 internal val LocalMediaTargetRegistry = compositionLocalOf<MutableMap<String, RegisteredMediaTarget>?> { null }
 internal val LocalCaptionTargetRegistry = compositionLocalOf<MutableMap<String, RegisteredCaptionTarget>?> { null }
 internal val LocalLiftedMediaKey = compositionLocalOf<String?> { null }
+
+internal class RowLongPressActiveState {
+    @Volatile
+    var active: Boolean = false
+}
+
+internal val LocalRowLongPressActiveState = compositionLocalOf<RowLongPressActiveState?> { null }
+
+@Composable
+private fun Modifier.mediaTapWithoutConsumingDown(
+    enabled: Boolean,
+    rowLongPressState: RowLongPressActiveState?,
+    onPressedChange: ((Boolean) -> Unit)? = null,
+    onTap: () -> Unit
+): Modifier {
+    val latestEnabled by rememberUpdatedState(enabled)
+    val latestRowLongPressState by rememberUpdatedState(rowLongPressState)
+    val latestOnPressedChange by rememberUpdatedState(onPressedChange)
+    val latestOnTap by rememberUpdatedState(onTap)
+
+    return this
+        .semantics {
+            role = Role.Button
+            if (latestEnabled) {
+                onClick {
+                    latestOnTap()
+                    true
+                }
+            }
+        }
+        .pointerInput(Unit) {
+            val touchSlopPx = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
+                if (!latestEnabled || down.isConsumed || latestRowLongPressState?.active == true) {
+                    return@awaitEachGesture
+                }
+                val downPos = down.position
+                var cancelled = false
+                latestOnPressedChange?.invoke(true)
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        if (event.changes.count { it.pressed } > 1 || latestRowLongPressState?.active == true) {
+                            cancelled = true
+                            break
+                        }
+                        val ch = event.changes.firstOrNull { it.id == down.id }
+                        if (ch == null) {
+                            cancelled = true
+                            break
+                        }
+                        if (!ch.pressed) {
+                            val dx = ch.position.x - downPos.x
+                            val dy = ch.position.y - downPos.y
+                            val inside = ch.position.x >= 0f &&
+                                ch.position.x <= size.width.toFloat() &&
+                                ch.position.y >= 0f &&
+                                ch.position.y <= size.height.toFloat()
+                            if (!cancelled &&
+                                !ch.isConsumed &&
+                                latestEnabled &&
+                                latestRowLongPressState?.active != true &&
+                                inside &&
+                                hypot(dx, dy) <= touchSlopPx
+                            ) {
+                                ch.consume()
+                                latestOnTap()
+                            }
+                            break
+                        }
+                        val dx = ch.position.x - downPos.x
+                        val dy = ch.position.y - downPos.y
+                        if (ch.isConsumed || hypot(dx, dy) > touchSlopPx) {
+                            cancelled = true
+                            break
+                        }
+                    }
+                } finally {
+                    latestOnPressedChange?.invoke(false)
+                }
+            }
+        }
+}
 
 internal fun mediaTargetKeyFor(entryId: String?, ref: AttachmentRef, index: Int): String =
     "${ref.sourceEntryId ?: entryId.orEmpty()}|${ref.resolvedPath ?: ref.resolvedName}|$index"
@@ -2223,6 +2313,8 @@ private fun ImageFanPile(
     val scope = rememberCoroutineScope()
     val haptics = rememberRokBotHaptics()
     val tableDragLock = LocalTableHorizontalDragLock.current
+    val rowLongPressState = LocalRowLongPressActiveState.current
+    val latestRowLongPressState by rememberUpdatedState(rowLongPressState)
     var frontIndex by remember(imageRefs) { mutableIntStateOf(0) }
     var leanSign by remember(imageRefs) { mutableFloatStateOf(1f) }
     val dragOffsetAnim = remember { Animatable(0f) }
@@ -2256,6 +2348,7 @@ private fun ImageFanPile(
                     try {
                         while (true) {
                             val ev = awaitPointerEvent()
+                            if (latestRowLongPressState?.active == true) break
                             val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                             if (!ch.pressed) {
                                 if (dragging) ch.consume()
@@ -3067,6 +3160,7 @@ private fun AttachmentImageCard(
     val scrollSignal = LocalChatScrollSignal.current
     val mediaRegistry = LocalMediaTargetRegistry.current
     val liftedMediaKey = LocalLiftedMediaKey.current
+    val rowLongPressState = LocalRowLongPressActiveState.current
     if (mediaTargetKey != null && mediaRegistry != null) {
         DisposableEffect(mediaTargetKey, mediaRegistry) {
             onDispose { mediaRegistry.remove(mediaTargetKey) }
@@ -3193,7 +3287,10 @@ private fun AttachmentImageCard(
             )
             .clip(imageShape)
             .background(colors.bgSurface2)
-            .clickable(enabled = resolvedSource != null || unavailable) {
+            .mediaTapWithoutConsumingDown(
+                enabled = resolvedSource != null || unavailable,
+                rowLongPressState = rowLongPressState
+            ) {
                 if (unavailable) {
                     haptics.tick()
                     triedRpcFallback = false
@@ -3888,6 +3985,7 @@ private fun StreamingVideoAttachmentCard(
     val scrollSignal = LocalChatScrollSignal.current
     val mediaRegistry = LocalMediaTargetRegistry.current
     val liftedMediaKey = LocalLiftedMediaKey.current
+    val rowLongPressState = LocalRowLongPressActiveState.current
     if (mediaTargetKey != null && mediaRegistry != null) {
         DisposableEffect(mediaTargetKey, mediaRegistry) {
             onDispose { mediaRegistry.remove(mediaTargetKey) }
@@ -4016,8 +4114,7 @@ private fun StreamingVideoAttachmentCard(
             cachedVideoRatio ?: 1.4f // 280x200 fallback aspect
         }
     }
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
+    var pressed by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -4043,15 +4140,15 @@ private fun StreamingVideoAttachmentCard(
             }
             .clip(RoundedCornerShape(16.dp))
             .background(Color.Black)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = {
-                    if (loading) return@clickable
-                    haptics.tick()
-                    launchVideoPlayback()
-                }
-            ),
+            .mediaTapWithoutConsumingDown(
+                enabled = !loading,
+                rowLongPressState = rowLongPressState,
+                onPressedChange = { pressed = it }
+            ) {
+                if (loading) return@mediaTapWithoutConsumingDown
+                haptics.tick()
+                launchVideoPlayback()
+            },
         contentAlignment = Alignment.Center
     ) {
         posterBitmap?.let { poster ->
@@ -4857,9 +4954,20 @@ fun HandoffBannerView(
 @Composable
 fun RichCardBubbleView(
     item: NormalizedChatItem.RichCard,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    agentId: String? = null,
+    gatewayUrl: String? = null,
+    repository: ChatRepository? = null,
+    onOpenDocument: ((path: String, fileName: String, mimeType: String) -> Unit)? = null,
 ) {
-    dev.rokbot.app.ui.chat.cards.RichCardView(item = item, modifier = modifier)
+    dev.rokbot.app.ui.chat.cards.RichCardView(
+        item = item,
+        modifier = modifier,
+        agentId = agentId,
+        gatewayUrl = gatewayUrl,
+        repository = repository,
+        onOpenDocument = onOpenDocument
+    )
 }
 
 @Composable

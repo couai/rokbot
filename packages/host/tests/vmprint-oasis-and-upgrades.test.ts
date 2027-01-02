@@ -2,13 +2,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { HostHttpClient } from '@rokbot/protocol';
 import { validateUploadPaths } from '../src/kernel/box-browser.js';
 import { optimizeMessageImages, readImageDimensions } from '../src/kernel/engine/image-context.js';
 import { getToolHints } from '../src/kernel/engine/tool-hints.js';
 import { isSilentGroupReply, planWaveBatches, runOrderedWave } from '../src/kernel/group-orchestrator.js';
-import { isOasisAvailable, runOasisAction } from '../src/kernel/oasis-browser.js';
+import { closeLocalOasisResources, isOasisAvailable, runOasisAction } from '../src/kernel/oasis-browser.js';
 import { buildProactiveWakePrompt, inferBotProactivePersona, ProactiveEngine } from '../src/kernel/proactive.js';
 import { registerBuiltinToolHints } from '../src/kernel/tools.js';
 import { compileVmprintPdf } from '../src/kernel/vmprint-doc.js';
@@ -21,11 +21,16 @@ const tmpDirs: string[] = [];
 afterEach(async () => {
   delete process.env.ROKBOT_OASIS_URL;
   delete process.env.ROKBOT_OASIS_TOKEN;
+  delete process.env.ROKBOT_OASIS_LOCAL;
   await Promise.allSettled(servers.splice(0).map((s) => s.stop()));
   await Promise.allSettled(httpServers.splice(0).map((srv) => new Promise<void>((r) => srv.close(() => r()))));
   for (const dir of tmpDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+afterAll(async () => {
+  await closeLocalOasisResources();
 });
 
 function startMockOpenAi(
@@ -125,7 +130,7 @@ describe('VMPrint + Oasis + 4 Core Kernel Upgrades', () => {
         '- 支持中文与英文混排、表格与多页自动分页',
       ].join('\n'),
     });
-    expect(mdRes.engine).toBe('vmprint');
+    expect(mdRes.engine).toBe('oasis');
     expect(mdRes.pageCount).toBeGreaterThanOrEqual(1);
     expect(mdRes.byteLength).toBeGreaterThan(2000);
     expect(mdRes.buffer.subarray(0, 5).toString('ascii')).toBe('%PDF-');
@@ -221,6 +226,54 @@ describe('VMPrint + Oasis + 4 Core Kernel Upgrades', () => {
 
     expect(seenPaths).toEqual(['/v1/open', '/v1/act', '/v1/print', '/v1/screenshot']);
   });
+
+  it('2b. runs built-in local Oasis by default without ROKBOT_OASIS_URL (open/act/eval/screenshot/print/close) and honors ROKBOT_OASIS_LOCAL=0', async () => {
+    delete process.env.ROKBOT_OASIS_URL;
+    delete process.env.ROKBOT_OASIS_LOCAL;
+    expect(isOasisAvailable()).toBe(true);
+
+    process.env.ROKBOT_OASIS_LOCAL = '0';
+    expect(isOasisAvailable()).toBe(false);
+    delete process.env.ROKBOT_OASIS_LOCAL;
+
+    const sid = `builtin-oasis-test-${Date.now()}`;
+    const openRes = await runOasisAction(sid, 'open', {
+      html: '<html><body><h1>Hello Oasis</h1><button id="btn" onclick="document.title=\'clicked\'">Run</button></body></html>',
+    });
+    expect(openRes.isError).toBeFalsy();
+    expect(openRes.output.engine).toBe('oasis');
+    expect(String(openRes.output.sketch ?? '')).toContain('Run');
+    const matchHandle = /BUTTON @(e\d+)/.exec(String(openRes.output.sketch ?? ''));
+    expect(matchHandle).not.toBeNull();
+
+    const actRes = await runOasisAction(sid, 'act', {
+      action: 'click',
+      handle: `@${matchHandle![1]}`,
+      revision: String(openRes.output.revision ?? ''),
+    });
+    expect(actRes.isError).toBeFalsy();
+
+    const evalRes = await runOasisAction(sid, 'act', {
+      action: 'eval',
+      expression: 'document.title',
+    });
+    expect(evalRes.isError).toBeFalsy();
+    expect(evalRes.output.value).toBe('clicked');
+
+    const pngRes = await runOasisAction(sid, 'screenshot', { fullDocument: true, scale: 1 });
+    expect(pngRes.isError).toBeFalsy();
+    const pngBuf = Buffer.from(String(pngRes.output.pngBase64 ?? ''), 'base64');
+    expect(pngBuf.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+
+    const pdfRes = await runOasisAction(sid, 'print', { format: 'A4', title: 'Local Built-in PDF' });
+    expect(pdfRes.isError).toBeFalsy();
+    const pdfBuf = Buffer.from(String(pdfRes.output.pdfBase64 ?? ''), 'base64');
+    expect(pdfBuf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+
+    const closeRes = await runOasisAction(sid, 'close', {});
+    expect(closeRes.isError).toBeFalsy();
+    expect(closeRes.output.closed).toBe(true);
+  }, 25_000);
 
   it('3. supports group parallel waves, silent (pass) detection, and routes group approval cards to 1:1 DM then resumes in group', async () => {
     expect(isSilentGroupReply('(pass)')).toBe(true);

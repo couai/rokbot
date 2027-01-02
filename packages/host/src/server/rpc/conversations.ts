@@ -249,8 +249,17 @@ export async function startFreshConversation({ deps, method, args, auth, slim }:
       { ownerUserId: auth.user.id, agentId: id },
     );
   }
-  const entries = deps.db.getTranscriptWindowForDisplay(id, undefined, 120).entries;
-  deps.bus.publish('transcript', { type: 'snapshot', activeAgentId: id, entries }, { ownerUserId: rec.ownerUserId, agentId: id });
+  const win = deps.db.getTranscriptWindowForDisplay(id, undefined, 120);
+  deps.bus.publish(
+    'transcript',
+    {
+      type: 'snapshot',
+      activeAgentId: id,
+      entries: win.entries,
+      ...(win.nextBeforeSeq !== undefined ? { nextBeforeSeq: win.nextBeforeSeq } : {}),
+    },
+    { ownerUserId: rec.ownerUserId, agentId: id },
+  );
   deps.bus.publish('agent-upserted', { activeAgentId: id, agent: await deps.db.toAgentSummaryAsync(deps.db.getAgentRecord(id)!, slim) }, { ownerUserId: rec.ownerUserId, agentId: id });
   return {
     ok: true,

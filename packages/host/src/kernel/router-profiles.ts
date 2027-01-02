@@ -1,6 +1,15 @@
-import type { ContextMode, EffortLevel, ModelPricingPerMillion, ModelProfile, ModelRoutingConfig, SyncedModelEntry } from '@rokbot/protocol';
+import type {
+  ContextMode,
+  EffortLevel,
+  ModelPricingPerMillion,
+  ModelProfile,
+  ModelProvider,
+  ModelRoutingConfig,
+  SyncedModelEntry,
+} from '@rokbot/protocol';
 import { HttpError } from '../util/http.js';
 import { defaultAutoCompactionThreshold } from './compaction.js';
+import { resolveModelReference } from './model-pricing.js';
 import { resolveModelCapabilities } from './providers/model-policy.js';
 
 function isDefaultFourEffortSeed(efforts?: readonly string[]): boolean {
@@ -65,6 +74,42 @@ export function configuredContextLimits(profile: {
     ...(hasWindow ? { contextWindowTokens: window } : {}),
     ...(hasThreshold ? { summaryThresholdTokens: threshold } : {}),
   };
+}
+
+/**
+ * Resolve effective context window tokens for a profile:
+ * provider per-model override > explicit profile setting > provider default >
+ * known model reference (synced catalog / models.dev / curated spec) > 128K fallback.
+ */
+export function resolveEffectiveContextWindow(
+  profile: Pick<ModelProfile, 'model' | 'contextWindowTokens' | 'summaryThresholdTokens' | 'contextMode'>,
+  provider?: Pick<
+    ModelProvider,
+    'id' | 'modelContextWindows' | 'defaultContextWindowTokens' | 'modelPricing' | 'oauthProviderId' | 'baseUrl'
+  >,
+  opts: {
+    dataDir?: string;
+    syncedCatalogs?: Record<string, { models?: SyncedModelEntry[] }>;
+    ref?: ReturnType<typeof resolveModelReference>;
+  } = {},
+): number {
+  const provModelCtx = provider?.modelContextWindows?.[profile.model];
+  if (provModelCtx !== undefined) return provModelCtx;
+  const configuredLimits = configuredContextLimits(profile);
+  if (configuredLimits.contextWindowTokens !== undefined) return configuredLimits.contextWindowTokens;
+  if (provider?.defaultContextWindowTokens !== undefined) return provider.defaultContextWindowTokens;
+  const ref =
+    opts.ref ??
+    resolveModelReference(profile.model, {
+      dataDir: opts.dataDir,
+      providerId: provider?.id,
+      provider,
+      syncedCatalogs: opts.syncedCatalogs,
+    });
+  if (ref.contextWindowTokens && ref.contextWindowTokens >= 1_024) {
+    return ref.contextWindowTokens;
+  }
+  return 128_000;
 }
 
 /**

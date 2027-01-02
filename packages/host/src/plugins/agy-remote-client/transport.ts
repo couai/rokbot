@@ -245,18 +245,25 @@ export function assertConnectRpcResponse(
   return data ?? {};
 }
 
+export type AgyRpcEndpoint = string | AgyConnectRpcFn;
+
+export function asConnectRpc(endpoint: AgyRpcEndpoint): AgyConnectRpcFn {
+  return typeof endpoint === 'string' ? createHttpConnectRpc(endpoint) : endpoint;
+}
+
 export function createHttpConnectRpc(baseUrl: string): AgyConnectRpcFn {
   return (servicePath, payload = {}, timeoutMs = RPC_TIMEOUT_MS) =>
     callConnectRpc(baseUrl, servicePath, payload, timeoutMs);
 }
 
 export async function callConnectRpc(
-  baseUrl: string,
+  endpoint: AgyRpcEndpoint,
   servicePath: string,
   payload: Record<string, unknown> = {},
   timeoutMs = RPC_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
-  const res = await httpPostJson(baseUrl, servicePath, payload, timeoutMs, {
+  if (typeof endpoint === 'function') return endpoint(servicePath, payload, timeoutMs);
+  const res = await httpPostJson(endpoint, servicePath, payload, timeoutMs, {
     'Connect-Protocol-Version': '1',
   });
   return assertConnectRpcResponse(servicePath, res.status, res.data);

@@ -6,6 +6,7 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import {
+  AlertTriangle,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -14,11 +15,14 @@ import {
   ExternalLink,
   Eye,
   Globe,
+  Info,
+  Lightbulb,
   Link2,
   ListOrdered,
   Maximize2,
   MessageSquare,
   Reply,
+  ShieldAlert,
   Sparkles,
   WrapText,
 } from 'lucide-react';
@@ -2690,8 +2694,115 @@ const MdLi: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
   const { agents, hq, streaming } = useContext(MarkdownRenderContext);
   return <li>{transformInlineNode(children, agents, hq, streaming)}</li>;
 };
+type CalloutKind = 'note' | 'tip' | 'important' | 'warning' | 'caution';
+
+const CALLOUT_PREFIX_RE = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*\r?\n?/i;
+
+function stripCalloutPrefixFromNode(
+  node: React.ReactNode,
+): { kind: CalloutKind; node: React.ReactNode } | null {
+  if (typeof node === 'string') {
+    const m = node.match(CALLOUT_PREFIX_RE);
+    if (!m) return null;
+    return {
+      kind: m[1]!.toLowerCase() as CalloutKind,
+      node: node.slice(m[0].length),
+    };
+  }
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      const child = node[i];
+      if (child === null || child === undefined || child === false || (typeof child === 'string' && !child.trim())) {
+        continue;
+      }
+      const found = stripCalloutPrefixFromNode(child);
+      if (!found) return null;
+      const next = [...node];
+      next[i] = found.node;
+      return { kind: found.kind, node: next };
+    }
+    return null;
+  }
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    const found = stripCalloutPrefixFromNode(node.props.children);
+    if (!found) return null;
+    return {
+      kind: found.kind,
+      node: React.cloneElement(node, { ...node.props, children: found.node }),
+    };
+  }
+  return null;
+}
+
 const MdBlockquote: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
   const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  const lang = useSessionStore((s) => s.lang);
+  const callout = stripCalloutPrefixFromNode(children);
+  if (callout) {
+    const meta: Record<
+      CalloutKind,
+      { label: string; bg: string; border: string; bar: string; text: string; Icon: React.ComponentType<{ className?: string }> }
+    > = {
+      note: {
+        label: bi('说明', 'Note', lang),
+        bg: 'bg-blue-500/[0.07] dark:bg-blue-400/[0.10]',
+        border: 'border-blue-500/25',
+        bar: 'bg-blue-500',
+        text: 'text-blue-600 dark:text-blue-300',
+        Icon: Info,
+      },
+      tip: {
+        label: bi('提示', 'Tip', lang),
+        bg: 'bg-emerald-500/[0.07] dark:bg-emerald-400/[0.10]',
+        border: 'border-emerald-500/25',
+        bar: 'bg-emerald-500',
+        text: 'text-emerald-600 dark:text-emerald-300',
+        Icon: Lightbulb,
+      },
+      important: {
+        label: bi('重要', 'Important', lang),
+        bg: 'bg-purple-500/[0.07] dark:bg-purple-400/[0.10]',
+        border: 'border-purple-500/25',
+        bar: 'bg-purple-500',
+        text: 'text-purple-600 dark:text-purple-300',
+        Icon: Sparkles,
+      },
+      warning: {
+        label: bi('注意', 'Warning', lang),
+        bg: 'bg-amber-500/[0.08] dark:bg-amber-400/[0.10]',
+        border: 'border-amber-500/30',
+        bar: 'bg-amber-500',
+        text: 'text-amber-600 dark:text-amber-300',
+        Icon: AlertTriangle,
+      },
+      caution: {
+        label: bi('警告', 'Caution', lang),
+        bg: 'bg-rose-500/[0.08] dark:bg-rose-400/[0.10]',
+        border: 'border-rose-500/30',
+        bar: 'bg-rose-500',
+        text: 'text-rose-600 dark:text-rose-300',
+        Icon: ShieldAlert,
+      },
+    };
+    const cfg = meta[callout.kind];
+    const Icon = cfg.Icon;
+    return (
+      <div
+        data-testid="markdown-callout-card"
+        data-callout-kind={callout.kind}
+        className={`not-prose my-2.5 rounded-[12px] border ${cfg.border} ${cfg.bg} px-3.5 py-2.5 relative overflow-hidden`}
+      >
+        <span className={`absolute left-0 top-0 bottom-0 w-1 ${cfg.bar}`} aria-hidden="true" />
+        <div className={`pl-1 flex items-center gap-1.5 text-[12px] font-semibold mb-1 ${cfg.text}`}>
+          <Icon className="w-3.5 h-3.5 shrink-0" />
+          <span>{cfg.label}</span>
+        </div>
+        <div className="pl-1 text-[13.5px] leading-relaxed text-[var(--rok-text-primary)] [&>p]:my-1 [&>p:first-child]:mt-0 [&>p:last-child]:mb-0">
+          {transformInlineNode(callout.node, agents, hq, streaming)}
+        </div>
+      </div>
+    );
+  }
   return <blockquote>{transformInlineNode(children, agents, hq, streaming)}</blockquote>;
 };
 const MdTd: React.FC<React.TdHTMLAttributes<HTMLTableCellElement>> = ({ children, ...props }) => {
@@ -2914,11 +3025,15 @@ const MdImgInner: React.FC<{ src: string; alt: string }> = ({ src, alt }) => {
         }}
         className={
           box
-            ? `my-2 block rounded-[12px] overflow-hidden border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/40 select-none ${
+            ? `my-2 block rounded-[12px] overflow-hidden border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/40 cursor-zoom-in select-none ${
                 menuPos ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
               }`
-            : 'my-2 block select-none'
+            : 'my-2 block cursor-zoom-in select-none'
         }
+        onClick={() => {
+          if (longPress.consumeSuppressedClick()) return;
+          open();
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -2942,15 +3057,13 @@ const MdImgInner: React.FC<{ src: string; alt: string }> = ({ src, alt }) => {
           width={dims?.w}
           height={dims?.h}
           decoding="async"
+          draggable={false}
+          style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
           onLoad={(e) => handleReady(e.currentTarget)}
-          onClick={() => {
-            if (longPress.consumeSuppressedClick()) return;
-            open();
-          }}
           className={
             box
-              ? 'w-full h-full object-contain block cursor-zoom-in'
-              : `max-w-full max-h-[380px] rounded-[12px] border border-[var(--rok-border-subtle)] object-contain cursor-zoom-in block ${
+              ? 'w-full h-full object-contain block pointer-events-none select-none'
+              : `max-w-full max-h-[380px] rounded-[12px] border border-[var(--rok-border-subtle)] object-contain block pointer-events-none select-none ${
                   menuPos ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
                 }`
           }

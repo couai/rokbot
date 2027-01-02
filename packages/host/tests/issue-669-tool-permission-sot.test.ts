@@ -133,9 +133,9 @@ function bootServer(mockUrl?: string) {
 
 describe('Issue #669: Tool permission single source of truth', () => {
   it('annotates every built-in tool spec with explicit boolean readOnlyHint and derives READ_ONLY_CONCURRENT_TOOLS', () => {
-    expect(KERNEL_TOOL_SPECS.length).toBe(130);
+    expect(KERNEL_TOOL_SPECS.length).toBe(133);
     expect(NATIVE_COMPUTER_TOOLS.length).toBe(6);
-    expect(ALL_BUILTIN_TOOL_SPECS.length).toBe(137);
+    expect(ALL_BUILTIN_TOOL_SPECS.length).toBe(140);
 
     for (const spec of ALL_BUILTIN_TOOL_SPECS) {
       expect(typeof spec.readOnlyHint, `Missing readOnlyHint on ${spec.name}`).toBe('boolean');

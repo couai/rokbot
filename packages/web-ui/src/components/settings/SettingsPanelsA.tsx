@@ -75,9 +75,13 @@ import {
   usageSeriesColor,
 } from '@/lib/usage-palette';
 import {
+  DiagnosticsTrendChart,
+  StageWaterfallChart,
   TokenCompositionBar,
   UsageDonutChart,
   UsageStackedTrendChart,
+  type DiagnosticsTrendPoint,
+  type StageWaterfallItem,
   type UsageBucketLike,
   type UsageTrendMode,
 } from '@/components/usage/UsageCharts';
@@ -3068,6 +3072,9 @@ export const UsageSettingsPanel: React.FC = () => {
   const [exporting, setExporting] = useState(false);
   const [trendMode, setTrendMode] = useState<UsageTrendMode>('type');
   const [report, setReport] = useState<UsageReportResponse | null>(null);
+  const [diagTurns, setDiagTurns] = useState<Record<string, unknown> | null>(null);
+  const [diagBench, setDiagBench] = useState<Record<string, unknown> | null>(null);
+  const [diagHealth, setDiagHealth] = useState<Record<string, unknown> | null>(null);
 
   useEffect(() => {
     setOffset(0);
@@ -3076,8 +3083,26 @@ export const UsageSettingsPanel: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    void api
-      .getUsageReport({
+    const diagScope = isAdmin && scope === 'all' ? 'all' : 'self';
+    const turnPromise = typeof api.getLocalTurnDiagnostics === 'function'
+      ? api.getLocalTurnDiagnostics({
+          ...(usageFilterAgentId ? { agentId: usageFilterAgentId } : {}),
+          ...(filters.model ? { model: filters.model } : {}),
+          range: range === 'custom' ? '7d' : range,
+          scope: diagScope,
+          limit: 12,
+        }).catch(() => null)
+      : Promise.resolve(null);
+    const benchPromise = typeof api.getLocalBenchDiagnostics === 'function'
+      ? api.getLocalBenchDiagnostics({
+          ...(filters.model ? { model: filters.model } : {}),
+        }).catch(() => null)
+      : Promise.resolve(null);
+    const healthPromise = typeof api.getLocalHealthDiagnostics === 'function'
+      ? api.getLocalHealthDiagnostics({ scope: diagScope }).catch(() => null)
+      : Promise.resolve(null);
+    void Promise.all([
+      api.getUsageReport({
         range,
         ...(range === 'custom' ? { from: customFrom, to: customTo } : {}),
         ...(isAdmin ? { scope } : {}),
@@ -3091,12 +3116,18 @@ export const UsageSettingsPanel: React.FC = () => {
         ...(filters.status ? { status: filters.status } : {}),
         offset,
         limit: pageSize,
-      })
-      .then((res) => {
-        if (!cancelled) setReport(res);
-      })
-      .catch(() => {
-        if (!cancelled) setReport(null);
+      }).catch(() => null),
+      turnPromise,
+      benchPromise,
+      healthPromise,
+    ])
+      .then(([res, td, bd, hd]) => {
+        if (!cancelled) {
+          setReport(res);
+          setDiagTurns(td);
+          setDiagBench(bd);
+          setDiagHealth(hd);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -3891,6 +3922,53 @@ export const UsageSettingsPanel: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Self-Diagnostics Waterfall, Bench Trends & Health (Reused Usage View) */}
+      {(diagTurns || diagBench || diagHealth) && (
+        <div data-testid="usage-diagnostics-section" className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="p-4 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[var(--rok-text-secondary)]">
+                {bi('阶段延迟瀑布图', 'Stage Latency Waterfall', lang)}
+              </span>
+              <span data-testid="diagnostics-cache-summary" className="text-[10.5px] font-mono text-[var(--rok-text-muted)]">
+                {(() => {
+                  const ca = (diagTurns as { cache?: { weightedHitRate?: number | null; avgHitRate?: number | null; readCoverage?: number | null; writeCoverage?: number | null } } | null)?.cache;
+                  if (!ca) return bi('缺失值保持 —', 'Missing kept as —', lang);
+                  const hr = ca.weightedHitRate ?? ca.avgHitRate;
+                  const rc = ca.readCoverage;
+                  const wc = ca.writeCoverage;
+                  return `Cache ${hr != null ? `${Math.round(hr * 1000) / 10}%` : '—'} (R:${rc != null ? `${Math.round(rc * 100)}%` : '—'} · W:${wc != null ? `${Math.round(wc * 100)}%` : '—'})`;
+                })()}
+              </span>
+            </div>
+            <StageWaterfallChart
+              items={((diagTurns?.steps as StageWaterfallItem[] | undefined) ?? [])}
+              lang={lang}
+            />
+          </div>
+
+          <div className="p-4 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[var(--rok-text-secondary)]">
+                {bi('bench:production 趋势与健康', 'bench:production Trends & Health', lang)}
+              </span>
+              {diagHealth && (
+                <span className="text-[10.5px] font-mono text-[var(--rok-text-muted)]">
+                  {bi('告警', 'Alerts', lang)}:{' '}
+                  {Array.isArray(diagHealth.alerts)
+                    ? diagHealth.alerts.filter((a: { status?: string }) => a.status === 'firing').length
+                    : 0}
+                </span>
+              )}
+            </div>
+            <DiagnosticsTrendChart
+              points={((diagBench?.trends as DiagnosticsTrendPoint[] | undefined) ?? [])}
+              lang={lang}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

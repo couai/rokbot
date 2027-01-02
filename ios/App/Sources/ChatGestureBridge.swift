@@ -491,7 +491,7 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
             lp.minimumPressDuration = 0.38
             lp.allowableMovement = 10
-            lp.cancelsTouchesInView = false
+            lp.cancelsTouchesInView = true
             lp.delegate = self
             scrollView.addGestureRecognizer(lp)
             longPress = lp
@@ -838,6 +838,8 @@ struct HorizontalMediaSwipeOverlay: UIViewRepresentable {
         }
 
         @objc func handleTap(_ tap: UITapGestureRecognizer) {
+            guard gestureCoordinator?.isOverlayActive != true,
+                  gestureCoordinator?.isHoldOverlayActive != true else { return }
             if tap.state == .ended, let v = tap.view {
                 onTapAt(tap.location(in: v))
             }
@@ -849,6 +851,88 @@ struct HorizontalMediaSwipeOverlay: UIViewRepresentable {
                 return abs(v.x) > abs(v.y) * 1.15
             }
             return true
+        }
+    }
+}
+
+/// UIKit tap overlay that does NOT compete with `ChatTranscriptGestureBridge`'s `UILongPressGestureRecognizer`
+/// on touch-down (unlike SwiftUI `Button`, whose internal press recognizer cancels the scroll view long-press).
+struct MediaTapOverlay: UIViewRepresentable {
+    var coordinator: ChatGestureCoordinator?
+    var isEnabled: Bool = true
+    var onPressedChanged: ((Bool) -> Void)? = nil
+    var onTap: () -> Void
+
+    func makeCoordinator() -> TapCoordinator {
+        TapCoordinator(
+            gestureCoordinator: coordinator,
+            isEnabled: isEnabled,
+            onTap: onTap
+        )
+    }
+
+    func makeUIView(context: Context) -> TapHostView {
+        let v = TapHostView()
+        v.backgroundColor = .clear
+        v.isUserInteractionEnabled = true
+        v.onPressedChanged = onPressedChanged
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(TapCoordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        v.addGestureRecognizer(tap)
+        return v
+    }
+
+    func updateUIView(_ uiView: TapHostView, context: Context) {
+        uiView.isUserInteractionEnabled = isEnabled
+        uiView.onPressedChanged = onPressedChanged
+        context.coordinator.gestureCoordinator = coordinator
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onTap = onTap
+    }
+
+    final class TapHostView: UIView {
+        var onPressedChanged: ((Bool) -> Void)?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesBegan(touches, with: event)
+            onPressedChanged?(true)
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesEnded(touches, with: event)
+            onPressedChanged?(false)
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesCancelled(touches, with: event)
+            onPressedChanged?(false)
+        }
+    }
+
+    @MainActor
+    final class TapCoordinator: NSObject {
+        weak var gestureCoordinator: ChatGestureCoordinator?
+        var isEnabled: Bool
+        var onTap: () -> Void
+
+        init(
+            gestureCoordinator: ChatGestureCoordinator?,
+            isEnabled: Bool,
+            onTap: @escaping () -> Void
+        ) {
+            self.gestureCoordinator = gestureCoordinator
+            self.isEnabled = isEnabled
+            self.onTap = onTap
+        }
+
+        @objc func handleTap(_ tap: UITapGestureRecognizer) {
+            guard tap.state == .ended,
+                  isEnabled,
+                  gestureCoordinator?.isOverlayActive != true,
+                  gestureCoordinator?.isHoldOverlayActive != true else { return }
+            onTap()
         }
     }
 }

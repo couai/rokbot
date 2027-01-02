@@ -23,6 +23,7 @@ class WorkbenchWebViewCallbacks {
     var onNavigationStateChanged: ((Boolean, String?) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
     var onRenderProcessGone: (() -> Unit)? = null
+    var onRecoverWorkbenchEntry: (() -> Unit)? = null
     var onShowFileChooser: ((ValueCallback<Array<Uri>>, Array<String>) -> Boolean)? = null
 
     fun clear() {
@@ -32,6 +33,7 @@ class WorkbenchWebViewCallbacks {
         onNavigationStateChanged = null
         onError = null
         onRenderProcessGone = null
+        onRecoverWorkbenchEntry = null
         onShowFileChooser = null
     }
 }

@@ -218,6 +218,11 @@ export function normalizeModelId(raw: unknown): string {
     }
   }
   id = id.replace(ROUTING_SUFFIX_RE, '');
+  const slash = id.lastIndexOf('/');
+  if (slash >= 0) {
+    const tail = id.slice(slash + 1).trim();
+    if (tail) id = tail;
+  }
   id = id.replace(/^(?:us|eu|ap|global)\.(?:anthropic|amazon|meta|deepseek|mistral)\./, '');
   id = id.replace(/^(?:anthropic|amazon|meta|deepseek|mistral)\./, '');
   id = id.replace(/-v\d+:\d+$/, '').replace(/:\d+$/, '');
@@ -237,16 +242,16 @@ function candidateIds(id: string): string[] {
 }
 
 const CONTEXT_SPEC_RULES: ReadonlyArray<{ family: string; match: RegExp; tokens: number }> = [
-  { family: 'claude-5+', match: /^claude-(?:opus|sonnet|haiku)-5(?:[.-]\d+)?$/, tokens: 1_000_000 },
-  { family: 'claude-5+', match: /^claude-5(?:[.-]\d+)?-(?:opus|sonnet|haiku)$/, tokens: 1_000_000 },
-  { family: 'claude-4.6+', match: /^claude-(?:opus|sonnet)-4[.-][6-9]$/, tokens: 1_000_000 },
-  { family: 'claude-4.6+', match: /^claude-4[.-][6-9]-(?:opus|sonnet)$/, tokens: 1_000_000 },
-  { family: 'claude-4', match: /^claude-(?:opus|sonnet|haiku)-4(?:[.-][015])?$/, tokens: 200_000 },
-  { family: 'claude-4', match: /^claude-4(?:[.-][015])?-(?:opus|sonnet|haiku)$/, tokens: 200_000 },
-  { family: 'claude-3.x', match: /^claude-3(?:[.-][57])?-(?:opus|sonnet|haiku)$/, tokens: 200_000 },
-  { family: 'gpt-5.4-mini', match: /^gpt-5\.[4-9]-(?:mini|nano)$/, tokens: 400_000 },
-  { family: 'gpt-5.4+', match: /^gpt-5\.[4-9](?:-[a-z0-9.-]+)?$/, tokens: 1_050_000 },
-  { family: 'gpt-6+', match: /^gpt-6(?:\.\d+)?(?:-[a-z0-9.-]+)?$/, tokens: 1_000_000 },
+  { family: 'claude-5+', match: /^claude-(?:opus|sonnet|haiku)-5(?:[.-]\d+)?(?:-thinking)?$/, tokens: 1_000_000 },
+  { family: 'claude-5+', match: /^claude-5(?:[.-]\d+)?-(?:opus|sonnet|haiku)(?:-thinking)?$/, tokens: 1_000_000 },
+  { family: 'claude-4.6+', match: /^claude-(?:opus|sonnet)-4[.-][6-9](?:-thinking)?$/, tokens: 1_000_000 },
+  { family: 'claude-4.6+', match: /^claude-4[.-][6-9]-(?:opus|sonnet)(?:-thinking)?$/, tokens: 1_000_000 },
+  { family: 'claude-4', match: /^claude-(?:opus|sonnet|haiku)-4(?:[.-][015])?(?:-thinking)?$/, tokens: 200_000 },
+  { family: 'claude-4', match: /^claude-4(?:[.-][015])?-(?:opus|sonnet|haiku)(?:-thinking)?$/, tokens: 200_000 },
+  { family: 'claude-3.x', match: /^claude-3(?:[.-][57])?-(?:opus|sonnet|haiku)(?:-thinking)?$/, tokens: 200_000 },
+  { family: 'gpt-5.4-mini', match: /^gpt-5\.[4-9]-(?:mini|nano)(?:-(?:high|medium|low|thinking))?$/, tokens: 400_000 },
+  { family: 'gpt-5.4+', match: /^gpt-5\.[4-9](?:-(?:pro|codex|codex-mini|codex-max|thinking|luna|high|fast))?$/, tokens: 1_050_000 },
+  { family: 'gpt-6+', match: /^gpt-6(?:\.\d+)?(?:-(?:pro|codex|codex-mini|codex-max|thinking|luna|astra|sol|mini|nano|high|fast))?$/, tokens: 1_000_000 },
   { family: 'gpt-5-chat', match: /^gpt-5(?:\.[123])?-chat$/, tokens: 128_000 },
   { family: 'gpt-5', match: /^gpt-5(?:\.[123])?(?:-(?:mini|nano|pro|codex|codex-mini|codex-max))?$/, tokens: 400_000 },
   { family: 'gpt-4.1', match: /^gpt-4\.1(?:-(?:mini|nano))?$/, tokens: 1_047_576 },
@@ -260,28 +265,28 @@ const CONTEXT_SPEC_RULES: ReadonlyArray<{ family: string; match: RegExp; tokens:
   { family: 'gpt-oss', match: /^gpt-oss-(?:20b|120b)$/, tokens: 131_072 },
   { family: 'gemini-1.5-pro', match: /^gemini-1\.5-pro(?:-\d{3})?$/, tokens: 2_097_152 },
   { family: 'gemini-1.5-flash', match: /^gemini-1\.5-flash(?:-8b)?(?:-\d{3})?$/, tokens: 1_048_576 },
-  { family: 'gemini-2.0-thinking-exp', match: /^gemini-2\.0-flash-thinking-exp(?:-1219)?$/, tokens: 32_768 },
+  { family: 'gemini-2.0-thinking-exp', match: /^gemini-2\.0-flash-thinking(?:-exp(?:-\d{4})?)?$/, tokens: 32_768 },
   { family: 'gemini-2.x', match: /^gemini-2\.0-(?:pro|flash|flash-lite)(?:-\d{3})?$/, tokens: 1_048_576 },
   { family: 'gemini-2.x', match: /^gemini-2\.5-(?:pro|flash|flash-lite)(?:-thinking)?(?:-\d{3})?$/, tokens: 1_048_576 },
-  { family: 'gemini-3.x+', match: /^gemini-(?:3|4)(?:\.\d+)?-(?:pro|flash|flash-lite|ultra|argon)(?:-[a-z0-9.-]+)?$/, tokens: 1_048_576 },
-  { family: 'deepseek-v4+', match: /^deepseek-v4(?:[.-]\d+)?(?:-[a-z0-9.-]+)?$/, tokens: 1_048_576 },
+  { family: 'gemini-3.x+', match: /^gemini-(?:3|4)(?:\.\d+)?-(?:pro|flash|flash-lite|ultra|argon)(?:-(?:thinking|lite|\d{3}))?$/, tokens: 1_048_576 },
+  { family: 'deepseek-v4+', match: /^deepseek-v4(?:[.-]\d+)?(?:-(?:flash|pro|chat|reasoner|coder|thinking|base|terminus|speciale)(?:-(?:thinking|reasoner|chat))?)?$/, tokens: 1_048_576 },
   { family: 'deepseek', match: /^deepseek-(?:chat|reasoner|coder)$/, tokens: 128_000 },
   { family: 'deepseek-v3', match: /^deepseek-v3(?:\.[12])?(?:-(?:base|chat|terminus|speciale|exp))?$/, tokens: 128_000 },
   { family: 'deepseek-r1', match: /^deepseek-r1(?:-0528|-zero|-distill-[a-z0-9.-]+)?$/, tokens: 128_000 },
-  { family: 'grok-4.2+', match: /^grok-4\.[2-9](?:-[a-z0-9.-]+)?$/, tokens: 500_000 },
+  { family: 'grok-4.2+', match: /^grok-4\.[2-9](?:-(?:fast|heavy|mini|thinking|reasoning|non-reasoning|code))?$/, tokens: 500_000 },
   { family: 'grok-4-fast', match: /^grok-4(?:[.-]1)?-fast(?:-reasoning|-non-reasoning)?$/, tokens: 2_000_000 },
   { family: 'grok-4', match: /^grok-4(?:-0709|-heavy)?$/, tokens: 256_000 },
   { family: 'grok-code-fast', match: /^grok-code-fast(?:-\d+)?$/, tokens: 256_000 },
   { family: 'grok-3', match: /^grok-3(?:-(?:mini|fast|mini-fast))?$/, tokens: 131_072 },
   { family: 'grok-2-vision', match: /^grok-2-vision(?:-\d{4})?$/, tokens: 32_768 },
   { family: 'grok-2', match: /^grok-2(?:-1212)?$/, tokens: 131_072 },
-  { family: 'qwen4', match: /^qwen-?4(?:-[a-z0-9.-]+)?$/, tokens: 262_144 },
+  { family: 'qwen4', match: /^qwen-?4(?:-(?:35b|32b|plus|turbo|max|coder|thinking|instruct))?$/, tokens: 262_144 },
   { family: 'qwen-long', match: /^qwen-(?:long|turbo|plus)$/, tokens: 1_000_000 },
   { family: 'qwen3-coder-plus', match: /^qwen3-coder-(?:plus|flash)$/, tokens: 1_000_000 },
   { family: 'qwen3-coder-480b', match: /^qwen3-coder-480b(?:-a35b)?(?:-instruct)?$/, tokens: 262_144 },
-  { family: 'qwen3-32k', match: /^qwen3-(?:32b|14b|8b|4b)(?:-[a-z0-9.-]+)?$/, tokens: 32_768 },
-  { family: 'qwen3', match: /^qwen3-(?:max|plus|turbo|235b|30b)(?:-[a-z0-9.-]+)?$/, tokens: 131_072 },
-  { family: 'qwen2.5', match: /^qwen-?2\.5(?:-(?:coder|vl|max|plus|turbo|72b|32b|14b|7b)(?:-[a-z0-9.-]+)?)?$/, tokens: 131_072 },
+  { family: 'qwen3-32k', match: /^qwen3-(?:32b|14b|8b|4b)(?:-(?:instruct|thinking|fp8|awq))?$/, tokens: 32_768 },
+  { family: 'qwen3', match: /^qwen3-(?:max|plus|turbo|235b|30b)(?:-(?:a22b|a3b|instruct|thinking|2507))?$/, tokens: 131_072 },
+  { family: 'qwen2.5', match: /^qwen-?2\.5(?:-(?:coder|vl|max|plus|turbo|72b|32b|14b|7b)(?:-(?:instruct|awq|gptq))?)?$/, tokens: 131_072 },
   { family: 'qwen-max', match: /^qwen-max$/, tokens: 32_768 },
   { family: 'qwq', match: /^qwq-(?:32b|plus)$/, tokens: 131_072 },
   { family: 'kimi-k2-256k', match: /^kimi-k2(?:\.5|-0905|-thinking(?:-turbo)?|-turbo)$/, tokens: 262_144 },
@@ -289,7 +294,7 @@ const CONTEXT_SPEC_RULES: ReadonlyArray<{ family: string; match: RegExp; tokens:
   { family: 'moonshot-v1', match: /^moonshot-v1-128k$/, tokens: 131_072 },
   { family: 'moonshot-v1', match: /^moonshot-v1-32k$/, tokens: 32_768 },
   { family: 'moonshot-v1', match: /^moonshot-v1-8k$/, tokens: 8_192 },
-  { family: 'glm-5.1+', match: /^glm-5\.[1-9](?:-[a-z0-9.-]+)?$/, tokens: 1_000_000 },
+  { family: 'glm-5.1+', match: /^glm-5\.[1-9](?:-(?:air|flash|flashx|plus|v|thinking|pro))?$/, tokens: 1_000_000 },
   { family: 'glm-4.6+', match: /^glm-(?:4\.[67]|5)(?:-(?:air|flash|flashx|plus|v|thinking))?$/, tokens: 200_000 },
   { family: 'glm-4.5', match: /^glm-4\.5(?:-(?:air|flash|x|v))?$/, tokens: 128_000 },
   { family: 'glm-4-long', match: /^glm-4-long$/, tokens: 1_000_000 },
@@ -301,7 +306,8 @@ const CONTEXT_SPEC_RULES: ReadonlyArray<{ family: string; match: RegExp; tokens:
   { family: 'doubao-1.5-256k', match: /^doubao-1[.-]5-(?:pro|lite|thinking-pro)-256k$/, tokens: 256_000 },
   { family: 'doubao-1.5-32k', match: /^doubao-1[.-]5-(?:pro|lite|thinking-pro)-32k$/, tokens: 32_768 },
   { family: 'doubao-1.5-thinking-pro', match: /^doubao-1[.-]5-thinking-pro$/, tokens: 128_000 },
-  { family: 'llama-4', match: /^llama-4-(?:scout|maverick)(?:-[a-z0-9.-]+)?$/, tokens: 256_000 },
+  { family: 'llama-4', match: /^llama-4-(?:scout|maverick)(?:-(?:17b|16e|128e|instruct))+$/, tokens: 256_000 },
+  { family: 'llama-4', match: /^llama-4-(?:scout|maverick)$/, tokens: 256_000 },
   { family: 'llama-3.x', match: /^llama-3\.[123]-[a-z0-9.-]+$/, tokens: 131_072 },
   { family: 'codestral-2405', match: /^codestral-2405$/, tokens: 32_768 },
   { family: 'codestral', match: /^codestral(?:-25\d{2}|-latest)?$/, tokens: 256_000 },

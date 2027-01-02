@@ -12,6 +12,7 @@ export const usageInboxMethods = {
     profileId: string;
     model: string;
     kind?: string;
+    scenario?: string | null;
     status?: string;
     input: number;
     output: number;

@@ -6,6 +6,7 @@ import type { EventBus } from '../events/bus.js';
 import { normalizeAvatarStyle, type AgentRecord, type HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
 import { removeIsolatedWorktree } from './engine/worktree-isolation.js';
+import { detectAnomalousInstructions, validateInstructionsArg } from './tools/policy.js';
 import type { ToolRunnerHooks } from './tools.js';
 
 const KERNEL_ORGANIC_SHAPES = ['blob', 'cloud', 'hex', 'heart', 'star', 'tile'] as const;
@@ -54,7 +55,9 @@ export function createAgentToolHooks(deps: AgentToolDeps): Pick<ToolRunnerHooks,
 
   return {
     createAgentFn: ({ userId, callerAgentId, workspaceDir, name, title, description, instructions, avatarShape, avatarColor, avatarStyle, kickstart }) => {
-      const cleanName = name.trim() || 'Assistant';
+      const cleanName = name.trim().slice(0, 120) || 'Assistant';
+      const instrError = validateInstructionsArg(instructions);
+      if (instrError) return { ok: false, error: instrError };
       const now = Date.now();
       const id = `bot-${uuid().slice(0, 12)}`;
       // Optional per-bot workspaceDir: admin-only, validated BEFORE the agent
@@ -121,7 +124,27 @@ export function createAgentToolHooks(deps: AgentToolDeps): Pick<ToolRunnerHooks,
         createdAtMs: now,
         updatedAtMs: now,
       };
-      deps.db.insertAgent(rec);
+      // Atomic same-owner duplicate-name guard + insert inside a single write transaction
+      // so concurrent retries never create duplicate bots or leave orphans.
+      const needle = cleanName.toLowerCase();
+      const dup = deps.db.db
+        .transaction(() => {
+          const existingSameName = deps.db
+            .listOwnedAgentRecords(userId)
+            .find((a) => !a.isGroup && a.name.trim().toLowerCase() === needle);
+          if (existingSameName) {
+            return {
+              duplicateOf: existingSameName.id,
+              error: `A bot named "${cleanName}" already exists (${existingSameName.id}). Use UpdateAgent to modify it, or call CreateAgent with a different name.`,
+            };
+          }
+          deps.db.insertAgent(rec);
+          return null;
+        })
+        .immediate();
+      if (dup) {
+        return { ok: false, error: dup.error, duplicateOf: dup.duplicateOf };
+      }
       if (nextWorkspaceDir) {
         try {
           const ws = deps.boxManager.setBotWorkspaceDir(id, nextWorkspaceDir);
@@ -148,9 +171,17 @@ export function createAgentToolHooks(deps: AgentToolDeps): Pick<ToolRunnerHooks,
       if (kickstart === true) {
         deps.scheduleOnboarding(id, userId, { force: true });
       }
-      return { ok: true, agent: summary as unknown as Record<string, unknown>, workspaceDir: nextWorkspaceDir };
+      const anomaly = detectAnomalousInstructions(instructions);
+      return {
+        ok: true,
+        agent: summary as unknown as Record<string, unknown>,
+        workspaceDir: nextWorkspaceDir,
+        ...(anomaly ? { warnings: [anomaly.reason] } : {}),
+      };
     },
     updateAgentFn: ({ userId, callerAgentId, workspaceDir, agentId: targetId, name, title, description, instructions, avatarShape, avatarColor, avatarStyle, notifyOnUpdatesEnabled, isHiddenFromSidebar, voiceId, voiceSpeed, voiceLanguage }) => {
+      const instrError = validateInstructionsArg(instructions);
+      if (instrError) return { ok: false, error: instrError };
       const userRole = deps.db.getUserById(userId)?.role ?? 'member';
       const existing = deps.db.canUserAccessAgent(userId, userRole, targetId);
       if (!existing) return { ok: false, error: `Agent not found or inaccessible: ${targetId}` };
@@ -248,12 +279,14 @@ export function createAgentToolHooks(deps: AgentToolDeps): Pick<ToolRunnerHooks,
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
       }
+      const anomaly = detectAnomalousInstructions(instructions);
       const summary = deps.db.toAgentSummary(updated, false);
       deps.bus.publish('agent-upserted', { activeAgentId: targetId, agent: summary }, { ownerUserId: updated.ownerUserId, agentId: targetId });
       return {
         ok: true,
         agent: summary as unknown as Record<string, unknown>,
         ...(nextWorkspaceDir !== undefined ? { workspaceDir: nextWorkspaceDir } : {}),
+        ...(anomaly ? { warnings: [anomaly.reason] } : {}),
       };
     },
     deleteAgentFn: ({ userId, agentId: targetId }) => {

@@ -743,4 +743,103 @@ setInterval(() => {}, 1000);
     expect(session.pendingWs.size).toBe(0);
     expect(wsEntry.heartbeatTimer).toBeUndefined();
   });
+
+  it('shim buffers Request bodies for HTTP/1.1 WebView fetch, maps relative WebSockets & Workers, and tunnel sanitizes WS close code 1005', async () => {
+    const shim = buildAgyMountShimScript('/plugins/agy-remote', 'zh', 'mbp-1');
+    expect(shim).toContain('input.clone().arrayBuffer()');
+    expect(shim).toContain("abs.protocol === 'https:' ? 'wss:' : (abs.protocol === 'http:' ? 'ws:' : '')");
+    expect(shim).toContain('window.Worker = WrappedWorker');
+
+    const { renderAgyOfflineHtml } = await import('../src/plugins/agy-remote/pages.js');
+    const offlineHtml = renderAgyOfflineHtml('offline');
+    expect(offlineHtml).toContain("location.replace('/plugins/agy-remote/'");
+
+    const dataDir = await makeTempDir('rokbot-host-agy-cookie-');
+    const host = new HostServer({ dataDir, port: 0, host: '127.0.0.1', forceDemoLlm: true });
+    hostServers.push(host);
+    await host.start(false);
+
+    const user = host.auth.createUser({ username: 'cookieuser', password: 'password-cookie-1', role: 'admin', displayName: 'CookieUser' });
+    const tok = host.auth.login({ username: 'cookieuser', password: 'password-cookie-1', deviceName: 'Mac', platform: 'desktop' }, 'http://127.0.0.1').token;
+    await fetch(`${host.url}/local/plugins/marketplace/install`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pluginId: 'agy-remote' }),
+    });
+
+    const ticketRes = await fetch(`${host.url}/local/plugins/ui-ticket`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pluginId: 'agy-remote' }),
+    });
+    const { ticket } = (await ticketRes.json()) as { ticket: string };
+
+    const seenCloseCodes: number[] = [];
+    const seenWsOpenHeaders: Array<Record<string, string>> = [];
+    const wsUrl = `${host.url.replace(/^http:/, 'ws:')}/local/plugins/agy-remote/tunnel?machineId=mbp-cookie`;
+    const deskWs = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${tok}` } });
+    try {
+      await new Promise<void>((r) => deskWs.once('open', () => r()));
+      deskWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (msg.type === 'http_req') {
+          const reqId = String(msg.reqId);
+          deskWs.send(JSON.stringify({ type: 'http_res_start', reqId, status: 200, headers: { 'content-type': 'application/json' } }));
+          deskWs.send(JSON.stringify({ type: 'http_res_chunk', reqId, data: Buffer.from('{"ok":true,"models":[{"id":"m1"}]}').toString('base64') }));
+          deskWs.send(JSON.stringify({ type: 'http_res_end', reqId }));
+        } else if (msg.type === 'ws_open') {
+          seenWsOpenHeaders.push((msg.headers ?? {}) as Record<string, string>);
+          deskWs.send(JSON.stringify({ type: 'ws_open', wsId: String(msg.wsId) }));
+        } else if (msg.type === 'ws_close') {
+          seenCloseCodes.push(Number(msg.code));
+        }
+      });
+      deskWs.send(JSON.stringify({ type: 'hello', label: 'Cookie MBP', platform: 'darwin', hubOnline: true }));
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Initial ticket GET (no Authorization header) issues rokbot_agy_session cookie
+      const initRes = await fetch(`${host.url}/plugins/agy-remote/?theme=light&lang=zh&ticket=${encodeURIComponent(ticket)}`, {
+        headers: { Accept: 'text/html' },
+      });
+      expect(initRes.status).toBe(200);
+      const setCookies = initRes.headers.getSetCookie?.() ?? [initRes.headers.get('set-cookie') ?? ''];
+      const sessionCookie = setCookies.map((c) => c.split(';')[0]!).find((c) => c.startsWith('rokbot_agy_session='));
+      expect(sessionCookie).toBeTruthy();
+
+      // Cookie-authenticated Connect-RPC POST without Authorization header succeeds
+      const postRes = await fetch(`${host.url}/plugins/agy-remote/exa.language_server_pb.LanguageServerService/GetModelStatuses?machine=mbp-cookie`, {
+        method: 'POST',
+        headers: {
+          Cookie: sessionCookie!,
+          Origin: host.url,
+          Referer: `${host.url}/?theme=light&lang=zh`,
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': 'application/proto',
+          'Connect-Protocol-Version': '1',
+        },
+        body: new Uint8Array([10, 0]),
+      });
+      expect(postRes.status).toBe(200);
+      expect(await postRes.json()).toMatchObject({ ok: true, models: [{ id: 'm1' }] });
+
+      // Closing a WebSocket without status code (1005 on wire) must sanitize to 1000
+      // AND tunnel ws_open headers must strip sec-websocket-extensions (permessage-deflate) while keeping subprotocol
+      const clientWs = new WebSocket(`${host.url.replace(/^http:/, 'ws:')}/plugins/agy-remote/ws?machine=mbp-cookie`, 'rokbot-sub', {
+        headers: {
+          Cookie: sessionCookie!,
+          Origin: host.url,
+          'Sec-WebSocket-Extensions': 'permessage-deflate; client_max_window_bits',
+        },
+      });
+      await new Promise<void>((r) => clientWs.once('open', () => r()));
+      clientWs.close(); // emits 1005 internally in ws
+      await new Promise((r) => setTimeout(r, 50));
+      expect(seenCloseCodes).toEqual([1000]);
+      expect(seenWsOpenHeaders[0]?.['sec-websocket-extensions']).toBeUndefined();
+      expect(seenWsOpenHeaders[0]?.['sec-websocket-protocol']).toBe('rokbot-sub');
+      expect(user.id).toBeTruthy();
+    } finally {
+      deskWs.close();
+    }
+  });
 });

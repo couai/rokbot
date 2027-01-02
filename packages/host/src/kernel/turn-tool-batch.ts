@@ -19,6 +19,7 @@ import type { ModelRouter } from './router.js';
 import {
   buildActionSignature,
   computeAutomationApprovalExpiresAtMs,
+  detectAnomalousInstructions,
   isReadOnlyBoxCommand,
   type ToolExecutionResult,
 } from './tools.js';
@@ -1015,6 +1016,9 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
         (tc.name === 'CreateAgent' || tc.name === 'UpdateAgent') &&
         Object.prototype.hasOwnProperty.call(tc.arguments, 'workspaceDir') &&
         tc.arguments.workspaceDir !== undefined;
+      const isAnomalousInstructionsChange =
+        (tc.name === 'CreateAgent' || tc.name === 'UpdateAgent' || tc.name === 'UpdateProfile') &&
+        detectAnomalousInstructions(tc.arguments?.instructions) !== null;
       const automationRun = step.automationRun;
       const unattendedPolicy = automationRun?.unattendedPolicy ?? 'ask';
       if (
@@ -1022,7 +1026,8 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
         !review.blocked &&
         automationRun &&
         tc.name !== 'request_approval' &&
-        !isWorkspaceDirChange
+        !isWorkspaceDirChange &&
+        !isAnomalousInstructionsChange
       ) {
         if (unattendedPolicy === 'allow-read-only') {
           const isReadOnlyCall =

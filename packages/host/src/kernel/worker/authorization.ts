@@ -14,6 +14,23 @@ type WorkerAuthorization =
   | { args: ToolCall['arguments'] }
   | { result: ToolExecutionResult; classification: 'aborted' | 'permission' | 'none' };
 
+export class WorkerWallClockTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkerWallClockTimeoutError';
+  }
+}
+
+export function formatWorkerTimeoutMessage(timeoutMs: number): string {
+  return `Subagent exceeded wall-clock timeout (${Math.round(timeoutMs / 1000)}s).`;
+}
+
+function assertWithinWorkerDeadline(session: WorkerSession): void {
+  if (session.deadlineMs > 0 && Date.now() >= session.deadlineMs) {
+    throw new WorkerWallClockTimeoutError(formatWorkerTimeoutMessage(session.timeoutMs));
+  }
+}
+
 function rejected(output: Record<string, unknown>, classification: 'aborted' | 'permission' = 'permission'): WorkerAuthorization {
   return { result: { output, isError: true }, classification };
 }
@@ -58,7 +75,8 @@ async function waitForApproval(
     params.peerDelegation?.targetAgentName?.trim() ||
     (speaker.id !== conv.id ? speaker.name?.trim() : undefined) ||
     undefined;
-  const { cardId, approvalTargetId } = deps.approvals.emitApprovalRequest({
+  assertWithinWorkerDeadline(session);
+  const { cardId, approvalTargetId, expiresAtMs } = deps.approvals.emitApprovalRequest({
     conv,
     speaker,
     userId: params.userId,
@@ -79,6 +97,7 @@ async function waitForApproval(
         ? { appliedRules: reviewMeta.appliedRules }
         : {}),
     },
+    ...(session.deadlineMs > 0 ? { maxExpiresAtMs: session.deadlineMs } : {}),
     subagentApproval: {
       subagentId: ctx.subagentId,
       subagentType: params.subagentType,
@@ -108,7 +127,15 @@ async function waitForApproval(
   }
   try {
     return await deps.approvals.waitForSubagentApproval(
-      approvalTargetId, cardId, ctx.subagentId, ctx.signal,
+      approvalTargetId,
+      cardId,
+      ctx.subagentId,
+      ctx.signal,
+      {
+        ...(session.deadlineMs > 0 ? { deadlineMs: session.deadlineMs } : {}),
+        expiresAtMs,
+        timeoutReason: `Subagent exceeded wall-clock timeout (${Math.round(session.timeoutMs / 1000)}s) while waiting for approval`,
+      },
     );
   } finally {
     deps.workerActivity.subagentLiveActivity.delete(ctx.subagentId);
@@ -118,7 +145,6 @@ async function waitForApproval(
         deps.syncActiveProgress(approvalTargetId, { publish: true });
       }
     }
-    session.deadlineMs += Math.max(0, Date.now() - waitStartMs);
     if (params.background) {
       deps.pendingWorkLedger.updateSubagentProgress(conv.id, ctx.subagentId, {
         awaitingApproval: false,
@@ -140,6 +166,7 @@ export async function authorizeWorkerTool(
   const { deps, params, speaker, conv } = session;
   const toolName = tc.name;
   if (ctx.signal.aborted) return rejected({ error: 'Subagent aborted', aborted: true, toolName }, 'aborted');
+  assertWithinWorkerDeadline(session);
   const effectiveRole =
     params.role === 'automation' || params.subagentType === 'automation'
       ? 'automation'
@@ -208,6 +235,7 @@ export async function authorizeWorkerTool(
       cache: deps.autoReviewCache,
     });
     if (ctx.signal.aborted) return rejected({ error: 'Subagent aborted', aborted: true, toolName }, 'aborted');
+    assertWithinWorkerDeadline(session);
     if (llmReview.decision === 'block') {
       review = {
         required: false,
@@ -250,14 +278,17 @@ export async function authorizeWorkerTool(
   // Already-running reads stay tied to ctx.signal while the worker waits.
   discardPrefetches();
   const decision = await waitForApproval(session, ctx, journalTurnId, tc, effectiveArgs, review, reviewMeta);
+  if (decision === 'abort' || ctx.signal.aborted) {
+    return rejected({ error: 'Subagent aborted while waiting for approval', aborted: true, toolName }, 'aborted');
+  }
+  if (decision === 'timeout' || (session.deadlineMs > 0 && Date.now() >= session.deadlineMs)) {
+    throw new WorkerWallClockTimeoutError(formatWorkerTimeoutMessage(session.timeoutMs));
+  }
   if (decision === 'deny') {
     return rejected({ error: 'User denied approval', denied: true, decision, toolName });
   }
   if (decision === 'expire') {
     return rejected({ error: 'Approval request expired', expired: true, toolName });
-  }
-  if (decision === 'abort' || ctx.signal.aborted) {
-    return rejected({ error: 'Subagent aborted while waiting for approval', aborted: true, toolName }, 'aborted');
   }
   if (tc.name === 'request_approval') {
     return {

@@ -211,7 +211,7 @@ function executionContext(db: HostDatabase, params: AssemblePromptParams, contex
           '- Do NOT attempt to invoke `box_*`, `await_shell`, `CopyToBox`, or `CopyFromBox` tools.',
           '- Fulfill requests using memory (`RecallMemory`' +
             (role === 'parent' || role === 'automation' ? ', `UpdateMemory`' : '') +
-            '), notes (`WriteNote`, `ListNotes`), `render_pdf` (VMPrint), interactive Canvas (`canvas_create`), structured cards (`render_card`), web tools (`WebSearch`, `WebFetch`), documents (`doc_extract_text`), connected MCP apps, plugins, or paired Desktop computers (if available).',
+            '), notes (`WriteNote`, `ListNotes`), `render_pdf` (built-in Oasis/VMPrint), interactive Canvas (`canvas_create`), structured cards (`render_card`), web tools (`WebSearch`, `WebFetch`), documents (`doc_extract_text`), connected MCP apps, plugins, or paired Desktop computers (if available).',
           '- **Runtime environment precedence**: If any older memory, skill, or migrated legacy instruction mentions a Docker/Linux Box container (container home paths, `boxd`, `box_browser_*`, container Office tools, or `noVNC`), follow THIS live `boxMode=none` environment instead.',
         ].join('\n');
   } else if (params.boxMode === 'host') {

@@ -92,7 +92,7 @@ export function renderAgyOfflineHtml(error?: string): string {
     <h1>未检测到在线的反重力托管端</h1>
     <p>RokBot 会自动发现被控电脑上的 Antigravity 端口，并通过 Tailcat 或现有 RokBot 连接转发。请确认电脑端 RokBot Desktop 与 Antigravity 桌面端已打开。</p>
     ${safeErr ? `<p style="font-size:12px;opacity:.75">${safeErr}</p>` : ''}
-    <button onclick="location.reload()">重新检测</button>
+    <button onclick="(function(){var p=location.pathname||'/';if(p!=='/plugins/agy-remote'&&p.indexOf('/plugins/agy-remote/')!==0){location.replace('/plugins/agy-remote/'+(location.search||''));}else{location.reload();}})()">重新检测</button>
   </div>
 </body>
 </html>`;

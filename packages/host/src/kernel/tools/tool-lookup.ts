@@ -8,6 +8,11 @@ import { hasEnabledAcpAgentsForCaller } from '../acp/registry.js';
 import { observeToolPolicyRevision, prepareToolCallerLookup } from '../../storage/tool-policy-revision.js';
 import { COMPUTER_DRIVER_TOOL_NAME, COMPUTER_DRIVER_TOOL_SPEC, NATIVE_COMPUTER_TOOLS } from '../computer-tools.js';
 import { isOasisAvailable } from '../oasis-browser.js';
+import {
+  authorizeDiagnosticToolListing,
+  getActiveDiagnosticScopesKey,
+  isDiagnosticToolName,
+} from '../diagnostics/grants.js';
 import { isCallUserPermitted } from '../proactive.js';
 import { snapshotToolCatalog } from '../providers/canonical-json.js';
 import type { ToolSpec } from '../providers/types.js';
@@ -38,6 +43,7 @@ function listingCapabilities(
     excludeDemo: process.env.ROKBOT_DEMO_LLM === '0' || runner.getHooks().isDemoLlmMode?.() === false,
     oasisEnabled: isOasisAvailable(),
     acpEnabled: hasEnabledAcpAgentsForCaller(runner.db, { role: targetRole, agentId }),
+    diagnosticGrantKey: getActiveDiagnosticScopesKey(runner.db, agentId),
   } as const;
 }
 
@@ -129,6 +135,7 @@ function resolveToolListing(
     .filter((s) => !(!caps.hasVnc && BOX_VNC_TOOLS.has(s.name)))
     .filter((s) => oasisEnabled || !OASIS_TOOL_NAMES.has(s.name))
     .filter((s) => acpEnabled || !ACP_TOOL_NAMES.has(s.name))
+    .filter((s) => !isDiagnosticToolName(s.name) || authorizeDiagnosticToolListing(runner.db, agentId, s.name))
     .filter((s) => s.name !== 'CallUser' || allowCallUser)
     .filter((s) => botPerms?.tools[s.name] !== 'deny')
     .filter((s) => {

@@ -384,6 +384,19 @@ export function createInFlightKickoffGuard(deps: {
       }, delayMs);
       timer.unref?.();
     },
+    shouldEmitBeforeHandoff(yieldRequested: boolean): boolean {
+      if (!isEligible()) return false;
+      if (yieldRequested) return true;
+      const rawGrace = process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS;
+      if (rawGrace !== undefined && rawGrace.trim() !== '') {
+        const explicitGrace = Number(rawGrace);
+        if (Number.isFinite(explicitGrace) && explicitGrace >= 0) {
+          return Date.now() - observedTurnStartMs >= explicitGrace;
+        }
+      }
+      const elapsedSinceTurnStart = Math.max(0, Date.now() - observedTurnStartMs);
+      return cumulativeToolWaitMs >= DEFAULT_PRE_TOOL_KICKOFF_GRACE_MS || elapsedSinceTurnStart >= 3_000;
+    },
     emitBeforeHandoff(userPrompt?: string) {
       return emitNow([], userPrompt);
     },

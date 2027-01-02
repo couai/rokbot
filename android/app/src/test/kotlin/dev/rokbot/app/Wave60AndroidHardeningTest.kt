@@ -361,16 +361,19 @@ class Wave60AndroidHardeningTest {
             val db = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java)
                 .allowMainThreadQueries()
                 .build()
+            var repo: ChatRepository? = null
             try {
-                val repo = ChatRepository(context, api, stream, db)
+                val createdRepo = ChatRepository(context, api, stream, db)
+                repo = createdRepo
                 val loaded = loadVideoPosterThumbnail(
                     context = context,
                     ref = AttachmentRef(name = "clip.mp4", path = path),
                     agentId = agentId,
-                    repository = repo
+                    repository = createdRepo
                 )
                 assertNull("Legacy un-scoped video_poster cache must be retired", loaded)
             } finally {
+                repo?.closeBlockingForTest()
                 db.close()
             }
         } finally {
@@ -383,6 +386,7 @@ class Wave60AndroidHardeningTest {
         val db = Room.inMemoryDatabaseBuilder(context, LocalCacheDb::class.java)
             .allowMainThreadQueries()
             .build()
+        var repo: ChatRepository? = null
         try {
             val gwUrl = "https://host-clear.example.test"
             seedPairedCredentials(gwUrl, "tok-clear", deviceId = "dev-clear")
@@ -391,7 +395,8 @@ class Wave60AndroidHardeningTest {
             SavedAccountStore.upsertCurrent(context)
             val api = HostApiService(context, OkHttpClient(), gatewayUrlProvider = { gwUrl }, tokenProvider = { "tok-clear" })
             val stream = HostEventStream(context, OkHttpClient()) { gwUrl }
-            val repo = ChatRepository(context, api, stream, db)
+            val createdRepo = ChatRepository(context, api, stream, db)
+            repo = createdRepo
 
             fun seedAllCaches() {
                 putVoiceCallDetailCacheForTest("host-clear", "main", "c1", VoiceCallRecord(callId = "c1"))
@@ -439,7 +444,7 @@ class Wave60AndroidHardeningTest {
                 transcript = "hello",
                 estimatedFallbackMs = 5000L,
                 isZh = false,
-                repository = repo
+                repository = createdRepo
             )
             VoiceMemoPlaybackEngine.attachTestPlayerForUnitTest(memoSrc, fakeExoPlayer(released), {})
             assertTrue(VoiceMemoPlaybackEngine.state.value.hasPlayer)
@@ -463,7 +468,7 @@ class Wave60AndroidHardeningTest {
 
             // 2. switchSavedAccount clears everything
             seedAllCaches()
-            val switchRes = repo.switchSavedAccount(entry!!.id)
+            val switchRes = createdRepo.switchSavedAccount(entry!!.id)
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertTrue(switchRes.isSuccess)
             assertNull(getVoiceCallDetailCacheForTest("host-clear", "main", "c1"))
@@ -475,7 +480,7 @@ class Wave60AndroidHardeningTest {
             seedAllCaches()
             assertNotNull(VoiceCallCrashJournal.readPending(context))
             assertTrue(WidgetDeckStore.load(context)?.isPaired == true)
-            repo.unpairCurrentHost()
+            createdRepo.unpairCurrentHost()
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertNull(getVoiceCallDetailCacheForTest("host-clear", "main", "c1"))
             assertFalse(File(context.cacheDir, "preview_wave60.txt").exists())
@@ -484,6 +489,7 @@ class Wave60AndroidHardeningTest {
             assertNull(VoiceCallCrashJournal.readPending(context))
             assertFalse(WidgetDeckStore.load(context)?.isPaired == true)
         } finally {
+            repo?.closeAndAwait()
             db.close()
         }
     }

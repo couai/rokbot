@@ -573,47 +573,109 @@ struct MarkdownRenderer: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .quote(_, let content):
-            // Clean nested blockquote: 2pt textTertiary bar, NO box
-            let innerBlocks = MarkdownBlockParser.parse(content)
-            let quoteSize: CGFloat = compact ? 13 : 16
-            HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(p.textMuted.opacity(0.72))
-                    .frame(width: 2)
-                VStack(alignment: .leading, spacing: 6) {
-                    if innerBlocks.count == 1, case .paragraph(_, let single) = innerBlocks[0] {
-                        inlineText(single, palette: p, fontSize: quoteSize)
-                            .font(.system(size: quoteSize))
-                            .lineSpacing(compact ? 2.5 : 3.5)
-                            .foregroundStyle(textColor.opacity(0.84))
-                            .tint(accentColor)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        ForEach(innerBlocks) { inner in
-                            MarkdownRenderer(
-                                text: "",
-                                preparsedBlocks: [inner],
-                                textColor: textColor.opacity(0.84),
-                                accentColor: accentColor,
-                                surfaceColor: surfaceColor,
-                                borderColor: borderColor,
-                                findQuery: findQuery,
-                                isActiveFindEntry: isActiveFindEntry,
-                                activeFindOccurrence: activeFindOccurrence,
-                                knownBots: knownBots,
-                                onTapBotMention: onTapBotMention,
-                                onOpenDeepLink: onOpenDeepLink,
-                                onTableDragActive: onTableDragActive,
-                                compact: compact
-                            )
+            if let callout = parseMarkdownCalloutPrefix(content) {
+                let cColor: Color = {
+                    switch callout.kind {
+                    case .note: return p.blueAccent
+                    case .tip: return p.success
+                    case .important: return .purple
+                    case .warning: return .orange
+                    case .caution: return .red
+                    }
+                }()
+                let innerBlocks = MarkdownBlockParser.parse(callout.body)
+                let quoteSize: CGFloat = compact ? 13 : 15
+                HStack(alignment: .top, spacing: 10) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(cColor)
+                        .frame(width: 3)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label(L10n.t(callout.kind.labelZh, callout.kind.labelEn), systemImage: callout.kind.sfSymbol)
+                            .font(.system(size: compact ? 11.5 : 12.5, weight: .semibold))
+                            .foregroundStyle(cColor)
+                        if innerBlocks.count == 1, case .paragraph(_, let single) = innerBlocks[0] {
+                            inlineText(single, palette: p, fontSize: quoteSize)
+                                .font(.system(size: quoteSize))
+                                .lineSpacing(compact ? 2.5 : 3.5)
+                                .foregroundStyle(textColor)
+                                .tint(accentColor)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if !innerBlocks.isEmpty {
+                            ForEach(innerBlocks) { inner in
+                                MarkdownRenderer(
+                                    text: "",
+                                    preparsedBlocks: [inner],
+                                    textColor: textColor,
+                                    accentColor: accentColor,
+                                    surfaceColor: surfaceColor,
+                                    borderColor: borderColor,
+                                    findQuery: findQuery,
+                                    isActiveFindEntry: isActiveFindEntry,
+                                    activeFindOccurrence: activeFindOccurrence,
+                                    knownBots: knownBots,
+                                    onTapBotMention: onTapBotMention,
+                                    onOpenDeepLink: onOpenDeepLink,
+                                    onTableDragActive: onTableDragActive,
+                                    compact: compact
+                                )
+                            }
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(cColor.opacity(p.isDark ? 0.14 : 0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(cColor.opacity(0.26), lineWidth: 0.75)
+                )
+            } else {
+                // Clean nested blockquote: 2pt textTertiary bar, NO box
+                let innerBlocks = MarkdownBlockParser.parse(content)
+                let quoteSize: CGFloat = compact ? 13 : 16
+                HStack(alignment: .top, spacing: 10) {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(p.textMuted.opacity(0.72))
+                        .frame(width: 2)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if innerBlocks.count == 1, case .paragraph(_, let single) = innerBlocks[0] {
+                            inlineText(single, palette: p, fontSize: quoteSize)
+                                .font(.system(size: quoteSize))
+                                .lineSpacing(compact ? 2.5 : 3.5)
+                                .foregroundStyle(textColor.opacity(0.84))
+                                .tint(accentColor)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            ForEach(innerBlocks) { inner in
+                                MarkdownRenderer(
+                                    text: "",
+                                    preparsedBlocks: [inner],
+                                    textColor: textColor.opacity(0.84),
+                                    accentColor: accentColor,
+                                    surfaceColor: surfaceColor,
+                                    borderColor: borderColor,
+                                    findQuery: findQuery,
+                                    isActiveFindEntry: isActiveFindEntry,
+                                    activeFindOccurrence: activeFindOccurrence,
+                                    knownBots: knownBots,
+                                    onTapBotMention: onTapBotMention,
+                                    onOpenDeepLink: onOpenDeepLink,
+                                    onTableDragActive: onTableDragActive,
+                                    compact: compact
+                                )
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.vertical, 2)
-            .frame(maxWidth: .infinity, alignment: .leading)
 
         case .thematicBreak:
             Rectangle()

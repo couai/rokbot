@@ -1,3 +1,4 @@
+import { createTargetRpc } from '../agy-remote/target-rpc.js';
 import type { ToolExecutionResult } from '../../kernel/tools/result.js';
 import type { HostDatabase } from '../../storage/db.js';
 import {
@@ -251,21 +252,19 @@ export async function executeAgyExtendedTool(
     }
 
     const callerRole = host.db.getUserById(userId)?.role ?? 'member';
-    const target = await resolveAgyTarget(cfg, host.getRuntime(), userId, undefined, {
-      preferDirectHttp: true,
-      userRole: callerRole,
-    });
-    if (!target || target.kind !== 'http') {
-      return { output: { ok: false, error: 'agy-remote HTTP upstream unreachable' }, isError: true };
+    const runtime = host.getRuntime();
+    const target = await resolveAgyTarget(cfg, runtime, userId, undefined, { userRole: callerRole });
+    if (!target) {
+      return { output: { ok: false, error: 'agy-remote upstream unreachable' }, isError: true };
     }
-    const baseUrl = target.url;
+    const rpc = createTargetRpc(target, runtime?.tunnelHub);
 
     if (toolName === 'plugin_agy_remote_projects') {
-      const projects = await listAgyProjects(baseUrl, { mountPrefix: AGY_REMOTE_MOUNT_PREFIX });
+      const projects = await listAgyProjects(rpc, { mountPrefix: AGY_REMOTE_MOUNT_PREFIX });
       return { output: { ok: true, defaultProjectId: defaultProjectId ?? null, projects } };
     }
     if (toolName === 'plugin_agy_remote_conversations') {
-      const conversations = await listAgyConversations(baseUrl, {
+      const conversations = await listAgyConversations(rpc, {
         projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
         projectName: typeof args.projectName === 'string' ? args.projectName : undefined,
         status: typeof args.status === 'string' ? args.status : 'all',
@@ -277,7 +276,7 @@ export async function executeAgyExtendedTool(
       return { output: { ok: true, count: conversations.length, conversations } };
     }
     if (toolName === 'plugin_agy_remote_read_conversation') {
-      const conversation = await getAgyConversationDetail(baseUrl, String(args.conversationId ?? ''), {
+      const conversation = await getAgyConversationDetail(rpc, String(args.conversationId ?? ''), {
         maxMessages: typeof args.maxMessages === 'number' ? args.maxMessages : undefined,
         includeTools: typeof args.includeTools === 'boolean' ? args.includeTools : true,
         maxCharsPerMessage: typeof args.maxCharsPerMessage === 'number' ? args.maxCharsPerMessage : undefined,
@@ -287,7 +286,7 @@ export async function executeAgyExtendedTool(
     }
     if (toolName === 'plugin_agy_remote_start_task') {
       const loadedImages = await host.loadImages(args.images);
-      const created = await createAgyTask(baseUrl, {
+      const created = await createAgyTask(rpc, {
         prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
         images: loadedImages.length > 0 ? loadedImages : undefined,
         projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
@@ -313,7 +312,7 @@ export async function executeAgyExtendedTool(
     }
     if (toolName === 'plugin_agy_remote_send_message') {
       const loadedImages = await host.loadImages(args.images);
-      const sent = await sendAgyMessage(baseUrl, {
+      const sent = await sendAgyMessage(rpc, {
         conversationId: String(args.conversationId ?? ''),
         prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
         images: loadedImages.length > 0 ? loadedImages : undefined,
@@ -331,7 +330,7 @@ export async function executeAgyExtendedTool(
     }
     if (toolName === 'plugin_agy_remote_cancel_task') {
       const convId = String(args.conversationId ?? '').trim();
-      const result = await cancelAgyTask(baseUrl, {
+      const result = await cancelAgyTask(rpc, {
         conversationId: convId,
         killBackgroundTasks: typeof args.killBackgroundTasks === 'boolean' ? args.killBackgroundTasks : true,
         force: Boolean(args.force),
@@ -358,7 +357,7 @@ export async function executeAgyExtendedTool(
     }
     if (toolName === 'plugin_agy_remote_respond_interaction') {
       return {
-        output: await respondAgyInteraction(baseUrl, {
+        output: await respondAgyInteraction(rpc, {
           conversationId: String(args.conversationId ?? ''),
           trajectoryId: typeof args.trajectoryId === 'string' ? args.trajectoryId : undefined,
           stepIndex: typeof args.stepIndex === 'number' ? args.stepIndex : undefined,
@@ -373,7 +372,7 @@ export async function executeAgyExtendedTool(
     }
     if (toolName === 'plugin_agy_remote_update_conversation') {
       return {
-        output: await updateAgyConversation(baseUrl, {
+        output: await updateAgyConversation(rpc, {
           conversationId: String(args.conversationId ?? ''),
           title: typeof args.title === 'string' ? args.title : undefined,
           pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,

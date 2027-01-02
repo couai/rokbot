@@ -198,8 +198,221 @@ export const McpAppCardDataSchema = z.object({
   subtitle: z.string().optional(),
   url: z.string().optional(),
   html: z.string().optional(),
+  mode: z.enum(['static', 'interactive']).optional(),
+  interactive: z.boolean().optional(),
+  previewImagePath: z.string().optional(),
+  previewImageUrl: z.string().optional(),
+  previewWidth: z.number().int().positive().optional(),
+  previewHeight: z.number().int().positive().optional(),
+  snapshotEngine: z.string().optional(),
   props: z.record(z.string(), z.unknown()).optional(),
 }).passthrough();
+
+export const CardToneSchema = z.enum(['neutral', 'info', 'tip', 'important', 'success', 'warning', 'danger', 'caution']);
+export type CardTone = z.infer<typeof CardToneSchema>;
+
+export const CardMetricItemSchema = z.object({
+  label: z.string(),
+  value: z.union([z.string(), z.number()]),
+  delta: z.string().optional(),
+  trend: z.enum(['up', 'down', 'flat']).optional(),
+  unit: z.string().optional(),
+}).passthrough();
+export type CardMetricItem = z.infer<typeof CardMetricItemSchema>;
+
+export const CardFactItemSchema = z.object({
+  label: z.string(),
+  value: z.union([z.string(), z.number(), z.boolean()]),
+}).passthrough();
+export type CardFactItem = z.infer<typeof CardFactItemSchema>;
+
+export const CardActionItemSchema = z.object({
+  label: z.string(),
+  url: z.string().optional(),
+  prompt: z.string().optional(),
+  style: z.enum(['primary', 'secondary', 'ghost']).optional(),
+}).passthrough();
+export type CardActionItem = z.infer<typeof CardActionItemSchema>;
+
+export const CardBulletItemSchema = z.union([
+  z.string(),
+  z.object({
+    label: z.string().optional(),
+    text: z.string(),
+    icon: z.string().optional(),
+  }).passthrough(),
+]);
+export type CardBulletItem = z.infer<typeof CardBulletItemSchema>;
+
+export const CardStepItemSchema = z.object({
+  title: z.string(),
+  detail: z.string().optional(),
+  status: z.enum(['done', 'active', 'pending', 'warning', 'error', 'skipped']).optional(),
+  meta: z.string().optional(),
+  duration: z.string().optional(),
+}).passthrough();
+export type CardStepItem = z.infer<typeof CardStepItemSchema>;
+
+export const SummaryCardDataSchema = z.object({
+  badge: z.string().optional(),
+  tone: CardToneSchema.optional(),
+  headline: z.string().optional(),
+  body: z.string().optional(),
+  metrics: z.array(CardMetricItemSchema).optional(),
+  bullets: z.array(CardBulletItemSchema).optional(),
+  facts: z.array(CardFactItemSchema).optional(),
+  tags: z.array(z.string()).optional(),
+  footer: z.string().optional(),
+  actions: z.array(CardActionItemSchema).optional(),
+}).passthrough();
+export type SummaryCardData = z.infer<typeof SummaryCardDataSchema>;
+
+export const ComparisonOptionSchema = z.object({
+  id: z.string().optional(),
+  name: z.string(),
+  subtitle: z.string().optional(),
+  badge: z.string().optional(),
+  recommended: z.boolean().optional(),
+  price: z.union([z.string(), z.number()]).optional(),
+  score: z.union([z.string(), z.number()]).optional(),
+  pros: z.array(z.string()).optional(),
+  cons: z.array(z.string()).optional(),
+  attributes: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+}).passthrough();
+export type ComparisonOption = z.infer<typeof ComparisonOptionSchema>;
+
+export const ComparisonCriteriaRowSchema = z.object({
+  key: z.string(),
+  label: z.string(),
+  values: z.union([
+    z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])),
+    z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])),
+  ]),
+}).passthrough();
+export type ComparisonCriteriaRow = z.infer<typeof ComparisonCriteriaRowSchema>;
+
+export const ComparisonCardDataSchema = z.object({
+  options: z.array(ComparisonOptionSchema).min(1),
+  criteria: z.array(ComparisonCriteriaRowSchema).optional(),
+  verdict: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+}).passthrough();
+export type ComparisonCardData = z.infer<typeof ComparisonCardDataSchema>;
+
+export const StepsCardDataSchema = z.object({
+  progressPct: z.number().min(0).max(100).optional(),
+  currentStep: z.number().int().min(0).optional(),
+  totalSteps: z.number().int().min(0).optional(),
+  steps: z.array(CardStepItemSchema).min(1),
+  footer: z.string().optional(),
+}).passthrough();
+export type StepsCardData = z.infer<typeof StepsCardDataSchema>;
+
+export const CalloutCardDataSchema = z.object({
+  tone: CardToneSchema.optional(),
+  badge: z.string().optional(),
+  body: z.string(),
+  facts: z.array(CardFactItemSchema).optional(),
+  tags: z.array(z.string()).optional(),
+  actionLabel: z.string().optional(),
+  actionUrl: z.string().optional(),
+}).passthrough();
+export type CalloutCardData = z.infer<typeof CalloutCardDataSchema>;
+
+export const BentoBlockSchema = z.union([
+  z.object({
+    type: z.literal('header'),
+    title: z.string(),
+    subtitle: z.string().optional(),
+    badge: z.string().optional(),
+    tone: CardToneSchema.optional(),
+  }).passthrough(),
+  z.object({
+    type: z.literal('metrics'),
+    items: z.array(CardMetricItemSchema),
+  }).passthrough(),
+  z.object({
+    type: z.literal('kv'),
+    items: z.array(CardFactItemSchema),
+  }).passthrough(),
+  z.object({
+    type: z.literal('list'),
+    items: z.array(CardBulletItemSchema),
+    ordered: z.boolean().optional(),
+  }).passthrough(),
+  z.object({
+    type: z.literal('callout'),
+    tone: CardToneSchema.optional(),
+    title: z.string().optional(),
+    body: z.string(),
+  }).passthrough(),
+  z.object({
+    type: z.literal('steps'),
+    items: z.array(CardStepItemSchema),
+  }).passthrough(),
+  z.object({
+    type: z.literal('tags'),
+    items: z.array(z.string()),
+  }).passthrough(),
+  z.object({
+    type: z.literal('text'),
+    content: z.string(),
+    muted: z.boolean().optional(),
+  }).passthrough(),
+  z.object({
+    type: z.literal('divider'),
+  }).passthrough(),
+  z.object({
+    type: z.literal('actions'),
+    items: z.array(CardActionItemSchema),
+  }).passthrough(),
+]);
+export type BentoBlock = z.infer<typeof BentoBlockSchema>;
+
+export const BentoCardDataSchema = z.object({
+  blocks: z.array(BentoBlockSchema).min(1),
+}).passthrough();
+export type BentoCardData = z.infer<typeof BentoCardDataSchema>;
+
+export const HtmlCardDataSchema = z.object({
+  title: z.string().optional(),
+  subtitle: z.string().optional(),
+  html: z.string(),
+  mode: z.enum(['static', 'interactive']).optional(),
+  interactive: z.boolean().optional(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  previewImagePath: z.string().optional(),
+  previewImageUrl: z.string().optional(),
+  previewWidth: z.number().int().positive().optional(),
+  previewHeight: z.number().int().positive().optional(),
+  snapshotEngine: z.string().optional(),
+  canvasId: z.string().optional(),
+  url: z.string().optional(),
+  status: z.string().optional(),
+}).passthrough();
+export type HtmlCardData = z.infer<typeof HtmlCardDataSchema>;
+
+export const DocumentCardDataSchema = z.object({
+  path: z.string(),
+  fileName: z.string(),
+  mimeType: z.string().optional(),
+  pageCount: z.number().int().nonnegative().optional(),
+  sizeBytes: z.number().int().nonnegative().optional(),
+  preset: z.string().optional(),
+  pageSize: z.string().optional(),
+  engine: z.string().optional(),
+  usedCjkFont: z.string().nullable().optional(),
+  excerpt: z.string().optional(),
+  highlights: z.array(z.string()).optional(),
+  caption: z.string().optional(),
+  url: z.string().optional(),
+  previewImagePath: z.string().optional(),
+  previewImageUrl: z.string().optional(),
+  previewWidth: z.number().int().positive().optional(),
+  previewHeight: z.number().int().positive().optional(),
+}).passthrough();
+export type DocumentCardData = z.infer<typeof DocumentCardDataSchema>;
 
 export const RichCardKindSchema = z.enum([
   'weather',
@@ -226,6 +439,13 @@ export const RichCardKindSchema = z.enum([
   'rental-cars',
   'draft-message',
   'mcp-app',
+  'summary',
+  'comparison',
+  'steps',
+  'callout',
+  'bento',
+  'html-card',
+  'document-card',
 ]);
 export type RichCardKind = z.infer<typeof RichCardKindSchema>;
 

@@ -359,7 +359,7 @@ export function adaptBasePromptForExecutionEnv(
   );
   out = out.replace(
     /- \*\*Rich outputs, plugins, web & host diagnostics\*\*:[^\n]*/,
-    '- **Rich outputs, plugins, web & host diagnostics**: Build interactive apps/reports with `canvas_create`/`canvas_update`, render structured data with `render_card`, produce vector PDFs with `render_pdf` (VMPrint), search/read docs with `WebSearch`/`WebFetch`/`doc_extract_text`/`search_transcripts`, inspect/manage installed plugins via `ListPlugins`/`ManagePlugin`' +
+    '- **Rich outputs, plugins, web & host diagnostics**: Build interactive apps/reports with `canvas_create`/`canvas_update`, render structured data with `render_card`, produce vector PDFs with `render_pdf` (built-in Oasis/VMPrint), search/read docs with `WebSearch`/`WebFetch`/`doc_extract_text`/`search_transcripts`, inspect/manage installed plugins via `ListPlugins`/`ManagePlugin`' +
       (permitsBuiltin(env, 'HostSystemInfo') ? ', and inspect safe host metadata via `HostSystemInfo`.' : '.'),
   );
   out = replaceMarkdownSection(
@@ -379,7 +379,7 @@ export function adaptBasePromptForExecutionEnv(
       '## 5. Execution environment (No-Box mode)',
       '- Server-side Cloud Computer (Box), shell, and remote filesystem tools are **disabled** on this Host (`boxMode=none`).',
       '- Do NOT attempt to invoke `box_*`, `await_shell`, `CopyToBox`, or `CopyFromBox` tools, and do NOT assume a cloud workspace, container shell, `boxd`, or `noVNC` exist.',
-      '- Fulfill requests directly using memory (`RecallMemory`, `UpdateMemory`), notes, `render_pdf` (in-process VMPrint), `canvas_create`, `render_card`, `WebSearch`/`WebFetch`, `doc_extract_text`, connected MCP apps, plugins, or paired Desktop computers (when connected).',
+      '- Fulfill requests directly using memory (`RecallMemory`, `UpdateMemory`), notes, `render_pdf` (built-in Oasis/VMPrint), `canvas_create`, `render_card`, `WebSearch`/`WebFetch`, `doc_extract_text`, connected MCP apps, plugins, or paired Desktop computers (when connected).',
     ].join('\n'),
   );
   out = replaceMarkdownSection(

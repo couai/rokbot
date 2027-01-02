@@ -126,13 +126,26 @@ async function raceWithAbort<T>(
   work: Promise<T>,
   signal: AbortSignal,
 ): Promise<{ aborted: true } | { aborted: false; value: T }> {
-  if (signal.aborted) return { aborted: true };
+  if (signal.aborted) {
+    work.catch(() => {});
+    return { aborted: true };
+  }
+  let aborted = false;
   let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
-      work.then((value) => ({ aborted: false as const, value })),
+      work.then(
+        (value) => ({ aborted: false as const, value }),
+        (err) => {
+          if (aborted) return { aborted: true as const };
+          throw err;
+        },
+      ),
       new Promise<{ aborted: true }>((resolve) => {
-        onAbort = () => resolve({ aborted: true });
+        onAbort = () => {
+          aborted = true;
+          resolve({ aborted: true });
+        };
         signal.addEventListener('abort', onAbort, { once: true });
       }),
     ]);
@@ -143,7 +156,7 @@ async function raceWithAbort<T>(
 
 export class MemoryExtractionController {
   private readonly inFlightExtract = new Map<string, Promise<MemoryExtractResult>>();
-  private readonly inFlightWorkerExtract = new Map<string, Promise<MemoryExtractResult>>();
+  private readonly inFlightWorkerExtract = new Map<string, Set<Promise<MemoryExtractResult>>>();
   private readonly inFlightDream = new Map<string, Promise<void>>();
   private readonly userScopeLocks = new Map<string, Promise<void>>();
   private readonly activeControllers = new Map<string, Set<AbortController>>();
@@ -219,6 +232,22 @@ export class MemoryExtractionController {
     }
   }
 
+  /**
+   * Record a failed dream attempt: persist `lastError` and arm the exponential backoff, but leave
+   * `lastDreamAtMs` / `itemsSinceDream` untouched so a later dream is not pushed out by
+   * `dreamIntervalHours` and the `dreamMinNewItems` threshold keeps working.
+   */
+  private noteDreamFailure(agentId: string, msg: string): void {
+    const prevFail = this.dreamBackoffByAgent.get(agentId)?.failures ?? 0;
+    const failures = Math.min(prevFail + 1, 6);
+    const delayMs = Math.min(6 * 60 * 60_000, 10 * 60_000 * Math.pow(2, failures - 1));
+    this.setBounded(this.dreamBackoffByAgent, agentId, { failures, nextRetryAtMs: Date.now() + delayMs });
+    if (this.isDbOpen() && this.deps.db.getAgentRecord(agentId)) {
+      this.deps.db.upsertMemoryExtractionCursor(agentId, { lastError: msg });
+    }
+    console.warn(`[memory] dream skipped for ${agentId}: ${msg}`);
+  }
+
   private matchesScopedKey(key: string, agentId: string): boolean {
     return key === agentId || key.startsWith(`${agentId}::`) || key.endsWith(`::${agentId}`);
   }
@@ -227,6 +256,81 @@ export class MemoryExtractionController {
     return transcriptAgentId && transcriptAgentId !== ownerAgentId
       ? `${transcriptAgentId}::${ownerAgentId}`
       : ownerAgentId;
+  }
+
+  /** Register an in-flight deferred promise before starting work so synchronous returns/throws release cleanly. */
+  private registerInFlight<T>(
+    register: (promise: Promise<T>) => () => void,
+    start: (release: () => void) => Promise<T>,
+  ): Promise<T> {
+    let resolveOuter!: (value: T) => void;
+    let rejectOuter!: (reason?: unknown) => void;
+    const promise = new Promise<T>((resolve, reject) => {
+      resolveOuter = resolve;
+      rejectOuter = reject;
+    });
+    const rawRelease = register(promise);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      rawRelease();
+    };
+    let started: Promise<T>;
+    try {
+      started = start(release);
+    } catch (err) {
+      release();
+      rejectOuter(err);
+      return promise;
+    }
+    started.then(resolveOuter, rejectOuter);
+    return promise;
+  }
+
+  private registerMapInFlight<T>(
+    map: Map<string, Promise<T>>,
+    key: string,
+    start: (release: () => void) => Promise<T>,
+  ): Promise<T> {
+    return this.registerInFlight(
+      (promise) => {
+        map.set(key, promise);
+        return () => {
+          if (map.get(key) === promise) {
+            map.delete(key);
+          }
+        };
+      },
+      start,
+    );
+  }
+
+  private registerSetInFlight<T>(
+    map: Map<string, Set<Promise<T>>>,
+    key: string,
+    start: (release: () => void, prior: Promise<T>[]) => Promise<T>,
+  ): Promise<T> {
+    const prior = [...(map.get(key) ?? [])];
+    return this.registerInFlight(
+      (promise) => {
+        let set = map.get(key);
+        if (!set) {
+          set = new Set<Promise<T>>();
+          map.set(key, set);
+        }
+        set.add(promise);
+        return () => {
+          const cur = map.get(key);
+          if (!cur) return;
+          cur.delete(promise);
+          if (cur.size === 0) {
+            map.delete(key);
+          }
+        };
+      },
+      (release) => start(release, prior),
+    );
   }
 
   private findInFlightForOwner(
@@ -242,7 +346,7 @@ export class MemoryExtractionController {
       }
     }
     if (includeWorker) {
-      const wp = this.inFlightWorkerExtract.get(ownerAgentId);
+      const wp = this.inFlightWorkerExtract.get(ownerAgentId)?.values().next().value;
       if (wp) return wp;
     }
     if (includeDream) {
@@ -943,8 +1047,7 @@ export class MemoryExtractionController {
     let timedOut = false;
     const isExpectedAbort = () => Boolean(opts.signal?.aborted || (ac.signal.aborted && !timedOut));
 
-    let promise: Promise<MemoryExtractResult> | undefined;
-    const run = async (): Promise<MemoryExtractResult> => {
+    return this.registerMapInFlight(this.inFlightExtract, extractKey, async (release) => {
       try {
         const cursor = this.deps.db.getMemoryExtractionCursor(extractKey);
         const delta = this.collectTranscriptDelta(
@@ -1038,13 +1141,17 @@ export class MemoryExtractionController {
             else opts.signal.addEventListener('abort', onOuterAbort, { once: true });
           }
           try {
-            rawReply = await this.deps.streamMemoryLlmFn({
-              agentId: ownerAgentId,
-              systemPrompt,
-              userPrompt,
-              signal: ac.signal,
-              fallbackToChatModel: cfg.fallbackToChatModel,
-            });
+            const llmOutcome = await raceWithAbort(
+              this.deps.streamMemoryLlmFn({
+                agentId: ownerAgentId,
+                systemPrompt,
+                userPrompt,
+                signal: ac.signal,
+                fallbackToChatModel: cfg.fallbackToChatModel,
+              }),
+              ac.signal,
+            );
+            rawReply = llmOutcome.aborted ? null : llmOutcome.value;
           } finally {
             clearTimeout(timeout);
             opts.signal?.removeEventListener('abort', onOuterAbort);
@@ -1058,6 +1165,7 @@ export class MemoryExtractionController {
           if (this.isDbOpen() && this.deps.db.getAgentRecord(ownerAgentId)) {
             this.deps.db.upsertMemoryExtractionCursor(extractKey, { lastError: '[memory] TimeoutError' });
           }
+          console.warn(`[memory] extractIncrementalForAgent timed out for key=${extractKey}`);
           return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: '[memory] TimeoutError' };
         }
 
@@ -1165,15 +1273,9 @@ export class MemoryExtractionController {
         return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: msg };
       } finally {
         untrack();
-        if (promise !== undefined && this.inFlightExtract.get(extractKey) === promise) {
-          this.inFlightExtract.delete(extractKey);
-        }
+        release();
       }
-    };
-
-    promise = run();
-    this.inFlightExtract.set(extractKey, promise);
-    return promise;
+    });
   }
 
   /**
@@ -1224,17 +1326,22 @@ export class MemoryExtractionController {
     }
 
     this.setBounded(this.lastActivityAt, params.agentId, Date.now());
-    const prevQueue = this.inFlightWorkerExtract.get(params.agentId);
     const ac = new AbortController();
     const untrack = this.trackController(params.agentId, ac);
     let timedOut = false;
     const isExpectedAbort = () => Boolean(params.signal?.aborted || (ac.signal.aborted && !timedOut));
+    const onOuterAbort = () =>
+      ac.abort(params.signal?.reason ?? new DOMException('worker memory extraction aborted', 'AbortError'));
+    if (params.signal) {
+      if (params.signal.aborted) onOuterAbort();
+      else params.signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
 
-    let promise: Promise<MemoryExtractResult> | undefined;
-    const run = async (): Promise<MemoryExtractResult> => {
+    return this.registerSetInFlight(this.inFlightWorkerExtract, params.agentId, async (release, priorWorkers) => {
       try {
-        if (prevQueue) {
-          await raceWithAbort(prevQueue.then(() => undefined, () => undefined), ac.signal);
+        for (const prior of priorWorkers) {
+          if (this.stopped || isExpectedAbort()) break;
+          await raceWithAbort(prior.then(() => undefined, () => undefined), ac.signal);
         }
         while (!this.stopped && !isExpectedAbort()) {
           const pending = this.findInFlightForOwner(params.agentId, {
@@ -1309,40 +1416,43 @@ export class MemoryExtractionController {
           ac.abort(new Error('worker memory extraction timeout'));
         }, 30_000);
         timeout.unref?.();
-        const onOuterAbort = () =>
-          ac.abort(params.signal?.reason ?? new DOMException('worker memory extraction aborted', 'AbortError'));
-        if (params.signal) {
-          if (params.signal.aborted) onOuterAbort();
-          else params.signal.addEventListener('abort', onOuterAbort, { once: true });
-        }
         let rawReply: string | null = null;
         try {
-          rawReply = await this.deps.streamMemoryLlmFn({
-            agentId: params.agentId,
-            systemPrompt,
-            userPrompt: userPromptLines.join('\n'),
-            signal: ac.signal,
-            fallbackToChatModel: cfg.fallbackToChatModel,
-          });
+          const llmOutcome = await raceWithAbort(
+            this.deps.streamMemoryLlmFn({
+              agentId: params.agentId,
+              systemPrompt,
+              userPrompt: userPromptLines.join('\n'),
+              signal: ac.signal,
+              fallbackToChatModel: cfg.fallbackToChatModel,
+            }),
+            ac.signal,
+          );
+          rawReply = llmOutcome.aborted ? null : llmOutcome.value;
         } finally {
           clearTimeout(timeout);
-          params.signal?.removeEventListener('abort', onOuterAbort);
         }
 
         if (this.stopped || isExpectedAbort() || ac.signal.aborted) {
+          const skippedReason =
+            this.stopped || isExpectedAbort() ? (this.stopped ? 'stopped' : 'aborted') : '[memory] TimeoutError';
+          if (skippedReason === '[memory] TimeoutError') {
+            console.warn(`[memory] noteWorkerSettled skipped (${skippedReason}) for agent=${params.agentId}`);
+          }
           return {
             ok: false,
             added: 0,
             superseded: 0,
             reinforced: 0,
             archived: 0,
-            skippedReason: this.stopped || isExpectedAbort() ? (this.stopped ? 'stopped' : 'aborted') : '[memory] TimeoutError',
+            skippedReason,
           };
         }
         if (!this.isDbOpen() || !this.deps.db.getAgentRecord(params.agentId)) {
           return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'agent_not_found' };
         }
         if (rawReply === null) {
+          console.warn(`[memory] noteWorkerSettled skipped (llm_unavailable_fallback) for agent=${params.agentId}`);
           return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'llm_unavailable_fallback' };
         }
 
@@ -1413,16 +1523,11 @@ export class MemoryExtractionController {
         console.warn(msg);
         return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: msg };
       } finally {
+        params.signal?.removeEventListener('abort', onOuterAbort);
         untrack();
-        if (promise !== undefined && this.inFlightWorkerExtract.get(params.agentId) === promise) {
-          this.inFlightWorkerExtract.delete(params.agentId);
-        }
+        release();
       }
-    };
-
-    promise = run();
-    this.inFlightWorkerExtract.set(params.agentId, promise);
-    return promise;
+    });
   }
 
   async flushBeforeCompaction(
@@ -1580,7 +1685,7 @@ export class MemoryExtractionController {
         this.findInFlightForOwner(agent.id, { includeExtract: true, includeWorker: true, includeDream: false })
       ) {
         if (!params.force) continue;
-        while (!this.stopped) {
+        while (!this.stopped && this.isDbOpen()) {
           const pending =
             this.inFlightDream.get(agent.id) ??
             this.findInFlightForOwner(agent.id, { includeExtract: true, includeWorker: true, includeDream: false });
@@ -1628,8 +1733,7 @@ export class MemoryExtractionController {
       const untrack = this.trackController(agent.id, ac);
       let timedOut = false;
 
-      let dreamPromise!: Promise<void>;
-      dreamPromise = (async () => {
+      await this.registerMapInFlight(this.inFlightDream, agent.id, async (release) => {
         try {
           const existingIds = new Set(combined.map((i) => i.id));
           const existingSnapshot = new Map(combined.map((i) => [i.id, i]));
@@ -1658,13 +1762,17 @@ export class MemoryExtractionController {
             }, 30_000);
             timeout.unref?.();
             try {
-              rawReply = await this.deps.streamMemoryLlmFn({
-                agentId: agent.id,
-                systemPrompt,
-                userPrompt,
-                signal: ac.signal,
-                fallbackToChatModel: cfg.fallbackToChatModel,
-              });
+              const llmOutcome = await raceWithAbort(
+                this.deps.streamMemoryLlmFn({
+                  agentId: agent.id,
+                  systemPrompt,
+                  userPrompt,
+                  signal: ac.signal,
+                  fallbackToChatModel: cfg.fallbackToChatModel,
+                }),
+                ac.signal,
+              );
+              rawReply = llmOutcome.aborted ? null : llmOutcome.value;
             } finally {
               clearTimeout(timeout);
             }
@@ -1723,6 +1831,17 @@ export class MemoryExtractionController {
               }
             }
 
+            // The memory LLM yielded nothing (timeout, no route / provider unavailable, abort).
+            // Treat it like the catch path below instead of a successful dream: committing
+            // `lastDreamAtMs` here pushes the next dream out by `dreamIntervalHours` and wipes
+            // `itemsSinceDream`, so consolidation silently stops for a day with no error trace.
+            if (rawReply === null && !this.deps.isDemoLlmMode()) {
+              this.noteDreamFailure(
+                agent.id,
+                timedOut ? '[memory] TimeoutError' : '[memory] llm_unavailable',
+              );
+              return false;
+            }
             this.dreamBackoffByAgent.delete(agent.id);
             this.deps.db.upsertMemoryExtractionCursor(agent.id, {
               lastDreamAtMs: Date.now(),
@@ -1750,22 +1869,12 @@ export class MemoryExtractionController {
             this.pruneAgent(agent.id);
             return;
           }
-          const msg = sanitizeMemoryWarning(err);
-          console.warn(msg);
-          const prevFail = this.dreamBackoffByAgent.get(agent.id)?.failures ?? 0;
-          const failures = Math.min(prevFail + 1, 6);
-          const delayMs = Math.min(6 * 60 * 60_000, 10 * 60_000 * Math.pow(2, failures - 1));
-          this.setBounded(this.dreamBackoffByAgent, agent.id, { failures, nextRetryAtMs: Date.now() + delayMs });
-          this.deps.db.upsertMemoryExtractionCursor(agent.id, { lastError: msg });
+          this.noteDreamFailure(agent.id, sanitizeMemoryWarning(err));
         } finally {
           untrack();
-          if (this.inFlightDream.get(agent.id) === dreamPromise) {
-            this.inFlightDream.delete(agent.id);
-          }
+          release();
         }
-      })();
-      this.inFlightDream.set(agent.id, dreamPromise);
-      await dreamPromise;
+      });
     }
 
     if (!this.stopped && !params.agentId && !params.userId) {
@@ -1775,7 +1884,12 @@ export class MemoryExtractionController {
         ...this.lastActivityAt.keys(),
         ...this.dreamBackoffByAgent.keys(),
       ])) {
-        if (!liveAgentIds.has(trackedId) && !this.inFlightExtract.has(trackedId) && !this.inFlightDream.has(trackedId)) {
+        if (
+          !liveAgentIds.has(trackedId) &&
+          !this.inFlightExtract.has(trackedId) &&
+          !this.inFlightWorkerExtract.has(trackedId) &&
+          !this.inFlightDream.has(trackedId)
+        ) {
           this.pruneAgent(trackedId);
         }
       }

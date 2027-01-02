@@ -18,6 +18,8 @@ import {
   getUserSuggestionsSettings,
   buildSmartSuggestions,
   buildSmartCompletion,
+  dedupeDiverseSuggestions,
+  normalizeCompletionSuffix,
   normalizeDeletableText,
   normalizeSuggestionQuotes,
   normalizeQuickPhrasesList,
@@ -27,8 +29,10 @@ import {
   buildSuggestionPromptMessages,
   buildCompletionPromptMessages,
   parseSuggestionArray,
+  type SuggestionGenSource,
   type LocalRouteContext,
 } from './helpers.js';
+import { getSuggestionScheduler, SuggestionSchedulerError } from './suggestion-scheduler.js';
 
 function resolveLowLatencySuggestionEffort(deps: LocalRouteContext['deps'], agentId: string): string | undefined {
   try {
@@ -51,7 +55,7 @@ function resolveLowLatencySuggestionEffort(deps: LocalRouteContext['deps'], agen
 }
 
 const sharedSuggestionMeta = new WeakMap<
-  Promise<{ aiSuggestions: string[]; source: 'model' | 'fallback' }>,
+  Promise<{ aiSuggestions: string[]; source: SuggestionGenSource }>,
   { ac: AbortController; listeners: number; prefetch: boolean }
 >();
 
@@ -80,9 +84,12 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     const agentRec = agentId ? deps.auth.assertAgentAccess(auth, agentId) : null;
     const requestId = typeof body.requestId === 'string' ? body.requestId : uuid();
     const lang = typeof body.locale === 'string' && body.locale.trim() ? body.locale.trim() : 'en';
+    const rawDraft = typeof body.draft === 'string' ? body.draft : typeof body.text === 'string' ? body.text : '';
+    const draft = rawDraft.trim();
+    const hasDraft = draft.length > 0;
     const quotes = normalizeSuggestionQuotes(body.quotes);
     const forceRefresh = body.refresh === true || body.force === true;
-    const allowStale = body.allowStale === true;
+    const allowStale = !hasDraft && body.allowStale === true;
     const excludeSuggestions = Array.isArray(body.excludeSuggestions)
       ? body.excludeSuggestions.map(String).map((s) => s.trim()).filter(Boolean).slice(0, 8)
       : [];
@@ -101,7 +108,8 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       `${extracted.lastDialogueDigest}\0${extracted.formattedTranscript}\0${quoteHash}`,
     ).slice(0, 16);
     const promptHash = hashSuggestionPrompt(cfg.effectiveAiPrompt);
-    const cacheKey = `${auth.user.id}:${agentId}:${lastEntryId}:${contextDigest}:${lang}:${promptHash}`;
+    const draftSuffix = hasDraft ? `:d:${sha256Hex(rawDraft).slice(0, 12)}` : '';
+    const cacheKey = `${auth.user.id}:${agentId}:${lastEntryId}:${contextDigest}:${lang}:${promptHash}${draftSuffix}`;
     const lastAgentKey = `${auth.user.id}:${agentId}:${lang}:${promptHash}`;
 
     // Short-circuit prefetch cache hits BEFORE charging member media quota or launching LLM calls.
@@ -116,59 +124,103 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     }
 
     enforceMemberMediaQuota(deps.db, auth, 'suggestions');
+    const isBusy = Boolean(agentRec && (agentRec.isRunning || agentRec.isComposingMessage));
     const hasRealModel = !deps.router.isDemoForced() && deps.router.hasRealConfiguredKey();
     const lowLatencyEffort = resolveLowLatencySuggestionEffort(deps, agentId);
+    const scheduler = getSuggestionScheduler(deps.router);
 
     const runSuggestionGeneration = async (
       excludes: string[],
       allowFallbackCache: boolean,
       genSignal: AbortSignal = ac.signal,
-    ): Promise<{ aiSuggestions: string[]; source: 'model' | 'fallback' }> => {
+    ): Promise<{ aiSuggestions: string[]; source: SuggestionGenSource }> => {
       let aiSuggestions: string[] = [];
-      let source: 'model' | 'fallback' = 'model';
+      let source: SuggestionGenSource = 'model';
+      let modelErrored = false;
+      let saturatedReason: SuggestionGenSource | null = null;
       if (hasRealModel) {
-        try {
-          let raw = '';
-          const messages = buildSuggestionPromptMessages({
-            lang,
-            agent: agentRec,
-            transcript: extracted.formattedTranscript,
-            quotes,
-            excludeSuggestions: excludes,
-            customPrompt: cfg.effectiveAiPrompt,
-          });
-          for await (const { event } of deps.router.streamWithFallback(
-            agentId || 'main',
-            {
-              messages,
-              maxOutputTokens: 320,
-              ...(lowLatencyEffort ? { effort: lowLatencyEffort } : {}),
-              signal: AbortSignal.any([AbortSignal.timeout(8000), genSignal]),
-            },
-            'suggestions',
-          )) {
-            if (event.type === 'discard-prefix-as-reasoning') raw = '';
-            else if (event.type === 'text') raw += event.delta;
+        if (hasDraft) {
+          const cap = deps.router.hasSidecarCapacity(agentId || 'main', 'suggestions');
+          if (!cap.ok) {
+            return { aiSuggestions: [], source: isBusy ? 'busy' : 'saturated' };
           }
-          aiSuggestions = parseSuggestionArray(stripThinkTagBlocks(raw));
-        } catch {
+        }
+        try {
+          const raw = await scheduler.run({
+            key: `${auth.user.id}:${agentId}:${hasDraft ? 'typing' : 'suggestions'}`,
+            signal: genSignal,
+            fn: async () => {
+              let out = '';
+              const messages = buildSuggestionPromptMessages({
+                lang,
+                agent: agentRec,
+                transcript: extracted.formattedTranscript,
+                quotes,
+                draft: hasDraft ? rawDraft : undefined,
+                excludeSuggestions: excludes,
+                customPrompt: cfg.effectiveAiPrompt,
+              });
+              const timeoutMs = hasDraft ? 4500 : 8000;
+              for await (const { event } of deps.router.streamWithFallback(
+                agentId || 'main',
+                {
+                  messages,
+                  maxOutputTokens: 320,
+                  ...(lowLatencyEffort ? { effort: lowLatencyEffort } : {}),
+                  metadata: {
+                    sidecar: true,
+                    lowPriority: true,
+                    agentId: agentId || 'main',
+                    scenario: 'suggestions',
+                  },
+                  signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), genSignal]),
+                },
+                'suggestions',
+              )) {
+                if (event.type === 'discard-prefix-as-reasoning') out = '';
+                else if (event.type === 'text') out += event.delta;
+              }
+              return out;
+            },
+          });
+          aiSuggestions = dedupeDiverseSuggestions(parseSuggestionArray(stripThinkTagBlocks(raw), 8), {
+            draft: hasDraft ? rawDraft : undefined,
+            exclude: excludes,
+            max: 3,
+          });
+        } catch (err) {
           aiSuggestions = [];
+          if (err instanceof SuggestionSchedulerError) {
+            if (err.reason !== 'aborted') {
+              saturatedReason = isBusy ? 'busy' : 'saturated';
+            }
+          } else {
+            modelErrored = true;
+          }
         }
       }
       if (genSignal.aborted) {
         return { aiSuggestions: [], source: 'fallback' };
       }
       if (aiSuggestions.length === 0) {
+        if (hasDraft) {
+          // For live typing drafts, never substitute fixed canned fallback strings.
+          source = saturatedReason ?? (!hasRealModel ? 'model-unavailable' : modelErrored ? 'model-error' : 'fallback');
+          return { aiSuggestions: [], source };
+        }
+        if (saturatedReason) {
+          return { aiSuggestions: [], source: saturatedReason };
+        }
         aiSuggestions = buildSmartSuggestions(lang, agentRec, extracted.plainContextText, quotes);
         source = hasRealModel ? 'fallback' : 'model';
       }
       if (source === 'model' || allowFallbackCache) {
         setSuggestionsCacheEntry(cacheKey, {
           aiSuggestions,
-          source,
+          source: source === 'model' ? 'model' : 'fallback',
         });
       }
-      if (source === 'model' && quotes.length === 0 && aiSuggestions.length > 0) {
+      if (!hasDraft && source === 'model' && quotes.length === 0 && aiSuggestions.length > 0) {
         setLastAgentSuggestionsEntry(lastAgentKey, {
           aiSuggestions,
           contextDigest,
@@ -233,7 +285,6 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       : [];
     const completionCandidates = cfg.enabled && cfg.learningEnabled ? habits.map((h) => h.text).slice(0, 60) : [];
 
-    const isBusy = Boolean(agentRec && (agentRec.isRunning || agentRec.isComposingMessage));
     let aiSuggestions: string[] = [];
     let source = 'disabled';
     let cached = false;
@@ -243,7 +294,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     try {
       if (!cfg.enabled) {
         source = 'disabled';
-      } else if (isBusy) {
+      } else if (isBusy && !hasDraft) {
         source = 'busy';
       } else if (cfg.aiEnabled) {
         const hit = getSuggestionsCacheEntry(cacheKey);
@@ -288,6 +339,18 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       return true;
     }
 
+    if (hasDraft && aiSuggestions.length > 0) {
+      aiSuggestions = dedupeDiverseSuggestions(aiSuggestions, {
+        draft: rawDraft,
+        exclude: [
+          ...excludeSuggestions,
+          ...phrases.map((p) => p.text),
+          ...frequentSuggestions,
+        ],
+        max: 3,
+      });
+    }
+
     const items = cfg.enabled
       ? [
           ...phrases.map((p) => ({ type: 'phrase' as const, id: p.id, text: p.text })),
@@ -299,6 +362,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     sendJson(res, 200, {
       enabled: cfg.enabled,
       aiEnabled: cfg.aiEnabled,
+      completionEnabled: cfg.completionEnabled,
       runningChipsEnabled: cfg.runningChipsEnabled,
       quickPhrases: cfg.enabled ? phrases : [],
       aiSuggestions,
@@ -318,6 +382,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       requestId,
       historyId: uuid(),
       contextDigest,
+      ...(hasDraft ? { draft: rawDraft } : {}),
     });
     return true;
   }
@@ -332,7 +397,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     try {
       const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
       const agentId = typeof body.agentId === 'string' ? body.agentId : '';
-      if (agentId) deps.auth.assertAgentAccess(auth, agentId);
+      const agentRec = agentId ? deps.auth.assertAgentAccess(auth, agentId) : null;
       const text = String(body.text ?? '');
       const lang = typeof body.locale === 'string' && body.locale.trim() ? body.locale.trim() : 'en';
       const cfg = getUserSuggestionsSettings(deps.db, auth.user.id);
@@ -365,56 +430,81 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
 
       const habits = cfg.learningEnabled ? deps.db.listSuggestionHabits(auth.user.id, agentId || undefined, 60) : [];
       const habitTexts = habits.map((h) => h.text);
-      let completion = '';
-      let source = '';
-      if (cfg.localCompletionEnabled) {
-        const lower = text.trim().toLowerCase();
-        for (const h of habitTexts) {
-          if (h.toLowerCase().startsWith(lower) && h.length > text.trim().length) {
-            const suffix = h.slice(text.trim().length);
-            if (suffix.trim()) {
+      const habitMatch = buildSmartCompletion(text, lang, habitTexts, cfg.localCompletionEnabled);
+      let completion = habitMatch.completion;
+      let source = completion ? habitMatch.source : '';
+
+      const isBusy = Boolean(agentRec && (agentRec.isRunning || agentRec.isComposingMessage));
+      const hasRealModel = !deps.router.isDemoForced() && deps.router.hasRealConfiguredKey();
+      const scheduler = getSuggestionScheduler(deps.router);
+
+      if (!completion && hasRealModel) {
+        const cap = deps.router.hasSidecarCapacity(agentId || 'main', 'suggestions');
+        if (!cap.ok) {
+          source = isBusy ? 'busy' : 'saturated';
+        } else {
+          const tail = agentId ? deps.db.getTranscriptTail(agentId, undefined, 16).entries : [];
+          const extracted = extractSuggestionContext(tail, body.recentMessages);
+          let modelErrored = false;
+          let saturatedSource: string | null = null;
+          try {
+            const raw = await scheduler.run({
+              key: `${auth.user.id}:${agentId}:complete`,
+              signal: ac.signal,
+              fn: async () => {
+                let out = '';
+                const sig = AbortSignal.any([ac.signal, AbortSignal.timeout(3500)]);
+                const compEffort = resolveLowLatencySuggestionEffort(deps, agentId);
+                for await (const { event } of deps.router.streamWithFallback(
+                  agentId || 'main',
+                  {
+                    messages: buildCompletionPromptMessages({
+                      lang,
+                      text,
+                      agent: agentRec,
+                      transcript: extracted.formattedTranscript,
+                      customPrompt: cfg.effectiveCompletionPrompt,
+                    }),
+                    maxOutputTokens: 120,
+                    ...(compEffort ? { effort: compEffort } : {}),
+                    metadata: {
+                      sidecar: true,
+                      lowPriority: true,
+                      agentId: agentId || 'main',
+                      scenario: 'suggestions',
+                    },
+                    signal: sig,
+                  },
+                  'suggestions',
+                )) {
+                  if (event.type === 'discard-prefix-as-reasoning') out = '';
+                  else if (event.type === 'text') out += event.delta;
+                }
+                return out;
+              },
+            });
+            const suffix = normalizeCompletionSuffix(text, stripThinkTagBlocks(raw));
+            if (suffix) {
               completion = suffix;
-              source = 'habit';
-              break;
+              source = 'model';
+            } else {
+              source = 'empty';
+            }
+          } catch (err) {
+            completion = '';
+            if (err instanceof SuggestionSchedulerError) {
+              saturatedSource = err.reason === 'aborted' ? 'aborted' : (isBusy ? 'busy' : 'saturated');
+            } else {
+              modelErrored = true;
             }
           }
-        }
-      }
-      if (!completion && !deps.router.isDemoForced() && deps.router.hasRealConfiguredKey()) {
-        try {
-          let raw = '';
-          const sig = AbortSignal.any([ac.signal, AbortSignal.timeout(4000)]);
-          const compEffort = resolveLowLatencySuggestionEffort(deps, agentId);
-          for await (const { event } of deps.router.streamWithFallback(
-            agentId || 'main',
-            {
-              messages: buildCompletionPromptMessages({
-                lang,
-                text,
-                customPrompt: cfg.effectiveCompletionPrompt,
-              }),
-              maxOutputTokens: 120,
-              ...(compEffort ? { effort: compEffort } : {}),
-              signal: sig,
-            },
-            'suggestions',
-          )) {
-            if (event.type === 'discard-prefix-as-reasoning') raw = '';
-            else if (event.type === 'text') raw += event.delta;
+          if (!completion) {
+            if (saturatedSource) source = saturatedSource;
+            else if (modelErrored) source = 'model-error';
           }
-          const suffix = stripThinkTagBlocks(raw).replace(/[\r\n]+/g, ' ').slice(0, 80);
-          if (suffix.trim() && isUserVoiceHabitCandidate(text.trim() + suffix)) {
-            completion = suffix;
-            source = 'model';
-          }
-        } catch {
-          completion = '';
         }
-      }
-      if (!completion) {
-        const fb = buildSmartCompletion(text, lang, habitTexts, cfg.localCompletionEnabled);
-        completion = fb.completion;
-        source = fb.source;
+      } else if (!completion && !hasRealModel) {
+        source = 'model-unavailable';
       }
       sendJson(res, 200, {
         enabled: true,

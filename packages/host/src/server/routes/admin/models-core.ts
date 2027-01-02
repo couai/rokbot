@@ -8,7 +8,9 @@ import {
   readBoundedResponseText,
 } from '../../../util/ssrf.js';
 import type { EffortLevel } from '@rokbot/protocol';
+import { defaultAutoCompactionThreshold } from '../../../kernel/compaction.js';
 import { resolveModelCapabilities } from '../../../kernel/providers/model-policy.js';
+import { resolveEffectiveContextWindow } from '../../../kernel/router-profiles.js';
 
 import { getModelsDevCatalogMeta, resolveModelReference, syncModelsDevCatalog } from '../../../kernel/model-pricing.js';
 
@@ -155,12 +157,15 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
       provider,
       syncedCatalogs,
     });
+    const caps = resolveModelCapabilities(modelId);
     sendJson(res, 200, {
       ok: true,
       model: modelId,
       pricing: ref.pricing ?? null,
       contextWindowTokens: ref.contextWindowTokens ?? null,
+      summaryThresholdTokens: ref.contextWindowTokens ? defaultAutoCompactionThreshold(ref.contextWindowTokens) : null,
       maxOutputTokens: ref.maxOutputTokens ?? null,
+      efforts: caps.efforts,
       source: ref.source ?? null,
     });
     return true;
@@ -782,18 +787,32 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
     const provider = rawCfg.providers.find((p) => p.id === providerId);
     if (!provider) throw notFound(`provider not found: ${providerId}`);
 
-    if (target === 'chat') {
+    if (target === 'chat' || target === 'decision') {
       let profileId = '';
-      const synced = deps.router.getSyncedCatalogV2()[providerId]?.models ?? [];
-      const meta = synced.find((m) => m.id === model);
+      const syncedCatalogs = deps.router.getSyncedCatalogV2();
+      const synced = syncedCatalogs[providerId]?.models ?? [];
+      const meta = synced.find((m) => m.id.toLowerCase() === model.toLowerCase());
+      if (target === 'decision') {
+        deps.router.addCustomCatalogModel(providerId, {
+          model,
+          modality: 'decision',
+          displayName: meta?.displayName || displayName,
+          enableProfile: false,
+        });
+      }
       deps.db.mutateModelConfig((cfg) => {
         let prof = cfg.profiles.find((pr) => pr.providerId === providerId && pr.model === model);
         if (!prof) {
-          const ctx = meta?.contextWindowTokens ?? 128_000;
+          const ctx = resolveEffectiveContextWindow({ model }, provider, {
+            dataDir: deps.db.dataDir,
+            syncedCatalogs,
+          });
           const inferredEfforts =
-            meta?.efforts && meta.efforts.length > 0
-              ? meta.efforts
-              : resolveModelCapabilities(model).efforts;
+            target === 'chat'
+              ? meta?.efforts && meta.efforts.length > 0
+                ? meta.efforts
+                : resolveModelCapabilities(model).efforts
+              : [];
           prof = {
             id: `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
             name: `${provider.name} · ${meta?.displayName || displayName}`,
@@ -803,77 +822,38 @@ export async function handleAdminModelsCoreRoutes(ctx: AdminRouteContext): Promi
               ? ['default', ...inferredEfforts.filter((e) => e !== 'default')]
               : ['default', 'low', 'medium', 'high']) as EffortLevel[],
             contextWindowTokens: ctx,
-            summaryThresholdTokens: Math.round(ctx * 0.75),
+            summaryThresholdTokens: defaultAutoCompactionThreshold(ctx),
           };
           cfg.profiles.push(prof);
         }
         profileId = prof.id;
-        cfg.defaultRoute = {
-          profileId: prof.id,
-          effort: cfg.defaultRoute?.effort ?? 'default',
-          fallbacks: cfg.defaultRoute?.fallbacks ?? [],
-        };
-        return { config: cfg };
-      });
-      const reloaded = deps.hotReloadConfig?.('models');
-      const modelResp = deps.router.getPublicResponse(true);
-      sendJson(res, 200, {
-        ok: true,
-        target: 'chat',
-        providerId,
-        model,
-        profileId,
-        config: modelResp.config,
-        pid: reloaded?.pid ?? process.pid,
-      });
-      return true;
-    }
-
-    if (target === 'decision') {
-      let profileId = '';
-      const synced = deps.router.getSyncedCatalogV2()[providerId]?.models ?? [];
-      const meta = synced.find((m) => m.id === model);
-      deps.router.addCustomCatalogModel(providerId, {
-        model,
-        modality: 'decision',
-        displayName: meta?.displayName || displayName,
-        enableProfile: false,
-      });
-      deps.db.mutateModelConfig((cfg) => {
-        let prof = cfg.profiles.find((pr) => pr.providerId === providerId && pr.model === model);
-        if (!prof) {
-          const ctx = meta?.contextWindowTokens ?? 128_000;
-          prof = {
-            id: `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-            name: `${provider.name} · ${meta?.displayName || displayName}`,
-            providerId,
-            model,
-            efforts: ['default', 'low', 'medium', 'high'],
-            contextWindowTokens: ctx,
-            summaryThresholdTokens: Math.round(ctx * 0.75),
-          };
-          cfg.profiles.push(prof);
-        }
-        profileId = prof.id;
-        cfg.scenarioRoutes = {
-          ...(cfg.scenarioRoutes ?? {}),
-          decisionGate: {
+        if (target === 'chat') {
+          cfg.defaultRoute = {
             profileId: prof.id,
-            effort: cfg.scenarioRoutes?.decisionGate?.effort ?? 'default',
-          },
-        };
+            effort: cfg.defaultRoute?.effort ?? 'default',
+            fallbacks: cfg.defaultRoute?.fallbacks ?? [],
+          };
+        } else {
+          cfg.scenarioRoutes = {
+            ...(cfg.scenarioRoutes ?? {}),
+            decisionGate: {
+              profileId: prof.id,
+              effort: cfg.scenarioRoutes?.decisionGate?.effort ?? 'default',
+            },
+          };
+        }
         return { config: cfg };
       });
       const reloaded = deps.hotReloadConfig?.('models');
       const modelResp = deps.router.getPublicResponse(true);
       sendJson(res, 200, {
         ok: true,
-        target: 'decision',
+        target,
         providerId,
         model,
         profileId,
         config: modelResp.config,
-        syncedCatalogs: deps.router.getSyncedCatalogV2(),
+        ...(target === 'decision' ? { syncedCatalogs: deps.router.getSyncedCatalogV2() } : {}),
         pid: reloaded?.pid ?? process.pid,
       });
       return true;

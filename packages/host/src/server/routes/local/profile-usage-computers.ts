@@ -8,6 +8,15 @@ import { CuaRelay } from '../../../kernel/cua-relay.js';
 import { getMcpServerForBus, getMcpServerForDb } from '../../../mcp/server.js';
 import { resolveLocalToolPermission } from '../../../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../../../storage/usage.js';
+import { queryTurnDiagnostics } from '../../../kernel/diagnostics/turn-telemetry.js';
+import {
+  buildProductionBenchTrends,
+  compareProductionBenchRuns,
+  listProductionBenchRuns,
+} from '../../../kernel/diagnostics/production-bench.js';
+import { listDiagnosticAlerts } from '../../../kernel/diagnostics/alerts.js';
+import { getPluginAndConnectorHealth } from '../../../kernel/diagnostics/health-errors.js';
+import { listDiagnosticReports } from '../../../kernel/diagnostics/reports.js';
 import { badRequest, forbidden, HttpError, notFound, parseCookies, readJson, sendJson } from '../../../util/http.js';
 import { sha256Hex } from '../../../util/ids.js';
 import {
@@ -311,6 +320,88 @@ export async function handleLocalProfileUsageComputersRoutes(ctx: LocalRouteCont
     }
 
     sendJson(res, 200, report);
+    return true;
+  }
+
+  if (pathname === '/local/diagnostics/turns' && method === 'GET') {
+    const requestedAgentId = url.searchParams.get('agentId')?.trim() || undefined;
+    if (requestedAgentId) {
+      deps.auth.assertAgentAccess(auth, requestedAgentId);
+    }
+    const scenario = url.searchParams.get('scenario')?.trim() || undefined;
+    const model = url.searchParams.get('model')?.trim() || undefined;
+    const range = url.searchParams.get('range') || '7d';
+    const nowMs = Date.now();
+    const sinceMs =
+      range === 'today'
+        ? nowMs - 24 * 3600_000
+        : range === '30d'
+          ? nowMs - 30 * 86_400_000
+          : range === 'all'
+            ? undefined
+            : nowMs - 7 * 86_400_000;
+    const limitRaw = Number(url.searchParams.get('limit') ?? '50');
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(100, Math.floor(limitRaw))) : 50;
+    const scopeAll = auth.user.role === 'admin' && url.searchParams.get('scope') === 'all';
+    const result = queryTurnDiagnostics(deps.db, {
+      agentId: requestedAgentId,
+      ...(scopeAll ? {} : { userId: auth.user.id }),
+      scenario,
+      model,
+      sinceMs,
+      limit,
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (pathname === '/local/diagnostics/bench' && method === 'GET') {
+    const scenario = url.searchParams.get('scenario')?.trim() || undefined;
+    const contextTier = url.searchParams.get('contextTier')?.trim() || undefined;
+    const model = url.searchParams.get('model')?.trim() || undefined;
+    const runs = listProductionBenchRuns(deps.db, {
+      scenario,
+      contextTier,
+      model,
+      limit: 100,
+    });
+    const versions = [...new Set(runs.map((r) => r.hostVersion))];
+    const models = [...new Set(runs.map((r) => r.model))];
+    const comparisons =
+      versions.length >= 2
+        ? compareProductionBenchRuns(
+            runs.filter((r) => r.hostVersion === versions[1]),
+            runs.filter((r) => r.hostVersion === versions[0]),
+          )
+        : models.length >= 2
+          ? compareProductionBenchRuns(
+              runs.filter((r) => r.model === models[1]),
+              runs.filter((r) => r.model === models[0]),
+            )
+          : [];
+    sendJson(res, 200, {
+      ok: true,
+      runs,
+      trends: buildProductionBenchTrends(runs),
+      comparisons,
+    });
+    return true;
+  }
+
+  if (pathname === '/local/diagnostics/health' && method === 'GET') {
+    const scopeAll = auth.user.role === 'admin' && url.searchParams.get('scope') === 'all';
+    const health = getPluginAndConnectorHealth(deps.db, {
+      ...(scopeAll ? { role: 'admin' as const } : { userId: auth.user.id, role: 'member' as const }),
+    });
+    const alerts = listDiagnosticAlerts(deps.db, {
+      ...(scopeAll ? { includeGlobal: true } : { userId: auth.user.id, includeGlobal: false }),
+      limit: 25,
+    });
+    const reports = listDiagnosticReports(deps.db, {
+      ...(scopeAll ? { includeGlobal: true } : { userId: auth.user.id, includeGlobal: false }),
+      limit: 10,
+    });
+    sendJson(res, 200, { ok: true, ...health, alerts, reports });
     return true;
   }
 

@@ -270,25 +270,29 @@ class ForegroundResumeRefresh776Test {
             )
             val stream = HostEventStream(context, client) { baseUrl }
             val repository = ChatRepository(context, api, stream, db)
-            repository.refreshHostId()
-            repository.openChat("bot-1")
+            try {
+                repository.refreshHostId()
+                repository.openChat("bot-1")
 
-            assertEquals(listOf("e1"), repository.chatState.value.entries.map { it.id })
+                assertEquals(listOf("e1"), repository.chatState.value.entries.map { it.id })
 
-            returnReply.set(true)
-            repository.onAppBackground()
-            val bgAtField = ChatRepository::class.java.getDeclaredField("backgroundedAtMs").apply { isAccessible = true }
-            bgAtField.setLong(repository, System.currentTimeMillis() - 45_000L)
-            repository.onAppForeground()
+                returnReply.set(true)
+                repository.onAppBackground()
+                val bgAtField = ChatRepository::class.java.getDeclaredField("backgroundedAtMs").apply { isAccessible = true }
+                bgAtField.setLong(repository, System.currentTimeMillis() - 45_000L)
+                repository.onAppForeground()
 
-            val beforeListCalls = listCalls.get()
-            val beforeTranscriptCalls = transcriptCalls.get()
-            repository.performForegroundResumeRefresh()
+                val beforeListCalls = listCalls.get()
+                val beforeTranscriptCalls = transcriptCalls.get()
+                repository.performForegroundResumeRefresh()
 
-            assertTrue("Expected refreshHomeFromHost to complete", listCalls.get() > beforeListCalls)
-            assertTrue("Expected refreshActiveChat to complete", transcriptCalls.get() > beforeTranscriptCalls)
-            assertEquals(listOf("e1", "e2"), repository.chatState.value.entries.map { it.id })
-            assertFalse(repository.homeState.value.isForegroundReconnecting)
+                assertTrue("Expected refreshHomeFromHost to complete", listCalls.get() > beforeListCalls)
+                assertTrue("Expected refreshActiveChat to complete", transcriptCalls.get() > beforeTranscriptCalls)
+                assertEquals(listOf("e1", "e2"), repository.chatState.value.entries.map { it.id })
+                assertFalse(repository.homeState.value.isForegroundReconnecting)
+            } finally {
+                repository.closeAndAwait()
+            }
         } finally {
             server.shutdown()
         }
@@ -345,30 +349,34 @@ class ForegroundResumeRefresh776Test {
             )
             val stream = HostEventStream(context, client) { baseUrl }
             val repository = ChatRepository(context, api, stream, db)
-            repository.refreshHostId()
-            repository.openChat("bot-1")
+            try {
+                repository.refreshHostId()
+                repository.openChat("bot-1")
 
-            // Simulate resume happening after FOREGROUND_OFFLINE_GRACE_MS has already elapsed.
-            val lastResumeField = ChatRepository::class.java.getDeclaredField("lastForegroundResumeAtMs").apply { isAccessible = true }
-            lastResumeField.setLong(repository, System.currentTimeMillis() - FOREGROUND_OFFLINE_GRACE_MS - 5_000L)
+                // Simulate resume happening after FOREGROUND_OFFLINE_GRACE_MS has already elapsed.
+                val lastResumeField = ChatRepository::class.java.getDeclaredField("lastForegroundResumeAtMs").apply { isAccessible = true }
+                lastResumeField.setLong(repository, System.currentTimeMillis() - FOREGROUND_OFFLINE_GRACE_MS - 5_000L)
 
-            repository.performForegroundResumeRefresh()
+                repository.performForegroundResumeRefresh()
 
-            val deadline = System.currentTimeMillis() + 5_000L
-            while (System.currentTimeMillis() < deadline &&
-                repository.chatState.value.entries.map { it.id } != listOf("e1", "e2")
-            ) {
-                delay(40L)
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (System.currentTimeMillis() < deadline &&
+                    repository.chatState.value.entries.map { it.id } != listOf("e1", "e2")
+                ) {
+                    delay(40L)
+                }
+
+                assertEquals(listOf("e1", "e2"), repository.chatState.value.entries.map { it.id })
+                assertTrue("Expected at least 3 transcript attempts (initial + fast 500ms retries)", windowAttempts.get() >= 3)
+
+                val stateDeadline = System.currentTimeMillis() + 2_000L
+                while (System.currentTimeMillis() < stateDeadline && repository.homeState.value.isForegroundReconnecting) {
+                    delay(25L)
+                }
+                assertFalse(repository.homeState.value.isForegroundReconnecting)
+            } finally {
+                repository.closeAndAwait()
             }
-
-            assertEquals(listOf("e1", "e2"), repository.chatState.value.entries.map { it.id })
-            assertTrue("Expected at least 3 transcript attempts (initial + fast 500ms retries)", windowAttempts.get() >= 3)
-
-            val stateDeadline = System.currentTimeMillis() + 2_000L
-            while (System.currentTimeMillis() < stateDeadline && repository.homeState.value.isForegroundReconnecting) {
-                delay(25L)
-            }
-            assertFalse(repository.homeState.value.isForegroundReconnecting)
         } finally {
             server.shutdown()
         }
@@ -421,35 +429,39 @@ class ForegroundResumeRefresh776Test {
             )
             val stream = HostEventStream(context, client) { baseUrl }
             val repository = ChatRepository(context, api, stream, db)
-            repository.refreshHostId()
-            repository.openChat("bot-1")
-            val openCallsBeforePush = openCalls.get()
+            try {
+                repository.refreshHostId()
+                repository.openChat("bot-1")
+                val openCallsBeforePush = openCalls.get()
 
-            AppContextHolder.setAgentCompletionPushListener { agentId ->
-                repository.onCompletionPushReceived(agentId)
+                AppContextHolder.setAgentCompletionPushListener { agentId ->
+                    repository.onCompletionPushReceived(agentId)
+                }
+                setAppForegroundCount(0)
+                repository.onAppBackground()
+
+                val pushPayload = JSONObject()
+                    .put("id", "notif-776-1")
+                    .put("type", "reply")
+                    .put("kind", "agent-done")
+                    .put("agentId", "bot-1")
+                    .put("title", "Bot 1")
+                    .put("body", "prefetched from push")
+                NotificationService.deliverIncoming(context, "dev-776", pushPayload, "notif-776-1", false)
+
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (System.currentTimeMillis() < deadline &&
+                    repository.chatState.value.entries.map { it.id } != listOf("e1", "e2")
+                ) {
+                    delay(30L)
+                }
+
+                assertEquals(listOf("e1", "e2"), repository.chatState.value.entries.map { it.id })
+                assertTrue("Expected read-only getAgentTranscriptWindow prefetch", readOnlyCalls.get() >= 1)
+                assertEquals("Push prefetch must not call openAgentWindowed", openCallsBeforePush, openCalls.get())
+            } finally {
+                repository.closeAndAwait()
             }
-            setAppForegroundCount(0)
-            repository.onAppBackground()
-
-            val pushPayload = JSONObject()
-                .put("id", "notif-776-1")
-                .put("type", "reply")
-                .put("kind", "agent-done")
-                .put("agentId", "bot-1")
-                .put("title", "Bot 1")
-                .put("body", "prefetched from push")
-            NotificationService.deliverIncoming(context, "dev-776", pushPayload, "notif-776-1", false)
-
-            val deadline = System.currentTimeMillis() + 5_000L
-            while (System.currentTimeMillis() < deadline &&
-                repository.chatState.value.entries.map { it.id } != listOf("e1", "e2")
-            ) {
-                delay(30L)
-            }
-
-            assertEquals(listOf("e1", "e2"), repository.chatState.value.entries.map { it.id })
-            assertTrue("Expected read-only getAgentTranscriptWindow prefetch", readOnlyCalls.get() >= 1)
-            assertEquals("Push prefetch must not call openAgentWindowed", openCallsBeforePush, openCalls.get())
         } finally {
             server.shutdown()
         }

@@ -81,7 +81,13 @@ struct Wave43MobileSecurityTests {
 
         // 3. External ?voice=1 deep link opens agent view + confirmation nudge without starting mic capture
         session.declineIncomingCall(try #require(session.activeIncomingCall))
-        try await Task.sleep(nanoseconds: 30_000_000)
+        for _ in 0..<100 {
+            if respondCalls.withLock({ $0.contains(where: { $0.contains("/local/voice/incoming/call-1/respond") }) }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(respondCalls.withLock { $0.contains(where: { $0.contains("/local/voice/incoming/call-1/respond") }) })
         respondCalls.withLock { $0.removeAll() }
 
         let voiceLink = URL(string: "rokbot://agent/bot-1?voice=1")!
@@ -108,7 +114,12 @@ struct Wave43MobileSecurityTests {
         let validToken = AppSessionViewModel.issueVerifiedIncomingCallAcceptToken(agentId: "bot-1", callId: "call-2")
         let notifAcceptLink = URL(string: "rokbot-local://agent/bot-1?voice=1&incomingCallId=call-2")!
         session.handleDeepLink(notifAcceptLink, verifiedNotificationActionToken: validToken)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        for _ in 0..<100 {
+            if respondCalls.withLock({ !$0.isEmpty }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         #expect(session.isVoiceCallPresented == true)
         #expect(session.voiceCallAgentId == "bot-1")
@@ -121,7 +132,12 @@ struct Wave43MobileSecurityTests {
         respondCalls.withLock { $0.removeAll() }
 
         session.handleDeepLink(notifAcceptLink, verifiedNotificationActionToken: validToken)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        for _ in 0..<100 {
+            if respondCalls.withLock({ !$0.isEmpty }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         #expect(session.isVoiceCallPresented == false)
         #expect(respondCalls.withLock { $0 }.isEmpty)

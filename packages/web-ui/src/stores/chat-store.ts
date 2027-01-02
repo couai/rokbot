@@ -1312,6 +1312,7 @@ function commitEntriesState(
   const nextBeforeSeq = { ...(patch.nextBeforeSeqByAgent ?? cur.nextBeforeSeqByAgent) };
   const nextLoadingInitial = { ...(patch.loadingInitialByAgent ?? cur.loadingInitialByAgent) };
   const nextUnread = { ...(patch.unreadDividerEntryIdByAgent ?? cur.unreadDividerEntryIdByAgent) };
+  const nextOlderError = { ...(patch.olderErrorByAgent ?? cur.olderErrorByAgent) };
 
   for (const id of evictedIds) {
     if (pendingTailPersistAgents.delete(id)) {
@@ -1323,6 +1324,7 @@ function commitEntriesState(
     delete nextBeforeSeq[id];
     delete nextLoadingInitial[id];
     delete nextUnread[id];
+    delete nextOlderError[id];
     entriesLruSet.delete(id);
     lastPrefetchedAtByAgent.delete(id);
     entryRevByAgent.delete(id);
@@ -1335,6 +1337,7 @@ function commitEntriesState(
     nextBeforeSeqByAgent: nextBeforeSeq,
     loadingInitialByAgent: nextLoadingInitial,
     unreadDividerEntryIdByAgent: nextUnread,
+    olderErrorByAgent: nextOlderError,
   };
 }
 
@@ -1537,6 +1540,7 @@ interface ChatState {
   loadingInitialByAgent: Record<string, boolean>;
   openingWindowByAgent: Record<string, boolean>;
   loadingOlderByAgent: Record<string, boolean>;
+  olderErrorByAgent: Record<string, string | null>;
   unreadDividerEntryIdByAgent: Record<string, string | null>;
   optimisticByAgent: Record<string, OptimisticMessage[]>;
   userSentSeqByAgent: Record<string, number>;
@@ -1551,7 +1555,11 @@ interface ChatState {
   openChat: (agentId: string) => Promise<void>;
   refreshTail: (agentId: string) => Promise<void>;
   loadOlder: (agentId: string) => Promise<void>;
-  applyTranscriptSnapshot: (agentId: string, entries: TolerantTranscriptEntry[]) => void;
+  applyTranscriptSnapshot: (
+    agentId: string,
+    entries: TolerantTranscriptEntry[],
+    nextBeforeSeq?: number | null,
+  ) => void;
   applySendPromptEntries: (agentId: string, rawEntries: readonly unknown[] | null | undefined) => void;
   applyTranscriptRemoved: (agentId: string, entryIds: string[]) => void;
   queueStreamingEntry: (agentId: string, type: 'appended' | 'updated', entry: TolerantTranscriptEntry) => void;
@@ -1767,6 +1775,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   loadingInitialByAgent: {},
   openingWindowByAgent: {},
   loadingOlderByAgent: {},
+  olderErrorByAgent: {},
   unreadDividerEntryIdByAgent: {},
   optimisticByAgent: {},
   userSentSeqByAgent: {},
@@ -2284,8 +2293,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   loadOlder: async (agentId) => {
-    const beforeSeq = get().nextBeforeSeqByAgent[agentId];
-    if (beforeSeq == null || get().loadingOlderByAgent[agentId]) return;
+    const initialBeforeSeq = get().nextBeforeSeqByAgent[agentId];
+    if (initialBeforeSeq == null || get().loadingOlderByAgent[agentId]) return;
 
     const capturedGeneration = chatRuntimeGeneration;
     const capturedEpoch = transcriptEpochByAgent.get(agentId) ?? 0;
@@ -2293,14 +2302,59 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     set((s) => ({
       loadingOlderByAgent: { ...s.loadingOlderByAgent, [agentId]: true },
+      olderErrorByAgent: { ...s.olderErrorByAgent, [agentId]: null },
     }));
 
     try {
-      const res = await api.getAgentTranscriptWindow({
-        id: agentId,
-        beforeSeq,
-        limit: 120,
-      });
+      const existingSnapshot = get().entriesByAgent[agentId] ?? [];
+      const knownKeys = new Set<string>(existingSnapshot.map((e) => deriveTranscriptEntryKey(e)));
+      const collectedOlder: TolerantTranscriptEntry[] = [];
+      let cursor: number | null = initialBeforeSeq;
+      let hops = 0;
+      const MAX_EMPTY_PAGE_HOPS = 5;
+
+      while (cursor !== null && hops < MAX_EMPTY_PAGE_HOPS) {
+        hops += 1;
+        const res = await api.getAgentTranscriptWindow({
+          id: agentId,
+          beforeSeq: cursor,
+          limit: 120,
+        });
+        if (
+          chatRuntimeGeneration !== capturedGeneration ||
+          (transcriptEpochByAgent.get(agentId) ?? 0) !== capturedEpoch ||
+          (useSessionStore.getState().activeAccount?.id ?? null) !== capturedAccountId
+        ) {
+          return;
+        }
+        const candidateNext: number | null =
+          typeof res.nextBeforeSeq === 'number' &&
+          Number.isFinite(res.nextBeforeSeq) &&
+          res.nextBeforeSeq < cursor
+            ? res.nextBeforeSeq
+            : null;
+        if (res.entries.length > 0) {
+          collectedOlder.push(...res.entries);
+        }
+        const normPage = normaliseTranscript(res.entries).filter(
+          (e) => !HIDDEN_TRANSCRIPT_KINDS.has(e.kind as string),
+        );
+        let addedVisible = false;
+        for (const item of normPage) {
+          const k = deriveTranscriptEntryKey(item);
+          if (!knownKeys.has(k)) {
+            knownKeys.add(k);
+            if (isEntryRenderable(item)) {
+              addedVisible = true;
+            }
+          }
+        }
+        cursor = candidateNext;
+        if (addedVisible || cursor === null || res.entries.length === 0) {
+          break;
+        }
+      }
+
       if (
         chatRuntimeGeneration !== capturedGeneration ||
         (transcriptEpochByAgent.get(agentId) ?? 0) !== capturedEpoch ||
@@ -2308,6 +2362,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ) {
         return;
       }
+
       set((s) => {
         if (
           chatRuntimeGeneration !== capturedGeneration ||
@@ -2317,20 +2372,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return s;
         }
         const existing = s.entriesByAgent[agentId] ?? [];
-        const merged = mergeTranscriptEntries(existing, res.entries, 'prepend');
-        const nextBefore =
-          res.entries.length === 0 ||
-          res.nextBeforeSeq === beforeSeq ||
-          merged.length <= existing.length
-            ? null
-            : (res.nextBeforeSeq ?? null);
+        const merged = mergeTranscriptEntries(existing, collectedOlder, 'prepend');
         return {
           entriesByAgent: { ...s.entriesByAgent, [agentId]: merged },
-          nextBeforeSeqByAgent: { ...s.nextBeforeSeqByAgent, [agentId]: nextBefore },
+          nextBeforeSeqByAgent: { ...s.nextBeforeSeqByAgent, [agentId]: cursor },
           loadingOlderByAgent: { ...s.loadingOlderByAgent, [agentId]: false },
+          olderErrorByAgent: { ...s.olderErrorByAgent, [agentId]: null },
         };
       });
-    } catch {
+    } catch (err) {
       if (
         chatRuntimeGeneration !== capturedGeneration ||
         (transcriptEpochByAgent.get(agentId) ?? 0) !== capturedEpoch ||
@@ -2338,13 +2388,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ) {
         return;
       }
+      const message = err instanceof Error && err.message.trim()
+        ? err.message
+        : 'Failed to load older messages';
       set((s) => ({
         loadingOlderByAgent: { ...s.loadingOlderByAgent, [agentId]: false },
+        olderErrorByAgent: { ...s.olderErrorByAgent, [agentId]: message },
       }));
     }
   },
 
-  applyTranscriptSnapshot: (agentId, rawEntries) => {
+  applyTranscriptSnapshot: (agentId, rawEntries, snapshotNextBeforeSeq) => {
     flushDeltaBuffer();
     const entries = normaliseTranscript(rawEntries).filter(
       (e) => !HIDDEN_TRANSCRIPT_KINDS.has(e.kind as string),
@@ -2371,10 +2425,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const nextOpt = prevOpt.filter(
         (o) => !serverEntries.some((e) => shouldReconcileOptimisticMessage(o, e)),
       );
+      const nextBeforeUpdate =
+        entries.length === 0
+          ? null
+          : snapshotNextBeforeSeq !== undefined
+            ? snapshotNextBeforeSeq
+            : s.nextBeforeSeqByAgent[agentId];
       return commitEntriesState(
         s,
         {
           entriesByAgent: { ...s.entriesByAgent, [agentId]: entries },
+          ...(nextBeforeUpdate !== undefined
+            ? {
+                nextBeforeSeqByAgent: {
+                  ...s.nextBeforeSeqByAgent,
+                  [agentId]: nextBeforeUpdate,
+                },
+              }
+            : {}),
+          ...(entries.length === 0
+            ? {
+                olderErrorByAgent: { ...s.olderErrorByAgent, [agentId]: null },
+              }
+            : {}),
           optimisticByAgent: {
             ...s.optimisticByAgent,
             [agentId]: nextOpt,
@@ -2705,6 +2778,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         entriesByAgent: { ...s.entriesByAgent, [agentId]: [] },
         nextBeforeSeqByAgent: { ...s.nextBeforeSeqByAgent, [agentId]: null },
         loadingOlderByAgent: { ...s.loadingOlderByAgent, [agentId]: false },
+        olderErrorByAgent: { ...s.olderErrorByAgent, [agentId]: null },
         optimisticByAgent: { ...s.optimisticByAgent, [agentId]: [] },
         unreadDividerEntryIdByAgent: { ...s.unreadDividerEntryIdByAgent, [agentId]: null },
       }));

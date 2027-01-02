@@ -7,7 +7,7 @@ import type {
   ToolCallTranscriptEntry,
   ToolResultTranscriptEntry,
 } from '@rokbot/protocol';
-import { bi, formatChatDividerTime } from '@/lib/i18n';
+import { bi, formatChatDividerTime, type Lang } from '@/lib/i18n';
 import {
   canMergeConsecutiveImageEntries,
   extractMediaEntryAttachmentsWithCaptions,
@@ -55,6 +55,10 @@ export type VirtuosoRowItem =
 
 interface TranscriptVirtuosoContext {
   loadingOlder: boolean;
+  olderError: string | null;
+  hasMoreBefore: boolean;
+  lang: Lang;
+  onRetryLoadOlder?: () => void;
   suggestionsVisible: boolean;
   compact?: boolean;
 }
@@ -74,6 +78,19 @@ const TranscriptVirtuosoHeader: React.FC<{ context?: TranscriptVirtuosoContext }
     {context?.loadingOlder && (
       <div className="py-3 flex justify-center">
         <Loader2 className="w-4 h-4 animate-spin text-[var(--rok-text-muted)]" />
+      </div>
+    )}
+    {!context?.loadingOlder && context?.olderError && context?.hasMoreBefore && (
+      <div className="py-2 flex justify-center">
+        <button
+          type="button"
+          data-testid="chat-load-older-retry"
+          onClick={() => context.onRetryLoadOlder?.()}
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[12px] font-medium bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border)] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] cursor-pointer"
+        >
+          <RefreshCw className="w-3 h-3" />
+          <span>{bi('加载更早记录失败 · 点击重试', 'Failed to load older · Tap to retry', context.lang)}</span>
+        </button>
       </div>
     )}
   </div>
@@ -767,6 +784,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
   const loadingInitial = useChatStore((s) => s.loadingInitialByAgent[agentId] ?? false);
   const openingWindow = useChatStore((s) => s.openingWindowByAgent[agentId] ?? false);
   const loadingOlder = useChatStore((s) => s.loadingOlderByAgent[agentId] ?? false);
+  const olderError = useChatStore((s) => s.olderErrorByAgent[agentId] ?? null);
   const unreadDividerEntryId = useChatStore((s) => s.unreadDividerEntryIdByAgent[agentId] ?? null);
   const optimistic = useChatStore((s) => s.optimisticByAgent[agentId] ?? EMPTY_OPTIMISTIC);
   const userSentSeq = useChatStore((s) => s.userSentSeqByAgent[agentId] ?? 0);
@@ -1339,6 +1357,8 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
   nextBeforeSeqRef.current = nextBeforeSeq;
   const loadingOlderRef = useRef(loadingOlder);
   loadingOlderRef.current = loadingOlder;
+  const olderErrorRef = useRef(olderError);
+  olderErrorRef.current = olderError;
 
   const handleComputeItemKey = useCallback(
     (virtIdx: number, item: VirtuosoRowItem) =>
@@ -1385,7 +1405,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
   );
 
   const handleStartReached = useCallback(() => {
-    if (nextBeforeSeqRef.current !== null && !loadingOlderRef.current) {
+    if (nextBeforeSeqRef.current !== null && !loadingOlderRef.current && !olderErrorRef.current) {
       void loadOlder(agentId);
     }
   }, [agentId, loadOlder]);
@@ -1798,12 +1818,13 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       transcriptRows.length === 0 &&
       nextBeforeSeq !== null &&
       !loadingOlder &&
+      !olderError &&
       autoBackfillRef.current.count < 6
     ) {
       autoBackfillRef.current.count += 1;
       void loadOlder(agentId);
     }
-  }, [isActive, agentId, entries.length, transcriptRows.length, nextBeforeSeq, loadingOlder, loadOlder]);
+  }, [isActive, agentId, entries.length, transcriptRows.length, nextBeforeSeq, loadingOlder, olderError, loadOlder]);
 
   // Force-scroll immediately on user send even if scrolled up, clean monotonic settle (zero double-bounce)
   useLayoutEffect(() => {
@@ -2308,7 +2329,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       return () => clearTimeout(fallbackTimer);
     }
 
-    if (nextBeforeSeq !== null && !loadingOlder) {
+    if (nextBeforeSeq !== null && !loadingOlder && !olderError) {
       if (jumpLoadAttemptsRef.current.targetId !== pendingJumpEntryId) {
         jumpLoadAttemptsRef.current = { targetId: pendingJumpEntryId, count: 0 };
       }
@@ -2319,7 +2340,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
         jumpLoadAttemptsRef.current = { targetId: null, count: 0 };
         setPendingJumpEntryId(null);
       }
-    } else if (nextBeforeSeq === null && !loadingOlder) {
+    } else if ((nextBeforeSeq === null || olderError) && !loadingOlder) {
       jumpLoadAttemptsRef.current = { targetId: null, count: 0 };
       setPendingJumpEntryId(null);
     }
@@ -2336,6 +2357,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     loadingInitial,
     openingWindow,
     loadingOlder,
+    olderError,
     nextBeforeSeq,
     loadOlder,
     agentId,
@@ -2378,9 +2400,21 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     [executeJumpToRow, expandTopicDivider, setPendingJumpEntryId],
   );
 
+  const handleRetryLoadOlder = useCallback(() => {
+    void loadOlder(agentId);
+  }, [agentId, loadOlder]);
+
   const virtuosoContext = useMemo<TranscriptVirtuosoContext>(
-    () => ({ loadingOlder, suggestionsVisible: composerSuggestionsVisible, compact }),
-    [loadingOlder, composerSuggestionsVisible, compact],
+    () => ({
+      loadingOlder,
+      olderError,
+      hasMoreBefore: nextBeforeSeq !== null,
+      lang,
+      onRetryLoadOlder: handleRetryLoadOlder,
+      suggestionsVisible: composerSuggestionsVisible,
+      compact,
+    }),
+    [loadingOlder, olderError, nextBeforeSeq, lang, handleRetryLoadOlder, composerSuggestionsVisible, compact],
   );
 
   const listTestId = isActive ? 'transcript-list' : `transcript-list-cached-${agentId}`;

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ToolCall } from '../src/kernel/providers/types.js';
 import { TurnDelivery } from '../src/kernel/turn-delivery.js';
+import { createInFlightKickoffGuard } from '../src/kernel/turn-kickoff.js';
 import { WorkerCompletion } from '../src/kernel/worker-completion.js';
 import { createWorkerToolStep, isWorkerBookkeepingTool } from '../src/kernel/worker/execution.js';
 import { WorkerSession } from '../src/kernel/worker/lifecycle.js';
@@ -21,6 +22,7 @@ afterEach(async () => {
   delete process.env.ROKBOT_AUTO_BG_TURN_STEPS;
   delete process.env.ROKBOT_AUTO_BG_TURN_MIN_ELAPSED_MS;
   delete process.env.ROKBOT_AUTO_BG_TURN_MS;
+  delete process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS;
   vi.restoreAllMocks();
   await Promise.allSettled(
     servers.splice(0).map(async (s) => {
@@ -302,6 +304,153 @@ describe('Issue #811: eliminate duplicate assistant replies after auto-handoff &
       .entries.filter((e) => e.kind === 'send-message')
       .map((e) => String((e as { message?: { content?: string } }).message?.content ?? ''));
     expect(replies).toEqual(['DIRECT_ANSWER_WITHOUT_END_TURN']);
+  });
+
+  it('shouldEmitBeforeHandoff honors explicit ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS, yieldRequested, and tool/3s thresholds', () => {
+    const { server } = createTestServer();
+    const bot = server.db.listAllAgentRecords()[0]!;
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2027-01-02T12:00:00.000Z'));
+      const delivery = new TurnDelivery(server.kernel.turns, bot.id, false);
+      const guard = createInFlightKickoffGuard(
+        { db: server.db, bus: server.bus },
+        {
+          convId: bot.id,
+          ownerUserId: bot.ownerUserId,
+          requestId: 'req-handoff-grace',
+          delivery,
+          isGroup: false,
+          isHiddenTurn: false,
+          isDemoLlmMode: () => false,
+          getTargetUserPrompt: () => '读取 a.txt',
+        },
+      );
+
+      // 1. Default (unset env): fast 1-step turn at 200ms with 5ms tool wait must NOT emit
+      guard.armForToolBatch([makeToolCall('box_read_file', 'tc-fast', { path: 'a.txt' })], 0);
+      vi.advanceTimersByTime(5);
+      guard.cancel();
+      vi.advanceTimersByTime(195);
+      expect(guard.shouldEmitBeforeHandoff(false)).toBe(false);
+      // Yielded interjection ALWAYS emits
+      expect(guard.shouldEmitBeforeHandoff(true)).toBe(true);
+
+      // 2. Explicit large grace (5000ms) must NOT be bypassed at 200ms
+      process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS = '5000';
+      expect(guard.shouldEmitBeforeHandoff(false)).toBe(false);
+
+      // 3. Explicit small grace (20ms) emits once elapsed
+      process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS = '20';
+      expect(guard.shouldEmitBeforeHandoff(false)).toBe(true);
+
+      // 4. Default (unset env) emits once turn elapsed reaches 3000ms
+      delete process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS;
+      vi.advanceTimersByTime(2_800);
+      expect(guard.shouldEmitBeforeHandoff(false)).toBe(true);
+      guard.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not emit spurious kickoff-* duplicate on fast-tool auto-handoff when Step 0 LLM latency exceeds 150ms', async () => {
+    process.env.ROKBOT_AUTO_BG_TURN_STEPS = '1';
+    process.env.ROKBOT_AUTO_BG_TURN_MIN_ELAPSED_MS = '0';
+
+    let wakeupCalls = 0;
+    const mock = await startMockOpenAi(async (body, _idx, res) => {
+      const s = JSON.stringify(body.messages);
+      if (s.includes('[A background task just completed]')) {
+        wakeupCalls += 1;
+        writeSseText(res, 'REDUNDANT_PARENT_REPLY');
+        return;
+      }
+      if (!s.includes('tc_slow_llm_step1')) {
+        // Simulate CI/network Step 0 LLM latency (>150ms and >250ms) before returning a fast tool call
+        await new Promise((r) => setTimeout(r, 260));
+        writeSseToolCalls(res, [{ id: 'tc_slow_llm_step1', name: 'box_read_file', arguments: { path: 'a.txt' } }]);
+        return;
+      }
+      if (!s.includes('tc_slow_llm_stu')) {
+        writeSseToolCalls(res, [
+          {
+            id: 'tc_slow_llm_stu',
+            name: 'SendToUser',
+            arguments: { content: 'DIRECT_ANSWER_WITHOUT_END_TURN' },
+          },
+        ]);
+        return;
+      }
+      writeSseText(res, 'Internal closing summary: already delivered.');
+    });
+
+    const { server, admin } = createTestServer();
+    configureModel(server, mock.url);
+    const bot = server.db.listAllAgentRecords()[0]!;
+
+    server.kernel.sendPrompt({ agentId: bot.id, userId: admin.id, clientNonce: 'n-slow-llm-1', prompt: '读取 a.txt 并直接告诉我' });
+    await server.kernel.drainAgent(bot.id);
+    for (const w of server.kernel.listSubagents(bot.id).filter((s) => s.status === 'running')) {
+      await server.kernel.awaitSubagent(w.id, 5_000, bot.id);
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    await server.kernel.drainAgent(bot.id);
+
+    expect(wakeupCalls).toBe(0);
+    const replies = server.db
+      .getTranscriptTail(bot.id, undefined, 20)
+      .entries.filter((e) => e.kind === 'send-message')
+      .map((e) => String((e as { message?: { content?: string } }).message?.content ?? ''));
+    expect(replies).toEqual(['DIRECT_ANSWER_WITHOUT_END_TURN']);
+  });
+
+  it('shouldEmitBeforeHandoff honors explicit ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS, yieldRequested, and tool/3s thresholds', () => {
+    const { server } = createTestServer();
+    const bot = server.db.listAllAgentRecords()[0]!;
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2027-01-02T12:00:00.000Z'));
+      const delivery = new TurnDelivery(server.kernel.turns, bot.id, false);
+      const guard = createInFlightKickoffGuard(
+        { db: server.db, bus: server.bus },
+        {
+          convId: bot.id,
+          ownerUserId: bot.ownerUserId,
+          requestId: 'req-handoff-grace',
+          delivery,
+          isGroup: false,
+          isHiddenTurn: false,
+          isDemoLlmMode: () => false,
+          getTargetUserPrompt: () => '读取 a.txt',
+        },
+      );
+
+      // 1. Default (unset env): fast 1-step turn at 200ms with 5ms tool wait must NOT emit
+      guard.armForToolBatch([makeToolCall('box_read_file', 'tc-fast', { path: 'a.txt' })], 0);
+      vi.advanceTimersByTime(5);
+      guard.cancel();
+      vi.advanceTimersByTime(195);
+      expect(guard.shouldEmitBeforeHandoff(false)).toBe(false);
+      // Yielded interjection ALWAYS emits
+      expect(guard.shouldEmitBeforeHandoff(true)).toBe(true);
+
+      // 2. Explicit large grace (5000ms) must NOT be bypassed at 200ms
+      process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS = '5000';
+      expect(guard.shouldEmitBeforeHandoff(false)).toBe(false);
+
+      // 3. Explicit small grace (20ms) emits once elapsed
+      process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS = '20';
+      expect(guard.shouldEmitBeforeHandoff(false)).toBe(true);
+
+      // 4. Default (unset env) emits once turn elapsed reaches 3000ms
+      delete process.env.ROKBOT_PRE_TOOL_KICKOFF_GRACE_MS;
+      vi.advanceTimersByTime(2_800);
+      expect(guard.shouldEmitBeforeHandoff(false)).toBe(true);
+      guard.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not reset deliveredToUser/endAfterSendToUser on bookkeeping tools (ManageMemory, send_file, box_send_file) and supports camelCase endTurn', async () => {

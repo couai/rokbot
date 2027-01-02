@@ -1,4 +1,5 @@
 import type { ContextRebuildReason } from './context-planner.js';
+import type { BlockFingerprints } from './diagnostics/prefix-attribution.js';
 import type { ForkPrefixParityResult } from './engine/fork-prefix.js';
 
 export type PrefixCacheStatus =
@@ -67,6 +68,7 @@ export interface RequestFingerprint {
   /** Full provider-selected messages, distinct from the planner's normalized source keys. */
   messageDigests: readonly string[];
   compactionSeq: number;
+  blockFingerprints?: BlockFingerprints;
   committedAtMs?: number;
   inputTokens?: number;
   cacheActive?: boolean;

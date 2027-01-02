@@ -152,6 +152,36 @@ function report(
 }
 
 describe('usage performance and parity', () => {
+  it('reports TTFT tails with the existing P50 rank and no invented cache coverage', () => {
+    const db = makeDb();
+    const now = Date.now();
+    for (let i = 0; i < 100; i++) {
+      insertEvent(db, { id: `sample-${i}`, model: 'test', createdAtMs: now - i, ttftMs: i, input: 1 });
+    }
+    insertLedger(db, { id: 'old', model: 'test', createdAtMs: now - 200, input: 900, cacheRead: 800 });
+    insertEvent(db, { id: 'invalid', model: 'test', createdAtMs: now - 300, ttftMs: -1 });
+    insertEvent(db, { id: 'prior', model: 'test', createdAtMs: now - 8 * 86_400_000, ttftMs: 50 });
+    const result = report(db, { limit: 1 });
+    expect(result.totals).toMatchObject({
+      requests: 102, ttftRecorded: 100, ttftCoverage: 100 / 102,
+      p50TtftMs: 50, p90TtftMs: 90, p95TtftMs: 95, p99TtftMs: 99,
+      cacheHitRate: 0.8, uncachedInputTokens: 200, cacheReportingCoverage: null,
+    });
+    expect(result.previousTotals?.p95TtftMs).toBe(50);
+    expect(result.changes?.p95TtftMs).toBe(0.9);
+    expect(result.dimensions.model[0]).toMatchObject({ ttftCoverage: 100 / 102, p95TtftMs: null });
+  });
+
+  it('distinguishes no traffic from missing TTFT, and clamps negative cache residuals', () => {
+    const db = makeDb();
+    expect(report(db).totals).toMatchObject({ ttftCoverage: null, cacheHitRate: null, p99TtftMs: null });
+    insertEvent(db, { id: 'missing', model: 'test', createdAtMs: Date.now(), input: 2, cached: 3 });
+    expect(report(db).totals).toMatchObject({
+      ttftCoverage: 0, p90TtftMs: null, p95TtftMs: null, p99TtftMs: null,
+      uncachedInputTokens: 0, cacheHitRate: 1, cacheReportingCoverage: null,
+    });
+  });
+
   it('merges token_usage_events with usage_ledger by id and keeps ledger-only rows sorted', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));

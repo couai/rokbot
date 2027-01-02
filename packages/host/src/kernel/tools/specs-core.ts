@@ -866,7 +866,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'render_card',
     readOnlyHint: false,
     description:
-      'Render a structured interactive domain card (weather, calendar-event, finance-quote, finance-holdings, x-post, order-receipt, shipment, event-ticket, reservation, places, flights, hotels, draft-message, mcp-app, connector-auth) without pasting raw JSON in chat.',
+      'Render a structured interactive card without pasting raw JSON in chat. Universal layout cards: summary (KPIs/bullets/facts), comparison (options/criteria/verdict), steps (progress/timeline), callout (note/tip/warning/danger), bento (composable blocks), html-card (static Shadow DOM or interactive HTML with Oasis snapshot fallback), document-card (PDF cover). Domain cards: weather, calendar-event, finance-quote, finance-holdings, x-post, order-receipt, shipment, event-ticket, reservation, places, flights, hotels, draft-message, mcp-app, connector-auth.',
     parameters: {
       type: 'object',
       properties: {

@@ -764,6 +764,8 @@ data class QuickPhrasesResponse(
 data class SuggestionsResponse(
     val enabled: Boolean = true,
     val aiEnabled: Boolean = true,
+    val completionEnabled: Boolean? = null,
+    val runningChipsEnabled: Boolean? = null,
     val quickPhrases: List<QuickPhrase> = emptyList(),
     val aiSuggestions: List<String> = emptyList(),
     val frequentSuggestions: List<String> = emptyList(),
@@ -778,7 +780,8 @@ data class SuggestionsResponse(
     val lang: String? = null,
     val agentId: String? = null,
     val requestId: String? = null,
-    val historyId: String? = null
+    val historyId: String? = null,
+    val draft: String? = null
 )
 
 @Serializable

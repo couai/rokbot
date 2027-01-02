@@ -2267,6 +2267,13 @@ public enum RichCardAliasHelper {
         case "x_post": return "x-post"
         case "x-post", "x-account", "x-chat-thread", "x": return trimmed
         case "mcp-app", "mcp_app": return "mcp-app"
+        case "summary", "summary-card", "metrics", "kpi": return "summary"
+        case "comparison", "comparison-card", "compare": return "comparison"
+        case "steps", "steps-card", "timeline", "checklist": return "steps"
+        case "callout", "callout-card", "alert", "note": return "callout"
+        case "bento", "bento-card", "blocks": return "bento"
+        case "html-card", "html", "html_card", "widget-html", "html-widget": return "html-card"
+        case "document-card", "document", "pdf", "pdf-card", "doc-card": return "document-card"
         default: return trimmed
         }
     }
@@ -3033,20 +3040,30 @@ public enum KaraokeTranscriptSegmenter {
     }
 
     private static let segmentCache = SegmentCacheStorage()
+    @TaskLocal private static var scopedSegmentCacheForTesting: SegmentCacheStorage?
+
+    private static var activeSegmentCache: SegmentCacheStorage {
+        scopedSegmentCacheForTesting ?? segmentCache
+    }
+
+    static func withIsolatedSegmentCacheForTesting<T>(_ body: () throws -> T) rethrows -> T {
+        try $scopedSegmentCacheForTesting.withValue(SegmentCacheStorage(), operation: body)
+    }
 
     static func segmentCacheStatsForTesting() -> (hits: Int, misses: Int) {
-        segmentCache.stats()
+        activeSegmentCache.stats()
     }
 
     static func resetSegmentCacheForTesting() {
-        segmentCache.reset()
+        activeSegmentCache.reset()
     }
 
     /// Splits mixed English/CJK transcript text into word/character tokens with proportional `[0, 1]` time ranges.
     public static func segment(_ raw: String) -> [KaraokeTranscriptSegment] {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        if let cached = segmentCache.get(raw) {
+        let cacheStorage = activeSegmentCache
+        if let cached = cacheStorage.get(raw) {
             return cached
         }
 
@@ -3088,7 +3105,7 @@ public enum KaraokeTranscriptSegmenter {
             segments.append(KaraokeTranscriptSegment(id: idx, text: tok, startRatio: cursor, endRatio: next))
             cursor = next
         }
-        segmentCache.set(raw, segments: segments)
+        cacheStorage.set(raw, segments: segments)
         return segments
     }
 

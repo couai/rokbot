@@ -76,6 +76,16 @@ export async function downloadMediaFromUrl(
   }
 }
 
+let lastTouchLongPressOpenedAt = 0;
+
+export function markTouchLongPressOpened(): void {
+  lastTouchLongPressOpenedAt = Date.now();
+}
+
+export function wasRecentTouchLongPress(windowMs = 650): boolean {
+  return lastTouchLongPressOpenedAt > 0 && Date.now() - lastTouchLongPressOpenedAt <= windowMs;
+}
+
 export interface MediaTouchLongPressHandlers {
   onPointerDown: (e: React.PointerEvent) => void;
   onPointerMove: (e: React.PointerEvent) => void;
@@ -132,6 +142,7 @@ export function useMediaTouchLongPress(
           suppressedClickRef.current = false;
           clearClickTimerRef.current = null;
         }, 600);
+        markTouchLongPressOpened();
         onTriggerRef.current(x, y);
       }, delayMs);
     },

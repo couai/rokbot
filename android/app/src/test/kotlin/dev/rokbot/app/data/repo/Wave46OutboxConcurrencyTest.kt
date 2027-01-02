@@ -138,28 +138,33 @@ class Wave46OutboxConcurrencyTest {
             )
             val stream = HostEventStream(context, client) { null }
             val repository = ChatRepository(context, api, stream, db)
-            val hostId = repository.refreshHostId()
+            try {
+                val hostId = repository.refreshHostId()
 
-            val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val uiJob = uiScope.launch {
-                repository.sendMessage("bot-1", "persist me", emptyList())
+                val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val uiJob = uiScope.launch {
+                    repository.sendMessage("bot-1", "persist me", emptyList())
+                }
+
+                assertTrue("Expected sendPrompt request to reach server", sendEntered.await(5, TimeUnit.SECONDS))
+                uiScope.cancel()
+                uiJob.join()
+
+                allowSendReturn.countDown()
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (System.currentTimeMillis() < deadline &&
+                    (db.outboxDao().getOutbox(hostId).isNotEmpty() || repository.inFlightSendNonces.isNotEmpty())
+                ) {
+                    delay(25L)
+                }
+
+                assertEquals(1, sendCalls.get())
+                assertTrue("Expected outbox item to be deleted after repository-scoped send", db.outboxDao().getOutbox(hostId).isEmpty())
+                assertTrue(repository.inFlightSendNonces.isEmpty())
+            } finally {
+                allowSendReturn.countDown()
+                repository.closeAndAwait()
             }
-
-            assertTrue("Expected sendPrompt request to reach server", sendEntered.await(5, TimeUnit.SECONDS))
-            uiScope.cancel()
-            uiJob.join()
-
-            allowSendReturn.countDown()
-            val deadline = System.currentTimeMillis() + 5_000L
-            while (System.currentTimeMillis() < deadline &&
-                (db.outboxDao().getOutbox(hostId).isNotEmpty() || repository.inFlightSendNonces.isNotEmpty())
-            ) {
-                delay(25L)
-            }
-
-            assertEquals(1, sendCalls.get())
-            assertTrue("Expected outbox item to be deleted after repository-scoped send", db.outboxDao().getOutbox(hostId).isEmpty())
-            assertTrue(repository.inFlightSendNonces.isEmpty())
         } finally {
             allowSendReturn.countDown()
             server.shutdown()
@@ -192,48 +197,53 @@ class Wave46OutboxConcurrencyTest {
             )
             val stream = HostEventStream(context, client) { null }
             val repository = ChatRepository(context, api, stream, db)
-            val hostId = repository.refreshHostId()
+            try {
+                val hostId = repository.refreshHostId()
 
-            val item = OutboxItemEntity(
-                id = "ob-cancel-1",
-                hostId = hostId,
-                agentId = "bot-1",
-                clientNonce = "nonce-cancel-1",
-                prompt = "hello",
-                attachmentPathsJson = "[]",
-                attachmentNamesJson = "[]",
-                pendingUploadsJson = "[]",
-                attempts = 0,
-                nextAttemptAt = 0L,
-                lastError = null,
-                permanentFailure = false,
-                createdAt = 1_000L
-            )
-            db.outboxDao().upsertItem(item)
+                val item = OutboxItemEntity(
+                    id = "ob-cancel-1",
+                    hostId = hostId,
+                    agentId = "bot-1",
+                    clientNonce = "nonce-cancel-1",
+                    prompt = "hello",
+                    attachmentPathsJson = "[]",
+                    attachmentNamesJson = "[]",
+                    pendingUploadsJson = "[]",
+                    attempts = 0,
+                    nextAttemptAt = 0L,
+                    lastError = null,
+                    permanentFailure = false,
+                    createdAt = 1_000L
+                )
+                db.outboxDao().upsertItem(item)
 
-            val thrown = CompletableDeferred<Throwable?>()
-            val job = launch(Dispatchers.IO) {
-                try {
-                    repository.processOutboxItem(item)
-                    thrown.complete(null)
-                } catch (t: Throwable) {
-                    thrown.complete(t)
+                val thrown = CompletableDeferred<Throwable?>()
+                val job = launch(Dispatchers.IO) {
+                    try {
+                        repository.processOutboxItem(item)
+                        thrown.complete(null)
+                    } catch (t: Throwable) {
+                        thrown.complete(t)
+                    }
                 }
+
+                assertTrue("Expected promptAcceptanceStatus call", statusEntered.await(5, TimeUnit.SECONDS))
+                job.cancel()
+                releaseServer.countDown()
+                job.join()
+
+                val err = thrown.await()
+                assertTrue("Expected CancellationException to be rethrown, got $err", err is CancellationException)
+
+                val persisted = db.outboxDao().getOutbox(hostId).single()
+                assertEquals(0, persisted.attempts)
+                assertNull(persisted.lastError)
+                assertFalse(persisted.permanentFailure)
+                assertFalse(repository.inFlightSendNonces.contains("nonce-cancel-1"))
+            } finally {
+                releaseServer.countDown()
+                repository.closeAndAwait()
             }
-
-            assertTrue("Expected promptAcceptanceStatus call", statusEntered.await(5, TimeUnit.SECONDS))
-            job.cancel()
-            releaseServer.countDown()
-            job.join()
-
-            val err = thrown.await()
-            assertTrue("Expected CancellationException to be rethrown, got $err", err is CancellationException)
-
-            val persisted = db.outboxDao().getOutbox(hostId).single()
-            assertEquals(0, persisted.attempts)
-            assertNull(persisted.lastError)
-            assertFalse(persisted.permanentFailure)
-            assertFalse(repository.inFlightSendNonces.contains("nonce-cancel-1"))
         } finally {
             releaseServer.countDown()
             server.shutdown()
@@ -293,65 +303,70 @@ class Wave46OutboxConcurrencyTest {
             )
             val stream = HostEventStream(context, client) { null }
             val repository = ChatRepository(context, api, stream, db)
-            val hostId = repository.refreshHostId()
+            try {
+                val hostId = repository.refreshHostId()
 
-            val inFlightItem = OutboxItemEntity(
-                id = "ob-inflight",
-                hostId = hostId,
-                agentId = "bot-inflight",
-                clientNonce = "nonce-inflight",
-                prompt = "already sending",
-                attachmentPathsJson = "[]",
-                attachmentNamesJson = "[]",
-                pendingUploadsJson = "[]",
-                attempts = 0,
-                nextAttemptAt = 0L,
-                lastError = null,
-                permanentFailure = false,
-                createdAt = 1_000L
-            )
-            val sweepItem = OutboxItemEntity(
-                id = "ob-sweep",
-                hostId = hostId,
-                agentId = "bot-sweep",
-                clientNonce = "nonce-sweep",
-                prompt = "sweep-ready",
-                attachmentPathsJson = "[]",
-                attachmentNamesJson = "[]",
-                pendingUploadsJson = "[]",
-                attempts = 0,
-                nextAttemptAt = 0L,
-                lastError = null,
-                permanentFailure = false,
-                createdAt = 1_001L
-            )
-            db.outboxDao().upsertItem(inFlightItem)
-            db.outboxDao().upsertItem(sweepItem)
-            repository.inFlightSendNonces.add("nonce-inflight")
+                val inFlightItem = OutboxItemEntity(
+                    id = "ob-inflight",
+                    hostId = hostId,
+                    agentId = "bot-inflight",
+                    clientNonce = "nonce-inflight",
+                    prompt = "already sending",
+                    attachmentPathsJson = "[]",
+                    attachmentNamesJson = "[]",
+                    pendingUploadsJson = "[]",
+                    attempts = 0,
+                    nextAttemptAt = 0L,
+                    lastError = null,
+                    permanentFailure = false,
+                    createdAt = 1_000L
+                )
+                val sweepItem = OutboxItemEntity(
+                    id = "ob-sweep",
+                    hostId = hostId,
+                    agentId = "bot-sweep",
+                    clientNonce = "nonce-sweep",
+                    prompt = "sweep-ready",
+                    attachmentPathsJson = "[]",
+                    attachmentNamesJson = "[]",
+                    pendingUploadsJson = "[]",
+                    attempts = 0,
+                    nextAttemptAt = 0L,
+                    lastError = null,
+                    permanentFailure = false,
+                    createdAt = 1_001L
+                )
+                db.outboxDao().upsertItem(inFlightItem)
+                db.outboxDao().upsertItem(sweepItem)
+                repository.inFlightSendNonces.add("nonce-inflight")
 
-            repository.scheduleTextLaneSweep(delayMs = 0L, ignoreBackoff = true)
-            assertTrue(
-                "Expected sweep item sendPrompt to start; seen=$seenBodies outbox=${db.outboxDao().getOutbox(hostId)}",
-                sendEntered.await(5, TimeUnit.SECONDS)
-            )
+                repository.scheduleTextLaneSweep(delayMs = 0L, ignoreBackoff = true)
+                assertTrue(
+                    "Expected sweep item sendPrompt to start; seen=$seenBodies outbox=${db.outboxDao().getOutbox(hostId)}",
+                    sendEntered.await(5, TimeUnit.SECONDS)
+                )
 
-            // Reschedule while processOutboxItem("nonce-sweep") is actively in-flight; must NOT cancel it.
-            repository.scheduleTextLaneSweep(delayMs = 10L, ignoreBackoff = true)
-            delay(50L)
-            allowSendFinish.countDown()
+                // Reschedule while processOutboxItem("nonce-sweep") is actively in-flight; must NOT cancel it.
+                repository.scheduleTextLaneSweep(delayMs = 10L, ignoreBackoff = true)
+                delay(50L)
+                allowSendFinish.countDown()
 
-            val deadline = System.currentTimeMillis() + 5_000L
-            while (System.currentTimeMillis() < deadline &&
-                db.outboxDao().getOutbox(hostId).any { it.id == "ob-sweep" }
-            ) {
-                delay(25L)
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (System.currentTimeMillis() < deadline &&
+                    db.outboxDao().getOutbox(hostId).any { it.id == "ob-sweep" }
+                ) {
+                    delay(25L)
+                }
+
+                val remaining = db.outboxDao().getOutbox(hostId)
+                assertEquals("Only the skipped inFlight item should remain", listOf("ob-inflight"), remaining.map { it.id })
+                assertEquals("Expected nonce-sweep to be sent once without duplicate or retry", 1, sendCount.get())
+                assertTrue("inFlight nonce must never be sent by sweep", seenBodies.none { it.contains("nonce-inflight") })
+                repository.inFlightSendNonces.remove("nonce-inflight")
+            } finally {
+                allowSendFinish.countDown()
+                repository.closeAndAwait()
             }
-
-            val remaining = db.outboxDao().getOutbox(hostId)
-            assertEquals("Only the skipped inFlight item should remain", listOf("ob-inflight"), remaining.map { it.id })
-            assertEquals("Expected nonce-sweep to be sent once without duplicate or retry", 1, sendCount.get())
-            assertTrue("inFlight nonce must never be sent by sweep", seenBodies.none { it.contains("nonce-inflight") })
-            repository.inFlightSendNonces.remove("nonce-inflight")
         } finally {
             allowSendFinish.countDown()
             server.shutdown()

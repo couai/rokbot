@@ -64,6 +64,7 @@ interface UsageRow {
   profileId: string;
   model: string;
   kind: string;
+  scenario: string | null;
   role: UsageExecutionRole;
   status: string;
   input: number;
@@ -76,6 +77,15 @@ interface UsageRow {
   generationMs: number | null;
   costUsd: number | null;
   createdAtMs: number;
+}
+
+function tableHasColumn(db: HostDatabase, table: string, column: string): boolean {
+  try {
+    const cols = db.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    return cols.some((c) => c.name === column);
+  } catch {
+    return false;
+  }
 }
 
 const FORMATTER_CACHE_LIMIT = 128;
@@ -150,6 +160,7 @@ function forEachUsageRow(
     sinceMs,
     ...(untilMs !== null ? [untilMs] : []),
   ];
+  const hasLedgerScenario = tableHasColumn(db, 'usage_ledger', 'scenario');
   const eventSql = `SELECT e.*,
       l.id AS l_id,
       l.ttft_ms AS l_ttft_ms,
@@ -160,7 +171,7 @@ function forEachUsageRow(
       l.cache_write_tokens AS l_cache_write_tokens,
       l.model AS l_model,
       l.provider_id AS l_provider_id,
-      l.profile_id AS l_profile_id
+      l.profile_id AS l_profile_id${hasLedgerScenario ? ',\n      l.scenario AS l_scenario' : ''}
     FROM token_usage_events e
     LEFT JOIN usage_ledger l
       ON l.id = e.id
@@ -243,6 +254,12 @@ function forEachUsageRow(
       }
     }
     const kind = String(r.kind || 'chat');
+    const scenario =
+      typeof r.scenario === 'string' && r.scenario.trim()
+        ? r.scenario.trim()
+        : typeof r.l_scenario === 'string' && r.l_scenario.trim()
+          ? r.l_scenario.trim()
+          : null;
     return {
       id: String(r.id),
       userId: String(r.user_id),
@@ -252,6 +269,7 @@ function forEachUsageRow(
       profileId,
       model,
       kind,
+      scenario,
       role: resolveUsageRole(kind),
       status: String(r.status || 'ok'),
       input,
@@ -280,6 +298,7 @@ function forEachUsageRow(
       cachedPriceLookup(model, providerId, profileId),
     );
     const kind = String(r.kind || 'chat');
+    const scenario = typeof r.scenario === 'string' && r.scenario.trim() ? r.scenario.trim() : null;
     return {
       id: String(r.id),
       userId: String(r.user_id),
@@ -289,6 +308,7 @@ function forEachUsageRow(
       profileId,
       model,
       kind,
+      scenario,
       role: resolveUsageRole(kind),
       status: String(r.status || 'ok'),
       input,
@@ -451,7 +471,7 @@ class CountsAccumulator {
       this.durationSum += r.latencyMs;
       if (this.durations) this.durations.push(r.latencyMs);
     }
-    if (r.ttftMs !== null && r.ttftMs >= 0) {
+    if (r.ttftMs !== null && Number.isFinite(r.ttftMs) && r.ttftMs >= 0) {
       this.ttftRecorded++;
       this.ttftSum += r.ttftMs;
       if (this.ttfts) this.ttfts.push(r.ttftMs);
@@ -483,11 +503,11 @@ class CountsAccumulator {
       p95DurationMs = this.durations[Math.min(this.durations.length - 1, Math.floor(this.durations.length * 0.95))]!;
     }
     const avgTtftMs = this.ttftRecorded > 0 ? Math.round(this.ttftSum / this.ttftRecorded) : null;
-    let p50TtftMs: number | null = null;
-    if (this.ttfts && this.ttfts.length > 0) {
-      this.ttfts.sort((a, b) => a - b);
-      p50TtftMs = this.ttfts[Math.floor(this.ttfts.length * 0.5)]!;
-    }
+    // Preserve the existing P50 rank convention. Dimension/bucket accumulators
+    // intentionally skip collecting samples, so their percentiles remain null.
+    const ttfts = this.ttfts?.sort((a, b) => a - b);
+    const ttftAt = (fraction: number) =>
+      ttfts?.length ? ttfts[Math.floor(ttfts.length * fraction)]! : null;
     const total = this.input + this.output;
     const { outputTokensPerSec, totalTokensPerSec } = computeTokenSpeeds(
       this.timedVisibleOutput,
@@ -508,17 +528,25 @@ class CountsAccumulator {
       inputTokens: this.input,
       outputTokens: this.output,
       cachedTokens: this.cached,
+      // Both usage sources normalize missing cache counters to zero. The
+      // residual is an estimate; a zero alone cannot prove provider reporting.
+      uncachedInputTokens: Math.max(0, this.input - this.cached),
+      cacheReportingCoverage: null,
       failed: this.failed,
       cancelled: this.cancelled,
       statusRecorded: this.requests,
       durationRecorded: this.durationRecorded,
       ttftRecorded: this.ttftRecorded,
+      ttftCoverage: this.requests > 0 ? this.ttftRecorded / this.requests : null,
       costRecorded: this.costRecorded,
       avgDurationMs,
       p50DurationMs,
       p95DurationMs,
       avgTtftMs,
-      p50TtftMs,
+      p50TtftMs: ttftAt(0.5),
+      p90TtftMs: ttftAt(0.9),
+      p95TtftMs: ttftAt(0.95),
+      p99TtftMs: ttftAt(0.99),
       outputTokensPerSec,
       totalTokensPerSec,
       failureRate: this.requests > 0 ? this.failed / this.requests : null,
@@ -681,6 +709,7 @@ export function buildUsageReport(
     to?: string;
     scope?: string;
     filters: Record<string, string>;
+    allowedScenarios?: readonly string[] | null;
     offset: number;
     limit: number;
     resolvePrice?: UsagePriceResolver;
@@ -716,11 +745,19 @@ export function buildUsageReport(
     !r.agentId ? '' : r.userId === userId || ownAgentIds.has(r.agentId) ? r.agentId : '__other_user_bot__';
   const formatAgentLabel = (k: string): string =>
     k === '__other_user_bot__' ? 'Other User Bot' : (agentNames.get(k) ?? k);
+  const allowedScenarioSet =
+    Array.isArray(params.allowedScenarios) && params.allowedScenarios.length > 0
+      ? new Set(params.allowedScenarios.map((s) => s.trim()).filter(Boolean))
+      : null;
   const matchesFilter = (r: UsageRow): boolean => {
+    if (allowedScenarioSet) {
+      if (!r.scenario || !allowedScenarioSet.has(r.scenario)) return false;
+    }
     if (params.filters.model && r.model !== params.filters.model) return false;
     if (params.filters.provider && r.providerId !== params.filters.provider) return false;
     if (params.filters.profile && r.profileId !== params.filters.profile) return false;
     if (params.filters.kind && r.kind !== params.filters.kind) return false;
+    if (params.filters.scenario && r.scenario !== params.filters.scenario) return false;
     if (params.filters.role && r.role !== params.filters.role) return false;
     if (params.filters.subagentId && r.subagentId !== params.filters.subagentId) return false;
     if (params.filters.agent) {
@@ -792,6 +829,7 @@ export function buildUsageReport(
     provider: new Map<string, CountsAccumulator>(),
     profile: new Map<string, CountsAccumulator>(),
     kind: new Map<string, CountsAccumulator>(),
+    scenario: new Map<string, CountsAccumulator>(),
     role: new Map<string, CountsAccumulator>(),
     agent: new Map<string, CountsAccumulator>(),
     user: new Map<string, CountsAccumulator>(),
@@ -801,6 +839,7 @@ export function buildUsageReport(
     provider: new Map<string, number>(),
     profile: new Map<string, number>(),
     kind: new Map<string, number>(),
+    scenario: new Map<string, number>(),
     role: new Map<string, number>(),
     agent: new Map<string, number>(),
     user: new Map<string, number>(),
@@ -826,6 +865,7 @@ export function buildUsageReport(
     id: string;
     at: string;
     kind: string;
+    scenario: string | null;
     role: UsageExecutionRole;
     subagentId: string | null;
     model: string;
@@ -871,6 +911,7 @@ export function buildUsageReport(
     incOpt(optionMaps.provider, r.providerId);
     incOpt(optionMaps.profile, r.profileId);
     incOpt(optionMaps.kind, r.kind);
+    incOpt(optionMaps.scenario, r.scenario ?? '');
     incOpt(optionMaps.role, r.role);
     incOpt(optionMaps.agent, safeAgentId);
     incOpt(optionMaps.user, r.userId);
@@ -904,6 +945,7 @@ export function buildUsageReport(
     incDim(dimMaps.provider, r.providerId, r);
     incDim(dimMaps.profile, r.profileId, r);
     incDim(dimMaps.kind, r.kind, r);
+    incDim(dimMaps.scenario, r.scenario ?? '', r);
     incDim(dimMaps.role, r.role, r);
     incDim(dimMaps.agent, safeAgentId, r);
     incDim(dimMaps.user, r.userId, r);
@@ -922,6 +964,7 @@ export function buildUsageReport(
         id: r.id,
         at: new Date(r.createdAtMs).toISOString(),
         kind: r.kind,
+        scenario: r.scenario,
         role: r.role,
         subagentId: r.subagentId,
         model: r.model,
@@ -972,6 +1015,12 @@ export function buildUsageReport(
         p50DurationMs: pctDelta(totals.p50DurationMs, previousTotals.p50DurationMs),
         p95DurationMs: pctDelta(totals.p95DurationMs, previousTotals.p95DurationMs),
         avgTtftMs: pctDelta(totals.avgTtftMs, previousTotals.avgTtftMs),
+        p50TtftMs: pctDelta(totals.p50TtftMs, previousTotals.p50TtftMs),
+        p90TtftMs: pctDelta(totals.p90TtftMs, previousTotals.p90TtftMs),
+        p95TtftMs: pctDelta(totals.p95TtftMs, previousTotals.p95TtftMs),
+        p99TtftMs: pctDelta(totals.p99TtftMs, previousTotals.p99TtftMs),
+        ttftCoverage: pctDelta(totals.ttftCoverage, previousTotals.ttftCoverage),
+        uncachedInputTokens: pctDelta(totals.uncachedInputTokens, previousTotals.uncachedInputTokens),
         outputTokensPerSec: pctDelta(totals.outputTokensPerSec, previousTotals.outputTokensPerSec),
         failureRate: pctDelta(totals.failureRate, previousTotals.failureRate),
         cost: pctDelta(totals.cost, previousTotals.cost),
@@ -1063,6 +1112,7 @@ export function buildUsageReport(
       provider: finalizeDim(dimMaps.provider),
       profile: finalizeDim(dimMaps.profile),
       kind: finalizeDim(dimMaps.kind),
+      scenario: finalizeDim(dimMaps.scenario),
       role: finalizeDim(dimMaps.role, (k) => USAGE_ROLE_META[k as UsageExecutionRole]?.zh ?? k),
       agent: finalizeDim(dimMaps.agent, formatAgentLabel),
       user: finalizeDim(dimMaps.user, (k) => userNames.get(k) ?? k),
@@ -1073,6 +1123,7 @@ export function buildUsageReport(
       provider: finalizeOptions(optionMaps.provider),
       profile: finalizeOptions(optionMaps.profile),
       kind: finalizeOptions(optionMaps.kind),
+      scenario: finalizeOptions(optionMaps.scenario),
       role: finalizeOptions(optionMaps.role, (k) => USAGE_ROLE_META[k as UsageExecutionRole]?.zh ?? k),
       agent: finalizeOptions(optionMaps.agent, formatAgentLabel),
       user: finalizeOptions(optionMaps.user, (k) => userNames.get(k) ?? k),

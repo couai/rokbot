@@ -348,6 +348,9 @@ class HostApiService(
     private val completionCallLock = Any()
     @Volatile
     private var activeCompletionCall: Call? = null
+    private val typingSuggestionsCallLock = Any()
+    @Volatile
+    private var activeTypingSuggestionsCall: Call? = null
     private val gatewayLock = Mutex()
     private val recoveryMutex = Mutex()
     private val foregroundEvictLock = Any()
@@ -2283,7 +2286,8 @@ class HostApiService(
         prefetch: Boolean = false,
         quotes: List<Pair<String, String>> = emptyList(),
         refresh: Boolean = false,
-        excludeSuggestions: List<String> = emptyList()
+        excludeSuggestions: List<String> = emptyList(),
+        draft: String? = null
     ): SuggestionsResponse {
         return postJson(
             "/local/suggestions",
@@ -2293,6 +2297,7 @@ class HostApiService(
                 if (!locale.isNullOrBlank()) put("locale", locale)
                 if (prefetch) put("prefetch", true)
                 if (refresh) put("refresh", true)
+                if (!draft.isNullOrBlank()) put("draft", draft)
                 if (excludeSuggestions.isNotEmpty()) {
                     putJsonArray("excludeSuggestions") {
                         excludeSuggestions.forEach { add(it) }
@@ -2310,6 +2315,73 @@ class HostApiService(
                 }
             }
         )
+    }
+
+    suspend fun fetchTypingSuggestions(
+        agentId: String,
+        draft: String,
+        lastEntryId: String? = null,
+        locale: String? = null,
+        quotes: List<Pair<String, String>> = emptyList(),
+        refresh: Boolean = false,
+        excludeSuggestions: List<String> = emptyList()
+    ): SuggestionsResponse = withContext(Dispatchers.IO) {
+        val base = resolveGatewayUrl()?.trimEnd('/') ?: throw HostHttpException(0, "Not paired")
+        val token = tokenProvider?.invoke() ?: Storage.getToken(context) ?: throw HostHttpException(401, "Missing token")
+        val payload = buildJsonObject {
+            put("agentId", agentId)
+            put("draft", draft)
+            if (!lastEntryId.isNullOrBlank()) put("lastEntryId", lastEntryId)
+            if (!locale.isNullOrBlank()) put("locale", locale)
+            if (refresh) put("refresh", true)
+            if (excludeSuggestions.isNotEmpty()) {
+                putJsonArray("excludeSuggestions") {
+                    excludeSuggestions.forEach { add(it) }
+                }
+            }
+            if (quotes.isNotEmpty()) {
+                putJsonArray("quotes") {
+                    quotes.forEach { (id, text) ->
+                        addJsonObject {
+                            put("id", id)
+                            put("text", text)
+                        }
+                    }
+                }
+            }
+        }.toString()
+        val req = Request.Builder()
+            .url("$base/local/suggestions")
+            .header("Authorization", "Bearer $token")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+        val call = okHttpClient.newCall(req)
+        synchronized(typingSuggestionsCallLock) {
+            activeTypingSuggestionsCall?.cancel()
+            activeTypingSuggestionsCall = call
+        }
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw HostHttpException(resp.code, parseErrorMessage(resp.code, bodyStr))
+                json.decodeFromString<SuggestionsResponse>(bodyStr)
+            }
+        } finally {
+            cancelHandle?.dispose()
+            synchronized(typingSuggestionsCallLock) {
+                if (activeTypingSuggestionsCall === call) activeTypingSuggestionsCall = null
+            }
+        }
+    }
+
+    fun cancelTypingSuggestions() {
+        synchronized(typingSuggestionsCallLock) {
+            activeTypingSuggestionsCall?.cancel()
+            activeTypingSuggestionsCall = null
+        }
     }
 
     suspend fun getSuggestionSettings(): SuggestionSettings = getJson("/local/suggestions/settings")
@@ -2388,6 +2460,9 @@ class HostApiService(
                 activeCompletionCall?.cancel()
                 activeCompletionCall = call
             }
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+                call.cancel()
+            }
             try {
                 call.execute().use { resp ->
                     val bodyStr = resp.body?.string().orEmpty()
@@ -2395,6 +2470,7 @@ class HostApiService(
                     json.decodeFromString<InlineCompletionResponse>(bodyStr)
                 }
             } finally {
+                cancelHandle?.dispose()
                 synchronized(completionCallLock) {
                     if (activeCompletionCall === call) activeCompletionCall = null
                 }
