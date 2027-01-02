@@ -725,6 +725,7 @@ export async function execWebMediaCommsTool(
     const content = stripLeadingBlankOrInvisible(rawCleaned).trim();
     const explicitReplyTo = typeof args.replyTo === 'string' && args.replyTo.trim() ? args.replyTo.trim() : undefined;
     const reason = parseSendToUserReason(args.reason);
+    const endTurnRequested = args.end_turn === true || args.endTurn === true;
     if (hooks.sendToUserFn) {
       const res = hooks.sendToUserFn({
         agentId: convId,
@@ -742,7 +743,7 @@ export async function execWebMediaCommsTool(
         output: {
           ...res,
           ...(reason && res.ok && !res.suppressedSilent && !res.reason ? { reason } : {}),
-          ...(args.end_turn === true && res.ok ? { endTurn: true } : {}),
+          ...(endTurnRequested && res.ok ? { endTurn: true } : {}),
         },
         isError: !res.ok,
       };
@@ -752,7 +753,7 @@ export async function execWebMediaCommsTool(
         ok: true,
         content,
         ...(reason ? { reason } : {}),
-        ...(args.end_turn === true ? { endTurn: true } : {}),
+        ...(endTurnRequested ? { endTurn: true } : {}),
       },
     };
   }

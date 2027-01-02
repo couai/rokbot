@@ -113,6 +113,77 @@ export function getRecentVisibleBotReplyTexts(
   return out;
 }
 
+/**
+ * Check whether a substantive non-progress finalized bot reply was already delivered for the
+ * worker's target turn (or after the worker started) with no newer real user message in between.
+ */
+export function hasRecentSubstantiveBotReplyForWorker(
+  self: TranscriptStore,
+  agentId: string,
+  opts: { targetUserSeq?: number; startedAtMs: number; minLength?: number; speakerAgentId?: string },
+): boolean {
+  const minLength = Math.max(1, opts.minLength ?? 160);
+  const hasTargetSeq =
+    typeof opts.targetUserSeq === 'number' && Number.isFinite(opts.targetUserSeq) && opts.targetUserSeq > 0;
+  const rows = hasTargetSeq
+    ? (self.db
+        .prepare(
+          `SELECT seq, payload_json, timestamp_ms FROM transcript_entries
+           WHERE agent_id = ? AND seq > ? AND branched = 0
+           ORDER BY seq DESC LIMIT 80`,
+        )
+        .all(agentId, opts.targetUserSeq) as Array<{ seq: number; payload_json: string; timestamp_ms: number }>)
+    : (self.db
+        .prepare(
+          `SELECT seq, payload_json, timestamp_ms FROM transcript_entries
+           WHERE agent_id = ? AND timestamp_ms >= ? AND branched = 0
+           ORDER BY seq DESC LIMIT 80`,
+        )
+        .all(agentId, Math.max(0, opts.startedAtMs)) as Array<{
+        seq: number;
+        payload_json: string;
+        timestamp_ms: number;
+      }>);
+
+  let foundSubstantiveReply = false;
+  for (const row of rows) {
+    const parsed = safeJsonParse<TolerantTranscriptEntry | null>(row.payload_json, null);
+    if (!parsed) continue;
+    const ts =
+      typeof (parsed as { timestampMs?: unknown }).timestampMs === 'number' &&
+      Number.isFinite((parsed as { timestampMs: number }).timestampMs)
+        ? (parsed as { timestampMs: number }).timestampMs
+        : Number(row.timestamp_ms ?? 0);
+    const isRealUserEntry =
+      (parsed.kind === 'message' &&
+        (parsed as { role?: string }).role === 'user' &&
+        !isOffChatChannel((parsed as { channel?: string }).channel)) ||
+      parsed.kind === 'user-attachment';
+    if (isRealUserEntry) {
+      if (hasTargetSeq || ts > opts.startedAtMs) {
+        return false;
+      }
+      continue;
+    }
+    if (foundSubstantiveReply) continue;
+    if (parsed.kind === 'send-message') {
+      const entryId = typeof parsed.id === 'string' ? parsed.id : '';
+      if (entryId.startsWith('kickoff-') || entryId.startsWith('apr-')) continue;
+      if ((parsed as { syntheticFallback?: unknown }).syntheticFallback === true) continue;
+      if ((parsed as { reason?: unknown }).reason === 'progress') continue;
+    }
+    if (opts.speakerAgentId) {
+      const authorId = (parsed as { author?: { id?: unknown } }).author?.id;
+      if (typeof authorId === 'string' && authorId !== opts.speakerAgentId) continue;
+    }
+    const text = extractVisibleBotReplyText(parsed);
+    if (text && text.trim().length >= minLength) {
+      foundSubstantiveReply = true;
+    }
+  }
+  return foundSubstantiveReply;
+}
+
 export interface SendMessageRelayAttachment {
   kind?: unknown;
   fileName?: unknown;

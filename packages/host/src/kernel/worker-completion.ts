@@ -392,9 +392,28 @@ export class WorkerCompletion {
     // Plan B (#790): when a background worker settles silently (`<<STATUS: done>>` or wake-skipped)
     // without waking its parent Bot, feed its sanitized summary directly to the memory extractor
     // instead of writing `kind: 'subagent'` into `transcript_entries`.
+    const suppressedByRecentParentReply =
+      record.background &&
+      !skipWake &&
+      !this.deps.pendingWorkLedger.shuttingDown &&
+      outcome.status === 'done' &&
+      !record.peerDelegation &&
+      !record.notifyOnComplete &&
+      resolvedStatusHint !== 'failed' &&
+      resolvedStatusHint !== 'need_decision' &&
+      Boolean(
+        this.deps.db.hasRecentSubstantiveBotReplyForWorker?.(record.conversationAgentId, {
+          ...(record.targetUserSeq ? { targetUserSeq: record.targetUserSeq } : {}),
+          startedAtMs: record.startedAtMs,
+          minLength: 160,
+          ...(conv.isGroup ? { speakerAgentId: record.parentAgentId } : {}),
+        }),
+      );
+
     const willWakeParent =
       record.background &&
       !skipWake &&
+      !suppressedByRecentParentReply &&
       !this.deps.pendingWorkLedger.shuttingDown &&
       outcome.status !== 'aborted' &&
       shouldWakeParentForWorker({
@@ -437,12 +456,15 @@ export class WorkerCompletion {
             .some((w) => w.id !== record.id && w.conversationAgentId === convId && w.background && !w.peerDelegation);
       const existingBuf = record.peerDelegation ? undefined : this.pendingWorkerWakeups.get(wakeKey);
 
-      if (!shouldWakeParentForWorker({
-        statusHint: resolvedStatusHint,
-        requireParentReport: record.requireParentReport,
-        notifyOnComplete: record.notifyOnComplete,
-        peerDelegation: record.peerDelegation,
-      })) {
+      if (
+        suppressedByRecentParentReply ||
+        !shouldWakeParentForWorker({
+          statusHint: resolvedStatusHint,
+          requireParentReport: record.requireParentReport,
+          notifyOnComplete: record.notifyOnComplete,
+          peerDelegation: record.peerDelegation,
+        })
+      ) {
         if (existingBuf && existingBuf.waitReason === 'coalesce' && !otherRunning) {
           this.flushPendingWorkerWakeups(wakeKey);
         }

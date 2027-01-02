@@ -9,10 +9,25 @@ import { capToolResultContentAsync, journaledToolResult } from '../tool-results.
 import type { ToolExecutionResult } from '../tools.js';
 import { isToolDeniedByRolePolicy } from '../tools/role-policy.js';
 import type { VisionFrame } from '../turn-attachments.js';
+import { NON_SUBSTANTIVE_BOOKKEEPING_TOOLS } from '../turn-delivery.js';
 import { resolveCatchUpReplyTarget } from '../turn-kickoff.js';
+import { parseSendToUserReason } from '../worker-wakeup-policy.js';
 import { authorizeWorkerTool, speculativeArgs } from './authorization.js';
 import type { WorkerContext } from './context.js';
 import type { WorkerSession } from './lifecycle.js';
+
+const EXTRA_WORKER_BOOKKEEPING_TOOLS = new Set([
+  'ManageMemory',
+  'UpdateMemory',
+  'RecallMemory',
+  'send_file',
+  'box_send_file',
+]);
+
+/** Tools that do not invalidate an earlier non-terminal SendToUser delivery inside a worker. */
+export function isWorkerBookkeepingTool(toolName: string): boolean {
+  return NON_SUBSTANTIVE_BOOKKEEPING_TOOLS.has(toolName) || EXTRA_WORKER_BOOKKEEPING_TOOLS.has(toolName);
+}
 
 /** Bind speculative reads, ordered execution and journaled writes to the same step and schema snapshot. */
 export function createWorkerToolStep(
@@ -149,19 +164,14 @@ export function createWorkerToolStep(
         execRes.output && typeof execRes.output === 'object' && !Array.isArray(execRes.output)
           ? (execRes.output as Record<string, unknown>)
           : undefined;
-      if (outRec?.suppressedSilent !== true) {
+      const sendReason = parseSendToUserReason(outRec?.reason ?? tc.arguments?.reason);
+      if (outRec?.suppressedSilent !== true && sendReason !== 'progress') {
         session.deliveredToUser = true;
       }
-      if (tc.arguments?.end_turn === true || outRec?.endTurn === true) {
+      if (tc.arguments?.end_turn === true || tc.arguments?.endTurn === true || outRec?.endTurn === true) {
         session.endAfterSendToUser = true;
       }
-    } else if (
-      tc.name !== 'SendToUser' &&
-      tc.name !== 'ReactToMessage' &&
-      tc.name !== 'UpdateTrackedTasks' &&
-      tc.name !== 'CreateTrackedTasks' &&
-      tc.name !== 'ListTrackedTasks'
-    ) {
+    } else if (!isWorkerBookkeepingTool(tc.name)) {
       session.deliveredToUser = false;
       session.endAfterSendToUser = false;
     }

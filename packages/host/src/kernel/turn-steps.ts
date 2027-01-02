@@ -661,12 +661,14 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
     if (shouldEmitKickoffBeforeHandoff) {
       kickoffGuard.emitBeforeHandoff(progressPrompt);
     }
+    const mainTurnDeliveredSubstantiveReply = delivery.hasSubstantiveNonProgressReply(160);
     const res = deps.handOffMainTurnToBackground({
       parentAgentId: speaker.id,
       conversationAgentId: convId,
       userId,
       prompt: turnTaskIntent || progressPrompt.slice(0, 300),
-      requireParentReport: !isHiddenTurn || Boolean(turnOpts?.requireVisibleReply),
+      requireParentReport:
+        (!isHiddenTurn || Boolean(turnOpts?.requireVisibleReply)) && !mainTurnDeliveredSubstantiveReply,
       ...(currentTargetUserEntryId ? { targetUserEntryId: currentTargetUserEntryId } : {}),
       ...(currentTargetUserSeq ? { targetUserSeq: currentTargetUserSeq } : {}),
       originRequestIds: [...new Set([...(turnOpts?.originRequestIds ?? []), requestId])].slice(-16),
